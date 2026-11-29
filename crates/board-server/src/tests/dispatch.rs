@@ -7858,3 +7858,1659 @@ async fn llm_fast_spawn_failure_exponential_backoff_clears_and_allows_peer_devic
         "slow failure (>30s) must not engage fast spawn_backoff: {r9}"
     );
 }
+
+#[tokio::test]
+async fn waiting_external_merge_run_coalesces_polls_releases_locks_and_recovers_cleanly() {
+    let t = T::new();
+    let tok_a = create_device(&t, "mac-a").await;
+    let tok_b = create_device(&t, "mac-b").await;
+    t.register(WORKER, Some(REPO), None).await;
+    t.register(REVIEWER, Some(REPO), None).await;
+    autopilot_board(&t, "mw", &[REPO], 2).await;
+
+    let task1 = make_reviewed_task(
+        &t,
+        "mw",
+        "PR waiting on CI",
+        Some("review: pass. LGTM.\npr: https://github.com/example/repo/pull/101"),
+    )
+    .await;
+    let task2 = make_reviewed_task(
+        &t,
+        "mw",
+        "Sibling PR ready now",
+        Some("review: pass. LGTM.\npr: https://github.com/example/repo/pull/102"),
+    )
+    .await;
+
+    let claim_merge = |dev: &str| {
+        json!({
+            "device": dev,
+            "free_units": 4,
+            "runners": ["deterministic"],
+            "repos": [REPO],
+            "supported_kinds": ["merge"]
+        })
+    };
+
+    // 1. Poll #1 on mac-a claims task1, sees pending CI, and parks in `waiting_external`.
+    let (s, c1) = claim_as(&t, &tok_a, claim_merge("mac-a")).await;
+    assert_eq!(s, 200, "{c1}");
+    assert_eq!(c1["claimed"][0]["task_id"], task1);
+    let run1 = c1["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_a,
+            "PATCH",
+            &format!("/v1/runs/{run1}"),
+            None,
+            Some(json!({ "state": "running" })),
+        )
+        .await
+        .0,
+        200
+    );
+    // Refusing conflict_keys while entering waiting_external on a merge run.
+    let (bad_s, bad_v) = send_as(
+        &t,
+        &tok_a,
+        "PATCH",
+        &format!("/v1/runs/{run1}"),
+        None,
+        Some(json!({
+            "state": "waiting_external",
+            "conflict_keys": [{ "key": format!("repo:{REPO}:merge"), "max": 1 }]
+        })),
+    )
+    .await;
+    assert_eq!(bad_s, 400, "{bad_v}");
+
+    let (s, w1) = send_as(
+        &t,
+        &tok_a,
+        "PATCH",
+        &format!("/v1/runs/{run1}"),
+        None,
+        Some(json!({
+            "state": "waiting_external",
+            "outcome": {
+                "status": "deferred",
+                "reason": "checks still pending",
+                "pr_head_sha": "aaa111",
+                "poll_count": 1
+            },
+            "reason": "checks still pending"
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{w1}");
+    assert_eq!(w1["state"], "waiting_external");
+    assert!(
+        w1["conflict_locks"].as_array().is_none_or(Vec::is_empty),
+        "waiting_external merge must release repo:<repo>:merge lock immediately: {w1}"
+    );
+    assert!(
+        w1["lease_expires_at"].is_string(),
+        "waiting_external merge must carry a bounded wait lease: {w1}"
+    );
+    assert_eq!(
+        t.count(&format!(
+            "SELECT COUNT(*) FROM run_outcomes WHERE run_id = '{run1}'"
+        )),
+        0
+    );
+
+    // 2. Sibling task2 on the SAME repo immediately claims repo:<repo>:merge and completes!
+    let (s, c_sib) = claim_as(&t, &tok_a, claim_merge("mac-a")).await;
+    assert_eq!(s, 200, "{c_sib}");
+    assert_eq!(
+        c_sib["claimed"][0]["task_id"], task2,
+        "sibling PR on same repo must not be blocked by waiting_external merge: {c_sib}"
+    );
+    let sib_run = c_sib["claimed"][0]["run"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_a,
+            "PATCH",
+            &format!("/v1/runs/{sib_run}"),
+            None,
+            Some(json!({ "state": "running" })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_a,
+            "PATCH",
+            &format!("/v1/runs/{sib_run}"),
+            None,
+            Some(json!({ "state": "succeeded", "outcome": { "status": "merged_and_done" } })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(t.done(WORKER, &task2, check(0)).await.0.as_u16(), 200);
+
+    // 3. Backoff 60s -> 180s -> 300s reuses the EXACT SAME run1 row even across devices!
+    t.advance(TimeDelta::seconds(59));
+    assert!(
+        claim_as(&t, &tok_b, claim_merge("mac-b")).await.1["claimed"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "poll_count=1 must stay in 60s cooldown at 59s"
+    );
+    t.advance(TimeDelta::seconds(1));
+    let (s, c2) = claim_as(&t, &tok_b, claim_merge("mac-b")).await;
+    assert_eq!(s, 200, "{c2}");
+    assert_eq!(c2["claimed"][0]["task_id"], task1);
+    assert_eq!(
+        c2["claimed"][0]["run"]["id"], run1,
+        "re-poll must reuse the exact same waiting_external merge run row"
+    );
+    assert_eq!(c2["claimed"][0]["run"]["device"], "mac-b");
+    assert_eq!(
+        t.count(&format!(
+            "SELECT COUNT(*) FROM runs WHERE task_id = '{task1}' AND kind = 'merge'"
+        )),
+        1
+    );
+
+    // mac-b transitions running -> waiting_external with poll_count=2 (180s backoff).
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_b,
+            "PATCH",
+            &format!("/v1/runs/{run1}"),
+            None,
+            Some(json!({ "state": "running" })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_b,
+            "PATCH",
+            &format!("/v1/runs/{run1}"),
+            None,
+            Some(json!({
+                "state": "waiting_external",
+                "outcome": {
+                    "status": "deferred",
+                    "reason": "checks still pending",
+                    "pr_head_sha": "aaa111",
+                    "poll_count": 2
+                }
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+    t.advance(TimeDelta::seconds(179));
+    assert!(
+        claim_as(&t, &tok_b, claim_merge("mac-b")).await.1["claimed"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "poll_count=2 must stay in 180s cooldown at 179s"
+    );
+    t.advance(TimeDelta::seconds(1));
+    let (s, c3) = claim_as(&t, &tok_b, claim_merge("mac-b")).await;
+    assert_eq!(s, 200, "{c3}");
+    assert_eq!(c3["claimed"][0]["run"]["id"], run1);
+
+    // mac-b updates to poll_count=3 (300s backoff).
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_b,
+            "PATCH",
+            &format!("/v1/runs/{run1}"),
+            None,
+            Some(json!({ "state": "running" })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_b,
+            "PATCH",
+            &format!("/v1/runs/{run1}"),
+            None,
+            Some(json!({
+                "state": "waiting_external",
+                "outcome": {
+                    "status": "deferred",
+                    "reason": "checks still pending",
+                    "pr_head_sha": "aaa111",
+                    "poll_count": 3
+                }
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+    t.advance(TimeDelta::seconds(299));
+    assert!(
+        claim_as(&t, &tok_b, claim_merge("mac-b")).await.1["claimed"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "poll_count=3 must stay in 300s cooldown at 299s"
+    );
+    // A new note on task1 wakes the parked merge run immediately!
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{task1}/notes"),
+        Some(WORKER),
+        Some(json!({ "agent": WORKER, "kind": "note", "text": "pushed new CI commit" })),
+    )
+    .await;
+    let (s, c4) = claim_as(&t, &tok_a, claim_merge("mac-a")).await;
+    assert_eq!(s, 200, "{c4}");
+    assert_eq!(c4["claimed"][0]["run"]["id"], run1);
+    assert_eq!(
+        t.count(&format!(
+            "SELECT COUNT(*) FROM runs WHERE task_id = '{task1}' AND kind = 'merge'"
+        )),
+        1
+    );
+
+    // 4. Stale device heartbeat past sticky_grace (10m) does NOT orphan waiting_external merge,
+    //    but exceeding its 30m wait lease DOES orphan it with Trail Rule evidence and recovers!
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_a,
+            "PATCH",
+            &format!("/v1/runs/{run1}"),
+            None,
+            Some(json!({ "state": "running" })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_a,
+            "PATCH",
+            &format!("/v1/runs/{run1}"),
+            None,
+            Some(json!({
+                "state": "waiting_external",
+                "outcome": {
+                    "status": "deferred",
+                    "reason": "checks still pending",
+                    "pr_head_sha": "aaa111",
+                    "poll_count": 3
+                }
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+    t.advance(TimeDelta::minutes(11));
+    t.sweep_runs();
+    let mid_run = t.ok("GET", &format!("/v1/runs/{run1}"), None, None).await;
+    assert_eq!(
+        mid_run["state"], "waiting_external",
+        "fleet-reclaimable waiting_external merge must not orphan at 11m sticky grace: {mid_run}"
+    );
+
+    // Advance past the 30-minute wait lease without polling -> sweeper orphans run1 cleanly!
+    t.advance(TimeDelta::minutes(20));
+    t.sweep_runs();
+    let orphaned = t.ok("GET", &format!("/v1/runs/{run1}"), None, None).await;
+    assert_eq!(orphaned["state"], "orphaned", "{orphaned}");
+    let evs = t.ok("GET", "/v1/events?limit=50", None, None).await;
+    assert!(
+        evs["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["type"] == "run_orphaned"
+                && e["payload"]["run_id"] == run1
+                && e["payload"]["cause"] == "lease_expired"),
+        "expected Trail Rule run_orphaned event for expired waiting merge: {evs}"
+    );
+
+    // Next dispatch/claim recovers by creating a fresh run2!
+    let (s, c5) = claim_as(&t, &tok_b, claim_merge("mac-b")).await;
+    assert_eq!(s, 200, "{c5}");
+    let run2 = c5["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_ne!(run2, run1);
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_b,
+            "PATCH",
+            &format!("/v1/runs/{run2}"),
+            None,
+            Some(json!({ "state": "running" })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_b,
+            "PATCH",
+            &format!("/v1/runs/{run2}"),
+            None,
+            Some(json!({
+                "state": "waiting_external",
+                "outcome": { "status": "deferred", "reason": "checks still pending", "poll_count": 1 }
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // 5. POST /v1/runs/{run2}/cancel cancels a waiting_external merge immediately (no wake_id).
+    let (cs, cv) = send_as(
+        &t,
+        &tok_b,
+        "POST",
+        &format!("/v1/runs/{run2}/cancel"),
+        None,
+        Some(json!({ "reason": "operator cancelled CI wait" })),
+    )
+    .await;
+    assert_eq!(cs, 200, "{cv}");
+    assert_eq!(cv["state"], "cancelled");
+    assert!(
+        cv.get("wake_id").is_none() || cv["wake_id"].is_null(),
+        "cancelling waiting_external merge must not enqueue sticky wake: {cv}"
+    );
+
+    // 6. Task leaving review (`done --take`) is NOT blocked by a waiting_external merge run
+    //    and immediately cancels it with Trail Rule `run_cancelled`.
+    let (s, c6) = claim_as(&t, &tok_a, claim_merge("mac-a")).await;
+    assert_eq!(s, 200, "{c6}");
+    let run3 = c6["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_a,
+            "PATCH",
+            &format!("/v1/runs/{run3}"),
+            None,
+            Some(json!({ "state": "running" })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_a,
+            "PATCH",
+            &format!("/v1/runs/{run3}"),
+            None,
+            Some(json!({
+                "state": "waiting_external",
+                "outcome": { "status": "deferred", "reason": "checks still pending", "poll_count": 1 }
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+    let t1_ver = t.ok("GET", &format!("/v1/tasks/{task1}"), None, None).await["task"]["version"]
+        .as_i64()
+        .unwrap();
+    let dv = t
+        .ok(
+            "POST",
+            &format!("/v1/tasks/{task1}/done"),
+            Some(REVIEWER),
+            Some(json!({
+                "agent": REVIEWER,
+                "version": t1_ver,
+                "take": true,
+                "evidence": check(0)
+            })),
+        )
+        .await;
+    assert_eq!(
+        dv["status"], "done",
+        "done --take must succeed while merge is waiting_external: {dv}"
+    );
+    let run3_after = t.ok("GET", &format!("/v1/runs/{run3}"), None, None).await;
+    assert_eq!(
+        run3_after["state"], "cancelled",
+        "completing task must immediately cancel parked waiting_external merge: {run3_after}"
+    );
+    assert_eq!(
+        t.count(&format!(
+            "SELECT COUNT(*) FROM run_outcomes WHERE run_id = '{run3}'"
+        )),
+        0,
+        "cancelled deferred waiting merge must not bloat run_outcomes"
+    );
+}
+
+#[tokio::test]
+async fn waiting_external_merge_obsolete_sweep_rank_filter_and_deploy_train_coalescing() {
+    let t = T::new();
+    let tok = create_device(&t, "mac-obs").await;
+    t.register(WORKER, Some(REPO), None).await;
+    t.register(REVIEWER, Some(REPO), None).await;
+    let disp_agent = "dispatch:mac-obs";
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "POST",
+            "/v1/agents",
+            Some(disp_agent),
+            Some(json!({
+                "id": disp_agent,
+                "runtime": "claude",
+                "device": "mac-obs",
+                "role": "coordinator",
+                "repo": REPO
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+    autopilot_board(&t, "obs", &[REPO], 2).await;
+
+    let claim_merge = |caps: Vec<&str>| {
+        json!({
+            "device": "mac-obs",
+            "free_units": 4,
+            "runners": ["deterministic"],
+            "capabilities": caps,
+            "repos": [REPO],
+            "supported_kinds": ["merge"]
+        })
+    };
+
+    // 1. Pure `["rank"]` shifts and empty-field server notices must NOT clear merge cooldown.
+    let t_rank = make_reviewed_task(
+        &t,
+        "obs",
+        "Rank shift test",
+        Some("review: pass. LGTM.\npr: https://github.com/example/repo/pull/201"),
+    )
+    .await;
+    let (s, c1) = claim_as(&t, &tok, claim_merge(vec![])).await;
+    assert_eq!(s, 200, "{c1}");
+    let r1 = c1["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{r1}"),
+            None,
+            Some(json!({ "state": "running" })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{r1}"),
+            None,
+            Some(json!({
+                "state": "waiting_external",
+                "outcome": { "status": "deferred", "reason": "checks still pending", "poll_count": 1 }
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+    // Re-rank t_rank and emit an empty-field server notice: neither may break cooldown at +10s!
+    t.ok(
+        "POST",
+        "/v1/boards/obs/rank",
+        Some(WORKER),
+        Some(json!({ "agent": WORKER, "tasks": [t_rank] })),
+    )
+    .await;
+    t.advance(TimeDelta::seconds(10));
+    assert!(
+        claim_as(&t, &tok, claim_merge(vec![])).await.1["claimed"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "pure rank shift must not clear waiting_external merge cooldown"
+    );
+
+    // 2. Obsolete sweep runs BEFORE lease expiry: voiding the pass and advancing 45m (>30m wait
+    //    lease) must cancel r1 with `cause: "merge_wait_obsolete"`, NOT orphan it!
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{t_rank}/notes"),
+        Some(REVIEWER),
+        Some(
+            json!({ "agent": REVIEWER, "kind": "decision", "text": "review: void. Needs rework." }),
+        ),
+    )
+    .await;
+    t.advance(TimeDelta::minutes(45));
+    t.sweep_runs();
+    let r1_after = t.ok("GET", &format!("/v1/runs/{r1}"), None, None).await;
+    assert_eq!(
+        r1_after["state"], "cancelled",
+        "obsolete waiting merge must be cancelled before lease expiry can orphan it: {r1_after}"
+    );
+    let evs = t.ok("GET", "/v1/events?limit=30", None, None).await;
+    assert!(
+        evs["events"].as_array().unwrap().iter().any(|e| {
+            e["type"] == "run_cancelled"
+                && e["payload"]["run_id"] == r1
+                && e["payload"]["cause"] == "merge_wait_obsolete"
+        }),
+        "expected merge_wait_obsolete Trail Rule event: {evs}"
+    );
+
+    // 3. Turning off board autopilot cancels a parked waiting_external merge run on sweep.
+    let t_ap = make_reviewed_task(
+        &t,
+        "obs",
+        "Autopilot off test",
+        Some("review: pass. LGTM.\npr: https://github.com/example/repo/pull/202"),
+    )
+    .await;
+    let (s, c_ap) = claim_as(&t, &tok, claim_merge(vec![])).await;
+    assert_eq!(s, 200, "{c_ap}");
+    let r_ap = c_ap["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{r_ap}"),
+            None,
+            Some(json!({ "state": "running" })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{r_ap}"),
+            None,
+            Some(json!({
+                "state": "waiting_external",
+                "outcome": { "status": "deferred", "reason": "checks still pending", "poll_count": 1 }
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+    t.ok(
+        "PATCH",
+        "/v1/boards/obs",
+        None,
+        Some(json!({ "autopilot": false })),
+    )
+    .await;
+    t.sweep_runs();
+    let r_ap_after = t.ok("GET", &format!("/v1/runs/{r_ap}"), None, None).await;
+    assert_eq!(
+        r_ap_after["state"], "cancelled",
+        "disabling autopilot must cancel parked waiting_external merge run: {r_ap_after}"
+    );
+    assert_eq!(t.done(WORKER, &t_ap, check(0)).await.0.as_u16(), 200);
+    assert_eq!(t.done(WORKER, &t_rank, check(0)).await.0.as_u16(), 200);
+
+    // 4. Batched after-merge-deploy train reuses a parked waiting_external run AND cancels any
+    //    duplicate parked waiting merge run on another train member!
+    t.ok(
+        "PATCH",
+        "/v1/boards/obs",
+        None,
+        Some(json!({ "autopilot": true })),
+    )
+    .await;
+    let dep1 = make_reviewed_task(
+        &t,
+        "obs",
+        "Deploy train 1",
+        Some("review: pass. LGTM.\nafter merge: deploy/upgrade.sh --yes\npr: https://github.com/example/repo/pull/203"),
+    )
+    .await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "POST",
+            &format!("/v1/tasks/{dep1}/notes"),
+            Some(disp_agent),
+            Some(json!({
+                "agent": disp_agent,
+                "kind": "note",
+                "text": "note: merged; waiting for after-merge checks (pass #1):\npr: https://github.com/example/repo/pull/203\ncommit: 1111111111111111111111111111111111111111\nbase: main\nleft: deploy/upgrade.sh --yes"
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+    let (s, cd1) = claim_as(
+        &t,
+        &tok,
+        claim_merge(vec!["git:cloneable", "deploy:upgrade-conf"]),
+    )
+    .await;
+    assert_eq!(s, 200, "{cd1}");
+    assert!(
+        !cd1["claimed"].as_array().unwrap().is_empty(),
+        "expected after-merge-deploy claim: {cd1}"
+    );
+    assert!(
+        cd1["claimed"][0]["run"]["title"]
+            .as_str()
+            .unwrap()
+            .starts_with("after-merge-deploy "),
+        "expected after-merge-deploy run: {cd1}"
+    );
+    let rd1 = cd1["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{rd1}"),
+            None,
+            Some(json!({ "state": "running" })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{rd1}"),
+            None,
+            Some(json!({
+                "state": "waiting_external",
+                "outcome": {
+                    "status": "deferred",
+                    "reason": "waiting for main CI `image` job on 1111111111111111111111111111111111111111",
+                    "pr_head_sha": "1111111111111111111111111111111111111111",
+                    "poll_count": 1
+                }
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // Add a second deploy-train task dep2 and seed a second waiting_external merge run on dep2.
+    let dep2 = make_reviewed_task(
+        &t,
+        "obs",
+        "Deploy train 2",
+        Some("review: pass. LGTM.\nafter merge: deploy/upgrade.sh --yes\npr: https://github.com/example/repo/pull/204"),
+    )
+    .await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "POST",
+            &format!("/v1/tasks/{dep2}/notes"),
+            Some(disp_agent),
+            Some(json!({
+                "agent": disp_agent,
+                "kind": "note",
+                "text": "note: merged; waiting for after-merge checks (pass #1):\npr: https://github.com/example/repo/pull/204\ncommit: 2222222222222222222222222222222222222222\nbase: main\nleft: deploy/upgrade.sh --yes"
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+    let (s, rd2_body) = send_as(
+        &t,
+        &tok,
+        "POST",
+        "/v1/runs",
+        None,
+        Some(json!({
+            "task_id": dep2,
+            "kind": "merge",
+            "device": "mac-obs",
+            "runner": "deterministic",
+            "state": "running"
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{rd2_body}");
+    let rd2 = rd2_body["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{rd2}"),
+            None,
+            Some(json!({
+                "state": "waiting_external",
+                "outcome": { "status": "deferred", "reason": "waiting for main CI `image` job", "poll_count": 1 }
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // Once cooldown expires (+60s), batched deploy train re-claims rd1 covering BOTH dep1 & dep2
+    // and automatically cancels the superseded waiting merge run rd2!
+    t.advance(TimeDelta::seconds(60));
+    let (s, cd_train) = claim_as(
+        &t,
+        &tok,
+        claim_merge(vec!["git:cloneable", "deploy:upgrade-conf"]),
+    )
+    .await;
+    assert_eq!(s, 200, "{cd_train}");
+    assert_eq!(cd_train["claimed"][0]["run"]["id"], rd1);
+    let train_tasks = cd_train["claimed"][0]["tasks"].as_array().unwrap();
+    assert_eq!(train_tasks.len(), 2, "{cd_train}");
+    let rd2_after = t.ok("GET", &format!("/v1/runs/{rd2}"), None, None).await;
+    assert_eq!(
+        rd2_after["state"], "cancelled",
+        "superseded waiting deploy run must be cancelled when coalesced into train: {rd2_after}"
+    );
+}
+
+#[tokio::test]
+async fn soft_concurrency_throttle_caps_workers_at_80_percent_records_hold_and_releases() {
+    let t = T::new();
+    let tok = create_device(&t, "mac-throttle").await;
+    let (hs, hv) = send_as(
+        &t,
+        &tok,
+        "PUT",
+        "/v1/devices/mac-throttle/heartbeat",
+        None,
+        Some(json!({
+            "os": "macos",
+            "arch": "aarch64",
+            "capacity": { "cpu_cores": 8, "mem_gb": 16, "weight_units": 8 },
+            "free_units": 8,
+            "runners": ["acp", "t3", "deterministic"],
+            "repos": [REPO]
+        })),
+    )
+    .await;
+    assert_eq!(hs, 200, "{hv}");
+    // Two active autopilot boards sharing the same antigravity/default quota bucket,
+    // each with parallel_tasks = 2.
+    for slug in ["alpha", "beta"] {
+        t.board(slug, &[REPO]).await;
+        let (s, v) = t
+            .as_user(
+                "PATCH",
+                &format!("/v1/boards/{slug}"),
+                Some(json!({ "autopilot": true, "parallel_tasks": 2, "usage_stop_at": 99 })),
+            )
+            .await;
+        assert!(s.is_success(), "{v}");
+    }
+    t.register("t3:seed", Some(REPO), None).await;
+    let a1 = t.task("t3:seed", "alpha", "Alpha work 1").await;
+    let a2 = t.task("t3:seed", "alpha", "Alpha work 2").await;
+    let b1 = t.task("t3:seed", "beta", "Beta work 1").await;
+
+    // Configure antigravity/default weekly reserve = 5.0% with reset 5 days ahead:
+    // anchor = 20.0%, line = 20 + (95 - 20) / 5 = 35.0% (daily share = 15.0%).
+    // 80% of daily share = 20.0 + 0.80 * 15.0 = 32.0% (well before line - 2 = 33.0%).
+    t.ok(
+        "PUT",
+        "/v1/usage/antigravity/default/reserve",
+        Some("t3:seed"),
+        Some(json!({ "reserve": 5.0 })),
+    )
+    .await;
+    let reset_at =
+        (super::start() + TimeDelta::days(5)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let report = |pct: f64, now_offset_min: i64| {
+        let read_at = (super::start() + TimeDelta::minutes(now_offset_min))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        json!({
+            "seven_day": { "percent": pct, "resets_at": reset_at },
+            "read_at": read_at,
+        })
+    };
+    let claim_req = |max_claims: u32| {
+        json!({
+            "device": "mac-throttle",
+            "free_units": 8,
+            "runners": ["acp", "t3", "deterministic"],
+            "repos": [REPO],
+            "supported_kinds": ["worker", "review", "merge"],
+            "quota_bucket": { "provider": "antigravity", "account": "default" },
+            "max_claims": max_claims,
+        })
+    };
+
+    // Initial anchor at 20.0% (0% of daily share).
+    t.ok(
+        "PUT",
+        "/v1/usage/antigravity/default",
+        None,
+        Some(report(20.0, 0)),
+    )
+    .await;
+
+    // Jump to 32.2% (>= 32.0% = 80% of daily share, still below line 35.0%).
+    t.advance(TimeDelta::minutes(5));
+    t.ok(
+        "PUT",
+        "/v1/usage/antigravity/default",
+        None,
+        Some(report(32.2, 5)),
+    )
+    .await;
+
+    // An off-autopilot board with an interactive doing task must NOT starve throttled autopilot
+    // boards down to 0 workers.
+    t.board("manual", &[REPO]).await;
+    let m1 = t.task("t3:seed", "manual", "Manual interactive work").await;
+    assert_eq!(t.claim("t3:seed", &m1).await.0, 200);
+
+    // Request max_claims=3: soft concurrency throttle MUST admit 1 autopilot worker across all
+    // boards sharing the bucket AND record Trail Rule `quota` holds for the throttled round-1
+    // workers even on this very first burst!
+    let (s, r1) = claim_as(&t, &tok, claim_req(3)).await;
+    assert_eq!(s, 200, "{r1}");
+    let claimed1 = r1["claimed"].as_array().unwrap();
+    assert_eq!(
+        claimed1.len(),
+        1,
+        "soft throttle at >=80% daily share must cap concurrent autopilot workers to 1: {r1}"
+    );
+    let burst_holds = r1["holds_summary"].as_array().unwrap();
+    assert!(
+        burst_holds.iter().any(|h| h["reason"] == "quota"),
+        "multi-claim burst from 0 workers must surface round-1 soft throttle quota hold: {r1}"
+    );
+    let burst_persisted = t.count(
+        "SELECT COUNT(*) FROM scheduler_holds \
+         WHERE reason = 'quota' AND detail LIKE '%daily pace soft throttle%'",
+    );
+    assert!(
+        burst_persisted >= 1,
+        "multi-claim burst from 0 workers must persist Trail Rule hold in scheduler_holds"
+    );
+    let first_run_id = claimed1[0]["run"]["id"].as_str().unwrap().to_owned();
+
+    // A follow-up claim while that 1 worker is active must admit 0 workers (neither on alpha
+    // nor on beta) and record a Trail Rule `scheduler_holds` row with reason='quota'.
+    let (s, r2) = claim_as(&t, &tok, claim_req(2)).await;
+    assert_eq!(s, 200, "{r2}");
+    assert_eq!(
+        r2["claimed"].as_array().unwrap().len(),
+        0,
+        "second worker across boards must be held while throttled: {r2}"
+    );
+    let holds = r2["holds_summary"].as_array().unwrap();
+    let quota_hold = holds
+        .iter()
+        .find(|h| h["reason"] == "quota")
+        .unwrap_or_else(|| panic!("expected quota hold summary: {r2}"));
+    let detail = quota_hold["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("daily pace soft throttle") && detail.contains("throttle_at=32.0%"),
+        "Trail Rule detail must name soft throttle rule and numbers: {detail}"
+    );
+    let persisted_holds = t.count(
+        "SELECT COUNT(*) FROM scheduler_holds \
+         WHERE reason = 'quota' AND detail LIKE '%daily pace soft throttle%'",
+    );
+    assert!(
+        persisted_holds >= 1,
+        "Trail Rule must persist soft throttle hold in scheduler_holds"
+    );
+
+    // Advance past the next pace day (24h later): fresh reading is now past next_day, so the
+    // previous day's soft throttle releases and a 2nd worker can be claimed immediately!
+    let _ = (a1, a2, b1);
+    t.advance(TimeDelta::hours(24));
+    // Re-heartbeat so device is online, and keep first_run_id live (renew its lease first? No,
+    // advance by 24h expires lease unless we check below-80% release first; test both!).
+    // Mark first_run_id succeeded and report a fresh new-day reading at 32.5% (new anchor=32.5%,
+    // 0% of day 2's share): soft throttle is off and max_claims=2 claims BOTH remaining workers!
+    let _ = send_as(
+        &t,
+        &tok,
+        "PATCH",
+        &format!("/v1/runs/{first_run_id}"),
+        None,
+        Some(json!({ "state": "cancelled" })),
+    )
+    .await;
+    t.ok(
+        "PUT",
+        "/v1/usage/antigravity/default",
+        None,
+        Some(report(32.5, 24 * 60 + 5)),
+    )
+    .await;
+    let (s, r3) = claim_as(&t, &tok, claim_req(2)).await;
+    assert_eq!(s, 200, "{r3}");
+    assert_eq!(
+        r3["claimed"].as_array().unwrap().len(),
+        2,
+        "soft throttle must release on the next pace day and admit full concurrency: {r3}"
+    );
+}
+
+#[tokio::test]
+async fn expedited_bypasses_soft_daily_pace_runs_singleton_triage_fast_lanes_verdict_and_outranks_p1()
+ {
+    let t = T::with(|cfg| {
+        cfg.defaults.judge_batch_debounce_secs = 300;
+        cfg.defaults.judge_batch_min_size = 3;
+    });
+    let tok = create_device(&t, "mac-exp").await;
+    t.register(WORKER, Some(REPO), None).await;
+    t.register(REVIEWER, Some(REPO), None).await;
+    t.register(DISPATCH_MAC, Some(REPO), None).await;
+
+    // Configure active autopilot project board `alpha` (parallel_tasks=2, daily Curate enabled)
+    // and active autopilot `board-feedback`.
+    autopilot_board(&t, "alpha", &[REPO], 2).await;
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/alpha",
+            Some(json!({ "verdict_judges": true, "curate_every_secs": 86_400 })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+
+    // Seed two feedback items (creating `board-feedback`), then enable autopilot on it.
+    let fb_norm = t
+        .ok(
+            "POST",
+            "/v1/feedback",
+            Some(WORKER),
+            Some(json!({ "about": "board", "text": "Normal minor feedback item" })),
+        )
+        .await["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let fb_exp = t
+        .ok(
+            "POST",
+            "/v1/feedback",
+            Some(WORKER),
+            Some(json!({ "about": "board", "text": "Urgent broken hook feedback item" })),
+        )
+        .await["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/board-feedback",
+            Some(json!({ "autopilot": true, "repos": [REPO] })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+
+    // Expedite `fb_exp` as user.
+    let fb_exp_ver = t.get_task(&fb_exp).await["version"].as_i64().unwrap();
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            &format!("/v1/tasks/{fb_exp}"),
+            Some(json!({ "version": fb_exp_ver, "expedited": true })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+
+    // Put antigravity/default into SOFT daily pace hold (`pace_limit == 0`, `!hard_held`,
+    // below `usage_stop_at = 90`):
+    // reserve = 10% -> hard_line = 90%; 5 days left, anchor = 20% -> line = 20 + (90 - 20)/5 = 34%.
+    // Report 35% (>= line 34%, < hard_line 90%).
+    t.ok(
+        "PUT",
+        "/v1/usage/antigravity/default/reserve",
+        Some(WORKER),
+        Some(json!({ "reserve": 10.0 })),
+    )
+    .await;
+    let reset_at =
+        (super::start() + TimeDelta::days(5)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let report = |pct: f64, offset_min: i64| {
+        let read_at = (super::start() + TimeDelta::minutes(offset_min))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        json!({
+            "seven_day": { "percent": pct, "resets_at": reset_at },
+            "read_at": read_at,
+        })
+    };
+    t.ok(
+        "PUT",
+        "/v1/usage/antigravity/default",
+        None,
+        Some(report(20.0, 0)),
+    )
+    .await;
+    t.advance(TimeDelta::minutes(5));
+    t.ok(
+        "PUT",
+        "/v1/usage/antigravity/default",
+        None,
+        Some(report(35.0, 5)),
+    )
+    .await;
+
+    let claim_kinds = |kinds: &[&str], max_claims: u32| {
+        json!({
+            "device": "mac-exp",
+            "free_units": 8,
+            "runners": ["acp", "t3", "deterministic"],
+            "capabilities": ["git:cloneable"],
+            "repos": [REPO],
+            "supported_kinds": kinds,
+            "quota_bucket": { "provider": "antigravity", "account": "default" },
+            "max_claims": max_claims,
+        })
+    };
+
+    // 1. Triage during soft daily pace hold + active debounce:
+    //    `fb_exp` runs immediately as a SINGLETON (`tasks == [fb_exp]`), never bundled with
+    //    `fb_norm`, and `fb_norm` stays held.
+    let (s, triage_resp) = claim_as(&t, &tok, claim_kinds(&["triage"], 3)).await;
+    assert_eq!(s, 200, "{triage_resp}");
+    let claimed = triage_resp["claimed"].as_array().unwrap();
+    assert_eq!(
+        claimed.len(),
+        1,
+        "only expedited triage should run: {triage_resp}"
+    );
+    assert_eq!(claimed[0]["run"]["kind"], "triage");
+    assert_eq!(claimed[0]["tasks"], json!([fb_exp]));
+    assert_ne!(fb_norm, fb_exp);
+
+    // Cancel triage run and clear `fb_exp` so later steps are clean.
+    let triage_run_id = claimed[0]["run"]["id"].as_str().unwrap().to_owned();
+    let _ = send_as(
+        &t,
+        &tok,
+        "PATCH",
+        &format!("/v1/runs/{triage_run_id}"),
+        None,
+        Some(json!({ "state": "cancelled" })),
+    )
+    .await;
+
+    // 2. Verdict during soft daily pace hold + daily Curate enabled + active debounce:
+    //    Two p2 agent proposals on `alpha`: only the expedited one fast-lanes past daily Curate
+    //    to immediate `Verdict` without debounce and without bundling the unexpedited proposal.
+    let prop_norm = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "alpha",
+                "title": "Routine agent proposal",
+                "body": "Proposal: low-priority cleanup",
+                "priority": "p2",
+                "auto": false
+            }),
+        )
+        .await;
+    let prop_exp = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "alpha",
+                "title": "Urgent agent proposal",
+                "body": "Proposal: critical fix from expedited triage",
+                "priority": "p2",
+                "auto": false
+            }),
+        )
+        .await;
+    let prop_exp_ver = t.get_task(&prop_exp).await["version"].as_i64().unwrap();
+    assert_eq!(
+        t.as_user(
+            "PATCH",
+            &format!("/v1/tasks/{prop_exp}"),
+            Some(json!({ "version": prop_exp_ver, "expedited": true })),
+        )
+        .await
+        .0
+        .as_u16(),
+        200
+    );
+    let (s, verdict_resp) = claim_as(&t, &tok, claim_kinds(&["verdict", "curate"], 3)).await;
+    assert_eq!(s, 200, "{verdict_resp}");
+    let claimed = verdict_resp["claimed"].as_array().unwrap();
+    assert_eq!(
+        claimed.len(),
+        1,
+        "only expedited proposal verdict should bypass Curate & soft pace: {verdict_resp}"
+    );
+    assert_eq!(claimed[0]["run"]["kind"], "verdict");
+    assert_eq!(claimed[0]["tasks"], json!([prop_exp]));
+    assert!(
+        !claimed[0]["tasks"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(prop_norm))
+    );
+
+    // 3. Workers during soft daily pace hold (`parallel_tasks = 2`):
+    //    2 expedited ready tasks + 1 normal P1 ready task -> admits EXACTLY 1 expedited worker
+    //    (`board.parallel_tasks.min(1)`), while the 2nd expedited worker and normal P1 wait.
+    let w_norm_p1 = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "alpha",
+                "title": "Normal P1 task",
+                "priority": "p1",
+                "rank": 1,
+                "auto": true
+            }),
+        )
+        .await;
+    let w_exp_1 = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "alpha",
+                "title": "Expedited P2 task 1",
+                "priority": "p2",
+                "auto": true
+            }),
+        )
+        .await;
+    let w_exp_2 = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "alpha",
+                "title": "Expedited P3 task 2",
+                "priority": "p3",
+                "auto": true
+            }),
+        )
+        .await;
+    for id in [&w_exp_1, &w_exp_2] {
+        let ver = t.get_task(id).await["version"].as_i64().unwrap();
+        assert_eq!(
+            t.as_user(
+                "PATCH",
+                &format!("/v1/tasks/{id}"),
+                Some(json!({ "version": ver, "expedited": true })),
+            )
+            .await
+            .0
+            .as_u16(),
+            200
+        );
+    }
+    let (s, worker_resp) = claim_as(&t, &tok, claim_kinds(&["worker"], 3)).await;
+    assert_eq!(s, 200, "{worker_resp}");
+    let claimed = worker_resp["claimed"].as_array().unwrap();
+    assert_eq!(
+        claimed.len(),
+        1,
+        "soft daily pace bypass must cap expedited workers to 1 slot: {worker_resp}"
+    );
+    assert_eq!(claimed[0]["task_id"], w_exp_1);
+    let w1_run_id = claimed[0]["run"]["id"].as_str().unwrap().to_owned();
+
+    // 4. Review during soft daily pace hold: expedited task in review is claimed.
+    let rev_task = make_reviewed_task(&t, "alpha", "Expedited PR awaiting review", None).await;
+    let rev_ver = t.get_task(&rev_task).await["version"].as_i64().unwrap();
+    assert_eq!(
+        t.as_user(
+            "PATCH",
+            &format!("/v1/tasks/{rev_task}"),
+            Some(json!({ "version": rev_ver, "expedited": true })),
+        )
+        .await
+        .0
+        .as_u16(),
+        200
+    );
+    let (s, rev_resp) = claim_as(&t, &tok, claim_kinds(&["review"], 1)).await;
+    assert_eq!(s, 200, "{rev_resp}");
+    let claimed = rev_resp["claimed"].as_array().unwrap();
+    assert_eq!(
+        claimed.len(),
+        1,
+        "expedited review must run during soft pace: {rev_resp}"
+    );
+    assert_eq!(claimed[0]["task_id"], rev_task);
+
+    // 5. Ranking when pace is NOT holding: expedited P3 unranked outranks normal P1 rank #1.
+    let _ = send_as(
+        &t,
+        &tok,
+        "PATCH",
+        &format!("/v1/runs/{w1_run_id}"),
+        None,
+        Some(json!({ "state": "cancelled" })),
+    )
+    .await;
+    // Drop `w_exp_1` so only `w_exp_2` (P3 unranked, expedited) vs `w_norm_p1` (P1 rank #1) remain.
+    let w1_ver = t.get_task(&w_exp_1).await["version"].as_i64().unwrap();
+    assert_eq!(
+        t.as_user(
+            "PATCH",
+            &format!("/v1/tasks/{w_exp_1}"),
+            Some(json!({ "version": w1_ver, "status": "dropped", "reason": "done with check" })),
+        )
+        .await
+        .0
+        .as_u16(),
+        200
+    );
+    // Advance into the next pace day with low usage so pace is NOT holding.
+    t.advance(TimeDelta::hours(24));
+    t.ok(
+        "PUT",
+        "/v1/usage/antigravity/default",
+        None,
+        Some(report(35.0, 24 * 60 + 5)),
+    )
+    .await;
+    let (s, rank_resp) = claim_as(&t, &tok, claim_kinds(&["worker"], 1)).await;
+    assert_eq!(s, 200, "{rank_resp}");
+    let claimed = rank_resp["claimed"].as_array().unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(
+        claimed[0]["task_id"], w_exp_2,
+        "expedited P3 unranked must outrank normal P1 rank #1 ({w_norm_p1}): {rank_resp}"
+    );
+}
+
+#[tokio::test]
+async fn expedited_still_respects_all_hard_gates_and_limits() {
+    let t = T::new();
+    let tok = create_device(&t, "mac-gates").await;
+    t.register(WORKER, Some(REPO), None).await;
+    t.register(REVIEWER, Some(REPO), None).await;
+    t.register(DISPATCH_MAC, Some(REPO), None).await;
+
+    autopilot_board(&t, "alpha", &[REPO], 1).await;
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/alpha",
+            Some(json!({ "usage_stop_at": 80, "verdict_judges": true })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+
+    let exp_task = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "alpha",
+                "title": "Expedited gated task",
+                "body": "Edits crates/board-server/src/ops/dispatch.rs",
+                "priority": "p1",
+                "auto": true,
+                "conflict_keys": [{ "key": "deploy:lock", "max": 1 }]
+            }),
+        )
+        .await;
+    let ver = t.get_task(&exp_task).await["version"].as_i64().unwrap();
+    assert_eq!(
+        t.as_user(
+            "PATCH",
+            &format!("/v1/tasks/{exp_task}"),
+            Some(json!({ "version": ver, "expedited": true })),
+        )
+        .await
+        .0
+        .as_u16(),
+        200
+    );
+
+    let claim_with = |free_units: u32, kinds: &[&str]| {
+        json!({
+            "device": "mac-gates",
+            "free_units": free_units,
+            "runners": ["acp", "t3", "deterministic"],
+            "capabilities": ["git:cloneable"],
+            "repos": [REPO],
+            "supported_kinds": kinds,
+            "quota_bucket": { "provider": "antigravity", "account": "default" },
+            "max_claims": 2,
+        })
+    };
+
+    // 1. Device capacity (`free_units = 1 < cost_units = 2`): held with Capacity.
+    let (s, r) = claim_as(&t, &tok, claim_with(1, &["worker"])).await;
+    assert_eq!(s, 200, "{r}");
+    assert_eq!(r["claimed"].as_array().unwrap().len(), 0);
+    assert!(
+        r["holds_summary"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["reason"] == "capacity"),
+        "expected capacity hold: {r}"
+    );
+
+    // 2. Conflict lock (`deploy:lock` held at max 1): held with ConflictKey.
+    let blocker_run = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            Some(DISPATCH_MAC),
+            Some(json!({
+                "board": "alpha",
+                "kind": "command",
+                "device": "mac",
+                "runner": "deterministic",
+                "state": "running",
+                "conflict_keys": [{ "key": "deploy:lock", "max": 1 }]
+            })),
+        )
+        .await;
+    let blocker_run_id = blocker_run["id"].as_str().unwrap().to_owned();
+    let (s, r) = claim_as(&t, &tok, claim_with(4, &["worker"])).await;
+    assert_eq!(s, 200, "{r}");
+    assert_eq!(r["claimed"].as_array().unwrap().len(), 0);
+    assert!(
+        r["holds_summary"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["reason"] == "conflict_key"),
+        "expected conflict_key hold: {r}"
+    );
+    t.ok(
+        "PATCH",
+        &format!("/v1/runs/{blocker_run_id}"),
+        Some(DISPATCH_MAC),
+        Some(json!({ "state": "succeeded" })),
+    )
+    .await;
+
+    // 3. Active file-lease overlap: another board's doing task holds a lease overlapping
+    //    `crates/board-server/src/ops/dispatch.rs` -> held with LeaseOverlap.
+    autopilot_board(&t, "other", &[REPO], 2).await;
+    let lease_holder = t.task(WORKER, "other", "Editing dispatch").await;
+    assert_eq!(t.claim(WORKER, &lease_holder).await.0, 200);
+    t.ok(
+        "POST",
+        "/v1/leases",
+        Some(WORKER),
+        Some(json!({
+            "agent": WORKER,
+            "repo": REPO,
+            "task": lease_holder,
+            "globs": ["crates/board-server/src/ops/dispatch.rs"]
+        })),
+    )
+    .await;
+    let (s, r) = claim_as(&t, &tok, claim_with(4, &["worker"])).await;
+    assert_eq!(s, 200, "{r}");
+    assert_eq!(r["claimed"].as_array().unwrap().len(), 0);
+    assert!(
+        r["holds_summary"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["reason"] == "lease_overlap"),
+        "expected lease_overlap hold: {r}"
+    );
+    assert_eq!(t.done(WORKER, &lease_holder, check(0)).await.0, 200);
+
+    // 4. Review-backlog limit (`parallel_tasks=1` -> limit `max(3, 2) = 3`):
+    //    3 tasks in `review` on `alpha` hold even expedited workers with Capacity.
+    let mut review_ids = Vec::new();
+    for i in 0..3 {
+        let rid = t
+            .task(WORKER, "alpha", &format!("Review backlog {i}"))
+            .await;
+        assert_eq!(t.claim(WORKER, &rid).await.0, 200);
+        assert_eq!(
+            t.patch(WORKER, &rid, json!({ "status": "review" })).await.0,
+            200
+        );
+        review_ids.push(rid);
+    }
+    let (s, r) = claim_as(&t, &tok, claim_with(4, &["worker"])).await;
+    assert_eq!(s, 200, "{r}");
+    assert_eq!(r["claimed"].as_array().unwrap().len(), 0);
+    assert!(
+        r["holds_summary"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["reason"] == "capacity"),
+        "expected review-backlog capacity hold: {r}"
+    );
+    for rid in &review_ids {
+        assert_eq!(t.done(WORKER, rid, check(0)).await.0, 200);
+    }
+
+    // 5. `usage_stop_at` (80%): 5h usage at 85% holds expedited worker with Quota.
+    let reset_5h =
+        (super::start() + TimeDelta::hours(4)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let reset_7d =
+        (super::start() + TimeDelta::days(5)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let read_at = super::start().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    t.ok(
+        "PUT",
+        "/v1/usage/antigravity/default",
+        None,
+        Some(json!({
+            "five_hour": { "percent": 85.0, "resets_at": reset_5h },
+            "seven_day": { "percent": 20.0, "resets_at": reset_7d },
+            "read_at": read_at,
+        })),
+    )
+    .await;
+    let (s, r) = claim_as(&t, &tok, claim_with(4, &["worker"])).await;
+    assert_eq!(s, 200, "{r}");
+    assert_eq!(r["claimed"].as_array().unwrap().len(), 0);
+    assert!(
+        r["holds_summary"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["reason"] == "quota"),
+        "usage_stop_at must hold expedited worker: {r}"
+    );
+
+    // 6. Weekly hard reserve (`hard_line_reached`: reserve = 25% -> hard line = 75%, below
+    //    usage_stop_at = 80%): 7d usage at 76% holds BOTH expedited worker AND expedited review!
+    let rev_exp = make_reviewed_task(&t, "alpha", "Expedited review at hard reserve", None).await;
+    let rev_ver = t.get_task(&rev_exp).await["version"].as_i64().unwrap();
+    assert_eq!(
+        t.as_user(
+            "PATCH",
+            &format!("/v1/tasks/{rev_exp}"),
+            Some(json!({ "version": rev_ver, "expedited": true })),
+        )
+        .await
+        .0
+        .as_u16(),
+        200
+    );
+    t.ok(
+        "PUT",
+        "/v1/usage/antigravity/default/reserve",
+        Some(WORKER),
+        Some(json!({ "reserve": 25.0 })),
+    )
+    .await;
+    t.advance(TimeDelta::minutes(5));
+    let read_at2 =
+        (super::start() + TimeDelta::minutes(5)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    t.ok(
+        "PUT",
+        "/v1/usage/antigravity/default",
+        None,
+        Some(json!({
+            "five_hour": { "percent": 10.0, "resets_at": reset_5h },
+            "seven_day": { "percent": 76.0, "resets_at": reset_7d },
+            "read_at": read_at2,
+        })),
+    )
+    .await;
+    let (s, r) = claim_as(&t, &tok, claim_with(4, &["worker", "review"])).await;
+    assert_eq!(s, 200, "{r}");
+    assert_eq!(
+        r["claimed"].as_array().unwrap().len(),
+        0,
+        "weekly hard reserve must hold expedited worker and review: {r}"
+    );
+    assert!(
+        r["holds_summary"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["reason"] == "quota"),
+        "expected hard-reserve quota hold: {r}"
+    );
+    assert_eq!(t.done(WORKER, &rev_exp, check(0)).await.0, 200);
+
+    // 7. `paused` board and `autopilot = false` board:
+    //    Lower reserve so quota is clear, then verify paused and off-autopilot boards do NOT
+    //    dispatch expedited tasks while preserving `expedited == true`.
+    let (s, v) = t
+        .as_user(
+            "PUT",
+            "/v1/usage/antigravity/default/reserve",
+            Some(json!({ "reserve": null })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+
+    // Pause `alpha` -> 0 claimed, `expedited` preserved.
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/alpha",
+            Some(json!({ "status": "paused" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    let (s, r) = claim_as(&t, &tok, claim_with(4, &["worker"])).await;
+    assert_eq!(s, 200, "{r}");
+    assert_eq!(r["claimed"].as_array().unwrap().len(), 0);
+    assert_eq!(t.get_task(&exp_task).await["expedited"], true);
+
+    // Resume `alpha` with `autopilot = false` -> 0 claimed, `expedited` preserved.
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/alpha",
+            Some(json!({ "status": "active", "autopilot": false })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    let (s, r) = claim_as(&t, &tok, claim_with(4, &["worker"])).await;
+    assert_eq!(s, 200, "{r}");
+    assert_eq!(r["claimed"].as_array().unwrap().len(), 0);
+    assert_eq!(t.get_task(&exp_task).await["expedited"], true);
+
+    // Also verify expedited proposal on `autopilot = false` board stays held during soft daily pace.
+    let manual_prop = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "alpha",
+                "title": "Off-autopilot expedited proposal",
+                "body": "Proposal: should not bypass soft pace when autopilot is off",
+                "priority": "p2",
+                "auto": false
+            }),
+        )
+        .await;
+    let mp_ver = t.get_task(&manual_prop).await["version"].as_i64().unwrap();
+    assert_eq!(
+        t.as_user(
+            "PATCH",
+            &format!("/v1/tasks/{manual_prop}"),
+            Some(json!({ "version": mp_ver, "expedited": true })),
+        )
+        .await
+        .0
+        .as_u16(),
+        200
+    );
+    t.ok(
+        "PUT",
+        "/v1/usage/antigravity/default/reserve",
+        Some(WORKER),
+        Some(json!({ "reserve": 10.0 })),
+    )
+    .await;
+    t.advance(TimeDelta::minutes(5));
+    let read_at3 = (super::start() + TimeDelta::minutes(10))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    t.ok(
+        "PUT",
+        "/v1/usage/antigravity/default",
+        None,
+        Some(json!({
+            "five_hour": { "percent": 10.0, "resets_at": reset_5h },
+            "seven_day": { "percent": 76.0, "resets_at": reset_7d },
+            "read_at": read_at3,
+        })),
+    )
+    .await;
+    let (s, r) = claim_as(&t, &tok, claim_with(4, &["verdict"])).await;
+    assert_eq!(s, 200, "{r}");
+    assert_eq!(
+        r["claimed"].as_array().unwrap().len(),
+        0,
+        "off-autopilot board proposal must not bypass soft daily pace: {r}"
+    );
+    assert_eq!(t.get_task(&manual_prop).await["expedited"], true);
+}

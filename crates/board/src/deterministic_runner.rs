@@ -12,9 +12,9 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use board_proto::{
-    AgentId, AgentSource, AgentState, Board, DoneTask, ErrorCode, EvidenceKind, HousekeepingAction,
-    NewEvidence, Note, NoteKind, Run, RunFilter, RunKind, RunOrigin, RunState, Task, TaskDetail,
-    TaskId, TaskStatus, Timestamp, UpdateTask,
+    AgentId, AgentSource, AgentState, Board, DoneTask, EVIDENCE_VALUE_CHARS_MAX, ErrorCode,
+    EvidenceKind, HousekeepingAction, NewEvidence, Note, NoteKind, Run, RunFilter, RunKind,
+    RunOrigin, RunState, Task, TaskDetail, TaskId, TaskStatus, Timestamp, UpdateTask,
 };
 use futures_util::future::{BoxFuture, join_all, try_join_all};
 use serde_json::{Value, json};
@@ -43,6 +43,16 @@ const UNCLEAR_PR_NOTE_PREFIX: &str = "finding: merge skipped (unclear pr:";
 /// `board-server/src/ops/runs.rs::DET_AFTER_MERGE_FALLBACK_PREFIX`).
 pub const DET_AFTER_MERGE_FALLBACK_PREFIX: &str =
     "finding: deterministic after-merge deploy failed";
+
+/// Trail Rule `note` prefix posted when deterministic `deploy/upgrade.sh --yes --skip-unreachable`
+/// upgrades the server and reachable devices while leaving out unreachable SSH device(s)
+/// (exit 3), recording the timestamp, actor, skipped host(s), and catch-up command.
+pub const DET_AFTER_MERGE_SKIPPED_PREFIX: &str =
+    "note: deterministic after-merge deploy skipped unreachable device(s)";
+
+/// Line prefix printed by `deploy/upgrade.sh --skip-unreachable` on stdout when one or more
+/// non-server devices could not be reached over SSH (exit 3).
+const SKIPPED_SUMMARY_PREFIX: &str = "left out because ssh could not connect:";
 
 /// Maximum wall-clock timeout for a deterministic `deploy/upgrade.sh --yes <sha>` execution.
 const DEPLOY_UPGRADE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -84,14 +94,192 @@ pub trait UpgradeDeployer: Send + Sync {
     ) -> BoxFuture<'a, Result<UpgradeRunOutput>>;
 }
 
-/// Production [`UpgradeDeployer`] invoking `<project>/deploy/upgrade.sh --yes --no-restart-local <sha>`.
+/// Production [`UpgradeDeployer`] invoking
+/// `<project>/deploy/upgrade.sh --yes --skip-unreachable --no-restart-local --at-least <sha>`.
+///
+/// Passing `--skip-unreachable` lets `upgrade.sh` upgrade the server and reachable devices
+/// when a secondary device is asleep/offline over SSH (exiting 3 with the skipped host list
+/// and catch-up command, while server or non-SSH device failures still exit 1).
 ///
 /// Passing `--no-restart-local` prevents `upgrade.sh` from killing the calling `board watch`
 /// daemon mid-run before `DeterministicRunner` finishes `task_done` and marks the run
 /// `succeeded`. The daemon triggers a detached graceful self-restart afterwards when the
-/// installed binary commit actually changed.
+/// installed binary commit actually changed. Passing `--at-least` lets `upgrade.sh` succeed
+/// without downgrading when every configured host already runs a `main` descendant of `<sha>`.
 #[derive(Debug, Clone, Default)]
 pub struct RealUpgradeDeployer;
+
+fn tail_chars(text: &str, max_chars: usize) -> String {
+    text.chars()
+        .rev()
+        .take(max_chars)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect()
+}
+
+/// Parsed summary of a `deploy/upgrade.sh --yes --skip-unreachable <sha>` exit-3 run where
+/// the server and reachable devices upgraded while one or more non-server devices could not
+/// be reached over SSH.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SkippedUpgradeInfo {
+    skipped_hosts: Vec<String>,
+    catch_up_command: String,
+}
+
+fn push_unique_host(hosts: &mut Vec<String>, candidate: &str) {
+    let host = candidate.trim().trim_end_matches('.');
+    if !host.is_empty() && !hosts.iter().any(|h| h == host) {
+        hosts.push(host.to_owned());
+    }
+}
+
+fn parse_skipped_upgrade_output(output: &str, sha: &str) -> SkippedUpgradeInfo {
+    let mut skipped_hosts = Vec::new();
+    let mut catch_up_command = String::new();
+
+    if let Some(line) = output
+        .lines()
+        .rev()
+        .find(|line| line.trim_start().starts_with(SKIPPED_SUMMARY_PREFIX))
+    {
+        let rest = line
+            .trim_start()
+            .strip_prefix(SKIPPED_SUMMARY_PREFIX)
+            .unwrap_or("")
+            .trim();
+        let hosts_part = if let Some((hosts, cmd)) = rest.split_once(". Once they answer, run:") {
+            let cmd = cmd.trim();
+            if !cmd.is_empty() {
+                catch_up_command = cmd.to_owned();
+            }
+            hosts
+        } else {
+            rest.trim_end_matches('.')
+        };
+        for host in hosts_part.split_ascii_whitespace() {
+            push_unique_host(&mut skipped_hosts, host);
+        }
+    }
+
+    if skipped_hosts.is_empty() {
+        for line in output.lines() {
+            let trimmed = line.trim();
+            if let Some(prefix) = trimmed.strip_suffix(": left out (ssh could not connect)") {
+                let host = prefix.strip_prefix("device ").unwrap_or(prefix).trim();
+                push_unique_host(&mut skipped_hosts, host);
+            } else if let Some(rest) = trimmed.strip_prefix("upgrade: ssh could not connect to ")
+                && let Some(host) = rest.split_ascii_whitespace().next()
+            {
+                push_unique_host(&mut skipped_hosts, host);
+            }
+        }
+    }
+
+    if catch_up_command.is_empty() {
+        catch_up_command = format!("deploy/upgrade.sh --yes {sha}");
+    }
+
+    SkippedUpgradeInfo {
+        skipped_hosts,
+        catch_up_command,
+    }
+}
+
+fn format_skipped_hosts(hosts: &[String]) -> String {
+    if hosts.is_empty() {
+        "unknown (see deploy output)".to_owned()
+    } else {
+        hosts.join(", ")
+    }
+}
+
+fn format_skipped_deploy_trail_note(
+    now: Timestamp,
+    agent: &AgentId,
+    sha: &str,
+    train_ids: Option<&[String]>,
+    info: &SkippedUpgradeInfo,
+) -> String {
+    let hosts = format_skipped_hosts(&info.skipped_hosts);
+    let scope = match train_ids {
+        Some(ids) => format!("train [{}] at {sha}", ids.join(", ")),
+        None => format!("commit {sha}"),
+    };
+    clip_note(format!(
+        "{DET_AFTER_MERGE_SKIPPED_PREFIX} ({hosts}) at {} by {agent} for {scope}: \
+         server and reachable devices upgraded (deploy/upgrade.sh --yes --skip-unreachable {sha} \
+         exited 3; {} skipped host(s)). Catch-up once awake: {}",
+        now.to_rfc3339(),
+        info.skipped_hosts.len(),
+        info.catch_up_command,
+    ))
+}
+
+impl RealUpgradeDeployer {
+    async fn run_script(
+        script: &Path,
+        project: &Path,
+        args: &[&str],
+    ) -> Result<(i32, String, String)> {
+        let joined = args.join(" ");
+        let child = tokio::process::Command::new(script)
+            .args(args)
+            .current_dir(project)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .with_context(|| format!("spawning {} {joined}", script.display()))?;
+        let Ok(out) = tokio::time::timeout(DEPLOY_UPGRADE_TIMEOUT, child.wait_with_output()).await
+        else {
+            bail!(
+                "deploy/upgrade.sh {joined} timed out after {}s",
+                DEPLOY_UPGRADE_TIMEOUT.as_secs()
+            );
+        };
+        let out = out.context("waiting for deploy/upgrade.sh")?;
+        let exit_code = out.status.code().unwrap_or(-1);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let combined = format!("{stdout}\n{stderr}");
+        let output_tail = if exit_code == 3 {
+            // On exit 3 (`--skip-unreachable`), `deploy/upgrade.sh` prints the `done:`
+            // summary and `left out because ssh could not connect: ...` line to stdout
+            // while `cargo install` can emit large progress logs to stderr. Preserve the
+            // stdout summary so skipped hosts and the catch-up command are never truncated
+            // by stderr noise.
+            let trimmed = stdout.trim();
+            if trimmed.is_empty() {
+                tail_chars(stderr.trim(), 600)
+            } else if let Some(summary_line) = trimmed
+                .lines()
+                .rev()
+                .find(|line| line.trim_start().starts_with(SKIPPED_SUMMARY_PREFIX))
+                && summary_line.chars().count() > 600
+            {
+                summary_line.trim().to_owned()
+            } else {
+                tail_chars(trimmed, 600)
+            }
+        } else if exit_code == 0
+            && let Some(satisfied_line) = stdout
+                .lines()
+                .rev()
+                .map(str::trim)
+                .find(|line| line.starts_with(UPGRADE_ALREADY_SATISFIED_PREFIX))
+        {
+            // Preserve stdout's `already satisfied (--at-least): ...` line even when stderr
+            // contains SSH banners or warnings.
+            satisfied_line.to_owned()
+        } else {
+            tail_chars(combined.trim(), 400)
+        };
+        Ok((exit_code, combined, output_tail))
+    }
+}
 
 impl UpgradeDeployer for RealUpgradeDeployer {
     fn run_upgrade<'a>(
@@ -104,52 +292,205 @@ impl UpgradeDeployer for RealUpgradeDeployer {
             if !script.is_file() {
                 bail!("deploy script {} not found", script.display());
             }
-            let child = tokio::process::Command::new(&script)
-                .arg("--yes")
-                .arg("--no-restart-local")
-                .arg(sha)
-                .current_dir(project)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()
-                .with_context(|| {
-                    format!(
-                        "spawning {} --yes --no-restart-local {sha}",
-                        script.display()
-                    )
-                })?;
-            let Ok(out) =
-                tokio::time::timeout(DEPLOY_UPGRADE_TIMEOUT, child.wait_with_output()).await
-            else {
-                bail!(
-                    "deploy/upgrade.sh --yes --no-restart-local {sha} timed out after {}s",
-                    DEPLOY_UPGRADE_TIMEOUT.as_secs()
-                );
-            };
-            let out = out.context("waiting for deploy/upgrade.sh")?;
-            let exit_code = out.status.code().unwrap_or(-1);
-            let combined = format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            let trimmed = combined.trim();
-            let tail: String = trimmed
-                .chars()
-                .rev()
-                .take(400)
-                .collect::<String>()
-                .chars()
-                .rev()
-                .collect();
+            let (mut exit_code, combined, mut output_tail) = Self::run_script(
+                &script,
+                project,
+                &[
+                    "--yes",
+                    "--skip-unreachable",
+                    "--no-restart-local",
+                    "--at-least",
+                    sha,
+                ],
+            )
+            .await?;
+            // Backward compatibility: if the local checkout's `deploy/upgrade.sh` predates
+            // `--at-least`, retry once without it so normal upgrades still succeed.
+            if exit_code != 0 && combined.contains("unknown option --at-least") {
+                let (fallback_code, _, fallback_tail) = Self::run_script(
+                    &script,
+                    project,
+                    &["--yes", "--skip-unreachable", "--no-restart-local", sha],
+                )
+                .await?;
+                exit_code = fallback_code;
+                output_tail = fallback_tail;
+            }
             Ok(UpgradeRunOutput {
                 exit_code,
-                output_tail: tail,
+                output_tail,
             })
         })
     }
+}
+
+/// Output prefix emitted by `deploy/upgrade.sh --at-least` when every configured host already
+/// runs the target commit or a newer `main` descendant (with at least one host strictly ahead).
+const UPGRADE_ALREADY_SATISFIED_PREFIX: &str = "already satisfied (--at-least):";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AlreadySatisfiedDeploy {
+    /// Full 40-character commit SHA when every configured host runs the same `main` descendant.
+    deployed_sha: Option<String>,
+    /// Per-host revision summary (`server=<sha12> ...`) when hosts run distinct `main` commits.
+    hosts_summary: Option<String>,
+    /// Verbatim summary line from `deploy/upgrade.sh --at-least`.
+    detail: String,
+}
+
+fn parse_already_satisfied_deploy(output_tail: &str) -> Option<AlreadySatisfiedDeploy> {
+    let line = output_tail
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| l.starts_with(UPGRADE_ALREADY_SATISFIED_PREFIX))?;
+    let rest = line[UPGRADE_ALREADY_SATISFIED_PREFIX.len()..].trim();
+    let deployed_sha = rest
+        .strip_prefix("every host runs ")
+        .and_then(|s| s.split_ascii_whitespace().next())
+        .filter(|tok| is_full_hex_sha(tok))
+        .map(str::to_owned);
+    let hosts_summary = if deployed_sha.is_none() {
+        rest.split_once("git merge-base --is-ancestor; ")
+            .and_then(|(_, after)| after.strip_suffix(')').or(Some(after)))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    Some(AlreadySatisfiedDeploy {
+        deployed_sha,
+        hosts_summary,
+        detail: line.to_owned(),
+    })
+}
+
+fn clip_evidence_value(value: String) -> String {
+    if value.chars().count() <= EVIDENCE_VALUE_CHARS_MAX {
+        return value;
+    }
+    let mut clipped: String = value
+        .chars()
+        .take(EVIDENCE_VALUE_CHARS_MAX.saturating_sub(1))
+        .collect();
+    clipped.push('…');
+    clipped
+}
+
+/// Builds the check evidence entries and trailing `review: pass.` decision note for a
+/// successful `deploy/upgrade.sh` invocation (exit 0 or exit 3 with `--skip-unreachable`),
+/// distinguishing normal upgrades, skipped-unreachable deploys, and the `--at-least`
+/// already-newer-descendant path.
+#[allow(clippy::too_many_arguments)]
+fn build_upgrade_success_records(
+    target_sha: &str,
+    task_sha: &str,
+    pr_url: Option<&str>,
+    train_len: Option<usize>,
+    check_cmd: &str,
+    exit_code: i32,
+    skipped: Option<&SkippedUpgradeInfo>,
+    output_tail: &str,
+) -> (Vec<NewEvidence>, String) {
+    let pr_line = match pr_url {
+        Some(url) => format!("pr: {url}"),
+        None => "pr: none".to_owned(),
+    };
+    if exit_code == 0
+        && let Some(satisfied) = parse_already_satisfied_deploy(output_tail)
+    {
+        let upgrade_cmd = format!("deploy/upgrade.sh --yes --at-least {target_sha}");
+        let (ancestry_cmd, deployed_desc) = if let Some(ref deployed) = satisfied.deployed_sha {
+            (
+                format!("git merge-base --is-ancestor {target_sha} {deployed}"),
+                deployed.clone(),
+            )
+        } else if let Some(ref hosts) = satisfied.hosts_summary {
+            (
+                clip_evidence_value(format!(
+                    "git merge-base --is-ancestor {target_sha} (hosts on main: {hosts})"
+                )),
+                hosts.clone(),
+            )
+        } else {
+            (
+                clip_evidence_value(format!(
+                    "git merge-base --is-ancestor {target_sha} ({})",
+                    satisfied.detail
+                )),
+                satisfied.detail.clone(),
+            )
+        };
+        let checks = vec![
+            NewEvidence {
+                kind: EvidenceKind::Check,
+                value: upgrade_cmd.clone(),
+                exit_code: Some(0),
+            },
+            NewEvidence {
+                kind: EvidenceKind::Check,
+                value: ancestry_cmd.clone(),
+                exit_code: Some(0),
+            },
+        ];
+        let header = match train_len {
+            Some(covered_len) => format!(
+                "review: pass. {covered_len}-task deploy train at {target_sha} (commit {task_sha}) is already deployed via newer main build ({deployed_desc})."
+            ),
+            None => format!(
+                "review: pass. Merged commit {target_sha} is already deployed via newer main build ({deployed_desc})."
+            ),
+        };
+        let pass_text = clip_note(format!(
+            "{header}\n\
+             check: {upgrade_cmd} => 0\n\
+             check: {ancestry_cmd} => 0\n\
+             {pr_line}"
+        ));
+        return (checks, pass_text);
+    }
+
+    let checks = vec![NewEvidence {
+        kind: EvidenceKind::Check,
+        value: check_cmd.to_owned(),
+        exit_code: Some(exit_code),
+    }];
+    let pass_text = match (train_len, skipped) {
+        (Some(covered_len), Some(info)) => {
+            let hosts = format_skipped_hosts(&info.skipped_hosts);
+            clip_note(format!(
+                "review: pass. Deployed in {covered_len}-task deploy train at {target_sha} \
+                 (commit {task_sha}) to server and reachable devices \
+                 (skipped unreachable SSH device(s): {hosts}; catch-up: {}).\n\
+                 check: {check_cmd} => 3\n\
+                 {pr_line}",
+                info.catch_up_command
+            ))
+        }
+        (Some(covered_len), None) => clip_note(format!(
+            "review: pass. Deployed in {covered_len}-task deploy train at {target_sha} (commit {task_sha}).\n\
+             check: {check_cmd} => 0\n\
+             {pr_line}"
+        )),
+        (None, Some(info)) => {
+            let hosts = format_skipped_hosts(&info.skipped_hosts);
+            clip_note(format!(
+                "review: pass. Deployed merged commit {target_sha} to server and reachable devices \
+                 via deterministic after-merge runner (skipped unreachable SSH device(s): {hosts}; \
+                 catch-up: {}).\n\
+                 check: {check_cmd} => 3\n\
+                 {pr_line}",
+                info.catch_up_command
+            ))
+        }
+        (None, None) => clip_note(format!(
+            "review: pass. Deployed merged commit {target_sha} via deterministic after-merge runner.\n\
+             check: {check_cmd} => 0\n\
+             {pr_line}"
+        )),
+    };
+    (checks, pass_text)
 }
 
 fn is_full_hex_sha(sha: &str) -> bool {
@@ -215,6 +556,11 @@ pub enum MergeOutcome {
     MergedAndDone {
         pr_url: Option<String>,
         merge_commit: Option<String>,
+        /// Non-server devices skipped over SSH during deterministic `--skip-unreachable`
+        /// deploy (exit 3), if any.
+        skipped_hosts: Vec<String>,
+        /// Catch-up command to run once skipped host(s) wake up, if any.
+        catch_up_command: Option<String>,
     },
     /// PR was merged (or `pr: none` / already merged), but the standing pass named
     /// `after merge:` acceptance checks; a Trail Rule handoff note was written so an
@@ -229,9 +575,13 @@ pub enum MergeOutcome {
     /// moved to `blocked`.
     BlockedForReview { ask_id: i64, reason: String },
     /// PR is still waiting (checks pending, checks failed with finding noted, branch just
-    /// updated, or worker still running). The run ends cleanly so the server immediately
-    /// releases `repo:<repo>:merge` and re-offers on a future tick.
-    Deferred { reason: String },
+    /// updated, or worker still running). The run parks in `waiting_external` (releasing
+    /// merge/deploy conflict locks immediately) and is re-claimed in place on a future tick
+    /// instead of inserting a fresh `runs` row on every poll.
+    Deferred {
+        reason: String,
+        pr_head_sha: Option<String>,
+    },
     /// Task is no longer in `review` or no longer has a standing pass.
     Noop { reason: String },
     /// Pass note names an ambiguous or foreign PR URL that cannot be merged automatically.
@@ -241,10 +591,34 @@ pub enum MergeOutcome {
     FallbackToAfterMergeJudge { reason: String },
 }
 
+/// Reason returned when the task is already merged and handed off to an LLM after-merge
+/// review judge (so the merge run itself should complete as `succeeded`, not wait in
+/// `waiting_external`).
+const WAITING_FOR_AFTER_MERGE_JUDGE_REASON: &str =
+    "already merged; waiting for after-merge review judge";
+
 impl MergeOutcome {
     /// Whether this pass deferred waiting on GitHub checks or a running worker.
     pub fn is_deferred(&self) -> bool {
         matches!(self, Self::Deferred { .. })
+    }
+
+    /// Whether this deferred pass should park the existing `Merge` run in
+    /// `waiting_external` for coalesced in-place re-polling (rather than closing the run
+    /// as `succeeded`).
+    pub fn should_wait_external(&self) -> bool {
+        matches!(
+            self,
+            Self::Deferred { reason, .. } if reason != WAITING_FOR_AFTER_MERGE_JUDGE_REASON
+        )
+    }
+
+    /// Reason text when [`Self::Deferred`].
+    pub fn deferred_reason(&self) -> Option<&str> {
+        match self {
+            Self::Deferred { reason, .. } => Some(reason.as_str()),
+            _ => None,
+        }
     }
 
     /// Structured JSON outcome recorded on `PATCH /v1/runs/{id}`.
@@ -253,11 +627,22 @@ impl MergeOutcome {
             Self::MergedAndDone {
                 pr_url,
                 merge_commit,
-            } => json!({
-                "status": "merged_and_done",
-                "pr_url": pr_url,
-                "merge_commit": merge_commit,
-            }),
+                skipped_hosts,
+                catch_up_command,
+            } => {
+                let mut obj = json!({
+                    "status": "merged_and_done",
+                    "pr_url": pr_url,
+                    "merge_commit": merge_commit,
+                });
+                if !skipped_hosts.is_empty() {
+                    obj["skipped_hosts"] = json!(skipped_hosts);
+                }
+                if let Some(cmd) = catch_up_command {
+                    obj["catch_up_command"] = json!(cmd);
+                }
+                obj
+            }
             Self::AwaitingAfterMerge {
                 pr_url,
                 merge_commit,
@@ -275,10 +660,19 @@ impl MergeOutcome {
                 "ask_id": ask_id,
                 "reason": reason,
             }),
-            Self::Deferred { reason } => json!({
-                "status": "deferred",
-                "reason": reason,
-            }),
+            Self::Deferred {
+                reason,
+                pr_head_sha,
+            } => {
+                let mut obj = json!({
+                    "status": "deferred",
+                    "reason": reason,
+                });
+                if let Some(sha) = pr_head_sha {
+                    obj["pr_head_sha"] = json!(sha);
+                }
+                obj
+            }
             Self::Noop { reason } => json!({
                 "status": "noop",
                 "reason": reason,
@@ -292,6 +686,59 @@ impl MergeOutcome {
                 "reason": reason,
             }),
         }
+    }
+
+    /// Structured JSON outcome enriched with coalesced poll metadata (`poll_count`,
+    /// `first_deferred_at`, `last_polled_at`, and `prev_pr_head_sha` when a new commit
+    /// arrived on the PR) derived from the run's previous outcome JSON.
+    ///
+    /// When `pr_head_sha` changes compared to the previous deferred poll, `poll_count`
+    /// resets to `1` so server-side backoff drops back to the initial fast interval (60s)
+    /// for the newly pushed commit.
+    pub fn to_outcome_json_with_poll(&self, prev_outcome: Option<&Value>, now: Timestamp) -> Value {
+        let mut out = self.to_outcome_json();
+        let prev_poll_count = prev_outcome
+            .and_then(|v| v.get("poll_count"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let prev_sha = prev_outcome
+            .and_then(|v| v.get("pr_head_sha"))
+            .and_then(Value::as_str);
+        let prev_first = prev_outcome
+            .and_then(|v| v.get("first_deferred_at"))
+            .and_then(Value::as_str);
+
+        if let Self::Deferred { pr_head_sha, .. } = self {
+            let sha_changed = match (prev_sha, pr_head_sha.as_deref()) {
+                (Some(old), Some(new)) => old != new,
+                _ => false,
+            };
+            let poll_count = if sha_changed {
+                1
+            } else {
+                prev_poll_count.saturating_add(1)
+            };
+            let now_rfc3339 = now.to_rfc3339();
+            let first_deferred_at = if sha_changed {
+                now_rfc3339.clone()
+            } else {
+                prev_first
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| now_rfc3339.clone())
+            };
+            out["poll_count"] = json!(poll_count);
+            out["first_deferred_at"] = json!(first_deferred_at);
+            out["last_polled_at"] = json!(now_rfc3339);
+            if sha_changed && let Some(old) = prev_sha {
+                out["prev_pr_head_sha"] = json!(old);
+            }
+        } else if prev_poll_count > 0 {
+            out["poll_count"] = json!(prev_poll_count.saturating_add(1));
+            if let Some(first) = prev_first {
+                out["first_deferred_at"] = json!(first);
+            }
+        }
+        out
     }
 }
 
@@ -755,6 +1202,7 @@ impl DeterministicRunner {
                     reason: format!(
                         "waiting for main CI `image` job on deploy train tip {tip_sha}"
                     ),
+                    pr_head_sha: Some(tip_sha),
                 });
             }
             Ok(Checks::Failed(names)) => {
@@ -797,16 +1245,25 @@ impl DeterministicRunner {
             }
         }
 
-        // Execute `deploy/upgrade.sh --yes <tip_sha>` ONCE for the whole train.
+        // Execute `deploy/upgrade.sh --yes --skip-unreachable --no-restart-local <tip_sha>` ONCE
+        // for the whole train.
         let train_ids: Vec<String> = covered
             .iter()
             .map(|m| m.detail.task.id.to_string())
             .collect();
+        let check_cmd = format!("deploy/upgrade.sh --yes --skip-unreachable {tip_sha}");
         match deployer.run_upgrade(&proj, &tip_sha).await {
-            Ok(out) if out.exit_code == 0 => {
+            Ok(out) if out.exit_code == 0 || out.exit_code == 3 => {
+                let exit_code = out.exit_code;
+                let skipped = (exit_code == 3)
+                    .then(|| parse_skipped_upgrade_output(&out.output_tail, &tip_sha));
                 let covered_len = covered.len();
+                let output_tail_ref = out.output_tail.as_str();
                 let outcomes = join_all(covered.iter().map(|m| {
                     let tip_sha_ref = tip_sha.as_str();
+                    let check_cmd_ref = check_cmd.as_str();
+                    let skipped_ref = skipped.as_ref();
+                    let train_ids_ref = train_ids.as_slice();
                     async move {
                         let fresh_detail = match client.task(&m.detail.task.id).await {
                             Ok(d) => d,
@@ -815,11 +1272,40 @@ impl DeterministicRunner {
                         if fresh_detail.task.status == TaskStatus::Done {
                             return Ok(m.detail.task.id.clone());
                         }
-                        let mut extra = vec![NewEvidence {
-                            kind: EvidenceKind::Check,
-                            value: format!("deploy/upgrade.sh --yes {tip_sha_ref}"),
-                            exit_code: Some(0),
-                        }];
+                        if let Some(info) = skipped_ref {
+                            let trail_text = format_skipped_deploy_trail_note(
+                                now,
+                                agent,
+                                tip_sha_ref,
+                                Some(train_ids_ref),
+                                info,
+                            );
+                            if let Err(err) = add_note(
+                                client,
+                                &m.detail.task.id,
+                                agent,
+                                NoteKind::Note,
+                                trail_text,
+                            )
+                            .await
+                            {
+                                tracing::warn!(
+                                    "{}: deploy train {tip_sha_ref} exited 3, but recording Trail Rule skip note failed: {err:#}",
+                                    m.detail.task.id
+                                );
+                                return Err(format!("{}: {err:#}", m.detail.task.id));
+                            }
+                        }
+                        let (mut extra, pass_text) = build_upgrade_success_records(
+                            tip_sha_ref,
+                            &m.sha,
+                            m.pr_url.as_deref(),
+                            Some(covered_len),
+                            check_cmd_ref,
+                            exit_code,
+                            skipped_ref,
+                            output_tail_ref,
+                        );
                         if m.pr_view.is_none() {
                             if let Some(ref url) = m.pr_url {
                                 extra.push(NewEvidence {
@@ -846,21 +1332,11 @@ impl DeterministicRunner {
                             .await
                         {
                             tracing::warn!(
-                                "{}: deploy train {tip_sha_ref} succeeded, but closing task failed: {err:#}",
+                                "{}: deploy train {tip_sha_ref} succeeded (exit {exit_code}), but closing task failed: {err:#}",
                                 m.detail.task.id
                             );
                             return Err(format!("{}: {err:#}", m.detail.task.id));
                         }
-                        let pr_line = match &m.pr_url {
-                            Some(url) => format!("pr: {url}"),
-                            None => "pr: none".to_owned(),
-                        };
-                        let pass_text = clip_note(format!(
-                            "review: pass. Deployed in {covered_len}-task deploy train at {tip_sha_ref} (commit {}).\n\
-                             check: deploy/upgrade.sh --yes {tip_sha_ref} => 0\n\
-                             {pr_line}",
-                            m.sha
-                        ));
                         if let Err(err) = add_note(
                             client,
                             &m.detail.task.id,
@@ -892,18 +1368,32 @@ impl DeterministicRunner {
                 }
                 if closed == 0 && !close_errors.is_empty() {
                     bail!(
-                        "deploy train at {tip_sha} succeeded, but closing all covered tasks failed: {}",
+                        "deploy train at {tip_sha} succeeded (exit {exit_code}), but closing all covered tasks failed: {}",
                         close_errors.join("; ")
                     );
                 }
-                tracing::info!(
-                    "deploy train finished {closed}/{} task(s) [{}] at {tip_sha}",
-                    covered.len(),
-                    train_ids.join(", ")
-                );
+                if let Some(ref info) = skipped {
+                    tracing::info!(
+                        "deploy train finished {closed}/{} task(s) [{}] at {tip_sha} (exit 3; skipped unreachable SSH device(s): {})",
+                        covered.len(),
+                        train_ids.join(", "),
+                        format_skipped_hosts(&info.skipped_hosts)
+                    );
+                } else {
+                    tracing::info!(
+                        "deploy train finished {closed}/{} task(s) [{}] at {tip_sha}",
+                        covered.len(),
+                        train_ids.join(", ")
+                    );
+                }
                 Ok(MergeOutcome::MergedAndDone {
                     pr_url: tip_pr_url,
                     merge_commit: Some(tip_sha),
+                    skipped_hosts: skipped
+                        .as_ref()
+                        .map(|i| i.skipped_hosts.clone())
+                        .unwrap_or_default(),
+                    catch_up_command: skipped.map(|i| i.catch_up_command),
                 })
             }
             Ok(out) => {
@@ -913,7 +1403,7 @@ impl DeterministicRunner {
                     out.output_tail
                 };
                 let reason = format!(
-                    "deploy/upgrade.sh --yes {tip_sha} (train [{}]) exited {}: {tail}",
+                    "{check_cmd} (train [{}]) exited {}: {tail}",
                     train_ids.join(", "),
                     out.exit_code
                 );
@@ -934,7 +1424,7 @@ impl DeterministicRunner {
             }
             Err(err) => {
                 let reason = format!(
-                    "deploy/upgrade.sh --yes {tip_sha} (train [{}]) error: {err:#}",
+                    "{check_cmd} (train [{}]) error: {err:#}",
                     train_ids.join(", ")
                 );
                 let text = clip_note(format!(
@@ -1037,7 +1527,8 @@ impl DeterministicRunner {
                     .await;
             }
             return Ok(MergeOutcome::Deferred {
-                reason: "already merged; waiting for after-merge review judge".to_owned(),
+                reason: WAITING_FOR_AFTER_MERGE_JUDGE_REASON.to_owned(),
+                pr_head_sha: None,
             });
         }
 
@@ -1052,6 +1543,7 @@ impl DeterministicRunner {
             if running {
                 return Ok(MergeOutcome::Deferred {
                     reason: format!("task owner {owner} is still running"),
+                    pr_head_sha: None,
                 });
             }
         }
@@ -1135,7 +1627,10 @@ impl DeterministicRunner {
                 {
                     merge.clear_hold();
                     merges.insert(task.id.clone(), merge);
-                    return Ok(MergeOutcome::Deferred { reason });
+                    return Ok(MergeOutcome::Deferred {
+                        reason,
+                        pr_head_sha: Some(pr.head_oid),
+                    });
                 }
                 match advance_pr(
                     agent, client, gh, &project, &detail, &url, pr, merges, &mut merge, now,
@@ -1149,8 +1644,11 @@ impl DeterministicRunner {
                     AdvanceOutcome::BlockedForReview { ask_id, reason } => {
                         return Ok(MergeOutcome::BlockedForReview { ask_id, reason });
                     }
-                    AdvanceOutcome::Deferred(reason) => {
-                        return Ok(MergeOutcome::Deferred { reason });
+                    AdvanceOutcome::Deferred { reason, head_sha } => {
+                        return Ok(MergeOutcome::Deferred {
+                            reason,
+                            pr_head_sha: head_sha,
+                        });
                     }
                 }
             }
@@ -1200,6 +1698,8 @@ impl DeterministicRunner {
                 Ok(MergeOutcome::MergedAndDone {
                     pr_url: Some(pr.url.clone()),
                     merge_commit: pr.merge_commit.clone(),
+                    skipped_hosts: Vec::new(),
+                    catch_up_command: None,
                 })
             }
             None => {
@@ -1210,6 +1710,8 @@ impl DeterministicRunner {
                 Ok(MergeOutcome::MergedAndDone {
                     pr_url: None,
                     merge_commit: None,
+                    skipped_hosts: Vec::new(),
+                    catch_up_command: None,
                 })
             }
         }
@@ -1469,6 +1971,7 @@ impl DeterministicRunner {
                 }
                 return Ok(MergeOutcome::Deferred {
                     reason: format!("waiting for main CI `image` job on {sha}"),
+                    pr_head_sha: Some(sha),
                 });
             }
             Ok(Checks::Failed(names)) => {
@@ -1492,14 +1995,28 @@ impl DeterministicRunner {
             }
         }
 
-        // Execute `deploy/upgrade.sh --yes <sha>`.
+        // Execute `deploy/upgrade.sh --yes --skip-unreachable --no-restart-local --at-least <sha>`.
+        let check_cmd = format!("deploy/upgrade.sh --yes --skip-unreachable {sha}");
         match deployer.run_upgrade(project, &sha).await {
-            Ok(out) if out.exit_code == 0 => {
-                let mut extra = vec![NewEvidence {
-                    kind: EvidenceKind::Check,
-                    value: format!("deploy/upgrade.sh --yes {sha}"),
-                    exit_code: Some(0),
-                }];
+            Ok(out) if out.exit_code == 0 || out.exit_code == 3 => {
+                let exit_code = out.exit_code;
+                let skipped =
+                    (exit_code == 3).then(|| parse_skipped_upgrade_output(&out.output_tail, &sha));
+                if let Some(ref info) = skipped {
+                    // Trail Rule: record skipped host(s) and catch-up command BEFORE closing.
+                    let trail_text = format_skipped_deploy_trail_note(now, agent, &sha, None, info);
+                    add_note(client, &task.id, agent, NoteKind::Note, trail_text).await?;
+                }
+                let (mut extra, pass_text) = build_upgrade_success_records(
+                    &sha,
+                    &sha,
+                    pr_url.as_deref(),
+                    None,
+                    &check_cmd,
+                    exit_code,
+                    skipped.as_ref(),
+                    &out.output_tail,
+                );
                 if pr_view.is_none() {
                     if let Some(ref url) = pr_url {
                         extra.push(NewEvidence {
@@ -1519,15 +2036,6 @@ impl DeterministicRunner {
                 // the original registered reviewer's standing pass.
                 self.finish_task_with_extra(agent, client, detail, pass, pr_view.as_ref(), extra)
                     .await?;
-                let pr_line = match &pr_url {
-                    Some(url) => format!("pr: {url}"),
-                    None => "pr: none".to_owned(),
-                };
-                let pass_text = clip_note(format!(
-                    "review: pass. Deployed merged commit {sha} via deterministic after-merge runner.\n\
-                     check: deploy/upgrade.sh --yes {sha} => 0\n\
-                     {pr_line}"
-                ));
                 if let Err(err) =
                     add_note(client, &task.id, agent, NoteKind::Decision, pass_text).await
                 {
@@ -1537,13 +2045,26 @@ impl DeterministicRunner {
                     );
                 }
                 merges.remove(&task.id);
-                tracing::info!(
-                    "{}: deployed {sha} and finished via deterministic after-merge runner",
-                    task.id
-                );
+                if let Some(ref info) = skipped {
+                    tracing::info!(
+                        "{}: deployed {sha} and finished via deterministic after-merge runner (exit 3; skipped unreachable SSH device(s): {})",
+                        task.id,
+                        format_skipped_hosts(&info.skipped_hosts)
+                    );
+                } else {
+                    tracing::info!(
+                        "{}: deployed {sha} and finished via deterministic after-merge runner",
+                        task.id
+                    );
+                }
                 Ok(MergeOutcome::MergedAndDone {
                     pr_url,
                     merge_commit: Some(sha),
+                    skipped_hosts: skipped
+                        .as_ref()
+                        .map(|i| i.skipped_hosts.clone())
+                        .unwrap_or_default(),
+                    catch_up_command: skipped.map(|i| i.catch_up_command),
                 })
             }
             Ok(out) => {
@@ -1552,10 +2073,7 @@ impl DeterministicRunner {
                 } else {
                     out.output_tail
                 };
-                let reason = format!(
-                    "deploy/upgrade.sh --yes {sha} exited {}: {tail}",
-                    out.exit_code
-                );
+                let reason = format!("{check_cmd} exited {}: {tail}", out.exit_code);
                 let text = clip_note(format!(
                     "{DET_AFTER_MERGE_FALLBACK_PREFIX} ({reason}). Falling back to LLM after-merge review judge."
                 ));
@@ -1563,7 +2081,7 @@ impl DeterministicRunner {
                 Ok(MergeOutcome::FallbackToAfterMergeJudge { reason })
             }
             Err(err) => {
-                let reason = format!("deploy/upgrade.sh --yes {sha} error: {err:#}");
+                let reason = format!("{check_cmd} error: {err:#}");
                 let text = clip_note(format!(
                     "{DET_AFTER_MERGE_FALLBACK_PREFIX} ({reason}). Falling back to LLM after-merge review judge."
                 ));
@@ -1657,6 +2175,7 @@ impl DeterministicRunner {
                         cooled: None,
                         before: None,
                         after: None,
+                        expedited: None,
                     },
                 )
                 .await
@@ -2021,6 +2540,7 @@ mod tests {
                         size: None,
                         before: None,
                         after: None,
+                        expedited: None,
                     })
                     .await
                     .unwrap();
@@ -2054,6 +2574,7 @@ mod tests {
                             cooled: None,
                             before: None,
                             after: None,
+                            expedited: None,
                         },
                     )
                     .await
@@ -2154,7 +2675,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            matches!(out_pending, MergeOutcome::Deferred { ref reason } if reason.contains("image")),
+            matches!(out_pending, MergeOutcome::Deferred { ref reason, .. } if reason.contains("image")),
             "expected Deferred while image check is pending, got {out_pending:?}"
         );
         assert!(dep_ok.calls.lock().unwrap().is_empty());
@@ -2193,7 +2714,7 @@ mod tests {
         assert!(
             detail_a.evidence.iter().any(|e| {
                 e.kind == EvidenceKind::Check
-                    && e.value == format!("deploy/upgrade.sh --yes {sha}")
+                    && e.value == format!("deploy/upgrade.sh --yes --skip-unreachable {sha}")
                     && e.exit_code == Some(0)
             }),
             "expected deploy/upgrade.sh check evidence: {:?}",
@@ -2279,7 +2800,7 @@ mod tests {
             assert!(
                 d.evidence.iter().any(|e| {
                     e.kind == EvidenceKind::Check
-                        && e.value == format!("deploy/upgrade.sh --yes {sha}")
+                        && e.value == format!("deploy/upgrade.sh --yes --skip-unreachable {sha}")
                         && e.exit_code == Some(0)
                 }),
                 "{tid} must carry shared deploy train check evidence: {:?}",
@@ -2287,8 +2808,386 @@ mod tests {
             );
         }
 
+        // Scenario E: Single-task exit 3 (non-server SSH device unreachable) -> upgrades
+        // reachable hosts, records Trail Rule skip note BEFORE closing, posts `review: pass`
+        // naming skipped host(s) and catch-up command, and closes task with exit 3 check.
+        let task_e = setup_task("Deploy with sleeping device").await;
+        let catch_up_e =
+            format!("/repo/deploy/upgrade.sh --config /etc/agent-board/upgrade.conf --yes {sha}");
+        let dep_skip = FakeDeployer {
+            result: Mutex::new(UpgradeRunOutput {
+                exit_code: 3,
+                output_tail: format!(
+                    "done: the server runs abcdef012345; device revisions:\n\
+                       local: abcdef012345 (was 111111111111)\n\
+                       laptop-sleep: left out (ssh could not connect)\n\
+                     left out because ssh could not connect: laptop-sleep. Once they answer, run: {catch_up_e}"
+                ),
+            }),
+            calls: Mutex::new(Vec::new()),
+        };
+        let out_skip = runner
+            .execute_merge_with_deployer(
+                &board,
+                &task_e,
+                &dispatch_id,
+                &client,
+                &gh_pending,
+                &dep_skip,
+                project_for,
+                &mut merges,
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            out_skip,
+            MergeOutcome::MergedAndDone {
+                pr_url: Some("https://github.com/o/r/pull/42".to_owned()),
+                merge_commit: Some(sha.to_owned()),
+                skipped_hosts: vec!["laptop-sleep".to_owned()],
+                catch_up_command: Some(catch_up_e.clone()),
+            }
+        );
+        let out_skip_json = out_skip.to_outcome_json();
+        assert_eq!(out_skip_json["skipped_hosts"], json!(["laptop-sleep"]));
+        assert_eq!(out_skip_json["catch_up_command"], json!(catch_up_e));
+        let detail_e = client.task(&task_e).await.unwrap();
+        assert_eq!(detail_e.task.status, TaskStatus::Done);
+        let trail_note_e = detail_e
+            .notes
+            .iter()
+            .find(|n| {
+                n.kind == NoteKind::Note && n.text.starts_with(DET_AFTER_MERGE_SKIPPED_PREFIX)
+            })
+            .expect("expected Trail Rule skipped-device note on task_e");
+        assert!(
+            trail_note_e.text.contains("laptop-sleep")
+                && trail_note_e.text.contains(&catch_up_e)
+                && trail_note_e.text.contains(&now.to_rfc3339())
+                && trail_note_e.text.contains(dispatch_id.as_str()),
+            "Trail Rule note must name skipped host, catch-up cmd, timestamp, and actor: {}",
+            trail_note_e.text
+        );
+        let pass_note_e = detail_e
+            .notes
+            .iter()
+            .rev()
+            .find(|n| {
+                n.kind == NoteKind::Decision
+                    && n.agent == dispatch_id
+                    && n.text.starts_with("review: pass.")
+            })
+            .expect("expected dispatcher review: pass note on task_e");
+        assert!(
+            pass_note_e.text.contains("laptop-sleep")
+                && pass_note_e.text.contains(&catch_up_e)
+                && pass_note_e.text.contains(&format!(
+                    "check: deploy/upgrade.sh --yes --skip-unreachable {sha} => 3"
+                )),
+            "review: pass note must record skipped host, catch-up cmd, and exit 3 check: {}",
+            pass_note_e.text
+        );
+        assert!(
+            trail_note_e.id < pass_note_e.id,
+            "Trail Rule note must be written before closing/review: pass"
+        );
+        assert!(
+            !detail_e
+                .notes
+                .iter()
+                .any(|n| n.text.starts_with(DET_AFTER_MERGE_FALLBACK_PREFIX)),
+            "exit 3 must not post fallback finding note"
+        );
+        assert!(
+            detail_e.evidence.iter().any(|e| {
+                e.kind == EvidenceKind::Check
+                    && e.value == format!("deploy/upgrade.sh --yes --skip-unreachable {sha}")
+                    && e.exit_code == Some(3)
+            }),
+            "expected exit 3 check evidence on task_e: {:?}",
+            detail_e.evidence
+        );
+
+        // Scenario F: Deploy train exit 3 with multiple sleeping hosts upgrades reachable hosts
+        // once and records Trail Rule skip note + review: pass + exit 3 check on EVERY member.
+        let train_skip_1 = setup_task("Deploy train skip 1").await;
+        let train_skip_2 = setup_task("Deploy train skip 2").await;
+        let dep_train_skip = FakeDeployer {
+            result: Mutex::new(UpgradeRunOutput {
+                exit_code: 3,
+                output_tail: format!(
+                    "left out because ssh could not connect: laptop-a laptop-b.ts.net. \
+                     Once they answer, run: {catch_up_e}"
+                ),
+            }),
+            calls: Mutex::new(Vec::new()),
+        };
+        let out_train_skip = runner
+            .execute_deploy_train_with_deployer(
+                &board,
+                &[train_skip_1.clone(), train_skip_2.clone()],
+                &dispatch_id,
+                &client,
+                &gh_pending,
+                &dep_train_skip,
+                project_for,
+                &mut merges,
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(dep_train_skip.calls.lock().unwrap().len(), 1);
+        assert!(matches!(
+            out_train_skip,
+            MergeOutcome::MergedAndDone {
+                ref skipped_hosts,
+                catch_up_command: Some(ref cmd),
+                ..
+            } if skipped_hosts == &["laptop-a", "laptop-b.ts.net"] && cmd == &catch_up_e
+        ));
+        for tid in [&train_skip_1, &train_skip_2] {
+            let d = client.task(tid).await.unwrap();
+            assert_eq!(d.task.status, TaskStatus::Done, "{tid} must be done");
+            assert!(
+                d.notes.iter().any(|n| {
+                    n.kind == NoteKind::Note
+                        && n.text.starts_with(DET_AFTER_MERGE_SKIPPED_PREFIX)
+                        && n.text.contains("laptop-a, laptop-b.ts.net")
+                        && n.text.contains(&catch_up_e)
+                }),
+                "{tid} must carry Trail Rule skip note: {:?}",
+                d.notes
+            );
+            assert!(
+                d.notes.iter().any(|n| {
+                    n.kind == NoteKind::Decision
+                        && n.agent == dispatch_id
+                        && n.text.starts_with("review: pass.")
+                        && n.text.contains("laptop-a, laptop-b.ts.net")
+                        && n.text.contains("=> 3")
+                }),
+                "{tid} must carry review: pass note naming skipped hosts: {:?}",
+                d.notes
+            );
+            assert!(
+                d.evidence.iter().any(|e| {
+                    e.kind == EvidenceKind::Check
+                        && e.value == format!("deploy/upgrade.sh --yes --skip-unreachable {sha}")
+                        && e.exit_code == Some(3)
+                }),
+                "{tid} must carry exit 3 check evidence: {:?}",
+                d.evidence
+            );
+        }
+
+        // Scenario G: Deploy train exit 1 (server or non-SSH device failure) still fails
+        // deterministic deploy and falls back to LLM judge on every covered task.
+        let train_fail_1 = setup_task("Deploy train fail 1").await;
+        let train_fail_2 = setup_task("Deploy train fail 2").await;
+        let dep_train_fail = FakeDeployer {
+            result: Mutex::new(UpgradeRunOutput {
+                exit_code: 1,
+                output_tail: "upgrade: the server upgrade stopped (see above)".into(),
+            }),
+            calls: Mutex::new(Vec::new()),
+        };
+        let out_train_fail = runner
+            .execute_deploy_train_with_deployer(
+                &board,
+                &[train_fail_1.clone(), train_fail_2.clone()],
+                &dispatch_id,
+                &client,
+                &gh_pending,
+                &dep_train_fail,
+                project_for,
+                &mut merges,
+                now,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                out_train_fail,
+                MergeOutcome::FallbackToAfterMergeJudge { ref reason }
+                    if reason.contains("exited 1")
+            ),
+            "expected FallbackToAfterMergeJudge on train exit 1, got {out_train_fail:?}"
+        );
+        for tid in [&train_fail_1, &train_fail_2] {
+            let d = client.task(tid).await.unwrap();
+            assert_eq!(
+                d.task.status,
+                TaskStatus::Review,
+                "{tid} must remain in review"
+            );
+            assert!(
+                d.notes.iter().any(|n| {
+                    n.kind == NoteKind::Finding
+                        && n.text.starts_with(DET_AFTER_MERGE_FALLBACK_PREFIX)
+                }),
+                "{tid} must carry fallback finding note: {:?}",
+                d.notes
+            );
+        }
+
+        // Scenario H: Hosts already run a newer `main` descendant commit (`--at-least`) ->
+        // succeeds without downgrading or falling back to LLM, recording deployed SHA + ancestry
+        // check in evidence.
+        let newer_sha = "22562017fd247b52f65709a6bc817f85578eea9f";
+        let task_h = setup_task("Already newer descendant single").await;
+        let dep_newer = FakeDeployer {
+            result: Mutex::new(UpgradeRunOutput {
+                exit_code: 0,
+                output_tail: format!(
+                    "upgrade to {} ({sha})\n\
+                     already satisfied (--at-least): every host runs {newer_sha} on main (descendant of {} via git merge-base --is-ancestor)",
+                    &sha[..12],
+                    &sha[..12]
+                ),
+            }),
+            calls: Mutex::new(Vec::new()),
+        };
+        let out_newer = runner
+            .execute_merge_with_deployer(
+                &board,
+                &task_h,
+                &dispatch_id,
+                &client,
+                &gh_pending,
+                &dep_newer,
+                project_for,
+                &mut merges,
+                now,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(out_newer, MergeOutcome::MergedAndDone { merge_commit: Some(ref c), .. } if c == sha),
+            "expected MergedAndDone when hosts already run newer main descendant, got {out_newer:?}"
+        );
+        let detail_h = client.task(&task_h).await.unwrap();
+        assert_eq!(detail_h.task.status, TaskStatus::Done);
+        assert!(
+            detail_h.evidence.iter().any(|e| {
+                e.kind == EvidenceKind::Check
+                    && e.value == format!("deploy/upgrade.sh --yes --at-least {sha}")
+                    && e.exit_code == Some(0)
+            }),
+            "expected --at-least upgrade check evidence: {:?}",
+            detail_h.evidence
+        );
+        assert!(
+            detail_h.evidence.iter().any(|e| {
+                e.kind == EvidenceKind::Check
+                    && e.value == format!("git merge-base --is-ancestor {sha} {newer_sha}")
+                    && e.exit_code == Some(0)
+            }),
+            "expected ancestry check evidence naming deployed SHA: {:?}",
+            detail_h.evidence
+        );
+        assert!(
+            detail_h.notes.iter().any(|n| {
+                n.kind == NoteKind::Decision
+                    && n.text.starts_with("review: pass.")
+                    && n.text.contains(newer_sha)
+                    && n.text.contains("git merge-base --is-ancestor")
+            }),
+            "expected review: pass note naming newer deployed SHA and ancestry check: {:?}",
+            detail_h.notes
+        );
+
+        // Scenario I: Deploy train where hosts run mixed `main` commits at or ahead of `sha`
+        // closes every covered task with `--at-least` and host-summary ancestry evidence.
+        let train_newer_1 = setup_task("Already newer train member 1").await;
+        let train_newer_2 = setup_task("Already newer train member 2").await;
+        let dep_train_newer = FakeDeployer {
+            result: Mutex::new(UpgradeRunOutput {
+                exit_code: 0,
+                output_tail: format!(
+                    "already satisfied (--at-least): every host runs a main commit at or ahead of {} (git merge-base --is-ancestor; server={} local={} laptop={})",
+                    &sha[..12],
+                    &newer_sha[..12],
+                    &newer_sha[..12],
+                    &sha[..12]
+                ),
+            }),
+            calls: Mutex::new(Vec::new()),
+        };
+        let out_train_newer = runner
+            .execute_deploy_train_with_deployer(
+                &board,
+                &[train_newer_1.clone(), train_newer_2.clone()],
+                &dispatch_id,
+                &client,
+                &gh_pending,
+                &dep_train_newer,
+                project_for,
+                &mut merges,
+                now,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(out_train_newer, MergeOutcome::MergedAndDone { merge_commit: Some(ref c), .. } if c == sha),
+            "expected MergedAndDone for already-newer deploy train, got {out_train_newer:?}"
+        );
+        for tid in [&train_newer_1, &train_newer_2] {
+            let d = client.task(tid).await.unwrap();
+            assert_eq!(d.task.status, TaskStatus::Done);
+            assert!(
+                d.evidence.iter().any(|e| {
+                    e.kind == EvidenceKind::Check
+                        && e.value == format!("deploy/upgrade.sh --yes --at-least {sha}")
+                        && e.exit_code == Some(0)
+                }),
+                "{tid} missing --at-least check evidence: {:?}",
+                d.evidence
+            );
+            assert!(
+                d.evidence.iter().any(|e| {
+                    e.kind == EvidenceKind::Check
+                        && e.value
+                            .starts_with(&format!("git merge-base --is-ancestor {sha}"))
+                        && e.value.contains(&format!("server={}", &newer_sha[..12]))
+                        && e.exit_code == Some(0)
+                }),
+                "{tid} missing mixed-host ancestry check evidence: {:?}",
+                d.evidence
+            );
+        }
+
         state.shutdown();
         server_handle.abort();
+    }
+
+    #[test]
+    fn parse_already_satisfied_deploy_extracts_common_sha_or_host_summary() {
+        let target = "3a6057ed87947b52f65709a6bc817f85578eea9f";
+        let deployed = "22562017fd247b52f65709a6bc817f85578eea9f";
+
+        assert_eq!(
+            parse_already_satisfied_deploy("done: the server runs abcdef012345"),
+            None
+        );
+
+        let same = parse_already_satisfied_deploy(&format!(
+            "upgrade to 3a6057ed8794 ({target})\n\
+             already satisfied (--at-least): every host runs {deployed} on main (descendant of 3a6057ed8794 via git merge-base --is-ancestor)"
+        ))
+        .expect("common deployed SHA line must parse");
+        assert_eq!(same.deployed_sha.as_deref(), Some(deployed));
+        assert_eq!(same.hosts_summary, None);
+
+        let mixed = parse_already_satisfied_deploy(
+            "already satisfied (--at-least): every host runs a main commit at or ahead of 3a6057ed8794 (git merge-base --is-ancestor; server=22562017fd24 local=22562017fd24 laptop=3a6057ed8794)",
+        )
+        .expect("mixed hosts line must parse");
+        assert_eq!(mixed.deployed_sha, None);
+        assert_eq!(
+            mixed.hosts_summary.as_deref(),
+            Some("server=22562017fd24 local=22562017fd24 laptop=3a6057ed8794")
+        );
     }
 
     #[tokio::test]
@@ -2345,9 +3244,50 @@ mod tests {
         assert_eq!(select_deploy_train_tip(repo, &[&c1, &c2, &c3]).await, 2);
     }
 
+    #[test]
+    fn parse_skipped_upgrade_output_extracts_hosts_and_catch_up_command() {
+        let sha = "abcdef0123456789abcdef0123456789abcdef01";
+
+        let full = format!(
+            "done: the server runs abcdef012345; device revisions:\n\
+               local: abcdef012345 (was 111111111111)\n\
+               laptop-a: left out (ssh could not connect)\n\
+               laptop-b.ts.net: left out (ssh could not connect)\n\
+             left out because ssh could not connect: laptop-a laptop-b.ts.net. \
+             Once they answer, run: /opt/repo/deploy/upgrade.sh --config /home/u/.config/agent-board/upgrade.conf --yes {sha}"
+        );
+        let parsed = parse_skipped_upgrade_output(&full, sha);
+        assert_eq!(
+            parsed.skipped_hosts,
+            vec!["laptop-a".to_owned(), "laptop-b.ts.net".to_owned()]
+        );
+        assert_eq!(
+            parsed.catch_up_command,
+            format!(
+                "/opt/repo/deploy/upgrade.sh --config /home/u/.config/agent-board/upgrade.conf --yes {sha}"
+            )
+        );
+
+        let stderr_only = "upgrade: ssh could not connect to box-2 (see above): leaving it out (--skip-unreachable)\n";
+        let parsed_stderr = parse_skipped_upgrade_output(stderr_only, sha);
+        assert_eq!(parsed_stderr.skipped_hosts, vec!["box-2".to_owned()]);
+        assert_eq!(
+            parsed_stderr.catch_up_command,
+            format!("deploy/upgrade.sh --yes {sha}")
+        );
+
+        let empty = parse_skipped_upgrade_output("", sha);
+        assert!(empty.skipped_hosts.is_empty());
+        assert_eq!(
+            empty.catch_up_command,
+            format!("deploy/upgrade.sh --yes {sha}")
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
-    async fn real_upgrade_deployer_passes_yes_no_restart_local_and_sha() {
+    async fn real_upgrade_deployer_passes_flags_handles_at_least_fallback_and_preserves_summaries()
+    {
         let dir = tempfile::tempdir().unwrap();
         let deploy_dir = dir.path().join("deploy");
         std::fs::create_dir_all(&deploy_dir).unwrap();
@@ -2368,7 +3308,80 @@ mod tests {
         assert_eq!(out.exit_code, 0);
         assert_eq!(
             std::fs::read_to_string(&args_file).unwrap(),
-            format!("--yes --no-restart-local {sha}")
+            format!("--yes --skip-unreachable --no-restart-local --at-least {sha}")
         );
+
+        // Older `deploy/upgrade.sh` without `--at-least` retries once without `--at-least`.
+        let calls_file = dir.path().join("calls.txt");
+        crate::test_script::write_script(
+            &script,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--at-least\" ]; then\n    echo 'upgrade: unknown option --at-least: see --help' >&2\n    exit 1\n  fi\ndone\necho fallback-ok\n",
+                calls_file.display()
+            ),
+        );
+        let out_fallback = RealUpgradeDeployer
+            .run_upgrade(dir.path(), sha)
+            .await
+            .unwrap();
+        assert_eq!(out_fallback.exit_code, 0);
+        assert!(out_fallback.output_tail.contains("fallback-ok"));
+        assert_eq!(
+            std::fs::read_to_string(&calls_file).unwrap(),
+            format!(
+                "--yes --skip-unreachable --no-restart-local --at-least {sha}\n\
+                 --yes --skip-unreachable --no-restart-local {sha}\n"
+            )
+        );
+
+        // On exit 0 with `--at-least` satisfaction, heavy stderr noise must NOT truncate
+        // stdout's `already satisfied (--at-least): ...` summary line.
+        let noisy_stderr = "Warning: Permanently added host key\n".repeat(40);
+        let newer = "22562017fd247b52f65709a6bc817f85578eea9f";
+        crate::test_script::write_script(
+            &script,
+            &format!(
+                "#!/bin/sh\n\
+                 printf '%s' '{noisy_stderr}' >&2\n\
+                 echo 'already satisfied (--at-least): every host runs {newer} on main (descendant of abcdef012345 via git merge-base --is-ancestor)'\n\
+                 exit 0\n"
+            ),
+        );
+        let out_at_least = RealUpgradeDeployer
+            .run_upgrade(dir.path(), sha)
+            .await
+            .unwrap();
+        assert_eq!(out_at_least.exit_code, 0);
+        let parsed_sat = parse_already_satisfied_deploy(&out_at_least.output_tail)
+            .expect("must preserve already-satisfied line despite noisy stderr");
+        assert_eq!(parsed_sat.deployed_sha.as_deref(), Some(newer));
+
+        // On exit 3, heavy stderr (such as `cargo install` progress output) must NOT
+        // truncate stdout's `left out because ssh could not connect: ...` summary line.
+        let noisy_stderr = "Compiling board v0.1.0\n".repeat(40);
+        let catch_up = format!(
+            "{} --config /etc/agent-board/upgrade.conf --yes {sha}",
+            script.display()
+        );
+        crate::test_script::write_script(
+            &script,
+            &format!(
+                "#!/bin/sh\n\
+                 printf '%s' '{noisy_stderr}' >&2\n\
+                 echo 'done: the server runs abcdef012345; device revisions:'\n\
+                 echo '  local: abcdef012345 (was 111111111111)'\n\
+                 echo '  asleep-mac: left out (ssh could not connect)'\n\
+                 echo 'left out because ssh could not connect: asleep-mac. Once they answer, run: {catch_up}'\n\
+                 exit 3\n"
+            ),
+        );
+        let out3 = RealUpgradeDeployer
+            .run_upgrade(dir.path(), sha)
+            .await
+            .unwrap();
+        assert_eq!(out3.exit_code, 3);
+        let parsed = parse_skipped_upgrade_output(&out3.output_tail, sha);
+        assert_eq!(parsed.skipped_hosts, vec!["asleep-mac".to_owned()]);
+        assert_eq!(parsed.catch_up_command, catch_up);
     }
 }

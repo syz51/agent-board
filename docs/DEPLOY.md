@@ -346,7 +346,12 @@ nothing. With `--yes` it:
    second run waits instead of racing this one. A lock over two hours old is from a run
    that died, and is replaced.
 2. Refuses a revision older than any host's current one, so a late run cannot install an
-   older build. `--rollback` allows it on purpose.
+   older build. `--rollback` allows it on purpose. `--at-least` (used by `DeterministicRunner`
+   for after-merge deploys) instead succeeds without touching any host when at least one host
+   is already strictly ahead of the revision on `main` and every configured host already runs
+   that revision or a `main` descendant of it (verified with `git merge-base --is-ancestor`),
+   failing cleanly without downgrading if any host is behind, diverged, unreachable, or
+   running a stale daemon.
 3. Verifies the image's provenance, unless the server already runs the revision or
    `--build` is given.
 4. On the server, checks out the revision (a detached `HEAD`) and pulls the verified image
@@ -380,7 +385,10 @@ With `--skip-unreachable`, the script leaves out each such device and upgrades t
 hosts. It names the devices it left out, prints the command to run once they answer, and
 exits 3, not 0 or the failure code 1. It leaves out only a device where ssh itself fails
 (exit 255, such as a timeout or a refused key); a device whose step fails still stops the
-run.
+run. Deterministic after-merge deploys pass `--skip-unreachable` alongside `--no-restart-local`
+and treat exit 3 as a successful deploy for the server and reachable devices, recording the
+skipped host(s) and catch-up command in a Trail Rule board note and the `review: pass` note
+while still falling back to an LLM judge on exit 1 (server or non-SSH device failures).
 
 On macOS, `cargo install` leaves an ad-hoc signature, which macOS knows only by the
 binary's hash. Each build then loses the privacy grants of the last one, such as access to

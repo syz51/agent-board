@@ -242,6 +242,13 @@ server's minute sweep deletes older ones.
   per such board, as a `[Said]` for the user (see "Updates"), and the update records an `agent_state_changed` event even when
   the state did not change; otherwise it is dropped. The newest 50 per agent and board are
   kept.
+  `token_usage`, optional `[TokenUsage]` (`{tokens_in, cached_tokens, tokens_out,
+  reasoning_tokens}`), carries cumulative local token usage extracted by `Stop` and
+  `SessionEnd` hooks when available (from T3 Code's read-only DB or the session's
+  `transcript_path`). On `idle`, `paused`, and `ended` updates, non-zero counts are merged
+  monotonically onto the agent's active `origin: interactive` `Run`'s `outcome` (preserving
+  other fields and computing `warm_cache_hit`) so `run_outcomes` records token metrics even
+  if the session later closes via `end_unseen`. Servers that predate it ignore it.
 - `GET /v1/agents/{id}/handoff` → `[Handoff]` or 404. `last_change_at` is when the agent
   last made a change the handoff must cover, on the same clock as `updated_at`: after the
   handoff, its newest claim, release, take or completion of a task, its newest update of a
@@ -643,6 +650,21 @@ approval for another board is not one. An agent that has no such approval asks (
   `"user"` or a header mismatch). Non-user callers cannot set `status: "dropped"` on a task
   with `origin: "user"` (403 `forbidden`, instructing the caller to claim/resume and close
   via `task_done` if already shipped, or ask the user and set `status: "blocked"`).
+- `expedited` (`bool`, default `false` on `[Task]`; optional `bool` on `[CreateTask]` and
+  `[UpdateTask]`, omitted when unset for `/v1` backward compatibility): user-only per-task
+  fast-lane flag that pushes a single feedback item or task end-to-end through
+  `triage -> (verdict) -> worker -> review -> merge` during a soft daily usage pace hold
+  without disabling weekly pace globally. Non-user callers setting or clearing `expedited`
+  receive 403 `forbidden` with an actionable `next` step; setting `expedited: true` on a
+  closed (`done`/`dropped`) task is refused with 400 `invalid`. Closing a task (`done` via
+  `/done` or `/resolve`, or `dropped` via `PATCH`) automatically clears `expedited` to `false`
+  (staying `false` if reopened). Setting or clearing `expedited` via `PATCH` records a Trail
+  Rule `task_updated` event with `"expedited"` in `fields` plus `"expedited"` and
+  `"expedited_from"`; creating an expedited task includes `"expedited": true` in
+  `task_created`; closing an expedited task includes `"expedited_cleared": true` in
+  `task_done`. In the CLI, `board update <id> --expedite true|false` toggles it and
+  `board show` / `board ls` mark expedited tasks; the Web UI shows an `Expedited` badge and
+  user toggle on non-closed tasks.
 - Optional scheduling and routing fields on `[Task]`, `[CreateTask]` and `[UpdateTask]`
   (all omitted on the wire when unset/empty and defaulted when absent from older peers):
   `repo` (origin URL or normalized key, normalized via `normalize_repo`), `weight`
@@ -1182,7 +1204,14 @@ use, autopilot off). Items get `auto` from that board's autopilot.
   event before `task_done`; the doing limit does not apply); a caller with no agent id is
   still refused. `kind` is one of:
   - `routed`: `task` (any board) does the work. Reports go to this item until that task is
-    done or dropped; then a report opens a new item that `recurs` this one.
+    done or dropped; then a report opens a new item that `recurs` this one. When the resolved
+    feedback item has `expedited: true`, resolving it as `routed` atomically propagates
+    `expedited = true` 1-hop to that routed task if it is not closed (`done`/`dropped`),
+    recording a Trail Rule `task_updated` event (`fields: ["expedited"]`, `expedited: true`,
+    `expedited_from: false`, `propagated_from_feedback: <feedback id>`) on the target task and
+    `expedited_cleared: true` / `expedited_propagated_to` on the feedback item's `task_done`
+    event; propagation never cascades to child sub-tasks or follow-up proposals, and `expedited`
+    is cleared on the closed feedback item.
   - `duplicate`: `task` is the original item, which takes later reports. The original must
     still take reports: live as above (a plain task: not done or dropped). Otherwise 400
     `invalid`, since a duplicate of an item that is no longer live is not live either and
@@ -1355,8 +1384,12 @@ The account's usage, as a device daemon last read it (see `DESIGN.md`, "Usage").
   `hard_since` (when the weekly percent reached `100 - reserve`; left out below it).
   Clients apply the full pace (including `projected`) while the reading is fresh, within
   its pace day (`now < day_start + 24h`), and the weekly reset is ahead: a board's pace
-  limit is 0 at the hard line or when `projected >= line`, 1 when `projected >= line - 2`,
-  and its `parallel_tasks` otherwise. Once `now >= day_start + 24h`, the previous day's soft
+  limit is 0 at the hard line or when `projected >= line`, 1 once soft concurrency
+  throttling activates at 80% of today's daily share (`anchor + 0.80 * (line - anchor)` when
+  `line > anchor`) or within 2 points of the line (whichever comes first), and its
+  `parallel_tasks` otherwise. Weekly readings are retained in `usage_bucket_samples` at full
+  resolution for the last 2 hours (covering the 10–30 minute burn-rate window) and
+  downsampled to one sample per 15-minute bucket up to 7 days before pruning. Once `now >= day_start + 24h`, the previous day's soft
   line no longer holds even while the reading is still fresh (only a hard-reserve breach
   `>= 100 - reserve` keeps holding until `resets_at`). Once a reading is stale (>30 minutes
   old), because weekly usage never decreases before `seven_day.resets_at`, clients still
@@ -1473,7 +1506,10 @@ Section 3.3).
     metadata such as `transcript_uri`, `transcript_sha256`, and `outcome` may still be
     recorded after completion or orphan recovery).
   Entering `waiting_external` atomically releases any held `repo:<repo>:write` conflict
-  locks (acquiring `repo:<repo>:write` while in `waiting_external` is refused with 400
+  locks (and for `kind: merge` runs, releases every held conflict lock such as
+  `repo:<repo>:merge`/`repo:<repo>:deploy`/`deploy:<task>` and sets a default 30-minute wait
+  lease unless `lease_ttl_secs`/`lease_expires_at` is given; acquiring `repo:<repo>:write`
+  or any lock on a `merge` run while in `waiting_external` is refused with 400
   `invalid`), and resuming a managed run (`waiting_external` → `running`) re-acquires its
   task's derived and explicit `repo:<repo>:write` locks without blocking lease renewal.
   Entering a terminal state clears `lease_expires_at`, sets `ended_at`, and atomically
@@ -1494,8 +1530,11 @@ Section 3.3).
   releases all held `conflict_locks`, expires any pending `sticky_wakes` for that run, and
   records a `run_orphaned` Trail Rule event carrying `run_id`, `device`, `worktree_branch`,
   `task`, `cause: "lease_expired"`, `lease_expires_at`, `expired_by_ms`, `released_locks`,
-  and `expired_wakes`. Managed `waiting_external` runs whose hosting device was revoked or
-  whose heartbeat (falling back to device `created_at`) is stale beyond `sticky_grace_secs`
+  and `expired_wakes`. Managed `waiting_external` runs (excluding fleet-reclaimable
+  `merge` runs, which are bounded by their 30-minute wait lease and cancelled automatically
+  with `cause: "merge_wait_obsolete"` or `"task_left_review"` if their task leaves `review`
+  or loses its standing pass) whose hosting device was revoked or whose heartbeat (falling
+  back to device `created_at`) is stale beyond `sticky_grace_secs`
   (default 600s / 10m) — unless paused for a quota reset (`paused_until > now`) on an
   unrevoked device — are similarly orphaned (`cause: "device_stale_sticky_fallback"` or
   `"device_revoked_sticky_fallback"`), any remaining `waiting_external` runs still holding
@@ -1549,11 +1588,11 @@ Section 3.3).
     `{run_id, device, state, wake_id?}`. Same caller authorization as `steer` (403
     `forbidden` for other devices or unrelated worker agents). Validates optional non-empty
     `reason` up to 500 characters (`RUN_CANCEL_REASON_CHARS_MAX`) and requires a non-terminal
-    run (400 `invalid_transition` otherwise). A `queued` run transitions immediately to
-    `cancelled` (`wake_id` absent), releasing any `conflict_locks`, expiring pending wakes,
-    and recording `run_outcomes`. An active run (`leased | starting | running |
-    waiting_external`) enqueues a `kind = "cancel"` sticky wake targeting `run.device` (with
-    `wake_id`). Both paths emit a Trail Rule `run_cancelled` event carrying the actor and
+    run (400 `invalid_transition` otherwise). A `queued` run (or a `kind: merge` run parked
+    in `waiting_external`) transitions immediately to `cancelled` (`wake_id` absent),
+    releasing any `conflict_locks`, expiring pending wakes, and recording `run_outcomes`.
+    Other active runs (`leased | starting | running | waiting_external`) enqueue a
+    `kind = "cancel"` sticky wake targeting `run.device` (with `wake_id`). Both paths emit a Trail Rule `run_cancelled` event carrying the actor and
     reason.
   - **Retention pruning**: the server sweeper automatically deletes `run_events` rows for
     terminal runs once 7 days have elapsed since `ended_at`, or 1 hour after `transcript_uri`
@@ -1578,7 +1617,12 @@ Section 3.3).
        `pr: none` — unless already handed off to an LLM after-merge review, plus already-merged
        standard `deploy/upgrade.sh --yes` after-merge tasks routed to `DeterministicRunner` at 0
        LLM cost; cost 1, runner
-       `deterministic`, `repo:<repo>:merge` max 1; suppressed for a standing pass that
+       `deterministic`, `repo:<repo>:merge` max 1; when deferred waiting on pending CI or PR
+       checks, the deterministic runner parks the existing merge run in `waiting_external`
+       (recording `pr_head_sha`, `poll_count`, `first_deferred_at`, and `last_polled_at` in
+       `outcome`, resetting `poll_count` to `1` when `pr_head_sha` changes) and
+       `POST /v1/dispatch/claim` re-claims that same run in place once backoff elapses so
+       pending CI does not insert repeated `runs` rows; suppressed for a standing pass that
        already returned `outcome.status = "unclear"` until a newer `review: pass` note or
        newer move to `review`, and cooled down per task with exponential backoff `60s -> 180s ->
        300s` on consecutive generic `deferred`/`noop` polls, `300s` after `deferred` with
@@ -1589,13 +1633,15 @@ Section 3.3).
        grace, cost 1, runner `deterministic`), `verdict` (pending proposals on active boards
        with `verdict_judges: true`, both autopilot and off-autopilot; on active autopilot
        `project` boards with curation enabled — `curate_every_secs != Some(0)` — only fast-lane
-       proposals (`effective_priority == p1`, `origin == user`, or `report_count >= 3`) trigger
+       proposals (`expedited`, `effective_priority == p1`, `origin == user`, or `report_count >= 3`) trigger
        immediate `verdict`, while routine `p2`/`p3` agent proposals wait for `curate`; grouped by
-       parent, sorted by `(effective_priority, report_count DESC, rank IS NULL, rank, created_at,
-       id)` before slicing to 5; non-`p1` batches with `max_report_count < 5` and smaller than
+       parent, with expedited proposals partitioned apart from unexpedited proposals so expedited
+       proposals skip debounce and are never bundled with unexpedited ones; sorted by `(effective_priority, report_count DESC, rank IS NULL, rank, created_at,
+       id)` before slicing to 5; non-`p1`, non-expedited batches with `max_report_count < 5` and smaller than
        `judge_batch_min_size` wait up to `judge_batch_debounce_secs`), `triage` (ready feedback
-       items on `feedback_board` when autopilot is on, sorted by the same priority + report order
-       before slicing to 5, with the same debounce), `curate` (active autopilot `project` boards
+       items on `feedback_board` when autopilot is on; expedited feedback items run as singletons
+       skipping debounce and are never bundled with unexpedited items, while normal items are
+       sorted by the same priority + report order before slicing to 5 with the same debounce), `curate` (active autopilot `project` boards
        with `curate_every_secs != Some(0)`, 1 per board, `kind_factor = 0.35`, `cost_units = 2`,
        triggered when curatable work exists — at least 1 pending proposal, `>= 10` open uncooled
        tasks, or ranked Up Next Frontier `< 10` with `>= 2` ready tasks — and either daily
@@ -1609,7 +1655,15 @@ Section 3.3).
        runs.
     2. **Admission**: checks board `active`/`autopilot`, per-provider `(provider, account)`
        `UsageBucket` quota and weekly pace (zero-LLM `merge`, `housekeeping`, and
-       deterministic `command` runs bypass LLM quota checks), worker-only `parallel_tasks` cap
+       deterministic `command` runs bypass LLM quota checks; `review` judges and user-expedited
+       `triage`/`verdict`/`worker`/`review` candidates on active autopilot boards bypass the
+       soft daily pace hold `pace_limit == 0 && !hard_held` with 1 worker slot
+       `board.parallel_tasks.min(1)`, while `usage_stop_at`, weekly hard reserve
+       `hard_line_reached`, paused boards, `autopilot = false`, conflict locks, review-backlog
+       limits, active file-lease overlaps, and device capacity still hold them; once daily burn reaches 80% of
+       today's share or within 2 points of today's line while below 100%, a soft concurrency
+       throttle caps active LLM workers to 1 across boards sharing the quota bucket and
+       records a Trail Rule `quota` hold in `scheduler_holds`), worker-only `parallel_tasks` cap
        (counting `doing` tasks union unclaimed `leased | starting | running` worker runs;
        never starving judges, merges, or housekeeping), worker-only review-backlog
        backpressure (holding `worker` with `capacity` while a board has at least
@@ -1634,7 +1688,7 @@ Section 3.3).
        devices; cleared early when the task/batch updates or another managed run succeeds on that
        `(device, runner)` or `(subject, kind)`), and weighted `free_units` fit.
     4. **Strict Economic Score & Backfill**: scores candidates in strict non-overlapping bands:
-       `kind`, then `effective_priority` (`P1 > P2 > P3`), then explicit Frontier `rank` (`1..K`)
+       `kind`, then `expedited` above normal `effective_priority` (`expedited P1..P3 > P1 > P2 > P3`), then explicit Frontier `rank` (`1..K`)
        strictly above unranked deterministic WSJF (`impact / size_weight`, `report_count`, blocker
        fan-out), with `ready_at` `age` strictly capped at `<= 8.0`, plus rolling 24h `fair_share`,
        warm-repo `locality`, `device_pref` (admin `preference`, task `affinity`, ordered
@@ -1789,7 +1843,13 @@ Generic, config-driven telemetry and scheduled-job endpoints shared by `board re
   `other`), caps `last_error` at 2,048 UTF-8 bytes, diffs against stored rows to append
   ring-buffered execution/state transitions in `scheduled_job_history` (capped at 30 entries
   per `job_key`), prunes jobs removed from that `(host, source)`, and emits
-  `schedules_updated` over SSE when anything changed. For `launchd` jobs that report a
+  `schedules_updated` over SSE when state-significant fields change (non-routine state
+  transitions, exit-code or `last_error` changes, `enabled` or `schedule_human`/normalized
+  `schedule_raw` edits, or added/removed jobs), updating routine `ok <-> running` flips (with
+  `None`/`0` exit codes), timestamp/run-count advances, ephemeral systemd `; next_elapse=...`
+  segments, transient systemd `"Systemd timer"` `schedule_human` fallbacks (preserving the
+  prior `schedule_human` while normalized `schedule_raw` is unchanged), and
+  `expected_interval_secs` jitter quietly. For `launchd` jobs that report a
   monotonic `run_count`, the server tracks counter increments (and counter resets after
   reload/reboot, preserving `ok`, `last_run_at`, and `last_exit_code` when `run_count` drops
   to `0` after a prior run) so silent `exit 0` runs advance `last_run_at`, `next_run_at`, and

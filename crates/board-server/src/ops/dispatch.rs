@@ -201,6 +201,7 @@ struct Candidate {
     /// Stable deduplication key within this claim transaction.
     key: String,
     kind: RunKind,
+    expedited: bool,
     board: BoardSlug,
     task_id: Option<TaskId>,
     tasks: Vec<TaskId>,
@@ -224,7 +225,7 @@ struct Candidate {
     conflict_keys: Vec<ConflictKeySpec>,
     likely_paths: Vec<String>,
     housekeeping_action: Option<HousekeepingAction>,
-    existing_queued_run: Option<RunId>,
+    existing_run: Option<(RunId, RunState)>,
 }
 
 struct LiveJudgeRow {
@@ -264,6 +265,29 @@ struct SchedulerState {
     total_recent_units: u64,
     /// Target LLM usage reading for `(quota_provider, quota_account)`.
     usage: Option<Usage>,
+}
+
+impl SchedulerState {
+    /// Total in-flight workers across active autopilot boards (tasks in `doing` union
+    /// unclaimed `leased | starting | running` managed worker runs). Excluding off-autopilot
+    /// boards prevents unrelated interactive `doing` tasks from starving throttled autopilot
+    /// boards down to 0 workers.
+    fn total_in_flight_autopilot_workers(&self) -> usize {
+        let mut total = 0usize;
+        for (slug, board) in &self.boards {
+            if !board.autopilot {
+                continue;
+            }
+            let doing = self.doing_tasks_by_board.get(slug).map_or(0, HashSet::len);
+            let unclaimed = self
+                .unclaimed_worker_runs_by_board
+                .get(slug)
+                .copied()
+                .unwrap_or(0);
+            total = total.saturating_add(doing).saturating_add(unclaimed);
+        }
+        total
+    }
 }
 
 /// Runs the 5-stage scheduler pipeline inside one `BEGIN IMMEDIATE` SQLite transaction.
@@ -585,6 +609,15 @@ pub(crate) fn claim(
 
         if claim_round == 0 {
             first_pass_holds = round_holds;
+        } else {
+            // Preserve quota holds triggered on follow-up rounds of a multi-claim burst
+            // (e.g., daily pace soft throttle capping a burst at 1 worker) so Trail Rule
+            // `scheduler_holds` and `holds_summary` always record the throttle.
+            first_pass_holds.extend(
+                round_holds
+                    .into_iter()
+                    .filter(|h| h.reason == DispatchHoldReason::Quota),
+            );
         }
 
         if fitting.is_empty() {
@@ -1281,7 +1314,12 @@ fn enumerate_candidates(
     let mut out: Vec<Candidate> = Vec::new();
 
     // Index active runs for quick exclusion checks.
+    // Managed `Merge` runs parked in `waiting_external` are NOT excluded from dispatch:
+    // they are re-claimed in place on the next CI poll (once their per-task backoff
+    // expires or task activity clears it) so pending CI never inserts a new `runs` row
+    // every 5 minutes.
     let mut active_task_kinds: HashSet<(TaskId, RunKind)> = HashSet::new();
+    let mut waiting_merge_runs: HashMap<TaskId, &Run> = HashMap::new();
     let mut active_boards_with_runs: HashSet<BoardSlug> = HashSet::new();
     let mut active_verdict_tasks: HashSet<TaskId> = HashSet::new();
     let mut active_triage_tasks: HashSet<TaskId> = HashSet::new();
@@ -1290,6 +1328,11 @@ fn enumerate_candidates(
             active_boards_with_runs.insert(b.clone());
         }
         if let Some(ref tid) = run.task_id {
+            if run.kind == RunKind::Merge && run.state == RunState::WaitingExternal {
+                // `active_runs` is ordered oldest-first; keep the newest waiting merge run.
+                waiting_merge_runs.insert(tid.clone(), run);
+                continue;
+            }
             active_task_kinds.insert((tid.clone(), run.kind));
             if run.kind == RunKind::Verdict {
                 active_verdict_tasks.insert(tid.clone());
@@ -1363,6 +1406,7 @@ fn enumerate_candidates(
         out.push(Candidate {
             key: format!("worker:{}", task.id),
             kind: RunKind::Worker,
+            expedited: task.expedited,
             board: task.board.clone(),
             task_id: Some(task.id.clone()),
             tasks: vec![task.id.clone()],
@@ -1386,7 +1430,7 @@ fn enumerate_candidates(
             conflict_keys,
             likely_paths,
             housekeeping_action: None,
-            existing_queued_run: None,
+            existing_run: None,
         });
     }
 
@@ -1438,7 +1482,12 @@ fn enumerate_candidates(
                     {
                         continue;
                     }
-                    if let Some(latest_merge) = latest_merge_runs.get(&task.id)
+                    if let Some(waiting_merge) = waiting_merge_runs.get(&task.id) {
+                        if is_waiting_merge_in_cooldown(cx, &task.id, &pass_note, waiting_merge)? {
+                            det_deploy_in_cooldown.insert((task.board.clone(), repo.clone()));
+                            continue;
+                        }
+                    } else if let Some(latest_merge) = latest_merge_runs.get(&task.id)
                         && is_merge_in_cooldown(cx, &task.id, &pass_note, latest_merge)?
                     {
                         det_deploy_in_cooldown.insert((task.board.clone(), repo.clone()));
@@ -1476,11 +1525,20 @@ fn enumerate_candidates(
                 if active_task_kinds.contains(&(task.id.clone(), RunKind::Merge)) {
                     continue;
                 }
-                if let Some(latest_merge) = latest_merge_runs.get(&task.id)
-                    && is_merge_in_cooldown(cx, &task.id, &pass_note, latest_merge)?
+                let existing_waiting = if let Some(waiting_merge) = waiting_merge_runs.get(&task.id)
                 {
-                    continue;
-                }
+                    if is_waiting_merge_in_cooldown(cx, &task.id, &pass_note, waiting_merge)? {
+                        continue;
+                    }
+                    Some((waiting_merge.id.clone(), RunState::WaitingExternal))
+                } else {
+                    if let Some(latest_merge) = latest_merge_runs.get(&task.id)
+                        && is_merge_in_cooldown(cx, &task.id, &pass_note, latest_merge)?
+                    {
+                        continue;
+                    }
+                    None
+                };
                 let derived = repo.as_ref().map(|r| ConflictKeySpec {
                     key: format!("repo:{r}:merge"),
                     max: 1,
@@ -1489,6 +1547,7 @@ fn enumerate_candidates(
                 out.push(Candidate {
                     key: format!("merge:{}", task.id),
                     kind: RunKind::Merge,
+                    expedited: task.expedited,
                     board: task.board.clone(),
                     task_id: Some(task.id.clone()),
                     tasks: vec![task.id.clone()],
@@ -1512,7 +1571,7 @@ fn enumerate_candidates(
                     conflict_keys,
                     likely_paths: Vec::new(),
                     housekeeping_action: None,
-                    existing_queued_run: None,
+                    existing_run: existing_waiting,
                 });
             }
         } else {
@@ -1527,6 +1586,7 @@ fn enumerate_candidates(
             out.push(Candidate {
                 key: format!("review:{}", task.id),
                 kind: RunKind::Review,
+                expedited: task.expedited,
                 board: task.board.clone(),
                 task_id: Some(task.id.clone()),
                 tasks: vec![task.id.clone()],
@@ -1550,7 +1610,7 @@ fn enumerate_candidates(
                 conflict_keys: task.conflict_keys.clone(),
                 likely_paths: Vec::new(),
                 housekeeping_action: None,
-                existing_queued_run: None,
+                existing_run: None,
             });
         }
     }
@@ -1568,7 +1628,7 @@ fn enumerate_candidates(
         }
         if batch
             .iter()
-            .any(|e| e.eff_prio == Priority::P1 || e.blocker_fanout > 0)
+            .any(|e| e.task.expedited || e.eff_prio == Priority::P1 || e.blocker_fanout > 0)
         {
             return true;
         }
@@ -1583,8 +1643,10 @@ fn enumerate_candidates(
             continue;
         }
         entries.sort_by(|a, b| {
-            a.eff_prio
-                .cmp(&b.eff_prio)
+            b.task
+                .expedited
+                .cmp(&a.task.expedited)
+                .then_with(|| a.eff_prio.cmp(&b.eff_prio))
                 .then_with(|| a.task.rank.is_none().cmp(&b.task.rank.is_none()))
                 .then_with(|| {
                     a.task
@@ -1609,6 +1671,7 @@ fn enumerate_candidates(
             .min()
             .unwrap_or(first.eff_prio);
         let max_fanout = entries.iter().map(|e| e.blocker_fanout).max().unwrap_or(0);
+        let train_expedited = entries.iter().any(|e| e.task.expedited);
         let mut extra_keys: Vec<ConflictKeySpec> = Vec::new();
         if let Some(ref r) = repo {
             extra_keys.push(ConflictKeySpec {
@@ -1638,9 +1701,14 @@ fn enumerate_candidates(
                 first.task.id
             )
         };
+        let existing_waiting = entries
+            .iter()
+            .find_map(|e| waiting_merge_runs.get(&e.task.id))
+            .map(|r| (r.id.clone(), RunState::WaitingExternal));
         out.push(Candidate {
             key: format!("merge:{}", first.task.id),
             kind: RunKind::Merge,
+            expedited: train_expedited,
             board: board_slug,
             task_id: Some(first.task.id.clone()),
             tasks: entries.iter().map(|e| e.task.id.clone()).collect(),
@@ -1668,14 +1736,16 @@ fn enumerate_candidates(
             conflict_keys,
             likely_paths: Vec::new(),
             housekeeping_action: None,
-            existing_queued_run: None,
+            existing_run: existing_waiting,
         });
     }
 
     for ((board_slug, repo), mut entries) in llm_after_merge_groups {
         entries.sort_by(|a, b| {
-            a.eff_prio
-                .cmp(&b.eff_prio)
+            b.task
+                .expedited
+                .cmp(&a.task.expedited)
+                .then_with(|| a.eff_prio.cmp(&b.eff_prio))
                 .then_with(|| a.task.rank.is_none().cmp(&b.task.rank.is_none()))
                 .then_with(|| {
                     a.task
@@ -1700,6 +1770,7 @@ fn enumerate_candidates(
             .min()
             .unwrap_or(first.eff_prio);
         let max_fanout = entries.iter().map(|e| e.blocker_fanout).max().unwrap_or(0);
+        let train_expedited = entries.iter().any(|e| e.task.expedited);
         let mut extra_keys: Vec<ConflictKeySpec> = Vec::new();
         let mut requires: Vec<String> = Vec::new();
         for e in &entries {
@@ -1732,6 +1803,7 @@ fn enumerate_candidates(
         out.push(Candidate {
             key: format!("review:{}", first.task.id),
             kind: RunKind::Review,
+            expedited: train_expedited,
             board: board_slug,
             task_id: Some(first.task.id.clone()),
             tasks: entries.iter().map(|e| e.task.id.clone()).collect(),
@@ -1761,7 +1833,7 @@ fn enumerate_candidates(
             conflict_keys,
             likely_paths: Vec::new(),
             housekeeping_action: None,
-            existing_queued_run: None,
+            existing_run: None,
         });
     }
 
@@ -1797,7 +1869,8 @@ fn enumerate_candidates(
             continue;
         };
         let lazy_curate_board = board.autopilot && !crate::ops::boards::curate_disabled(board);
-        let fast_lane = p.effective_priority.unwrap_or(p.priority) == Priority::P1
+        let fast_lane = p.expedited
+            || p.effective_priority.unwrap_or(p.priority) == Priority::P1
             || p.origin == Some(TaskOrigin::User)
             || p.report_count >= VERDICT_FAST_LANE_REPORTS;
         if lazy_curate_board && !fast_lane {
@@ -1809,7 +1882,7 @@ fn enumerate_candidates(
             .or_default()
             .push(p);
     }
-    for ((board_slug, parent), mut group) in by_board_parent {
+    for ((board_slug, parent), group) in by_board_parent {
         let Some(board) = boards_map.get(&board_slug) else {
             continue;
         };
@@ -1826,77 +1899,100 @@ fn enumerate_candidates(
         }) {
             continue;
         }
-        group.sort_by(|a, b| {
-            let pa = a.effective_priority.unwrap_or(a.priority);
-            let pb = b.effective_priority.unwrap_or(b.priority);
-            pa.cmp(&pb)
-                .then_with(|| b.report_count.cmp(&a.report_count))
-                .then_with(|| a.rank.is_none().cmp(&b.rank.is_none()))
-                .then_with(|| a.rank.unwrap_or(u32::MAX).cmp(&b.rank.unwrap_or(u32::MAX)))
-                .then_with(|| a.created_at.cmp(&b.created_at))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        let batch: Vec<Task> = group.into_iter().take(JUDGE_TASKS_AT_ONCE).collect();
-        let Some(first) = batch.first() else {
-            continue;
-        };
-        let priority = batch
-            .iter()
-            .map(|t| t.effective_priority.unwrap_or(t.priority))
-            .min()
-            .unwrap_or(Priority::P2);
-        let max_report_count = batch.iter().map(|t| t.report_count).max().unwrap_or(0);
-        let oldest_created_at = batch
-            .iter()
-            .map(|t| t.created_at)
-            .min()
-            .unwrap_or(first.created_at);
-        if debounce_ms > 0
-            && batch.len() < min_batch
-            && priority != Priority::P1
-            && max_report_count < 5
-            && cx
-                .now_ms()
-                .saturating_sub(oldest_created_at.timestamp_millis())
-                < debounce_ms
-        {
-            continue;
-        }
-        let repo = first.repo.clone().or_else(|| board.repos.first().cloned());
         let under = parent
             .as_ref()
             .map_or_else(|| "no parent".to_owned(), |p| format!("under {p}"));
-        out.push(Candidate {
-            key: lock_key.clone(),
-            kind: RunKind::Verdict,
-            board: board_slug.clone(),
-            task_id: Some(first.id.clone()),
-            tasks: batch.iter().map(|t| t.id.clone()).collect(),
-            title: format!("verdict {} ({under})", first.id),
-            priority,
-            rank: first.rank,
-            size: first.size,
-            report_count: max_report_count,
-            blocker_fanout: 0,
-            created_at: first.created_at,
-            ready_at: first.ready_at.unwrap_or(first.created_at),
-            cost_units: 1,
-            weight_tier: ResourceWeight::Light,
-            repo,
-            needs_local_repo: true,
-            zero_llm: false,
-            requires: Vec::new(),
-            tolerations: first.tolerations.clone(),
-            affinity: first.affinity.clone(),
-            preferred_runner: single_shot_judge_preferred_runner(first.preferred_runner.clone()),
-            conflict_keys: vec![ConflictKeySpec {
-                key: lock_key,
-                max: 1,
-            }],
-            likely_paths: Vec::new(),
-            housekeeping_action: None,
-            existing_queued_run: None,
-        });
+        let sort_proposals = |items: &mut Vec<Task>| {
+            items.sort_by(|a, b| {
+                let pa = a.effective_priority.unwrap_or(a.priority);
+                let pb = b.effective_priority.unwrap_or(b.priority);
+                pa.cmp(&pb)
+                    .then_with(|| b.report_count.cmp(&a.report_count))
+                    .then_with(|| a.rank.is_none().cmp(&b.rank.is_none()))
+                    .then_with(|| a.rank.unwrap_or(u32::MAX).cmp(&b.rank.unwrap_or(u32::MAX)))
+                    .then_with(|| a.created_at.cmp(&b.created_at))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+        };
+        // Partition expedited proposals apart from normal ones so expedited proposals skip
+        // batch debounce and are never bundled with unexpedited proposals.
+        let (mut exp_group, mut norm_group): (Vec<Task>, Vec<Task>) =
+            group.into_iter().partition(|t| t.expedited);
+        sort_proposals(&mut exp_group);
+        sort_proposals(&mut norm_group);
+
+        for (is_expedited, sub_group) in [(true, exp_group), (false, norm_group)] {
+            if sub_group.is_empty() {
+                continue;
+            }
+            let batch: Vec<Task> = sub_group.into_iter().take(JUDGE_TASKS_AT_ONCE).collect();
+            let Some(first) = batch.first() else {
+                continue;
+            };
+            let priority = batch
+                .iter()
+                .map(|t| t.effective_priority.unwrap_or(t.priority))
+                .min()
+                .unwrap_or(Priority::P2);
+            let max_report_count = batch.iter().map(|t| t.report_count).max().unwrap_or(0);
+            let oldest_created_at = batch
+                .iter()
+                .map(|t| t.created_at)
+                .min()
+                .unwrap_or(first.created_at);
+            if !is_expedited
+                && debounce_ms > 0
+                && batch.len() < min_batch
+                && priority != Priority::P1
+                && max_report_count < 5
+                && cx
+                    .now_ms()
+                    .saturating_sub(oldest_created_at.timestamp_millis())
+                    < debounce_ms
+            {
+                continue;
+            }
+            let repo = first.repo.clone().or_else(|| board.repos.first().cloned());
+            let key = if is_expedited {
+                format!("{lock_key}:expedited")
+            } else {
+                lock_key.clone()
+            };
+            out.push(Candidate {
+                key,
+                kind: RunKind::Verdict,
+                expedited: is_expedited,
+                board: board_slug.clone(),
+                task_id: Some(first.id.clone()),
+                tasks: batch.iter().map(|t| t.id.clone()).collect(),
+                title: format!("verdict {} ({under})", first.id),
+                priority,
+                rank: first.rank,
+                size: first.size,
+                report_count: max_report_count,
+                blocker_fanout: 0,
+                created_at: first.created_at,
+                ready_at: first.ready_at.unwrap_or(first.created_at),
+                cost_units: 1,
+                weight_tier: ResourceWeight::Light,
+                repo,
+                needs_local_repo: true,
+                zero_llm: false,
+                requires: Vec::new(),
+                tolerations: first.tolerations.clone(),
+                affinity: first.affinity.clone(),
+                preferred_runner: single_shot_judge_preferred_runner(
+                    first.preferred_runner.clone(),
+                ),
+                conflict_keys: vec![ConflictKeySpec {
+                    key: lock_key.clone(),
+                    max: 1,
+                }],
+                likely_paths: Vec::new(),
+                housekeeping_action: None,
+                existing_run: None,
+            });
+        }
     }
 
     // 6. Triage: ready feedback items on `feedback_board` when active & autopilot on.
@@ -1917,17 +2013,66 @@ fn enumerate_candidates(
                 && !conflict_locks.contains_key(&format!("triage:{}", t.id))
                 && !legacy_judge_tasks.contains(&(JudgeKind::Triage, t.id.clone()))
         });
-        fb_items.sort_by(|a, b| {
-            let pa = a.effective_priority.unwrap_or(a.priority);
-            let pb = b.effective_priority.unwrap_or(b.priority);
-            pa.cmp(&pb)
-                .then_with(|| b.report_count.cmp(&a.report_count))
-                .then_with(|| a.rank.is_none().cmp(&b.rank.is_none()))
-                .then_with(|| a.rank.unwrap_or(u32::MAX).cmp(&b.rank.unwrap_or(u32::MAX)))
-                .then_with(|| a.created_at.cmp(&b.created_at))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        for chunk in fb_items.chunks(JUDGE_TASKS_AT_ONCE) {
+        let sort_fb = |items: &mut Vec<Task>| {
+            items.sort_by(|a, b| {
+                let pa = a.effective_priority.unwrap_or(a.priority);
+                let pb = b.effective_priority.unwrap_or(b.priority);
+                pa.cmp(&pb)
+                    .then_with(|| b.report_count.cmp(&a.report_count))
+                    .then_with(|| a.rank.is_none().cmp(&b.rank.is_none()))
+                    .then_with(|| a.rank.unwrap_or(u32::MAX).cmp(&b.rank.unwrap_or(u32::MAX)))
+                    .then_with(|| a.created_at.cmp(&b.created_at))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+        };
+        let (mut exp_items, mut norm_items): (Vec<Task>, Vec<Task>) =
+            fb_items.into_iter().partition(|t| t.expedited);
+        sort_fb(&mut exp_items);
+        sort_fb(&mut norm_items);
+
+        // Expedited feedback items always run as singletons and skip batch debounce.
+        for item in exp_items {
+            let priority = item.effective_priority.unwrap_or(item.priority);
+            let repo = item
+                .repo
+                .clone()
+                .or_else(|| fb_board.repos.first().cloned());
+            let lock_key = format!("triage:{}", item.id);
+            out.push(Candidate {
+                key: lock_key.clone(),
+                kind: RunKind::Triage,
+                expedited: true,
+                board: fb_board.slug.clone(),
+                task_id: Some(item.id.clone()),
+                tasks: vec![item.id.clone()],
+                title: format!("triage {}", item.id),
+                priority,
+                rank: item.rank,
+                size: item.size,
+                report_count: item.report_count,
+                blocker_fanout: 0,
+                created_at: item.created_at,
+                ready_at: item.ready_at.unwrap_or(item.created_at),
+                cost_units: 1,
+                weight_tier: ResourceWeight::Light,
+                repo,
+                needs_local_repo: true,
+                zero_llm: false,
+                requires: Vec::new(),
+                tolerations: item.tolerations,
+                affinity: item.affinity,
+                preferred_runner: single_shot_judge_preferred_runner(item.preferred_runner),
+                conflict_keys: vec![ConflictKeySpec {
+                    key: lock_key,
+                    max: 1,
+                }],
+                likely_paths: Vec::new(),
+                housekeeping_action: None,
+                existing_run: None,
+            });
+        }
+
+        for chunk in norm_items.chunks(JUDGE_TASKS_AT_ONCE) {
             let first = &chunk[0];
             let priority = chunk
                 .iter()
@@ -1965,6 +2110,7 @@ fn enumerate_candidates(
             out.push(Candidate {
                 key: format!("triage:{}", first.id),
                 kind: RunKind::Triage,
+                expedited: false,
                 board: fb_board.slug.clone(),
                 task_id: Some(first.id.clone()),
                 tasks: chunk.iter().map(|t| t.id.clone()).collect(),
@@ -1990,7 +2136,7 @@ fn enumerate_candidates(
                 conflict_keys,
                 likely_paths: Vec::new(),
                 housekeeping_action: None,
-                existing_queued_run: None,
+                existing_run: None,
             });
         }
     }
@@ -2042,6 +2188,7 @@ fn enumerate_candidates(
         out.push(Candidate {
             key: lock_key.clone(),
             kind: RunKind::Goal,
+            expedited: false,
             board: slug.clone(),
             task_id: last_done_task.clone(),
             tasks: last_done_task.into_iter().collect(),
@@ -2068,7 +2215,7 @@ fn enumerate_candidates(
             }],
             likely_paths: Vec::new(),
             housekeeping_action: None,
-            existing_queued_run: None,
+            existing_run: None,
         });
     }
 
@@ -2130,6 +2277,7 @@ fn enumerate_candidates(
         out.push(Candidate {
             key: lock_key.clone(),
             kind: RunKind::Curate,
+            expedited: false,
             board: slug.clone(),
             task_id: None,
             tasks: Vec::new(),
@@ -2156,7 +2304,7 @@ fn enumerate_candidates(
             }],
             likely_paths: Vec::new(),
             housekeeping_action: None,
-            existing_queued_run: None,
+            existing_run: None,
         });
     }
 
@@ -2190,32 +2338,44 @@ fn enumerate_candidates(
         } else {
             ResourceWeight::Standard
         };
-        let (priority, rank, size, report_count, requires, tolerations, affinity, conflict_keys) =
-            match linked_task {
-                Some(t) => (
-                    t.effective_priority.unwrap_or(t.priority),
-                    t.rank,
-                    t.size,
-                    t.report_count,
-                    t.requires,
-                    t.tolerations,
-                    t.affinity,
-                    t.conflict_keys,
-                ),
-                None => (
-                    Priority::P2,
-                    None,
-                    None,
-                    0,
-                    Vec::new(),
-                    Vec::new(),
-                    None,
-                    Vec::new(),
-                ),
-            };
+        let (
+            expedited,
+            priority,
+            rank,
+            size,
+            report_count,
+            requires,
+            tolerations,
+            affinity,
+            conflict_keys,
+        ) = match linked_task {
+            Some(t) => (
+                t.expedited,
+                t.effective_priority.unwrap_or(t.priority),
+                t.rank,
+                t.size,
+                t.report_count,
+                t.requires,
+                t.tolerations,
+                t.affinity,
+                t.conflict_keys,
+            ),
+            None => (
+                false,
+                Priority::P2,
+                None,
+                None,
+                0,
+                Vec::new(),
+                Vec::new(),
+                None,
+                Vec::new(),
+            ),
+        };
         out.push(Candidate {
             key: format!("command:{}", run.id),
             kind: RunKind::Command,
+            expedited,
             board: board_slug.clone(),
             task_id: run.task_id.clone(),
             tasks: run.task_id.iter().cloned().collect(),
@@ -2242,7 +2402,7 @@ fn enumerate_candidates(
             conflict_keys,
             likely_paths: Vec::new(),
             housekeeping_action: None,
-            existing_queued_run: Some(run.id.clone()),
+            existing_run: Some((run.id.clone(), RunState::Queued)),
         });
     }
 
@@ -2262,10 +2422,10 @@ fn enumerate_housekeeping(
     // (a) Answered asks on active autopilot boards whose asking agent is gone/unreachable
     //     while the task is still held (`doing | blocked | review`) and no live managed run
     //     or pending sticky wake is actively handling wake-up for that agent.
-    let gone_asks: Vec<(i64, BoardSlug, TaskId, AgentId, Priority, i64)> = cx
+    let gone_asks: Vec<(i64, BoardSlug, TaskId, AgentId, Priority, i64, bool)> = cx
         .db
         .prepare_cached(
-            "SELECT a.id, a.board, a.task, a.agent, t.priority, COALESCE(a.answered_at, a.created_at) \
+            "SELECT a.id, a.board, a.task, a.agent, t.priority, COALESCE(a.answered_at, a.created_at), t.expedited \
              FROM asks a \
              JOIN boards b ON b.slug = a.board \
              JOIN tasks t ON t.id = a.task \
@@ -2317,11 +2477,12 @@ fn enumerate_housekeeping(
                 parse_id(&r.get::<_, String>(3)?)?,
                 parse_enum(&r.get::<_, String>(4)?)?,
                 r.get(5)?,
+                r.get::<_, i64>(6)? != 0,
             ))
         })?
         .collect::<rusqlite::Result<_>>()?;
 
-    for (ask_id, board, task_id, asker, priority, answered_at) in gone_asks {
+    for (ask_id, board, task_id, asker, priority, answered_at, expedited) in gone_asks {
         let lock_key = format!("housekeeping:ask:{ask_id}");
         if conflict_locks.contains_key(&lock_key)
             || active_task_kinds.contains(&(task_id.clone(), RunKind::Housekeeping))
@@ -2350,6 +2511,7 @@ fn enumerate_housekeeping(
         out.push(Candidate {
             key: lock_key.clone(),
             kind: RunKind::Housekeeping,
+            expedited,
             board,
             task_id: Some(task_id.clone()),
             tasks: vec![task_id.clone()],
@@ -2380,7 +2542,7 @@ fn enumerate_housekeeping(
                 task_id,
                 asker: Some(asker),
             }),
-            existing_queued_run: None,
+            existing_run: None,
         });
     }
 
@@ -2486,6 +2648,7 @@ fn enumerate_housekeeping(
         out.push(Candidate {
             key: lock_key.clone(),
             kind: RunKind::Housekeeping,
+            expedited: task.expedited,
             board: task.board.clone(),
             task_id: Some(task.id.clone()),
             tasks: vec![task.id.clone()],
@@ -2516,7 +2679,7 @@ fn enumerate_housekeeping(
                 owner: owner.clone(),
                 away_since,
             }),
-            existing_queued_run: None,
+            existing_run: None,
         });
     }
 
@@ -2695,14 +2858,33 @@ fn load_latest_terminal_merge_runs(
     Ok(out)
 }
 
-/// Returns `true` when `latest_merge` places `task_id` in per-task merge cooldown or
-/// `unclear` suppression for the current standing `pass_note`.
-fn is_merge_in_cooldown(
+/// SQL predicate matching real task activity (`note_added` or `task_updated` excluding
+/// empty-field server notices and pure `["rank"]` shifts from sibling task ranking).
+const REAL_MERGE_ACTIVITY_SQL: &str = "( \
+    type = 'note_added' \
+    OR ( \
+        type = 'task_updated' \
+        AND NOT ( \
+            actor = 'server' \
+            AND COALESCE(json_array_length(json_extract(payload, '$.fields')), 0) = 0 \
+        ) \
+        AND COALESCE(json_extract(payload, '$.fields'), '') != '[\"rank\"]' \
+    ) \
+)";
+
+struct MergeCooldownAnchors {
+    pass_note_seq: Option<i64>,
+    latest_review: Option<(i64, i64)>,
+    merge_created_seq: Option<i64>,
+    merge_latest_seq: Option<i64>,
+}
+
+fn load_merge_cooldown_anchors(
     cx: &Ctx<'_>,
     task_id: &TaskId,
     pass_note: &Note,
-    latest_merge: &LatestMergeRun,
-) -> Result<bool> {
+    run_id: &str,
+) -> Result<MergeCooldownAnchors> {
     let pass_note_seq: Option<i64> = cx
         .db
         .prepare_cached(
@@ -2723,27 +2905,132 @@ fn is_merge_in_cooldown(
         )?
         .query_row([task_id.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
-    let (merge_created_seq, merge_ended_seq): (Option<i64>, Option<i64>) = cx
+    let (merge_created_seq, merge_latest_seq): (Option<i64>, Option<i64>) = cx
         .db
         .prepare_cached(
             "SELECT MIN(seq), MAX(seq) FROM events \
              WHERE task = ?1 AND type IN ('run_created', 'run_updated') \
                AND json_extract(payload, '$.run_id') = ?2",
         )?
-        .query_row(params![task_id.as_str(), &latest_merge.id], |r| {
+        .query_row(params![task_id.as_str(), run_id], |r| {
             Ok((r.get(0)?, r.get(1)?))
         })?;
+    Ok(MergeCooldownAnchors {
+        pass_note_seq,
+        latest_review,
+        merge_created_seq,
+        merge_latest_seq,
+    })
+}
+
+fn has_newer_merge_activity(
+    cx: &Ctx<'_>,
+    task_id: &TaskId,
+    after_seq: Option<i64>,
+    after_ms: i64,
+) -> Result<bool> {
+    let sql = format!(
+        "SELECT EXISTS ( \
+             SELECT 1 FROM events \
+             WHERE task = ?1 \
+               AND {REAL_MERGE_ACTIVITY_SQL} \
+               AND ( \
+                   (?2 IS NOT NULL AND seq > ?2) \
+                   OR (?2 IS NULL AND at > ?3) \
+               ) \
+         )"
+    );
+    Ok(cx
+        .db
+        .prepare_cached(&sql)?
+        .query_row(params![task_id.as_str(), after_seq, after_ms], |r| r.get(0))?)
+}
+
+/// Returns `true` when `waiting_merge` (a managed `RunKind::Merge` run parked in
+/// `waiting_external`) is still within its per-task backoff window for the current
+/// standing `pass_note`.
+fn is_waiting_merge_in_cooldown(
+    cx: &Ctx<'_>,
+    task_id: &TaskId,
+    pass_note: &Note,
+    waiting_merge: &Run,
+) -> Result<bool> {
+    let anchors = load_merge_cooldown_anchors(cx, task_id, pass_note, waiting_merge.id.as_str())?;
+    let last_polled_ms = waiting_merge.updated_at.timestamp_millis();
+
+    // A newer standing `review: pass` note or newer move to `review` clears cooldown
+    // immediately so the parked merge run re-polls right away.
+    let before_pass = match (anchors.merge_latest_seq, anchors.pass_note_seq) {
+        (Some(m_seq), Some(p_seq)) => m_seq < p_seq,
+        _ => last_polled_ms < pass_note.at.timestamp_millis(),
+    };
+    if before_pass {
+        return Ok(false);
+    }
+    if let Some((review_seq, review_at_ms)) = anchors.latest_review {
+        let before_review = match anchors.merge_latest_seq {
+            Some(m_seq) => m_seq < review_seq,
+            None => last_polled_ms < review_at_ms,
+        };
+        if before_review {
+            return Ok(false);
+        }
+    }
+
+    let outcome_reason = waiting_merge
+        .outcome
+        .as_ref()
+        .and_then(|v| v.get("reason"))
+        .and_then(serde_json::Value::as_str);
+    let poll_count = waiting_merge
+        .outcome
+        .as_ref()
+        .and_then(|v| v.get("poll_count"))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(1);
+
+    let cooldown_ms = if outcome_reason.is_some_and(|r| r.starts_with("checks failed")) {
+        MERGE_COOLDOWN_CHECKS_FAILED_MS
+    } else {
+        let idx = poll_count
+            .saturating_sub(1)
+            .min(MERGE_COOLDOWN_DEFERRED_BACKOFF_MS.len() - 1);
+        MERGE_COOLDOWN_DEFERRED_BACKOFF_MS[idx]
+    };
+
+    if cx.now_ms() >= last_polled_ms.saturating_add(cooldown_ms) {
+        return Ok(false);
+    }
+
+    Ok(!has_newer_merge_activity(
+        cx,
+        task_id,
+        anchors.merge_latest_seq,
+        last_polled_ms,
+    )?)
+}
+
+/// Returns `true` when `latest_merge` places `task_id` in per-task merge cooldown or
+/// `unclear` suppression for the current standing `pass_note`.
+fn is_merge_in_cooldown(
+    cx: &Ctx<'_>,
+    task_id: &TaskId,
+    pass_note: &Note,
+    latest_merge: &LatestMergeRun,
+) -> Result<bool> {
+    let anchors = load_merge_cooldown_anchors(cx, task_id, pass_note, &latest_merge.id)?;
 
     // Ignore merge runs that predate the current standing pass note or a newer move to review.
-    let before_pass = match (merge_created_seq, pass_note_seq) {
+    let before_pass = match (anchors.merge_created_seq, anchors.pass_note_seq) {
         (Some(m_seq), Some(p_seq)) => m_seq < p_seq,
         _ => latest_merge.created_at_ms < pass_note.at.timestamp_millis(),
     };
     if before_pass {
         return Ok(false);
     }
-    if let Some((review_seq, review_at_ms)) = latest_review {
-        let before_review = match merge_created_seq {
+    if let Some((review_seq, review_at_ms)) = anchors.latest_review {
+        let before_review = match anchors.merge_created_seq {
             Some(m_seq) => m_seq < review_seq,
             None => latest_merge.created_at_ms < review_at_ms,
         };
@@ -2778,16 +3065,16 @@ fn is_merge_in_cooldown(
                 MERGE_COOLDOWN_CHECKS_FAILED_MS
             } else {
                 let mut floor_ms = pass_note.at.timestamp_millis();
-                if let Some((_, review_at_ms)) = latest_review {
+                if let Some((_, review_at_ms)) = anchors.latest_review {
                     floor_ms = floor_ms.max(review_at_ms);
                 }
+                let prev_sql = format!(
+                    "SELECT MAX(at) FROM events \
+                     WHERE task = ?1 AND {REAL_MERGE_ACTIVITY_SQL} AND at < ?2"
+                );
                 let prev_activity_ms: Option<i64> = cx
                     .db
-                    .prepare_cached(
-                        "SELECT MAX(at) FROM events \
-                         WHERE task = ?1 AND type IN ('note_added', 'task_updated') \
-                           AND at < ?2",
-                    )?
+                    .prepare_cached(&prev_sql)?
                     .query_row(params![task_id.as_str(), latest_merge.created_at_ms], |r| {
                         r.get(0)
                     })?;
@@ -2840,24 +3127,12 @@ fn is_merge_in_cooldown(
         return Ok(false);
     }
 
-    let newer_activity: bool = cx
-        .db
-        .prepare_cached(
-            "SELECT EXISTS ( \
-                 SELECT 1 FROM events \
-                 WHERE task = ?1 \
-                   AND type IN ('note_added', 'task_updated') \
-                   AND ( \
-                       (?2 IS NOT NULL AND seq > ?2) \
-                       OR (?2 IS NULL AND at > ?3) \
-                   ) \
-             )",
-        )?
-        .query_row(
-            params![task_id.as_str(), merge_ended_seq, latest_merge.ended_at_ms],
-            |r| r.get(0),
-        )?;
-    Ok(!newer_activity)
+    Ok(!has_newer_merge_activity(
+        cx,
+        task_id,
+        anchors.merge_latest_seq,
+        latest_merge.ended_at_ms,
+    )?)
 }
 
 struct LlmTerminalRunRow {
@@ -3248,6 +3523,12 @@ fn admit_candidate(
 ) -> std::result::Result<(), (DispatchHoldReason, String, Option<String>)> {
     // LLM quota & pace gate (zero-LLM deterministic runs are exempt).
     let mut pace_limit = board.parallel_tasks;
+    let expedite_soft_bypass = cand.expedited
+        && board.autopilot
+        && matches!(
+            cand.kind,
+            RunKind::Triage | RunKind::Verdict | RunKind::Worker | RunKind::Review
+        );
     if !cand.zero_llm
         && let Some(ref usage) = state.usage
     {
@@ -3265,24 +3546,31 @@ fn admit_candidate(
             ));
         }
         pace_limit = usage.pace_limit(board.parallel_tasks, cx.now);
-        // Review judges skip the soft daily pace hold (ask #203 / agent-board-618);
-        // usage_stop_at (above) and the weekly hard reserve line still hold them.
+        // Review judges skip the soft daily pace hold (ask #203 / agent-board-618), and
+        // user-expedited triage/verdict/worker/review candidates on active autopilot boards
+        // bypass soft daily pace with 1 worker slot (`board.parallel_tasks.min(1)`);
+        // `usage_stop_at` (above) and the weekly hard reserve line still hold everything.
         let hard_held = usage.hard_line_reached(cx.now);
-        if pace_limit == 0 && (cand.kind != RunKind::Review || hard_held) {
-            let detail = if hard_held {
-                format!(
-                    "board {} held by weekly usage hard reserve pace limit (0)",
-                    board.slug
-                )
-            } else {
-                format!("board {} held by weekly usage pace limit (0)", board.slug)
-            };
-            return Err((DispatchHoldReason::Quota, detail, None));
+        if pace_limit == 0 {
+            if hard_held || (cand.kind != RunKind::Review && !expedite_soft_bypass) {
+                let detail = if hard_held {
+                    format!(
+                        "board {} held by weekly usage hard reserve pace limit (0)",
+                        board.slug
+                    )
+                } else {
+                    format!("board {} held by weekly usage pace limit (0)", board.slug)
+                };
+                return Err((DispatchHoldReason::Quota, detail, None));
+            }
+            if expedite_soft_bypass {
+                pace_limit = board.parallel_tasks.min(1);
+            }
         }
     }
 
-    // Worker-only `parallel_tasks` cap and review-backlog backpressure. Never blocks
-    // review/merge/verdict/triage/goal/housekeeping!
+    // Worker-only `parallel_tasks` cap, daily-pace soft concurrency throttle, and
+    // review-backlog backpressure. Never blocks review/merge/verdict/triage/goal/housekeeping!
     if cand.kind == RunKind::Worker {
         let doing_count = state
             .doing_tasks_by_board
@@ -3294,6 +3582,40 @@ fn admit_candidate(
             .copied()
             .unwrap_or(0);
         let in_flight = doing_count + unclaimed;
+        // Soft concurrency throttle once daily burn reaches 80% of today's share (or within
+        // `PACE_NEAR_POINTS` of today's line): cap active workers to 1 across boards sharing
+        // this quota bucket and record a Trail Rule `quota` hold so in-flight bursts do not
+        // overshoot the daily cap.
+        if !cand.zero_llm
+            && let Some(ref usage) = state.usage
+            && usage.soft_throttled(cx.now)
+        {
+            let fleet_in_flight = state.total_in_flight_autopilot_workers();
+            if fleet_in_flight >= 1 {
+                let (week_pct, anchor, line, projected, throttle_at) =
+                    match (usage.seven_day, usage.pace_at(cx.now)) {
+                        (Some(w), Some(p)) => (
+                            w.percent,
+                            p.anchor,
+                            p.line,
+                            p.projected,
+                            p.soft_throttle_line(),
+                        ),
+                        _ => (0.0, 0.0, 0.0, 0.0, 0.0),
+                    };
+                return Err((
+                    DispatchHoldReason::Quota,
+                    format!(
+                        "board {} held by daily pace soft throttle (worker cap 1): \
+                         fleet_in_flight={fleet_in_flight}, board_in_flight={in_flight}, \
+                         week={week_pct:.1}%, projected={projected:.1}%, \
+                         anchor={anchor:.1}%, line={line:.1}%, throttle_at={throttle_at:.1}%",
+                        board.slug,
+                    ),
+                    None,
+                ));
+            }
+        }
         let cap = board.parallel_tasks.min(pace_limit) as usize;
         if in_flight >= cap {
             return Err((
@@ -3550,6 +3872,7 @@ pub(crate) fn weight_label(weight: ResourceWeight) -> &'static str {
 pub(crate) struct ScoreInputs<'a> {
     pub now_ms: i64,
     pub kind: RunKind,
+    pub expedited: bool,
     pub priority: Priority,
     pub rank: Option<u32>,
     pub ready_at_ms: i64,
@@ -3586,11 +3909,20 @@ pub(crate) fn score_candidate_base(
     // 1. Kind band (finish WIP before starting new work).
     let kind = w.w_kind * 5_000.0 * kind_factor(input.kind);
 
-    // 2. Strict non-overlapping priority band (`p1 > p2 > p3`, never inverted by age/fair-share).
-    let priority = match input.priority {
-        Priority::P1 => 10_000.0,
-        Priority::P2 => 5_000.0,
-        Priority::P3 => 0.0,
+    // 2. Strict non-overlapping priority band (`expedited P1..P3 > P1 > P2 > P3`, never inverted
+    //    by age/fair-share and strictly inside the 25_000-point inter-kind band gap).
+    let priority = if input.expedited {
+        match input.priority {
+            Priority::P1 => 20_000.0,
+            Priority::P2 => 17_000.0,
+            Priority::P3 => 14_000.0,
+        }
+    } else {
+        match input.priority {
+            Priority::P1 => 10_000.0,
+            Priority::P2 => 5_000.0,
+            Priority::P3 => 0.0,
+        }
     };
 
     // 3. Explicit Frontier rank primary inside each priority band; deterministic WSJF among
@@ -3715,6 +4047,7 @@ fn compute_base_score(
         &ScoreInputs {
             now_ms: cx.now_ms(),
             kind: cand.kind,
+            expedited: cand.expedited,
             priority: cand.priority,
             rank: cand.rank,
             ready_at_ms: cand.ready_at.timestamp_millis(),
@@ -3754,13 +4087,14 @@ fn grant_candidate(
     let policy_version = policy.version.as_str();
 
     let (run_id, event_type, cleared_agent) =
-        if let Some(ref existing_id) = cand.existing_queued_run {
+        if let Some((ref existing_id, expected_state)) = cand.existing_run {
+            let expected_str = enum_str(&expected_state);
             // Clear any cross-device `dispatch:<other>` agent_id before reassigning device so the
             // run never violates the device/dispatch-agent invariant.
             let existing_agent: Option<String> = cx
                 .db
-                .prepare_cached("SELECT agent_id FROM runs WHERE id = ?1 AND state = 'queued'")?
-                .query_row([existing_id.as_str()], |r| r.get(0))
+                .prepare_cached("SELECT agent_id FROM runs WHERE id = ?1 AND state = ?2")?
+                .query_row(params![existing_id.as_str(), &expected_str], |r| r.get(0))
                 .optional()?
                 .flatten();
             let clear_agent = existing_agent
@@ -3771,8 +4105,9 @@ fn grant_candidate(
             let updated = cx.db.execute(
                 "UPDATE runs SET state = 'leased', device = ?2, runner = ?3, \
              agent_id = CASE WHEN ?4 THEN NULL ELSE agent_id END, \
-             lease_expires_at = ?5, policy_version = ?6, updated_at = ?7 \
-             WHERE id = ?1 AND state = 'queued'",
+             lease_expires_at = ?5, policy_version = ?6, title = ?7, \
+             task_id = COALESCE(?8, task_id), updated_at = ?9 \
+             WHERE id = ?1 AND state = ?10",
                 params![
                     existing_id.as_str(),
                     device.as_str(),
@@ -3780,12 +4115,15 @@ fn grant_candidate(
                     clear_agent,
                     lease_expires_at,
                     policy_version,
+                    cand.title,
+                    cand.task_id.as_ref().map(TaskId::as_str),
                     now,
+                    &expected_str,
                 ],
             )?;
             if updated == 0 {
                 return Err(crate::error::refused(
-                    format!("queued run {existing_id} was already claimed"),
+                    format!("run {existing_id} (expected {expected_str}) was already claimed"),
                     "retry POST /v1/dispatch/claim",
                 ));
             }
@@ -3827,6 +4165,9 @@ fn grant_candidate(
         };
 
     let acquired = acquire_conflict_locks(cx, &run_id, &cand.conflict_keys)?;
+    if cand.kind == RunKind::Merge && cand.tasks.len() > 1 {
+        crate::ops::runs::cancel_superseded_waiting_merge_runs(cx, &run_id, &cand.tasks, actor)?;
+    }
 
     let mut payload = serde_json::json!({
         "run_id": run_id,
@@ -3842,8 +4183,8 @@ fn grant_candidate(
         "score": score,
         "score_breakdown": breakdown,
     });
-    if cand.existing_queued_run.is_some() {
-        payload["from"] = serde_json::json!(RunState::Queued);
+    if let Some((_, expected_state)) = cand.existing_run {
+        payload["from"] = serde_json::json!(expected_state);
         payload["to"] = serde_json::json!(RunState::Leased);
         let mut fields = vec!["state", "device", "runner"];
         if cleared_agent {
@@ -3856,6 +4197,9 @@ fn grant_candidate(
     }
     if !cand.tasks.is_empty() {
         payload["tasks"] = serde_json::json!(cand.tasks);
+    }
+    if cand.expedited {
+        payload["expedited"] = serde_json::json!(true);
     }
     if let Some(ref action) = cand.housekeeping_action {
         payload["housekeeping_action"] = serde_json::json!(action);

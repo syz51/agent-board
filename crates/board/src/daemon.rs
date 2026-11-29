@@ -77,6 +77,7 @@ use crate::runner::{
 };
 use crate::state;
 use crate::t3::{SendMode, T3, T3Cli, TimedOut, folder_gone};
+use crate::t3_mcp::T3Mcp;
 use crate::usage::UsageSource;
 use crate::worktree::WorktreeManager;
 
@@ -172,6 +173,19 @@ pub const START_RETRY_MAX: TimeDelta = TimeDelta::minutes(30);
 /// handle its work cleanly instead of stalling reconcile (`agent-board-778`).
 pub const TCC_REPO_BACKOFF_FIRST: TimeDelta = TimeDelta::minutes(5);
 pub const TCC_REPO_BACKOFF_MAX: TimeDelta = TimeDelta::minutes(30);
+/// Initial device-wide backoff for a runner (e.g. `acp`) after a runner-wide authentication
+/// error (`-32000: Authentication required` / `auth_required`), scaling across
+/// [`RUNNER_AUTH_BACKOFF_SECS`] up to [`RUNNER_AUTH_BACKOFF_MAX`] so healthy peer devices
+/// claim runs while this device waits for credentials to recover (`agent-board-825`).
+pub const RUNNER_AUTH_BACKOFF_FIRST: TimeDelta = TimeDelta::seconds(60);
+pub const RUNNER_AUTH_BACKOFF_MAX: TimeDelta = TimeDelta::seconds(300);
+const RUNNER_AUTH_BACKOFF_SECS: [i64; 3] = [60, 120, 300];
+/// Elapsed time after a previous runner auth backoff window expired before resetting the streak.
+const RUNNER_AUTH_BACKOFF_STREAK_RESET: TimeDelta = TimeDelta::minutes(30);
+/// Maximum exponential backoff for failing or unauthenticated `antigravity -p /usage` CLI probes
+/// (`5m -> 10m -> 20m -> 30m`) so unauthenticated hosts do not burn 20s per reconcile tick
+/// (`agent-board-825`).
+pub const ANTIGRAVITY_USAGE_BACKOFF_MAX: TimeDelta = TimeDelta::minutes(30);
 /// Events whose handling failed on a transient error are retried for this long.
 pub const RETRY_EVENTS_FOR: TimeDelta = TimeDelta::minutes(30);
 const RETRY_EVENTS_MAX: usize = 500;
@@ -189,6 +203,11 @@ pub const RUN_LEASE_RENEW_EVERY: TimeDelta = TimeDelta::seconds(30);
 
 /// Safety cap on how many pull claims a single reconcile pass may perform.
 const PULL_CLAIMS_PER_TICK_MAX: usize = 16;
+/// Minimum remaining [`Timing::reconcile_budget`] required before `reconcile_pull` issues a
+/// new `POST /v1/dispatch/claim` call, leaving headroom for the claim round-trip, `local_runs`
+/// intent write, and runner spawn so `reconcile_logged` does not cancel an in-flight claim
+/// mid-response (`agent-board-822`).
+const PULL_CLAIM_BUDGET_MARGIN: Duration = Duration::from_secs(15);
 /// Exponential backoff schedule (seconds) for daemon-side fallback when talking to an older
 /// server that lacks server-side fast spawn-failure backoff (`agent-board-818`).
 const LLM_SPAWN_BACKOFF_SECS: [i64; 4] = [30, 60, 120, 300];
@@ -1456,10 +1475,25 @@ impl SelfRestarter for RealSelfRestarter {
 }
 
 /// Completion summary returned by a background deterministic `after-merge-deploy` task.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct BgMergeResult {
     local_state: LocalRunState,
     check_self_restart: bool,
+    pending_sync: Option<PendingTerminalSync>,
+}
+
+/// Deferred terminal `PATCH /v1/runs/{id}` stored inside `local_runs.meta_json`
+/// (`"pending_terminal_sync"`) when a server PATCH fails transiently (e.g. 502) so the next
+/// [`Daemon::reconcile_stale_local_runs`] pass finishes the server transition once the server
+/// recovers instead of leaving the server run leased until orphan sweep (`agent-board-822`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct PendingTerminalSync {
+    server_state: RunState,
+    local_state: LocalRunState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    outcome: Option<serde_json::Value>,
 }
 
 /// Wraps an [`UpgradeDeployer`] and records whether `run_upgrade` was actually invoked.
@@ -1490,6 +1524,22 @@ impl UpgradeDeployer for TrackingDeployer {
         self.invoked.store(true, Ordering::Release);
         self.inner.run_upgrade(project, sha)
     }
+}
+
+/// Returns true when a run's `outcome` JSON already carries non-zero token usage counters.
+fn outcome_has_tokens(outcome: Option<&serde_json::Value>) -> bool {
+    let Some(obj) = outcome.and_then(serde_json::Value::as_object) else {
+        return false;
+    };
+    obj.get("tokens_in")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0)
+        > 0
+        || obj
+            .get("tokens_out")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+            > 0
 }
 
 pub struct Daemon<T: T3 + 'static> {
@@ -1550,6 +1600,13 @@ pub struct Daemon<T: T3 + 'static> {
     orphaned_transcripts_checked: bool,
     /// Run ids already archived (or confirmed not needing archival) in this daemon process.
     archived_transcripts: BTreeSet<String>,
+    /// Path to T3 Code's local `statev2.sqlite` (read-only) for token backfill on orphaned
+    /// managed and interactive runs. Overridable in tests.
+    t3_state_db_path: Option<PathBuf>,
+    /// Terminal run ids already inspected for token backfill in this daemon lifetime.
+    token_backfill_checked: BTreeSet<String>,
+    /// Last timestamp when periodic `backfill_missing_run_tokens` ran.
+    last_token_backfill: Option<Timestamp>,
     /// Per-task fallback merge backoff when talking to an older server that lacks
     /// server-side per-task merge cooldowns. Only populated when the same deferred/unclear/
     /// failed merge task is re-offered within a single reconcile tick.
@@ -1564,6 +1621,10 @@ pub struct Daemon<T: T3 + 'static> {
     /// `EPERM`, timeout, or unreadable `.git` on protected folders) so peer devices handle
     /// the repo cleanly instead of stalling reconcile (`agent-board-778`).
     tcc_repo_backoffs: TccRepoBackoff,
+    /// Per-runner device-wide backoff after runner-wide authentication failures (such as ACP
+    /// `-32000: Authentication required`) so this device omits the affected runner from
+    /// `dispatch/claim` and heartbeats until credentials recover (`agent-board-825`).
+    runner_auth_backoffs: RunnerAuthBackoff,
     /// Sticky wake ids that timed out once, were verified missing from the runner, and are
     /// allowed at most one resend before being held/dropped with a Trail Rule record.
     sticky_resent: BTreeSet<i64>,
@@ -1594,6 +1655,11 @@ pub struct Daemon<T: T3 + 'static> {
     usage_refused: Option<Timestamp>,
     /// When the endpoint may be read again, after a refusal that said how long to wait.
     usage_retry_at: Option<Timestamp>,
+    /// Consecutive `antigravity -p /usage` CLI auth/timeout/command failures for exponential
+    /// backoff (`USAGE_POLL_EVERY` -> `ANTIGRAVITY_USAGE_BACKOFF_MAX`), reset on success.
+    antigravity_usage_failures: u32,
+    /// Subprocess timeout for `antigravity -p /usage` probes (overridable in tests).
+    antigravity_cli_timeout: Duration,
     /// The date of the newest reading taken from T3 Code's file.
     usage_snapshot_at: Option<Timestamp>,
     /// Whether this device's dispatch agent is registered since the daemon started.
@@ -1703,10 +1769,14 @@ impl<T: T3 + 'static> Daemon<T> {
             usage_from_fallback: false,
             orphaned_transcripts_checked: false,
             archived_transcripts: BTreeSet::new(),
+            t3_state_db_path: crate::runner::default_t3_state_db_path(),
+            token_backfill_checked: BTreeSet::new(),
+            last_token_backfill: None,
             merge_backoffs: MergeBackoff::default(),
             review_waits: ReviewWaitBackoff::default(),
             llm_spawn_backoffs: LlmSpawnBackoff::default(),
             tcc_repo_backoffs: TccRepoBackoff::default(),
+            runner_auth_backoffs: RunnerAuthBackoff::default(),
             sticky_resent: BTreeSet::new(),
             sticky_exhausted: BTreeSet::new(),
             state,
@@ -1722,6 +1792,8 @@ impl<T: T3 + 'static> Daemon<T> {
             usage_polled: None,
             usage_refused: None,
             usage_retry_at: None,
+            antigravity_usage_failures: 0,
+            antigravity_cli_timeout: crate::usage::ANTIGRAVITY_CLI_TIMEOUT,
             usage_snapshot_at: None,
             dispatch_registered: false,
             dispatch_renewed: BTreeMap::new(),
@@ -1816,6 +1888,13 @@ impl<T: T3 + 'static> Daemon<T> {
         self
     }
 
+    /// Overrides the local T3 Code SQLite DB path used for read-only token backfill (for tests).
+    #[must_use]
+    pub fn with_t3_state_db_path(mut self, path: Option<PathBuf>) -> Self {
+        self.t3_state_db_path = path;
+        self
+    }
+
     /// Replaces the clock used by `follow()`, `step()`, `save()`, and Trail Rule records.
     #[must_use]
     pub fn with_clock(mut self, clock: Clock) -> Self {
@@ -1863,7 +1942,9 @@ impl<T: T3 + 'static> Daemon<T> {
 
     /// Cancels an active run through the active [`Runner`], recording a Trail Rule entry.
     pub async fn cancel_run(&self, handle: &RunHandle, reason: &str) -> Result<()> {
-        self.runner.cancel(handle, reason).await
+        let res = self.runner.cancel(handle, reason).await;
+        self.t3.invalidate_running_cache();
+        res
     }
 
     /// Polls normalized [`RunEvent`]s for `handle` after sequence number `after_seq`.
@@ -2370,6 +2451,94 @@ impl<T: T3 + 'static> Daemon<T> {
             .any(|path| !self.tcc_repo_backoffs.is_path_backed_off(path, now))
     }
 
+    /// Writes a Trail Rule record to `$BOARD_HOME/state/daemon-drops.jsonl` and backs off
+    /// `runner` device-wide (omitting it from `dispatch/claim` and device heartbeats) after
+    /// a runner-wide authentication error such as ACP `-32000: Authentication required`
+    /// (`agent-board-825`). Returns `(backoff_until, trail_path)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_runner_auth_backoff(
+        &mut self,
+        board: &BoardSlug,
+        task: Option<&TaskId>,
+        run_id: Option<&RunId>,
+        runner: &str,
+        detail: &str,
+        now: Timestamp,
+    ) -> (Timestamp, Option<PathBuf>) {
+        let (delay, until, attempts) = self.runner_auth_backoffs.next_schedule(runner, now);
+        let cause = format!(
+            "runner {runner} authentication failure on {}; backing off {runner} device-wide for \
+             {}s until {} (attempt {attempts}): {detail}",
+            self.ctx.device,
+            delay.num_seconds(),
+            until.to_rfc3339(),
+        );
+        // Record before acting (Trail Rule).
+        let trail_path = self.record_drop(
+            "runner_auth_backoff",
+            Some(board),
+            task,
+            None,
+            &cause,
+            serde_json::json!({
+                "runner": runner,
+                "run_id": run_id,
+                "backoff_secs": delay.num_seconds(),
+                "backoff_until": until,
+                "attempts": attempts,
+                "error": detail,
+            }),
+            now,
+        );
+        self.runner_auth_backoffs.record(
+            runner.to_owned(),
+            delay,
+            until,
+            attempts,
+            detail.to_owned(),
+        );
+        tracing::warn!(
+            "runner {runner} authentication failure on {}; backed off device-wide for {}s until \
+             {} (attempt {attempts}, trail: {})",
+            self.ctx.device,
+            delay.num_seconds(),
+            until.to_rfc3339(),
+            trail_path
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "write failed".to_owned()),
+        );
+        (until, trail_path)
+    }
+
+    pub(super) fn clear_runner_auth_backoff(&mut self, runner: &str) {
+        if self.runner_auth_backoffs.clear_for(runner)
+            && runner == "acp"
+            && matches!(self.usage_source, UsageSource::Antigravity { .. })
+        {
+            self.antigravity_usage_failures = 0;
+            self.usage_retry_at = None;
+        }
+    }
+
+    /// Advertised runner kinds for device heartbeats excluding any runner currently in
+    /// device-wide authentication backoff at `now`.
+    fn available_advertised_runners(&self, now: Timestamp) -> Vec<String> {
+        device::advertised_runners(&self.ctx.config, &self.runners.kinds())
+            .into_iter()
+            .filter(|r| !self.runner_auth_backoffs.is_backed_off(r, now))
+            .collect()
+    }
+
+    /// Runner kinds for `POST /v1/dispatch/claim` excluding any runner currently in
+    /// device-wide authentication backoff at `now`.
+    fn available_claim_runners(&self, now: Timestamp) -> Vec<String> {
+        device::claim_runners(&self.ctx.config, &self.runners.kinds())
+            .into_iter()
+            .filter(|r| !self.runner_auth_backoffs.is_backed_off(r, now))
+            .collect()
+    }
+
     /// Synchronizes live managed runs (workers + judges) and detected interactive turns into
     /// `daemon.db`'s `resource_ledger` table so `free_units` stays accurate for weighted
     /// capacity enforcement and device heartbeats.
@@ -2564,7 +2733,7 @@ impl<T: T3 + 'static> Daemon<T> {
             capacity: Some(capacity),
             free_units: Some(free_units),
             capabilities: self.advertised_capabilities(),
-            runners: device::advertised_runners(&self.ctx.config, &self.runners.kinds()),
+            runners: self.available_advertised_runners(now),
             repos: self.available_repos(now),
             protocol_features: device::effective_protocol_features(&self.ctx.config),
         }
@@ -2641,6 +2810,7 @@ impl<T: T3 + 'static> Daemon<T> {
     /// legacy 45-minute board-lease dispatch against older servers returning 404/405 (or when
     /// `dispatch_mode = "legacy"`).
     pub async fn reconcile(&mut self, now: Timestamp) -> Result<()> {
+        let reconcile_deadline = tokio::time::Instant::now() + self.timing.reconcile_budget;
         // A board that did not ask for a slot again in the last pass lost its place.
         if let Some(last) = self.last_pass.replace(now) {
             self.worker_turns.keep_asked_since(last);
@@ -2657,7 +2827,11 @@ impl<T: T3 + 'static> Daemon<T> {
         self.boards = boards.iter().map(|b| (b.slug.clone(), b.clone())).collect();
         self.refresh_usage(now).await;
 
-        if self.is_pull_mode() && self.reconcile_pull(&boards, now).await? {
+        if self.is_pull_mode()
+            && self
+                .reconcile_pull(&boards, now, reconcile_deadline)
+                .await?
+        {
             return Ok(());
         }
 
@@ -2886,7 +3060,12 @@ impl<T: T3 + 'static> Daemon<T> {
     /// handled in pull mode, or `Ok(false)` in `DispatchMode::Auto` when the server returns
     /// 404/405 for `POST /v1/dispatch/claim` so the caller immediately falls back to legacy
     /// board-lease dispatch.
-    async fn reconcile_pull(&mut self, boards: &[Board], now: Timestamp) -> Result<bool> {
+    async fn reconcile_pull(
+        &mut self,
+        boards: &[Board],
+        now: Timestamp,
+        reconcile_deadline: tokio::time::Instant,
+    ) -> Result<bool> {
         let pull_confirmed = self.dispatch_claim_supported == Some(true)
             || self.ctx.config.dispatch_mode == DispatchMode::Pull;
         if let Err(err) = self.renew_runs(now).await {
@@ -2932,11 +3111,21 @@ impl<T: T3 + 'static> Daemon<T> {
         let mut deferred_review = self.review_waits.has_active_wait(now);
         let mut deferred_housekeeping = false;
         let mut claimed_any = false;
-        let mut tcc_heartbeat_dirty = false;
-        let has_llm_runner = !self.runners.is_empty();
+        let mut heartbeat_dirty = false;
 
         for _ in 0..PULL_CLAIMS_PER_TICK_MAX {
             if self.self_restart_draining(now) {
+                break;
+            }
+            let remaining_budget =
+                reconcile_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining_budget < PULL_CLAIM_BUDGET_MARGIN {
+                tracing::info!(
+                    "reconcile_pull: stopping further dispatch/claim calls with {}ms remaining in {}s reconcile_budget (margin {}s); remaining work waits for next tick",
+                    remaining_budget.as_millis(),
+                    self.timing.reconcile_budget.as_secs(),
+                    PULL_CLAIM_BUDGET_MARGIN.as_secs(),
+                );
                 break;
             }
             let free_units = self.free_units_for_claim();
@@ -2947,6 +3136,10 @@ impl<T: T3 + 'static> Daemon<T> {
             }
             let configured_repos = device::configured_repos(&self.ctx.config);
             let available_repos = self.available_repos(now);
+            let available_runners = self.available_claim_runners(now);
+            let has_llm_runner = available_runners
+                .iter()
+                .any(|r| r != DETERMINISTIC_RUNNER_KIND);
             // When every configured `[projects]` repo on this device is in macOS TCC backoff
             // and no healthy `[board_projects]` checkout remains, withhold repo-dependent kinds
             // so an empty `req.repos` cannot fall back to a stale `device.repos` on the server
@@ -2995,7 +3188,7 @@ impl<T: T3 + 'static> Daemon<T> {
                 } else {
                     free_units
                 },
-                runners: device::claim_runners(&self.ctx.config, &self.runners.kinds()),
+                runners: available_runners,
                 capabilities: self.advertised_capabilities(),
                 repos: available_repos,
                 supported_kinds,
@@ -3033,6 +3226,7 @@ impl<T: T3 + 'static> Daemon<T> {
             claimed_any = true;
             let mut stop_pull_tick = false;
             let mut newly_tcc_backed_off = false;
+            let mut newly_runner_auth_backed_off = false;
             for claimed in resp.claimed {
                 let exec = self
                     .execute_claimed_run(claimed, now, &mut merge_deferred_this_tick)
@@ -3041,16 +3235,17 @@ impl<T: T3 + 'static> Daemon<T> {
                 deferred_review |= exec.deferred_review;
                 deferred_housekeeping |= exec.deferred_housekeeping;
                 newly_tcc_backed_off |= exec.tcc_backed_off;
-                tcc_heartbeat_dirty |= exec.tcc_backed_off;
+                newly_runner_auth_backed_off |= exec.runner_auth_backed_off;
+                heartbeat_dirty |= exec.tcc_backed_off || exec.runner_auth_backed_off;
                 stop_pull_tick |= exec.stop_pull_tick;
             }
             self.sync_resource_ledger(now);
-            // When a newly triggered TCC backoff drops `available_repos` to empty while a
-            // healthy `[board_projects]` remains, refresh the device heartbeat immediately
-            // before the next claim iteration so `device.repos` on the server no longer
-            // advertises the backed-off repo when `req.repos` is empty.
-            if newly_tcc_backed_off
-                && self.available_repos(now).is_empty()
+            // Refresh the device heartbeat immediately when a newly triggered runner auth backoff
+            // removes a runner from `device.runners`, or when a newly triggered TCC backoff drops
+            // `available_repos` to empty while a healthy `[board_projects]` remains so stale
+            // `device.repos` on the server cannot re-match backed-off work.
+            if (newly_runner_auth_backed_off
+                || (newly_tcc_backed_off && self.available_repos(now).is_empty()))
                 && !self.heartbeat_unsupported
             {
                 let body = self.build_heartbeat_at(now);
@@ -3059,15 +3254,13 @@ impl<T: T3 + 'static> Daemon<T> {
                     .device_heartbeat(&self.ctx.device, &body)
                     .await
                 {
-                    Ok(_) => tcc_heartbeat_dirty = false,
+                    Ok(_) => heartbeat_dirty = false,
                     Err(err) if is_heartbeat_unsupported(&err) => {
                         self.heartbeat_unsupported = true;
-                        tcc_heartbeat_dirty = false;
+                        heartbeat_dirty = false;
                     }
                     Err(err) => {
-                        tracing::warn!(
-                            "refreshing device heartbeat after TCC repo backoff: {err:#}"
-                        );
+                        tracing::warn!("refreshing device heartbeat after device backoff: {err:#}");
                     }
                 }
             }
@@ -3075,7 +3268,7 @@ impl<T: T3 + 'static> Daemon<T> {
                 break;
             }
         }
-        if tcc_heartbeat_dirty && !self.heartbeat_unsupported {
+        if heartbeat_dirty && !self.heartbeat_unsupported {
             let body = self.build_heartbeat_at(now);
             if let Err(err) = self
                 .client()
@@ -3085,7 +3278,7 @@ impl<T: T3 + 'static> Daemon<T> {
                 if is_heartbeat_unsupported(&err) {
                     self.heartbeat_unsupported = true;
                 } else {
-                    tracing::warn!("refreshing device heartbeat after TCC repo backoff: {err:#}");
+                    tracing::warn!("refreshing device heartbeat after device backoff: {err:#}");
                 }
             }
         }
@@ -3133,6 +3326,13 @@ impl<T: T3 + 'static> Daemon<T> {
         if !self.orphaned_transcripts_checked {
             let (_, complete) = self.reconcile_orphaned_transcripts_checked(now).await;
             self.orphaned_transcripts_checked = complete;
+        }
+        if self
+            .last_token_backfill
+            .is_none_or(|at| now - at >= TimeDelta::minutes(5))
+        {
+            self.last_token_backfill = Some(now);
+            let _ = self.backfill_missing_run_tokens(now).await;
         }
         if let Err(err) = self.flush_telemetry_outbox(now).await {
             tracing::warn!("flushing telemetry outbox: {err:#}");
@@ -3389,22 +3589,48 @@ impl<T: T3 + 'static> Daemon<T> {
                 _ => true,
             };
             if unchanged {
+                let reason =
+                    "skipped duplicate merge claim within same tick (older server)".to_owned();
                 let update = UpdateRun {
                     state: Some(RunState::Cancelled),
-                    reason: Some(
-                        "skipped duplicate merge claim within same tick (older server)".to_owned(),
-                    ),
+                    reason: Some(reason.clone()),
                     ..UpdateRun::default()
                 };
-                if let Err(err) = self.client().update_run(run_id, &update).await {
-                    tracing::warn!("cancelling duplicate merge run {run_id}: {err:#}");
+                match self.client().update_run(run_id, &update).await {
+                    Ok(_) => {
+                        let _ = self.db.update_local_run_state(
+                            run_id.as_str(),
+                            LocalRunState::Cancelled,
+                            None,
+                            now,
+                        );
+                    }
+                    Err(err) if is_terminal_patch_settled(&err) => {
+                        let _ = self.db.update_local_run_state(
+                            run_id.as_str(),
+                            LocalRunState::Cancelled,
+                            None,
+                            now,
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "cancelling duplicate merge run {run_id}: {err:#}; keeping local_runs row active for retry"
+                        );
+                        self.defer_local_run_terminal_sync(
+                            run_id,
+                            &PendingTerminalSync {
+                                server_state: RunState::Cancelled,
+                                local_state: LocalRunState::Cancelled,
+                                reason: Some(reason),
+                                outcome: None,
+                            },
+                            true,
+                            Some(local_run_from_claimed(claimed, LocalRunState::Intent, now)),
+                            now,
+                        );
+                    }
                 }
-                let _ = self.db.update_local_run_state(
-                    run_id.as_str(),
-                    LocalRunState::Cancelled,
-                    None,
-                    now,
-                );
                 let _ = self.db.remove_resource(&format!("run:{run_id}"));
                 self.merge_backoffs
                     .record(task_id.clone(), now + PR_READ_EVERY, now);
@@ -3430,7 +3656,16 @@ impl<T: T3 + 'static> Daemon<T> {
             }
         };
         if let Err(err) = self
-            .transition_run_starting_to_running(run_id, Some(&agent), None, None)
+            .client()
+            .update_run(
+                run_id,
+                &UpdateRun {
+                    state: Some(RunState::Running),
+                    agent_id: Some(Some(agent.clone())),
+                    lease_ttl_secs: Some(RUN_LEASE_TTL_SECS_DEFAULT),
+                    ..UpdateRun::default()
+                },
+            )
             .await
         {
             self.fail_claimed_run(
@@ -3493,6 +3728,8 @@ impl<T: T3 + 'static> Daemon<T> {
             let gh = Arc::clone(&self.gh);
             let deployer = TrackingDeployer::new(Arc::clone(&self.upgrade_deployer));
             let board_owned = board.clone();
+            let prev_outcome = claimed.run.outcome.clone();
+            let had_conflict_keys = !claimed.conflict_keys.is_empty();
             let handle = tokio::spawn(async move {
                 let runner = DeterministicRunner::new();
                 let mut local_merges = BTreeMap::new();
@@ -3533,38 +3770,51 @@ impl<T: T3 + 'static> Daemon<T> {
                 let check_self_restart = deployer.was_invoked();
                 match result {
                     Ok(outcome) => {
-                        let update = UpdateRun {
-                            state: Some(RunState::Succeeded),
-                            outcome: Some(Some(outcome.to_outcome_json())),
-                            ..UpdateRun::default()
-                        };
-                        if let Err(err) = run_client.update_run(&run_id_owned, &update).await {
-                            tracing::warn!(
-                                "marking background merge run {run_id_owned} succeeded: {err:#}"
-                            );
-                        }
+                        let pending_sync = finish_claimed_merge_run(
+                            &run_client,
+                            &run_id_owned,
+                            &outcome,
+                            prev_outcome.as_ref(),
+                            had_conflict_keys,
+                            now,
+                        )
+                        .await;
                         BgMergeResult {
                             local_state: LocalRunState::Finished,
                             check_self_restart,
+                            pending_sync,
                         }
                     }
                     Err(err) => {
                         tracing::warn!(
                             "background after-merge-deploy run {run_id_owned} failed: {err:#}"
                         );
+                        let reason = clip_run_reason(&format!("{err:#}"));
                         let update = UpdateRun {
                             state: Some(RunState::Failed),
-                            reason: Some(format!("{err:#}")),
+                            reason: Some(reason.clone()),
                             ..UpdateRun::default()
                         };
-                        if let Err(uerr) = run_client.update_run(&run_id_owned, &update).await {
-                            tracing::warn!(
-                                "marking background merge run {run_id_owned} failed: {uerr:#}"
-                            );
-                        }
+                        let pending_sync = match run_client.update_run(&run_id_owned, &update).await
+                        {
+                            Ok(_) => None,
+                            Err(uerr) if is_terminal_patch_settled(&uerr) => None,
+                            Err(uerr) => {
+                                tracing::warn!(
+                                    "marking background merge run {run_id_owned} failed: {uerr:#}; keeping local_runs row active for retry"
+                                );
+                                Some(PendingTerminalSync {
+                                    server_state: RunState::Failed,
+                                    local_state: LocalRunState::Failed,
+                                    reason: Some(reason),
+                                    outcome: None,
+                                })
+                            }
+                        };
                         BgMergeResult {
                             local_state: LocalRunState::Failed,
                             check_self_restart,
+                            pending_sync,
                         }
                     }
                 }
@@ -3619,20 +3869,31 @@ impl<T: T3 + 'static> Daemon<T> {
                     });
                     merge_deferred_this_tick.insert(task_id.clone(), stamp);
                 }
-                let update = UpdateRun {
-                    state: Some(RunState::Succeeded),
-                    outcome: Some(Some(outcome.to_outcome_json())),
-                    ..UpdateRun::default()
-                };
-                if let Err(err) = self.client().update_run(run_id, &update).await {
-                    tracing::warn!("marking merge run {run_id} succeeded: {err:#}");
-                }
-                let _ = self.db.update_local_run_state(
-                    run_id.as_str(),
-                    LocalRunState::Finished,
-                    None,
+                if let Some(pending) = finish_claimed_merge_run(
+                    self.client(),
+                    run_id,
+                    &outcome,
+                    claimed.run.outcome.as_ref(),
+                    !claimed.conflict_keys.is_empty(),
                     now,
-                );
+                )
+                .await
+                {
+                    self.defer_local_run_terminal_sync(
+                        run_id,
+                        &pending,
+                        true,
+                        Some(local_run_from_claimed(claimed, LocalRunState::Running, now)),
+                        now,
+                    );
+                } else {
+                    let _ = self.db.update_local_run_state(
+                        run_id.as_str(),
+                        LocalRunState::Finished,
+                        None,
+                        now,
+                    );
+                }
                 let _ = self.db.remove_resource(&format!("run:{run_id}"));
             }
             Err(err) => {
@@ -3724,20 +3985,47 @@ impl<T: T3 + 'static> Daemon<T> {
                 } else {
                     exec.deferred_housekeeping = true;
                 }
+                let outcome_json = outcome.to_outcome_json();
                 let update = UpdateRun {
                     state: Some(RunState::Succeeded),
-                    outcome: Some(Some(outcome.to_outcome_json())),
+                    outcome: Some(Some(outcome_json.clone())),
                     ..UpdateRun::default()
                 };
-                if let Err(err) = self.client().update_run(run_id, &update).await {
-                    tracing::warn!("marking housekeeping run {run_id} succeeded: {err:#}");
+                match self.client().update_run(run_id, &update).await {
+                    Ok(_) => {
+                        let _ = self.db.update_local_run_state(
+                            run_id.as_str(),
+                            LocalRunState::Finished,
+                            None,
+                            now,
+                        );
+                    }
+                    Err(err) if is_terminal_patch_settled(&err) => {
+                        let _ = self.db.update_local_run_state(
+                            run_id.as_str(),
+                            LocalRunState::Finished,
+                            None,
+                            now,
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "marking housekeeping run {run_id} succeeded: {err:#}; keeping local_runs row active for retry"
+                        );
+                        self.defer_local_run_terminal_sync(
+                            run_id,
+                            &PendingTerminalSync {
+                                server_state: RunState::Succeeded,
+                                local_state: LocalRunState::Finished,
+                                reason: None,
+                                outcome: Some(outcome_json),
+                            },
+                            true,
+                            Some(local_run_from_claimed(claimed, LocalRunState::Running, now)),
+                            now,
+                        );
+                    }
                 }
-                let _ = self.db.update_local_run_state(
-                    run_id.as_str(),
-                    LocalRunState::Finished,
-                    None,
-                    now,
-                );
                 let _ = self.db.remove_resource(&format!("run:{run_id}"));
             }
             Err(err) => {
@@ -3759,6 +4047,91 @@ impl<T: T3 + 'static> Daemon<T> {
         let run_id = &claimed.run.id;
         let runner = self.runners.resolve(Some(&claimed.run.runner))?;
         let runner_kind = runner.kind().to_owned();
+        if let Some(active) = self
+            .runner_auth_backoffs
+            .active_for(&runner_kind, now)
+            .cloned()
+        {
+            let reason = clip_run_reason(&format!(
+                "runner {runner_kind} backed off on {} until {} after authentication failure: {}",
+                self.ctx.device,
+                active.until.to_rfc3339(),
+                active.error
+            ));
+            // Record before cancelling (Trail Rule).
+            self.record_drop(
+                "runner_auth_backoff_cancelled",
+                Some(&claimed.board),
+                claimed.task_id.as_ref(),
+                None,
+                &reason,
+                serde_json::json!({
+                    "run_id": run_id,
+                    "kind": claimed.run.kind,
+                    "runner": runner_kind,
+                    "backoff_until": active.until,
+                    "attempts": active.attempts,
+                    "error": active.error,
+                }),
+                now,
+            );
+            tracing::info!(
+                "{}: {reason}; cancelling claimed {} run {run_id}",
+                claimed.board,
+                run_kind_str(claimed.run.kind)
+            );
+            match self
+                .client()
+                .update_run(
+                    run_id,
+                    &UpdateRun {
+                        state: Some(RunState::Cancelled),
+                        reason: Some(reason.clone()),
+                        ..UpdateRun::default()
+                    },
+                )
+                .await
+            {
+                Ok(_) => {
+                    let _ = self.db.update_local_run_state(
+                        run_id.as_str(),
+                        LocalRunState::Cancelled,
+                        None,
+                        now,
+                    );
+                }
+                Err(err) if is_terminal_patch_settled(&err) => {
+                    let _ = self.db.update_local_run_state(
+                        run_id.as_str(),
+                        LocalRunState::Cancelled,
+                        None,
+                        now,
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "cancelling auth-backed-off runner run {run_id} on server: {err:#}; keeping local_runs row active for retry"
+                    );
+                    self.defer_local_run_terminal_sync(
+                        run_id,
+                        &PendingTerminalSync {
+                            server_state: RunState::Cancelled,
+                            local_state: LocalRunState::Cancelled,
+                            reason: Some(reason),
+                            outcome: None,
+                        },
+                        true,
+                        Some(local_run_from_claimed(claimed, LocalRunState::Intent, now)),
+                        now,
+                    );
+                }
+            }
+            let _ = self.db.remove_resource(&format!("run:{run_id}"));
+            return Ok(ClaimedExecution {
+                stop_pull_tick: true,
+                ..ClaimedExecution::default()
+            });
+        }
         let board = match self.boards.get(&claimed.board).cloned() {
             Some(board) => board,
             None => {
@@ -3827,26 +4200,52 @@ impl<T: T3 + 'static> Daemon<T> {
                 }),
                 now,
             );
-            if let Err(err) = self
+            match self
                 .client()
                 .update_run(
                     run_id,
                     &UpdateRun {
                         state: Some(RunState::Cancelled),
-                        reason: Some(reason),
+                        reason: Some(reason.clone()),
                         ..UpdateRun::default()
                     },
                 )
                 .await
             {
-                tracing::warn!("cancelling backed-off LLM run {run_id} on server: {err:#}");
+                Ok(_) => {
+                    let _ = self.db.update_local_run_state(
+                        run_id.as_str(),
+                        LocalRunState::Cancelled,
+                        None,
+                        now,
+                    );
+                }
+                Err(err) if is_terminal_patch_settled(&err) => {
+                    let _ = self.db.update_local_run_state(
+                        run_id.as_str(),
+                        LocalRunState::Cancelled,
+                        None,
+                        now,
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "cancelling backed-off LLM run {run_id} on server: {err:#}; keeping local_runs row active for retry"
+                    );
+                    self.defer_local_run_terminal_sync(
+                        run_id,
+                        &PendingTerminalSync {
+                            server_state: RunState::Cancelled,
+                            local_state: LocalRunState::Cancelled,
+                            reason: Some(reason),
+                            outcome: None,
+                        },
+                        true,
+                        Some(local_run_from_claimed(claimed, LocalRunState::Intent, now)),
+                        now,
+                    );
+                }
             }
-            let _ = self.db.update_local_run_state(
-                run_id.as_str(),
-                LocalRunState::Cancelled,
-                None,
-                now,
-            );
             let _ = self.db.remove_resource(&format!("run:{run_id}"));
             return Ok(ClaimedExecution {
                 stop_pull_tick: true,
@@ -3908,26 +4307,52 @@ impl<T: T3 + 'static> Daemon<T> {
                 claimed.board,
                 run_kind_str(claimed.run.kind)
             );
-            if let Err(err) = self
+            match self
                 .client()
                 .update_run(
                     run_id,
                     &UpdateRun {
                         state: Some(RunState::Cancelled),
-                        reason: Some(reason),
+                        reason: Some(reason.clone()),
                         ..UpdateRun::default()
                     },
                 )
                 .await
             {
-                tracing::warn!("cancelling TCC-backed-off run {run_id} on server: {err:#}");
+                Ok(_) => {
+                    let _ = self.db.update_local_run_state(
+                        run_id.as_str(),
+                        LocalRunState::Cancelled,
+                        None,
+                        now,
+                    );
+                }
+                Err(err) if is_terminal_patch_settled(&err) => {
+                    let _ = self.db.update_local_run_state(
+                        run_id.as_str(),
+                        LocalRunState::Cancelled,
+                        None,
+                        now,
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "cancelling TCC-backed-off run {run_id} on server: {err:#}; keeping local_runs row active for retry"
+                    );
+                    self.defer_local_run_terminal_sync(
+                        run_id,
+                        &PendingTerminalSync {
+                            server_state: RunState::Cancelled,
+                            local_state: LocalRunState::Cancelled,
+                            reason: Some(reason),
+                            outcome: None,
+                        },
+                        true,
+                        Some(local_run_from_claimed(claimed, LocalRunState::Intent, now)),
+                        now,
+                    );
+                }
             }
-            let _ = self.db.update_local_run_state(
-                run_id.as_str(),
-                LocalRunState::Cancelled,
-                None,
-                now,
-            );
             let _ = self.db.remove_resource(&format!("run:{run_id}"));
             return Ok(ClaimedExecution {
                 stop_pull_tick: true,
@@ -3956,6 +4381,35 @@ impl<T: T3 + 'static> Daemon<T> {
                 Ok(exec)
             }
             Err(err) => {
+                if let Some(auth_err) = err
+                    .chain()
+                    .find_map(|cause| cause.downcast_ref::<RunnerSpawnAuthError>())
+                {
+                    let (until, trail_path) = self.record_runner_auth_backoff(
+                        &board.slug,
+                        claimed.task_id.as_ref(),
+                        Some(run_id),
+                        &auth_err.runner,
+                        &auth_err.detail,
+                        now,
+                    );
+                    let trail_note = if trail_path.is_some() {
+                        "; trail: state/daemon-drops.jsonl"
+                    } else {
+                        ""
+                    };
+                    let reason = format!(
+                        "{err:#} (runner {} backed off on {} until {}{trail_note})",
+                        auth_err.runner,
+                        self.ctx.device,
+                        until.to_rfc3339()
+                    );
+                    self.fail_claimed_run(claimed, &reason, now).await;
+                    return Ok(ClaimedExecution {
+                        runner_auth_backed_off: true,
+                        ..ClaimedExecution::default()
+                    });
+                }
                 if let Some(refusal) = crate::worktree::privacy_refusal(&err) {
                     let (until, trail_path) = self.record_tcc_repo_backoff(
                         &board.slug,
@@ -4192,23 +4646,56 @@ impl<T: T3 + 'static> Daemon<T> {
                                 until.to_rfc3339()
                             );
                             tracing::info!("{}: {reason}", detail.task.id);
-                            let _ = self
+                            match self
                                 .client()
                                 .update_run(
                                     run_id,
                                     &UpdateRun {
                                         state: Some(RunState::Cancelled),
-                                        reason: Some(reason),
+                                        reason: Some(reason.clone()),
                                         ..UpdateRun::default()
                                     },
                                 )
-                                .await;
-                            let _ = self.db.update_local_run_state(
-                                run_id.as_str(),
-                                LocalRunState::Cancelled,
-                                None,
-                                now,
-                            );
+                                .await
+                            {
+                                Ok(_) => {
+                                    let _ = self.db.update_local_run_state(
+                                        run_id.as_str(),
+                                        LocalRunState::Cancelled,
+                                        None,
+                                        now,
+                                    );
+                                }
+                                Err(err) if is_terminal_patch_settled(&err) => {
+                                    let _ = self.db.update_local_run_state(
+                                        run_id.as_str(),
+                                        LocalRunState::Cancelled,
+                                        None,
+                                        now,
+                                    );
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        "cancelling deferred review run {run_id} on server: {err:#}; keeping local_runs row active for retry"
+                                    );
+                                    self.defer_local_run_terminal_sync(
+                                        run_id,
+                                        &PendingTerminalSync {
+                                            server_state: RunState::Cancelled,
+                                            local_state: LocalRunState::Cancelled,
+                                            reason: Some(reason),
+                                            outcome: None,
+                                        },
+                                        true,
+                                        Some(local_run_from_claimed(
+                                            claimed,
+                                            LocalRunState::Intent,
+                                            now,
+                                        )),
+                                        now,
+                                    );
+                                }
+                            }
                             let _ = self.db.remove_resource(&format!("run:{run_id}"));
                             self.review_waits
                                 .record(detail.task.id.clone(), until, observed_at);
@@ -4435,10 +4922,22 @@ impl<T: T3 + 'static> Daemon<T> {
             metadata,
         };
         let handle = match runner.spawn(&spec, &workdir).await {
-            Ok(handle) => handle,
+            Ok(handle) => {
+                self.t3.invalidate_running_cache();
+                self.clear_runner_auth_backoff(&runner_kind);
+                handle
+            }
             Err(err) => {
                 if let Some(wt_id) = worktree_id.as_deref() {
                     self.cleanup_worktree(wt_id, now).await;
+                }
+                let detail = format!("{err:#}");
+                if is_runner_auth_error(&detail) {
+                    return Err(anyhow::Error::new(RunnerSpawnAuthError {
+                        runner: runner_kind.clone(),
+                        detail,
+                    })
+                    .context(format!("spawning {runner_kind} runner for {run_id}")));
                 }
                 return Err(err.context(format!("spawning {runner_kind} runner for {run_id}")));
             }
@@ -4618,6 +5117,7 @@ impl<T: T3 + 'static> Daemon<T> {
     ) {
         match runner.cancel(handle, reason).await {
             Ok(()) => {
+                self.t3.invalidate_running_cache();
                 if let Some(wt_id) = worktree_id {
                     self.cleanup_worktree(wt_id, now).await;
                 }
@@ -4762,6 +5262,55 @@ impl<T: T3 + 'static> Daemon<T> {
             .await
     }
 
+    /// Persists a pending terminal server PATCH onto `local_runs` (keeping its `state`
+    /// non-terminal so `reconcile_stale_local_runs` retries it on the next tick). When no
+    /// `local_runs` row exists yet and `fallback_row` is provided, inserts a non-terminal row
+    /// carrying the pending sync metadata.
+    fn defer_local_run_terminal_sync(
+        &self,
+        run_id: &RunId,
+        pending: &PendingTerminalSync,
+        clear_pid: bool,
+        fallback_row: Option<LocalRunRecord>,
+        now: Timestamp,
+    ) {
+        let Ok(pending_val) = serde_json::to_value(pending) else {
+            return;
+        };
+        match self.db.record_local_run_pending_terminal_sync(
+            run_id.as_str(),
+            &pending_val,
+            clear_pid,
+            now,
+        ) {
+            Ok(true) => {}
+            Ok(false) => {
+                if let Some(mut rec) = fallback_row {
+                    let mut obj = rec
+                        .meta_json
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                        .and_then(|v| v.as_object().cloned())
+                        .unwrap_or_default();
+                    obj.insert("pending_terminal_sync".to_owned(), pending_val);
+                    rec.meta_json = serde_json::to_string(&serde_json::Value::Object(obj)).ok();
+                    if clear_pid {
+                        rec.pid = None;
+                    }
+                    rec.updated_at = now;
+                    if let Err(err) = self.db.upsert_local_run(&rec) {
+                        tracing::warn!(
+                            "persisting fallback pending_terminal_sync row for {run_id}: {err:#}"
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!("recording pending_terminal_sync for {run_id}: {err:#}");
+            }
+        }
+    }
+
     async fn cancel_stale_claimed_worker(
         &mut self,
         claimed: &ClaimedRun,
@@ -4784,23 +5333,52 @@ impl<T: T3 + 'static> Daemon<T> {
             "{}: {clipped}; cancelling claimed worker run {run_id}",
             claimed.board
         );
-        if let Err(err) = self
+        match self
             .client()
             .update_run(
                 run_id,
                 &UpdateRun {
                     state: Some(RunState::Cancelled),
-                    reason: Some(clipped),
+                    reason: Some(clipped.clone()),
                     ..UpdateRun::default()
                 },
             )
             .await
         {
-            tracing::warn!("cancelling stale worker run {run_id} on server: {err:#}");
+            Ok(_) => {
+                let _ = self.db.update_local_run_state(
+                    run_id.as_str(),
+                    LocalRunState::Cancelled,
+                    None,
+                    now,
+                );
+            }
+            Err(err) if is_terminal_patch_settled(&err) => {
+                let _ = self.db.update_local_run_state(
+                    run_id.as_str(),
+                    LocalRunState::Cancelled,
+                    None,
+                    now,
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "cancelling stale worker run {run_id} on server: {err:#}; keeping local_runs row active for retry"
+                );
+                self.defer_local_run_terminal_sync(
+                    run_id,
+                    &PendingTerminalSync {
+                        server_state: RunState::Cancelled,
+                        local_state: LocalRunState::Cancelled,
+                        reason: Some(clipped),
+                        outcome: None,
+                    },
+                    true,
+                    Some(local_run_from_claimed(claimed, LocalRunState::Intent, now)),
+                    now,
+                );
+            }
         }
-        let _ =
-            self.db
-                .update_local_run_state(run_id.as_str(), LocalRunState::Cancelled, None, now);
         let _ = self.db.remove_resource(&format!("run:{run_id}"));
     }
 
@@ -4820,23 +5398,52 @@ impl<T: T3 + 'static> Daemon<T> {
             }),
             now,
         );
-        if let Err(err) = self
+        match self
             .client()
             .update_run(
                 run_id,
                 &UpdateRun {
                     state: Some(RunState::Failed),
-                    reason: Some(clipped),
+                    reason: Some(clipped.clone()),
                     ..UpdateRun::default()
                 },
             )
             .await
         {
-            tracing::warn!("marking failed run {run_id} on server: {err:#}");
+            Ok(_) => {
+                let _ = self.db.update_local_run_state(
+                    run_id.as_str(),
+                    LocalRunState::Failed,
+                    None,
+                    now,
+                );
+            }
+            Err(err) if is_terminal_patch_settled(&err) => {
+                let _ = self.db.update_local_run_state(
+                    run_id.as_str(),
+                    LocalRunState::Failed,
+                    None,
+                    now,
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "marking failed run {run_id} on server: {err:#}; keeping local_runs row active for retry"
+                );
+                self.defer_local_run_terminal_sync(
+                    run_id,
+                    &PendingTerminalSync {
+                        server_state: RunState::Failed,
+                        local_state: LocalRunState::Failed,
+                        reason: Some(clipped),
+                        outcome: None,
+                    },
+                    true,
+                    Some(local_run_from_claimed(claimed, LocalRunState::Intent, now)),
+                    now,
+                );
+            }
         }
-        let _ = self
-            .db
-            .update_local_run_state(run_id.as_str(), LocalRunState::Failed, None, now);
         let _ = self.db.remove_resource(&format!("run:{run_id}"));
         self.state.managed_runs.remove(run_id);
         if self.enqueue_transcript_archive(run_id, Some(claimed.board.clone()), now) {
@@ -4920,10 +5527,20 @@ impl<T: T3 + 'static> Daemon<T> {
                 let bg = handle.await.unwrap_or(BgMergeResult {
                     local_state: LocalRunState::Failed,
                     check_self_restart: false,
+                    pending_sync: Some(PendingTerminalSync {
+                        server_state: RunState::Failed,
+                        local_state: LocalRunState::Failed,
+                        reason: Some("background after-merge-deploy task panicked".to_owned()),
+                        outcome: None,
+                    }),
                 });
-                let _ = self
-                    .db
-                    .update_local_run_state(run_id.as_str(), bg.local_state, None, now);
+                if let Some(pending) = bg.pending_sync {
+                    self.defer_local_run_terminal_sync(&run_id, &pending, true, None, now);
+                } else {
+                    let _ =
+                        self.db
+                            .update_local_run_state(run_id.as_str(), bg.local_state, None, now);
+                }
                 let _ = self.db.remove_resource(&format!("run:{run_id}"));
                 self.state.merges.remove(&task_id);
                 if bg.check_self_restart {
@@ -5063,6 +5680,29 @@ impl<T: T3 + 'static> Daemon<T> {
                             serde_json::to_value(&run).unwrap_or_default(),
                             now,
                         );
+                        if error_code(&err) == Some(ErrorCode::InvalidTransition) {
+                            let collected = match runner
+                                .collect_token_usage(&handle)
+                                .await
+                                .filter(RunTokenUsage::is_non_zero)
+                            {
+                                Some(u) => Some(u),
+                                None => {
+                                    self.collect_local_run_tokens(
+                                        &run_id,
+                                        &run.runner,
+                                        run.native_id.as_deref(),
+                                        run.agent_id.as_ref(),
+                                        Some(run.started_at),
+                                        Some(now),
+                                    )
+                                    .await
+                                }
+                            };
+                            if let Some(usage) = collected {
+                                self.patch_missing_run_tokens(&run_id, None, usage).await;
+                            }
+                        }
                         runner.close(&handle).await;
                         let _ = self.db.update_local_run_runtime(
                             run_id.as_str(),
@@ -5116,44 +5756,63 @@ impl<T: T3 + 'static> Daemon<T> {
                         }
                     }
                 };
-                let outcome = runner
+                let collected_usage = runner
                     .collect_token_usage(&handle)
                     .await
-                    .filter(RunTokenUsage::is_non_zero)
-                    .map(|usage| Some(usage.to_outcome_json()));
+                    .filter(RunTokenUsage::is_non_zero);
+                let outcome_val = collected_usage.map(|usage| usage.to_outcome_json());
                 runner.close(&handle).await;
+                let mut settled = true;
                 if let Err(err) = self
                     .client()
                     .update_run(
                         &run_id,
                         &UpdateRun {
                             state: Some(server_state),
-                            reason,
-                            outcome,
+                            reason: reason.clone(),
+                            outcome: outcome_val.clone().map(Some),
                             ..UpdateRun::default()
                         },
                     )
                     .await
-                    && !matches!(
-                        error_code(&err),
-                        Some(ErrorCode::InvalidTransition | ErrorCode::NotFound)
-                    )
                 {
-                    tracing::warn!(
-                        "updating ended managed run {run_id} to {server_state:?}: {err:#}"
-                    );
+                    if error_code(&err) == Some(ErrorCode::InvalidTransition) {
+                        if let Some(usage) = collected_usage {
+                            self.patch_missing_run_tokens(&run_id, None, usage).await;
+                        }
+                    } else if error_code(&err) != Some(ErrorCode::NotFound) {
+                        settled = false;
+                        tracing::warn!(
+                            "updating ended managed run {run_id} to {server_state:?}: {err:#}; keeping local_runs row active for retry"
+                        );
+                        self.defer_local_run_terminal_sync(
+                            &run_id,
+                            &PendingTerminalSync {
+                                server_state,
+                                local_state,
+                                reason,
+                                outcome: outcome_val,
+                            },
+                            true,
+                            Some(local_run_from_managed(&run, now)),
+                            now,
+                        );
+                    }
                 }
                 if server_state == RunState::Succeeded {
                     self.llm_spawn_backoffs.clear_runner(&run.runner);
+                    self.clear_runner_auth_backoff(&run.runner);
                 }
-                let _ = self.db.update_local_run_runtime(
-                    run_id.as_str(),
-                    local_state,
-                    None,
-                    None,
-                    true,
-                    now,
-                );
+                if settled {
+                    let _ = self.db.update_local_run_runtime(
+                        run_id.as_str(),
+                        local_state,
+                        None,
+                        None,
+                        true,
+                        now,
+                    );
+                }
                 let _ = self.db.remove_resource(&format!("run:{run_id}"));
                 self.state.managed_runs.remove(&run_id);
                 let _ = self.enqueue_transcript_archive(&run_id, Some(run.board.clone()), now);
@@ -5185,9 +5844,8 @@ impl<T: T3 + 'static> Daemon<T> {
                 return 0;
             }
         };
-        if active_rows.is_empty() {
-            return 0;
-        }
+        let mut remaining_active_local_ids: BTreeSet<String> =
+            active_rows.iter().map(|r| r.run_id.clone()).collect();
         let mut reconciled = 0usize;
         for rec in active_rows {
             let parsed_run_id = rec.run_id.parse::<RunId>().ok();
@@ -5204,12 +5862,48 @@ impl<T: T3 + 'static> Daemon<T> {
                 continue;
             }
 
-            let choose_valid_terminal = |from: RunState, desired: RunState| -> Option<RunState> {
-                [desired, RunState::Failed, RunState::Cancelled]
-                    .into_iter()
-                    .find(|&target| from.can_transition_to(target))
-            };
+            // Fast path: a previous terminal PATCH (`fail_claimed_run`, `cancel_stale_claimed_worker`,
+            // `renew_runs`, etc.) failed with a transient error (e.g. 502) and recorded its
+            // exact intended transition in `pending_terminal_sync`. Retry that transition now.
+            if let Some(pending) = parse_pending_terminal_sync(rec.meta_json.as_deref()) {
+                let settled = if let Some(ref run_id) = parsed_run_id {
+                    self.retry_pending_terminal_sync(run_id, &pending).await
+                } else {
+                    true
+                };
+                if !settled {
+                    continue;
+                }
+                if let Err(err) = self.db.update_local_run_runtime(
+                    &rec.run_id,
+                    pending.local_state,
+                    None,
+                    None,
+                    true,
+                    now,
+                ) {
+                    tracing::warn!(
+                        "marking retried local_runs row {} as {:?}: {err:#}",
+                        rec.run_id,
+                        pending.local_state
+                    );
+                    continue;
+                }
+                let _ = self.db.remove_resource(&format!("run:{}", rec.run_id));
+                remaining_active_local_ids.remove(&rec.run_id);
+                tracing::info!(
+                    "finished pending terminal PATCH for local_runs row {} ({} / {}) -> server {:?} / local {:?}",
+                    rec.run_id,
+                    rec.kind,
+                    rec.runner,
+                    pending.server_state,
+                    pending.local_state
+                );
+                reconciled += 1;
+                continue;
+            }
 
+            let mut server_run_for_tokens: Option<board_proto::Run> = None;
             let decision: Option<(Option<RunState>, LocalRunState, String, bool)> = if let Some(
                 ref run_id,
             ) =
@@ -5225,12 +5919,14 @@ impl<T: T3 + 'static> Daemon<T> {
                         };
                         let teardown_acp =
                             rec.runner == "acp" && crate::acp_runner::process_group_alive(rec.pid);
+                        let srv_state = server_run.state;
+                        server_run_for_tokens = Some(server_run);
                         Some((
                             None,
                             local_state,
                             format!(
-                                "server run {run_id} is already terminal ({:?}); reconciling stale local_runs row (was {:?})",
-                                server_run.state, rec.state
+                                "server run {run_id} is already terminal ({srv_state:?}); reconciling stale local_runs row (was {:?})",
+                                rec.state
                             ),
                             teardown_acp,
                         ))
@@ -5251,26 +5947,44 @@ impl<T: T3 + 'static> Daemon<T> {
                         }
                     }
                     Ok(server_run) => {
+                        let srv_state = server_run.state;
+                        let srv_agent_id = server_run.agent_id.clone();
+                        server_run_for_tokens = Some(server_run);
                         // Server still considers the run live; check if its local handle is
                         // definitively gone (deterministic run not in bg_merges, pre-spawn
                         // intent without session_id, dead ACP pid, or ended T3 thread).
                         if rec.runner == DETERMINISTIC_RUNNER_KIND {
-                            Some((
-                                choose_valid_terminal(server_run.state, RunState::Failed),
-                                LocalRunState::Orphaned,
-                                format!(
-                                    "deterministic run {run_id} has no live in-process handle across restart (server {:?}, local {:?})",
-                                    server_run.state, rec.state
-                                ),
-                                false,
-                            ))
+                            if srv_state == RunState::WaitingExternal {
+                                // A parked `waiting_external` deterministic merge run has no
+                                // local in-process handle by design; reconcile only the stale
+                                // `local_runs` row without failing the server run.
+                                Some((
+                                    None,
+                                    LocalRunState::Finished,
+                                    format!(
+                                        "deterministic run {run_id} is parked in waiting_external on server; clearing stale local_runs row (was {:?})",
+                                        rec.state
+                                    ),
+                                    false,
+                                ))
+                            } else {
+                                Some((
+                                    choose_valid_terminal(srv_state, RunState::Failed),
+                                    LocalRunState::Orphaned,
+                                    format!(
+                                        "deterministic run {run_id} has no live in-process handle across restart (server {srv_state:?}, local {:?})",
+                                        rec.state
+                                    ),
+                                    false,
+                                ))
+                            }
                         } else if rec.state == LocalRunState::Intent || rec.session_id.is_none() {
                             Some((
-                                choose_valid_terminal(server_run.state, RunState::Failed),
+                                choose_valid_terminal(srv_state, RunState::Failed),
                                 LocalRunState::Orphaned,
                                 format!(
-                                    "untracked {} run {run_id} stuck in {:?} without session handle across restart (server {:?})",
-                                    rec.runner, rec.state, server_run.state
+                                    "untracked {} run {run_id} stuck in {:?} without session handle across restart (server {srv_state:?})",
+                                    rec.runner, rec.state
                                 ),
                                 false,
                             ))
@@ -5279,11 +5993,11 @@ impl<T: T3 + 'static> Daemon<T> {
                                 None
                             } else {
                                 Some((
-                                    choose_valid_terminal(server_run.state, RunState::Failed),
+                                    choose_valid_terminal(srv_state, RunState::Failed),
                                     LocalRunState::Orphaned,
                                     format!(
-                                        "untracked ACP run {run_id} process {:?} is no longer alive (server {:?})",
-                                        rec.pid, server_run.state
+                                        "untracked ACP run {run_id} process {:?} is no longer alive (server {srv_state:?})",
+                                        rec.pid
                                     ),
                                     false,
                                 ))
@@ -5302,21 +6016,21 @@ impl<T: T3 + 'static> Daemon<T> {
                             .await
                             {
                                 Ok(Ok(status)) => {
-                                    let idle_waiting_external = server_run.state
+                                    let idle_waiting_external = srv_state
                                         == RunState::WaitingExternal
                                         || (rec.kind == "worker"
                                             && status.runnable
                                             && !status.busy
                                             && rec.task_id.as_ref().is_some()
-                                            && server_run.agent_id.as_ref().is_some());
+                                            && srv_agent_id.is_some());
                                     let blocked_worker = if idle_waiting_external
-                                        && server_run.state != RunState::WaitingExternal
+                                        && srv_state != RunState::WaitingExternal
                                         && let Some(tid) = rec.task_id.as_ref()
-                                        && let Some(aid) = server_run.agent_id.as_ref()
+                                        && let Some(aid) = srv_agent_id.as_ref()
                                     {
                                         self.is_task_blocked_for_agent(tid, aid).await
                                     } else {
-                                        server_run.state == RunState::WaitingExternal
+                                        srv_state == RunState::WaitingExternal
                                     };
                                     let ended = !status.runnable
                                         || (!status.busy
@@ -5336,7 +6050,7 @@ impl<T: T3 + 'static> Daemon<T> {
                                             _ => (RunState::Failed, LocalRunState::Orphaned),
                                         };
                                         Some((
-                                            choose_valid_terminal(server_run.state, desired_srv),
+                                            choose_valid_terminal(srv_state, desired_srv),
                                             loc,
                                             format!(
                                                 "untracked {} session {session_id} for {run_id} ended (runner state={:?}, runs={:?})",
@@ -5432,27 +6146,89 @@ impl<T: T3 + 'static> Daemon<T> {
                 )
                 .await;
             }
-            if let (Some(run_id), Some(srv_state)) = (parsed_run_id.as_ref(), server_target)
-                && let Err(err) = self
+            let backfill_tokens = if let Some(ref run_id) = parsed_run_id
+                && rec.runner != DETERMINISTIC_RUNNER_KIND
+                && !outcome_has_tokens(
+                    server_run_for_tokens
+                        .as_ref()
+                        .and_then(|r| r.outcome.as_ref()),
+                ) {
+                let runner_tokens = if let Some(session_id) = rec.session_id.as_deref()
+                    && let Ok(runner) = self.runners.resolve(Some(&rec.runner))
+                {
+                    let mut handle = RunHandle::new(&rec.runner, session_id);
+                    if let Some(wd) = &rec.worktree_path {
+                        handle = handle.with_workdir(wd);
+                    }
+                    runner
+                        .collect_token_usage(&handle)
+                        .await
+                        .filter(RunTokenUsage::is_non_zero)
+                } else {
+                    None
+                };
+                match runner_tokens {
+                    Some(u) => Some(u),
+                    None => {
+                        self.collect_local_run_tokens(
+                            run_id,
+                            &rec.runner,
+                            rec.session_id.as_deref(),
+                            server_run_for_tokens
+                                .as_ref()
+                                .and_then(|r| r.agent_id.as_ref()),
+                            server_run_for_tokens
+                                .as_ref()
+                                .and_then(|r| r.started_at.or(Some(r.created_at))),
+                            server_run_for_tokens.as_ref().and_then(|r| r.ended_at),
+                        )
+                        .await
+                    }
+                }
+            } else {
+                None
+            };
+            if let (Some(run_id), Some(srv_state)) = (parsed_run_id.as_ref(), server_target) {
+                let outcome = backfill_tokens.map(|usage| {
+                    Some(
+                        usage.merge_into_outcome_json(
+                            server_run_for_tokens
+                                .as_ref()
+                                .and_then(|r| r.outcome.as_ref()),
+                        ),
+                    )
+                });
+                if let Err(err) = self
                     .client()
                     .update_run(
                         run_id,
                         &UpdateRun {
                             state: Some(srv_state),
                             reason: Some(clip_run_reason(&cause)),
+                            outcome,
                             ..UpdateRun::default()
                         },
                     )
                     .await
-                && !matches!(
-                    error_code(&err),
-                    Some(ErrorCode::InvalidTransition | ErrorCode::NotFound)
+                {
+                    if error_code(&err) == Some(ErrorCode::InvalidTransition) {
+                        if let Some(usage) = backfill_tokens {
+                            self.patch_missing_run_tokens(run_id, None, usage).await;
+                        }
+                    } else if error_code(&err) != Some(ErrorCode::NotFound) {
+                        tracing::warn!(
+                            "updating stale server run {run_id} to {srv_state:?} during local_runs reconcile: {err:#}; will retry on next reconcile"
+                        );
+                        continue;
+                    }
+                }
+            } else if let (Some(run_id), Some(usage)) = (parsed_run_id.as_ref(), backfill_tokens) {
+                self.patch_missing_run_tokens(
+                    run_id,
+                    server_run_for_tokens.as_ref().map(|r| r.outcome.as_ref()),
+                    usage,
                 )
-            {
-                tracing::warn!(
-                    "updating stale server run {run_id} to {srv_state:?} during local_runs reconcile: {err:#}; will retry on next reconcile"
-                );
-                continue;
+                .await;
             }
             if let Err(err) =
                 self.db
@@ -5466,6 +6242,7 @@ impl<T: T3 + 'static> Daemon<T> {
                 continue;
             }
             let _ = self.db.remove_resource(&format!("run:{}", rec.run_id));
+            remaining_active_local_ids.remove(&rec.run_id);
             tracing::info!(
                 "reconciled stale local_runs row {} ({} / {}) -> {:?}: {cause}",
                 rec.run_id,
@@ -5475,7 +6252,246 @@ impl<T: T3 + 'static> Daemon<T> {
             );
             reconciled += 1;
         }
+
+        // Pass 2: in pull mode, query active managed runs on the server owned by this device so
+        // runs that never wrote an active `local_runs` row (e.g. a `POST /v1/dispatch/claim`
+        // cancelled by `reconcile_budget` mid-response, or an already-terminal local row whose
+        // server PATCH was lost) are transitioned to terminal immediately with a Trail Rule drop
+        // record instead of lingering until the 3-minute orphan sweeper (`agent-board-822`).
+        if !self.is_pull_mode() {
+            return reconciled;
+        }
+        let server_active_runs = match self
+            .client()
+            .list_runs(&board_proto::RunFilter {
+                device: Some(self.ctx.device.clone()),
+                origin: Some(board_proto::RunOrigin::Managed),
+                active: Some(true),
+                limit: Some(board_proto::RUNS_LIMIT_MAX),
+                ..board_proto::RunFilter::default()
+            })
+            .await
+        {
+            Ok(runs) => runs,
+            Err(err) => {
+                tracing::debug!(
+                    "listing server-active managed runs for {} during reconciliation: {err:#}",
+                    self.ctx.device
+                );
+                return reconciled;
+            }
+        };
+
+        for srv_run in server_active_runs {
+            if srv_run.device != self.ctx.device
+                || srv_run.origin != board_proto::RunOrigin::Managed
+                || srv_run.state.is_terminal()
+                || srv_run.state == RunState::Queued
+            {
+                continue;
+            }
+            // Parked `waiting_external` deterministic merge runs have no local in-process
+            // handle by design and are re-claimed in place after backoff.
+            if srv_run.state == RunState::WaitingExternal
+                && (srv_run.kind == RunKind::Merge || srv_run.runner == DETERMINISTIC_RUNNER_KIND)
+            {
+                continue;
+            }
+            let tracked_in_memory = self.state.managed_runs.contains_key(&srv_run.id)
+                || self.bg_merges.contains_key(&srv_run.id)
+                || self.state.workers.values().any(|w| {
+                    w.run_id.as_deref() == Some(srv_run.id.as_str())
+                        || (srv_run.agent_id.is_some() && w.agent_id == srv_run.agent_id)
+                })
+                || self.state.judges.iter().any(|j| {
+                    j.run_id.as_deref() == Some(srv_run.id.as_str())
+                        || (srv_run.agent_id.is_some() && j.agent_id == srv_run.agent_id)
+                });
+            if tracked_in_memory || remaining_active_local_ids.contains(srv_run.id.as_str()) {
+                continue;
+            }
+
+            let local_rec = match self.db.get_local_run(srv_run.id.as_str()) {
+                Ok(rec) => rec,
+                Err(err) => {
+                    tracing::warn!(
+                        "reading local_runs row for server-active run {}: {err:#}",
+                        srv_run.id
+                    );
+                    continue;
+                }
+            };
+            if local_rec.as_ref().is_some_and(|r| !r.state.is_terminal()) {
+                continue;
+            }
+
+            let desired_state = match local_rec.as_ref().map(|r| r.state) {
+                Some(LocalRunState::Finished) => RunState::Succeeded,
+                Some(LocalRunState::Cancelled) => RunState::Cancelled,
+                Some(LocalRunState::Failed | LocalRunState::Orphaned) => RunState::Failed,
+                None if srv_run.state == RunState::Leased => RunState::Cancelled,
+                _ => RunState::Failed,
+            };
+            let Some(target_state) = choose_valid_terminal(srv_run.state, desired_state) else {
+                continue;
+            };
+            let cause = match local_rec.as_ref() {
+                Some(rec) => format!(
+                    "server-active managed {} run {} ({:?}) has already-terminal local_runs row ({:?}) and is not tracked in memory",
+                    srv_run.runner, srv_run.id, srv_run.state, rec.state
+                ),
+                None => format!(
+                    "server-active managed {} run {} ({:?}) on {} has no local_runs row and is not tracked in memory (likely dropped in-flight claim)",
+                    srv_run.runner, srv_run.id, srv_run.state, self.ctx.device
+                ),
+            };
+
+            // Trail Rule: record reconciliation before mutating server state.
+            self.record_drop(
+                "reconcile_untracked_server_run",
+                srv_run.board.as_ref(),
+                srv_run.task_id.as_ref(),
+                srv_run.agent_id.as_ref(),
+                &cause,
+                serde_json::json!({
+                    "run_id": srv_run.id,
+                    "kind": srv_run.kind,
+                    "runner": srv_run.runner,
+                    "server_state": srv_run.state,
+                    "target_state": target_state,
+                    "local_state": local_rec.as_ref().map(|r| r.state),
+                }),
+                now,
+            );
+
+            match self
+                .client()
+                .update_run(
+                    &srv_run.id,
+                    &UpdateRun {
+                        state: Some(target_state),
+                        reason: Some(clip_run_reason(&cause)),
+                        ..UpdateRun::default()
+                    },
+                )
+                .await
+            {
+                Ok(_) => {
+                    let _ = self.db.remove_resource(&format!("run:{}", srv_run.id));
+                    tracing::info!(
+                        "reconciled untracked server-active run {} ({:?} / {}) -> {:?}: {cause}",
+                        srv_run.id,
+                        srv_run.kind,
+                        srv_run.runner,
+                        target_state
+                    );
+                    reconciled += 1;
+                }
+                Err(err) if is_terminal_patch_settled(&err) => {
+                    let _ = self.db.remove_resource(&format!("run:{}", srv_run.id));
+                    reconciled += 1;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "transitioning untracked server-active run {} to {:?}: {err:#}; will retry on next reconcile",
+                        srv_run.id,
+                        target_state
+                    );
+                }
+            }
+        }
+
         reconciled
+    }
+
+    async fn retry_pending_terminal_sync(
+        &self,
+        run_id: &RunId,
+        pending: &PendingTerminalSync,
+    ) -> bool {
+        match self
+            .client()
+            .update_run(
+                run_id,
+                &UpdateRun {
+                    state: Some(pending.server_state),
+                    reason: pending.reason.clone(),
+                    outcome: pending.outcome.clone().map(Some),
+                    ..UpdateRun::default()
+                },
+            )
+            .await
+        {
+            Ok(_) => true,
+            Err(err) if error_code(&err) == Some(ErrorCode::NotFound) => true,
+            Err(err) if error_code(&err) == Some(ErrorCode::InvalidTransition) => {
+                match self.client().get_run(run_id).await {
+                    Ok(server_run) if server_run.state.is_terminal() => {
+                        if let Some(ref pending_outcome) = pending.outcome
+                            && outcome_has_tokens(Some(pending_outcome))
+                            && !outcome_has_tokens(server_run.outcome.as_ref())
+                        {
+                            let merged =
+                                merge_outcome_json(server_run.outcome.as_ref(), pending_outcome);
+                            let _ = self
+                                .client()
+                                .update_run(
+                                    run_id,
+                                    &UpdateRun {
+                                        outcome: Some(Some(merged)),
+                                        ..UpdateRun::default()
+                                    },
+                                )
+                                .await;
+                        }
+                        true
+                    }
+                    Ok(server_run) => {
+                        let Some(fallback_state) =
+                            choose_valid_terminal(server_run.state, pending.server_state)
+                        else {
+                            return false;
+                        };
+                        match self
+                            .client()
+                            .update_run(
+                                run_id,
+                                &UpdateRun {
+                                    state: Some(fallback_state),
+                                    reason: pending.reason.clone(),
+                                    outcome: pending.outcome.clone().map(Some),
+                                    ..UpdateRun::default()
+                                },
+                            )
+                            .await
+                        {
+                            Ok(_) => true,
+                            Err(retry_err) if is_terminal_patch_settled(&retry_err) => true,
+                            Err(retry_err) => {
+                                tracing::warn!(
+                                    "retrying fallback pending terminal PATCH for run {run_id} ({fallback_state:?}): {retry_err:#}; will retry on next reconcile"
+                                );
+                                false
+                            }
+                        }
+                    }
+                    Err(get_err) if error_code(&get_err) == Some(ErrorCode::NotFound) => true,
+                    Err(get_err) => {
+                        tracing::warn!(
+                            "inspecting run {run_id} after InvalidTransition on pending terminal PATCH: {get_err:#}; will retry on next reconcile"
+                        );
+                        false
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "retrying pending terminal PATCH for run {run_id} ({:?}): {err:#}; will retry on next reconcile",
+                    pending.server_state
+                );
+                false
+            }
+        }
     }
 
     /// Polls `GET /v1/devices/{name}/wakes`, verifies any previously timed-out sticky wakes
@@ -5567,6 +6583,7 @@ impl<T: T3 + 'static> Daemon<T> {
                 .with_mode(sticky_wake_send_mode(&wake.kind));
             match tokio::time::timeout(WAKE_SEND_TIMEOUT, runner.send(&handle, &steer)).await {
                 Ok(Ok(())) => {
+                    self.t3.invalidate_running_cache();
                     self.remove_unsure_digest(&agent_id, &digest);
                     self.sticky_resent.remove(&wake.id);
                     let _ = self.save_at(now);
@@ -5830,7 +6847,10 @@ impl<T: T3 + 'static> Daemon<T> {
         }
         let target = self.resolve_sticky_wake_target(wake);
         if let Some((ref runner, ref handle, ref agent_id)) = target {
-            match tokio::time::timeout(WAKE_SEND_TIMEOUT, runner.cancel(handle, reason)).await {
+            let cancel_outcome =
+                tokio::time::timeout(WAKE_SEND_TIMEOUT, runner.cancel(handle, reason)).await;
+            self.t3.invalidate_running_cache();
+            match cancel_outcome {
                 Ok(Ok(())) => {}
                 Ok(Err(err)) if err.downcast_ref::<CancelUnsupported>().is_some() => {
                     tracing::warn!(
@@ -6239,6 +7259,178 @@ impl<T: T3 + 'static> Daemon<T> {
             }
         }
         (enqueued, complete)
+    }
+
+    /// Best-effort bounded extraction of local token usage for a run from either its local
+    /// ACP JSONL transcript (`$BOARD_HOME/state/transcripts/<run_id>.jsonl`) or T3 Code's
+    /// read-only `statev2.sqlite` projection table.
+    async fn collect_local_run_tokens(
+        &self,
+        run_id: &RunId,
+        runner_kind: &str,
+        session_id: Option<&str>,
+        agent_id: Option<&AgentId>,
+        since: Option<Timestamp>,
+        until: Option<Timestamp>,
+    ) -> Option<RunTokenUsage> {
+        let transcript_path = state::transcript_path(&self.ctx.home, run_id.as_str());
+        let t3_db_path = self.t3_state_db_path.clone();
+        let t3_thread_id = if runner_kind == "t3" {
+            session_id.map(str::to_owned).or_else(|| {
+                agent_id.and_then(|a| a.as_str().strip_prefix("t3:").map(str::to_owned))
+            })
+        } else {
+            agent_id.and_then(|a| a.as_str().strip_prefix("t3:").map(str::to_owned))
+        };
+        let task = tokio::task::spawn_blocking(move || {
+            if transcript_path.is_file()
+                && let Some(usage) =
+                    crate::acp_runner::read_acp_transcript_token_usage(&transcript_path)
+            {
+                return Some(usage);
+            }
+            if let (Some(db_path), Some(tid)) = (t3_db_path.as_deref(), t3_thread_id.as_deref()) {
+                return crate::runner::read_t3_thread_token_usage_window(
+                    db_path, tid, since, until,
+                );
+            }
+            None
+        });
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .ok()
+            .and_then(std::result::Result::ok)
+            .flatten()
+            .filter(RunTokenUsage::is_non_zero)
+    }
+
+    /// Best-effort `PATCH /v1/runs/{id}` attaching backfilled token usage onto a terminal
+    /// run whose `outcome` does not yet carry token metrics, preserving any existing keys.
+    ///
+    /// Pass `known_outcome = Some(run.outcome.as_ref())` when the caller already fetched the
+    /// run, or `None` to fetch `GET /v1/runs/{id}` first (returning `false` if that lookup
+    /// fails so existing server outcome fields are never clobbered).
+    async fn patch_missing_run_tokens(
+        &self,
+        run_id: &RunId,
+        known_outcome: Option<Option<&serde_json::Value>>,
+        usage: RunTokenUsage,
+    ) -> bool {
+        if !usage.is_non_zero() {
+            return false;
+        }
+        let fetched;
+        let current = match known_outcome {
+            Some(v) => v,
+            None => match self.client().get_run(run_id).await {
+                Ok(run) => {
+                    fetched = run.outcome;
+                    fetched.as_ref()
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        "skipping token backfill for {run_id} because reading current outcome failed: {err:#}"
+                    );
+                    return false;
+                }
+            },
+        };
+        if outcome_has_tokens(current) {
+            return false;
+        }
+        let merged = usage.merge_into_outcome_json(current);
+        match self
+            .client()
+            .update_run(
+                run_id,
+                &UpdateRun {
+                    outcome: Some(Some(merged)),
+                    ..UpdateRun::default()
+                },
+            )
+            .await
+        {
+            Ok(_) => true,
+            Err(err) => {
+                tracing::debug!("backfilling token usage onto run {run_id}: {err:#}");
+                false
+            }
+        }
+    }
+
+    /// Scans recent terminal runs on this device (both orphaned/terminal managed runs and
+    /// completed interactive runs) that recorded no token metrics and backfills available
+    /// token usage from local ACP transcripts or T3 Code's read-only SQLite database.
+    pub async fn backfill_missing_run_tokens(&mut self, now: Timestamp) -> usize {
+        let runs = match self
+            .client()
+            .list_runs(&board_proto::RunFilter {
+                device: Some(self.ctx.device.clone()),
+                active: Some(false),
+                limit: Some(50),
+                ..board_proto::RunFilter::default()
+            })
+            .await
+        {
+            Ok(runs) => runs,
+            Err(err) => {
+                tracing::debug!("listing terminal runs for token backfill: {err:#}");
+                return 0;
+            }
+        };
+        if self.token_backfill_checked.len() > 500 {
+            self.token_backfill_checked.clear();
+        }
+        let mut backfilled = 0usize;
+        for run in runs {
+            if self.token_backfill_checked.contains(run.id.as_str()) {
+                continue;
+            }
+            if outcome_has_tokens(run.outcome.as_ref())
+                || matches!(
+                    run.kind,
+                    RunKind::Merge | RunKind::Housekeeping | RunKind::Command
+                )
+                || run.runner == DETERMINISTIC_RUNNER_KIND
+                || run
+                    .ended_at
+                    .is_some_and(|ended| now - ended > TimeDelta::days(7))
+            {
+                self.token_backfill_checked.insert(run.id.to_string());
+                continue;
+            }
+            let local_session_id = self
+                .db
+                .get_local_run(run.id.as_str())
+                .ok()
+                .flatten()
+                .and_then(|rec| rec.session_id);
+            let usage = self
+                .collect_local_run_tokens(
+                    &run.id,
+                    &run.runner,
+                    local_session_id.as_deref(),
+                    run.agent_id.as_ref(),
+                    run.started_at.or(Some(run.created_at)),
+                    run.ended_at,
+                )
+                .await;
+            if let Some(usage) = usage {
+                if self
+                    .patch_missing_run_tokens(&run.id, Some(run.outcome.as_ref()), usage)
+                    .await
+                {
+                    backfilled += 1;
+                    self.token_backfill_checked.insert(run.id.to_string());
+                }
+            } else if run
+                .ended_at
+                .is_some_and(|ended| now - ended >= TimeDelta::minutes(2))
+            {
+                self.token_backfill_checked.insert(run.id.to_string());
+            }
+        }
+        backfilled
     }
 
     /// Processes due entries in `daemon.db`'s `telemetry_outbox` (`next_retry_at <= now`):
@@ -6957,8 +8149,10 @@ impl<T: T3 + 'static> Daemon<T> {
         self.save_at(now)?;
         // The board asks again below if it still wants one of the device's slots.
         let mut waited = self.worker_turns.take(slug);
-        let slots = self.pace_limit(board.parallel_tasks.max(1), now) as usize;
-        if self.usage_holds(slug, now) {
+        let mut slots = self.pace_limit(board.parallel_tasks.max(1), now) as usize;
+        let soft_pace_expedited_only =
+            self.usage_holds(slug, now) && !self.usage_holds_hard(slug, now);
+        if self.usage_holds_hard(slug, now) {
             let hold_key = format!("usage_hold worker {slug}");
             if !self.state.holds.contains_key(&hold_key) {
                 self.record_drop(
@@ -6982,7 +8176,11 @@ impl<T: T3 + 'static> Daemon<T> {
             }
             return Ok(());
         }
-        self.hold_ended("usage_hold", &format!("worker {slug}"));
+        if soft_pace_expedited_only {
+            slots = board.parallel_tasks.min(1) as usize;
+        } else {
+            self.hold_ended("usage_hold", &format!("worker {slug}"));
+        }
         if in_progress.len() >= slots {
             return Ok(());
         }
@@ -6995,7 +8193,35 @@ impl<T: T3 + 'static> Daemon<T> {
         if !in_progress.is_empty() && !self.may_start_beside(slug, &in_progress, now).await? {
             return Ok(());
         }
-        for task in self.next_tasks(slug, now).await? {
+        let mut next = self.next_tasks(slug, now).await?;
+        if soft_pace_expedited_only {
+            next.retain(|t| t.expedited);
+            if next.is_empty() {
+                let hold_key = format!("usage_hold worker {slug}");
+                if !self.state.holds.contains_key(&hold_key) {
+                    self.record_drop(
+                        "usage_hold",
+                        Some(slug),
+                        None,
+                        Some(&agent),
+                        &format!(
+                            "usage holds worker dispatch on {slug} (usage_stop_at={}, pace_limit=0)",
+                            board.usage_stop_at
+                        ),
+                        serde_json::json!({
+                            "kind": "worker",
+                            "board": slug,
+                            "usage_stop_at": board.usage_stop_at,
+                            "pace_limit": 0,
+                        }),
+                        now,
+                    );
+                    self.state.holds.insert(hold_key, now);
+                }
+                return Ok(());
+            }
+        }
+        for task in next {
             if in_progress.len() >= slots {
                 break;
             }
@@ -7807,7 +9033,10 @@ impl<T: T3 + 'static> Daemon<T> {
             metadata,
         };
         let handle = match self.runner.spawn(&spec, &workdir).await {
-            Ok(handle) => handle,
+            Ok(handle) => {
+                self.t3.invalidate_running_cache();
+                handle
+            }
             Err(err) => {
                 if let Some(wt_id) = worker.worktree_id.as_deref() {
                     self.cleanup_worktree(wt_id, now).await;
@@ -9276,7 +10505,10 @@ impl<T: T3 + 'static> Daemon<T> {
         let msg = SteerMessage::new(message).with_mode(mode);
         let err =
             match tokio::time::timeout(WAKE_SEND_TIMEOUT, self.runner.send(&handle, &msg)).await {
-                Ok(Ok(())) => return Sent::Delivered,
+                Ok(Ok(())) => {
+                    self.t3.invalidate_running_cache();
+                    return Sent::Delivered;
+                }
                 Ok(Err(err)) if err.downcast_ref::<TimedOut>().is_some() => {
                     return Sent::MaybeDelivered(err);
                 }
@@ -9515,6 +10747,43 @@ impl<T: T3 + 'static> Daemon<T> {
         }
     }
 
+    /// Writes a Trail Rule record and backs off `antigravity -p /usage` probes exponentially
+    /// (`USAGE_POLL_EVERY` -> `ANTIGRAVITY_USAGE_BACKOFF_MAX`, i.e. 5m -> 10m -> 20m -> 30m)
+    /// when the CLI is unauthenticated, times out, or fails (`agent-board-825`).
+    fn record_antigravity_usage_backoff(&mut self, bin: &Path, detail: &str, now: Timestamp) {
+        let attempts = self.antigravity_usage_failures.saturating_add(1);
+        let shift = attempts.saturating_sub(1).min(4);
+        let delay = (USAGE_POLL_EVERY * (1i32 << shift)).min(ANTIGRAVITY_USAGE_BACKOFF_MAX);
+        let until = now + delay;
+        let cause = format!(
+            "antigravity usage CLI ({}) failed or unauthenticated; backing off usage probe on {} \
+             for {}s until {} (attempt {attempts}): {detail}",
+            bin.display(),
+            self.ctx.device,
+            delay.num_seconds(),
+            until.to_rfc3339(),
+        );
+        // Record before acting (Trail Rule).
+        let _ = self.record_drop(
+            "antigravity_usage_backoff",
+            None,
+            None,
+            None,
+            &cause,
+            serde_json::json!({
+                "bin": bin,
+                "backoff_secs": delay.num_seconds(),
+                "backoff_until": until,
+                "attempts": attempts,
+                "error": detail,
+            }),
+            now,
+        );
+        self.antigravity_usage_failures = attempts;
+        self.usage_retry_at = Some(until);
+        tracing::warn!("{cause}");
+    }
+
     /// Takes a new usage reading and reports it to the server: for ClaudeCode, T3 Code's
     /// snapshot while one is new enough and can follow the reading known here
     /// ([`crate::usage::follows`]), else the endpoint when [`Self::usage_poll_every`] has
@@ -9528,9 +10797,10 @@ impl<T: T3 + 'static> Daemon<T> {
     async fn refresh_usage(&mut self, now: Timestamp) {
         let mut reading = None;
         let mut report_provider: Option<&'static str> = None;
-        let own_known = (!self.usage_from_fallback)
-            .then_some(self.usage.as_ref())
+        let own_known_owned = (!self.usage_from_fallback)
+            .then(|| self.usage.clone())
             .flatten();
+        let own_known = own_known_owned.as_ref();
         if let UsageSource::ClaudeCode {
             url,
             credentials,
@@ -9590,28 +10860,42 @@ impl<T: T3 + 'static> Daemon<T> {
             }
         } else if let UsageSource::Antigravity { cli_bin, snapshots } = &self.usage_source {
             report_provider = Some("antigravity");
-            if let Some(bin) = cli_bin {
+            if let Some(bin) = cli_bin.clone() {
                 let every = self.usage_poll_every(now);
                 let waited = self.usage_polled.is_none_or(|at| now - at >= every);
                 // Avoid redundant CLI invocations when another device (or a recent read)
-                // already reported a fresh reading within this poll interval.
+                // already reported a fresh reading within this poll interval, or while the
+                // `acp` runner is already known unauthenticated on this device.
                 let fresh_known = own_known.is_some_and(|k| now - k.read_at < every);
-                let due = match self.usage_retry_at {
-                    Some(at) => now >= at && !fresh_known,
-                    None => waited && !fresh_known,
-                };
+                let acp_auth_backed_off = self.runner_auth_backoffs.is_backed_off("acp", now);
+                let due = !acp_auth_backed_off
+                    && match self.usage_retry_at {
+                        Some(at) => now >= at && !fresh_known,
+                        None => waited && !fresh_known,
+                    };
                 if due {
                     self.usage_polled = Some(now);
                     self.usage_retry_at = None;
-                    match crate::usage::read_antigravity_cli(bin, now).await {
-                        Ok(Some(report)) => reading = Some(report),
-                        Ok(None) => tracing::debug!(
-                            "usage: Antigravity CLI ({}) is not signed in here",
-                            bin.display()
-                        ),
+                    match crate::usage::read_antigravity_cli_with_timeout(
+                        &bin,
+                        now,
+                        self.antigravity_cli_timeout,
+                    )
+                    .await
+                    {
+                        Ok(Some(report)) => {
+                            self.antigravity_usage_failures = 0;
+                            reading = Some(report);
+                        }
+                        Ok(None) => {
+                            self.record_antigravity_usage_backoff(
+                                &bin,
+                                "Antigravity CLI is not signed in here (or attempted interactive OAuth)",
+                                now,
+                            );
+                        }
                         Err(err) => {
-                            self.usage_retry_at = Some(now + USAGE_POLL_EVERY);
-                            tracing::warn!("reading Antigravity usage via CLI: {err:#}");
+                            self.record_antigravity_usage_backoff(&bin, &format!("{err:#}"), now);
                         }
                     }
                 }
@@ -10146,6 +11430,7 @@ pub(crate) async fn reopen_held_task(client: &Client, agent: &AgentId, task: &Ta
                     cooled: None,
                     before: None,
                     after: None,
+                    expedited: None,
                 },
             )
             .await?;
@@ -10411,12 +11696,13 @@ pub async fn run(home: Home, once: bool) -> Result<()> {
     // Listen first, so a stop during start-up is handled once the loop runs.
     let mut shutdown = Shutdown::listen()?;
     let ctx = Ctx::load(home, None, Some(crate::client::REQUEST_TIMEOUT))?;
-    let t3 = T3Cli::locate(ctx.config.t3_bin.as_deref());
+    let t3_cli = T3Cli::locate(ctx.config.t3_bin.as_deref());
     tracing::info!(
-        "watching as device {} with {}",
+        "watching as device {} with {} (persistent local /mcp client with CLI fallback)",
         ctx.device,
-        t3.bin.display()
+        t3_cli.bin.display()
     );
+    let t3 = T3Mcp::new(t3_cli);
     // Hooks of this home reach the server through the relay while the daemon runs; without
     // it they call the server directly, so a relay that cannot start costs only speed.
     let _relay = if once { None } else { start_relay(&ctx) };
@@ -10458,7 +11744,7 @@ pub async fn run(home: Home, once: bool) -> Result<()> {
             device::FALLBACK_RUNS
         );
     }
-    let mut daemon = Daemon::new(ctx, t3)
+    let mut daemon = Daemon::new(ctx, t3.clone())
         .with_default_run_limit(device::default_run_limit(host_memory))
         .with_host_memory(host_memory);
     daemon.config_tx = config_tx;
@@ -10473,23 +11759,31 @@ pub async fn run(home: Home, once: bool) -> Result<()> {
                 daemon.set_dispatch_claim_supported(health_supports_dispatch_claim(&health));
             }
         }
-        Err(err) if daemon.state.last_seq.is_none() => return Err(err),
+        Err(err) if daemon.state.last_seq.is_none() => {
+            t3.shutdown().await;
+            return Err(err);
+        }
         Err(err) => {
             tracing::debug!("probing /healthz on startup: {err:#}");
         }
     }
     if once {
-        daemon.reconcile(Utc::now()).await?;
-        let mut reconcile = daemon.retry_failed(Utc::now()).await;
-        reconcile |= daemon.catch_up(Utc::now()).await?;
-        if reconcile {
+        let once_res: Result<()> = async {
             daemon.reconcile(Utc::now()).await?;
+            let mut reconcile = daemon.retry_failed(Utc::now()).await;
+            reconcile |= daemon.catch_up(Utc::now()).await?;
+            if reconcile {
+                daemon.reconcile(Utc::now()).await?;
+            }
+            daemon.flush(Utc::now()).await;
+            if let Err(err) = daemon.send_heartbeat(Utc::now()).await {
+                tracing::warn!("device heartbeat: {err:#}");
+            }
+            daemon.save()
         }
-        daemon.flush(Utc::now()).await;
-        if let Err(err) = daemon.send_heartbeat(Utc::now()).await {
-            tracing::warn!("device heartbeat: {err:#}");
-        }
-        return daemon.save();
+        .await;
+        t3.shutdown().await;
+        return once_res;
     }
     let result = daemon.follow(&mut shutdown).await;
     if let Some(rpc_task) = rpc_task {
@@ -10498,6 +11792,7 @@ pub async fn run(home: Home, once: bool) -> Result<()> {
     if let Some(report_task) = report_task {
         let _ = tokio::time::timeout(Duration::from_secs(2), report_task).await;
     }
+    t3.shutdown().await;
     result
 }
 
@@ -10777,6 +12072,7 @@ struct ClaimedExecution {
     deferred_review: bool,
     deferred_housekeeping: bool,
     tcc_backed_off: bool,
+    runner_auth_backed_off: bool,
     stop_pull_tick: bool,
 }
 
@@ -11164,6 +12460,104 @@ impl TccRepoBackoff {
     }
 }
 
+/// Typed marker attached directly at [`Runner::spawn`] when a runner fails with a
+/// runner-wide authentication error (such as ACP `-32000: Authentication required`) so
+/// `spawn_claimed_llm_run` never misclassifies board-server or git errors.
+#[derive(Debug)]
+struct RunnerSpawnAuthError {
+    runner: String,
+    detail: String,
+}
+
+impl std::fmt::Display for RunnerSpawnAuthError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+impl std::error::Error for RunnerSpawnAuthError {}
+
+/// Returns `true` when an error returned by [`Runner::spawn`] indicates a runner-wide
+/// authentication failure on this device (e.g. ACP `-32000: Authentication required` or
+/// `auth_required`) rather than a per-task defect.
+fn is_runner_auth_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("authentication required")
+        || lower.contains("auth_required")
+        || lower.contains("not authenticated")
+        || lower.contains("authentication failed")
+        || lower.contains("please sign in")
+        || (lower.contains("-32000") && lower.contains("auth"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RunnerAuthBackoffEntry {
+    until: Timestamp,
+    delay: TimeDelta,
+    attempts: u32,
+    error: String,
+}
+
+/// Device-wide per-runner backoff tracker for runner authentication failures (`agent-board-825`).
+///
+/// Mirrors [`TccRepoBackoff`]: when a runner (such as `acp`) fails to spawn with a runner-wide
+/// authentication error (`-32000: Authentication required`), that runner is omitted from
+/// `POST /v1/dispatch/claim` and `PUT /v1/devices/{name}/heartbeat` for an exponentially growing
+/// window (`60s -> 120s -> 300s`) so healthy peer devices claim runs cleanly instead of failing
+/// every queued task on this host. Clears automatically on the next successful spawn after expiry.
+#[derive(Debug, Default)]
+struct RunnerAuthBackoff {
+    by_runner: BTreeMap<String, RunnerAuthBackoffEntry>,
+}
+
+impl RunnerAuthBackoff {
+    /// Computes the next `(delay, until, attempts)` without mutating state so the caller can
+    /// persist the Trail Rule record before activating the backoff.
+    fn next_schedule(&self, runner: &str, now: Timestamp) -> (TimeDelta, Timestamp, u32) {
+        let attempts = self
+            .by_runner
+            .get(runner)
+            .filter(|e| now < e.until + RUNNER_AUTH_BACKOFF_STREAK_RESET)
+            .map_or(1, |e| e.attempts.saturating_add(1));
+        let idx = usize::try_from(attempts.saturating_sub(1))
+            .unwrap_or(RUNNER_AUTH_BACKOFF_SECS.len() - 1)
+            .min(RUNNER_AUTH_BACKOFF_SECS.len() - 1);
+        let delay = TimeDelta::seconds(RUNNER_AUTH_BACKOFF_SECS[idx]);
+        (delay, now + delay, attempts)
+    }
+
+    fn record(
+        &mut self,
+        runner: String,
+        delay: TimeDelta,
+        until: Timestamp,
+        attempts: u32,
+        error: String,
+    ) {
+        self.by_runner.insert(
+            runner,
+            RunnerAuthBackoffEntry {
+                until,
+                delay,
+                attempts,
+                error,
+            },
+        );
+    }
+
+    fn is_backed_off(&self, runner: &str, now: Timestamp) -> bool {
+        self.by_runner.get(runner).is_some_and(|e| now < e.until)
+    }
+
+    fn active_for(&self, runner: &str, now: Timestamp) -> Option<&RunnerAuthBackoffEntry> {
+        self.by_runner.get(runner).filter(|e| now < e.until)
+    }
+
+    fn clear_for(&mut self, runner: &str) -> bool {
+        self.by_runner.remove(runner).is_some()
+    }
+}
+
 pub(super) fn repo_keys_for_run(
     repo_key: Option<&str>,
     board: &Board,
@@ -11486,6 +12880,179 @@ fn is_security_sensitive_task(task: &Task) -> bool {
     .any(|needle| body_lower.contains(needle))
 }
 
+/// Sanitizes control characters rejected by server `check_text` (keeping `\n`, `\r`, `\t`)
+/// and clips a run reason to the server's `RUN_REASON_CHARS_MAX` limit.
+fn sanitize_run_reason(reason: &str) -> String {
+    let cleaned: String = reason
+        .chars()
+        .map(|c| {
+            if c.is_control() && !matches!(c, '\n' | '\r' | '\t') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    clip_run_reason(&cleaned)
+}
+
+/// Reports a completed or deferred deterministic `Merge` poll back to `board-server`:
+/// - For poll-coalesceable deferrals (`should_wait_external()`), transitions the run to
+///   `waiting_external` with updated poll metadata.
+/// - If the server fails the `waiting_external` PATCH or leaves conflict locks intact
+///   (older server), falls back immediately to `succeeded` so `repo:<repo>:merge` and
+///   deploy locks are never left held.
+async fn finish_claimed_merge_run(
+    client: &Client,
+    run_id: &RunId,
+    outcome: &MergeOutcome,
+    prev_outcome: Option<&serde_json::Value>,
+    had_conflict_keys: bool,
+    now: Timestamp,
+) -> Option<PendingTerminalSync> {
+    let outcome_json = outcome.to_outcome_json_with_poll(prev_outcome, now);
+    if outcome.should_wait_external() {
+        let wait_update = UpdateRun {
+            state: Some(RunState::WaitingExternal),
+            outcome: Some(Some(outcome_json.clone())),
+            reason: outcome.deferred_reason().map(sanitize_run_reason),
+            ..UpdateRun::default()
+        };
+        let needs_fallback = match client.update_run(run_id, &wait_update).await {
+            Ok(updated) => had_conflict_keys && !updated.conflict_locks.is_empty(),
+            Err(err) => {
+                tracing::warn!(
+                    "parking merge run {run_id} in waiting_external failed ({err:#}); falling back to succeeded"
+                );
+                true
+            }
+        };
+        if needs_fallback {
+            let fallback = UpdateRun {
+                state: Some(RunState::Succeeded),
+                outcome: Some(Some(outcome_json.clone())),
+                ..UpdateRun::default()
+            };
+            if let Err(err) = client.update_run(run_id, &fallback).await
+                && !is_terminal_patch_settled(&err)
+            {
+                tracing::warn!(
+                    "closing fallback deferred merge run {run_id}: {err:#}; keeping local_runs row active for retry"
+                );
+                return Some(PendingTerminalSync {
+                    server_state: RunState::Succeeded,
+                    local_state: LocalRunState::Finished,
+                    reason: None,
+                    outcome: Some(outcome_json),
+                });
+            }
+        }
+        None
+    } else {
+        let update = UpdateRun {
+            state: Some(RunState::Succeeded),
+            outcome: Some(Some(outcome_json.clone())),
+            ..UpdateRun::default()
+        };
+        match client.update_run(run_id, &update).await {
+            Ok(_) => None,
+            Err(err) if is_terminal_patch_settled(&err) => None,
+            Err(err) => {
+                tracing::warn!(
+                    "marking merge run {run_id} succeeded: {err:#}; keeping local_runs row active for retry"
+                );
+                Some(PendingTerminalSync {
+                    server_state: RunState::Succeeded,
+                    local_state: LocalRunState::Finished,
+                    reason: None,
+                    outcome: Some(outcome_json),
+                })
+            }
+        }
+    }
+}
+
+fn is_terminal_patch_settled(err: &anyhow::Error) -> bool {
+    matches!(
+        error_code(err),
+        Some(ErrorCode::InvalidTransition | ErrorCode::NotFound)
+    )
+}
+
+fn choose_valid_terminal(from: RunState, desired: RunState) -> Option<RunState> {
+    [desired, RunState::Failed, RunState::Cancelled]
+        .into_iter()
+        .find(|&target| from.can_transition_to(target))
+}
+
+fn parse_pending_terminal_sync(meta_json: Option<&str>) -> Option<PendingTerminalSync> {
+    let raw = meta_json?;
+    let val = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+    let pending = val.get("pending_terminal_sync")?;
+    serde_json::from_value(pending.clone()).ok()
+}
+
+fn merge_outcome_json(
+    existing: Option<&serde_json::Value>,
+    patch: &serde_json::Value,
+) -> serde_json::Value {
+    let mut base = existing
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    if let Some(obj) = patch.as_object() {
+        for (k, v) in obj {
+            base.insert(k.clone(), v.clone());
+        }
+        serde_json::Value::Object(base)
+    } else {
+        patch.clone()
+    }
+}
+
+fn local_run_from_claimed(
+    claimed: &ClaimedRun,
+    state: LocalRunState,
+    now: Timestamp,
+) -> LocalRunRecord {
+    LocalRunRecord {
+        run_id: claimed.run.id.as_str().to_owned(),
+        task_id: claimed.task_id.clone(),
+        board: claimed.board.clone(),
+        kind: run_kind_str(claimed.run.kind).to_owned(),
+        runner: claimed.run.runner.clone(),
+        session_id: None,
+        worktree_path: None,
+        branch: None,
+        cost_units: claimed.run.cost_units,
+        pid: None,
+        state,
+        lease_expires_at: claimed.run.lease_expires_at,
+        created_at: now,
+        updated_at: now,
+        meta_json: serde_json::to_string(claimed).ok(),
+    }
+}
+
+fn local_run_from_managed(run: &ManagedRun, now: Timestamp) -> LocalRunRecord {
+    LocalRunRecord {
+        run_id: run.run_id.as_str().to_owned(),
+        task_id: run.task_id.clone(),
+        board: run.board.clone(),
+        kind: run_kind_str(run.kind).to_owned(),
+        runner: run.runner.clone(),
+        session_id: run.native_id.clone(),
+        worktree_path: run.worktree_path.clone(),
+        branch: run.branch.clone(),
+        cost_units: run.cost_units,
+        pid: None,
+        state: LocalRunState::Running,
+        lease_expires_at: run.lease_expires_at,
+        created_at: run.started_at,
+        updated_at: now,
+        meta_json: serde_json::to_string(run).ok(),
+    }
+}
+
 fn clip_run_reason(reason: &str) -> String {
     const MAX: usize = 500;
     if reason.chars().count() <= MAX {
@@ -11679,10 +13246,13 @@ fn idle_limited(
     })
 }
 
-/// The order ready tasks start in: the highest priority first, inside it the ranked tasks by
-/// rank, then the rest, oldest first.
-pub(crate) fn start_order(task: &Task) -> (board_proto::Priority, bool, Option<u32>, Timestamp) {
+/// The order ready tasks start in: expedited tasks first, then the highest priority,
+/// inside it the ranked tasks by rank, then the rest, oldest first.
+pub(crate) fn start_order(
+    task: &Task,
+) -> (bool, board_proto::Priority, bool, Option<u32>, Timestamp) {
     (
+        !task.expedited,
         task.priority,
         task.rank.is_none(),
         task.rank,
@@ -12675,6 +14245,206 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
         );
     }
 
+    #[tokio::test]
+    async fn backfill_missing_run_tokens_recovers_orphaned_acp_and_interactive_t3_runs() {
+        let srv = UsageStubServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let now: Timestamp = "2026-11-28T05:30:00Z".parse().unwrap();
+
+        let orphan_id: RunId = "run-orphan-acp-1".parse().unwrap();
+        let interactive_id: RunId = "run-interactive-deadbeef0001".parse().unwrap();
+        let blind_id: RunId = "run-orphan-blind-1".parse().unwrap();
+        let merge_id: RunId = "run-merge-det-1".parse().unwrap();
+
+        // 1. Write local ACP transcript for the orphaned worker run.
+        let transcript_dir = home.state_dir().join("transcripts");
+        std::fs::create_dir_all(&transcript_dir).unwrap();
+        std::fs::write(
+            transcript_dir.join(format!("{orphan_id}.jsonl")),
+            concat!(
+                r#"{"dir":"agent","payload":{"id":2,"result":{"stopReason":"end_turn","usage":{"inputTokens":20000,"cachedReadTokens":50000,"outputTokens":1100,"thoughtTokens":250,"totalTokens":71350}}}}"#, "\n",
+            ),
+        )
+        .unwrap();
+
+        // 2. Write local T3 SQLite projection DB for the completed interactive T3 run.
+        let t3_db = dir.path().join("statev2.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&t3_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE orchestration_v2_projection_provider_turns (
+                    provider_turn_id TEXT PRIMARY KEY,
+                    thread_id TEXT NOT NULL,
+                    started_at TEXT,
+                    completed_at TEXT,
+                    payload_json TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_provider_turns
+                 (provider_turn_id, thread_id, started_at, completed_at, payload_json)
+                 VALUES ('turn-1', 'thr-inter-1', '2026-11-28T05:05:00Z', '2026-11-28T05:15:00Z', ?1)",
+                [r#"{"turnTokenUsage":{"inputTokens":64000,"cachedInputTokens":48000,"outputTokens":1800,"reasoningTokens":400}}"#],
+            )
+            .unwrap();
+        }
+
+        // Stub `GET /v1/runs` returning all 4 terminal runs on this device ("air").
+        srv.responses.lock().unwrap().insert(
+            ("GET".to_owned(), "/v1/runs".to_owned()),
+            (
+                StatusCode::OK,
+                serde_json::json!([
+                    {
+                        "id": orphan_id,
+                        "board": "factory",
+                        "task_id": "factory-1",
+                        "kind": "worker",
+                        "origin": "managed",
+                        "device": "air",
+                        "runner": "acp",
+                        "state": "orphaned",
+                        "cost_units": 2,
+                        "outcome": { "quota_bucket": "antigravity/default" },
+                        "created_at": "2026-11-28T04:50:00Z",
+                        "started_at": "2026-11-28T04:51:00Z",
+                        "ended_at": "2026-11-28T05:00:00Z",
+                        "updated_at": "2026-11-28T05:00:00Z"
+                    },
+                    {
+                        "id": interactive_id,
+                        "board": "factory",
+                        "kind": "interactive",
+                        "origin": "interactive",
+                        "device": "air",
+                        "runner": "t3",
+                        "agent_id": "t3:thr-inter-1",
+                        "state": "succeeded",
+                        "cost_units": 2,
+                        "created_at": "2026-11-28T05:00:00Z",
+                        "started_at": "2026-11-28T05:00:00Z",
+                        "ended_at": "2026-11-28T05:20:00Z",
+                        "updated_at": "2026-11-28T05:20:00Z"
+                    },
+                    {
+                        "id": blind_id,
+                        "board": "factory",
+                        "kind": "worker",
+                        "origin": "managed",
+                        "device": "air",
+                        "runner": "acp",
+                        "state": "orphaned",
+                        "cost_units": 2,
+                        "created_at": "2026-11-28T04:00:00Z",
+                        "started_at": "2026-11-28T04:01:00Z",
+                        "ended_at": "2026-11-28T04:10:00Z",
+                        "updated_at": "2026-11-28T04:10:00Z"
+                    },
+                    {
+                        "id": merge_id,
+                        "board": "factory",
+                        "kind": "merge",
+                        "origin": "managed",
+                        "device": "air",
+                        "runner": "deterministic",
+                        "state": "succeeded",
+                        "cost_units": 1,
+                        "created_at": "2026-11-28T05:10:00Z",
+                        "started_at": "2026-11-28T05:10:00Z",
+                        "ended_at": "2026-11-28T05:11:00Z",
+                        "updated_at": "2026-11-28T05:11:00Z"
+                    }
+                ]),
+            ),
+        );
+        for rid in [&orphan_id, &interactive_id] {
+            srv.responses.lock().unwrap().insert(
+                ("PATCH".to_owned(), format!("/v1/runs/{rid}")),
+                (
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "id": rid,
+                        "board": "factory",
+                        "kind": "worker",
+                        "origin": "managed",
+                        "device": "air",
+                        "runner": "acp",
+                        "state": "orphaned",
+                        "cost_units": 2,
+                        "created_at": now.to_rfc3339(),
+                        "updated_at": now.to_rfc3339()
+                    }),
+                ),
+            );
+        }
+
+        let mut daemon = srv
+            .make_daemon(
+                &home,
+                Config::default(),
+                UsageSource::Antigravity {
+                    cli_bin: None,
+                    snapshots: vec![],
+                },
+            )
+            .with_t3_state_db_path(Some(t3_db));
+
+        let count = daemon.backfill_missing_run_tokens(now).await;
+        assert_eq!(
+            count, 2,
+            "must backfill both orphaned ACP run and interactive T3 run, skipping blind & deterministic runs"
+        );
+        // Second call is an idempotent no-op because checked runs are remembered.
+        assert_eq!(daemon.backfill_missing_run_tokens(now).await, 0);
+
+        let bodies = srv.bodies.lock().unwrap().clone();
+        let orphan_patch = bodies
+            .iter()
+            .find(|(m, p, _)| m == "PATCH" && p == &format!("/v1/runs/{orphan_id}"))
+            .map(|(_, _, b)| b.clone())
+            .expect("expected PATCH for orphaned ACP run");
+        assert_eq!(
+            orphan_patch["outcome"],
+            serde_json::json!({
+                "quota_bucket": "antigravity/default",
+                "tokens_in": 70_000,
+                "cached_tokens": 50_000,
+                "tokens_out": 1_100,
+                "reasoning_tokens": 250,
+                "warm_cache_hit": true,
+            })
+        );
+        let inter_patch = bodies
+            .iter()
+            .find(|(m, p, _)| m == "PATCH" && p == &format!("/v1/runs/{interactive_id}"))
+            .map(|(_, _, b)| b.clone())
+            .expect("expected PATCH for interactive T3 run");
+        assert_eq!(
+            inter_patch["outcome"],
+            serde_json::json!({
+                "tokens_in": 64_000,
+                "cached_tokens": 48_000,
+                "tokens_out": 1_800,
+                "reasoning_tokens": 400,
+                "warm_cache_hit": true,
+            })
+        );
+        assert!(
+            !bodies
+                .iter()
+                .any(|(m, p, _)| m == "PATCH" && p == &format!("/v1/runs/{blind_id}")),
+            "missing transcript must no-op cleanly without patching"
+        );
+        assert!(
+            !bodies
+                .iter()
+                .any(|(m, p, _)| m == "PATCH" && p == &format!("/v1/runs/{merge_id}")),
+            "deterministic merge runs must not be patched"
+        );
+    }
+
     #[test]
     fn tcc_repo_backoff_exponential_schedule_filtering_expiry_and_reset() {
         let t0: Timestamp = "2026-11-26T07:06:00Z".parse().unwrap();
@@ -13392,6 +15162,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                         size: None,
                         before: None,
                         after: None,
+                        expedited: None,
                     })
                     .await
                     .unwrap();
@@ -13425,6 +15196,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                             cooled: None,
                             before: None,
                             after: None,
+                            expedited: None,
                         },
                     )
                     .await
@@ -13777,6 +15549,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                 ready_at: None,
                 report_count: 0,
                 effective_priority: None,
+                expedited: false,
             }
         };
         let files =
@@ -14130,6 +15903,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                         size,
                         before: None,
                         after: None,
+                        expedited: None,
                     })
                     .await
                     .unwrap();
@@ -14163,6 +15937,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                             cooled: None,
                             before: None,
                             after: None,
+                            expedited: None,
                         },
                     )
                     .await
@@ -14179,6 +15954,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                     state: AgentState::Idle,
                     paused_until: None,
                     said: None,
+                    token_usage: None,
                 },
             )
             .await
@@ -14289,6 +16065,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                         cooled: None,
                         before: None,
                         after: None,
+                        expedited: None,
                     },
                 )
                 .await
@@ -14331,6 +16108,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                             state: AgentState::Idle,
                             paused_until: None,
                             said: None,
+                            token_usage: None,
                         },
                     )
                     .await
@@ -14637,5 +16415,1060 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
         );
         backoff.clear_runner("t3");
         assert!(!backoff.is_kind_held(RunKind::Review, u4 + TimeDelta::seconds(6)));
+    }
+
+    #[test]
+    fn runner_auth_backoff_exponential_schedule_expiry_and_reset() {
+        assert!(is_runner_auth_error(
+            "ACP session/new returned error -32000: Authentication required"
+        ));
+        assert!(is_runner_auth_error(
+            "ACP initialize returned auth_required"
+        ));
+        assert!(is_runner_auth_error("not authenticated: please sign in"));
+        assert!(!is_runner_auth_error(
+            "ACP session/new returned error -32603: internal error"
+        ));
+        assert!(!is_runner_auth_error("connection refused"));
+
+        let t0: Timestamp = "2026-11-27T11:51:00Z".parse().unwrap();
+        let mut backoff = RunnerAuthBackoff::default();
+
+        // Attempt 1: 60s.
+        let (d1, u1, a1) = backoff.next_schedule("acp", t0);
+        assert_eq!(
+            (d1, u1, a1),
+            (TimeDelta::seconds(60), t0 + TimeDelta::seconds(60), 1)
+        );
+        backoff.record(
+            "acp".into(),
+            d1,
+            u1,
+            a1,
+            "-32000: Authentication required".into(),
+        );
+        assert!(backoff.is_backed_off("acp", t0 + TimeDelta::seconds(59)));
+        assert!(!backoff.is_backed_off("t3", t0 + TimeDelta::seconds(59)));
+        assert!(!backoff.is_backed_off("acp", u1));
+
+        // Attempt 2: 120s.
+        let (d2, u2, a2) = backoff.next_schedule("acp", u1);
+        assert_eq!(
+            (d2, u2, a2),
+            (TimeDelta::seconds(120), u1 + TimeDelta::seconds(120), 2)
+        );
+        backoff.record("acp".into(), d2, u2, a2, "auth_required".into());
+
+        // Attempt 3: 300s; attempt 4 stays capped at 300s.
+        let (d3, u3, a3) = backoff.next_schedule("acp", u2);
+        assert_eq!(
+            (d3, u3, a3),
+            (TimeDelta::seconds(300), u2 + TimeDelta::seconds(300), 3)
+        );
+        backoff.record("acp".into(), d3, u3, a3, "auth_required".into());
+
+        let (d4, u4, a4) = backoff.next_schedule("acp", u3);
+        assert_eq!(
+            (d4, u4, a4),
+            (TimeDelta::seconds(300), u3 + TimeDelta::seconds(300), 4)
+        );
+        backoff.record("acp".into(), d4, u4, a4, "auth_required".into());
+
+        // Streak resets after RUNNER_AUTH_BACKOFF_STREAK_RESET past expiry.
+        let later = u4 + RUNNER_AUTH_BACKOFF_STREAK_RESET;
+        let (d_reset, _, a_reset) = backoff.next_schedule("acp", later);
+        assert_eq!((d_reset, a_reset), (RUNNER_AUTH_BACKOFF_FIRST, 1));
+
+        // Explicit clear (after a successful spawn) resets immediately.
+        assert!(backoff.clear_for("acp"));
+        assert!(!backoff.clear_for("acp"));
+        let (d_cleared, _, a_cleared) = backoff.next_schedule("acp", u4);
+        assert_eq!((d_cleared, a_cleared), (RUNNER_AUTH_BACKOFF_FIRST, 1));
+    }
+
+    #[tokio::test]
+    async fn runner_auth_backoff_omits_acp_device_wide_until_expiry_and_clears_on_success() {
+        use crate::runner::FakeRunner;
+
+        let srv = UsageStubServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let repo_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let t0: Timestamp = "2026-11-27T11:51:00Z".parse().unwrap();
+
+        let board_slug: BoardSlug = "factory".parse().unwrap();
+        let repo_key = "github.com/org/factory".to_owned();
+        let board_json = serde_json::json!({
+            "slug": board_slug,
+            "title": "Factory",
+            "goal": "",
+            "repos": [repo_key],
+            "status": "active",
+            "autopilot": true,
+            "coordinator": null,
+            "home_devices": ["test-mac"],
+            "counts": {
+                "open": 1, "doing": 0, "blocked": 0, "review": 0,
+                "done": 0, "dropped": 0, "ready": 1, "ready_auto": 1,
+            },
+            "open_asks": 0,
+            "created_at": t0.to_rfc3339(),
+            "updated_at": t0.to_rfc3339(),
+        });
+        srv.responses.lock().unwrap().insert(
+            ("GET".to_owned(), "/v1/boards".to_owned()),
+            (StatusCode::OK, serde_json::json!([board_json])),
+        );
+        srv.responses.lock().unwrap().insert(
+            ("GET".to_owned(), "/v1/tasks".to_owned()),
+            (StatusCode::OK, serde_json::json!([])),
+        );
+        srv.responses.lock().unwrap().insert(
+            ("POST".to_owned(), "/v1/dispatch/claim".to_owned()),
+            (
+                StatusCode::OK,
+                serde_json::json!({ "claimed": [], "holds_summary": [] }),
+            ),
+        );
+        srv.responses.lock().unwrap().insert(
+            ("GET".to_owned(), "/v1/devices/test-mac/wakes".to_owned()),
+            (StatusCode::OK, serde_json::json!([])),
+        );
+        srv.responses.lock().unwrap().insert(
+            (
+                "PUT".to_owned(),
+                "/v1/devices/test-mac/heartbeat".to_owned(),
+            ),
+            (StatusCode::OK, serde_json::json!({})),
+        );
+
+        let make_claimed = |id: &str, at: Timestamp| -> ClaimedRun {
+            let run_id: RunId = id.parse().unwrap();
+            ClaimedRun {
+                run: board_proto::Run {
+                    id: run_id,
+                    board: Some(board_slug.clone()),
+                    task_id: None,
+                    agent_id: None,
+                    device: "test-mac".parse().unwrap(),
+                    kind: RunKind::Triage,
+                    origin: board_proto::RunOrigin::Managed,
+                    runner: "acp".to_owned(),
+                    state: RunState::Leased,
+                    cost_units: 1,
+                    policy_version: None,
+                    title: Some("triage factory".to_owned()),
+                    worktree_branch: None,
+                    cwd: None,
+                    attach_hint: None,
+                    transcript_uri: None,
+                    transcript_sha256: None,
+                    conflict_locks: vec![],
+                    outcome: None,
+                    lease_expires_at: Some(at + TimeDelta::minutes(3)),
+                    started_at: None,
+                    ended_at: None,
+                    created_at: at,
+                    updated_at: at,
+                },
+                board: board_slug.clone(),
+                task_id: None,
+                tasks: vec![],
+                score: 1.0,
+                score_breakdown: board_proto::ScoreBreakdown::default(),
+                conflict_keys: vec![],
+                housekeeping_action: None,
+            }
+        };
+
+        for id in [
+            "run-acp-auth-1",
+            "run-acp-auth-2",
+            "run-acp-auth-3",
+            "run-acp-auth-4",
+        ] {
+            srv.responses.lock().unwrap().insert(
+                ("PATCH".to_owned(), format!("/v1/runs/{id}")),
+                (
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "id": id,
+                        "board": board_slug,
+                        "device": "test-mac",
+                        "kind": "triage",
+                        "origin": "managed",
+                        "runner": "acp",
+                        "state": "running",
+                        "cost_units": 1,
+                        "lease_expires_at": (t0 + TimeDelta::minutes(10)).to_rfc3339(),
+                        "created_at": t0.to_rfc3339(),
+                        "updated_at": t0.to_rfc3339(),
+                    }),
+                ),
+            );
+        }
+
+        let mut cfg = Config {
+            dispatch_mode: DispatchMode::Pull,
+            ..Config::default()
+        };
+        cfg.projects.insert(repo_key.clone(), repo_dir.clone());
+
+        let fake_acp = Arc::new(FakeRunner::new("acp"));
+        fake_acp.set_fail_spawn(Some(
+            "ACP session/new returned error -32000: Authentication required",
+        ));
+        let fake_t3 = Arc::new(FakeRunner::new("t3"));
+
+        let mut daemon = srv.make_daemon(&home, cfg, UsageSource::Server);
+        daemon.runners = RunnerRegistry::new()
+            .with_runner(Arc::clone(&fake_t3) as Arc<dyn Runner>)
+            .with_runner(Arc::clone(&fake_acp) as Arc<dyn Runner>);
+        daemon.set_dispatch_claim_supported(true);
+        daemon.boards.insert(
+            board_slug.clone(),
+            serde_json::from_value(board_json.clone()).unwrap(),
+        );
+
+        // Initially both `acp` and `t3` are advertised in heartbeats.
+        let initial_runners = daemon.build_heartbeat_at(t0).runners;
+        assert!(initial_runners.contains(&"acp".to_owned()));
+        assert!(initial_runners.contains(&"t3".to_owned()));
+
+        // 1. ACP spawn fails with `-32000: Authentication required` -> backs off `acp` device-wide
+        //    for 60s and writes a Trail Rule record.
+        let mut merge_deferred = BTreeMap::new();
+        let exec = daemon
+            .execute_claimed_run(make_claimed("run-acp-auth-1", t0), t0, &mut merge_deferred)
+            .await;
+        assert!(exec.runner_auth_backed_off);
+
+        let trail_path = home.state_dir().join("daemon-drops.jsonl");
+        let trail_lines: Vec<serde_json::Value> = std::fs::read_to_string(&trail_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(
+            trail_lines
+                .iter()
+                .any(|v| v["kind"] == "runner_auth_backoff"
+                    && v["subject"]["runner"] == "acp"
+                    && v["subject"]["backoff_secs"] == 60
+                    && v["subject"]["attempts"] == 1),
+            "expected runner_auth_backoff trail record: {trail_lines:?}"
+        );
+
+        // 2. During the 60s backoff window, heartbeats and `dispatch/claim` omit `acp` while
+        //    keeping `t3` and `deterministic` so other tasks' ACP runs go to healthy peers.
+        let t1 = t0 + TimeDelta::seconds(20);
+        let hb_runners = daemon.build_heartbeat_at(t1).runners;
+        assert!(
+            !hb_runners.contains(&"acp".to_owned()),
+            "acp should be omitted: {hb_runners:?}"
+        );
+        assert!(hb_runners.contains(&"t3".to_owned()));
+
+        srv.bodies.lock().unwrap().clear();
+        daemon.reconcile(t1).await.unwrap();
+        let claim_bodies: Vec<serde_json::Value> = srv
+            .bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, p, _)| m == "POST" && p == "/v1/dispatch/claim")
+            .map(|(_, _, b)| b.clone())
+            .collect();
+        assert_eq!(claim_bodies.len(), 1);
+        let claimed_runners: Vec<&str> = claim_bodies[0]["runners"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        assert!(!claimed_runners.contains(&"acp"));
+        assert!(claimed_runners.contains(&"t3"));
+        assert!(claimed_runners.contains(&"deterministic"));
+
+        // 3. Pre-check cancels any `acp` run handed to `execute_claimed_run` during backoff
+        //    without invoking `runner.spawn`.
+        let exec_precheck = daemon
+            .execute_claimed_run(make_claimed("run-acp-auth-2", t1), t1, &mut merge_deferred)
+            .await;
+        assert!(exec_precheck.stop_pull_tick);
+        let precheck_patches: Vec<serde_json::Value> = srv
+            .bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, p, _)| m == "PATCH" && p == "/v1/runs/run-acp-auth-2")
+            .map(|(_, _, b)| b.clone())
+            .collect();
+        assert_eq!(precheck_patches.len(), 1);
+        assert_eq!(precheck_patches[0]["state"], "cancelled");
+
+        // 4. On an ACP-only device (no `t3`), backing off `acp` also omits LLM kinds from
+        //    `dispatch/claim` so only deterministic `merge`/`housekeeping` are requested.
+        let saved_runners = daemon.runners.clone();
+        daemon.runners =
+            RunnerRegistry::new().with_runner(Arc::clone(&fake_acp) as Arc<dyn Runner>);
+        srv.bodies.lock().unwrap().clear();
+        daemon.reconcile(t1).await.unwrap();
+        let acp_only_claims: Vec<serde_json::Value> = srv
+            .bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, p, _)| m == "POST" && p == "/v1/dispatch/claim")
+            .map(|(_, _, b)| b.clone())
+            .collect();
+        assert_eq!(acp_only_claims.len(), 1);
+        assert_eq!(
+            acp_only_claims[0]["runners"],
+            serde_json::json!(["deterministic"])
+        );
+        assert_eq!(
+            acp_only_claims[0]["supported_kinds"],
+            serde_json::json!(["merge", "housekeeping"])
+        );
+        daemon.runners = saved_runners;
+
+        // 5. After expiry (t0 + 60s), `acp` is re-advertised; another auth failure escalates
+        //    to 120s (attempt 2).
+        let t2 = t0 + TimeDelta::seconds(60);
+        assert!(
+            daemon
+                .build_heartbeat_at(t2)
+                .runners
+                .contains(&"acp".to_owned())
+        );
+        let exec2 = daemon
+            .execute_claimed_run(make_claimed("run-acp-auth-3", t2), t2, &mut merge_deferred)
+            .await;
+        assert!(exec2.runner_auth_backed_off);
+        assert!(
+            daemon
+                .runner_auth_backoffs
+                .is_backed_off("acp", t2 + TimeDelta::seconds(119))
+        );
+        assert!(
+            !daemon
+                .runner_auth_backoffs
+                .is_backed_off("acp", t2 + TimeDelta::seconds(120))
+        );
+
+        // 6. After the 120s backoff expires and credentials recover, a successful `acp` spawn
+        //    clears the backoff streak completely.
+        let t3 = t2 + TimeDelta::seconds(120);
+        fake_acp.set_fail_spawn(None);
+        let exec3 = daemon
+            .execute_claimed_run(make_claimed("run-acp-auth-4", t3), t3, &mut merge_deferred)
+            .await;
+        assert!(!exec3.runner_auth_backed_off);
+        assert_eq!(fake_acp.spawns().len(), 1);
+        let (next_delay, _, next_attempts) = daemon
+            .runner_auth_backoffs
+            .next_schedule("acp", t3 + TimeDelta::seconds(5));
+        assert_eq!((next_delay, next_attempts), (RUNNER_AUTH_BACKOFF_FIRST, 1));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_usage_cli_timeouts_and_auth_failures_back_off_exponentially() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let srv = UsageStubServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let t0: Timestamp = "2026-11-27T11:51:00Z".parse().unwrap();
+
+        srv.responses.lock().unwrap().insert(
+            ("PUT".to_owned(), "/v1/usage/antigravity/default".to_owned()),
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "provider": "antigravity",
+                    "account": "default",
+                    "five_hour": { "percent": 15.0, "resets_at": "2026-11-27T16:00:00Z" },
+                    "seven_day": { "percent": 8.0, "resets_at": "2026-12-04T07:00:00Z" },
+                    "read_at": (t0 + TimeDelta::minutes(70)).to_rfc3339(),
+                    "device": "test-dev",
+                    "reserve": 5.0
+                }),
+            ),
+        );
+
+        let hang_counter = dir.path().join("hang-calls.txt");
+        let hang_bin = dir.path().join("antigravity-hang");
+        std::fs::write(
+            &hang_bin,
+            format!(
+                "#!/bin/sh\nprintf 'call\\n' >> '{}'\nsleep 30\n",
+                hang_counter.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&hang_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&hang_bin, perms).unwrap();
+
+        let ag_cfg = Config {
+            thread_model: Some(crate::config::ThreadModel {
+                provider: "antigravity".to_owned(),
+                model: "gemini-4-neon".to_owned(),
+                options: BTreeMap::new(),
+            }),
+            ..Config::default()
+        };
+        let mut daemon = srv.make_daemon(
+            &home,
+            ag_cfg,
+            UsageSource::Antigravity {
+                cli_bin: Some(hang_bin),
+                snapshots: Vec::new(),
+            },
+        );
+        daemon.antigravity_cli_timeout = Duration::from_millis(400);
+
+        let count_calls = |path: &Path| {
+            std::fs::read_to_string(path)
+                .map(|s| s.lines().count())
+                .unwrap_or(0)
+        };
+
+        // 1. First timeout backs off for 5m (attempt 1) and writes a Trail Rule entry.
+        daemon.refresh_usage(t0).await;
+        assert_eq!(count_calls(&hang_counter), 1);
+        assert_eq!(daemon.usage_retry_at, Some(t0 + TimeDelta::minutes(5)));
+        let trail_path = home.state_dir().join("daemon-drops.jsonl");
+        let trail_text = std::fs::read_to_string(&trail_path).unwrap();
+        assert!(
+            trail_text.contains("antigravity_usage_backoff"),
+            "expected antigravity_usage_backoff trail record: {trail_text}"
+        );
+
+        // 2. Subsequent ticks during the 5m backoff do NOT spawn the hanging CLI.
+        let started = std::time::Instant::now();
+        daemon.refresh_usage(t0 + TimeDelta::minutes(1)).await;
+        daemon.refresh_usage(t0 + TimeDelta::minutes(4)).await;
+        assert_eq!(count_calls(&hang_counter), 1);
+        assert!(started.elapsed() < Duration::from_millis(200));
+
+        // 3. Consecutive timeouts scale exponentially: 10m -> 20m -> 30m (capped).
+        let t1 = t0 + TimeDelta::minutes(5);
+        daemon.refresh_usage(t1).await;
+        assert_eq!(count_calls(&hang_counter), 2);
+        assert_eq!(daemon.usage_retry_at, Some(t1 + TimeDelta::minutes(10)));
+        daemon.refresh_usage(t1 + TimeDelta::minutes(6)).await;
+        assert_eq!(count_calls(&hang_counter), 2);
+
+        let t2 = t1 + TimeDelta::minutes(10);
+        daemon.refresh_usage(t2).await;
+        assert_eq!(count_calls(&hang_counter), 3);
+        assert_eq!(daemon.usage_retry_at, Some(t2 + TimeDelta::minutes(20)));
+
+        let t3 = t2 + TimeDelta::minutes(20);
+        daemon.refresh_usage(t3).await;
+        assert_eq!(count_calls(&hang_counter), 4);
+        assert_eq!(
+            daemon.usage_retry_at,
+            Some(t3 + ANTIGRAVITY_USAGE_BACKOFF_MAX)
+        );
+
+        // 4. Interactive OAuth hang (`consumerOAuth: starting OAuth flow`) aborts immediately
+        //    (even with a long timeout) and backs off exponentially instead of burning 20s.
+        let oauth_counter = dir.path().join("oauth-calls.txt");
+        let oauth_bin = dir.path().join("antigravity-oauth");
+        std::fs::write(
+            &oauth_bin,
+            format!(
+                "#!/bin/sh\nprintf 'call\\n' >> '{}'\necho 'consumerOAuth: starting OAuth flow' >&2\nsleep 30\n",
+                oauth_counter.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&oauth_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&oauth_bin, perms).unwrap();
+
+        daemon.usage_source = UsageSource::Antigravity {
+            cli_bin: Some(oauth_bin),
+            snapshots: Vec::new(),
+        };
+        daemon.antigravity_cli_timeout = Duration::from_secs(10);
+        daemon.antigravity_usage_failures = 0;
+        daemon.usage_polled = None;
+        daemon.usage_retry_at = None;
+
+        let t_oauth = t0 + TimeDelta::minutes(65);
+        let started = std::time::Instant::now();
+        daemon.refresh_usage(t_oauth).await;
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(count_calls(&oauth_counter), 1);
+        assert_eq!(daemon.usage_retry_at, Some(t_oauth + TimeDelta::minutes(5)));
+
+        // Still backed off at +2m.
+        daemon.refresh_usage(t_oauth + TimeDelta::minutes(2)).await;
+        assert_eq!(count_calls(&oauth_counter), 1);
+
+        // While `acp` is in `runner_auth_backoffs`, usage CLI is skipped even past `usage_retry_at`.
+        let board_slug: BoardSlug = "factory".parse().unwrap();
+        let _ = daemon.record_runner_auth_backoff(
+            &board_slug,
+            None,
+            None,
+            "acp",
+            "-32000: Authentication required",
+            t_oauth + TimeDelta::minutes(5),
+        );
+        daemon.refresh_usage(t_oauth + TimeDelta::minutes(5)).await;
+        assert_eq!(
+            count_calls(&oauth_counter),
+            1,
+            "usage probe must skip while acp runner auth backoff is active"
+        );
+
+        // 5. Once auth recovers and a healthy reading returns, failure counter resets to 0.
+        let ok_bin = dir.path().join("antigravity-ok");
+        std::fs::write(
+            &ok_bin,
+            "#!/bin/sh\nprintf '%s\\n' '{\"status\":\"SUCCESS\",\"command\":{\"name\":\"usage\",\"data\":{\"groups\":[{\"buckets\":[{\"id\":\"gemini-5h\",\"remaining_fraction\":0.85,\"reset_time\":\"2026-11-27T16:00:00Z\"},{\"id\":\"gemini-weekly\",\"remaining_fraction\":0.92,\"reset_time\":\"2026-12-04T07:00:00Z\"}]}]}}}'\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&ok_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&ok_bin, perms).unwrap();
+        daemon.usage_source = UsageSource::Antigravity {
+            cli_bin: Some(ok_bin),
+            snapshots: Vec::new(),
+        };
+        daemon.clear_runner_auth_backoff("acp");
+        daemon.refresh_usage(t0 + TimeDelta::minutes(70)).await;
+        assert_eq!(daemon.antigravity_usage_failures, 0);
+        assert_eq!(daemon.usage_retry_at, None);
+        assert!((daemon.usage.as_ref().unwrap().five_hour.unwrap().percent - 15.0).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn runner_auth_backoff_precheck_cancel_retries_patch_on_transient_502() {
+        use crate::runner::FakeRunner;
+        use board_proto::{ClaimedRun, Run, RunOrigin};
+
+        let srv = UsageStubServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let now: Timestamp = "2026-11-27T11:51:00Z".parse().unwrap();
+        let board_slug: BoardSlug = "factory".parse().unwrap();
+        let run_id: RunId = "run-acp-auth-502".parse().unwrap();
+
+        let claimed = ClaimedRun {
+            run: Run {
+                id: run_id.clone(),
+                board: Some(board_slug.clone()),
+                task_id: None,
+                agent_id: None,
+                device: "test-mac".parse().unwrap(),
+                kind: RunKind::Triage,
+                origin: RunOrigin::Managed,
+                runner: "acp".to_owned(),
+                state: RunState::Leased,
+                cost_units: 1,
+                policy_version: None,
+                title: Some("triage factory".to_owned()),
+                worktree_branch: None,
+                cwd: None,
+                attach_hint: None,
+                transcript_uri: None,
+                transcript_sha256: None,
+                conflict_locks: Vec::new(),
+                outcome: None,
+                lease_expires_at: Some(now + TimeDelta::minutes(3)),
+                started_at: None,
+                ended_at: None,
+                created_at: now,
+                updated_at: now,
+            },
+            board: board_slug.clone(),
+            task_id: None,
+            tasks: Vec::new(),
+            score: 1.0,
+            score_breakdown: board_proto::ScoreBreakdown::default(),
+            conflict_keys: Vec::new(),
+            housekeeping_action: None,
+        };
+
+        srv.responses.lock().unwrap().insert(
+            ("PATCH".to_owned(), format!("/v1/runs/{run_id}")),
+            (
+                StatusCode::BAD_GATEWAY,
+                serde_json::json!({"error": "bad gateway"}),
+            ),
+        );
+        srv.responses.lock().unwrap().insert(
+            ("GET".to_owned(), "/v1/runs".to_owned()),
+            (StatusCode::OK, serde_json::json!([])),
+        );
+
+        let fake_acp = Arc::new(FakeRunner::new("acp"));
+        let mut daemon = srv.make_daemon(&home, Config::default(), UsageSource::Server);
+        daemon.runners =
+            RunnerRegistry::new().with_runner(Arc::clone(&fake_acp) as Arc<dyn Runner>);
+
+        // Pre-seed active runner auth backoff for `acp`.
+        let _ = daemon.record_runner_auth_backoff(
+            &board_slug,
+            None,
+            None,
+            "acp",
+            "-32000: Authentication required",
+            now,
+        );
+
+        // 1. Pre-check cancels the claimed run while server returns 502: local_runs row stays
+        //    active with `pending_terminal_sync` persisted instead of being marked Cancelled.
+        let mut merge_deferred = BTreeMap::new();
+        let exec = daemon
+            .execute_claimed_run(claimed, now + TimeDelta::seconds(5), &mut merge_deferred)
+            .await;
+        assert!(exec.stop_pull_tick);
+        assert!(fake_acp.spawns().is_empty());
+
+        let active = daemon.db.list_active_local_runs().unwrap();
+        assert_eq!(
+            active.len(),
+            1,
+            "pre-check cancel must stay active in local_runs after 502: {active:?}"
+        );
+        let row = daemon.db.get_local_run(run_id.as_str()).unwrap().unwrap();
+        let pending = parse_pending_terminal_sync(row.meta_json.as_deref())
+            .expect("pending_terminal_sync should be persisted in meta_json");
+        assert_eq!(pending.server_state, RunState::Cancelled);
+        assert_eq!(pending.local_state, LocalRunState::Cancelled);
+        assert!(
+            pending
+                .reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("runner acp backed off")
+        );
+
+        // 2. While 502 persists, reconcile_stale_local_runs retries and keeps the row active.
+        let still_down = daemon
+            .reconcile_stale_local_runs(now + TimeDelta::seconds(15))
+            .await;
+        assert_eq!(still_down, 0);
+        assert_eq!(daemon.db.list_active_local_runs().unwrap().len(), 1);
+
+        // 3. Server recovers (200 OK): next reconcile_stale_local_runs finishes the cancel PATCH
+        //    and marks local_runs Cancelled.
+        srv.responses.lock().unwrap().insert(
+            ("PATCH".to_owned(), format!("/v1/runs/{run_id}")),
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "id": run_id,
+                    "board": board_slug,
+                    "kind": "triage",
+                    "origin": "managed",
+                    "device": "test-mac",
+                    "runner": "acp",
+                    "state": "cancelled",
+                    "cost_units": 1,
+                    "created_at": now.to_rfc3339(),
+                    "updated_at": now.to_rfc3339(),
+                }),
+            ),
+        );
+        let recovered = daemon
+            .reconcile_stale_local_runs(now + TimeDelta::seconds(25))
+            .await;
+        assert_eq!(recovered, 1);
+        assert!(daemon.db.list_active_local_runs().unwrap().is_empty());
+        assert_eq!(
+            daemon
+                .db
+                .get_local_run(run_id.as_str())
+                .unwrap()
+                .unwrap()
+                .state,
+            LocalRunState::Cancelled
+        );
+
+        let patches: Vec<_> = srv
+            .bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, p, _)| m == "PATCH" && p == &format!("/v1/runs/{run_id}"))
+            .map(|(_, _, b)| b.clone())
+            .collect();
+        assert_eq!(patches.len(), 3, "initial + 502 retry + recovered retry");
+        assert_eq!(patches.last().unwrap()["state"], "cancelled");
+
+        // 4. A settled server rejection (409 invalid_transition) marks local_runs Cancelled
+        //    immediately without deferring pending_terminal_sync.
+        let settled_id: RunId = "run-acp-auth-settled".parse().unwrap();
+        let settled_claimed = ClaimedRun {
+            run: Run {
+                id: settled_id.clone(),
+                board: Some(board_slug.clone()),
+                task_id: None,
+                agent_id: None,
+                device: "test-mac".parse().unwrap(),
+                kind: RunKind::Triage,
+                origin: RunOrigin::Managed,
+                runner: "acp".to_owned(),
+                state: RunState::Leased,
+                cost_units: 1,
+                policy_version: None,
+                title: Some("triage factory settled".to_owned()),
+                worktree_branch: None,
+                cwd: None,
+                attach_hint: None,
+                transcript_uri: None,
+                transcript_sha256: None,
+                conflict_locks: Vec::new(),
+                outcome: None,
+                lease_expires_at: Some(now + TimeDelta::minutes(3)),
+                started_at: None,
+                ended_at: None,
+                created_at: now,
+                updated_at: now,
+            },
+            board: board_slug.clone(),
+            task_id: None,
+            tasks: Vec::new(),
+            score: 1.0,
+            score_breakdown: board_proto::ScoreBreakdown::default(),
+            conflict_keys: Vec::new(),
+            housekeeping_action: None,
+        };
+        srv.responses.lock().unwrap().insert(
+            ("PATCH".to_owned(), format!("/v1/runs/{settled_id}")),
+            (
+                StatusCode::CONFLICT,
+                serde_json::json!({"code": "invalid_transition", "message": "already terminal"}),
+            ),
+        );
+        let exec_settled = daemon
+            .execute_claimed_run(
+                settled_claimed,
+                now + TimeDelta::seconds(30),
+                &mut merge_deferred,
+            )
+            .await;
+        assert!(exec_settled.stop_pull_tick);
+        assert!(daemon.db.list_active_local_runs().unwrap().is_empty());
+        let settled_row = daemon
+            .db
+            .get_local_run(settled_id.as_str())
+            .unwrap()
+            .unwrap();
+        assert_eq!(settled_row.state, LocalRunState::Cancelled);
+        assert!(parse_pending_terminal_sync(settled_row.meta_json.as_deref()).is_none());
+    }
+
+    #[tokio::test]
+    async fn transient_502_on_fail_cancel_and_renew_retries_patch_on_next_reconcile() {
+        use crate::runner::{FakeRunner, RunnerStatus};
+        use board_proto::{ClaimedRun, Run, RunOrigin};
+
+        let srv = UsageStubServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let now: Timestamp = "2026-11-27T12:16:52Z".parse().unwrap();
+        let board: BoardSlug = "factory".parse().unwrap();
+        let task_fail: TaskId = "factory-10".parse().unwrap();
+        let task_cancel: TaskId = "factory-11".parse().unwrap();
+        let task_renew: TaskId = "factory-12".parse().unwrap();
+        let run_fail: RunId = "run-502-fail-1".parse().unwrap();
+        let run_cancel: RunId = "run-502-cancel-1".parse().unwrap();
+        let run_renew: RunId = "run-502-renew-1".parse().unwrap();
+
+        let make_claimed = |run_id: &RunId, task_id: &TaskId, kind: RunKind| ClaimedRun {
+            run: Run {
+                id: run_id.clone(),
+                task_id: Some(task_id.clone()),
+                board: Some(board.clone()),
+                kind,
+                origin: RunOrigin::Managed,
+                device: "test-mac".parse().unwrap(),
+                runner: "acp".to_owned(),
+                agent_id: None,
+                state: RunState::Leased,
+                lease_expires_at: Some(now + TimeDelta::minutes(3)),
+                worktree_branch: None,
+                cwd: None,
+                title: Some(format!("test {run_id}")),
+                attach_hint: None,
+                cost_units: 2,
+                policy_version: None,
+                transcript_uri: None,
+                transcript_sha256: None,
+                outcome: None,
+                created_at: now,
+                started_at: None,
+                ended_at: None,
+                updated_at: now,
+                conflict_locks: Vec::new(),
+            },
+            board: board.clone(),
+            task_id: Some(task_id.clone()),
+            tasks: vec![task_id.clone()],
+            score: 1.0,
+            score_breakdown: board_proto::ScoreBreakdown::default(),
+            conflict_keys: Vec::new(),
+            housekeeping_action: None,
+        };
+
+        let run_json = |id: &RunId, state: &str| {
+            serde_json::json!({
+                "id": id,
+                "board": board,
+                "kind": "review",
+                "origin": "managed",
+                "device": "test-mac",
+                "runner": "acp",
+                "state": state,
+                "cost_units": 2,
+                "created_at": now.to_rfc3339(),
+                "updated_at": now.to_rfc3339()
+            })
+        };
+
+        // Start with 502 Bad Gateway on all three run PATCH endpoints.
+        for rid in [&run_fail, &run_cancel, &run_renew] {
+            srv.responses.lock().unwrap().insert(
+                ("PATCH".to_owned(), format!("/v1/runs/{rid}")),
+                (
+                    StatusCode::BAD_GATEWAY,
+                    serde_json::json!({"error": "bad gateway"}),
+                ),
+            );
+        }
+        // `GET /v1/runs` returns empty for Pass 2 during this unit test.
+        srv.responses.lock().unwrap().insert(
+            ("GET".to_owned(), "/v1/runs".to_owned()),
+            (StatusCode::OK, serde_json::json!([])),
+        );
+
+        let fake = Arc::new(FakeRunner::new("acp"));
+        fake.set_status(
+            "sess-renew-1",
+            RunnerStatus {
+                state: RunnerState::Idle,
+                runnable: true,
+                busy: false,
+                runtime: Some(Runtime::Antigravity),
+                workdir: Some(dir.path().to_path_buf()),
+                runs: Some(1),
+            },
+        );
+        fake.set_token_usage(
+            "sess-renew-1",
+            RunTokenUsage {
+                tokens_in: 50_000,
+                cached_tokens: 40_000,
+                tokens_out: 1_200,
+                reasoning_tokens: 300,
+            },
+        );
+
+        let mut daemon = srv.make_daemon(
+            &home,
+            Config::default(),
+            UsageSource::Antigravity {
+                cli_bin: None,
+                snapshots: vec![],
+            },
+        );
+        daemon.runners.register(fake);
+
+        // Seed active local_runs rows (as written by execute_claimed_run).
+        let claimed_fail = make_claimed(&run_fail, &task_fail, RunKind::Review);
+        let claimed_cancel = make_claimed(&run_cancel, &task_cancel, RunKind::Worker);
+        daemon
+            .db
+            .upsert_local_run(&local_run_from_claimed(
+                &claimed_fail,
+                LocalRunState::Intent,
+                now,
+            ))
+            .unwrap();
+        daemon
+            .db
+            .upsert_local_run(&local_run_from_claimed(
+                &claimed_cancel,
+                LocalRunState::Intent,
+                now,
+            ))
+            .unwrap();
+        let managed_renew = ManagedRun {
+            run_id: run_renew.clone(),
+            board: board.clone(),
+            kind: RunKind::Worker,
+            task_id: Some(task_renew.clone()),
+            tasks: vec![task_renew.clone()],
+            runner: "acp".to_owned(),
+            native_id: Some("sess-renew-1".to_owned()),
+            agent_id: Some("antigravity:sess-renew-1".parse().unwrap()),
+            worktree_id: None,
+            worktree_path: Some(dir.path().to_path_buf()),
+            branch: None,
+            cost_units: 2,
+            title: "worker renew 502".to_owned(),
+            started_at: now - TimeDelta::seconds(30),
+            last_renewed_at: Some(now - TimeDelta::seconds(10)),
+            lease_expires_at: Some(now + TimeDelta::minutes(2)),
+            noted: false,
+            waiting_external: false,
+            last_event_seq: 0,
+        };
+        let mut renew_local = local_run_from_managed(&managed_renew, now);
+        renew_local.pid = Some(42424);
+        daemon.db.upsert_local_run(&renew_local).unwrap();
+        daemon
+            .state
+            .managed_runs
+            .insert(run_renew.clone(), managed_renew);
+
+        // 1. Trigger all three terminal paths while server returns 502.
+        daemon
+            .fail_claimed_run(&claimed_fail, "spawn failed on 502", now)
+            .await;
+        daemon
+            .cancel_stale_claimed_worker(
+                &claimed_cancel,
+                "task already claimed elsewhere",
+                serde_json::json!({"run_id": run_cancel}),
+                now,
+            )
+            .await;
+        daemon.renew_runs(now).await.unwrap();
+
+        // In-memory managed_runs is freed, and all three local_runs rows remain active
+        // (retryable) with `pending_terminal_sync` persisted in `meta_json`.
+        assert!(daemon.state.managed_runs.is_empty());
+        let active_after_502 = daemon.db.list_active_local_runs().unwrap();
+        assert_eq!(
+            active_after_502.len(),
+            3,
+            "all 3 runs must stay non-terminal in local_runs after 502: {active_after_502:?}"
+        );
+        let renew_row = daemon
+            .db
+            .get_local_run(run_renew.as_str())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            renew_row.pid, None,
+            "pid should be cleared after runner.close"
+        );
+        assert!(parse_pending_terminal_sync(renew_row.meta_json.as_deref()).is_some());
+
+        // 2. While 502 persists, reconcile_stale_local_runs retries and keeps all 3 active.
+        let still_down = daemon
+            .reconcile_stale_local_runs(now + TimeDelta::seconds(10))
+            .await;
+        assert_eq!(still_down, 0);
+        assert_eq!(daemon.db.list_active_local_runs().unwrap().len(), 3);
+
+        // 3. Server recovers (200 OK): next reconcile_stale_local_runs finishes all 3 PATCHes
+        //    with their exact states, reasons, and token usage outcome, and marks local_runs terminal.
+        {
+            let mut responses = srv.responses.lock().unwrap();
+            responses.insert(
+                ("PATCH".to_owned(), format!("/v1/runs/{run_fail}")),
+                (StatusCode::OK, run_json(&run_fail, "failed")),
+            );
+            responses.insert(
+                ("PATCH".to_owned(), format!("/v1/runs/{run_cancel}")),
+                (StatusCode::OK, run_json(&run_cancel, "cancelled")),
+            );
+            responses.insert(
+                ("PATCH".to_owned(), format!("/v1/runs/{run_renew}")),
+                (StatusCode::OK, run_json(&run_renew, "succeeded")),
+            );
+        }
+        let recovered = daemon
+            .reconcile_stale_local_runs(now + TimeDelta::seconds(20))
+            .await;
+        assert_eq!(recovered, 3);
+        assert!(daemon.db.list_active_local_runs().unwrap().is_empty());
+        assert_eq!(
+            daemon
+                .db
+                .get_local_run(run_fail.as_str())
+                .unwrap()
+                .unwrap()
+                .state,
+            LocalRunState::Failed
+        );
+        assert_eq!(
+            daemon
+                .db
+                .get_local_run(run_cancel.as_str())
+                .unwrap()
+                .unwrap()
+                .state,
+            LocalRunState::Cancelled
+        );
+        assert_eq!(
+            daemon
+                .db
+                .get_local_run(run_renew.as_str())
+                .unwrap()
+                .unwrap()
+                .state,
+            LocalRunState::Finished
+        );
+
+        let bodies = srv.bodies.lock().unwrap();
+        let fail_patches: Vec<_> = bodies
+            .iter()
+            .filter(|(m, p, _)| m == "PATCH" && p == &format!("/v1/runs/{run_fail}"))
+            .map(|(_, _, b)| b.clone())
+            .collect();
+        assert_eq!(
+            fail_patches.len(),
+            3,
+            "initial + 502 retry + recovered retry"
+        );
+        assert_eq!(fail_patches.last().unwrap()["state"], "failed");
+        assert_eq!(
+            fail_patches.last().unwrap()["reason"],
+            "spawn failed on 502"
+        );
+
+        let cancel_patches: Vec<_> = bodies
+            .iter()
+            .filter(|(m, p, _)| m == "PATCH" && p == &format!("/v1/runs/{run_cancel}"))
+            .map(|(_, _, b)| b.clone())
+            .collect();
+        assert_eq!(cancel_patches.len(), 3);
+        assert_eq!(cancel_patches.last().unwrap()["state"], "cancelled");
+        assert_eq!(
+            cancel_patches.last().unwrap()["reason"],
+            "task already claimed elsewhere"
+        );
+
+        let renew_patches: Vec<_> = bodies
+            .iter()
+            .filter(|(m, p, _)| m == "PATCH" && p == &format!("/v1/runs/{run_renew}"))
+            .map(|(_, _, b)| b.clone())
+            .collect();
+        assert_eq!(renew_patches.len(), 3);
+        assert_eq!(renew_patches.last().unwrap()["state"], "succeeded");
+        assert_eq!(
+            renew_patches.last().unwrap()["outcome"],
+            serde_json::json!({
+                "tokens_in": 50_000,
+                "cached_tokens": 40_000,
+                "tokens_out": 1_200,
+                "reasoning_tokens": 300,
+                "warm_cache_hit": true,
+            })
+        );
     }
 }

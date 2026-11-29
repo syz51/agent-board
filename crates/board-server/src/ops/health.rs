@@ -1,6 +1,7 @@
 //! Host health telemetry, cross-machine scheduled jobs, token/cache analytics,
 //! and aggregated `/v1/health/overview` computation.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
@@ -401,6 +402,7 @@ pub(crate) fn prune_samples(cx: &Ctx<'_>) -> Result<usize> {
 struct PrevScheduledJob {
     state: String,
     enabled: bool,
+    schedule_human: String,
     schedule_raw: String,
     last_run_at: Option<i64>,
     next_run_at: Option<i64>,
@@ -709,9 +711,43 @@ fn resolve_schedule_timestamps(
     }
 }
 
+/// Strips ephemeral systemd `; next_elapse=...` clauses from `schedule_raw` before comparing
+/// for real schedule edits, preserving the underlying timer specification(s).
+fn normalize_schedule_raw(raw: &str) -> Cow<'_, str> {
+    if !raw.contains("next_elapse=") {
+        return Cow::Borrowed(raw);
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(idx) = rest.find("next_elapse=") {
+        let prefix = &rest[..idx];
+        let trimmed_ws = prefix.trim_end();
+        let kept = if let Some(before_semi) = trimmed_ws.strip_suffix(';') {
+            before_semi.trim_end()
+        } else {
+            trimmed_ws
+        };
+        out.push_str(kept);
+        let after_key = &rest[idx + "next_elapse=".len()..];
+        let end = after_key
+            .char_indices()
+            .find_map(|(pos, ch)| matches!(ch, '}' | ';').then_some(pos))
+            .unwrap_or(after_key.len());
+        rest = &after_key[end..];
+        if rest.starts_with('}') && !kept.is_empty() && !kept.ends_with('{') {
+            out.push(' ');
+        }
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
+}
+
 /// `POST /v1/hosts/{host}/schedules`: upserts the full job list for `(host, source)`, diffs
 /// against existing rows to record ring-buffered run-history transitions (capped at 30/job),
-/// prunes removed jobs, and emits `schedules_updated` when anything changed.
+/// prunes removed jobs, and emits `schedules_updated` when state-significant fields change
+/// (non-routine state transitions, exit-code/error changes, enabled/schedule edits, or
+/// added/removed jobs). Routine `ok <-> running` flips, ephemeral systemd `; next_elapse=...`
+/// timestamps, and `expected_interval_secs` jitter update quietly.
 pub(crate) fn upsert_host_schedules(
     cx: &mut Ctx<'_>,
     actor: &str,
@@ -726,9 +762,9 @@ pub(crate) fn upsert_host_schedules(
     let mut existing: HashMap<String, PrevScheduledJob> = cx
         .db
         .prepare_cached(
-            "SELECT job_key, state, enabled, schedule_raw, last_run_at, next_run_at, \
-                    expected_interval_secs, last_exit_code, run_count, run_count_observed_at, \
-                    last_error, reported_at \
+            "SELECT job_key, state, enabled, schedule_human, schedule_raw, last_run_at, \
+                    next_run_at, expected_interval_secs, last_exit_code, run_count, \
+                    run_count_observed_at, last_error, reported_at \
              FROM scheduled_jobs WHERE host = ?1 AND source = ?2",
         )?
         .query_map(params![host.as_str(), source_str], |r| {
@@ -737,15 +773,16 @@ pub(crate) fn upsert_host_schedules(
                 PrevScheduledJob {
                     state: r.get(1)?,
                     enabled: r.get::<_, i64>(2)? != 0,
-                    schedule_raw: r.get(3)?,
-                    last_run_at: r.get(4)?,
-                    next_run_at: r.get(5)?,
-                    expected_interval_secs: r.get(6)?,
-                    last_exit_code: r.get(7)?,
-                    run_count: r.get(8)?,
-                    run_count_observed_at: r.get(9)?,
-                    last_error: r.get(10)?,
-                    reported_at: r.get(11)?,
+                    schedule_human: r.get(3)?,
+                    schedule_raw: r.get(4)?,
+                    last_run_at: r.get(5)?,
+                    next_run_at: r.get(6)?,
+                    expected_interval_secs: r.get(7)?,
+                    last_exit_code: r.get(8)?,
+                    run_count: r.get(9)?,
+                    run_count_observed_at: r.get(10)?,
+                    last_error: r.get(11)?,
+                    reported_at: r.get(12)?,
                 },
             ))
         })?
@@ -820,6 +857,31 @@ pub(crate) fn upsert_host_schedules(
         let last_run_ms = resolved.last_run_ms;
         let next_run_ms = resolved.next_run_ms;
 
+        let prev_raw_norm = prev
+            .as_ref()
+            .map(|p| normalize_schedule_raw(&p.schedule_raw));
+        let next_raw_norm = normalize_schedule_raw(&job.schedule_raw);
+        let raw_changed = prev_raw_norm
+            .as_ref()
+            .is_some_and(|p_norm| p_norm != &next_raw_norm);
+        // Older systemd CLI reporters fall back to `"Systemd timer"` when `next_run_at` is
+        // transiently `None`; preserve the prior resolved `schedule_human` and treat the flap as
+        // quiet whenever normalized `schedule_raw` is non-empty and unchanged.
+        let systemd_fallback_to_generic = req.source == ScheduleSource::Systemd
+            && !raw_changed
+            && !next_raw_norm.is_empty()
+            && job.schedule_human == "Systemd timer"
+            && prev
+                .as_ref()
+                .is_some_and(|p| p.schedule_human != "Systemd timer");
+        let effective_schedule_human: &str = if systemd_fallback_to_generic {
+            prev.as_ref()
+                .map(|p| p.schedule_human.as_str())
+                .unwrap_or(job.schedule_human.as_str())
+        } else {
+            job.schedule_human.as_str()
+        };
+
         let (should_record_history, state_changed, job_changed) = match &prev {
             None => (
                 last_run_ms.is_some()
@@ -830,18 +892,65 @@ pub(crate) fn upsert_host_schedules(
             ),
             Some(p) => {
                 let state_changed = p.state != state_str;
+                let prev_stored_state: ScheduleState = parse_enum(&p.state)?;
+                let prev_effective = effective_schedule_state(
+                    prev_stored_state,
+                    p.enabled,
+                    p.last_run_at,
+                    p.next_run_at,
+                    p.expected_interval_secs.map(|v| v.max(0) as u64),
+                    now_ms,
+                );
+                let next_effective = effective_schedule_state(
+                    effective_job_state,
+                    job.enabled,
+                    last_run_ms,
+                    next_run_ms,
+                    job.expected_interval_secs,
+                    now_ms,
+                );
+                let routine_ok_running = match (prev_effective, next_effective) {
+                    (ScheduleState::Ok, ScheduleState::Ok)
+                    | (ScheduleState::Ok, ScheduleState::Running)
+                    | (ScheduleState::Running, ScheduleState::Running) => true,
+                    (ScheduleState::Running, ScheduleState::Ok) => {
+                        // Only suppress `running -> ok` when the job was already `ok` before
+                        // starting; recovery after `failing` or `never_run -> running` emits.
+                        let last_non_running: Option<String> = cx
+                            .db
+                            .prepare_cached(
+                                "SELECT state FROM scheduled_job_history \
+                                 WHERE job_key = ?1 AND state != 'running' \
+                                 ORDER BY at DESC, id DESC LIMIT 1",
+                            )?
+                            .query_row([&job_key], |r| r.get(0))
+                            .optional()?;
+                        last_non_running.as_deref() == Some("ok")
+                    }
+                    _ => false,
+                };
+                let state_transition_meaningful =
+                    (state_changed || prev_effective != next_effective) && !routine_ok_running;
+                let exit_code_changed = p.last_exit_code != effective_last_exit_code
+                    && !(routine_ok_running
+                        && matches!(p.last_exit_code, None | Some(0))
+                        && matches!(effective_last_exit_code, None | Some(0)));
                 let run_advanced = match (p.last_run_at, last_run_ms) {
                     (Some(old), Some(new)) => new > old,
                     (None, Some(_)) => true,
                     _ => false,
                 };
-                let meaningful_change = state_changed
-                    || run_advanced
-                    || resolved.run_observed
+                let systemd_fallback_recovery = req.source == ScheduleSource::Systemd
+                    && !raw_changed
+                    && !next_raw_norm.is_empty()
+                    && p.schedule_human == "Systemd timer";
+                let schedule_changed = raw_changed
+                    || (p.schedule_human != effective_schedule_human && !systemd_fallback_recovery);
+                let meaningful_change = state_transition_meaningful
                     || p.enabled != job.enabled
-                    || p.last_exit_code != effective_last_exit_code
+                    || exit_code_changed
                     || p.last_error.as_deref() != effective_last_error
-                    || p.next_run_at != next_run_ms;
+                    || schedule_changed;
                 (
                     state_changed || run_advanced || resolved.run_observed,
                     state_changed,
@@ -888,7 +997,7 @@ pub(crate) fn upsert_host_schedules(
                 &job.name,
                 &category_str,
                 i64::from(job.enabled),
-                &job.schedule_human,
+                effective_schedule_human,
                 &job.schedule_raw,
                 expected_secs,
                 &state_str,

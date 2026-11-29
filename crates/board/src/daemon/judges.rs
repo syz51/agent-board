@@ -265,7 +265,10 @@ pub(crate) enum AdvanceOutcome {
     /// the task to `blocked`.
     BlockedForReview { ask_id: i64, reason: String },
     /// The pull request is still waiting.
-    Deferred(String),
+    Deferred {
+        reason: String,
+        head_sha: Option<String>,
+    },
 }
 
 /// Whether the user's answer to a dispatcher review ask requests reopening the task for a worker.
@@ -372,6 +375,7 @@ enum StartOutcome {
 #[derive(Debug, Clone)]
 struct Want {
     kind: JudgeKind,
+    expedited: bool,
     tasks: Vec<TaskId>,
     title: String,
     /// Since when it has waited: the oldest goes first.
@@ -1639,6 +1643,7 @@ impl<T: T3 + 'static> Daemon<T> {
                             if !self.judge_waits(&after_merge_retry_key(&task.id), task) {
                                 wants.push(Want {
                                     kind: JudgeKind::Review,
+                                    expedited: task.expedited,
                                     tasks: vec![task.id.clone()],
                                     title: format!("after-merge {} {}", task.id, task.title),
                                     since: task.updated_at,
@@ -1672,6 +1677,7 @@ impl<T: T3 + 'static> Daemon<T> {
                         });
                     wants.push(Want {
                         kind: JudgeKind::Review,
+                        expedited: task.expedited,
                         tasks: vec![task.id.clone()],
                         title: format!("after-merge {} {}", task.id, task.title),
                         since: task.updated_at,
@@ -1712,6 +1718,7 @@ impl<T: T3 + 'static> Daemon<T> {
                     };
                     wants.push(Want {
                         kind: JudgeKind::Review,
+                        expedited: task.expedited,
                         tasks: vec![task.id.clone()],
                         title: format!("review {} {}", task.id, task.title),
                         since: task.updated_at,
@@ -1761,7 +1768,7 @@ impl<T: T3 + 'static> Daemon<T> {
                 .or_default()
                 .push(proposal);
         }
-        for (parent, mut group) in by_parent {
+        for (parent, group) in by_parent {
             // One judge per parent task at a time.
             if group
                 .iter()
@@ -1769,23 +1776,30 @@ impl<T: T3 + 'static> Daemon<T> {
             {
                 continue;
             }
-            group.sort_by_key(|t| t.created_at);
-            let batch: Vec<&Task> = group
-                .into_iter()
-                .filter(|t| !self.judge_waits(&retry_key(JudgeKind::Verdict, &t.id), t))
-                .take(JUDGE_TASKS_AT_ONCE)
-                .collect();
-            let Some(first) = batch.first() else {
-                continue;
-            };
             let under = parent.map_or_else(|| "no parent".to_owned(), |p| format!("under {p}"));
-            wants.push(Want {
-                kind: JudgeKind::Verdict,
-                title: format!("verdict {} ({under})", first.id),
-                since: first.created_at,
-                tasks: batch.iter().map(|t| t.id.clone()).collect(),
-                review: None,
-            });
+            let (mut exp_group, mut norm_group): (Vec<&Task>, Vec<&Task>) =
+                group.into_iter().partition(|t| t.expedited);
+            exp_group.sort_by_key(|t| t.created_at);
+            norm_group.sort_by_key(|t| t.created_at);
+            for (is_expedited, sub) in [(true, exp_group), (false, norm_group)] {
+                let batch: Vec<&Task> = sub
+                    .into_iter()
+                    .filter(|t| !self.judge_waits(&retry_key(JudgeKind::Verdict, &t.id), t))
+                    .take(JUDGE_TASKS_AT_ONCE)
+                    .collect();
+                let Some(first) = batch.first() else {
+                    continue;
+                };
+                wants.push(Want {
+                    kind: JudgeKind::Verdict,
+                    expedited: is_expedited,
+                    title: format!("verdict {} ({under})", first.id),
+                    since: first.created_at,
+                    tasks: batch.iter().map(|t| t.id.clone()).collect(),
+                    review: None,
+                });
+                break;
+            }
         }
 
         if all && self.triages(slug) {
@@ -1796,9 +1810,22 @@ impl<T: T3 + 'static> Daemon<T> {
                 .collect();
             items.sort_by_key(|t| t.created_at);
             items.retain(|t| !self.judge_waits(&retry_key(JudgeKind::Triage, &t.id), t));
-            for batch in items.chunks(JUDGE_TASKS_AT_ONCE) {
+            let (exp_items, norm_items): (Vec<&Task>, Vec<&Task>) =
+                items.into_iter().partition(|t| t.expedited);
+            for item in exp_items {
                 wants.push(Want {
                     kind: JudgeKind::Triage,
+                    expedited: true,
+                    title: format!("triage {}", item.id),
+                    since: item.created_at,
+                    tasks: vec![item.id.clone()],
+                    review: None,
+                });
+            }
+            for batch in norm_items.chunks(JUDGE_TASKS_AT_ONCE) {
+                wants.push(Want {
+                    kind: JudgeKind::Triage,
+                    expedited: false,
                     title: format!("triage {}", batch[0].id),
                     since: batch[0].created_at,
                     tasks: batch.iter().map(|t| t.id.clone()).collect(),
@@ -1823,6 +1850,7 @@ impl<T: T3 + 'static> Daemon<T> {
         {
             wants.push(Want {
                 kind: JudgeKind::Goal,
+                expedited: false,
                 tasks: last_done.iter().cloned().collect(),
                 title: format!("goal review {slug}"),
                 since: now,
@@ -1862,7 +1890,12 @@ impl<T: T3 + 'static> Daemon<T> {
         self.hold_ended("usage_hold", &format!("judge_hard {slug}"));
         if self.usage_holds(slug, now) {
             let before = wants.len();
-            wants.retain(|w| w.kind == JudgeKind::Review);
+            wants.retain(|w| {
+                w.kind == JudgeKind::Review
+                    || (all
+                        && w.expedited
+                        && matches!(w.kind, JudgeKind::Triage | JudgeKind::Verdict))
+            });
             let held_non_review = wants.len() < before;
             if held_non_review {
                 let hold_key = format!("usage_hold judge {slug}");
@@ -1893,7 +1926,7 @@ impl<T: T3 + 'static> Daemon<T> {
         } else {
             self.hold_ended("usage_hold", &format!("judge {slug}"));
         }
-        wants.sort_by_key(|w| w.since);
+        wants.sort_by_key(|w| (!w.expedited, w.since));
         let free = JUDGES_AT_ONCE.saturating_sub(at_work.count);
         if wants.len() > free {
             tracing::debug!(
@@ -2876,7 +2909,7 @@ impl<T: T3 + 'static> Daemon<T> {
                 AdvanceOutcome::Merged(pr) => merged = Some(pr),
                 AdvanceOutcome::Reopened(_)
                 | AdvanceOutcome::BlockedForReview { .. }
-                | AdvanceOutcome::Deferred(_) => return Ok(None),
+                | AdvanceOutcome::Deferred { .. } => return Ok(None),
             }
         }
         if !left_checks.is_empty() {
@@ -2968,6 +3001,7 @@ impl<T: T3 + 'static> Daemon<T> {
                         cooled: None,
                         before: None,
                         after: None,
+                        expedited: None,
                     },
                 )
                 .await
@@ -3044,6 +3078,7 @@ pub(crate) async fn advance_pr(
         "its pull request {url} conflicts with its base branch. Resolve the conflict on the pull request's branch `{}`",
         pr.head_ref
     );
+    let head_sha = Some(pr.head_oid.clone());
     match (pr.merge_state, pr.draft, &pr.checks) {
         (MergeState::Conflict, _, _) => {
             reopen_passed_task(agent, client, task, &conflict).await?;
@@ -3065,16 +3100,19 @@ pub(crate) async fn advance_pr(
             match gh.ready(project, url).await {
                 Ok(()) => {
                     tracing::info!("{}: {url} was a draft; marked it ready for review", task.id);
-                    Ok(AdvanceOutcome::Deferred(
-                        "marked draft PR ready for review; waiting for merge state and checks"
-                            .to_owned(),
-                    ))
+                    Ok(AdvanceOutcome::Deferred {
+                        reason:
+                            "marked draft PR ready for review; waiting for merge state and checks"
+                                .to_owned(),
+                        head_sha,
+                    })
                 }
                 Err(err) => {
                     tracing::warn!("{}: marking draft {url} ready failed: {err:#}", task.id);
-                    Ok(AdvanceOutcome::Deferred(format!(
-                        "marking draft PR ready failed: {err:#}"
-                    )))
+                    Ok(AdvanceOutcome::Deferred {
+                        reason: format!("marking draft PR ready failed: {err:#}"),
+                        head_sha,
+                    })
                 }
             }
         }
@@ -3084,9 +3122,10 @@ pub(crate) async fn advance_pr(
             match gh.update_branch(project, url).await? {
                 Updated::Done => {
                     tracing::info!("{}: {url} was behind its base; updated its branch", task.id);
-                    Ok(AdvanceOutcome::Deferred(
-                        "updated PR branch from base; waiting for checks".to_owned(),
-                    ))
+                    Ok(AdvanceOutcome::Deferred {
+                        reason: "updated PR branch from base; waiting for checks".to_owned(),
+                        head_sha,
+                    })
                 }
                 Updated::Conflict => {
                     reopen_passed_task(agent, client, task, &conflict).await?;
@@ -3124,10 +3163,10 @@ pub(crate) async fn advance_pr(
                 merges.remove(&task.id);
                 return Ok(AdvanceOutcome::Reopened(why));
             }
-            Ok(AdvanceOutcome::Deferred(format!(
-                "checks failed on {short_head}: {}",
-                names.join(", ")
-            )))
+            Ok(AdvanceOutcome::Deferred {
+                reason: format!("checks failed on {short_head}: {}", names.join(", ")),
+                head_sha,
+            })
         }
         (MergeState::Clean, false, Checks::Passed) => {
             merge.clear_hold();
@@ -3143,9 +3182,10 @@ pub(crate) async fn advance_pr(
             if after.state == PrState::Merged {
                 Ok(AdvanceOutcome::Merged(after))
             } else {
-                Ok(AdvanceOutcome::Deferred(
-                    "merge submitted; waiting for GitHub to report merged state".to_owned(),
-                ))
+                Ok(AdvanceOutcome::Deferred {
+                    reason: "merge submitted; waiting for GitHub to report merged state".to_owned(),
+                    head_sha: Some(after.head_oid),
+                })
             }
         }
         (MergeState::Waits, false, Checks::Passed) => match pr.review_decision {
@@ -3158,9 +3198,10 @@ pub(crate) async fn advance_pr(
                     merges.remove(&task.id);
                     return Ok(AdvanceOutcome::BlockedForReview { ask_id, reason });
                 }
-                Ok(AdvanceOutcome::Deferred(format!(
-                    "waiting on required human review for {url} at {short_head}"
-                )))
+                Ok(AdvanceOutcome::Deferred {
+                    reason: format!("waiting on required human review for {url} at {short_head}"),
+                    head_sha,
+                })
             }
             ReviewDecision::ChangesRequested => {
                 let expired = merge.track_hold(MergeHoldKind::ChangesRequested, &pr.head_oid, now);
@@ -3174,9 +3215,10 @@ pub(crate) async fn advance_pr(
                     merges.remove(&task.id);
                     return Ok(AdvanceOutcome::Reopened(why));
                 }
-                Ok(AdvanceOutcome::Deferred(format!(
-                    "changes requested on {url} at {short_head}"
-                )))
+                Ok(AdvanceOutcome::Deferred {
+                    reason: format!("changes requested on {url} at {short_head}"),
+                    head_sha,
+                })
             }
             ReviewDecision::None | ReviewDecision::Approved => {
                 let expired = merge.track_hold(MergeHoldKind::MergeWaits, &pr.head_oid, now);
@@ -3190,15 +3232,19 @@ pub(crate) async fn advance_pr(
                     merges.remove(&task.id);
                     return Ok(AdvanceOutcome::Reopened(why));
                 }
-                Ok(AdvanceOutcome::Deferred(
-                    "merge held by repository rules after checks passed".to_owned(),
-                ))
+                Ok(AdvanceOutcome::Deferred {
+                    reason: "merge held by repository rules after checks passed".to_owned(),
+                    head_sha,
+                })
             }
         },
         (MergeState::Clean | MergeState::Waits, false, Checks::Pending) => {
             merge.clear_hold();
             merges.insert(task.id.clone(), merge.clone());
-            Ok(AdvanceOutcome::Deferred("checks still pending".to_owned()))
+            Ok(AdvanceOutcome::Deferred {
+                reason: "checks still pending".to_owned(),
+                head_sha,
+            })
         }
     }
 }
@@ -3310,6 +3356,7 @@ async fn ask_for_human_review(
                 cooled: None,
                 before: None,
                 after: None,
+                expedited: None,
             },
         )
         .await
@@ -3407,6 +3454,7 @@ pub(crate) async fn handle_dispatch_ask_answer(
                 cooled: None,
                 before: None,
                 after: None,
+                expedited: None,
             },
         )
         .await

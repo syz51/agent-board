@@ -684,11 +684,17 @@ high for it. There is no total cap.
   - Pace days run back from the weekly reset in 24-hour steps. The first weekly reading
     of a day is its anchor. The day's line is `anchor + (100 - reserve - anchor) /
     days_left`, today included, so each day may spend an equal share of what is left.
-  - The server keeps an hour of weekly readings. The burn rate runs from the oldest
-    reading 10 to 30 minutes before the newest, never below 0. The projection is the
-    newest percent plus 5 minutes at that rate.
-  - A board's pace limit: 0 when the projection reaches the line, 1 within 2 points of
-    it, and its `parallel_tasks` otherwise. The snapshot's `usage:` line shows the pace,
+  - The server keeps 2 hours of full-resolution weekly readings in `usage_bucket_samples`
+    and downsamples older readings to one sample per 15-minute bucket up to 7 days before
+    pruning, keeping daily burn curves queryable without unbounded table growth. The burn
+    rate runs from the oldest reading 10 to 30 minutes before the newest, never below 0. The
+    projection is the newest percent plus 5 minutes at that rate.
+  - A board's pace limit: 0 when the projection reaches the line, 1 once soft concurrency
+    throttling activates at 80% of today's daily share (`anchor + 0.80 * (line - anchor)`
+    when `line > anchor`) or within 2 points of the line (whichever comes first), and its
+    `parallel_tasks` otherwise. During soft concurrency throttling, pull dispatch caps active
+    autopilot LLM workers to 1 across boards sharing the quota bucket and records a Trail
+    Rule `quota` hold in `scheduler_holds`. The snapshot's `usage:` line shows the pace,
     and the `you:` line's limit is the smaller of the two. At 0 the `usage:` line shows
     in deltas too, as for over, and the coordinator starts nothing new.
   - Hard line: at a weekly use of `100 - reserve`, every agent working for an active
@@ -718,7 +724,22 @@ high for it. There is no total cap.
     limit is 0, and at most the limit otherwise. Review judges are exempt from the soft daily
     pace hold (so already-finished work in `review` can be reviewed and merged, approved in
     ask #203 / `agent-board-618`), while `usage_stop_at` and the weekly reserve's hard line
-    still hold them. When a report fails, it keeps the server's last pace with its own
+    still hold them. A user-only per-task `expedited` flag (`board update <id> --expedite true`,
+    or the Web UI task toggle) also pushes one specific feedback item or task end-to-end
+    through `triage -> (verdict) -> worker -> review -> merge` during a soft daily pace hold
+    without lifting weekly pace globally or pausing other boards: expedited `triage`, `verdict`,
+    `worker`, and `review` candidates on active autopilot boards bypass the soft daily pace hold
+    (`pace_limit == 0`, `!hard_held`) with 1 worker slot (`board.parallel_tasks.min(1)`),
+    expedited feedback items triage as singletons without debounce, expedited pending proposals
+    fast-lane past daily `Curate` to immediate `Verdict` without debounce or bundling with
+    unexpedited proposals, and expedited items rank above normal `p1` within their run-kind
+    band. Resolving an expedited feedback item as `routed` propagates `expedited = true` 1-hop
+    to the routed non-closed task atomically (with a Trail Rule `task_updated` event), never
+    cascading to child sub-tasks or follow-up proposals; closing a task (`done` or `dropped`)
+    clears `expedited` (staying `false` if reopened). Expedited items still stop on
+    `usage_stop_at`, the weekly hard reserve line, paused boards, `autopilot = false` boards
+    (preserving `expedited = true` without dispatching), conflict locks, review-backlog limits,
+    active file-lease overlaps, and device capacity. When a report fails, it keeps the server's last pace with its own
     reading. It reads the usage every minute while the use is below the lower line (the
     day's or the hard line) and it or the projection is within 2 points of it, or while a
     fresh reading has crossed into a new pace day awaiting its first anchor, otherwise every
@@ -1173,14 +1194,20 @@ loses its place. The runs of a paused board count while they last. A run recorde
 board the device no longer hosts takes no slot.
 
 The limit is the device's, so every agent turn that runs on it counts, whoever started it:
-the user, a coordinator thread, a delegate or the daemon. Once per reconcile that wants a
-slot, the daemon asks T3 for the threads with a run that has not ended (`t3 thread list
---json --project <path>`, status `preparing`, `queued`, `starting`, `running` or `waiting`)
-in every project of `config.toml` (`[projects]` and `[board_projects]`), all projects at
-once. A thread that waits for a child or a background job still holds its agent process,
-so it counts. The threads that are not its own counted workers and judges take slots too.
-Threads whose run ended take none. The three kinds of turn are
-treated as follows:
+the user, a coordinator thread, a delegate or the daemon. For `board watch`, the daemon
+discovers the live local T3 Code server from `<T3CODE_HOME|~/.t3>/userdata/server-runtime.json`
+(checking PID liveness before sending credentials), issues one reusable `mcp-client` Bearer
+session token via `t3 auth session issue` (revoked on shutdown and refreshed only on `401`,
+expiry margin, or server `pid`/`origin` change), and queries T3's local `/mcp` endpoint with
+one `t3_thread_list` call (`allProjects: true`, live `statuses` `preparing`, `queued`,
+`starting`, `running` or `waiting`, filtering out `relationshipToParent == "subagent"`),
+backed by a short TTL cache (3s) that invalidates immediately when the daemon starts, sends
+to, or cancels a run. When local runtime state or the MCP tool is unavailable, `board watch`
+falls back automatically to per-project `t3 thread list --json --project <path>` (which the
+one-shot `PreToolUse` hook and `board device wait` also use across `[projects]` and
+`[board_projects]`). A thread that waits for a child or a background job still holds its
+agent process, so it counts. The threads that are not its own counted workers and judges take
+slots too. Threads whose run ended take none. The three kinds of turn are treated as follows:
 
 - **A turn the user starts** by typing always runs. It counts, so the daemon and the
   agents make room for it; nothing holds or refuses it.
@@ -1220,8 +1247,11 @@ treated as follows:
   the agent has in `doing`, at most one an hour for a session. A launch past the limit by
   the threads T3 did list is refused, and its record says that the count was not whole.
 
-What is not counted: threads in T3 projects that `config.toml` does not name, agent
-sessions outside T3, and Claude Code's in-process subagents (`Agent`), which run inside
+What is not counted: threads in T3 projects that `config.toml` does not name (when falling
+back to per-project CLI or in the one-shot `PreToolUse` hook / `board device wait`; the
+daemon's `/mcp` `allProjects: true` check counts live top-level threads across all T3
+projects on the device), agent sessions outside T3, and Claude Code's in-process subagents
+(`Agent`), which run inside
 their thread's turn. A thread whose T3 status is none of the five above counts as ended.
 
 **Starting a worker**: `t3 thread start <folder> --worktree <base> --branch task/<id>
@@ -1245,8 +1275,10 @@ the work.
     acceptance check that can pass only after the merge (such as deploying or installing
     the fix) is listed as one `after merge: <check>` line per left check at the end of the
     pass note. It never emits `after merge:` for work already delegated to a blocked child
-    task (which would deadlock parent and child) or for disruptive actions requiring
-    quitting/restarting T3 Code while unrelated threads are active. If the PR is still a
+    task (which would deadlock parent and child), for routine automatic `dotfiles` /
+    `config-sync` pulls (handled by scheduled sync without an LLM after-merge run), or for
+    disruptive actions requiring quitting/restarting T3 Code while unrelated threads are
+    active. If the PR is still a
     draft, it marks it ready (`gh pr ready`) first. It
     turns on auto-merge where the base branch requires checks; elsewhere the merge is left
     to the dispatcher. It files the task's revisit when Revisits calls for one.
@@ -1261,8 +1293,14 @@ the work.
     no custom or subjective verification attached, pull dispatch routes the post-merge step to
     `DeterministicRunner` (`RunKind::Merge`, zero LLM tokens). It waits for `main` CI's `image`
     check on the merge commit (deferring with server backoff while pending), runs
-    `deploy/upgrade.sh --yes <sha>`, records a `review: pass` decision note plus check evidence,
-    and closes the task. On any CI failure, missing SHA, timeout, or non-zero deploy exit, it
+    `deploy/upgrade.sh --yes --skip-unreachable --no-restart-local <sha>`, records a `review: pass`
+    decision note plus check evidence, and closes the task. When a non-server device in
+    `upgrade.conf` is unreachable over SSH (`exit 3`), the server and reachable devices are
+    upgraded, `DeterministicRunner` writes a Trail Rule
+    `note: deterministic after-merge deploy skipped unreachable device(s)` record naming the
+    skipped host(s) and catch-up command before closing the task, and posts `review: pass` with
+    the skipped host(s), catch-up command, and exit-3 check evidence. On any CI failure, missing
+    SHA, timeout, or server/non-SSH deploy failure (`exit 1` or any exit other than `0`/`3`), it
     writes a Trail Rule `finding: deterministic after-merge deploy failed (...)` note and falls
     back cleanly to the LLM after-merge review judge.
   - **Custom or fallback post-merge checks**: when a post-merge check is custom/subjective or
@@ -1411,8 +1449,10 @@ Built, with these rules:
   the pull request as clean and every check as passed. When every failed check is a failed GitHub Actions
   job, one GraphQL read checks whether GitHub never started those jobs for billing (zero
   steps and only `.github` annotations with a single billing-refusal `FAILURE` and
-  optional `NOTICE`s); such a job passes when an unambiguous non-Actions check named
-  `<context>: <job>` passed on the same head commit, and waits while one is pending.
+  optional `NOTICE`s); such a job passes when another non-billing-skipped GitHub Actions
+  check run in the pull request's repository with the same `(workflowName, name)` passed,
+  or when an unambiguous non-Actions check named `<context>: <job>` passed on the same
+  head commit, and waits while one is pending.
   While checks run, or GitHub holds the merge for another reason, it reads again 2
   minutes later.
 - **Failed checks, persistent drafts and merge holds**: each is tracked on one head commit
