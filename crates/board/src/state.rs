@@ -76,6 +76,12 @@ pub struct AgentLocal {
     /// distinguish mid-turn `invoke_subagent` conversations sharing the parent's `T3CODE_THREAD_ID`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub antigravity_session_id: Option<String>,
+    /// When the primary Antigravity session last finished an `invoke_subagent` tool call,
+    /// so a delayed subagent `SessionStart` arriving shortly after `Stop` (when `turn_seen_at`
+    /// is already cleared and `PostToolUse` omitted `tool_response`) is still treated as a
+    /// subagent rather than a primary session takeover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_subagent_launch_at: Option<Timestamp>,
 }
 
 /// An overlap alert the hooks showed: a peer's lease or edit of a path in a repo, as of `at`.

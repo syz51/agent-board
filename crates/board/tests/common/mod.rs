@@ -449,6 +449,7 @@ pub fn board(home: &Path, cwd: &Path, env: &[(&str, &str)], args: &[&str], stdin
         .env_remove("CLAUDE_CODE_SESSION_ID")
         .env_remove("OPENCODE_SESSION_ID")
         .env_remove("ANTIGRAVITY_CONVERSATION_ID")
+        .env_remove("ANTIGRAVITY_APP_DATA_DIR")
         .env_remove("BOARD_AGENT")
         .env_remove("BOARD_LOG")
         .stdin(Stdio::piped())
