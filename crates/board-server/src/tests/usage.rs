@@ -993,7 +993,10 @@ async fn approved_usage_reserve_applies_lowering_records_words_and_expires_on_sw
         .await;
     assert_eq!((code, err.as_str()), (403, "forbidden"), "{v}");
     assert!(
-        v["next"].as_str().unwrap().contains("board approved usage"),
+        v["next"]
+            .as_str()
+            .unwrap()
+            .contains("board approved usage --provider anthropic --account default"),
         "{v}"
     );
 
@@ -1361,8 +1364,8 @@ async fn timed_reserve_without_reading_preserves_baseline_and_cleans_up_ghost_ro
         "must inherit legacy permanent baseline (5.5), not temporary null: {fresh_base}"
     );
 
-    // 6. A non-user 403 on a non-legacy bucket does not direct callers to `board approved usage`
-    //    (which only changes the legacy anthropic/default bucket).
+    // 6. A non-user 403 on a non-legacy bucket directs callers to `board approved usage` with
+    //    the target `--provider` and `--account`.
     let (code, err, v) = t
         .fail(
             "PUT",
@@ -1374,12 +1377,8 @@ async fn timed_reserve_without_reading_preserves_baseline_and_cleans_up_ghost_ro
     assert_eq!((code, err.as_str()), (403, "forbidden"), "{v}");
     let next = v["next"].as_str().unwrap();
     assert!(
-        !next.contains("board approved usage"),
-        "non-legacy bucket hint must not point to legacy-only `board approved usage`: {v}"
-    );
-    assert!(
-        next.contains("PUT /v1/usage/antigravity/temp2/reserve"),
-        "{v}"
+        next.contains("board approved usage --provider antigravity --account temp2"),
+        "non-legacy bucket hint must point to `board approved usage` with bucket flags: {v}"
     );
 }
 
@@ -1602,5 +1601,247 @@ async fn usage_bucket_samples_retain_7_days_with_downsampling_and_preserve_60m_b
     assert!(
         (projected - 57.0).abs() < 0.05,
         "burn rate must project strictly from the 10-30m raw window (~57.0%), got {projected}: {ag}"
+    );
+}
+
+async fn approved_bucket_reserve(
+    t: &T,
+    provider: &str,
+    account: &str,
+    agent: Option<&str>,
+    body: Value,
+) -> (u16, Value) {
+    let bearer = format!("Bearer {}", t.user_token);
+    let mut headers = vec![("authorization", bearer.as_str())];
+    if let Some(agent) = agent {
+        headers.push(("x-board-agent", agent));
+    }
+    let path = format!("/v1/usage/{provider}/{account}/approved");
+    let (s, v) = t.send("POST", &path, &headers, Some(body)).await;
+    (s.as_u16(), v)
+}
+
+#[tokio::test]
+async fn approved_usage_bucket_reserve_targets_non_legacy_bucket_without_touching_legacy() {
+    let t = T::new();
+    t.register(ME, Some(REPO), None).await;
+    let reset = 3 * 24 * 60;
+
+    // Seed both legacy anthropic/default (5.5% reserve) and antigravity/default (5.0% reserve,
+    // 96.0% weekly usage -> hard_since set).
+    t.ok("PUT", "/v1/usage", None, Some(week_reading(0, 40.0, reset)))
+        .await;
+    t.ok(
+        "PUT",
+        "/v1/usage/reserve",
+        Some(ME),
+        Some(json!({ "reserve": 5.5 })),
+    )
+    .await;
+    t.ok(
+        "PUT",
+        "/v1/usage/antigravity/default",
+        None,
+        Some(week_reading(0, 96.0, reset)),
+    )
+    .await;
+    let (s, _) = t
+        .as_user(
+            "PUT",
+            "/v1/usage/antigravity/default/reserve",
+            Some(json!({ "reserve": 5.0 })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+    let buckets = t.ok("GET", "/v1/usage/buckets", None, None).await;
+    let ag = buckets
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["provider"] == "antigravity" && b["account"] == "default")
+        .unwrap();
+    assert!(
+        ag["pace"]["hard_since"].is_string(),
+        "96% >= 95% must set hard_since on antigravity/default: {ag}"
+    );
+
+    // Non-user token is refused with 403.
+    let (code, err, v) = t
+        .fail(
+            "POST",
+            "/v1/usage/antigravity/default/approved",
+            Some(ME),
+            Some(json!({ "said": "turn it off", "reserve": null })),
+        )
+        .await;
+    assert_eq!((code, err.as_str()), (403, "forbidden"), "{v}");
+    assert!(
+        v["next"].as_str().unwrap().contains("board approved usage"),
+        "{v}"
+    );
+
+    // Requires a registered agent header.
+    let (s, v) = approved_bucket_reserve(
+        &t,
+        "antigravity",
+        "default",
+        None,
+        json!({ "said": "off", "reserve": null }),
+    )
+    .await;
+    assert_eq!((s, v["code"].as_str()), (400, Some("invalid")), "{v}");
+    let (s, v) = approved_bucket_reserve(
+        &t,
+        "antigravity",
+        "default",
+        Some("t3:unknown"),
+        json!({ "said": "off", "reserve": null }),
+    )
+    .await;
+    assert_eq!((s, v["code"].as_str()), (404, Some("not_found")), "{v}");
+
+    // Rejects invalid bucket keys.
+    for (p, a) in [("Antigravity", "default"), ("antigravity", "bad$acct")] {
+        let (s, v) = approved_bucket_reserve(
+            &t,
+            p,
+            a,
+            Some(ME),
+            json!({ "said": "off", "reserve": null }),
+        )
+        .await;
+        assert_eq!(
+            (s, v["code"].as_str()),
+            (400, Some("invalid")),
+            "{p}/{a} {v}"
+        );
+    }
+
+    // Rejects bad payloads (empty/too-long said, missing/bad reserve, non-future until, unknown field).
+    for bad in [
+        json!({ "said": " ", "reserve": null }),
+        json!({ "said": "x".repeat(501), "reserve": null }),
+        json!({ "said": "off" }),
+        json!({ "said": "off", "reserve": 100.0 }),
+        json!({ "said": "off", "reserve": null, "until": at(0) }),
+        json!({ "said": "off", "reserve": null, "extra": true }),
+    ] {
+        let (s, v) =
+            approved_bucket_reserve(&t, "antigravity", "default", Some(ME), bad.clone()).await;
+        assert_eq!((s, v["code"].as_str()), (400, Some("invalid")), "{bad} {v}");
+    }
+
+    // Apply timed approved reserve disable to antigravity/default until +60m.
+    let (s, res) = approved_bucket_reserve(
+        &t,
+        "antigravity",
+        "default",
+        Some(ME),
+        json!({
+            "said": "turn off antigravity reserve until reset",
+            "reserve": null,
+            "until": at(60),
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{res}");
+    assert_eq!(res["provider"], "antigravity");
+    assert_eq!(res["account"], "default");
+    assert!(res.get("reserve").is_none(), "{res}");
+    assert!(res.get("pace").is_none(), "{res}");
+    assert_eq!(res["reserve_until"], at(60));
+    assert_eq!(res["reserve_prev"], 5.0);
+
+    // Legacy anthropic/default reserve is completely untouched!
+    assert_eq!(
+        t.ok("GET", "/v1/usage/reserve", None, None).await,
+        json!({ "reserve": 5.5 })
+    );
+
+    // Audit event names the agent, device, quoted words, and antigravity/default bucket.
+    let evs = reserve_events(&t).await;
+    let ev = evs.last().unwrap();
+    assert_eq!(ev["actor"], ME);
+    assert!(ev["board"].is_null());
+    assert_eq!(
+        ev["payload"],
+        json!({
+            "provider": "antigravity",
+            "account": "default",
+            "from": 5.0,
+            "to": null,
+            "by_user": true,
+            "until": at(60),
+            "previous": 5.0,
+            "approved": "said",
+            "said": "turn off antigravity reserve until reset",
+            "device": "phone",
+        })
+    );
+
+    // Repeating the same approved call still records its audit event.
+    let count_before = evs.len();
+    let (s, _) = approved_bucket_reserve(
+        &t,
+        "antigravity",
+        "default",
+        Some(ME),
+        json!({
+            "said": "still off",
+            "reserve": null,
+            "until": at(60),
+        }),
+    )
+    .await;
+    assert_eq!(s, 200);
+    assert_eq!(reserve_events(&t).await.len(), count_before + 1);
+
+    // Advancing past +60m and sweeping restores antigravity/default to 5.0% and recomputes hard_since.
+    t.advance(TimeDelta::minutes(61));
+    let swept = t
+        .state
+        .write(crate::ops::usage::sweep_expired_reserves)
+        .await
+        .unwrap();
+    assert_eq!(swept, 1);
+    let buckets = t.ok("GET", "/v1/usage/buckets", None, None).await;
+    let ag = buckets
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["provider"] == "antigravity" && b["account"] == "default")
+        .unwrap();
+    assert_eq!(ag["reserve"], 5.0, "{ag}");
+    assert!(ag.get("reserve_until").is_none(), "{ag}");
+    assert!(ag.get("reserve_prev").is_none(), "{ag}");
+    assert!(
+        ag["pace"]["hard_since"].is_string(),
+        "restored 5.0% reserve at 96% must recompute hard_since: {ag}"
+    );
+    // Legacy anthropic/default still untouched at 5.5%.
+    assert_eq!(
+        t.ok("GET", "/v1/usage/reserve", None, None).await,
+        json!({ "reserve": 5.5 })
+    );
+
+    // Direct bucket endpoint also works on anthropic/default.
+    let (s, res) = approved_bucket_reserve(
+        &t,
+        "anthropic",
+        "default",
+        Some(ME),
+        json!({
+            "said": "lower legacy to 3%",
+            "reserve": 3.0,
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{res}");
+    assert_eq!(res["provider"], "anthropic");
+    assert_eq!(res["account"], "default");
+    assert_eq!(res["reserve"], 3.0);
+    assert_eq!(
+        t.ok("GET", "/v1/usage/reserve", None, None).await,
+        json!({ "reserve": 3.0 })
     );
 }

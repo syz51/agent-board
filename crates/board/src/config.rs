@@ -901,6 +901,16 @@ impl Config {
             .map(|m| m.provider.as_str())
     }
 
+    /// Whether this config explicitly selects a quota bucket via `[thread_model]`,
+    /// `[judge_model]`, `[judge_models.*]`, or `[acp_runner]`.
+    pub fn has_explicit_quota_bucket(&self) -> bool {
+        self.usage_provider().is_some()
+            || self
+                .acp_runner
+                .as_ref()
+                .is_some_and(|acp| acp.resolved_bin().is_some())
+    }
+
     /// Target `(provider, account)` LLM quota bucket advertised to `POST /v1/dispatch/claim`,
     /// derived from configured provider/runner settings (`antigravity:default`,
     /// `openai:default`, or legacy `anthropic:default`).

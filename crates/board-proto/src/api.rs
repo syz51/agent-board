@@ -161,8 +161,9 @@ pub struct UsageReserve {
     pub previous: Option<f64>,
 }
 
-/// `POST /v1/usage/approved` (user only): applies a usage reserve change the user
-/// approved in their own words. The event records the calling agent and `said`.
+/// `POST /v1/usage/approved` and `POST /v1/usage/{provider}/{account}/approved` (user
+/// only): applies a usage reserve change the user approved in their own words. The event
+/// records the calling agent and `said`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApprovedUsageReserve {

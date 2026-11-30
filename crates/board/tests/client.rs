@@ -185,6 +185,10 @@ async fn client_calls_device_registry_and_usage_bucket_endpoints() {
         .on("PATCH /v1/admin/devices/mac-pro", entry)
         .on("PUT /v1/usage/antigravity/default", bucket.clone())
         .on("PUT /v1/usage/antigravity/default/reserve", bucket.clone())
+        .on(
+            "POST /v1/usage/antigravity/default/approved",
+            bucket.clone(),
+        )
         .on("GET /v1/usage/buckets", json!([bucket]));
 
     let c = client(&stub);
@@ -258,5 +262,20 @@ async fn client_calls_device_registry_and_usage_bucket_endpoints() {
         .await
         .unwrap();
     assert_eq!(r.reserve, Some(5.5));
+    let approved = c
+        .approved_usage_bucket_reserve(
+            "antigravity",
+            "default",
+            &board_proto::ApprovedUsageReserve {
+                said: "user approved".into(),
+                reserve: Some(5.5),
+                until: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(approved.provider, "antigravity");
+    assert_eq!(approved.account, "default");
+    assert_eq!(approved.reserve, Some(5.5));
     assert_eq!(c.list_usage_buckets().await.unwrap().len(), 1);
 }

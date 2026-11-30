@@ -1148,6 +1148,14 @@ pub enum ApprovedCommand {
         /// Keep this weekly percent for the user (0 to below 100), or `off`.
         #[arg(long, value_parser = parse_reserve)]
         reserve: Reserve,
+        /// Target quota provider (defaults to the active configured quota bucket, e.g.
+        /// `antigravity`).
+        #[arg(long)]
+        provider: Option<String>,
+        /// Target quota account (defaults to the active configured quota bucket, e.g.
+        /// `default`).
+        #[arg(long)]
+        account: Option<String>,
         /// Revert the reserve to its earlier value at this time (RFC 3339, YYYY-MM-DD, or
         /// duration ahead such as 2h or 1d).
         #[arg(long, conflicts_with = "until_reset")]
@@ -2015,8 +2023,16 @@ async fn dispatch(cli: Cli) -> Result<()> {
         })) => {
             // The user's login, not the session's device token; the agent is recorded.
             let ctx = Ctx::load_user_login(agent()?)?;
-            let until =
-                ops::resolve_until(&ctx, until.as_deref(), until_reset, chrono::Utc::now()).await?;
+            let bucket = ops::active_quota_bucket(&home, &ctx)?;
+            let until = ops::resolve_until_for_bucket(
+                &ctx,
+                &bucket,
+                false,
+                until.as_deref(),
+                until_reset,
+                chrono::Utc::now(),
+            )
+            .await?;
             let change = board_proto::BoardChange {
                 parallel_tasks,
                 usage_stop_at,
@@ -2027,15 +2043,31 @@ async fn dispatch(cli: Cli) -> Result<()> {
         }
         Command::Approved(ApprovedCommand::Usage {
             reserve,
+            provider,
+            account,
             until,
             until_reset,
             said,
         }) => {
             // The user's login, not the session's device token; the agent is recorded.
             let ctx = Ctx::load_user_login(agent()?)?;
-            let until =
-                ops::resolve_until(&ctx, until.as_deref(), until_reset, chrono::Utc::now()).await?;
-            ops::usage_approved(&ctx, reserve.0, until, said).await?
+            let bucket = ops::resolve_usage_bucket(
+                ops::active_quota_bucket(&home, &ctx)?,
+                provider,
+                account,
+            )?;
+            let is_legacy = bucket.provider == board_proto::LEGACY_USAGE_PROVIDER
+                && bucket.account == board_proto::LEGACY_USAGE_ACCOUNT;
+            let until = ops::resolve_until_for_bucket(
+                &ctx,
+                &bucket,
+                !is_legacy,
+                until.as_deref(),
+                until_reset,
+                chrono::Utc::now(),
+            )
+            .await?;
+            ops::usage_approved(&ctx, &bucket, reserve.0, until, said).await?
         }
         Command::Approved(ApprovedCommand::Answer { id, answer, said }) => {
             // The user's login, not the session's device token; the agent is recorded.
