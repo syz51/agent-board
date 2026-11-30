@@ -39,6 +39,12 @@ pub struct AgentLocal {
     /// `held_since` on one clock. Cleared at each prompt and when the turn ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_seen_at: Option<Timestamp>,
+    /// Local wall-clock time of the most recent hook activity in the current turn (refreshed
+    /// on fresh and mid-turn `UserPromptSubmit`/`PreInvocation` and parent `PostToolUse`,
+    /// cleared on `Stop` and fresh `SessionStart`), so long turns (>15 min) or offline turn
+    /// starts still recognize mid-turn `invoke_subagent` starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_active_at: Option<Timestamp>,
     /// The current turn began held: its prompt's snapshot told the agent. Used to decide a
     /// halt only without `held_since` and `turn_seen_at`. Cleared as `turn_seen_at` is.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -111,6 +117,7 @@ impl AgentLocal {
     /// For a new prompt, a new session, and the end of a turn.
     pub fn end_turn_hold(&mut self) {
         self.turn_seen_at = None;
+        self.turn_active_at = None;
         self.hold_told = false;
         self.pending_halt = None;
         self.turn_initial_steps = None;

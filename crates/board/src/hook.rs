@@ -395,6 +395,10 @@ struct Hook<'a> {
     /// At `UserPromptSubmit` on Antigravity (`PreInvocation`), whether this invocation is a
     /// mid-turn model call rather than a fresh user prompt.
     mid_turn: bool,
+    /// At `UserPromptSubmit` on Antigravity (`PreInvocation`), whether a new primary
+    /// conversation (`USER_INPUT` transcript) is taking over from a different recorded
+    /// `antigravity_session_id` (e.g. after a mid-turn crash whose `SessionStart` was skipped).
+    primary_takeover: bool,
     /// At `Stop`, the turn's last assistant message extracted locally before the server's
     /// share of the budget is measured.
     stop_said: Option<String>,
@@ -768,6 +772,40 @@ async fn handle(
         {
             return Ok(Reply::Deny(reason));
         }
+        // When hooks match `invoke_subagent` on PreToolUse, record the launch timestamp
+        // before the subagent can start so a fast subagent `SessionStart` is caught even
+        // before `PostToolUse` runs.
+        if runtime == Runtime::Antigravity
+            && input["tool_name"] == "invoke_subagent"
+            && Config::load(&home)?.require_login().is_ok()
+        {
+            let session = input["session_id"].as_str().filter(|s| !s.is_empty());
+            if detect_subagent_from_input_and_env(runtime, input, env, session).is_none() {
+                let nested = nested_session(
+                    &home,
+                    HookEvent::PreToolUse,
+                    runtime,
+                    session,
+                    explicit_agent,
+                )
+                .await?;
+                if let Ok(Some(agent)) =
+                    resolve_agent(explicit_agent, env, session.map(|s| (runtime, s)), nested)
+                {
+                    let mut local = state::load_agent(&home, &agent);
+                    let same_or_unset = session.is_none_or(|s| {
+                        local
+                            .antigravity_session_id
+                            .as_deref()
+                            .is_none_or(|parent| parent == s)
+                    });
+                    if same_or_unset {
+                        local.last_subagent_launch_at = Some(Utc::now());
+                        state::save_agent(&home, &agent, &local)?;
+                    }
+                }
+            }
+        }
         // Runs before every shell call: local only, no token or server. Logged out, no
         // PostToolUse could report the call, so it leaves no mark.
         if let Some(tool_use) = shell_call
@@ -881,7 +919,8 @@ async fn handle(
             .as_deref()
             .is_some_and(|parent_sess| parent_sess != sess);
         let recent_turn = local
-            .turn_seen_at
+            .turn_active_at
+            .or(local.turn_seen_at)
             .is_some_and(|t| now.signed_duration_since(t) <= SUBAGENT_HEURISTIC_WINDOW);
         let recent_launch = local
             .last_subagent_launch_at
@@ -957,8 +996,19 @@ async fn handle(
         _ => None,
     };
     steps.mark("t3");
-    // A later hook that registers the thread's title registers where the agent runs too.
-    let reregister = event != HookEvent::SessionStart && t3.is_some();
+    let primary_takeover = event == HookEvent::UserPromptSubmit
+        && runtime == Runtime::Antigravity
+        && subagent.is_none()
+        && transcript_kind == AntigravityTranscriptKind::Primary
+        && session.is_some_and(|sess| {
+            local
+                .antigravity_session_id
+                .as_deref()
+                .is_some_and(|prev| prev != sess)
+        });
+    // A later hook that registers the thread's title (or a primary session takeover whose
+    // SessionStart was skipped) registers where the agent runs too.
+    let reregister = event != HookEvent::SessionStart && (t3.is_some() || primary_takeover);
     let cwd = input_cwd(input);
     // `git status` needs the directory only, not the repo's root, so a shell call's scan
     // starts here and runs while the repo is detected.
@@ -1019,8 +1069,9 @@ async fn handle(
     let delegated = event == HookEvent::SessionStart
         && own_thread
         && t3_thread_id().is_some_and(|id| delegated_thread(&id));
-    let mid_turn =
-        event == HookEvent::UserPromptSubmit && is_antigravity_mid_turn(runtime, input, &local);
+    let mid_turn = event == HookEvent::UserPromptSubmit
+        && !primary_takeover
+        && is_antigravity_mid_turn(runtime, input, &local);
     let mut hook = Hook {
         relayed,
         event,
@@ -1029,6 +1080,7 @@ async fn handle(
         own_thread,
         delegated,
         mid_turn,
+        primary_takeover,
         stop_said,
         device: device.clone(),
         client,
@@ -1053,6 +1105,10 @@ async fn handle(
         HookEvent::UserPromptSubmit if !hook.mid_turn => {
             hook.local.turn_started = Some(hook.now);
             hook.local.end_turn_hold();
+            hook.local.turn_active_at = Some(hook.now);
+            if hook.primary_takeover {
+                hook.local.pending_context.clear();
+            }
             if hook.runtime == Runtime::Antigravity {
                 hook.local.turn_initial_steps = input["initialNumSteps"].as_u64().or_else(|| {
                     (input["hookEventName"] == "PreInvocation"
@@ -1066,6 +1122,12 @@ async fn handle(
                     hook.local.antigravity_session_id = Some(sess.to_owned());
                 }
             }
+        }
+        HookEvent::UserPromptSubmit => {
+            hook.local.turn_active_at = Some(hook.now);
+        }
+        HookEvent::PostToolUse | HookEvent::PostToolUseFailure if hook.subagent.is_none() => {
+            hook.local.turn_active_at = Some(hook.now);
         }
         // A new or resumed session starts no turn. Compaction happens within a turn, so it
         // keeps the turn's start.
@@ -2847,7 +2909,11 @@ impl Hook<'_> {
     /// a read the server refuses as invalid is dropped; one that cuts off between the two
     /// requests leaves the agent marked running until its next hook.
     async fn register_again(&mut self) {
-        if self.registered || self.subagent.is_some() || self.repo.is_none() || self.t3.is_none() {
+        if self.registered
+            || self.subagent.is_some()
+            || self.repo.is_none()
+            || (self.t3.is_none() && !self.primary_takeover)
+        {
             return;
         }
         let deadline = self.deadline;
