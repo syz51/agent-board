@@ -395,6 +395,10 @@ struct Hook<'a> {
     /// At `UserPromptSubmit` on Antigravity (`PreInvocation`), whether this invocation is a
     /// mid-turn model call rather than a fresh user prompt.
     mid_turn: bool,
+    /// At `UserPromptSubmit` on Antigravity (`PreInvocation`), whether a new primary
+    /// conversation (`USER_INPUT` transcript) is taking over from a different recorded
+    /// `antigravity_session_id` (e.g. after a mid-turn crash whose `SessionStart` was skipped).
+    primary_takeover: bool,
     /// At `Stop`, the turn's last assistant message extracted locally before the server's
     /// share of the budget is measured.
     stop_said: Option<String>,
@@ -533,9 +537,124 @@ fn is_managed_local_run(home: &Home, agent: &AgentId) -> bool {
 }
 
 /// How recently a parent Antigravity turn must have started for a differing `conversationId`
-/// on `SessionStart` to be treated heuristically as a mid-turn subagent (without persisting
-/// into `launched/` so a restarted parent after a crash is never permanently poisoned).
+/// on `SessionStart` (with no decisive transcript yet) to be treated heuristically as a
+/// mid-turn subagent (without persisting into `launched/` so a restarted parent after a crash
+/// is never permanently poisoned).
 const SUBAGENT_HEURISTIC_WINDOW: chrono::TimeDelta = chrono::TimeDelta::minutes(15);
+/// How recently a parent Antigravity session must have invoked `invoke_subagent` for a
+/// differing `conversationId` on `SessionStart` (with no decisive transcript yet) to be
+/// treated as that subagent even after `Stop` cleared `turn_seen_at`.
+const SUBAGENT_LAUNCH_WINDOW: chrono::TimeDelta = chrono::TimeDelta::minutes(2);
+/// Environment variable pointing to Antigravity's app data directory
+/// (`<dir>/brain/<conversationId>/.system_generated/logs/transcript.jsonl`).
+const ANTIGRAVITY_APP_DATA_DIR_ENV: &str = "ANTIGRAVITY_APP_DATA_DIR";
+/// Maximum prefix read from an Antigravity transcript to classify its first non-hook step.
+const TRANSCRIPT_HEAD_BYTES: u64 = 64 * 1024;
+/// Maximum lines scanned from an Antigravity transcript prefix before giving up.
+const TRANSCRIPT_HEAD_MAX_LINES: usize = 16;
+
+/// Provenance of an Antigravity conversation inferred from its first non-`SYSTEM_SDK`
+/// transcript entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AntigravityTranscriptKind {
+    /// Started by an inter-agent `SYSTEM` `SYSTEM_MESSAGE` (`[Message] ... sender=<id>`),
+    /// proving this conversation is a native `invoke_subagent`.
+    Subagent,
+    /// Started by a `USER_INPUT` step, proving this conversation is a primary session.
+    Primary,
+    /// Transcript missing, unreadable, empty, or contains only injected hook steps so far.
+    Unknown,
+}
+
+/// Whether a `SYSTEM_MESSAGE` content string carries Antigravity's inter-agent message
+/// envelope (`[Message] ... sender=<id>`).
+fn is_subagent_message_envelope(content: &str) -> bool {
+    content.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed.starts_with("[Message]")
+            && trimmed.split_whitespace().any(|tok| {
+                tok.strip_prefix("sender=")
+                    .is_some_and(|val| !val.trim_matches(']').is_empty())
+            })
+    })
+}
+
+/// Resolves the local JSONL transcript path for an Antigravity hook invocation: first the
+/// normalized `transcript_path` from the hook payload, else
+/// `$ANTIGRAVITY_APP_DATA_DIR/brain/<conversationId>/.system_generated/logs/transcript.jsonl`.
+fn antigravity_transcript_path(
+    input: &Value,
+    env: impl Fn(&str) -> Option<String>,
+    session: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(path) = input["transcript_path"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(PathBuf::from(path));
+    }
+    let sess = session
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "." && *s != ".." && !s.contains(['/', '\\']))?;
+    let app_data = env(ANTIGRAVITY_APP_DATA_DIR_ENV)?;
+    let app_data = app_data.trim();
+    if app_data.is_empty() {
+        return None;
+    }
+    Some(
+        PathBuf::from(app_data)
+            .join("brain")
+            .join(sess)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl"),
+    )
+}
+
+/// Classifies an Antigravity conversation from the first non-`SYSTEM_SDK` entry in its
+/// JSONL transcript, reading at most [`TRANSCRIPT_HEAD_BYTES`].
+fn classify_antigravity_transcript(path: &Path) -> AntigravityTranscriptKind {
+    let Ok(file) = std::fs::File::open(path) else {
+        return AntigravityTranscriptKind::Unknown;
+    };
+    let mut buf = Vec::new();
+    if file
+        .take(TRANSCRIPT_HEAD_BYTES)
+        .read_to_end(&mut buf)
+        .is_err()
+        || buf.is_empty()
+    {
+        return AntigravityTranscriptKind::Unknown;
+    }
+    let text = String::from_utf8_lossy(&buf);
+    for line in text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(TRANSCRIPT_HEAD_MAX_LINES)
+    {
+        let Ok(rec) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if rec["source"].as_str() == Some("SYSTEM_SDK") {
+            continue;
+        }
+        return match rec["type"].as_str() {
+            Some("USER_INPUT") => AntigravityTranscriptKind::Primary,
+            Some("SYSTEM_MESSAGE")
+                if rec["source"].as_str() == Some("SYSTEM")
+                    && rec["content"]
+                        .as_str()
+                        .is_some_and(is_subagent_message_envelope) =>
+            {
+                AntigravityTranscriptKind::Subagent
+            }
+            _ => AntigravityTranscriptKind::Unknown,
+        };
+    }
+    AntigravityTranscriptKind::Unknown
+}
 
 /// Detects whether a hook invocation belongs to a subagent (Claude Code's `agent_id`,
 /// Antigravity payload markers, or Antigravity environment variables).
@@ -653,6 +772,40 @@ async fn handle(
         {
             return Ok(Reply::Deny(reason));
         }
+        // When hooks match `invoke_subagent` on PreToolUse, record the launch timestamp
+        // before the subagent can start so a fast subagent `SessionStart` is caught even
+        // before `PostToolUse` runs.
+        if runtime == Runtime::Antigravity
+            && input["tool_name"] == "invoke_subagent"
+            && Config::load(&home)?.require_login().is_ok()
+        {
+            let session = input["session_id"].as_str().filter(|s| !s.is_empty());
+            if detect_subagent_from_input_and_env(runtime, input, env, session).is_none() {
+                let nested = nested_session(
+                    &home,
+                    HookEvent::PreToolUse,
+                    runtime,
+                    session,
+                    explicit_agent,
+                )
+                .await?;
+                if let Ok(Some(agent)) =
+                    resolve_agent(explicit_agent, env, session.map(|s| (runtime, s)), nested)
+                {
+                    let mut local = state::load_agent(&home, &agent);
+                    let same_or_unset = session.is_none_or(|s| {
+                        local
+                            .antigravity_session_id
+                            .as_deref()
+                            .is_none_or(|parent| parent == s)
+                    });
+                    if same_or_unset {
+                        local.last_subagent_launch_at = Some(Utc::now());
+                        state::save_agent(&home, &agent, &local)?;
+                    }
+                }
+            }
+        }
         // Runs before every shell call: local only, no token or server. Logged out, no
         // PostToolUse could report the call, so it leaves no mark.
         if let Some(tool_use) = shell_call
@@ -705,6 +858,28 @@ async fn handle(
     steps.mark("start");
     let session = input["session_id"].as_str().filter(|s| !s.is_empty());
     let env = |name: &str| std::env::var(name).ok();
+    // Claude Code adds `agent_id` to subagent hooks; Antigravity subagents (`invoke_subagent`)
+    // are detected via payload fields, env vars, transcript provenance (step 0 `SYSTEM`
+    // `[Message] ... sender=`), recorded `launched/` entries, or a differing `conversationId`
+    // against the parent's `local.antigravity_session_id`.
+    let mut subagent = detect_subagent_from_input_and_env(runtime, input, env, session);
+    let transcript_kind = if runtime == Runtime::Antigravity && subagent.is_none() {
+        antigravity_transcript_path(input, env, session)
+            .map(|path| classify_antigravity_transcript(&path))
+            .unwrap_or(AntigravityTranscriptKind::Unknown)
+    } else {
+        AntigravityTranscriptKind::Unknown
+    };
+    if subagent.is_none() && transcript_kind == AntigravityTranscriptKind::Subagent {
+        subagent = Some(session.unwrap_or("antigravity-subagent").to_owned());
+    }
+    if runtime == Runtime::Antigravity && subagent.is_some() {
+        // Native Antigravity subagents inherit the parent's env (`T3CODE_THREAD_ID`,
+        // `BOARD_AGENT`, `ANTIGRAVITY_CONVERSATION_ID`). Returning before `nested_session`,
+        // `load_agent`, and server calls prevents clobbering parent `native_ids`, server
+        // state, or `AgentLocal`, and avoids registering zombie peers.
+        return Ok(Reply::Nothing);
+    }
     let post = matches!(
         event,
         HookEvent::PostToolUse | HookEvent::PostToolUseFailure
@@ -734,50 +909,49 @@ async fn handle(
         return Ok(Reply::Nothing);
     }
     let now = Utc::now();
-    let local = state::load_agent(&home, &agent);
-    // Claude Code adds `agent_id` to subagent hooks; Antigravity subagents (`invoke_subagent`)
-    // are detected via payload fields, env vars, recorded `launched/` entries, or a fresh
-    // mid-turn `SessionStart` with a differing `conversationId` (not persisted to `launched/`
-    // so a restarted parent conversation after an interrupted turn is never poisoned).
-    let mut subagent = detect_subagent_from_input_and_env(runtime, input, env, session);
+    let mut local = state::load_agent(&home, &agent);
     if subagent.is_none()
         && runtime == Runtime::Antigravity
         && let Some(sess) = session
     {
-        let mid_turn_subagent_start = event == HookEvent::SessionStart
-            && input["source"] != "compact"
-            && local
-                .turn_seen_at
-                .is_some_and(|t| now.signed_duration_since(t) <= SUBAGENT_HEURISTIC_WINDOW)
-            && local
-                .antigravity_session_id
-                .as_deref()
-                .is_some_and(|parent_sess| parent_sess != sess);
-        if state::load_launched(&home, &agent, sess).is_some() || mid_turn_subagent_start {
+        let differs_from_parent = local
+            .antigravity_session_id
+            .as_deref()
+            .is_some_and(|parent_sess| parent_sess != sess);
+        let recent_turn = local
+            .turn_active_at
+            .or(local.turn_seen_at)
+            .is_some_and(|t| now.signed_duration_since(t) <= SUBAGENT_HEURISTIC_WINDOW);
+        let recent_launch = local
+            .last_subagent_launch_at
+            .is_some_and(|t| now.signed_duration_since(t) <= SUBAGENT_LAUNCH_WINDOW);
+        let is_fresh_session_start =
+            event == HookEvent::SessionStart && input["source"] != "compact";
+        let inferred_subagent = state::load_launched(&home, &agent, sess).is_some()
+            || (differs_from_parent
+                && transcript_kind != AntigravityTranscriptKind::Primary
+                && (!is_fresh_session_start || recent_turn || recent_launch));
+        if inferred_subagent {
             subagent = Some(sess.to_owned());
         }
     }
-    if subagent.is_some()
-        && (event == HookEvent::SessionStart
-            || (runtime == Runtime::Antigravity
-                && matches!(
-                    event,
-                    HookEvent::UserPromptSubmit | HookEvent::Stop | HookEvent::SessionEnd
-                )))
-    {
+    if subagent.is_some() && (event == HookEvent::SessionStart || runtime == Runtime::Antigravity) {
         // The snapshot describes the parent agent and its tasks, not the subagent; on
-        // Antigravity, subagent lifecycle hooks would also register zombie peers or clobber
-        // the parent's turn state.
+        // Antigravity, subagent hooks would also clobber the parent's `native_ids`,
+        // server state, or `AgentLocal` state (or register zombie peers).
         return Ok(Reply::Nothing);
     }
     // Before any return below: the background subagent works on after the turn that
     // launched it ends, which clears what the agent's state knew of that turn.
-    if post
-        && subagent.is_none()
-        && let Some(id) = launched_subagent(input)
-    {
-        let launched = local.turn_launch();
-        state::save_launched(&home, &agent, &id, &launched)?;
+    if post && subagent.is_none() {
+        if let Some(id) = launched_subagent(input) {
+            let launched = local.turn_launch();
+            state::save_launched(&home, &agent, &id, &launched)?;
+        }
+        if runtime == Runtime::Antigravity && input["tool_name"] == "invoke_subagent" {
+            local.last_subagent_launch_at = Some(now);
+            state::save_agent(&home, &agent, &local)?;
+        }
     }
     let breaker: Breaker = state::load_named(&home, BREAKER);
     if post && breaker.open_at(now).is_some() {
@@ -807,7 +981,7 @@ async fn handle(
     // The agent is the T3 thread it runs in.
     let own_thread = !nested && t3_identity_applies(explicit_agent, env);
     let t3 = match event {
-        _ if !own_thread => None,
+        _ if !own_thread || subagent.is_some() => None,
         // A hook that skips the server registers nothing, so T3's answer would go unused.
         _ if breaker.open_at(now).is_some() => None,
         HookEvent::SessionStart => thread_at_start(&home, runtime, session, now).await,
@@ -822,8 +996,19 @@ async fn handle(
         _ => None,
     };
     steps.mark("t3");
-    // A later hook that registers the thread's title registers where the agent runs too.
-    let reregister = event != HookEvent::SessionStart && t3.is_some();
+    let primary_takeover = event == HookEvent::UserPromptSubmit
+        && runtime == Runtime::Antigravity
+        && subagent.is_none()
+        && transcript_kind == AntigravityTranscriptKind::Primary
+        && session.is_some_and(|sess| {
+            local
+                .antigravity_session_id
+                .as_deref()
+                .is_some_and(|prev| prev != sess)
+        });
+    // A later hook that registers the thread's title (or a primary session takeover whose
+    // SessionStart was skipped) registers where the agent runs too.
+    let reregister = event != HookEvent::SessionStart && (t3.is_some() || primary_takeover);
     let cwd = input_cwd(input);
     // `git status` needs the directory only, not the repo's root, so a shell call's scan
     // starts here and runs while the repo is detected.
@@ -884,8 +1069,9 @@ async fn handle(
     let delegated = event == HookEvent::SessionStart
         && own_thread
         && t3_thread_id().is_some_and(|id| delegated_thread(&id));
-    let mid_turn =
-        event == HookEvent::UserPromptSubmit && is_antigravity_mid_turn(runtime, input, &local);
+    let mid_turn = event == HookEvent::UserPromptSubmit
+        && !primary_takeover
+        && is_antigravity_mid_turn(runtime, input, &local);
     let mut hook = Hook {
         relayed,
         event,
@@ -894,6 +1080,7 @@ async fn handle(
         own_thread,
         delegated,
         mid_turn,
+        primary_takeover,
         stop_said,
         device: device.clone(),
         client,
@@ -918,13 +1105,29 @@ async fn handle(
         HookEvent::UserPromptSubmit if !hook.mid_turn => {
             hook.local.turn_started = Some(hook.now);
             hook.local.end_turn_hold();
+            hook.local.turn_active_at = Some(hook.now);
+            if hook.primary_takeover {
+                hook.local.pending_context.clear();
+            }
             if hook.runtime == Runtime::Antigravity {
                 hook.local.turn_initial_steps = input["initialNumSteps"].as_u64().or_else(|| {
                     (input["hookEventName"] == "PreInvocation"
                         || input.get("invocationNum").is_some())
                     .then_some(0)
                 });
+                if let Some(sess) = session
+                    && (hook.local.antigravity_session_id.is_none()
+                        || transcript_kind == AntigravityTranscriptKind::Primary)
+                {
+                    hook.local.antigravity_session_id = Some(sess.to_owned());
+                }
             }
+        }
+        HookEvent::UserPromptSubmit => {
+            hook.local.turn_active_at = Some(hook.now);
+        }
+        HookEvent::PostToolUse | HookEvent::PostToolUseFailure if hook.subagent.is_none() => {
+            hook.local.turn_active_at = Some(hook.now);
         }
         // A new or resumed session starts no turn. Compaction happens within a turn, so it
         // keeps the turn's start.
@@ -1037,7 +1240,7 @@ fn launched_subagent(input: &Value) -> Option<String> {
         "invoke_subagent" => {
             let parsed_owned;
             let obj = if let Some(s) = response.as_str() {
-                parsed_owned = serde_json::from_str::<Value>(s).ok();
+                parsed_owned = parse_json_or_embedded_object(s);
                 parsed_owned.as_ref().unwrap_or(response)
             } else {
                 response
@@ -1054,6 +1257,23 @@ fn launched_subagent(input: &Value) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// Parses `text` as a JSON object, or extracts the first valid JSON object embedded in
+/// prose-wrapped tool output (such as Antigravity's `Created the following subagent:\n{...}`).
+fn parse_json_or_embedded_object(text: &str) -> Option<Value> {
+    if let Ok(val @ Value::Object(_)) = serde_json::from_str::<Value>(text) {
+        return Some(val);
+    }
+    for (idx, _) in text.match_indices('{') {
+        if let Some(Ok(val @ Value::Object(_))) = serde_json::Deserializer::from_str(&text[idx..])
+            .into_iter::<Value>()
+            .next()
+        {
+            return Some(val);
+        }
+    }
+    None
 }
 
 /// `text` with its `hold:` lines replaced by one for a subagent the hold lets work on, which
@@ -2332,8 +2552,19 @@ impl Hook<'_> {
             (repo.key.clone(), repo.branch.clone(), cwd)
         };
         let mut native = std::collections::BTreeMap::new();
-        let session = self.input["session_id"].as_str();
-        if let Some(session) = session {
+        let session = self.input["session_id"].as_str().filter(|s| !s.is_empty());
+        let register_session = if self.subagent.is_some() {
+            match self.runtime {
+                // Never report a subagent's conversationId as the parent's `antigravity_session`.
+                Runtime::Antigravity => self.local.antigravity_session_id.as_deref(),
+                // Other runtimes (e.g. Claude Code) share the parent's `session_id` while
+                // distinguishing subagents via `agent_id`; skip only if they collide.
+                _ => session.filter(|s| self.subagent.as_deref() != Some(*s)),
+            }
+        } else {
+            session
+        };
+        if let Some(session) = register_session {
             let key = match self.runtime {
                 Runtime::Claude => "claude_session",
                 Runtime::Codex => "codex_session",
@@ -2355,9 +2586,12 @@ impl Hook<'_> {
         if let Some(link) = facts.and_then(|f| f.link.clone()) {
             native.insert("t3_link".to_owned(), link);
         }
-        let title = facts
-            .and_then(|f| f.title.clone())
-            .or_else(|| session_title(self.input));
+        let title = facts.and_then(|f| f.title.clone()).or_else(|| {
+            self.subagent
+                .is_none()
+                .then(|| session_title(self.input))
+                .flatten()
+        });
         self.client
             .register(&board_proto::RegisterAgent {
                 id: self.agent.clone(),
@@ -2374,6 +2608,7 @@ impl Hook<'_> {
             .await?;
         self.registered = true;
         if self.event != HookEvent::SessionEnd
+            && self.subagent.is_none()
             && let (Some(session), Some(seen)) = (session, &self.t3)
         {
             let mut local =
@@ -2674,7 +2909,11 @@ impl Hook<'_> {
     /// a read the server refuses as invalid is dropped; one that cuts off between the two
     /// requests leaves the agent marked running until its next hook.
     async fn register_again(&mut self) {
-        if self.registered || self.repo.is_none() || self.t3.is_none() {
+        if self.registered
+            || self.subagent.is_some()
+            || self.repo.is_none()
+            || (self.t3.is_none() && !self.primary_takeover)
+        {
             return;
         }
         let deadline = self.deadline;
@@ -4332,6 +4571,97 @@ mod tests {
         assert_eq!(
             launched_subagent(&norm_nested).as_deref(),
             Some("sub-conv-camel-2")
+        );
+        // Antigravity prose-wrapped `invoke_subagent` output embeds a JSON object after a header.
+        assert_eq!(
+            launched_subagent(&json!({
+                "tool_name": "invoke_subagent",
+                "tool_response": "Created At: 2026-11-30T17:24:21+09:00\nCreated the following subagent:\n{\n  \"conversationId\":  \"sub-conv-prose\",\n  \"logAbsoluteUri\": \"file:///tmp/log\"\n}\nDone."
+            }))
+            .as_deref(),
+            Some("sub-conv-prose")
+        );
+    }
+
+    #[test]
+    fn antigravity_transcript_classification_and_path_resolution() {
+        assert!(is_subagent_message_envelope(
+            "Header\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-30T08:24:23Z sender=a995bce2-0d55 priority=HIGH content=hi"
+        ));
+        assert!(!is_subagent_message_envelope(
+            "[Message] timestamp=2026-11-30T08:24:23Z x_sender=a995bce2"
+        ));
+        assert!(!is_subagent_message_envelope(
+            "[Message] timestamp=2026-11-30T08:24:23Z sender="
+        ));
+        assert!(!is_subagent_message_envelope(
+            "plain text mentioning [Message] sender=abc"
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let sub_path = dir.path().join("sub.jsonl");
+        std::fs::write(
+            &sub_path,
+            format!(
+                "{}\n{}\n",
+                json!({"step_index": 0, "source": "SYSTEM_SDK", "type": "SYSTEM_MESSAGE", "content": "SessionStart hook"}),
+                json!({"step_index": 1, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-30T08:24:23Z sender=parent-1 content=review"}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            classify_antigravity_transcript(&sub_path),
+            AntigravityTranscriptKind::Subagent
+        );
+
+        let primary_path = dir.path().join("primary.jsonl");
+        std::fs::write(
+            &primary_path,
+            format!(
+                "{}\n",
+                json!({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "[Message] sender=quoted-in-user-prompt"}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            classify_antigravity_transcript(&primary_path),
+            AntigravityTranscriptKind::Primary
+        );
+
+        let empty_path = dir.path().join("empty.jsonl");
+        std::fs::write(&empty_path, "").unwrap();
+        assert_eq!(
+            classify_antigravity_transcript(&empty_path),
+            AntigravityTranscriptKind::Unknown
+        );
+        assert_eq!(
+            classify_antigravity_transcript(&dir.path().join("missing.jsonl")),
+            AntigravityTranscriptKind::Unknown
+        );
+
+        let app_env = |k: &str| (k == ANTIGRAVITY_APP_DATA_DIR_ENV).then(|| "/data/agy".to_owned());
+        assert_eq!(
+            antigravity_transcript_path(
+                &json!({"transcript_path": "/explicit/t.jsonl"}),
+                app_env,
+                Some("conv-1")
+            ),
+            Some(PathBuf::from("/explicit/t.jsonl"))
+        );
+        assert_eq!(
+            antigravity_transcript_path(&json!({}), app_env, Some("conv-1")),
+            Some(PathBuf::from(
+                "/data/agy/brain/conv-1/.system_generated/logs/transcript.jsonl"
+            ))
+        );
+        // Reject path traversal in conversationId.
+        assert_eq!(
+            antigravity_transcript_path(&json!({}), app_env, Some("../escape")),
+            None
+        );
+        assert_eq!(
+            antigravity_transcript_path(&json!({}), app_env, Some("a/b")),
+            None
         );
     }
 

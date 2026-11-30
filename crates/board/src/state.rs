@@ -39,6 +39,12 @@ pub struct AgentLocal {
     /// `held_since` on one clock. Cleared at each prompt and when the turn ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_seen_at: Option<Timestamp>,
+    /// Local wall-clock time of the most recent hook activity in the current turn (refreshed
+    /// on fresh and mid-turn `UserPromptSubmit`/`PreInvocation` and parent `PostToolUse`,
+    /// cleared on `Stop` and fresh `SessionStart`), so long turns (>15 min) or offline turn
+    /// starts still recognize mid-turn `invoke_subagent` starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_active_at: Option<Timestamp>,
     /// The current turn began held: its prompt's snapshot told the agent. Used to decide a
     /// halt only without `held_since` and `turn_seen_at`. Cleared as `turn_seen_at` is.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -76,6 +82,12 @@ pub struct AgentLocal {
     /// distinguish mid-turn `invoke_subagent` conversations sharing the parent's `T3CODE_THREAD_ID`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub antigravity_session_id: Option<String>,
+    /// When the primary Antigravity session last finished an `invoke_subagent` tool call,
+    /// so a delayed subagent `SessionStart` arriving shortly after `Stop` (when `turn_seen_at`
+    /// is already cleared and `PostToolUse` omitted `tool_response`) is still treated as a
+    /// subagent rather than a primary session takeover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_subagent_launch_at: Option<Timestamp>,
 }
 
 /// An overlap alert the hooks showed: a peer's lease or edit of a path in a repo, as of `at`.
@@ -105,6 +117,7 @@ impl AgentLocal {
     /// For a new prompt, a new session, and the end of a turn.
     pub fn end_turn_hold(&mut self) {
         self.turn_seen_at = None;
+        self.turn_active_at = None;
         self.hold_told = false;
         self.pending_halt = None;
         self.turn_initial_steps = None;

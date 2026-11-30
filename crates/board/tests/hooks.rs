@@ -6372,3 +6372,736 @@ async fn session_whose_start_hook_ran_during_outage_registers_on_next_prompt() {
         Some(SESSION)
     );
 }
+
+#[test]
+fn antigravity_native_subagent_never_clobbers_parent_session_or_state() {
+    let e = env();
+    let parent_thread = "parent-thread-1419";
+    let parent_t3 = format!("t3:{parent_thread}");
+    let parent_state_path = format!("POST /v1/agents/{}/state", enc(&parent_t3));
+    e.stub.on(
+        "POST /v1/agents",
+        agent_fixture(&parent_t3, DEVICE, AgentState::Running),
+    );
+    e.stub.on(
+        &parent_state_path,
+        agent_fixture(&parent_t3, DEVICE, AgentState::Running),
+    );
+    e.stub.on(
+        "GET /v1/snapshot",
+        snapshot_fixture(SnapshotKind::Full, &started(), 900),
+    );
+    e.stub
+        .on("POST /v1/touches", TouchResult { overlaps: vec![] });
+
+    // Fake `t3` returning thread title and link (the exact trigger for `Stop` ->
+    // `thread_renamed` -> `register_again` when a subagent creates an empty session cache).
+    let (t3, _log, answer) = fake_t3(&e.home, false);
+    std::fs::write(
+        &answer,
+        json!({
+            "thread": {
+                "threadId": parent_thread,
+                "title": "Goal B Coordinator",
+                "link": "https://app.example.test/threads/env/parent-1419",
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let t3_env = [
+        ("T3CODE_THREAD_ID", parent_thread),
+        ("T3CODE_CLI_PATH", t3.as_str()),
+    ];
+
+    // 1. Parent runs SessionStart, PreInvocation, PostToolUse (invoke_subagent with prose
+    //    wrapper), and Stop (which clears `turn_seen_at`).
+    let (reply, _) = e.hook_env(
+        "session-start",
+        "antigravity",
+        json!({
+            "conversationId": "parent-conv-a995",
+            "workingDirectory": e.repo,
+            "hookEventName": "SessionStart",
+        }),
+        &t3_env,
+    );
+    assert!(agy_system_message(&reply).contains("<board"));
+    assert_eq!(
+        e.first_registered()["native_ids"]["antigravity_session"],
+        "parent-conv-a995"
+    );
+
+    e.stub.on(
+        "GET /v1/snapshot",
+        snapshot_fixture(SnapshotKind::Delta, "<board>\n! alert-1\n</board>", 905),
+    );
+    let _ = e.hook_env(
+        "user-prompt-submit",
+        "antigravity",
+        json!({
+            "conversationId": "parent-conv-a995",
+            "workingDirectory": e.repo,
+            "initialNumSteps": 2,
+            "lastUserInput": "run diff-review",
+            "hookEventName": "PreInvocation",
+        }),
+        &t3_env,
+    );
+
+    // Parent invokes subagent (prose-wrapped output without pure JSON), then stops its turn.
+    let _ = e.hook_env(
+        "post-tool-use",
+        "antigravity",
+        json!({
+            "conversationId": "parent-conv-a995",
+            "workingDirectory": e.repo,
+            "toolCall": {
+                "id": "call-sub-1",
+                "name": "invoke_subagent",
+                "args": {"TypeName": "research", "Role": "Diff Reviewer"},
+            },
+            "toolResult": "Created At: 2026-11-30T17:24:21+09:00\nCreated the following subagent:\n{\n  \"conversationId\":  \"sub-conv-recorded\"\n}",
+        }),
+        &t3_env,
+    );
+    let _ = e.hook_env(
+        "stop",
+        "antigravity",
+        json!({
+            "conversationId": "parent-conv-a995",
+            "workingDirectory": e.repo,
+            "hookEventName": "Stop",
+        }),
+        &t3_env,
+    );
+
+    // Capture parent's AgentLocal before subagent hooks run.
+    let agent_path = e.home.join("state").join(format!(
+        "{}.json",
+        board::state::file_stem(&parent_t3.parse().unwrap())
+    ));
+    let before_local: Value = serde_json::from_slice(&std::fs::read(&agent_path).unwrap()).unwrap();
+    assert_eq!(before_local["antigravity_session_id"], "parent-conv-a995");
+    assert_eq!(before_local["seq"], 905);
+
+    // 2. An async native subagent (`sub-conv-5999`, NOT recorded in `subagents/`, running
+    //    AFTER parent's `Stop` cleared `turn_seen_at`, and WITHOUT `transcriptPath`) fires
+    //    PreInvocation, PostToolUse (edit + read), Stop, StopFailure, PreCompact, SessionEnd.
+    //    NONE of them may call the server, clobber `native_ids.antigravity_session`, steal
+    //    parent alerts, or mutate parent `AgentLocal`.
+    e.stub.clear();
+    e.stub.on(
+        "GET /v1/snapshot",
+        snapshot_fixture(
+            SnapshotKind::Delta,
+            "<board>\n! parent-only-alert\n</board>",
+            910,
+        ),
+    );
+    for (event_arg, payload) in [
+        (
+            "user-prompt-submit",
+            json!({
+                "conversationId": "sub-conv-5999",
+                "workingDirectory": e.repo,
+                "initialNumSteps": 1,
+                "lastUserInput": "review diff",
+                "hookEventName": "PreInvocation",
+            }),
+        ),
+        (
+            "post-tool-use",
+            json!({
+                "conversationId": "sub-conv-5999",
+                "workingDirectory": e.repo,
+                "toolCall": {
+                    "id": "call-edit-1",
+                    "name": "edit_file",
+                    "args": {"Path": e.repo.join("src/lib.rs")},
+                },
+            }),
+        ),
+        (
+            "stop",
+            json!({
+                "conversationId": "sub-conv-5999",
+                "workingDirectory": e.repo,
+                "hookEventName": "Stop",
+            }),
+        ),
+        (
+            "stop-failure",
+            json!({
+                "conversationId": "sub-conv-5999",
+                "workingDirectory": e.repo,
+                "error": "rate_limit",
+                "error_details": "limit reached; resets at 2026-11-30T20:00:00Z",
+            }),
+        ),
+        (
+            "pre-compact",
+            json!({
+                "conversationId": "sub-conv-5999",
+                "workingDirectory": e.repo,
+            }),
+        ),
+        (
+            "session-end",
+            json!({
+                "conversationId": "sub-conv-5999",
+                "workingDirectory": e.repo,
+            }),
+        ),
+    ] {
+        let (reply, _) = e.hook_env(event_arg, "antigravity", payload, &t3_env);
+        let expected = if event_arg == "stop" {
+            json!({"decision": "allow"})
+        } else {
+            json!({})
+        };
+        assert_eq!(
+            reply,
+            Some(expected),
+            "subagent {event_arg} must return silent default reply"
+        );
+    }
+    assert!(
+        e.stub.requests().is_empty(),
+        "subagent lifecycle hooks must make zero server requests (never clobbering antigravity_session): {:?}",
+        e.stub.requests()
+    );
+    let after_local: Value = serde_json::from_slice(&std::fs::read(&agent_path).unwrap()).unwrap();
+    assert_eq!(
+        after_local, before_local,
+        "subagent hooks must not mutate parent AgentLocal"
+    );
+
+    // 3. Even when `state/<agent>.json` is absent (e.g. parent's SessionStart timed out),
+    //    Antigravity subagent transcripts (step 0 `SYSTEM_MESSAGE` with `[Message] ... sender=`)
+    //    are detected via `transcriptPath` OR `$ANTIGRAVITY_APP_DATA_DIR/brain/<conv>/...`.
+    std::fs::remove_file(&agent_path).unwrap();
+    let app_data = e._dir.path().join("agy-app-data");
+    let sub_transcript_dir = app_data
+        .join("brain")
+        .join("sub-conv-transcript")
+        .join(".system_generated")
+        .join("logs");
+    std::fs::create_dir_all(&sub_transcript_dir).unwrap();
+    let sub_transcript = sub_transcript_dir.join("transcript.jsonl");
+    std::fs::write(
+        &sub_transcript,
+        format!(
+            "{}\n{}\n",
+            json!({
+                "step_index": 0,
+                "source": "SYSTEM_SDK",
+                "type": "SYSTEM_MESSAGE",
+                "content": "injected hook message"
+            }),
+            json!({
+                "step_index": 1,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "content": "The following is a <SYSTEM_MESSAGE>\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-30T08:24:23Z sender=parent-conv-a995 priority=MESSAGE_PRIORITY_NORMAL content=review"
+            }),
+        ),
+    )
+    .unwrap();
+
+    // 3a. Via explicit `transcriptPath` (even on Stop with fake t3).
+    let (reply, _) = e.hook_env(
+        "stop",
+        "antigravity",
+        json!({
+            "conversationId": "sub-conv-transcript",
+            "transcriptPath": sub_transcript,
+            "workingDirectory": e.repo,
+        }),
+        &t3_env,
+    );
+    assert_eq!(reply, Some(json!({"decision": "allow"})));
+    assert!(
+        e.stub.requests().is_empty(),
+        "subagent detected via transcriptPath must make zero server requests: {:?}",
+        e.stub.requests()
+    );
+
+    // 3b. Via `$ANTIGRAVITY_APP_DATA_DIR` fallback when `transcriptPath` is absent from payload.
+    let app_data_str = app_data.to_string_lossy().into_owned();
+    let t3_and_appdata = [
+        ("T3CODE_THREAD_ID", parent_thread),
+        ("T3CODE_CLI_PATH", t3.as_str()),
+        ("ANTIGRAVITY_APP_DATA_DIR", app_data_str.as_str()),
+    ];
+    let (reply, _) = e.hook_env(
+        "user-prompt-submit",
+        "antigravity",
+        json!({
+            "conversationId": "sub-conv-transcript",
+            "workingDirectory": e.repo,
+            "hookEventName": "PreInvocation",
+        }),
+        &t3_and_appdata,
+    );
+    assert_eq!(reply, Some(json!({})));
+    assert!(
+        e.stub.requests().is_empty(),
+        "subagent detected via ANTIGRAVITY_APP_DATA_DIR transcript must make zero server requests: {:?}",
+        e.stub.requests()
+    );
+}
+
+#[test]
+fn antigravity_restarted_primary_session_updates_session_id_and_post_stop_launch_blocks_subagent() {
+    let e = env();
+    let parent_thread = "parent-thread-restart";
+    let parent_t3 = format!("t3:{parent_thread}");
+    let parent_state_path = format!("POST /v1/agents/{}/state", enc(&parent_t3));
+    e.stub.on(
+        "POST /v1/agents",
+        agent_fixture(&parent_t3, DEVICE, AgentState::Running),
+    );
+    e.stub.on(
+        &parent_state_path,
+        agent_fixture(&parent_t3, DEVICE, AgentState::Running),
+    );
+    e.stub.on(
+        "GET /v1/snapshot",
+        snapshot_fixture(SnapshotKind::Full, &started(), 920),
+    );
+    let t3_env = [("T3CODE_THREAD_ID", parent_thread)];
+
+    // 1. Primary session 1 starts and enters an active turn (simulating a mid-turn crash).
+    let _ = e.hook_env(
+        "session-start",
+        "antigravity",
+        json!({
+            "conversationId": "primary-conv-1",
+            "workingDirectory": e.repo,
+            "hookEventName": "SessionStart",
+        }),
+        &t3_env,
+    );
+    e.stub.on(
+        "GET /v1/snapshot",
+        snapshot_fixture(SnapshotKind::Delta, "", 920),
+    );
+    let _ = e.hook_env(
+        "user-prompt-submit",
+        "antigravity",
+        json!({
+            "conversationId": "primary-conv-1",
+            "workingDirectory": e.repo,
+            "initialNumSteps": 1,
+            "hookEventName": "PreInvocation",
+        }),
+        &t3_env,
+    );
+
+    // 2. Primary session 1 crashes mid-turn, and T3 immediately starts primary session 2
+    //    whose transcript begins with `USER_INPUT` (`USER_EXPLICIT`): must be accepted as the
+    //    new primary session even within the 15-minute heuristic window!
+    let primary2_transcript = e._dir.path().join("primary2-transcript.jsonl");
+    std::fs::write(
+        &primary2_transcript,
+        format!(
+            "{}\n",
+            json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "content": "<USER_REQUEST>resume work</USER_REQUEST>"
+            })
+        ),
+    )
+    .unwrap();
+    e.stub.clear();
+    e.stub.on(
+        "GET /v1/snapshot",
+        snapshot_fixture(SnapshotKind::Full, &started(), 921),
+    );
+    let (reply, _) = e.hook_env(
+        "session-start",
+        "antigravity",
+        json!({
+            "conversationId": "primary-conv-2",
+            "transcriptPath": primary2_transcript,
+            "workingDirectory": e.repo,
+            "hookEventName": "SessionStart",
+        }),
+        &t3_env,
+    );
+    assert!(
+        agy_system_message(&reply).contains("<board"),
+        "restarted primary session with USER_INPUT transcript must receive SessionStart snapshot"
+    );
+    assert_eq!(
+        e.first_registered()["native_ids"]["antigravity_session"],
+        "primary-conv-2"
+    );
+
+    // 3. Primary session 2 calls `invoke_subagent` (with empty toolResult) and immediately
+    //    ends its turn (`Stop`, clearing `turn_seen_at`). A delayed subagent `SessionStart`
+    //    arriving right after without a transcript is still caught by `last_subagent_launch_at`.
+    let _ = e.hook_env(
+        "post-tool-use",
+        "antigravity",
+        json!({
+            "conversationId": "primary-conv-2",
+            "workingDirectory": e.repo,
+            "toolCall": {
+                "id": "call-sub-2",
+                "name": "invoke_subagent",
+                "args": {"TypeName": "research"},
+            },
+        }),
+        &t3_env,
+    );
+    let _ = e.hook_env(
+        "stop",
+        "antigravity",
+        json!({
+            "conversationId": "primary-conv-2",
+            "workingDirectory": e.repo,
+            "hookEventName": "Stop",
+        }),
+        &t3_env,
+    );
+
+    e.stub.clear();
+    let (reply, _) = e.hook_env(
+        "session-start",
+        "antigravity",
+        json!({
+            "conversationId": "sub-conv-after-stop",
+            "workingDirectory": e.repo,
+            "hookEventName": "SessionStart",
+        }),
+        &t3_env,
+    );
+    assert_eq!(reply, Some(json!({})));
+    assert!(
+        e.stub.requests().is_empty(),
+        "subagent SessionStart right after invoke_subagent + Stop must not overwrite primary session: {:?}",
+        e.stub.requests()
+    );
+}
+
+#[test]
+fn claude_subagent_recovery_registration_does_not_overwrite_parent_title_or_session() {
+    let e = env();
+    e.stub.on(
+        "POST /v1/agents",
+        agent_fixture(CLAUDE_AGENT, DEVICE, AgentState::Running),
+    );
+    e.agent_ok();
+    e.stub
+        .on("POST /v1/touches", TouchResult { overlaps: vec![] });
+    e.stub.on(
+        "GET /v1/snapshot",
+        snapshot_fixture(SnapshotKind::Alerts, "", 50),
+    );
+    e.stub.once_error(
+        "POST /v1/touches",
+        404,
+        "not_found",
+        &format!("agent {CLAUDE_AGENT} is not registered"),
+    );
+
+    // Subagent whose `agent_id` collides with `session_id` and carries its own `title`:
+    // recovery registration must not send that subagent id as `claude_session` or overwrite
+    // the parent's title.
+    let edit = e.with(
+        "PostToolUse",
+        json!({
+            "agent_id": SESSION,
+            "title": "Subagent transient title",
+            "tool_name": "Edit",
+            "tool_input": {"file_path": e.repo.join("src/lib.rs")},
+            "tool_use_id": "toolu_sub_01",
+        }),
+    );
+    e.hook("post-tool-use", "claude", edit);
+    let reg = e.first_registered();
+    assert!(
+        reg["native_ids"].get("claude_session").is_none(),
+        "subagent recovery registration must not overwrite claude_session with its own subagent id: {reg}"
+    );
+    assert!(
+        reg["title"].is_null(),
+        "subagent recovery registration must not overwrite parent title: {reg}"
+    );
+}
+
+#[test]
+fn antigravity_primary_takeover_on_pre_invocation_clears_stale_turn_state_and_updates_session() {
+    let e = env();
+    let parent_thread = "parent-thread-takeover";
+    let parent_t3 = format!("t3:{parent_thread}");
+    let parent_state_path = format!("POST /v1/agents/{}/state", enc(&parent_t3));
+    e.stub.on(
+        "POST /v1/agents",
+        agent_fixture(&parent_t3, DEVICE, AgentState::Running),
+    );
+    e.stub.on(
+        &parent_state_path,
+        agent_fixture(&parent_t3, DEVICE, AgentState::Running),
+    );
+    e.stub.on(
+        "GET /v1/snapshot",
+        snapshot_fixture(SnapshotKind::Full, &started(), 940),
+    );
+    let t3_env = [("T3CODE_THREAD_ID", parent_thread)];
+
+    // 1. Primary conv-1 starts a turn at initialNumSteps=1 and crashes with a stale pending_halt.
+    let _ = e.hook_env(
+        "session-start",
+        "antigravity",
+        json!({
+            "conversationId": "conv-crashed-1",
+            "workingDirectory": e.repo,
+            "hookEventName": "SessionStart",
+        }),
+        &t3_env,
+    );
+    e.stub.on(
+        "GET /v1/snapshot",
+        snapshot_fixture(SnapshotKind::Delta, "", 940),
+    );
+    let _ = e.hook_env(
+        "user-prompt-submit",
+        "antigravity",
+        json!({
+            "conversationId": "conv-crashed-1",
+            "workingDirectory": e.repo,
+            "initialNumSteps": 1,
+            "hookEventName": "PreInvocation",
+        }),
+        &t3_env,
+    );
+    let agent_path = e.home.join("state").join(format!(
+        "{}.json",
+        board::state::file_stem(&parent_t3.parse().unwrap())
+    ));
+    let mut local: Value = serde_json::from_slice(&std::fs::read(&agent_path).unwrap()).unwrap();
+    local["pending_halt"] = json!("board: factory paused");
+    local["pending_context"] = json!(["stale overlap from conv-1"]);
+    std::fs::write(&agent_path, serde_json::to_vec(&local).unwrap()).unwrap();
+
+    // 2. Restarted primary conv-2 fires SessionStart before its transcript exists (suppressed
+    //    by recent_turn), then fires PreInvocation with matching initialNumSteps=1 and a
+    //    USER_INPUT transcript.
+    e.stub.clear();
+    let (reply, _) = e.hook_env(
+        "session-start",
+        "antigravity",
+        json!({
+            "conversationId": "conv-restarted-2",
+            "workingDirectory": e.repo,
+            "hookEventName": "SessionStart",
+        }),
+        &t3_env,
+    );
+    assert_eq!(reply, Some(json!({})));
+    assert!(e.stub.requests().is_empty());
+
+    let primary2_transcript = e._dir.path().join("conv2-transcript.jsonl");
+    std::fs::write(
+        &primary2_transcript,
+        format!(
+            "{}\n",
+            json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "content": "<USER_REQUEST>fresh turn after restart</USER_REQUEST>"
+            })
+        ),
+    )
+    .unwrap();
+    e.stub.on(
+        "GET /v1/snapshot",
+        snapshot_fixture(SnapshotKind::Delta, "<board>\n! fresh-alert\n</board>", 945),
+    );
+    let (reply, _) = e.hook_env(
+        "user-prompt-submit",
+        "antigravity",
+        json!({
+            "conversationId": "conv-restarted-2",
+            "transcriptPath": primary2_transcript,
+            "workingDirectory": e.repo,
+            "initialNumSteps": 1,
+            "hookEventName": "PreInvocation",
+        }),
+        &t3_env,
+    );
+    assert!(
+        reply
+            .as_ref()
+            .and_then(|v| v.get("terminationBehavior"))
+            .is_none(),
+        "restarted primary session must not be halted by crashed session's stale pending_halt: {reply:?}"
+    );
+    let msg = agy_system_message(&reply);
+    assert!(msg.contains("! fresh-alert"), "{msg}");
+    assert!(
+        !msg.contains("stale overlap from conv-1"),
+        "stale pending_context must be cleared on primary takeover: {msg}"
+    );
+    assert_eq!(
+        e.first_registered()["native_ids"]["antigravity_session"],
+        "conv-restarted-2",
+        "primary takeover on PreInvocation must update server native_ids.antigravity_session"
+    );
+
+    // 3. Subsequent hooks of conv-restarted-2 without transcriptPath now run as primary.
+    let updated: Value = serde_json::from_slice(&std::fs::read(&agent_path).unwrap()).unwrap();
+    assert_eq!(updated["antigravity_session_id"], "conv-restarted-2");
+    e.stub.clear();
+    let _ = e.hook_env(
+        "stop",
+        "antigravity",
+        json!({
+            "conversationId": "conv-restarted-2",
+            "workingDirectory": e.repo,
+            "hookEventName": "Stop",
+        }),
+        &t3_env,
+    );
+    assert_eq!(
+        e.stub.requests_to(&parent_state_path).len(),
+        1,
+        "Stop for taken-over primary conv-restarted-2 must reach server"
+    );
+}
+
+#[test]
+fn antigravity_long_turn_mid_turn_activity_and_pre_tool_use_catch_fast_subagent_start() {
+    let e = env();
+    let parent_thread = "parent-thread-longturn";
+    let parent_t3 = format!("t3:{parent_thread}");
+    let parent_state_path = format!("POST /v1/agents/{}/state", enc(&parent_t3));
+    e.stub.on(
+        "POST /v1/agents",
+        agent_fixture(&parent_t3, DEVICE, AgentState::Running),
+    );
+    e.stub.on(
+        &parent_state_path,
+        agent_fixture(&parent_t3, DEVICE, AgentState::Running),
+    );
+    e.stub.on(
+        "GET /v1/snapshot",
+        snapshot_fixture(SnapshotKind::Full, &started(), 950),
+    );
+    let t3_env = [("T3CODE_THREAD_ID", parent_thread)];
+
+    let _ = e.hook_env(
+        "session-start",
+        "antigravity",
+        json!({
+            "conversationId": "conv-long-parent",
+            "workingDirectory": e.repo,
+            "hookEventName": "SessionStart",
+        }),
+        &t3_env,
+    );
+    e.stub.on(
+        "GET /v1/snapshot",
+        snapshot_fixture(SnapshotKind::Delta, "", 950),
+    );
+    let _ = e.hook_env(
+        "user-prompt-submit",
+        "antigravity",
+        json!({
+            "conversationId": "conv-long-parent",
+            "workingDirectory": e.repo,
+            "initialNumSteps": 2,
+            "hookEventName": "PreInvocation",
+        }),
+        &t3_env,
+    );
+
+    // Age `turn_seen_at` and `turn_active_at` past the 15-minute window to simulate a 25-minute
+    // turn, then fire a mid-turn PreInvocation (as Antigravity does before calling invoke_subagent).
+    let agent_path = e.home.join("state").join(format!(
+        "{}.json",
+        board::state::file_stem(&parent_t3.parse().unwrap())
+    ));
+    let old_ts = (chrono::Utc::now() - chrono::TimeDelta::minutes(25)).to_rfc3339();
+    let mut local: Value = serde_json::from_slice(&std::fs::read(&agent_path).unwrap()).unwrap();
+    local["turn_seen_at"] = json!(old_ts);
+    local["turn_active_at"] = json!(old_ts);
+    std::fs::write(&agent_path, serde_json::to_vec(&local).unwrap()).unwrap();
+
+    let _ = e.hook_env(
+        "user-prompt-submit",
+        "antigravity",
+        json!({
+            "conversationId": "conv-long-parent",
+            "workingDirectory": e.repo,
+            "initialNumSteps": 2,
+            "invocationNum": 9,
+            "hookEventName": "PreInvocation",
+        }),
+        &t3_env,
+    );
+
+    // Fast subagent SessionStart before invoke_subagent's PostToolUse finishes (no transcript yet).
+    e.stub.clear();
+    let (reply, _) = e.hook_env(
+        "session-start",
+        "antigravity",
+        json!({
+            "conversationId": "sub-conv-longturn",
+            "workingDirectory": e.repo,
+            "hookEventName": "SessionStart",
+        }),
+        &t3_env,
+    );
+    assert_eq!(reply, Some(json!({})));
+    assert!(
+        e.stub.requests().is_empty(),
+        "refreshed turn_active_at on mid-turn PreInvocation must catch subagent SessionStart on >15m turns"
+    );
+
+    // Also verify PreToolUse on `invoke_subagent` records `last_subagent_launch_at` even when
+    // turn timestamps are cleared/expired, catching a subagent SessionStart before PostToolUse.
+    let mut local: Value = serde_json::from_slice(&std::fs::read(&agent_path).unwrap()).unwrap();
+    local["turn_seen_at"] = Value::Null;
+    local["turn_active_at"] = Value::Null;
+    std::fs::write(&agent_path, serde_json::to_vec(&local).unwrap()).unwrap();
+
+    let (reply, _) = e.hook_env(
+        "pre-tool-use",
+        "antigravity",
+        json!({
+            "conversationId": "conv-long-parent",
+            "workingDirectory": e.repo,
+            "toolCall": {
+                "id": "call-pre-sub-1",
+                "name": "invoke_subagent",
+                "args": {"TypeName": "research"},
+            },
+        }),
+        &t3_env,
+    );
+    assert_eq!(reply, Some(json!({"decision": "allow"})));
+
+    e.stub.clear();
+    let (reply, _) = e.hook_env(
+        "session-start",
+        "antigravity",
+        json!({
+            "conversationId": "sub-conv-pre-tool",
+            "workingDirectory": e.repo,
+            "hookEventName": "SessionStart",
+        }),
+        &t3_env,
+    );
+    assert_eq!(reply, Some(json!({})));
+    assert!(
+        e.stub.requests().is_empty(),
+        "PreToolUse(invoke_subagent) must record last_subagent_launch_at before subagent SessionStart"
+    );
+}
