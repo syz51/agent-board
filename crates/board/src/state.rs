@@ -88,6 +88,19 @@ pub struct AgentLocal {
     /// subagent rather than a primary session takeover.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_subagent_launch_at: Option<Timestamp>,
+    /// Pause-comparison anchor preserved across `Stop` (`turn_seen_at` / `hold_told`) so a
+    /// background command's `PostToolUse` heartbeat arriving after Antigravity's pre-wait
+    /// `Stop` still knows when this turn began and whether it was already told of a hold.
+    /// Cleared on every new prompt and `SessionStart` ([`AgentLocal::end_turn_hold`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_seen_at: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub last_turn_hold_told: bool,
+    /// Cached positive result of checking T3 Code's `statev2.sqlite` for whether this
+    /// thread (or its root thread) belongs to a T3 scheduled task, which is exempt from
+    /// board pause and usage-reserve holds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scheduled_thread: bool,
 }
 
 /// An overlap alert the hooks showed: a peer's lease or edit of a path in a repo, as of `at`.
@@ -113,9 +126,28 @@ const PENDING_CONTEXT_MAX: usize = 20;
 
 impl AgentLocal {
     /// Forgets what the current turn knew of the hold: its prompt's time, whether the
-    /// prompt showed the hold, and any pending Antigravity halt or turn step marker.
-    /// For a new prompt, a new session, and the end of a turn.
+    /// prompt showed the hold, any post-`Stop` background anchor, and any pending
+    /// Antigravity halt or turn step marker. For a new prompt, a new session, or a halted
+    /// notification.
     pub fn end_turn_hold(&mut self) {
+        self.turn_seen_at = None;
+        self.turn_active_at = None;
+        self.hold_told = false;
+        self.last_turn_seen_at = None;
+        self.last_turn_hold_told = false;
+        self.pending_halt = None;
+        self.turn_initial_steps = None;
+    }
+
+    /// Ends the active turn at `Stop`, clearing `turn_seen_at`, `hold_told`, `pending_halt`,
+    /// and `turn_initial_steps` so the next prompt starts clean, while preserving the turn's
+    /// pause-comparison anchor for background tool `PostToolUse` heartbeats that arrive
+    /// after Antigravity's pre-wait `Stop` hook.
+    pub fn stop_turn_hold(&mut self) {
+        if self.turn_seen_at.is_some() || self.hold_told {
+            self.last_turn_seen_at = self.turn_seen_at;
+            self.last_turn_hold_told = self.hold_told;
+        }
         self.turn_seen_at = None;
         self.turn_active_at = None;
         self.hold_told = false;
@@ -156,9 +188,11 @@ impl AgentLocal {
         if !self.held {
             return false;
         }
-        match (self.held_since, self.turn_seen_at) {
+        let seen = self.turn_seen_at.or(self.last_turn_seen_at);
+        let told = self.hold_told || self.last_turn_hold_told;
+        match (self.held_since, seen) {
             (Some(paused), Some(turn)) => paused > turn,
-            _ => !self.hold_told,
+            _ => !told,
         }
     }
 
