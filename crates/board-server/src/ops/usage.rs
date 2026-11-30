@@ -500,20 +500,12 @@ pub(crate) fn set_bucket_reserve(
             (Some(_), None) => true,
         };
     if (lowers_now || extends_below_baseline) && !by_user {
-        let is_legacy = provider == LEGACY_USAGE_PROVIDER && account == LEGACY_USAGE_ACCOUNT;
-        let next = if is_legacy {
+        let next = format!(
             "a lower reserve lets agents spend more of the user's weekly usage; ask the user \
              (ask_user) to change it, or when the user already approved this change in their own \
-             words, run `board approved usage --reserve <n|off> --said \"<their words>\"`"
-                .to_owned()
-        } else {
-            format!(
-                "a lower reserve lets agents spend more of the user's weekly usage; ask the user \
-                 (ask_user) to change it, or when the user already approved this change in their \
-                 own words, run `board approved usage --provider {provider} --account {account} \
-                 --reserve <n|off> --said \"<their words>\"`"
-            )
-        };
+             words, run `board approved usage --provider {provider} --account {account} \
+             --reserve <n|off> --said \"<their words>\"`"
+        );
         return Err(forbidden(
             "only the user may lower the usage reserve or turn it off",
             next,

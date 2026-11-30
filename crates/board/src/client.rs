@@ -74,6 +74,21 @@ pub fn is_endpoint_unsupported(err: &anyhow::Error) -> bool {
     })
 }
 
+/// Like [`is_endpoint_unsupported`], but only matches a missing route (`no such endpoint`,
+/// `405 Method Not Allowed`, or plain `404`/`405`), never a handler-level `404 not_found`
+/// such as an unregistered agent.
+pub fn is_route_unsupported(err: &anyhow::Error) -> bool {
+    if let Some(server) = err.chain().find_map(|c| c.downcast_ref::<ServerError>()) {
+        return server.status == StatusCode::METHOD_NOT_ALLOWED
+            || (server.status == StatusCode::NOT_FOUND
+                && server.error.message == "no such endpoint");
+    }
+    err.chain().any(|cause| {
+        let msg = cause.to_string();
+        msg.starts_with("server answered 404") || msg.starts_with("server answered 405")
+    })
+}
+
 /// A build of the board: its release version, commit and order stamp.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Build {

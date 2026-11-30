@@ -2023,7 +2023,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
         })) => {
             // The user's login, not the session's device token; the agent is recorded.
             let ctx = Ctx::load_user_login(agent()?)?;
-            let bucket = ops::active_quota_bucket(&home, &ctx);
+            let bucket = ops::active_quota_bucket(&home, &ctx)?;
             let until = ops::resolve_until_for_bucket(
                 &ctx,
                 &bucket,
@@ -2052,7 +2052,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             // The user's login, not the session's device token; the agent is recorded.
             let ctx = Ctx::load_user_login(agent()?)?;
             let bucket = ops::resolve_usage_bucket(
-                ops::active_quota_bucket(&home, &ctx),
+                ops::active_quota_bucket(&home, &ctx)?,
                 provider,
                 account,
             )?;

@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 
 use crate::client::{
     Client, ErrorsQuery, SnapshotQuery, TaskQuery, error_code, is_endpoint_unsupported,
+    is_route_unsupported,
 };
 use crate::config::{Config, Home, load_stored_token, load_token};
 use crate::identity::RepoInfo;
@@ -1825,14 +1826,14 @@ pub async fn usage(
 
 /// Resolves the active quota bucket for `board approved` commands: prefers the device's
 /// `$BOARD_HOME` config when it explicitly selects a provider/runner (matching `board usage`),
-/// falling back to the user-login config's `quota_bucket()`.
-pub fn active_quota_bucket(device_home: &Home, user_ctx: &Ctx) -> QuotaBucketRef {
-    if let Ok(device_config) = Config::load(device_home)
-        && device_config.has_explicit_quota_bucket()
-    {
-        return device_config.quota_bucket();
+/// falling back to the user-login config's `quota_bucket()`. Propagates errors from reading
+/// or parsing `$BOARD_HOME/config.toml` (a missing file loads as empty defaults).
+pub fn active_quota_bucket(device_home: &Home, user_ctx: &Ctx) -> Result<QuotaBucketRef> {
+    let device_config = Config::load(device_home)?;
+    if device_config.has_explicit_quota_bucket() {
+        return Ok(device_config.quota_bucket());
     }
-    user_ctx.config.quota_bucket()
+    Ok(user_ctx.config.quota_bucket())
 }
 
 /// Applies optional `--provider` / `--account` overrides on top of a default bucket and
@@ -1909,7 +1910,7 @@ pub async fn usage_approved(
                 let msg = format_msg(res.reserve, res.reserve_until, res.reserve_prev);
                 Ok(Output::new(msg, &res))
             }
-            Err(err) if is_endpoint_unsupported(&err) => {
+            Err(err) if is_route_unsupported(&err) => {
                 bail!(
                     "the server does not support approved usage reserve changes for bucket {}/{} \
                      (POST /v1/usage/{}/{}/approved returned 404/405); upgrade the server \

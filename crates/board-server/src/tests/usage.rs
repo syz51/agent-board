@@ -993,7 +993,10 @@ async fn approved_usage_reserve_applies_lowering_records_words_and_expires_on_sw
         .await;
     assert_eq!((code, err.as_str()), (403, "forbidden"), "{v}");
     assert!(
-        v["next"].as_str().unwrap().contains("board approved usage"),
+        v["next"]
+            .as_str()
+            .unwrap()
+            .contains("board approved usage --provider anthropic --account default"),
         "{v}"
     );
 

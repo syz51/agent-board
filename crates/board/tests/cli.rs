@@ -4217,6 +4217,156 @@ fn approved_usage_targets_active_quota_bucket_and_supports_overrides() {
         legacy_count_before,
         "404 on non-legacy bucket approved endpoint must never silently fall back to legacy"
     );
+
+    // 6. A handler-level 404 not_found (e.g. unregistered agent) from the bucket approved
+    //    endpoint is NOT misreported as an unsupported endpoint.
+    e.stub.on_error(
+        "POST /v1/usage/antigravity/default/approved",
+        404,
+        "not_found",
+        "no agent t3:thread-1",
+        "register the agent first",
+    );
+    let out = board(
+        &e.home,
+        &e.cwd,
+        &[
+            ("T3CODE_THREAD_ID", "thread-1"),
+            ("BOARD_USER_HOME", home.to_str().unwrap()),
+        ],
+        &[
+            "approved",
+            "usage",
+            "--reserve",
+            "off",
+            "--said",
+            "agent unregistered check",
+        ],
+        "",
+    );
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("no agent t3:thread-1") && !err.contains("does not support"),
+        "handler-level 404 must surface the server error, not endpoint-unsupported: {err}"
+    );
+
+    // 7. `--until-reset` on a non-legacy bucket never borrows legacy `GET /v1/usage`'s reset
+    //    time when the targeted bucket has no reading (both when `/v1/usage/buckets` lists
+    //    other buckets and when `/v1/usage/buckets` is unsupported).
+    e.stub.on(
+        "GET /v1/usage",
+        json!({
+            "seven_day": { "percent": 50.0, "resets_at": now + chrono::Duration::hours(24) },
+            "read_at": now,
+            "device": DEVICE,
+        }),
+    );
+    let out = board(
+        &e.home,
+        &e.cwd,
+        &[
+            ("T3CODE_THREAD_ID", "thread-1"),
+            ("BOARD_USER_HOME", home.to_str().unwrap()),
+        ],
+        &[
+            "approved",
+            "usage",
+            "--provider",
+            "openai",
+            "--account",
+            "absent",
+            "--reserve",
+            "off",
+            "--until-reset",
+            "--said",
+            "strict bucket reset check",
+        ],
+        "",
+    );
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("no usage reading with a future reset time for openai/absent"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(
+        e.stub
+            .requests_to("POST /v1/usage/openai/absent/approved")
+            .is_empty(),
+        "must not write when --until-reset fails on a non-legacy bucket"
+    );
+
+    // Also when `/v1/usage/buckets` itself returns 404 (older server), strict non-legacy
+    // `--until-reset` refuses to borrow legacy `GET /v1/usage`.
+    e.stub.on_error(
+        "GET /v1/usage/buckets",
+        404,
+        "not_found",
+        "no such endpoint",
+        "check docs/API.md",
+    );
+    let out = board(
+        &e.home,
+        &e.cwd,
+        &[
+            ("T3CODE_THREAD_ID", "thread-1"),
+            ("BOARD_USER_HOME", home.to_str().unwrap()),
+        ],
+        &[
+            "approved",
+            "usage",
+            "--provider",
+            "openai",
+            "--account",
+            "absent",
+            "--reserve",
+            "off",
+            "--until-reset",
+            "--said",
+            "strict bucket old server check",
+        ],
+        "",
+    );
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("no usage reading with a future reset time for openai/absent"),
+        "{}",
+        stderr(&out)
+    );
+
+    // 8. A corrupted `$BOARD_HOME/config.toml` fails loudly rather than silently falling back
+    //    to `user_home` (`anthropic/default`) and mutating the wrong bucket.
+    let legacy_count_before = e.stub.requests_to("POST /v1/usage/approved").len();
+    std::fs::write(e.home.join("config.toml"), "not valid toml = [[[").unwrap();
+    let out = board(
+        &e.home,
+        &e.cwd,
+        &[
+            ("T3CODE_THREAD_ID", "thread-1"),
+            ("BOARD_USER_HOME", home.to_str().unwrap()),
+        ],
+        &[
+            "approved",
+            "usage",
+            "--reserve",
+            "off",
+            "--said",
+            "corrupted config check",
+        ],
+        "",
+    );
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("config.toml"),
+        "expected config parse error: {}",
+        stderr(&out)
+    );
+    assert_eq!(
+        e.stub.requests_to("POST /v1/usage/approved").len(),
+        legacy_count_before,
+        "corrupted device config must not fall back to legacy POST /v1/usage/approved"
+    );
 }
 
 #[test]
