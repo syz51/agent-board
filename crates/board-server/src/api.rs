@@ -116,6 +116,10 @@ pub(crate) fn router(state: AppState) -> Router {
             "/usage/{provider}/{account}/reserve",
             put(put_usage_bucket_reserve),
         )
+        .route(
+            "/usage/{provider}/{account}/approved",
+            post(approved_usage_bucket_reserve),
+        )
         .route("/devices", get(list_device_entries))
         .route("/devices/{name}/heartbeat", put(device_heartbeat))
         .route("/devices/{name}/rpc", post(call_device_rpc))
@@ -831,6 +835,52 @@ async fn put_usage_bucket_reserve(
         state
             .write(move |cx| {
                 usage::set_bucket_reserve(cx, &actor, &provider, &account, req, by_user, None)
+            })
+            .await?,
+    ))
+}
+
+/// `POST /v1/usage/{provider}/{account}/approved`: applies a usage reserve change for one
+/// `(provider, account)` bucket that the user approved in their own words
+/// (`board approved usage --reserve ... --said ...`). Takes the user's login and a
+/// registered agent; the event records the agent, the device and the quoted words.
+async fn approved_usage_bucket_reserve(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path((provider, account)): Path<(String, String)>,
+    Body(req): Body<ApprovedUsageReserve>,
+) -> Result<Json<UsageBucket>> {
+    if !caller.is_user() {
+        return Err(forbidden(
+            "only the user's login may apply an approved usage reserve change",
+            "run `board approved usage --reserve <n|off> --said \"<their words>\"` (with \
+             --provider/--account for a specific bucket) where the user home holds a login \
+             with a token created with --user, or ask the user (ask_user)",
+        ));
+    }
+    let provider = usage::validate_bucket_key("provider", &provider)?;
+    let account = usage::validate_bucket_key("account", &account)?;
+    let validated = usage::validate_approved_reserve(&req)?;
+    // The event must name who used the user's login: a registered agent, never nobody.
+    let agent = caller.agent()?.clone();
+    let device = caller.device().cloned();
+    Ok(Json(
+        state
+            .write(move |cx| {
+                get_agent(cx, &agent)?;
+                let approval = usage::ReserveApproval {
+                    said: &req.said,
+                    device: device.as_ref(),
+                };
+                usage::set_bucket_reserve(
+                    cx,
+                    agent.as_str(),
+                    &provider,
+                    &account,
+                    validated,
+                    true,
+                    Some(approval),
+                )
             })
             .await?,
     ))

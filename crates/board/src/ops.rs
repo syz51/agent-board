@@ -10,11 +10,12 @@ use board_proto::{
     ApprovedAskAnswer, ApprovedBoardChange, ApprovedTaskTake, ApprovedUsageReserve, AskKind, Board,
     BoardChange, BoardKind, BoardSlug, BoardStatus, CancelRunRequest, CreateAsk, CreateBoard,
     CreateFeedback, CreateLeases, CreateTask, DeviceEntry, DeviceName, DoneTask, ErrorCode,
-    EvidenceKind, Lease, NewEvidence, NoteKind, Priority, PutHandoff, RUN_CANCEL_REASON_CHARS_MAX,
-    RUN_STEER_MESSAGE_CHARS_MAX, RegisterAgent, ReplayComparison, ResolveFeedback, RunEventKind,
-    RunEventRecord, RunFilter, RunId, RunState, Runtime, SchedulerStats, SnapshotFormat,
-    SnapshotKind, SteerRunRequest, TASKS_LIMIT_DEFAULT, TASKS_LIMIT_MAX, Task, TaskDetail, TaskId,
-    TaskOrigin, TaskSize, TaskStatus, Timestamp, UpdateBoard, UpdateTask, UsageReserve,
+    EvidenceKind, Lease, NewEvidence, NoteKind, Priority, PutHandoff, QuotaBucketRef,
+    RUN_CANCEL_REASON_CHARS_MAX, RUN_STEER_MESSAGE_CHARS_MAX, RegisterAgent, ReplayComparison,
+    ResolveFeedback, RunEventKind, RunEventRecord, RunFilter, RunId, RunState, Runtime,
+    SchedulerStats, SnapshotFormat, SnapshotKind, SteerRunRequest, TASKS_LIMIT_DEFAULT,
+    TASKS_LIMIT_MAX, Task, TaskDetail, TaskId, TaskOrigin, TaskSize, TaskStatus, Timestamp,
+    UpdateBoard, UpdateTask, UsageReserve, check_usage_bucket_key,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -1822,10 +1823,44 @@ pub async fn usage(
     ))
 }
 
+/// Resolves the active quota bucket for `board approved` commands: prefers the device's
+/// `$BOARD_HOME` config when it explicitly selects a provider/runner (matching `board usage`),
+/// falling back to the user-login config's `quota_bucket()`.
+pub fn active_quota_bucket(device_home: &Home, user_ctx: &Ctx) -> QuotaBucketRef {
+    if let Ok(device_config) = Config::load(device_home)
+        && device_config.has_explicit_quota_bucket()
+    {
+        return device_config.quota_bucket();
+    }
+    user_ctx.config.quota_bucket()
+}
+
+/// Applies optional `--provider` / `--account` overrides on top of a default bucket and
+/// validates both segments before building a bucket API path.
+pub fn resolve_usage_bucket(
+    base: QuotaBucketRef,
+    provider: Option<String>,
+    account: Option<String>,
+) -> Result<QuotaBucketRef> {
+    let provider = provider.unwrap_or(base.provider);
+    let account = account.unwrap_or(base.account);
+    for (field, value) in [("provider", &provider), ("account", &account)] {
+        if let Err(reason) = check_usage_bucket_key(value) {
+            bail!(
+                "invalid --{field} {value:?}: {reason}; use 1-{} characters of a-z, 0-9, ., _, - \
+                 starting with a-z or 0-9",
+                board_proto::USAGE_BUCKET_KEY_MAX,
+            );
+        }
+    }
+    Ok(QuotaBucketRef { provider, account })
+}
+
 /// Applies a usage reserve change the user approved in their own words (`board approved
 /// usage`), with the user's login; `ctx` comes from [`Ctx::load_user_login`].
 pub async fn usage_approved(
     ctx: &Ctx,
+    bucket: &QuotaBucketRef,
     reserve: Option<f64>,
     until: Option<Timestamp>,
     said: String,
@@ -1837,28 +1872,57 @@ pub async fn usage_approved(
         reserve,
         until,
     };
-    let res = ctx.client.approved_usage_reserve(&body).await?;
-    let mut desc = match res.reserve {
-        Some(n) => format!("{n:.1}%"),
-        None => "off".to_owned(),
-    };
-    if let Some(at) = res.until {
-        let then = match res.previous {
-            Some(prev) => format!("{prev:.1}%"),
+    let is_legacy_bucket = bucket.provider == board_proto::LEGACY_USAGE_PROVIDER
+        && bucket.account == board_proto::LEGACY_USAGE_ACCOUNT;
+    let format_msg = |reserve: Option<f64>, until: Option<Timestamp>, prev: Option<f64>| {
+        let mut desc = match reserve {
+            Some(n) => format!("{n:.1}%"),
             None => "off".to_owned(),
         };
-        desc.push_str(&format!(
-            " until {} (then {then})",
-            at.format("%Y-%m-%d %H:%MZ")
-        ));
-    }
-    Ok(Output::new(
+        if let Some(at) = until {
+            let then = match prev {
+                Some(prev) => format!("{prev:.1}%"),
+                None => "off".to_owned(),
+            };
+            desc.push_str(&format!(
+                " until {} (then {then})",
+                at.format("%Y-%m-%d %H:%MZ")
+            ));
+        }
         format!(
-            "applied usage reserve {desc} as the user approved; the event log records you and \
-             their words"
-        ),
-        &res,
-    ))
+            "applied usage reserve {desc} for {}/{} as the user approved; the event log records \
+             you and their words",
+            bucket.provider, bucket.account
+        )
+    };
+    if is_legacy_bucket {
+        let res = ctx.client.approved_usage_reserve(&body).await?;
+        let msg = format_msg(res.reserve, res.until, res.previous);
+        Ok(Output::new(msg, &res))
+    } else {
+        match ctx
+            .client
+            .approved_usage_bucket_reserve(&bucket.provider, &bucket.account, &body)
+            .await
+        {
+            Ok(res) => {
+                let msg = format_msg(res.reserve, res.reserve_until, res.reserve_prev);
+                Ok(Output::new(msg, &res))
+            }
+            Err(err) if is_endpoint_unsupported(&err) => {
+                bail!(
+                    "the server does not support approved usage reserve changes for bucket {}/{} \
+                     (POST /v1/usage/{}/{}/approved returned 404/405); upgrade the server \
+                     (docs/DEPLOY.md) or ask the user to update the reserve directly",
+                    bucket.provider,
+                    bucket.account,
+                    bucket.provider,
+                    bucket.account,
+                );
+            }
+            Err(err) => Err(err),
+        }
+    }
 }
 
 /// `board pause` and `board resume`: sets the boards `named`, or by default every board in
@@ -2325,13 +2389,26 @@ pub async fn resolve_until(
     until_reset: bool,
     now: Timestamp,
 ) -> Result<Option<Timestamp>> {
+    let bucket_ref = ctx.config.quota_bucket();
+    resolve_until_for_bucket(ctx, &bucket_ref, false, until, until_reset, now).await
+}
+
+/// Resolves `--until <time>` or `--until-reset` against a specific quota bucket.
+/// When `strict_bucket` is true, never falls back to another bucket's reset time.
+pub async fn resolve_until_for_bucket(
+    ctx: &Ctx,
+    bucket_ref: &QuotaBucketRef,
+    strict_bucket: bool,
+    until: Option<&str>,
+    until_reset: bool,
+    now: Timestamp,
+) -> Result<Option<Timestamp>> {
     if let Some(raw) = until {
         return Ok(Some(parse_until(raw, now)?));
     }
     if !until_reset {
         return Ok(None);
     }
-    let bucket_ref = ctx.config.quota_bucket();
     let is_legacy_bucket = bucket_ref.provider == board_proto::LEGACY_USAGE_PROVIDER
         && bucket_ref.account == board_proto::LEGACY_USAGE_ACCOUNT;
     let reading = match ctx.client.list_usage_buckets().await {
@@ -2342,16 +2419,22 @@ pub async fn resolve_until(
             {
                 match bucket.as_usage() {
                     Some(u) => Some(u),
-                    None if is_legacy_bucket => None,
+                    None if is_legacy_bucket || strict_bucket => None,
                     None => ctx.client.usage().await?,
                 }
-            } else if is_legacy_bucket {
+            } else if is_legacy_bucket || strict_bucket {
                 None
             } else {
                 ctx.client.usage().await?
             }
         }
-        Err(err) if is_endpoint_unsupported(&err) => ctx.client.usage().await?,
+        Err(err) if is_endpoint_unsupported(&err) => {
+            if is_legacy_bucket || !strict_bucket {
+                ctx.client.usage().await?
+            } else {
+                None
+            }
+        }
         Err(err) => return Err(err),
     };
     let reset = reading.as_ref().and_then(|u| {
@@ -2363,8 +2446,10 @@ pub async fn resolve_until(
     match reset {
         Some(at) => Ok(Some(at)),
         None => bail!(
-            "cannot resolve --until-reset: no usage reading with a future reset time; pass \
-             --until <time> instead"
+            "cannot resolve --until-reset: no usage reading with a future reset time for {}/{}; \
+             pass --until <time> instead",
+            bucket_ref.provider,
+            bucket_ref.account,
         ),
     }
 }

@@ -464,13 +464,15 @@ approval for another board is not one. An agent that has no such approval asks (
    `board approved board update <slug> [--parallel-tasks N] [--usage-stop-at N]
    [--temporary true|false] [--until <time> | --until-reset] --said "<the user's words>"`
    calls it.
-   For lowering or turning off the account's weekly usage reserve, `POST /v1/usage/approved`
-   `[ApprovedUsageReserve]` `{said, reserve, until?}` → `[UsageReserve]` applies the same
-   user-token, registered-agent and `deny_unknown_fields` rules, records a
-   `usage_reserve_updated` event (`provider`, `account`, `from`, `to`, `by_user`, optional
-   `until`/`previous`, `approved: "said"`, `said`, `device`), and is called by
-   `board approved usage --reserve <n|off> [--until <time> | --until-reset] --said "<the
-   user's words>"`.
+   For lowering or turning off a bucket's weekly usage reserve,
+   `POST /v1/usage/{provider}/{account}/approved` `[ApprovedUsageReserve]` `{said, reserve,
+   until?}` → `[UsageBucket]` (and legacy `POST /v1/usage/approved` → `[UsageReserve]`,
+   aliasing `('anthropic', 'default')`) applies the same user-token, registered-agent and
+   `deny_unknown_fields` rules, records a `usage_reserve_updated` event (`provider`,
+   `account`, `from`, `to`, `by_user`, optional `until`/`previous`, `approved: "said"`,
+   `said`, `device`), and is called by `board approved usage --reserve <n|off> [--provider
+   <provider>] [--account <account>] [--until <time> | --until-reset] --said "<the user's
+   words>"` (defaulting to the device's active `quota_bucket()`).
    For answering an open ask on the user's behalf when the user answered or authorized the
    answer in chat, `POST /v1/asks/{id}/approved` `[ApprovedAskAnswer]` `{said, answer}` →
    `[Ask]` applies the same user-token, registered-agent and `deny_unknown_fields` rules,
@@ -1426,7 +1428,13 @@ The account's usage, as a device daemon last read it (see `DESIGN.md`, "Usage").
     otherwise). Validation and newest-`read_at` rules match `PUT /v1/usage`.
   - `PUT /v1/usage/{provider}/{account}/reserve` `[PutUsageBucketReserve]` `{reserve, until?}` →
     `[UsageBucket]`. Same validation, timed expiry, event recording and user-only
-    lower/disable rule as `PUT /v1/usage/reserve`.
+    lower/disable rule as `PUT /v1/usage/reserve` (whose 403 `next` hint points to
+    `board approved usage --provider <provider> --account <account> ...`).
+  - `POST /v1/usage/{provider}/{account}/approved` `[ApprovedUsageReserve]` `{said, reserve,
+    until?}` → `[UsageBucket]`. Applies a user-approved reserve change to that `(provider,
+    account)` bucket with the same user-token, registered-agent, quoted `said`,
+    `deny_unknown_fields` and `usage_reserve_updated` audit-event guarantees as
+    `POST /v1/usage/approved` (see "Approved board changes").
 
 ### Devices (fleet registry)
 

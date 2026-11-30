@@ -830,6 +830,18 @@ impl Client {
             .await
     }
 
+    /// Applies a usage reserve change for one `(provider, account)` bucket that the user
+    /// approved in their own words; takes a user token.
+    pub async fn approved_usage_bucket_reserve(
+        &self,
+        provider: &str,
+        account: &str,
+        body: &ApprovedUsageReserve,
+    ) -> Result<UsageBucket> {
+        let path = format!("/v1/usage/{}/{}/approved", enc(provider), enc(account));
+        self.with_body(Method::POST, &path, body).await
+    }
+
     /// Answers an open ask on the user's behalf, quoting their approval; takes a user token.
     pub async fn approved_ask_answer(&self, id: i64, body: &ApprovedAskAnswer) -> Result<Ask> {
         self.with_body(Method::POST, &format!("/v1/asks/{id}/approved"), body)

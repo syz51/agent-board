@@ -46,11 +46,33 @@ pub const FEATURES_HEADER: &str = "x-board-features";
 /// Protocol/capability feature tokens advertised by this build of the board server.
 pub const SERVER_FEATURES: &str = "v1-json,sse-v1,device-caps-v1,usage-buckets-v1,runs-v1,dispatch-claim-v1,scheduler-telemetry-v1,run-events-v1,scheduler-autotune-v1,device-rpc-v1,health-schedules-v1";
 
-/// Legacy `/v1/usage` and `/v1/usage/reserve` alias this provider in `usage_buckets`.
+/// Legacy `/v1/usage`, `/v1/usage/reserve` and `/v1/usage/approved` alias this provider in `usage_buckets`.
 pub const LEGACY_USAGE_PROVIDER: &str = "anthropic";
 
-/// Legacy `/v1/usage` and `/v1/usage/reserve` alias this account in `usage_buckets`.
+/// Legacy `/v1/usage`, `/v1/usage/reserve` and `/v1/usage/approved` alias this account in `usage_buckets`.
 pub const LEGACY_USAGE_ACCOUNT: &str = "default";
+
+/// Longest `provider` or `account` segment in a usage bucket key.
+pub const USAGE_BUCKET_KEY_MAX: usize = 64;
+
+/// Validates one usage bucket key segment (`provider` or `account`): 1..=64 ASCII characters
+/// of `a-z`, `0-9`, `.`, `_`, `-`, starting with `a-z` or `0-9`.
+pub fn check_usage_bucket_key(value: &str) -> Result<(), &'static str> {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() || bytes.len() > USAGE_BUCKET_KEY_MAX {
+        return Err("must be 1-64 characters of a-z, 0-9, ., _, -");
+    }
+    if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
+        return Err("must start with a lowercase letter or digit");
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err("must use only a-z, 0-9, ., _, -");
+    }
+    Ok(())
+}
 
 /// Default seconds without a device heartbeat before a device counts as `stale`.
 pub const DEVICE_STALE_SECS_DEFAULT: u64 = 90;

@@ -3,7 +3,8 @@
 use board_proto::{
     ApprovedUsageReserve, DeviceName, EventType, LEGACY_USAGE_ACCOUNT, LEGACY_USAGE_PROVIDER,
     PACE_PROJECT_MINUTES, PutUsageBucket, PutUsageBucketReserve, ReportUsage, Runtime, Timestamp,
-    USAGE_FRESH_MINUTES, Usage, UsageBucket, UsagePace, UsageReserve, UsageWindow,
+    USAGE_BUCKET_KEY_MAX, USAGE_FRESH_MINUTES, Usage, UsageBucket, UsagePace, UsageReserve,
+    UsageWindow, check_usage_bucket_key,
 };
 use chrono::TimeDelta;
 use rusqlite::{OptionalExtension, Row, params};
@@ -28,34 +29,18 @@ const DAY: TimeDelta = TimeDelta::hours(24);
 /// A reading dated further ahead than this is refused: the device's clock is wrong.
 const CLOCK_SKEW_MINUTES: i64 = 5;
 
-/// Longest `provider` or `account` segment in a usage bucket key.
-const BUCKET_KEY_MAX: usize = 64;
-
 /// Checks a bucket key segment (`provider` or `account`): 1..=64 chars of `a-z 0-9 . _ -`,
 /// starting with `a-z` or `0-9`.
 pub(crate) fn validate_bucket_key(field: &str, value: &str) -> Result<String> {
-    let bytes = value.as_bytes();
-    if bytes.is_empty() || bytes.len() > BUCKET_KEY_MAX {
-        return Err(invalid(
-            format!("{field} {value:?} must be 1-{BUCKET_KEY_MAX} characters"),
-            format!("send {field} using 1-{BUCKET_KEY_MAX} characters of a-z, 0-9, ., _, -"),
-        ));
-    }
-    if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
-        return Err(invalid(
-            format!("{field} {value:?} must start with a lowercase letter or digit"),
-            format!("send {field} starting with a-z or 0-9"),
-        ));
-    }
-    if !bytes
-        .iter()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
-    {
-        return Err(invalid(
-            format!("{field} {value:?} has invalid characters"),
-            format!("use only a-z, 0-9, ., _ and - in {field}"),
-        ));
-    }
+    check_usage_bucket_key(value).map_err(|reason| {
+        invalid(
+            format!("{field} {value:?} {reason}"),
+            format!(
+                "send {field} using 1-{USAGE_BUCKET_KEY_MAX} characters of a-z, 0-9, ., _, - \
+                 starting with a-z or 0-9"
+            ),
+        )
+    })?;
     Ok(value.to_owned())
 }
 
@@ -124,8 +109,9 @@ pub(crate) fn validate_reserve(req: UsageReserve) -> Result<PutUsageBucketReserv
     validate_bucket_reserve(req.into())
 }
 
-/// Checks an approved usage reserve request (`POST /v1/usage/approved`): non-empty quoted
-/// words within the limit, and a valid reserve percent or `null`.
+/// Checks an approved usage reserve request (`POST /v1/usage/approved` or
+/// `POST /v1/usage/{provider}/{account}/approved`): non-empty quoted words within the limit,
+/// and a valid reserve percent or `null`.
 pub(crate) fn validate_approved_reserve(
     req: &ApprovedUsageReserve,
 ) -> Result<PutUsageBucketReserve> {
@@ -142,7 +128,8 @@ pub(crate) fn validate_approved_reserve(
     })
 }
 
-/// User approval recorded on `POST /v1/usage/approved`.
+/// User approval recorded on `POST /v1/usage/approved` and
+/// `POST /v1/usage/{provider}/{account}/approved`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ReserveApproval<'a> {
     pub said: &'a str,
@@ -522,8 +509,9 @@ pub(crate) fn set_bucket_reserve(
         } else {
             format!(
                 "a lower reserve lets agents spend more of the user's weekly usage; ask the user \
-                 (ask_user) to change it with their user token \
-                 (PUT /v1/usage/{provider}/{account}/reserve)"
+                 (ask_user) to change it, or when the user already approved this change in their \
+                 own words, run `board approved usage --provider {provider} --account {account} \
+                 --reserve <n|off> --said \"<their words>\"`"
             )
         };
         return Err(forbidden(

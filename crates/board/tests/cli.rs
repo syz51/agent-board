@@ -3811,7 +3811,7 @@ fn approved_usage_and_timed_flags_work_and_status_usage_show_end_times() {
     let text = stdout(&out);
     assert!(
         text.contains(&format!(
-            "applied usage reserve off until {resets_fmt} (then 5.5%)"
+            "applied usage reserve off until {resets_fmt} (then 5.5%) for anthropic/default"
         )),
         "{text}"
     );
@@ -3961,6 +3961,262 @@ fn approved_usage_and_timed_flags_work_and_status_usage_show_end_times() {
     assert_eq!(bucket_put.len(), 1);
     assert_eq!(bucket_put[0].body["reserve"], 10.0);
     assert_eq!(bucket_put[0].body["until"], json!(ag_resets));
+}
+
+#[test]
+fn approved_usage_targets_active_quota_bucket_and_supports_overrides() {
+    let e = env();
+    // User home holds ONLY server/device/user-token (no [thread_model]); active device home
+    // configures antigravity, matching real-world device setups and `board usage`.
+    let home = user_home(&e, Some("user-token"));
+    let config = std::fs::read_to_string(e.home.join("config.toml")).unwrap();
+    std::fs::write(
+        e.home.join("config.toml"),
+        format!(
+            "{config}\n[thread_model]\nprovider = \"antigravity\"\nmodel = \"gemini-4-neon\"\n"
+        ),
+    )
+    .unwrap();
+
+    let now = chrono::Utc::now();
+    let ag_resets = now + chrono::Duration::hours(6);
+    let ag_resets_fmt = ag_resets.format("%Y-%m-%d %H:%MZ").to_string();
+    let openai_resets = now + chrono::Duration::hours(12);
+    let openai_resets_fmt = openai_resets.format("%Y-%m-%d %H:%MZ").to_string();
+
+    e.stub.on(
+        "GET /v1/usage/buckets",
+        json!([
+            {
+                "provider": "antigravity",
+                "account": "default",
+                "seven_day": { "percent": 96.0, "resets_at": ag_resets },
+                "read_at": now,
+                "device": DEVICE,
+                "reserve": 5.0
+            },
+            {
+                "provider": "openai",
+                "account": "work",
+                "seven_day": { "percent": 80.0, "resets_at": openai_resets },
+                "read_at": now,
+                "device": DEVICE,
+                "reserve": 5.0
+            }
+        ]),
+    );
+    e.stub.on(
+        "POST /v1/usage/antigravity/default/approved",
+        json!({
+            "provider": "antigravity",
+            "account": "default",
+            "seven_day": { "percent": 96.0, "resets_at": ag_resets },
+            "read_at": now,
+            "device": DEVICE,
+            "reserve": null,
+            "reserve_until": ag_resets,
+            "reserve_prev": 5.0
+        }),
+    );
+
+    // 1. Default targets active quota_bucket() (antigravity/default) and resolves --until-reset
+    //    from antigravity/default, never touching legacy POST /v1/usage/approved.
+    let out = board(
+        &e.home,
+        &e.cwd,
+        &[
+            ("T3CODE_THREAD_ID", "thread-1"),
+            ("BOARD_USER_HOME", home.to_str().unwrap()),
+        ],
+        &[
+            "approved",
+            "usage",
+            "--reserve",
+            "off",
+            "--until-reset",
+            "--said",
+            "turn off antigravity reserve",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        e.stub.requests_to("POST /v1/usage/approved").is_empty(),
+        "must not touch legacy /v1/usage/approved when active bucket is antigravity/default"
+    );
+    let ag_reqs = e
+        .stub
+        .requests_to("POST /v1/usage/antigravity/default/approved");
+    assert_eq!(ag_reqs.len(), 1);
+    assert_eq!(ag_reqs[0].auth.as_deref(), Some("Bearer user-token"));
+    assert_eq!(ag_reqs[0].agent.as_deref(), Some(ME));
+    assert_eq!(
+        ag_reqs[0].body,
+        json!({
+            "said": "turn off antigravity reserve",
+            "reserve": null,
+            "until": ag_resets,
+        })
+    );
+    let text = stdout(&out);
+    assert!(
+        text.contains(&format!(
+            "applied usage reserve off until {ag_resets_fmt} (then 5.0%) for antigravity/default"
+        )),
+        "{text}"
+    );
+
+    // 2. Explicit --provider / --account overrides target that bucket and resolve --until-reset
+    //    from that bucket's reading.
+    e.stub.on(
+        "POST /v1/usage/openai/work/approved",
+        json!({
+            "provider": "openai",
+            "account": "work",
+            "seven_day": { "percent": 80.0, "resets_at": openai_resets },
+            "read_at": now,
+            "device": DEVICE,
+            "reserve": 2.5,
+            "reserve_until": openai_resets,
+            "reserve_prev": 5.0
+        }),
+    );
+    let out = board(
+        &e.home,
+        &e.cwd,
+        &[
+            ("T3CODE_THREAD_ID", "thread-1"),
+            ("BOARD_USER_HOME", home.to_str().unwrap()),
+        ],
+        &[
+            "approved",
+            "usage",
+            "--provider",
+            "openai",
+            "--account",
+            "work",
+            "--reserve",
+            "2.5",
+            "--until-reset",
+            "--said",
+            "lower openai work reserve",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let oai_reqs = e.stub.requests_to("POST /v1/usage/openai/work/approved");
+    assert_eq!(oai_reqs.len(), 1);
+    assert_eq!(
+        oai_reqs[0].body,
+        json!({
+            "said": "lower openai work reserve",
+            "reserve": 2.5,
+            "until": openai_resets,
+        })
+    );
+    let text = stdout(&out);
+    assert!(
+        text.contains(&format!(
+            "applied usage reserve 2.5% until {openai_resets_fmt} (then 5.0%) for openai/work"
+        )),
+        "{text}"
+    );
+
+    // 3. Explicit --provider anthropic --account default uses legacy POST /v1/usage/approved
+    //    and prints anthropic/default.
+    e.stub
+        .on("POST /v1/usage/approved", json!({ "reserve": null }));
+    let out = board(
+        &e.home,
+        &e.cwd,
+        &[
+            ("T3CODE_THREAD_ID", "thread-1"),
+            ("BOARD_USER_HOME", home.to_str().unwrap()),
+        ],
+        &[
+            "approved",
+            "usage",
+            "--provider",
+            "anthropic",
+            "--account",
+            "default",
+            "--reserve",
+            "off",
+            "--said",
+            "turn off legacy reserve",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(e.stub.requests_to("POST /v1/usage/approved").len(), 1);
+    assert!(
+        stdout(&out).contains("applied usage reserve off for anthropic/default"),
+        "{}",
+        stdout(&out)
+    );
+
+    // 4. Invalid --provider/--account fails cleanly client-side before sending any request.
+    let out = board(
+        &e.home,
+        &e.cwd,
+        &[
+            ("T3CODE_THREAD_ID", "thread-1"),
+            ("BOARD_USER_HOME", home.to_str().unwrap()),
+        ],
+        &[
+            "approved",
+            "usage",
+            "--provider",
+            "Bad!",
+            "--reserve",
+            "off",
+            "--said",
+            "nope",
+        ],
+        "",
+    );
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("invalid --provider"),
+        "{}",
+        stderr(&out)
+    );
+
+    // 5. Older server returning 404 on POST /v1/usage/{provider}/{account}/approved fails
+    //    loudly instead of silently mutating legacy POST /v1/usage/approved.
+    let legacy_count_before = e.stub.requests_to("POST /v1/usage/approved").len();
+    let out = board(
+        &e.home,
+        &e.cwd,
+        &[
+            ("T3CODE_THREAD_ID", "thread-1"),
+            ("BOARD_USER_HOME", home.to_str().unwrap()),
+        ],
+        &[
+            "approved",
+            "usage",
+            "--provider",
+            "openai",
+            "--account",
+            "missing",
+            "--reserve",
+            "off",
+            "--said",
+            "older server check",
+        ],
+        "",
+    );
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("POST /v1/usage/openai/missing/approved"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(
+        e.stub.requests_to("POST /v1/usage/approved").len(),
+        legacy_count_before,
+        "404 on non-legacy bucket approved endpoint must never silently fall back to legacy"
+    );
 }
 
 #[test]
