@@ -2055,6 +2055,15 @@ pub async fn board_update(ctx: &Ctx, slug: &BoardSlug, body: UpdateBoard) -> Res
              --usage-stop-at {wanted}"
         );
     }
+    if let Some(wanted) = body.reserve_exempt
+        && board.reserve_exempt != wanted
+    {
+        bail!(
+            "updated board {slug}, but the server ignored reserve_exempt={wanted}: it predates \
+             weekly reserve exemptions. Upgrade the server, then run board board update {slug} \
+             --reserve-exempt {wanted}"
+        );
+    }
     if let Some(wanted) = body.verdict_judges
         && board.verdict_judges != wanted
     {
@@ -2245,7 +2254,8 @@ pub async fn board_approved(
 ) -> Result<Output> {
     if change.is_empty() {
         bail!(
-            "name the setting the user approved: --parallel-tasks, --usage-stop-at or --temporary"
+            "name the setting the user approved: --parallel-tasks, --usage-stop-at, --temporary \
+             or --reserve-exempt"
         );
     }
     // The event names who used the user's login; the server refuses a request without one.

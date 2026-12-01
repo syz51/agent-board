@@ -344,9 +344,10 @@ pub(crate) fn snapshot(cx: &Ctx<'_>, req: Request) -> Result<Rendered> {
         boards: held,
         since: held_since,
         paused,
+        held_for_usage,
         stood_down,
     } = held_by(cx, &agent.id, hard)?;
-    let hold_usage = (hard.is_some() && !paused.is_empty())
+    let hold_usage = held_for_usage
         .then(|| latest.as_ref().and_then(hard_reason))
         .flatten();
     let usage = match (&board, &latest) {
@@ -488,6 +489,9 @@ struct UsageView {
     fresh: bool,
     /// The board's `usage_stop_at`.
     stop_at: u32,
+    /// Whether this board is exempt from the weekly usage reserve and pace throttling.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    reserve_exempt: bool,
     /// Set when a window of a fresh reading is at or above `stop_at`.
     #[serde(skip_serializing_if = "Option::is_none")]
     over: Option<UsageOver>,
@@ -566,41 +570,45 @@ fn shown_percent(percent: f64) -> u32 {
 
 /// The newest usage reading against `board`'s stop and pace.
 fn usage_view(cx: &Ctx<'_>, board: &BoardSlug, usage: &board_proto::Usage) -> Result<UsageView> {
-    let (stop_at, parallel_tasks): (u32, u32) = cx.db.query_row(
-        "SELECT usage_stop_at, parallel_tasks FROM boards WHERE slug = ?1",
+    let (stop_at, parallel_tasks, reserve_exempt): (u32, u32, bool) = cx.db.query_row(
+        "SELECT usage_stop_at, parallel_tasks, reserve_exempt FROM boards WHERE slug = ?1",
         [board.as_str()],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    let pace = usage.pace_at(cx.now).map(|p| {
-        let limit = usage.pace_limit(parallel_tasks, cx.now);
-        let stale_hard_reset = (cx.now >= p.next_day())
-            .then(|| {
-                let week = usage.seven_day?;
-                let reset = week.resets_at?;
-                Some((
-                    tenth(week.percent),
-                    tenth(p.hard_line()),
-                    reset.format("%Y-%m-%d %H:%MZ").to_string(),
-                ))
-            })
-            .flatten();
-        PaceView {
-            reserve: tenth(p.reserve),
-            allowance: tenth(p.allowance()),
-            line: tenth(p.line),
-            projected: tenth(p.projected),
-            limit,
-            next_day: p.next_day().format("%Y-%m-%d %H:%MZ").to_string(),
-            action: (limit == 0).then_some(PACE_ACTION),
-            stale_hard_reset,
-        }
-    });
+    let pace = (!reserve_exempt)
+        .then(|| usage.pace_at(cx.now))
+        .flatten()
+        .map(|p| {
+            let limit = usage.pace_limit(parallel_tasks, cx.now);
+            let stale_hard_reset = (cx.now >= p.next_day())
+                .then(|| {
+                    let week = usage.seven_day?;
+                    let reset = week.resets_at?;
+                    Some((
+                        tenth(week.percent),
+                        tenth(p.hard_line()),
+                        reset.format("%Y-%m-%d %H:%MZ").to_string(),
+                    ))
+                })
+                .flatten();
+            PaceView {
+                reserve: tenth(p.reserve),
+                allowance: tenth(p.allowance()),
+                line: tenth(p.line),
+                projected: tenth(p.projected),
+                limit,
+                next_day: p.next_day().format("%Y-%m-%d %H:%MZ").to_string(),
+                action: (limit == 0).then_some(PACE_ACTION),
+                stale_hard_reset,
+            }
+        });
     Ok(UsageView {
         five_hour: usage.five_hour.map(|w| shown_percent(w.percent)),
         week: usage.seven_day.map(|w| shown_percent(w.percent)),
         read: ago(cx.now - usage.read_at),
         fresh: usage.fresh(cx.now),
         stop_at,
+        reserve_exempt,
         over: usage.over(stop_at, cx.now).map(|(kind, w)| UsageOver {
             window: kind.label(),
             percent: shown_percent(w.percent),
@@ -636,6 +644,9 @@ fn usage_line(u: &UsageView) -> String {
         parts.push("stale".to_owned());
     }
     parts.push(format!("this board starts no new task at {}%", u.stop_at));
+    if u.reserve_exempt {
+        parts.push("reserve exempt".to_owned());
+    }
     if let Some(p) = &u.pace {
         if let Some((percent, hard_line, resets)) = &p.stale_hard_reset {
             return format!(
@@ -695,15 +706,15 @@ const STAND_DOWN_ACTION: &str = hold_action!(
      coordinator, do the steps it lists, then end this turn."
 );
 
-/// The query of [`held_by`]: `?1` the agent, `?2` the depth, `?3` active boards too, not
-/// only paused ones (the hard usage line), `?4` now: an active board's coordinator counts
-/// only while its lease runs. The agent and the T3 threads
+/// The query of [`held_by`]: `?1` the agent, `?2` the depth, `?3` active non-exempt boards
+/// too, not only paused ones (the hard usage line), `?4` now: an active board's coordinator
+/// counts only while its lease runs. The agent and the T3 threads
 /// that delegated it, up the chain, as in [`crate::ops::leases::DELEGATION_FAMILY`].
 const HELD_BY: &str = concat!(
     "WITH RECURSIVE ",
     crate::ops::leases::delegated_up_cte!(),
-    " SELECT b.slug, b.paused_at FROM boards b \
-     WHERE (b.status = 'paused' OR (?3 AND b.status = 'active')) \
+    " SELECT b.slug, b.paused_at, (b.status = 'active' AND b.reserve_exempt = 0) FROM boards b \
+     WHERE (b.status = 'paused' OR (?3 AND b.status = 'active' AND b.reserve_exempt = 0)) \
        AND ((b.coordinator IN (SELECT id FROM up) \
              AND (b.status = 'paused' OR b.coordinator_expires_at > ?4)) \
             OR EXISTS (SELECT 1 FROM tasks t WHERE t.board = b.slug AND t.status = 'doing' \
@@ -724,6 +735,8 @@ struct Hold {
     since: Option<Timestamp>,
     /// The boards that hold it as paused, or over the usage line ([`paused_or_over`]).
     paused: Vec<BoardSlug>,
+    /// Whether at least one held board is subject to the weekly hard usage reserve.
+    held_for_usage: bool,
     stood_down: Vec<StoodDownHold>,
 }
 
@@ -731,12 +744,12 @@ struct Hold {
 /// thread that delegated it, coordinates the board or owns a task in `doing` on it. A
 /// board's pause holds its coordinator, the threads it started and those working its
 /// tasks, and no one else. Once the weekly usage reached the hard line at `hard`, every
-/// active board the agent works for holds it too. A board that stood the agent down as its
-/// coordinator holds that thread alone, not the children it started, which finish their
-/// tasks. The hold dates from the latest pause, stand-down or `hard`: a new cause of a hold
-/// ends turns begun before it.
+/// active non-exempt board the agent works for holds it too. A board that stood the agent
+/// down as its coordinator holds that thread alone, not the children it started, which
+/// finish their tasks. The hold dates from the latest pause, stand-down or `hard`: a new
+/// cause of a hold ends turns begun before it.
 fn held_by(cx: &Ctx<'_>, agent: &AgentId, hard: Option<Timestamp>) -> Result<Hold> {
-    let (boards, since) = paused_or_over(cx, agent, hard)?;
+    let (boards, since, held_for_usage) = paused_or_over(cx, agent, hard)?;
     let stood: Vec<(BoardSlug, i64, String)> = cx
         .db
         .prepare_cached(STOOD_DOWN)?
@@ -764,17 +777,19 @@ fn held_by(cx: &Ctx<'_>, agent: &AgentId, hard: Option<Timestamp>) -> Result<Hol
             .map(|(board, _, reason)| StoodDownHold { board, reason })
             .collect(),
         paused: boards,
+        held_for_usage,
     })
 }
 
 /// The paused boards `agent` works for, and once the usage reached the hard line, the
-/// active ones too ([`held_by`]), with when the latest hold began.
+/// active non-exempt ones too ([`held_by`]), with when the latest hold began and whether
+/// the weekly hard reserve applies to any of them.
 fn paused_or_over(
     cx: &Ctx<'_>,
     agent: &AgentId,
     hard: Option<Timestamp>,
-) -> Result<(Vec<BoardSlug>, Option<Timestamp>)> {
-    let rows: Vec<(BoardSlug, Option<i64>)> = cx
+) -> Result<(Vec<BoardSlug>, Option<Timestamp>, bool)> {
+    let rows: Vec<(BoardSlug, Option<i64>, bool)> = cx
         .db
         .prepare_cached(HELD_BY)?
         .query_map(
@@ -784,19 +799,24 @@ fn paused_or_over(
                 hard.is_some(),
                 cx.now.timestamp_millis()
             ],
-            |r| Ok((parse_id(&r.get::<_, String>(0)?)?, r.get(1)?)),
+            |r| Ok((parse_id(&r.get::<_, String>(0)?)?, r.get(1)?, r.get(2)?)),
         )?
         .collect::<rusqlite::Result<_>>()?;
-    let hard = hard
-        .filter(|_| !rows.is_empty())
+    let has_usage_hold = hard.is_some() && rows.iter().any(|(_, _, by_usage)| *by_usage);
+    let hard_ms = hard
+        .filter(|_| has_usage_hold)
         .map(|at| at.timestamp_millis());
     let since = rows
         .iter()
-        .filter_map(|(_, paused)| *paused)
-        .chain(hard)
+        .filter_map(|(_, paused, _)| *paused)
+        .chain(hard_ms)
         .max()
         .map(crate::db::ts);
-    Ok((rows.into_iter().map(|(slug, _)| slug).collect(), since))
+    Ok((
+        rows.into_iter().map(|(slug, _, _)| slug).collect(),
+        since,
+        has_usage_hold,
+    ))
 }
 
 /// The board a snapshot is about: the board of the agent's task in `doing`, else a board
@@ -2602,6 +2622,9 @@ fn render_yaml(m: &Model) -> String {
         }
         let _ = writeln!(o, "  read: {}", q(&u.read));
         let _ = writeln!(o, "  stop_at: {}", u.stop_at);
+        if u.reserve_exempt {
+            o.push_str("  reserve_exempt: true\n");
+        }
         if let Some(over) = &u.over {
             o.push_str("  over:\n");
             let _ = writeln!(o, "    window: {}", over.window);

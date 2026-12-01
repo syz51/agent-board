@@ -1882,3 +1882,80 @@ async fn the_digest_lists_only_open_asks_not_done_tasks() {
     // No client moves the seen cursor any more, so done tasks alone send nothing.
     assert!(notifier.sent_after_check(&fake).await.is_empty());
 }
+
+#[tokio::test]
+async fn stalled_alert_fires_for_reserve_exempt_board_under_pace_hold_but_skips_usage_stop_at() {
+    let t = T::new();
+    t.register(A, None, None).await;
+    t.board("exempt", &[]).await;
+    autopilot(&t, "exempt");
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/exempt",
+            Some(json!({ "reserve_exempt": true, "usage_stop_at": 90 })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    t.task_with(
+        A,
+        json!({ "board": "exempt", "title": "Ready", "auto": true }),
+    )
+    .await;
+    let (s, v) = t
+        .as_user(
+            "PUT",
+            "/v1/usage/antigravity/default/reserve",
+            Some(json!({ "reserve": 5.0 })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    let now = t.state.now();
+    let reset = now + TimeDelta::days(6);
+    // Anchor at 0%, then breach soft pace line (25% >= 15.83%) while below usage_stop_at (90%).
+    t.ok(
+        "PUT",
+        "/v1/usage/antigravity/default",
+        None,
+        Some(json!({
+            "seven_day": { "percent": 0.0, "resets_at": reset.to_rfc3339() },
+            "read_at": now.to_rfc3339(),
+        })),
+    )
+    .await;
+    t.advance(TimeDelta::minutes(1));
+    t.ok(
+        "PUT",
+        "/v1/usage/antigravity/default",
+        None,
+        Some(json!({
+            "seven_day": { "percent": 25.0, "resets_at": reset.to_rfc3339() },
+            "read_at": t.state.now().to_rfc3339(),
+        })),
+    )
+    .await;
+
+    // Exempt board is NOT held by pace_limit == 0, so the stalled clock starts and fires!
+    assert!(stalled_now(&t).await.is_empty());
+    t.advance(stalled_after() + TimeDelta::minutes(1));
+    let due = stalled_now(&t).await;
+    assert_eq!(
+        due,
+        vec!["exempt"],
+        "reserve_exempt board must fire stalled under pace hold"
+    );
+
+    // Once over usage_stop_at (95% >= 90%), even a reserve_exempt board is skipped.
+    t.ok(
+        "PUT",
+        "/v1/usage/antigravity/default",
+        None,
+        Some(json!({
+            "five_hour": { "percent": 95.0, "resets_at": (t.state.now() + TimeDelta::hours(2)).to_rfc3339() },
+            "seven_day": { "percent": 25.0, "resets_at": reset.to_rfc3339() },
+            "read_at": t.state.now().to_rfc3339(),
+        })),
+    )
+    .await;
+    assert!(stalled_now(&t).await.is_empty());
+}

@@ -643,7 +643,8 @@ fn count_status(counts: &mut StatusCounts, status: &str, n: u32) -> Result<()> {
 const BOARD_COLUMNS: &str = "slug, title, goal, status, repos, autopilot, home_devices, \
      coordinator, coordinator_expires_at, created_at, updated_at, temporary, parallel_tasks, \
      dispatch, usage_stop_at, verdict_judges, goal_review_every_secs, parallel_tasks_prev, \
-     parallel_tasks_until, usage_stop_at_prev, usage_stop_at_until, kind, curate_every_secs";
+     parallel_tasks_until, usage_stop_at_prev, usage_stop_at_until, kind, curate_every_secs, \
+     reserve_exempt";
 
 /// A board's stored columns and its live coordinator, with nothing counted yet.
 fn board_row(r: &Row<'_>, now_ms: i64) -> rusqlite::Result<Board> {
@@ -667,6 +668,7 @@ fn board_row(r: &Row<'_>, now_ms: i64) -> rusqlite::Result<Board> {
         usage_stop_at: r.get(14)?,
         usage_stop_at_until: usage_stop_at_until.map(ts),
         usage_stop_at_prev: usage_stop_at_until.and(usage_stop_at_prev),
+        reserve_exempt: r.get(23)?,
         verdict_judges: r.get(15)?,
         goal_review_every_secs: r
             .get::<_, Option<i64>>(16)?

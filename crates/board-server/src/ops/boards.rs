@@ -259,7 +259,7 @@ pub(crate) fn validate_change(change: &BoardChange, s: &Settings) -> Result<()> 
     if change.is_empty() {
         return Err(invalid(
             "the change names no setting",
-            "send at least one of parallel_tasks, usage_stop_at and temporary",
+            "send at least one of parallel_tasks, usage_stop_at, temporary and reserve_exempt",
         ));
     }
     validate_update(change_request(change), s).map(|_| ())
@@ -281,6 +281,7 @@ fn change_request(change: &BoardChange) -> UpdateBoard {
         parallel_tasks: change.parallel_tasks,
         usage_stop_at: change.usage_stop_at,
         temporary: change.temporary,
+        reserve_exempt: change.reserve_exempt,
         until: change.until,
         ..UpdateBoard::default()
     }
@@ -343,6 +344,15 @@ fn apply(
                 "temporary boards are deleted once idle; create a new board with temporary \
                  set, or {}",
                 approved_routes(slug, "temporary", "temporary", "true")
+            ),
+        ));
+    }
+    if req.reserve_exempt == Some(true) && !before.reserve_exempt && !by_user {
+        return Err(forbidden(
+            format!("only the user may set reserve_exempt on board {slug}"),
+            format!(
+                "exempting a board bypasses the account weekly usage reserve and pace throttling; {}",
+                approved_routes(slug, "reserve_exempt", "reserve-exempt", "true")
             ),
         ));
     }
@@ -509,6 +519,11 @@ fn apply(
             || next_stop_prev != before.usage_stop_at_prev,
     );
     set(
+        "reserve_exempt",
+        req.reserve_exempt
+            .is_some_and(|v| v != before.reserve_exempt),
+    );
+    set(
         "verdict_judges",
         req.verdict_judges
             .is_some_and(|v| v != before.verdict_judges),
@@ -546,6 +561,9 @@ fn apply(
     if let Some(status) = req.status.filter(|&s| s != before.status) {
         payload["status"] = serde_json::Value::from(enum_str(&status));
     }
+    if let Some(exempt) = req.reserve_exempt.filter(|&v| v != before.reserve_exempt) {
+        payload["reserve_exempt"] = serde_json::Value::from(exempt);
+    }
     if let Some(approval) = approval {
         // The values and who approved them, so the event alone shows what was granted.
         for (name, value) in [
@@ -558,6 +576,10 @@ fn apply(
                 req.usage_stop_at.map(serde_json::Value::from),
             ),
             ("temporary", req.temporary.map(serde_json::Value::from)),
+            (
+                "reserve_exempt",
+                req.reserve_exempt.map(serde_json::Value::from),
+            ),
         ] {
             if let Some(value) = value {
                 payload[name] = value;
@@ -615,7 +637,7 @@ fn apply(
          goal_review_every_secs = ?14, \
          parallel_tasks_prev = ?15, parallel_tasks_until = ?16, \
          usage_stop_at_prev = ?17, usage_stop_at_until = ?18, \
-         kind = ?19, curate_every_secs = ?20, \
+         kind = ?19, curate_every_secs = ?20, reserve_exempt = ?21, \
          paused_at = CASE WHEN ?4 != 'paused' THEN NULL \
                           WHEN status = 'paused' THEN paused_at ELSE ?8 END \
          WHERE slug = ?1",
@@ -641,6 +663,7 @@ fn apply(
                 next_stop_until.map(|t| t.timestamp_millis()),
                 enum_str(&next_kind),
                 next_curate_every,
+                req.reserve_exempt.unwrap_or(before.reserve_exempt),
             ],
         )?;
         if new_parallel != before.parallel_tasks {

@@ -647,6 +647,7 @@ const TOOLS: &[ToolSpec] = &[
                             "parallel_tasks": {"type": "integer", "minimum": 1, "maximum": board_proto::PARALLEL_TASKS_MAX},
                             "usage_stop_at": {"type": "integer", "minimum": 1, "maximum": 100},
                             "temporary": {"type": "boolean"},
+                            "reserve_exempt": {"type": "boolean"},
                             "until": {"type": "string", "maxLength": 40},
                         },
                         "description": "A board setting only the user may raise (optional RFC 3339 until). The server puts the applying option first and applies it when picked.",

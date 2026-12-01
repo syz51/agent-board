@@ -8149,7 +8149,7 @@ impl<T: T3 + 'static> Daemon<T> {
         self.save_at(now)?;
         // The board asks again below if it still wants one of the device's slots.
         let mut waited = self.worker_turns.take(slug);
-        let mut slots = self.pace_limit(board.parallel_tasks.max(1), now) as usize;
+        let mut slots = self.pace_limit_for(board, now) as usize;
         let soft_pace_expedited_only =
             self.usage_holds(slug, now) && !self.usage_holds_hard(slug, now);
         if self.usage_holds_hard(slug, now) {
@@ -10699,27 +10699,34 @@ impl<T: T3 + 'static> Daemon<T> {
     }
 
     /// Whether the usage holds `slug` from new work at `now`: a window of a fresh reading
-    /// is at or above the board's `usage_stop_at`, or the weekly pace is 0.
+    /// is at or above the board's `usage_stop_at`, or (unless the board is exempt from the
+    /// weekly reserve) the weekly pace is 0.
     pub fn usage_holds(&self, slug: &BoardSlug, now: Timestamp) -> bool {
         let (Some(board), Some(usage)) = (self.boards.get(slug), &self.usage) else {
             return false;
         };
         usage.over(board.usage_stop_at, now).is_some()
-            || usage.pace_limit(board.parallel_tasks.max(1), now) == 0
+            || (!board.reserve_exempt && usage.pace_limit(board.parallel_tasks.max(1), now) == 0)
     }
 
-    /// Whether a hard usage limit holds `slug` at `now`: `usage_stop_at` or the weekly
-    /// reserve's hard line (`100 - reserve`). Review judges skip the soft daily pace hold
-    /// (ask #203 / agent-board-618), but these hard limits still hold them.
+    /// Whether a hard usage limit holds `slug` at `now`: `usage_stop_at` or (unless the
+    /// board is exempt from the weekly reserve) the weekly reserve's hard line
+    /// (`100 - reserve`). Review judges skip the soft daily pace hold (ask #203 /
+    /// agent-board-618), but these hard limits still hold them.
     pub fn usage_holds_hard(&self, slug: &BoardSlug, now: Timestamp) -> bool {
         let (Some(board), Some(usage)) = (self.boards.get(slug), &self.usage) else {
             return false;
         };
-        usage.over(board.usage_stop_at, now).is_some() || usage.hard_line_reached(now)
+        usage.over(board.usage_stop_at, now).is_some()
+            || (!board.reserve_exempt && usage.hard_line_reached(now))
     }
 
-    /// How many of a board's `slots` the weekly pace leaves at `now`.
-    fn pace_limit(&self, slots: u32, now: Timestamp) -> u32 {
+    /// How many of `board`'s slots the weekly pace leaves at `now`.
+    fn pace_limit_for(&self, board: &Board, now: Timestamp) -> u32 {
+        let slots = board.parallel_tasks.max(1);
+        if board.reserve_exempt {
+            return slots;
+        }
         self.usage
             .as_ref()
             .map_or(slots, |u| u.pace_limit(slots, now))
@@ -11045,11 +11052,14 @@ impl<T: T3 + 'static> Daemon<T> {
         {
             return Ok(None);
         }
-        // The weekly usage at the user's reserve holds a board as a pause does.
-        if self
-            .usage
-            .as_ref()
-            .is_some_and(|u| u.hard_since(now).is_some())
+        // The weekly usage at the user's reserve holds a board as a pause does, unless
+        // the board is exempt from the weekly reserve.
+        let reserve_exempt = self.boards.get(slug).is_some_and(|b| b.reserve_exempt);
+        if !reserve_exempt
+            && self
+                .usage
+                .as_ref()
+                .is_some_and(|u| u.hard_since(now).is_some())
         {
             return Ok(None);
         }

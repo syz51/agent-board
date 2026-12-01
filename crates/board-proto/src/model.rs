@@ -108,6 +108,12 @@ pub struct Board {
     /// The earlier `usage_stop_at` restored at [`Board::usage_stop_at_until`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_stop_at_prev: Option<u32>,
+    /// Whether this board is exempt from the account weekly usage reserve hard hold and
+    /// weekly pace throttling (its own [`Board::usage_stop_at`] still applies). Turning it
+    /// on is user only; anyone may turn it off. Absent from servers that predate it, so it
+    /// defaults to `false`.
+    #[serde(default)]
+    pub reserve_exempt: bool,
     /// Whether a home device daemon starts automatic verdict judges for pending proposals on
     /// this board when autopilot is off (`docs/DESIGN.md`, "Daemon dispatch", Boards off
     /// autopilot). Absent from servers that predate it, so it defaults to `true`.
@@ -1821,6 +1827,10 @@ pub struct BoardChange {
     pub usage_stop_at: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temporary: Option<bool>,
+    /// Whether this board is exempt from the account weekly usage reserve hard hold and
+    /// weekly pace throttling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserve_exempt: Option<bool>,
     /// Optional expiry time for `parallel_tasks` and/or `usage_stop_at`: the server
     /// stores the earlier value and restores it at `until`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1829,7 +1839,10 @@ pub struct BoardChange {
 
 impl BoardChange {
     pub fn is_empty(&self) -> bool {
-        self.parallel_tasks.is_none() && self.usage_stop_at.is_none() && self.temporary.is_none()
+        self.parallel_tasks.is_none()
+            && self.usage_stop_at.is_none()
+            && self.temporary.is_none()
+            && self.reserve_exempt.is_none()
     }
 
     /// The settings as `name=value`, in a fixed order, separated by `, `, with ` until <time>`
@@ -1844,6 +1857,9 @@ impl BoardChange {
         }
         if let Some(on) = self.temporary {
             parts.push(format!("temporary={on}"));
+        }
+        if let Some(on) = self.reserve_exempt {
+            parts.push(format!("reserve_exempt={on}"));
         }
         let mut out = parts.join(", ");
         if let Some(at) = self.until {
@@ -2150,6 +2166,7 @@ mod tests {
             parallel_tasks: Some(3),
             usage_stop_at: Some(99),
             temporary: None,
+            reserve_exempt: None,
             until: Some(until),
         };
         assert!(!timed.is_empty());
@@ -2160,6 +2177,32 @@ mod tests {
         assert_eq!(
             timed.approving_option(),
             "Apply: parallel_tasks=3, usage_stop_at=99 until 2026-11-22 01:02Z"
+        );
+        assert!(
+            serde_json::to_value(timed)
+                .unwrap()
+                .get("reserve_exempt")
+                .is_none()
+        );
+
+        let exempt = BoardChange {
+            reserve_exempt: Some(true),
+            ..Default::default()
+        };
+        assert!(!exempt.is_empty());
+        assert_eq!(exempt.settings(), "reserve_exempt=true");
+        assert_eq!(exempt.approving_option(), "Apply: reserve_exempt=true");
+        assert_eq!(
+            serde_json::to_value(exempt).unwrap(),
+            serde_json::json!({ "reserve_exempt": true })
+        );
+        assert!(
+            serde_json::from_value::<BoardChange>(serde_json::json!({
+                "reserve_exempt": true,
+                "unknown": 1
+            }))
+            .is_err(),
+            "BoardChange must keep deny_unknown_fields"
         );
 
         // Older server payloads without timed fields deserialize cleanly and omit them on write.

@@ -575,6 +575,7 @@ pub fn board_fixture(slug: &str, repos: &[&str]) -> Board {
         usage_stop_at: board_proto::USAGE_STOP_AT_DEFAULT,
         usage_stop_at_until: None,
         usage_stop_at_prev: None,
+        reserve_exempt: false,
         verdict_judges: true,
         goal_review_every_secs: None,
         kind: board_proto::BoardKind::Project,

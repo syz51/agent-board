@@ -740,6 +740,9 @@ pub fn board_line(board: &Board) -> String {
             }
         }
     }
+    if board.reserve_exempt {
+        line.push_str(" · reserve exempt");
+    }
     if !board.verdict_judges {
         line.push_str(" · verdict judges off");
     }
@@ -986,11 +989,15 @@ pub fn usage(
                 .iter()
                 .filter(|b| b.status != board_proto::BoardStatus::Closed)
                 .map(|b| {
-                    format!(
-                        "{} {}",
-                        b.slug,
-                        usage.pace_limit(b.parallel_tasks.max(1), now)
-                    )
+                    if b.reserve_exempt {
+                        format!("{} {} (reserve exempt)", b.slug, b.parallel_tasks.max(1))
+                    } else {
+                        format!(
+                            "{} {}",
+                            b.slug,
+                            usage.pace_limit(b.parallel_tasks.max(1), now)
+                        )
+                    }
                 })
                 .collect();
             if !limits.is_empty() {
@@ -2279,6 +2286,70 @@ mod tests {
             text.contains("pace: reserve 2.0% (until 2026-11-22 01:02Z, then 5.5%)"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn board_line_and_usage_summary_show_reserve_exempt() {
+        let now: Timestamp = "2026-11-22T00:00:00Z".parse().unwrap();
+        let mut exempt: Board = serde_json::from_value(json!({
+            "slug": "exempt", "title": "Exempt", "goal": "", "status": "active",
+            "repos": [], "autopilot": false, "parallel_tasks": 3, "usage_stop_at": 100,
+            "reserve_exempt": true,
+            "coordinator": null, "home_devices": [],
+            "counts": { "open": 0, "doing": 0, "blocked": 0, "review": 0, "done": 0,
+                        "dropped": 0, "ready": 0 },
+            "open_asks": 0, "created_at": now, "updated_at": now,
+        }))
+        .unwrap();
+        let line = board_line(&exempt);
+        assert!(line.contains(" · reserve exempt"), "{line}");
+
+        let normal: Board = serde_json::from_value(json!({
+            "slug": "normal", "title": "Normal", "goal": "", "status": "active",
+            "repos": [], "autopilot": false, "parallel_tasks": 2, "usage_stop_at": 100,
+            "reserve_exempt": false,
+            "coordinator": null, "home_devices": [],
+            "counts": { "open": 0, "doing": 0, "blocked": 0, "review": 0, "done": 0,
+                        "dropped": 0, "ready": 0 },
+            "open_asks": 0, "created_at": now, "updated_at": now,
+        }))
+        .unwrap();
+        assert!(!board_line(&normal).contains("reserve exempt"));
+
+        let reading = Usage {
+            five_hour: Some(board_proto::UsageWindow {
+                percent: 10.0,
+                resets_at: Some(now + TimeDelta::hours(4)),
+            }),
+            seven_day: Some(board_proto::UsageWindow {
+                percent: 96.0,
+                resets_at: Some(now + TimeDelta::days(3)),
+            }),
+            read_at: now - TimeDelta::minutes(1),
+            device: "mac".parse().unwrap(),
+            pace: Some(board_proto::UsagePace {
+                reserve: 5.0,
+                day_start: now - TimeDelta::hours(2),
+                anchor: 80.0,
+                line: 90.0,
+                projected: 96.0,
+                hard_since: Some(now - TimeDelta::minutes(1)),
+            }),
+            reserve_until: None,
+            reserve_prev: None,
+        };
+        let reserve = UsageReserve {
+            reserve: Some(5.0),
+            until: None,
+            previous: None,
+        };
+        let text = usage(Some(&reading), &reserve, &[exempt.clone(), normal], now);
+        assert!(
+            text.contains("tasks at once by pace: exempt 3 (reserve exempt), normal 0"),
+            "{text}"
+        );
+        exempt.reserve_exempt = false;
+        assert!(!board_line(&exempt).contains("reserve exempt"));
     }
 
     #[test]

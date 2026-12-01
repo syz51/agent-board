@@ -252,7 +252,7 @@ pub(crate) fn stalled(cx: &mut Ctx<'_>, quiet_ms: i64) -> Result<Vec<Stalled>> {
                s.since, s.sent_at, \
                EXISTS (SELECT 1 FROM events x WHERE x.board = b.slug AND x.seq > s.seq \
                  AND {DOING_MOVES}), \
-               b.usage_stop_at, b.parallel_tasks \
+               b.usage_stop_at, b.parallel_tasks, b.reserve_exempt \
              FROM boards b \
              LEFT JOIN agents a ON a.id = b.coordinator AND b.coordinator_expires_at > :now \
              LEFT JOIN telegram_stalled s ON s.board = b.slug \
@@ -281,7 +281,11 @@ pub(crate) fn stalled(cx: &mut Ctx<'_>, quiet_ms: i64) -> Result<Vec<Stalled>> {
                     r.get::<_, Option<i64>>(5)?,
                     r.get::<_, Option<i64>>(6)?,
                     r.get::<_, Option<bool>>(7)?.unwrap_or(false),
-                    (r.get::<_, u32>(8)?, r.get::<_, u32>(9)?),
+                    (
+                        r.get::<_, u32>(8)?,
+                        r.get::<_, u32>(9)?,
+                        r.get::<_, bool>(10)?,
+                    ),
                 ))
             },
         )?
@@ -292,14 +296,17 @@ pub(crate) fn stalled(cx: &mut Ctx<'_>, quiet_ms: i64) -> Result<Vec<Stalled>> {
         .collect();
     let fresh_usages: Vec<&board_proto::Usage> =
         usages.iter().filter(|u| u.fresh(cx.now)).collect();
-    let held = |(stop_at, parallel): (u32, u32)| {
+    let held = |(stop_at, parallel, reserve_exempt): (u32, u32, bool)| {
         let p = parallel.max(1);
         if !fresh_usages.is_empty() {
-            fresh_usages
-                .iter()
-                .all(|u| u.over(stop_at, cx.now).is_some() || u.pace_limit(p, cx.now) == 0)
+            fresh_usages.iter().all(|u| {
+                u.over(stop_at, cx.now).is_some()
+                    || (!reserve_exempt && u.pace_limit(p, cx.now) == 0)
+            })
         } else {
-            !usages.is_empty() && usages.iter().all(|u| u.pace_limit(p, cx.now) == 0)
+            !reserve_exempt
+                && !usages.is_empty()
+                && usages.iter().all(|u| u.pace_limit(p, cx.now) == 0)
         }
     };
     let mut kept = Vec::new();
