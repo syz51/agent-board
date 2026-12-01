@@ -7,6 +7,7 @@ use board_proto::{AgentId, Overlap, Runtime, Snapshot, Timestamp};
 use chrono::TimeDelta;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
 use crate::config::{Home, write_atomic};
 
@@ -263,9 +264,13 @@ pub struct SessionLocal {
     /// The session runs inside another agent session, so it does not take the T3 thread
     /// id it inherited (`identity::is_nested`).
     pub nested: bool,
-    /// The T3 thread that delegated this session's thread, once T3 named it.
+    /// The T3 thread that delegated this session's thread, once T3 or local launch state named it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub t3_parent: Option<String>,
+    /// The T3 thread id `t3_parent` was registered for when recorded before T3 answered for
+    /// `t3_thread` (e.g., from local `launched-threads/` state while `t3 thread show` was slow).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t3_parent_thread: Option<String>,
     /// The T3 thread the facts below were read for; they hold only for that thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub t3_thread: Option<String>,
@@ -298,6 +303,9 @@ pub struct ThreadRead {
     pub at: Timestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
+    /// Whether `parent` came from `delegatedFrom.threadId` rather than `parentThreadId`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delegated_from: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -657,6 +665,51 @@ pub fn prune_launched(home: &Home, age: std::time::Duration) -> Result<()> {
     prune_dir(&home.state_dir().join("subagents"), age)
 }
 
+/// Parent linkage saved locally when a T3 thread launches a top-level child thread via
+/// `t3_thread_launch` or `create_threads` (local launches carry neither `parentThreadId`
+/// nor `delegatedFrom` in `t3 thread show`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchedThread {
+    /// The launching parent's T3 thread id.
+    pub parent: String,
+    /// When the parent launched the child thread.
+    pub at: Timestamp,
+}
+
+fn launched_thread_path(home: &Home, child: &str) -> PathBuf {
+    let stem = safe_stem(child);
+    let name = if stem.len() <= 180 {
+        stem
+    } else {
+        let digest = Sha256::digest(child.as_bytes());
+        let mut hex = String::with_capacity(2 + digest.len() * 2);
+        hex.push_str("h-");
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{byte:02x}");
+        }
+        hex
+    };
+    home.state_dir()
+        .join("launched-threads")
+        .join(format!("{name}.json"))
+}
+
+/// Records the launching parent of a locally launched T3 child thread.
+pub fn save_launched_thread(home: &Home, child: &str, launched: &LaunchedThread) -> Result<()> {
+    write_json(&launched_thread_path(home, child), launched)
+}
+
+/// The local launch record for `child`, if a parent on this device launched it.
+pub fn load_launched_thread(home: &Home, child: &str) -> Option<LaunchedThread> {
+    read_json(&launched_thread_path(home, child))
+}
+
+/// Removes local launched-thread parent records older than `age`.
+pub fn prune_launched_threads(home: &Home, age: std::time::Duration) -> Result<()> {
+    prune_dir(&home.state_dir().join("launched-threads"), age)
+}
+
 /// The file stems of agent ids begin with their source and an encoded `:` ([`file_stem`]);
 /// the named state files (the daemon's, the hooks' breaker) never do.
 const AGENT_STEMS: [&str; 3] = ["t3_3a", "claude_3a", "codex_3a"];
@@ -812,6 +865,27 @@ mod tests {
     }
 
     #[test]
+    fn launched_threads_save_load_hash_long_ids_and_prune() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().to_path_buf());
+        let at: Timestamp = "2030-01-01T10:00:00Z".parse().unwrap();
+        let rec = LaunchedThread {
+            parent: "parent-thread-1".into(),
+            at,
+        };
+        let child = "mcp:launch:846b30e21bd540f85257e41cd620356146c40fcf0679cd595deac9a5c42377e9";
+        let long_child = format!("mcp:launch:{}", "a:b".repeat(80));
+        save_launched_thread(&home, child, &rec).unwrap();
+        save_launched_thread(&home, &long_child, &rec).unwrap();
+        assert_eq!(load_launched_thread(&home, child), Some(rec.clone()));
+        assert_eq!(load_launched_thread(&home, &long_child), Some(rec));
+        assert_eq!(load_launched_thread(&home, "other-thread"), None);
+        prune_launched_threads(&home, std::time::Duration::ZERO).unwrap();
+        assert_eq!(load_launched_thread(&home, child), None);
+        assert_eq!(load_launched_thread(&home, &long_child), None);
+    }
+
+    #[test]
     fn an_overlap_shows_once_an_hour_and_then_only_for_a_newer_change() {
         let start: Timestamp = "2026-11-08T10:00:00Z".parse().unwrap();
         let mins = TimeDelta::minutes;
@@ -953,6 +1027,7 @@ mod tests {
         let nested = SessionLocal {
             nested: true,
             t3_parent: Some("parent-1".into()),
+            t3_parent_thread: None,
             t3_thread: Some("thread-1".into()),
             t3_title: Some("Fix the parser".into()),
             t3_link: Some("https://app.example.test/threads/env-1/thread-1".into()),
@@ -965,6 +1040,7 @@ mod tests {
             thread: "thread-1".into(),
             at: chrono::Utc::now(),
             parent: None,
+            delegated_from: false,
             title: Some("Fix the parser".into()),
             link: None,
         };

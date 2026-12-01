@@ -663,11 +663,30 @@ async fn the_servers_idle_notice_wakes_the_owner_away_from_its_doing_task() {
             "worker".to_owned(),
             format!(
                 "board factory: your factory-7 is in doing, and you have been away from it since \
-                 {since}. Continue it, or park it by what it waits on: review with a note naming \
-                 the PR, blocked with the reason, or open with your handoff\n\
+                 {since}. If you are waiting on an unanswered question to the user, do not \
+                 override it or proceed on your own: park it instead (ask_user + status=blocked, \
+                 or status=blocked with blocked_reason). Otherwise, continue it, or park it by what \
+                 it waits on: review with a note naming the PR, blocked with the reason, or open \
+                 with your handoff\n\
                  Continue from this and the board delta in this prompt, if there is one."
             )
         )]
+    );
+    let sent = &e.t3.sends()[0].1;
+    let guard_idx = sent
+        .find("do not override it or proceed on your own")
+        .expect("idle wake must forbid overriding an unanswered user question");
+    let continue_idx = sent
+        .find("Otherwise, continue it")
+        .expect("idle wake must keep fallback continuation wording");
+    assert!(
+        guard_idx < continue_idx,
+        "unanswered-question guardrail must precede continuation instruction: {sent}"
+    );
+    assert!(
+        sent.contains("ask_user + status=blocked")
+            && sent.contains("status=blocked with blocked_reason"),
+        "idle wake must name both user-wait parking paths: {sent}"
     );
     assert!(
         logs.text().contains("woke t3:worker: idle"),

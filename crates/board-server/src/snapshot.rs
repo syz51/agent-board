@@ -1589,7 +1589,7 @@ fn alerts(cx: &Ctx<'_>, agent: &Agent, since: i64, seq: i64) -> Result<(Vec<Aler
                     Alert {
                         alert: format!("{task} sat in doing while {away} was away for {since}"),
                         action: format!(
-                            "continue {task}, or park it by what it waits on: review with a note naming the PR, blocked with the reason, or open with a handoff"
+                            "if waiting on an unanswered question to the user, do not override it or proceed on your own: park {task} instead (ask_user + status=blocked, or status=blocked with blocked_reason); otherwise continue {task}, or park it by what it waits on: review with a note naming the PR, blocked with the reason, or open with a handoff"
                         ),
                         rank: rank(IDLE_DOING),
                     },

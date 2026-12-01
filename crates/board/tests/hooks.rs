@@ -4202,6 +4202,374 @@ fn a_delegated_thread_t3_missed_at_start_registers_its_parent_with_its_title() {
     assert_eq!(e.last_registered()["native_ids"]["t3_parent"], "parent-1");
 }
 
+#[cfg(unix)]
+#[test]
+fn remote_delegated_t3_thread_launch_registers_t3_parent_without_pr_route_and_ignores_forks() {
+    const REMOTE_CHILD: &str = "mcp:launch:remote-child-1";
+    const FORK_CHILD: &str = "user-fork-thread-1";
+    const LINK: &str = "https://app.example.test/threads/env-1/remote-child-1";
+    let e = env();
+    let (t3, _, answer) = fake_t3(&e.home, true);
+    let files = SessionFiles::of(&e);
+
+    // Cross-environment `t3_thread_launch` has `parentThreadId: null`, `relationshipToParent: null`,
+    // and `delegatedFrom.threadId` naming its parent.
+    let remote_body = json!({"thread": {
+        "threadId": REMOTE_CHILD,
+        "title": "Remote work",
+        "link": LINK,
+        "parentThreadId": null,
+        "relationshipToParent": null,
+        "delegatedFrom": {
+            "environmentId": "env-origin",
+            "threadId": "parent-remote-1",
+            "title": "Parent"
+        }
+    }});
+    std::fs::write(&answer, remote_body.to_string()).unwrap();
+    let remote_agent = format!("t3:{REMOTE_CHILD}");
+    let remote_env = [
+        ("T3CODE_THREAD_ID", REMOTE_CHILD),
+        ("T3CODE_CLI_PATH", t3.as_str()),
+    ];
+    e.stub.on(
+        "POST /v1/agents",
+        agent_fixture(&remote_agent, DEVICE, AgentState::Running),
+    );
+    e.stub.on(
+        "GET /v1/snapshot",
+        snapshot_fixture(SnapshotKind::Full, SNAPSHOT, 812),
+    );
+    e.stub.on(
+        &format!("POST /v1/agents/{}/state", enc(&remote_agent)),
+        agent_fixture(&remote_agent, DEVICE, AgentState::Running),
+    );
+
+    let (start_reply, _) = e.hook_env(
+        "session-start",
+        "claude",
+        e.with("SessionStart", json!({"source": "startup"})),
+        &remote_env,
+    );
+    let start_ctx = e.context(&start_reply, "SessionStart");
+    // Top-level `t3_thread_launch` threads DO have `watch_pull_request`, so they must NOT
+    // receive `DELEGATED_PR_ROUTE`.
+    assert!(
+        !start_ctx.contains("PR waiting on checks, unless your brief says otherwise"),
+        "top-level launched thread must not receive delegated PR route: {start_ctx}"
+    );
+    // Background read brings `delegatedFrom.threadId` as `t3_parent` on the next prompt.
+    files.read_done(&e);
+    e.stub.clear();
+    e.hook_env(
+        "user-prompt-submit",
+        "claude",
+        e.with("UserPromptSubmit", json!({"prompt": "continue"})),
+        &remote_env,
+    );
+    let reg = e.last_registered();
+    assert_eq!(reg["title"], "Remote work");
+    assert_eq!(reg["native_ids"]["t3_link"], LINK);
+    assert_eq!(reg["native_ids"]["t3_parent"], "parent-remote-1");
+
+    // A user-forked thread (`relationshipToParent: "fork"`, no `delegatedFrom`) must NEVER
+    // receive `t3_parent`.
+    let fork_body = json!({"thread": {
+        "threadId": FORK_CHILD,
+        "title": "Forked chat",
+        "parentThreadId": "parent-remote-1",
+        "relationshipToParent": "fork",
+        "delegatedFrom": null
+    }});
+    std::fs::write(&answer, fork_body.to_string()).unwrap();
+    let fork_agent = format!("t3:{FORK_CHILD}");
+    let fork_env = [
+        ("T3CODE_THREAD_ID", FORK_CHILD),
+        ("T3CODE_CLI_PATH", t3.as_str()),
+    ];
+    e.stub.clear();
+    e.stub.on(
+        "POST /v1/agents",
+        agent_fixture(&fork_agent, DEVICE, AgentState::Running),
+    );
+    e.stub.on(
+        &format!("POST /v1/agents/{}/state", enc(&fork_agent)),
+        agent_fixture(&fork_agent, DEVICE, AgentState::Running),
+    );
+    e.hook_env(
+        "session-start",
+        "claude",
+        json!({
+            "session_id": "sess-fork",
+            "cwd": e.repo,
+            "hook_event_name": "SessionStart",
+            "source": "startup"
+        }),
+        &fork_env,
+    );
+    let fork_read = e.home.join("state/thread-reads/claude-sess-fork.json");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !fork_read.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        fork_read.exists(),
+        "background read for fork did not finish"
+    );
+    e.stub.clear();
+    e.hook_env(
+        "user-prompt-submit",
+        "claude",
+        json!({
+            "session_id": "sess-fork",
+            "cwd": e.repo,
+            "hook_event_name": "UserPromptSubmit",
+            "prompt": "hi"
+        }),
+        &fork_env,
+    );
+    let fork_reg = e.last_registered();
+    assert_eq!(fork_reg["title"], "Forked chat");
+    assert!(
+        fork_reg["native_ids"].get("t3_parent").is_none(),
+        "user-forked thread must not register t3_parent: {fork_reg}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn local_t3_thread_launch_and_create_threads_handoff_registers_t3_parent() {
+    const PARENT: &str = "6564a580-803f-4f86-81da-de9addfb7384";
+    const CHILD_LAUNCH: &str =
+        "mcp:launch:846b30e21bd540f85257e41cd620356146c40fcf0679cd595deac9a5c42377e9";
+    const CHILD_BATCH: &str = "mcp:launch:batch-child-2";
+    const CHILD_LATE: &str = "mcp:launch:late-race-child-3";
+    let e = env();
+    // Slow `t3` returning NO parent/delegatedFrom (exactly what local T3 launches produce).
+    let (t3, _, answer) = fake_t3(&e.home, true);
+    let local_body = json!({"thread": {
+        "threadId": CHILD_LAUNCH,
+        "title": "Stage 0E promotion",
+        "parentThreadId": null,
+        "relationshipToParent": null,
+        "delegatedFrom": null
+    }});
+    std::fs::write(&answer, local_body.to_string()).unwrap();
+
+    let parent_agent = format!("t3:{PARENT}");
+    let parent_env = [
+        ("T3CODE_THREAD_ID", PARENT),
+        ("T3CODE_CLI_PATH", t3.as_str()),
+    ];
+    e.stub.on(
+        "POST /v1/agents",
+        agent_fixture(&parent_agent, DEVICE, AgentState::Running),
+    );
+    e.stub.on(
+        "GET /v1/snapshot",
+        snapshot_fixture(SnapshotKind::Full, SNAPSHOT, 812),
+    );
+    e.stub.on(
+        &format!("POST /v1/agents/{}/state", enc(&parent_agent)),
+        agent_fixture(&parent_agent, DEVICE, AgentState::Running),
+    );
+
+    // 1. Parent runs `mcp_t3-code_tool_call` for `t3_thread_launch` and `mcp__t3-code__create_threads`.
+    e.hook_env(
+        "post-tool-use",
+        "claude",
+        json!({
+            "session_id": "sess-parent",
+            "cwd": e.repo,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "mcp_t3-code_tool_call",
+            "tool_input": {"name": "t3_thread_launch", "arguments": {"title": "Stage 0E"}},
+            "tool_response": [{"type": "text", "text": json!({"threadId": CHILD_LAUNCH}).to_string()}]
+        }),
+        &parent_env,
+    );
+    e.hook_env(
+        "post-tool-use",
+        "claude",
+        json!({
+            "session_id": "sess-parent",
+            "cwd": e.repo,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "mcp__t3-code__create_threads",
+            "tool_input": {"threads": [{"prompt": "batch"}]},
+            "tool_response": {"threads": [{"threadId": CHILD_BATCH}]}
+        }),
+        &parent_env,
+    );
+
+    // 2. Launched child runs `SessionStart`: even though `t3` is slow and omits `delegatedFrom`,
+    //    `t3_parent` is registered immediately on `SessionStart`, without `DELEGATED_PR_ROUTE`.
+    let child_agent = format!("t3:{CHILD_LAUNCH}");
+    let child_env = [
+        ("T3CODE_THREAD_ID", CHILD_LAUNCH),
+        ("T3CODE_CLI_PATH", t3.as_str()),
+    ];
+    e.stub.clear();
+    e.stub.on(
+        "POST /v1/agents",
+        agent_fixture(&child_agent, DEVICE, AgentState::Running),
+    );
+    e.stub.on(
+        &format!("POST /v1/agents/{}/state", enc(&child_agent)),
+        agent_fixture(&child_agent, DEVICE, AgentState::Running),
+    );
+    let (reply, _) = e.hook_env(
+        "session-start",
+        "claude",
+        json!({
+            "session_id": "sess-child-1",
+            "cwd": e.repo,
+            "hook_event_name": "SessionStart",
+            "source": "startup"
+        }),
+        &child_env,
+    );
+    let ctx = e.context(&reply, "SessionStart");
+    assert!(
+        !ctx.contains("PR waiting on checks, unless your brief says otherwise"),
+        "local t3_thread_launch child must not get delegated PR route: {ctx}"
+    );
+    let child_reg = e.last_registered();
+    assert_eq!(child_reg["id"], child_agent);
+    assert_eq!(child_reg["native_ids"]["t3_parent"], PARENT);
+
+    // Once the slow background read finishes with the title, the next prompt registers the title
+    // while preserving `t3_parent`.
+    let child_read = e.home.join("state/thread-reads/claude-sess-child-1.json");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !child_read.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(child_read.exists(), "background read did not finish");
+    e.stub.clear();
+    e.hook_env(
+        "user-prompt-submit",
+        "claude",
+        json!({
+            "session_id": "sess-child-1",
+            "cwd": e.repo,
+            "hook_event_name": "UserPromptSubmit",
+            "prompt": "go"
+        }),
+        &child_env,
+    );
+    let updated = e.last_registered();
+    assert_eq!(updated["title"], "Stage 0E promotion");
+    assert_eq!(updated["native_ids"]["t3_parent"], PARENT);
+
+    // 3. `create_threads` child also receives `t3_parent` immediately.
+    let batch_agent = format!("t3:{CHILD_BATCH}");
+    e.stub.clear();
+    e.stub.on(
+        "POST /v1/agents",
+        agent_fixture(&batch_agent, DEVICE, AgentState::Running),
+    );
+    e.hook_env(
+        "session-start",
+        "claude",
+        json!({
+            "session_id": "sess-child-2",
+            "cwd": e.repo,
+            "hook_event_name": "SessionStart",
+            "source": "startup"
+        }),
+        &[
+            ("T3CODE_THREAD_ID", CHILD_BATCH),
+            ("T3CODE_CLI_PATH", t3.as_str()),
+        ],
+    );
+    assert_eq!(e.last_registered()["native_ids"]["t3_parent"], PARENT);
+
+    // 4. Late-race case: child runs `SessionStart` BEFORE parent's `PostToolUse` writes the
+    //    record, then picks up `t3_parent` once on the next `UserPromptSubmit` without
+    //    re-registering on subsequent prompts. Use a missing `t3` binary so no background
+    //    `read-thread` process can race with the prompts.
+    let no_t3 = e.home.join("no-t3");
+    let late_agent = format!("t3:{CHILD_LATE}");
+    let late_env = [
+        ("T3CODE_THREAD_ID", CHILD_LATE),
+        ("T3CODE_CLI_PATH", no_t3.to_str().unwrap()),
+    ];
+    e.stub.clear();
+    e.stub.on(
+        "POST /v1/agents",
+        agent_fixture(&late_agent, DEVICE, AgentState::Running),
+    );
+    e.stub.on(
+        &format!("POST /v1/agents/{}/state", enc(&late_agent)),
+        agent_fixture(&late_agent, DEVICE, AgentState::Running),
+    );
+    e.hook_env(
+        "session-start",
+        "claude",
+        json!({
+            "session_id": "sess-child-3",
+            "cwd": e.repo,
+            "hook_event_name": "SessionStart",
+            "source": "startup"
+        }),
+        &late_env,
+    );
+    assert!(
+        e.last_registered()["native_ids"].get("t3_parent").is_none(),
+        "no parent recorded yet"
+    );
+    // Parent PostToolUse arrives even on a `BOARD_MANAGED=1` managed worker and saves the handoff.
+    e.hook_env(
+        "post-tool-use",
+        "claude",
+        json!({
+            "session_id": "sess-parent",
+            "cwd": e.repo,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "mcp__t3-code__t3_thread_launch",
+            "tool_input": {"title": "Late"},
+            "tool_response": {"threadId": CHILD_LATE}
+        }),
+        &[
+            ("T3CODE_THREAD_ID", PARENT),
+            ("T3CODE_CLI_PATH", t3.as_str()),
+            ("BOARD_MANAGED", "1"),
+        ],
+    );
+    e.stub.clear();
+    e.hook_env(
+        "user-prompt-submit",
+        "claude",
+        json!({
+            "session_id": "sess-child-3",
+            "cwd": e.repo,
+            "hook_event_name": "UserPromptSubmit",
+            "prompt": "first"
+        }),
+        &late_env,
+    );
+    assert_eq!(e.last_registered()["native_ids"]["t3_parent"], PARENT);
+    // Subsequent prompt does not re-register the already-cached parent.
+    e.stub.clear();
+    e.hook_env(
+        "user-prompt-submit",
+        "claude",
+        json!({
+            "session_id": "sess-child-3",
+            "cwd": e.repo,
+            "hook_event_name": "UserPromptSubmit",
+            "prompt": "second"
+        }),
+        &late_env,
+    );
+    assert!(
+        e.registered().is_empty(),
+        "cached local parent should not trigger redundant registrations: {:?}",
+        e.registered()
+    );
+}
+
 /// Runs a hook two `claude` processes deep, as a `claude -p` started from a T3 thread's
 /// shell runs it: board <- claude <- claude <- this test. Both `claude`s are bash under
 /// that name, so the real process table shows the chain.

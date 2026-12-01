@@ -736,7 +736,31 @@ async fn handle(
 ) -> Result<Reply> {
     let env = |name: &str| std::env::var(name).ok();
     let hooks_disabled = hooks_disabled_by_env(env);
+    let hooks_explicitly_off = env(AGENT_BOARD_HOOKS_ENV).is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "off" | "0" | "false" | "no" | "disabled"
+        )
+    });
     if hooks_disabled && suppressed_when_managed(event) {
+        // A daemon-managed T3 worker (`BOARD_MANAGED=1`) still records local
+        // `t3_thread_launch` / `create_threads` children so they register `t3_parent`.
+        if !hooks_explicitly_off
+            && event == HookEvent::PostToolUse
+            && is_thread_launch_tool(input)
+            && t3_identity_applies(explicit_agent, env)
+            && let Some(parent) = t3_thread_id()
+        {
+            let session = input["session_id"].as_str().filter(|s| !s.is_empty());
+            if detect_subagent_from_input_and_env(runtime, input, env, session).is_none()
+                && let Ok(home) = Home::from_env()
+                && !nested_session(&home, event, runtime, session, explicit_agent)
+                    .await
+                    .unwrap_or(true)
+            {
+                record_launched_t3_threads(&home, &parent, input, Utc::now());
+            }
+        }
         return Ok(Reply::Nothing);
     }
     let mut steps = Steps::new(event, started);
@@ -850,6 +874,10 @@ async fn handle(
         if let Err(err) = state::prune_launched(&home, AGENT_FILE_AGE) {
             tracing::debug!("pruning subagent records: {err:#}");
         }
+        // Records of top-level T3 threads launched a week ago via t3_thread_launch / create_threads.
+        if let Err(err) = state::prune_launched_threads(&home, AGENT_FILE_AGE) {
+            tracing::debug!("pruning launched thread records: {err:#}");
+        }
     }
     let config = Config::load(&home)?;
     let Ok((server, device)) = config.require_login() else {
@@ -899,6 +927,8 @@ async fn handle(
         return Ok(Reply::Nothing);
     };
     steps.mark("agent");
+    // The agent is the T3 thread it runs in.
+    let own_thread = !nested && t3_identity_applies(explicit_agent, env);
     // Suppress board snapshot/lifecycle hooks for daemon-managed runs (including T3-hosted
     // managed runs where `t3 thread start` cannot inject `AGENT_BOARD_HOOKS=off`) BEFORE
     // touching the relay socket or spawning a Keychain lookup.
@@ -906,6 +936,13 @@ async fn handle(
         && !hooks_explicitly_enabled_by_env(env)
         && is_managed_local_run(&home, &agent)
     {
+        if event == HookEvent::PostToolUse
+            && subagent.is_none()
+            && own_thread
+            && let Some(parent) = t3_thread_id()
+        {
+            record_launched_t3_threads(&home, &parent, input, Utc::now());
+        }
         return Ok(Reply::Nothing);
     }
     let now = Utc::now();
@@ -942,11 +979,19 @@ async fn handle(
         return Ok(Reply::Nothing);
     }
     // Before any return below: the background subagent works on after the turn that
-    // launched it ends, which clears what the agent's state knew of that turn.
+    // launched it ends, which clears what the agent's state knew of that turn; and a local
+    // `t3_thread_launch` / `create_threads` child needs its parent recorded even while the
+    // server breaker is open.
     if post && subagent.is_none() {
         if let Some(id) = launched_subagent(input) {
             let launched = local.turn_launch();
             state::save_launched(&home, &agent, &id, &launched)?;
+        }
+        if event == HookEvent::PostToolUse
+            && own_thread
+            && let Some(parent) = t3_thread_id()
+        {
+            record_launched_t3_threads(&home, &parent, input, now);
         }
         if runtime == Runtime::Antigravity && input["tool_name"] == "invoke_subagent" {
             local.last_subagent_launch_at = Some(now);
@@ -978,20 +1023,21 @@ async fn handle(
     };
     // Local work comes before the server's share of the budget is set, so a slow work tree
     // or T3 never looks like a slow server. T3 is asked while the Keychain lookup runs.
-    // The agent is the T3 thread it runs in.
-    let own_thread = !nested && t3_identity_applies(explicit_agent, env);
     let t3 = match event {
         _ if !own_thread || subagent.is_some() => None,
         // A hook that skips the server registers nothing, so T3's answer would go unused.
         _ if breaker.open_at(now).is_some() => None,
         HookEvent::SessionStart => thread_at_start(&home, runtime, session, now).await,
         HookEvent::Stop => thread_renamed(&home, runtime, session, now).await,
-        // Mid-session, only what a background read found ([`read_later`]): at each prompt,
-        // and with a tool call's heartbeat, so a registration that keeps failing costs a
-        // tool call no more than the heartbeat does.
-        HookEvent::UserPromptSubmit => thread_read_later(&home, runtime, session, now),
+        // Mid-session, only what a background read found ([`read_later`]) or a locally
+        // launched thread parent written after `SessionStart`: at each prompt, and with a
+        // tool call's heartbeat, so a registration that keeps failing costs a tool call no
+        // more than the heartbeat does.
+        HookEvent::UserPromptSubmit => thread_read_later(&home, runtime, session, now)
+            .or_else(|| local_launched_parent_update(&home, runtime, session, now)),
         HookEvent::PostToolUse | HookEvent::PostToolUseFailure if heartbeat_due(last_beat, now) => {
             thread_read_later(&home, runtime, session, now)
+                .or_else(|| local_launched_parent_update(&home, runtime, session, now))
         }
         _ => None,
     };
@@ -1274,6 +1320,144 @@ fn parse_json_or_embedded_object(text: &str) -> Option<Value> {
         }
     }
     None
+}
+
+/// T3 MCP tools that launch top-level child threads whose `t3 thread show` output omits
+/// `parentThreadId` and `delegatedFrom` on local launches.
+const THREAD_LAUNCH_TOOLS: [&str; 2] = ["t3_thread_launch", "create_threads"];
+
+fn is_thread_launch_tool(input: &Value) -> bool {
+    let Some(tool) = input["tool_name"].as_str() else {
+        return false;
+    };
+    if THREAD_LAUNCH_TOOLS.contains(&tool) {
+        return true;
+    }
+    if let Some((_, name)) = tool.strip_prefix("mcp__").and_then(|t| t.rsplit_once("__")) {
+        if THREAD_LAUNCH_TOOLS.contains(&name) {
+            return true;
+        }
+        if name == "tool_call" {
+            return input["tool_input"]["name"]
+                .as_str()
+                .is_some_and(|n| THREAD_LAUNCH_TOOLS.contains(&n));
+        }
+    }
+    if let Some(rest) = tool.strip_prefix("mcp_t3-code_") {
+        if THREAD_LAUNCH_TOOLS.contains(&rest) {
+            return true;
+        }
+        if rest == "tool_call" {
+            return input["tool_input"]["name"]
+                .as_str()
+                .is_some_and(|n| THREAD_LAUNCH_TOOLS.contains(&n));
+        }
+    }
+    if tool == "call_mcp_tool" {
+        return ["ToolName", "tool_name", "name"]
+            .iter()
+            .filter_map(|k| input["tool_input"][k].as_str())
+            .any(|n| THREAD_LAUNCH_TOOLS.contains(&n));
+    }
+    false
+}
+
+fn valid_thread_id(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty()
+        || s.chars().count() > board_proto::NATIVE_ID_CHARS_MAX
+        || s.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    Some(s.to_owned())
+}
+
+fn push_unique_thread_id(raw: &Value, out: &mut Vec<String>) {
+    if let Some(id) = raw.as_str().and_then(valid_thread_id)
+        && !out.contains(&id)
+    {
+        out.push(id);
+    }
+}
+
+fn extract_launched_thread_ids(value: &Value, depth: u8, out: &mut Vec<String>) {
+    if depth == 0 {
+        return;
+    }
+    match value {
+        Value::String(s) => {
+            if let Ok(parsed) = serde_json::from_str::<Value>(s)
+                && matches!(parsed, Value::Object(_) | Value::Array(_))
+            {
+                extract_launched_thread_ids(&parsed, depth - 1, out);
+            } else if let Some(parsed) = parse_json_or_embedded_object(s) {
+                extract_launched_thread_ids(&parsed, depth - 1, out);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                if item["type"].as_str() == Some("text")
+                    && let Some(text) = item["text"].as_str()
+                {
+                    extract_launched_thread_ids(&Value::String(text.to_owned()), depth - 1, out);
+                } else if item.is_object() {
+                    extract_launched_thread_ids(item, depth - 1, out);
+                }
+            }
+        }
+        Value::Object(map) => {
+            if map.get("isError").and_then(Value::as_bool) == Some(true) {
+                return;
+            }
+            if let Some(v) = map.get("threadId") {
+                push_unique_thread_id(v, out);
+            }
+            if let Some(thread) = map.get("thread") {
+                push_unique_thread_id(&thread["threadId"], out);
+            }
+            for list_key in ["threads", "results", "created"] {
+                if let Some(Value::Array(items)) = map.get(list_key) {
+                    for item in items {
+                        push_unique_thread_id(&item["threadId"], out);
+                        push_unique_thread_id(&item["thread"]["threadId"], out);
+                    }
+                }
+            }
+            for envelope_key in ["structuredContent", "content", "result", "output"] {
+                if let Some(inner) = map.get(envelope_key) {
+                    extract_launched_thread_ids(inner, depth - 1, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Child T3 thread ids created by a `t3_thread_launch` or `create_threads` tool call.
+fn launched_t3_threads(input: &Value) -> Vec<String> {
+    if !is_thread_launch_tool(input) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    extract_launched_thread_ids(&input["tool_response"], 8, &mut out);
+    out
+}
+
+/// Saves `$BOARD_HOME/state/launched-threads/` records for each non-self child thread in a
+/// `PostToolUse` `t3_thread_launch` / `create_threads` response.
+fn record_launched_t3_threads(home: &Home, parent: &str, input: &Value, now: Timestamp) {
+    for child in launched_t3_threads(input) {
+        if child != parent {
+            let record = state::LaunchedThread {
+                parent: parent.to_owned(),
+                at: now,
+            };
+            if let Err(err) = state::save_launched_thread(home, &child, &record) {
+                tracing::debug!("recording launched thread {child}: {err:#}");
+            }
+        }
+    }
 }
 
 /// `text` with its `hold:` lines replaced by one for a subagent the hold lets work on, which
@@ -1758,13 +1942,15 @@ enum Source {
     Asked(Timestamp),
     /// A background read ([`read_later`]) that asked T3 at this time.
     Read(Timestamp),
+    /// A local `launched-threads/` parent record discovered after `SessionStart`.
+    LocalParent,
 }
 
 impl Source {
-    /// When T3 gave the facts; `None` for the cache.
+    /// When T3 gave the facts; `None` for the cache or a local-only parent lookup.
     fn at(self) -> Option<Timestamp> {
         match self {
-            Self::Cache => None,
+            Self::Cache | Self::LocalParent => None,
             Self::Asked(at) | Self::Read(at) => Some(at),
         }
     }
@@ -1783,10 +1969,59 @@ fn registered(cached: &SessionLocal, thread: &str) -> ThreadFacts {
         return ThreadFacts::default();
     }
     ThreadFacts {
-        parent: cached.t3_parent.clone(),
+        parent: registered_parent(cached, thread),
+        delegated_from: false,
         title: cached.t3_title.clone(),
         link: cached.t3_link.clone(),
     }
+}
+
+/// The `t3_parent` already registered for `thread`, whether recorded with full T3 facts
+/// (`t3_thread`) or from local launch state while T3 was slow (`t3_parent_thread`).
+/// When `t3_parent_thread` is set, `t3_parent` belongs exclusively to that thread so it
+/// never leaks onto an earlier `t3_thread` in the same session cache.
+fn registered_parent(cached: &SessionLocal, thread: &str) -> Option<String> {
+    let owner = cached
+        .t3_parent_thread
+        .as_deref()
+        .or(cached.t3_thread.as_deref());
+    (owner == Some(thread))
+        .then(|| cached.t3_parent.clone())
+        .flatten()
+}
+
+/// The parent T3 thread recorded locally when a parent launched `child` via
+/// `t3_thread_launch` or `create_threads`, if still fresh and not self-referencing.
+fn launched_thread_parent(home: &Home, child: &str, now: Timestamp) -> Option<String> {
+    let record = state::load_launched_thread(home, child)?;
+    let max_age = chrono::TimeDelta::from_std(AGENT_FILE_AGE).ok()?;
+    if now.signed_duration_since(record.at) > max_age {
+        return None;
+    }
+    valid_thread_id(&record.parent).filter(|p| p != child)
+}
+
+/// Resolves `t3_parent` for `thread_id` from T3's reported `facts` or a local
+/// `t3_thread_launch` / `create_threads` handoff record:
+/// - `delegate_task` children (`thread:delegated-task:…`) keep `facts.parent` from
+///   `parentThreadId` (or `delegatedFrom.threadId`).
+/// - Cross-environment `t3_thread_launch` children keep `facts.parent` when it came from
+///   `delegatedFrom.threadId` (`facts.delegated_from`).
+/// - Local `t3_thread_launch` / `create_threads` children fall back to the parent recorded
+///   in `$BOARD_HOME/state/launched-threads/` by the parent's `PostToolUse` hook.
+/// - User-forked and unrelated threads keep `None`.
+fn resolve_t3_parent(
+    home: &Home,
+    thread_id: &str,
+    facts: &ThreadFacts,
+    now: Timestamp,
+) -> Option<String> {
+    let from_t3 = (delegated_thread(thread_id) || facts.delegated_from)
+        .then_some(facts.parent.as_deref())
+        .flatten()
+        .and_then(valid_thread_id)
+        .filter(|p| p != thread_id);
+    from_t3.or_else(|| launched_thread_parent(home, thread_id, now))
 }
 
 /// Whether a background read for this session may be running: one started less than
@@ -1798,9 +2033,10 @@ fn reading(cached: &SessionLocal, now: Timestamp) -> bool {
 /// What T3 says of this session's thread at `SessionStart`: from the session's cache once
 /// the hooks registered it, else from a background read that finished
 /// ([`thread_read_later`]), else asked of T3, unless a background read is running. The
-/// parent is kept only for a thread T3 started for a parent's `delegate_task`. `None`
-/// outside T3 or when T3 does not answer in time; then a background read brings the answer
-/// to a later hook.
+/// parent is kept for `delegate_task` children, cross-environment `delegatedFrom` launches,
+/// and locally recorded `t3_thread_launch` / `create_threads` children (never user forks).
+/// `None` outside T3 or when T3 does not answer in time; then a background read brings the
+/// answer to a later hook.
 async fn thread_at_start(
     home: &Home,
     runtime: Runtime,
@@ -1812,7 +2048,10 @@ async fn thread_at_start(
         .and_then(|s| state::load_session(home, runtime, s))
         .unwrap_or_default();
     if cached.t3_thread.as_deref() == Some(id.as_str()) {
-        let facts = registered(&cached, &id);
+        let mut facts = registered(&cached, &id);
+        if facts.parent.is_none() {
+            facts.parent = launched_thread_parent(home, &id, now);
+        }
         return Some(SeenThread {
             id,
             facts,
@@ -1837,13 +2076,36 @@ async fn thread_at_start(
             return None;
         }
     };
-    if !delegated_thread(&id) {
-        facts.parent = None;
-    }
+    facts.parent = resolve_t3_parent(home, &id, &facts, now);
     Some(SeenThread {
         id,
         facts,
         from: Source::Asked(now),
+    })
+}
+
+/// Picks up a local `launched-threads/` parent record written after `SessionStart` (e.g.
+/// when the child's `SessionStart` raced ahead of the parent's `PostToolUse` hook), if this
+/// session has not yet registered a `t3_parent` for the current thread.
+fn local_launched_parent_update(
+    home: &Home,
+    runtime: Runtime,
+    session: Option<&str>,
+    now: Timestamp,
+) -> Option<SeenThread> {
+    let id = t3_thread_id()?;
+    let session = session?;
+    let cached = state::load_session(home, runtime, session).unwrap_or_default();
+    if registered_parent(&cached, &id).is_some() {
+        return None;
+    }
+    let parent = launched_thread_parent(home, &id, now)?;
+    let mut facts = registered(&cached, &id);
+    facts.parent = Some(parent);
+    Some(SeenThread {
+        id,
+        facts,
+        from: Source::LocalParent,
     })
 }
 
@@ -1863,17 +2125,17 @@ fn thread_read_later(
     let read = state::load_thread_read(home, runtime, session)?;
     let cached = state::load_session(home, runtime, session).unwrap_or_default();
     let had = registered(&cached, &id);
+    let had_parent = registered_parent(&cached, &id);
     let mut facts = ThreadFacts {
         parent: read.parent,
+        delegated_from: read.delegated_from,
         title: read.title,
         link: read.link,
     };
-    if !delegated_thread(&id) {
-        facts.parent = None;
-    }
+    facts.parent = resolve_t3_parent(home, &id, &facts, now);
     let older = cached.t3_thread.as_deref() == Some(id.as_str())
         && cached.t3_facts_at.is_some_and(|at| at >= read.at);
-    let new_parent = facts.parent.is_some() && facts.parent != had.parent;
+    let new_parent = facts.parent.is_some() && facts.parent != had_parent;
     let news = new_parent || thread_changed(had.title.as_deref(), had.link.as_deref(), &facts);
     if read.thread != id || older || due(Some(read.at), now, TITLE_REFRESH) || !news {
         if let Err(err) = state::remove_thread_read(home, runtime, session) {
@@ -1881,7 +2143,7 @@ fn thread_read_later(
         }
         return None;
     }
-    facts.parent = facts.parent.or(had.parent);
+    facts.parent = facts.parent.or(had_parent);
     Some(SeenThread {
         id,
         facts,
@@ -1890,7 +2152,7 @@ fn thread_read_later(
 }
 
 /// At `Stop`: when a title check is due ([`title_check_due`]), what T3 says of this
-/// session's thread, when its title or link differs from what the hooks registered
+/// session's thread, when its title, link or parent differs from what the hooks registered
 /// ([`thread_changed`]); else, or when T3 is too slow, what a finished background read
 /// found ([`thread_read_later`]). A due check is asked first, since a read may predate a
 /// rename. A check that finds no change or no answer, or that started a background read
@@ -1909,9 +2171,11 @@ async fn thread_renamed(
     let session = session?;
     let mut cached = state::load_session(home, runtime, session)?;
     if !title_check_due(cached.title_checked_at, now) || reading(&cached, now) {
-        return thread_read_later(home, runtime, Some(session), now);
+        return thread_read_later(home, runtime, Some(session), now)
+            .or_else(|| local_launched_parent_update(home, runtime, Some(session), now));
     }
     let had = registered(&cached, &id);
+    let had_parent = registered_parent(&cached, &id);
     let read = match ask_t3(home, &id).await {
         Ok(read) => read,
         Err(Late) => {
@@ -1922,35 +2186,33 @@ async fn thread_renamed(
                     tracing::debug!("recording the title check: {err:#}");
                 }
             }
-            return thread_read_later(home, runtime, Some(session), now);
+            return thread_read_later(home, runtime, Some(session), now)
+                .or_else(|| local_launched_parent_update(home, runtime, Some(session), now));
         }
     };
-    let mut facts = match read {
-        Some(facts) if thread_changed(had.title.as_deref(), had.link.as_deref(), &facts) => facts,
-        _ => {
-            cached.title_checked_at = Some(now);
-            // An unchanged answer confirms the registered facts, so a read that asked
-            // before it is older news.
-            if read.is_some() && cached.t3_thread.as_deref() == Some(id.as_str()) {
-                cached.t3_facts_at = Some(now);
-            }
-            if let Err(err) = state::save_session(home, runtime, session, &cached) {
-                tracing::debug!("recording the title check: {err:#}");
-            }
-            return None;
+    let got_read = read.is_some();
+    if let Some(mut facts) = read {
+        let parent = resolve_t3_parent(home, &id, &facts, now);
+        let new_parent = parent.is_some() && parent != had_parent;
+        if new_parent || thread_changed(had.title.as_deref(), had.link.as_deref(), &facts) {
+            facts.parent = parent.or(had_parent);
+            return Some(SeenThread {
+                id,
+                facts,
+                from: Source::Asked(now),
+            });
         }
-    };
-    // As at `SessionStart`: a parent only for a delegated thread, else the one registered
-    // (T3's answer may now have one the session's first registration missed).
-    if !delegated_thread(&id) {
-        facts.parent = None;
     }
-    facts.parent = facts.parent.or(had.parent);
-    Some(SeenThread {
-        id,
-        facts,
-        from: Source::Asked(now),
-    })
+    cached.title_checked_at = Some(now);
+    // An unchanged answer confirms the registered facts, so a read that asked
+    // before it is older news.
+    if got_read && cached.t3_thread.as_deref() == Some(id.as_str()) {
+        cached.t3_facts_at = Some(now);
+    }
+    if let Err(err) = state::save_session(home, runtime, session, &cached) {
+        tracing::debug!("recording the title check: {err:#}");
+    }
+    local_launched_parent_update(home, runtime, Some(session), now)
 }
 
 /// Whether T3's answer has a title or link other than the ones registered. A field T3 left
@@ -2105,6 +2367,7 @@ pub async fn read_thread(runtime: Runtime, session: &str, thread: &str) {
             thread: thread.to_owned(),
             at,
             parent: facts.parent,
+            delegated_from: facts.delegated_from,
             title: facts.title,
             link: facts.link,
         };
@@ -2481,7 +2744,10 @@ impl Hook<'_> {
             .and_then(|s| state::load_session(&self.home, self.runtime, s))
             .unwrap_or_default();
         if cached.t3_thread.as_deref() == Some(id.as_str()) {
-            let facts = registered(&cached, &id);
+            let mut facts = registered(&cached, &id);
+            if facts.parent.is_none() {
+                facts.parent = launched_thread_parent(&self.home, &id, self.now);
+            }
             self.t3 = Some(SeenThread {
                 id,
                 facts,
@@ -2515,9 +2781,7 @@ impl Hook<'_> {
         }
         match ask_t3_within(&self.home, &id, budget).await {
             Ok(Some(mut facts)) => {
-                if !delegated_thread(&id) {
-                    facts.parent = None;
-                }
+                facts.parent = resolve_t3_parent(&self.home, &id, &facts, self.now);
                 self.t3 = Some(SeenThread {
                     id,
                     facts,
@@ -2580,8 +2844,14 @@ impl Hook<'_> {
         let facts = self.t3.as_ref().map(|t| &t.facts);
         // The server keeps a delegated child's edits and its parent's out of each other's
         // overlaps and alerts.
-        if let Some(parent) = facts.and_then(|f| f.parent.clone()) {
-            native.insert("t3_parent".to_owned(), parent);
+        let parent = facts.and_then(|f| f.parent.clone()).or_else(|| {
+            (self.own_thread && self.subagent.is_none())
+                .then_some(thread.as_deref())
+                .flatten()
+                .and_then(|id| launched_thread_parent(&self.home, id, self.now))
+        });
+        if let Some(parent) = &parent {
+            native.insert("t3_parent".to_owned(), parent.clone());
         }
         if let Some(link) = facts.and_then(|f| f.link.clone()) {
             native.insert("t3_link".to_owned(), link);
@@ -2609,36 +2879,54 @@ impl Hook<'_> {
         self.registered = true;
         if self.event != HookEvent::SessionEnd
             && self.subagent.is_none()
-            && let (Some(session), Some(seen)) = (session, &self.t3)
+            && let Some(session) = session
         {
-            let mut local =
-                state::load_session(&self.home, self.runtime, session).unwrap_or_default();
-            local.t3_thread = Some(seen.id.clone());
-            local.t3_parent = seen.facts.parent.clone();
-            // A field T3 left out keeps what was registered before.
-            if seen.facts.title.is_some() {
-                local.t3_title = seen.facts.title.clone();
-            }
-            if seen.facts.link.is_some() {
-                local.t3_link = seen.facts.link.clone();
-            }
-            // Only a check this `Stop` asked counts: a background read may predate a rename.
-            if self.event == HookEvent::Stop && matches!(seen.from, Source::Asked(_)) {
-                local.title_checked_at = Some(self.now);
-            }
-            if let Some(at) = seen.from.at() {
-                local.t3_facts_at = Some(at);
-            }
-            if let Err(err) = state::save_session(&self.home, self.runtime, session, &local) {
-                tracing::debug!("caching the thread's title and link: {err:#}");
-            }
-            // A background read waiting that asked T3 no later than these facts is spent.
-            if let Some(at) = seen.from.at()
-                && state::load_thread_read(&self.home, self.runtime, session)
-                    .is_some_and(|read| read.at <= at)
-                && let Err(err) = state::remove_thread_read(&self.home, self.runtime, session)
-            {
-                tracing::debug!("dropping the registered thread read: {err:#}");
+            if let Some(seen) = &self.t3 {
+                let mut local =
+                    state::load_session(&self.home, self.runtime, session).unwrap_or_default();
+                if seen.from == Source::LocalParent {
+                    local.t3_parent = seen.facts.parent.clone();
+                    if local.t3_thread.as_deref() != Some(seen.id.as_str()) {
+                        local.t3_parent_thread = Some(seen.id.clone());
+                    }
+                } else {
+                    local.t3_thread = Some(seen.id.clone());
+                    local.t3_parent = seen.facts.parent.clone();
+                    local.t3_parent_thread = None;
+                    // A field T3 left out keeps what was registered before.
+                    if seen.facts.title.is_some() {
+                        local.t3_title = seen.facts.title.clone();
+                    }
+                    if seen.facts.link.is_some() {
+                        local.t3_link = seen.facts.link.clone();
+                    }
+                    // Only a check this `Stop` asked counts: a background read may predate a rename.
+                    if self.event == HookEvent::Stop && matches!(seen.from, Source::Asked(_)) {
+                        local.title_checked_at = Some(self.now);
+                    }
+                    if let Some(at) = seen.from.at() {
+                        local.t3_facts_at = Some(at);
+                    }
+                }
+                if let Err(err) = state::save_session(&self.home, self.runtime, session, &local) {
+                    tracing::debug!("caching the thread's title and link: {err:#}");
+                }
+                // A background read waiting that asked T3 no later than these facts is spent.
+                if let Some(at) = seen.from.at()
+                    && state::load_thread_read(&self.home, self.runtime, session)
+                        .is_some_and(|read| read.at <= at)
+                    && let Err(err) = state::remove_thread_read(&self.home, self.runtime, session)
+                {
+                    tracing::debug!("dropping the registered thread read: {err:#}");
+                }
+            } else if let (Some(thread), Some(parent)) = (&thread, &parent) {
+                let mut local =
+                    state::load_session(&self.home, self.runtime, session).unwrap_or_default();
+                local.t3_parent = Some(parent.clone());
+                local.t3_parent_thread = Some(thread.clone());
+                if let Err(err) = state::save_session(&self.home, self.runtime, session, &local) {
+                    tracing::debug!("caching locally launched thread parent: {err:#}");
+                }
             }
         }
         Ok(())
@@ -3994,6 +4282,7 @@ mod tests {
         let link = "https://app.example.test/threads/env-1/thread-1";
         let read = |title: Option<&str>, link: Option<&str>| ThreadFacts {
             parent: None,
+            delegated_from: false,
             title: title.map(str::to_owned),
             link: link.map(str::to_owned),
         };
@@ -4747,5 +5036,217 @@ mod tests {
 
         // Plain directory outside any git repo returns None.
         assert_eq!(enclosing_git_root(&non_repo), None);
+    }
+
+    #[test]
+    fn launched_t3_threads_recognizes_every_tool_shape_and_response_envelope() {
+        // Direct MCP server prefix (`mcp__<server>__<tool>`), direct object response.
+        assert_eq!(
+            launched_t3_threads(&json!({
+                "tool_name": "mcp__t3-code__t3_thread_launch",
+                "tool_input": {"title": "Round 2"},
+                "tool_response": {"threadId": "mcp:launch:aaa111"}
+            })),
+            vec!["mcp:launch:aaa111"]
+        );
+
+        // Antigravity eager prefix (`mcp_t3-code_<tool>`), nested `thread.threadId`.
+        assert_eq!(
+            launched_t3_threads(&json!({
+                "tool_name": "mcp_t3-code_t3_thread_launch",
+                "tool_input": {"title": "Round 2"},
+                "tool_response": {"thread": {"threadId": "mcp:launch:bbb222"}}
+            })),
+            vec!["mcp:launch:bbb222"]
+        );
+
+        // `mcp_t3-code_tool_call` wrapper with MCP content array and JSON-encoded text.
+        assert_eq!(
+            launched_t3_threads(&json!({
+                "tool_name": "mcp_t3-code_tool_call",
+                "tool_input": {"name": "t3_thread_launch", "arguments": {"title": "Work"}},
+                "tool_response": [
+                    {"type": "text", "text": "{\"threadId\":\"mcp:launch:ccc333\",\"link\":\"https://app.example.test/threads/e/c\"}"}
+                ]
+            })),
+            vec!["mcp:launch:ccc333"]
+        );
+
+        // `call_mcp_tool` wrapper with prose-wrapped JSON string.
+        assert_eq!(
+            launched_t3_threads(&json!({
+                "tool_name": "call_mcp_tool",
+                "tool_input": {"ServerName": "t3-code", "ToolName": "t3_thread_launch", "Arguments": {}},
+                "tool_response": "Created thread:\n{\"threadId\": \"mcp:launch:ddd444\"}"
+            })),
+            vec!["mcp:launch:ddd444"]
+        );
+
+        // `create_threads` returning multiple threads inside `structuredContent` + duplicate in `content`.
+        assert_eq!(
+            launched_t3_threads(&json!({
+                "tool_name": "mcp__t3-code__create_threads",
+                "tool_input": {"threads": [{"prompt": "a"}, {"prompt": "b"}]},
+                "tool_response": {
+                    "structuredContent": {
+                        "threads": [
+                            {"threadId": "mcp:launch:t-1"},
+                            {"thread": {"threadId": "mcp:launch:t-2"}}
+                        ]
+                    },
+                    "content": [
+                        {"type": "text", "text": "{\"threads\":[{\"threadId\":\"mcp:launch:t-1\"}]}"}
+                    ]
+                }
+            })),
+            vec!["mcp:launch:t-1", "mcp:launch:t-2"]
+        );
+
+        // 4-layer nested envelope (`result.content[].text` -> JSON object).
+        assert_eq!(
+            launched_t3_threads(&json!({
+                "tool_name": "mcp_t3-code_tool_call",
+                "tool_input": {"name": "t3_thread_launch", "arguments": {"title": "Deep"}},
+                "tool_response": {
+                    "result": {
+                        "content": [
+                            {"type": "text", "text": "{\"threadId\":\"mcp:launch:deep-4\"}"}
+                        ]
+                    }
+                }
+            })),
+            vec!["mcp:launch:deep-4"]
+        );
+
+        // Non-launch `tool_call` / `call_mcp_tool`, errors, and malformed ids are ignored.
+        assert!(
+            launched_t3_threads(&json!({
+                "tool_name": "mcp_t3-code_tool_call",
+                "tool_input": {"name": "t3_thread_read", "arguments": {}},
+                "tool_response": {"thread": {"threadId": "mcp:launch:not-a-launch"}}
+            }))
+            .is_empty()
+        );
+        assert!(
+            launched_t3_threads(&json!({
+                "tool_name": "mcp__t3-code__t3_thread_launch",
+                "tool_input": {},
+                "tool_response": {"isError": true, "threadId": "mcp:launch:err"}
+            }))
+            .is_empty()
+        );
+        assert!(
+            launched_t3_threads(&json!({
+                "tool_name": "mcp__t3-code__t3_thread_launch",
+                "tool_input": {},
+                "tool_response": {"threadId": "has space"}
+            }))
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn resolve_t3_parent_distinguishes_delegated_remote_local_and_forked_threads() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().to_path_buf());
+        let now = Utc::now();
+
+        // 1. `delegate_task` child keeps `parentThreadId`.
+        let dt_child = "thread:delegated-task:command%3Amcp%3Ac1%3Adelegate-task%3At1";
+        let dt_facts = ThreadFacts {
+            parent: Some("parent-dt".into()),
+            delegated_from: false,
+            title: None,
+            link: None,
+        };
+        assert_eq!(
+            resolve_t3_parent(&home, dt_child, &dt_facts, now).as_deref(),
+            Some("parent-dt")
+        );
+
+        // 2. Remote-delegated `t3_thread_launch` child keeps `delegatedFrom.threadId`.
+        let remote_child = "mcp:launch:remote-1";
+        let remote_facts = ThreadFacts {
+            parent: Some("parent-remote".into()),
+            delegated_from: true,
+            title: None,
+            link: None,
+        };
+        assert_eq!(
+            resolve_t3_parent(&home, remote_child, &remote_facts, now).as_deref(),
+            Some("parent-remote")
+        );
+
+        // 3. User-forked thread (`delegated_from == false`, non-delegate id) keeps `None`.
+        let fork_facts = ThreadFacts {
+            parent: Some("parent-fork".into()),
+            delegated_from: false,
+            title: None,
+            link: None,
+        };
+        assert_eq!(
+            resolve_t3_parent(&home, "user-fork-1", &fork_facts, now),
+            None
+        );
+
+        // 4. Local `t3_thread_launch` child resolves from `$BOARD_HOME/state/launched-threads/`.
+        let local_child = "mcp:launch:local-1";
+        state::save_launched_thread(
+            &home,
+            local_child,
+            &state::LaunchedThread {
+                parent: "parent-local".into(),
+                at: now,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_t3_parent(&home, local_child, &ThreadFacts::default(), now).as_deref(),
+            Some("parent-local")
+        );
+
+        // 5. Self-parenting and expired local records are rejected.
+        state::save_launched_thread(
+            &home,
+            "self-child",
+            &state::LaunchedThread {
+                parent: "self-child".into(),
+                at: now,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_t3_parent(&home, "self-child", &ThreadFacts::default(), now),
+            None
+        );
+        state::save_launched_thread(
+            &home,
+            "expired-child",
+            &state::LaunchedThread {
+                parent: "parent-old".into(),
+                at: now - chrono::TimeDelta::days(8),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_t3_parent(&home, "expired-child", &ThreadFacts::default(), now),
+            None
+        );
+
+        // 6. `registered_parent` / `registered` never leak `t3_parent` across threads when
+        //    `t3_parent_thread` overrides a different `t3_thread` in the session cache.
+        let mixed = SessionLocal {
+            t3_thread: Some("thread-A".into()),
+            t3_parent: Some("parent-B".into()),
+            t3_parent_thread: Some("thread-B".into()),
+            t3_title: Some("Title A".into()),
+            ..SessionLocal::default()
+        };
+        assert_eq!(registered_parent(&mixed, "thread-A"), None);
+        assert_eq!(registered(&mixed, "thread-A").parent, None);
+        assert_eq!(
+            registered_parent(&mixed, "thread-B").as_deref(),
+            Some("parent-B")
+        );
     }
 }
