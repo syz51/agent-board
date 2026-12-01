@@ -208,8 +208,13 @@ pub const RECENT_MESSAGES: usize = 100;
 /// What the hooks read about their own thread from `t3 thread show`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ThreadFacts {
-    /// The thread that delegated it, for a thread with a relationship to a parent.
+    /// The thread that delegated it, for a thread with a relationship to a parent or a
+    /// `delegatedFrom` link.
     pub parent: Option<String>,
+    /// Whether `parent` came from `delegatedFrom.threadId` (a cross-environment
+    /// `t3_thread_launch` child), which identifies delegation even when the thread id is not
+    /// `thread:delegated-task:…`.
+    pub delegated_from: bool,
     /// Its title, as one line of at most [`TITLE_CHARS_MAX`] characters.
     pub title: Option<String>,
     /// Its `https://` link in the T3 app, exactly as T3 printed it.
@@ -969,21 +974,41 @@ pub fn parse_recent_messages(value: &Value) -> Result<RecentMessages> {
     })
 }
 
-/// Reads `{"thread": {"parentThreadId": …, "relationshipToParent": …}}`: the parent of a
-/// thread that has a relationship to one.
-pub fn parse_thread_parent(value: &Value) -> Option<String> {
-    let thread = &value["thread"];
-    thread["relationshipToParent"].as_str()?;
-    thread["parentThreadId"]
+fn non_empty_trimmed(value: &Value) -> Option<String> {
+    value
         .as_str()
         .map(str::trim)
-        .filter(|p| !p.is_empty())
+        .filter(|s| !s.is_empty())
         .map(str::to_owned)
 }
 
+/// Reads a thread's parent and whether it came from `delegatedFrom.threadId` rather than
+/// `parentThreadId`. Ignores null, empty, and self-referencing values.
+fn parse_thread_parent_with_source(value: &Value) -> (Option<String>, bool) {
+    let thread = &value["thread"];
+    let self_id = non_empty_trimmed(&thread["threadId"]);
+    let valid = |p: String| (self_id.as_deref() != Some(p.as_str())).then_some(p);
+    if thread["relationshipToParent"].as_str().is_some()
+        && let Some(parent) = non_empty_trimmed(&thread["parentThreadId"]).and_then(valid)
+    {
+        return (Some(parent), false);
+    }
+    if let Some(parent) = non_empty_trimmed(&thread["delegatedFrom"]["threadId"]).and_then(valid) {
+        return (Some(parent), true);
+    }
+    (None, false)
+}
+
+/// Reads `{"thread": {"parentThreadId": …, "relationshipToParent": …}}`: the parent of a
+/// thread that has a relationship to one, or `{"thread": {"delegatedFrom": {"threadId": …}}}`
+/// for cross-environment `t3_thread_launch` threads.
+pub fn parse_thread_parent(value: &Value) -> Option<String> {
+    parse_thread_parent_with_source(value).0
+}
+
 /// Reads the parent, title and link from `t3 thread show --json`
-/// (`{"thread": {"parentThreadId", "relationshipToParent", "title", "link", …}}`). A title
-/// becomes one line: control characters and runs of white space turn into one space, and
+/// (`{"thread": {"parentThreadId", "relationshipToParent", "delegatedFrom", "title", "link", …}}`).
+/// A title becomes one line: control characters and runs of white space turn into one space, and
 /// one longer than [`TITLE_CHARS_MAX`] is cut, ending with `…`; an empty one is left out. A
 /// link is kept only when it is one `https://` URL the server takes as a native id.
 pub fn parse_thread_facts(value: &Value) -> ThreadFacts {
@@ -1015,8 +1040,10 @@ pub fn parse_thread_facts(value: &Value) -> ThreadFacts {
                 && !l.chars().any(|c| c.is_whitespace() || c.is_control())
         })
         .map(str::to_owned);
+    let (parent, delegated_from) = parse_thread_parent_with_source(value);
     ThreadFacts {
-        parent: parse_thread_parent(value),
+        parent,
+        delegated_from,
         title,
         link,
     }
@@ -1231,7 +1258,7 @@ mod tests {
     }
 
     #[test]
-    fn thread_parents_come_from_the_relationship() {
+    fn thread_parents_come_from_the_relationship_or_delegated_from() {
         let child = json!({"thread": {
             "threadId": "thread:delegated-task:command%3Amcp%3Ac1%3Adelegate-task%3At1",
             "parentThreadId": "b8745db9-8b9a-4047-8e1d-15b7ac1b2f40",
@@ -1241,10 +1268,52 @@ mod tests {
             parse_thread_parent(&child).as_deref(),
             Some("b8745db9-8b9a-4047-8e1d-15b7ac1b2f40")
         );
+        let child_facts = parse_thread_facts(&child);
+        assert_eq!(
+            child_facts.parent.as_deref(),
+            Some("b8745db9-8b9a-4047-8e1d-15b7ac1b2f40")
+        );
+        assert!(!child_facts.delegated_from);
+
         let top = json!({"thread": {"threadId": "t-1", "parentThreadId": null}});
         assert_eq!(parse_thread_parent(&top), None);
         let unrelated = json!({"thread": {"parentThreadId": "p", "relationshipToParent": null}});
         assert_eq!(parse_thread_parent(&unrelated), None);
+
+        // Cross-environment `t3_thread_launch`: parentThreadId/relationshipToParent are null,
+        // while `delegatedFrom.threadId` names the launching parent.
+        let remote_launch = json!({"thread": {
+            "threadId": "mcp:launch:abc123",
+            "parentThreadId": null,
+            "relationshipToParent": null,
+            "delegatedFrom": {
+                "environmentId": "env-origin",
+                "threadId": " 6564a580-803f-4f86-81da-de9addfb7384 ",
+                "title": "Parent"
+            }
+        }});
+        assert_eq!(
+            parse_thread_parent(&remote_launch).as_deref(),
+            Some("6564a580-803f-4f86-81da-de9addfb7384")
+        );
+        let remote_facts = parse_thread_facts(&remote_launch);
+        assert_eq!(
+            remote_facts.parent.as_deref(),
+            Some("6564a580-803f-4f86-81da-de9addfb7384")
+        );
+        assert!(remote_facts.delegated_from);
+
+        // Null, blank, or self-referencing `delegatedFrom` values are ignored.
+        for ignored in [
+            json!({"thread": {"threadId": "t-2", "delegatedFrom": null}}),
+            json!({"thread": {"threadId": "t-2", "delegatedFrom": {}}}),
+            json!({"thread": {"threadId": "t-2", "delegatedFrom": {"threadId": null}}}),
+            json!({"thread": {"threadId": "t-2", "delegatedFrom": {"threadId": "   "}}}),
+            json!({"thread": {"threadId": "t-2", "delegatedFrom": {"threadId": "t-2"}}}),
+        ] {
+            assert_eq!(parse_thread_parent(&ignored), None, "{ignored}");
+            assert!(!parse_thread_facts(&ignored).delegated_from, "{ignored}");
+        }
     }
 
     #[test]
@@ -1258,6 +1327,7 @@ mod tests {
             facts,
             ThreadFacts {
                 parent: None,
+                delegated_from: false,
                 title: Some("Fix the parser".into()),
                 link: Some(link.into()),
             }

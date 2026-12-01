@@ -11114,9 +11114,12 @@ impl<T: T3 + 'static> Daemon<T> {
                 due.then(|| {
                     format!(
                         "board {slug}: your {} is in doing, and you have been away from it \
-                         since {since}. Continue it, or park it by what it waits on: review \
-                         with a note naming the PR, blocked with the reason, or open with \
-                         your handoff",
+                         since {since}. If you are waiting on an unanswered question to the \
+                         user, do not override it or proceed on your own: park it instead \
+                         (ask_user + status=blocked, or status=blocked with blocked_reason). \
+                         Otherwise, continue it, or park it by what it waits on: review with \
+                         a note naming the PR, blocked with the reason, or open with your \
+                         handoff",
                         task.id
                     )
                 })

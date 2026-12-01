@@ -1761,12 +1761,27 @@ async fn an_owner_away_from_its_doing_task_is_announced_twice_per_spell() {
     let delta = snapshot(&t, owner, "kind=delta").await;
     // The alert names the owner by its short handle.
     let handle = handle(&t, owner);
+    let delta_text = text(&delta);
     assert!(
-        text(&delta).contains(&format!(
+        delta_text.contains(&format!(
             "{id} sat in doing while {handle} was away for 31m"
-        )) && text(&delta).contains(&format!("continue {id}, or park it")),
-        "{}",
-        text(&delta)
+        )) && delta_text.contains(&format!("continue {id}, or park it")),
+        "{delta_text}"
+    );
+    let guard_idx = delta_text
+        .find("do not override it or proceed on your own")
+        .expect("IDLE_DOING alert must forbid overriding an unanswered user question");
+    let continue_idx = delta_text
+        .find(&format!("otherwise continue {id}"))
+        .expect("IDLE_DOING alert must keep fallback continuation wording");
+    assert!(
+        guard_idx < continue_idx,
+        "unanswered-question guardrail must precede continuation instruction: {delta_text}"
+    );
+    assert!(
+        delta_text.contains("ask_user + status=blocked")
+            && delta_text.contains("status=blocked with blocked_reason"),
+        "IDLE_DOING alert must name both user-wait parking paths: {delta_text}"
     );
 
     // The session closing later is the same spell: one more notice at twice the period,
@@ -1874,6 +1889,59 @@ async fn a_delegate_at_work_or_a_paused_board_holds_the_announcement() {
     set_state(&t, owner, "idle").await;
     t.advance(TimeDelta::hours(1));
     assert_eq!(sweep_idle_doing(&t), 0);
+}
+
+#[tokio::test]
+async fn active_t3_thread_launch_child_suppresses_idle_doing_via_t3_parent() {
+    let t = T::new();
+    let parent_tid = "6564a580-803f-4f86-81da-de9addfb7384";
+    let launched_tid =
+        "mcp:launch:846b30e21bd540f85257e41cd620356146c40fcf0679cd595deac9a5c42377e9";
+    let parent = format!("t3:{parent_tid}");
+    let launched = format!("t3:{launched_tid}");
+
+    t.register(&parent, Some(REPO), None).await;
+    t.board("factory", &[REPO]).await;
+    let id = t.task(&parent, "factory", "Stage 0E promotion").await;
+    assert!(t.claim(&parent, &id).await.0.is_success());
+
+    // Parent launches a top-level `t3_thread_launch` child and goes idle waiting for it.
+    t.ok(
+        "POST",
+        "/v1/agents",
+        Some(&launched),
+        Some(json!({
+            "id": launched,
+            "runtime": "claude",
+            "device": "mac",
+            "repo": REPO,
+            "native_ids": {
+                "t3_thread": launched_tid,
+                "t3_parent": parent_tid
+            }
+        })),
+    )
+    .await;
+    set_state(&t, &parent, "idle").await;
+
+    // 35m later, parent is idle past `doing_idle_secs` (30m), while the launched child
+    // keeps heartbeating: `DELEGATE_AT_WORK` must suppress `announce_idle_doing` on parent.
+    t.advance(TimeDelta::minutes(20));
+    set_state(&t, &launched, "running").await;
+    t.advance(TimeDelta::minutes(15));
+    assert_eq!(
+        sweep_idle_doing(&t),
+        0,
+        "active t3_thread_launch child must suppress idle_doing on parent"
+    );
+
+    // Once the launched child stops and goes idle, `announce_idle_doing` fires for the parent.
+    set_state(&t, &launched, "idle").await;
+    assert_eq!(
+        sweep_idle_doing(&t),
+        1,
+        "idle launched child no longer suppresses parent idle_doing"
+    );
 }
 
 fn handle(t: &T, agent: &str) -> String {
