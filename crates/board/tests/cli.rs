@@ -5063,3 +5063,114 @@ fn add_show_and_update_set_display_and_clear_task_requires() {
     ]);
     assert!(!out.status.success());
 }
+
+#[test]
+fn board_reserve_exempt_cli_update_approved_and_ask_flags() {
+    let e = env();
+    let mut exempt = board_fixture("factory", &[]);
+    exempt.reserve_exempt = true;
+    e.stub.on("PATCH /v1/boards/factory", &exempt);
+
+    // 1. `board board update --reserve-exempt true` sends the field and renders `reserve exempt`.
+    let out = e.run(&["board", "update", "factory", "--reserve-exempt", "true"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        e.stub.requests_to("PATCH /v1/boards/factory")[0].body["reserve_exempt"],
+        json!(true)
+    );
+    assert!(stdout(&out).contains("reserve exempt"), "{}", stdout(&out));
+
+    // Older server ignoring reserve_exempt fails loudly.
+    e.stub
+        .on("PATCH /v1/boards/factory", board_fixture("factory", &[]));
+    let out = e.run(&["board", "update", "factory", "--reserve-exempt", "true"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("server ignored reserve_exempt=true"),
+        "{}",
+        stderr(&out)
+    );
+
+    // 2. `board approved board update --reserve-exempt true --said ...` uses user login.
+    let user_home = e._dir.path().join("user-home");
+    std::fs::create_dir_all(&user_home).unwrap();
+    std::fs::write(
+        user_home.join("config.toml"),
+        format!("server = {:?}\ndevice = \"phone\"\n", e.stub.url),
+    )
+    .unwrap();
+    std::fs::write(user_home.join("token"), "user-token\n").unwrap();
+    e.stub.on("POST /v1/boards/factory/approved", &exempt);
+    let out = board(
+        &e.home,
+        &e.cwd,
+        &[
+            ("T3CODE_THREAD_ID", "thread-1"),
+            ("BOARD_USER_HOME", user_home.to_str().unwrap()),
+        ],
+        &[
+            "approved",
+            "board",
+            "update",
+            "factory",
+            "--reserve-exempt",
+            "true",
+            "--said",
+            "exempt factory from weekly reserve",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let sent = &e.stub.requests_to("POST /v1/boards/factory/approved")[0];
+    assert_eq!(
+        sent.body,
+        json!({
+            "said": "exempt factory from weekly reserve",
+            "change": { "reserve_exempt": true },
+        })
+    );
+    assert_eq!(sent.auth.as_deref(), Some("Bearer user-token"));
+    assert_eq!(sent.agent.as_deref(), Some(ME));
+
+    // 3. `board ask --set-reserve-exempt true` attaches BoardChange { reserve_exempt: true }.
+    let change = board_proto::BoardChange {
+        reserve_exempt: Some(true),
+        ..Default::default()
+    };
+    let ask = Ask {
+        id: 17,
+        board: "factory".parse().unwrap(),
+        task: None,
+        agent: ME.parse().unwrap(),
+        kind: AskKind::Decision,
+        question: "Exempt factory from weekly reserve?".into(),
+        options: vec![change.approving_option(), "Keep protected".into()],
+        status: AskStatus::Open,
+        answer: None,
+        answered_via: None,
+        created_at: at(),
+        answered_at: None,
+        change: Some(change),
+    };
+    e.stub.on("POST /v1/asks", &ask);
+    let out = e.run(&[
+        "ask",
+        "Exempt factory from weekly reserve?",
+        "--board",
+        "factory",
+        "--option",
+        "Keep protected",
+        "--set-reserve-exempt",
+        "true",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        e.stub.requests_to("POST /v1/asks")[0].body["change"],
+        json!({ "reserve_exempt": true })
+    );
+    assert!(
+        stdout(&out).contains("Apply: reserve_exempt=true"),
+        "{}",
+        stdout(&out)
+    );
+}

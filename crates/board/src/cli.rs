@@ -369,6 +369,10 @@ pub enum Command {
         /// Attach a change to whether the board is temporary, applied as above.
         #[arg(long, value_parser = clap::builder::BoolishValueParser::new())]
         set_temporary: Option<bool>,
+        /// Attach a change to whether the board is exempt from the account weekly usage
+        /// reserve hard hold and weekly pace throttling, applied as above.
+        #[arg(long, value_parser = clap::builder::BoolishValueParser::new())]
+        set_reserve_exempt: Option<bool>,
     },
     /// List asks, the newest when more match than the limit.
     Asks {
@@ -1094,6 +1098,11 @@ pub enum BoardCommand {
         /// starts no new task. Only the user may raise it.
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..=100))]
         usage_stop_at: Option<u32>,
+        /// Exempt this board from the account weekly usage reserve hard hold and weekly
+        /// pace throttling (its own `usage_stop_at` still applies). Only the user may turn
+        /// it on.
+        #[arg(long, value_parser = clap::builder::BoolishValueParser::new())]
+        reserve_exempt: Option<bool>,
         /// Whether a home device daemon starts automatic verdict judges for pending proposals
         /// when autopilot is off.
         #[arg(long, value_parser = clap::builder::BoolishValueParser::new())]
@@ -1205,6 +1214,10 @@ pub enum ApprovedBoardCommand {
         /// Whether the server closes the board once idle and deletes it later.
         #[arg(long, value_parser = clap::builder::BoolishValueParser::new())]
         temporary: Option<bool>,
+        /// Exempt this board from the account weekly usage reserve hard hold and weekly
+        /// pace throttling (its own `usage_stop_at` still applies).
+        #[arg(long, value_parser = clap::builder::BoolishValueParser::new())]
+        reserve_exempt: Option<bool>,
         /// Revert `parallel_tasks` / `usage_stop_at` to their earlier values at this time
         /// (RFC 3339, YYYY-MM-DD, or duration ahead such as 2h or 1d).
         #[arg(long, conflicts_with = "until_reset")]
@@ -1904,6 +1917,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             set_parallel_tasks,
             set_usage_stop_at,
             set_temporary,
+            set_reserve_exempt,
         } => {
             let ask = ops::NewAsk {
                 board,
@@ -1915,6 +1929,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     parallel_tasks: set_parallel_tasks,
                     usage_stop_at: set_usage_stop_at,
                     temporary: set_temporary,
+                    reserve_exempt: set_reserve_exempt,
                     until: None,
                 })
                 .filter(|change| !change.is_empty()),
@@ -1982,6 +1997,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             temporary,
             parallel_tasks,
             usage_stop_at,
+            reserve_exempt,
             verdict_judges,
             until,
             until_reset,
@@ -2003,6 +2019,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 parallel_tasks,
                 dispatch: None,
                 usage_stop_at,
+                reserve_exempt,
                 verdict_judges,
                 until,
                 goal_review_every_secs: ops::parse_goal_review_every(goal_review_every.as_deref())?,
@@ -2017,6 +2034,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             parallel_tasks,
             usage_stop_at,
             temporary,
+            reserve_exempt,
             until,
             until_reset,
             said,
@@ -2037,6 +2055,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 parallel_tasks,
                 usage_stop_at,
                 temporary,
+                reserve_exempt,
                 until,
             };
             ops::board_approved(&ctx, &slug, change, said).await?

@@ -2178,3 +2178,108 @@ async fn starvation_skips_boards_with_recent_quota_hold_and_ignores_non_worker_c
         "board with recent quota hold inside window must not fire wake-up starvation: {s2:?}"
     );
 }
+
+#[tokio::test]
+async fn starvation_fires_for_reserve_exempt_board_under_pace_hold_but_skips_usage_stop_at() {
+    let t = T::with(|cfg| {
+        cfg.defaults.starvation_after_secs = 3600;
+    });
+    let dev_tok = create_device(&t, "mac-starv-ex").await;
+    t.register(WORKER, Some(REPO), None).await;
+    autopilot_board(&t, "exempt-q", &[REPO], 2).await;
+    autopilot_board(&t, "busy-q", &[REPO], 2).await;
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/exempt-q",
+            Some(json!({ "reserve_exempt": true, "usage_stop_at": 90 })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    heartbeat_device(&t, &dev_tok, "mac-starv-ex", &["git:cloneable"], &[REPO], 4).await;
+
+    let _q_task = t.task(WORKER, "exempt-q", "Waiting exempt task").await;
+    let b_task = t.task(WORKER, "busy-q", "Busy task").await;
+    t.advance(TimeDelta::hours(2));
+    heartbeat_device(&t, &dev_tok, "mac-starv-ex", &["git:cloneable"], &[REPO], 4).await;
+    let now_ms = t.state.now().timestamp_millis();
+
+    t.exec(&format!(
+        "INSERT INTO runs (id, task_id, board, kind, origin, device, runner, state, cost_units, \
+         created_at, updated_at) VALUES \
+         ('run-w-ex', '{b_task}', 'busy-q', 'worker', 'managed', 'mac-starv-ex', 'acp', 'succeeded', 2, {now_ms}, {now_ms});"
+    ));
+
+    // Breach weekly pace (25% >= 15.83%) while below usage_stop_at (90%).
+    let (s, _) = t
+        .as_user(
+            "PUT",
+            "/v1/usage/anthropic/default/reserve",
+            Some(json!({ "reserve": 5.0 })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+    let reset = t.state.now() + TimeDelta::days(6);
+    t.ok(
+        "PUT",
+        "/v1/usage/anthropic/default",
+        None,
+        Some(json!({
+            "seven_day": { "percent": 0.0, "resets_at": super::iso(reset) },
+            "read_at": super::iso(t.state.now()),
+        })),
+    )
+    .await;
+    t.advance(TimeDelta::minutes(1));
+    t.ok(
+        "PUT",
+        "/v1/usage/anthropic/default",
+        None,
+        Some(json!({
+            "seven_day": { "percent": 25.0, "resets_at": super::iso(reset) },
+            "read_at": super::iso(t.state.now()),
+        })),
+    )
+    .await;
+
+    // 1. Over usage_stop_at (95% >= 90%) suppresses starvation even for exempt-q.
+    t.advance(TimeDelta::minutes(1));
+    t.ok(
+        "PUT",
+        "/v1/usage/anthropic/default",
+        None,
+        Some(json!({
+            "five_hour": { "percent": 95.0, "resets_at": super::iso(t.state.now() + TimeDelta::hours(2)) },
+            "seven_day": { "percent": 25.0, "resets_at": super::iso(reset) },
+            "read_at": super::iso(t.state.now()),
+        })),
+    )
+    .await;
+    let s1 = t.sweep_pathologies();
+    assert!(
+        s1.filed.is_empty(),
+        "usage_stop_at must still suppress starvation on exempt-q: {s1:?}"
+    );
+
+    // 2. Back below usage_stop_at (10% 5h), still over weekly pace (25% >= 15.83%):
+    //    exempt-q is NOT pace-held, so starvation DOES fire!
+    t.advance(TimeDelta::minutes(1));
+    heartbeat_device(&t, &dev_tok, "mac-starv-ex", &["git:cloneable"], &[REPO], 4).await;
+    t.ok(
+        "PUT",
+        "/v1/usage/anthropic/default",
+        None,
+        Some(json!({
+            "five_hour": { "percent": 10.0, "resets_at": super::iso(t.state.now() + TimeDelta::hours(2)) },
+            "seven_day": { "percent": 25.0, "resets_at": super::iso(reset) },
+            "read_at": super::iso(t.state.now()),
+        })),
+    )
+    .await;
+    let s2 = t.sweep_pathologies();
+    assert_eq!(
+        s2.filed.len(),
+        1,
+        "reserve_exempt board under pace hold must not be skipped by starvation: {s2:?}"
+    );
+}

@@ -950,13 +950,20 @@ const TOOLS: &[ToolSpec] = &[
                     u("Usage percent (1-100) at which new work stops.", 1, 100),
                     false,
                 ),
+                (
+                    "reserve_exempt",
+                    b(
+                        "Exempt this board from the weekly usage reserve and pace throttling (user only to turn on).",
+                    ),
+                    false,
+                ),
             ]
         },
     },
     ToolSpec {
         name: "board_approve",
         title: "Apply Approved Board Change",
-        description: "Apply a user-approved board limit raise (parallel_tasks, usage_stop_at, or temporary) quoting the user's approval words.",
+        description: "Apply a user-approved board limit raise (parallel_tasks, usage_stop_at, temporary, or reserve_exempt) quoting the user's approval words.",
         safety: ToolSafety::Destructive,
         params: || {
             vec![
@@ -973,6 +980,7 @@ const TOOLS: &[ToolSpec] = &[
                     false,
                 ),
                 ("temporary", b("Approved temporary flag."), false),
+                ("reserve_exempt", b("Approved reserve_exempt flag."), false),
             ]
         },
     },
@@ -1457,6 +1465,7 @@ impl FleetMcp {
                     parallel_tasks: a.parallel_tasks,
                     dispatch: None,
                     usage_stop_at: a.usage_stop_at,
+                    reserve_exempt: a.reserve_exempt,
                     verdict_judges: a.verdict_judges,
                     until: None,
                     goal_review_every_secs: None,
@@ -1475,6 +1484,7 @@ impl FleetMcp {
                         parallel_tasks: a.parallel_tasks,
                         usage_stop_at: a.usage_stop_at,
                         temporary: a.temporary,
+                        reserve_exempt: a.reserve_exempt,
                         until: None,
                     },
                 };
@@ -2560,6 +2570,7 @@ struct BoardUpdateArgs {
     home_devices: Option<Vec<DeviceName>>,
     parallel_tasks: Option<u32>,
     usage_stop_at: Option<u32>,
+    reserve_exempt: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -2570,6 +2581,7 @@ struct BoardApproveArgs {
     parallel_tasks: Option<u32>,
     usage_stop_at: Option<u32>,
     temporary: Option<bool>,
+    reserve_exempt: Option<bool>,
 }
 
 #[derive(Deserialize)]

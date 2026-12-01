@@ -282,6 +282,16 @@ server's minute sweep deletes older ones.
   `forbidden` otherwise); anyone may restate or lower it. A `Board` from a server that
   predates it reads as 90. `board board update <slug> --usage-stop-at N` sets it, and
   `board boards` shows ` · new work stops at N% usage` when it is not 90.
+  `reserve_exempt` (default `false`) exempts this board from the account weekly usage
+  reserve hard hold and weekly pace throttling while keeping its own `usage_stop_at` and
+  explicit pauses intact (see "Usage"). Turning it on (`true`) is user only (403
+  `forbidden` otherwise); anyone may turn it off (`false`) or restate it. Changing it
+  records `reserve_exempt` in the `board_updated` event payload. A `Board` from a server
+  that predates it reads as `false`, and `UpdateBoard` leaves the field out unless set; the
+  CLI checks the answer and refuses if an older server ignored it. `board board update
+  <slug> --reserve-exempt true|false` sets it, `board boards` and `board status` show
+  ` · reserve exempt` when it is `true`, and `board usage` marks exempt boards as
+  `(reserve exempt)` in its pace limits line.
   `until` (optional future RFC 3339 timestamp; 400 `invalid` if not in the future or sent
   without `parallel_tasks` or `usage_stop_at`) makes the `parallel_tasks` and/or
   `usage_stop_at` change temporary: the server stores the earlier baseline and expiry on
@@ -337,8 +347,8 @@ server's minute sweep deletes older ones.
   still `active` (closing it is allowed). The minute sweep sets a feedback board left
   `paused` by an older server back to `active`, recorded as `board_updated` by `server`.
   The user-only changes (raising `parallel_tasks` or `usage_stop_at`, turning `temporary`
-  on) have two routes for an agent, which each 403 names in `next`; see "Approved board
-  changes" below.
+  or `reserve_exempt` on) have two routes for an agent, which each 403 names in `next`; see
+  "Approved board changes" below.
   `board pause [<slug>…]` and `board resume [<slug>…]` set every active (or paused) board,
   or those named, with this endpoint; `--json` prints the changed `[Board]` list. A board
   the server kept active is left out of that list, and the text lists it apart, as does
@@ -422,35 +432,36 @@ Reopening a closed board, or any change on it, starts the period again.
 
 ### Approved board changes
 
-Three board settings are user only: raising `parallel_tasks`, raising `usage_stop_at`, and
-turning `temporary` on. A device token gets 403 `forbidden` for them. An agent gets such a
-change applied in one of two ways, and in no other. Each use leaves a `board_updated`
-event, which the web view's event list shows with its payload.
+Four board settings are user only: raising `parallel_tasks`, raising `usage_stop_at`,
+turning `temporary` on, and turning `reserve_exempt` on. A device token gets 403 `forbidden`
+for them. An agent gets such a change applied in one of two ways, and in no other. Each use
+leaves a `board_updated` event, which the web view's event list shows with its payload.
 
 Policy: an agent uses a route only for a change the user approved specifically, that
 setting with that value on that board. A general go-ahead, an older approval or an
 approval for another board is not one. An agent that has no such approval asks (route 1).
 
 1. **Approval through an ask.** `[CreateAsk]` takes `change` (`[BoardChange]`:
-   `parallel_tasks`, `usage_stop_at`, `temporary`, optional future `until` for
-   `parallel_tasks`/`usage_stop_at`; at least one setting, in range, and no other
-   field, else 400 `invalid`). The change is for the ask's board. The server writes the
-   approving option itself, `Apply: parallel_tasks=2` (the settings as `name=value`,
-   joined by `, `, with ` until YYYY-MM-DD HH:MMZ` when timed), and puts it first in `options`, so the user reads what the answer
-   applies whatever the question says; the agent may add at most 7 options of its own.
-   The `[Ask]` carries `change`. When the user answers with exactly that option (web,
-   Telegram button or `board answer`), the server applies the change as the user in the
-   same transaction as the answer. No agent step follows. An answer typed as that exact
-   text counts as the option; spaces around it are ignored. Any other answer applies
-   nothing. An approving answer never lowers `parallel_tasks` or `usage_stop_at` below
-   the board's value at that time (leaving that setting alone and naming it in
-   `not_lowered`), and never applies a timed limit whose `until` has already passed
-   (leaving it alone and setting `expired_before_answer: true` in the event). The agent's own options may not start with `Apply:`. The event: actor `user`, payload `{"fields": [...],
-   "parallel_tasks": 2, "approved": "ask", "ask": <id>, "agent": "<the asker>"}`.
-   `ask_user` (MCP) takes `change`; `board ask` takes `--set-parallel-tasks N`,
-   `--set-usage-stop-at N` and `--set-temporary true|false`. Both say that the first option
-   applies the change. A server that predates `change` drops it, and both then warn that
-   no answer applies it.
+   `parallel_tasks`, `usage_stop_at`, `temporary`, `reserve_exempt`, optional future
+   `until` for `parallel_tasks`/`usage_stop_at`; at least one setting, in range, and no
+   other field, else 400 `invalid`). The change is for the ask's board. The server writes
+   the approving option itself, `Apply: parallel_tasks=2` (the settings as `name=value`,
+   joined by `, `, with ` until YYYY-MM-DD HH:MMZ` when timed), and puts it first in
+   `options`, so the user reads what the answer applies whatever the question says; the
+   agent may add at most 7 options of its own. The `[Ask]` carries `change`. When the user
+   answers with exactly that option (web, Telegram button or `board answer`), the server
+   applies the change as the user in the same transaction as the answer. No agent step
+   follows. An answer typed as that exact text counts as the option; spaces around it are
+   ignored. Any other answer applies nothing. An approving answer never lowers
+   `parallel_tasks` or `usage_stop_at` below the board's value at that time (leaving that
+   setting alone and naming it in `not_lowered`), and never applies a timed limit whose
+   `until` has already passed (leaving it alone and setting `expired_before_answer: true`
+   in the event). The agent's own options may not start with `Apply:`. The event: actor
+   `user`, payload `{"fields": [...], "parallel_tasks": 2, "approved": "ask", "ask": <id>,
+   "agent": "<the asker>"}`. `ask_user` (MCP) takes `change`; `board ask` takes
+   `--set-parallel-tasks N`, `--set-usage-stop-at N`, `--set-temporary true|false` and
+   `--set-reserve-exempt true|false`. Both say that the first option applies the change. A
+   server that predates `change` drops it, and both then warn that no answer applies it.
 2. **Approval in chat.** `POST /v1/boards/{slug}/approved` `[ApprovedBoardChange]` →
    `[Board]`: `said`, the user's words that approve the change (required, at most 500
    characters), and `change` (`[BoardChange]`, as above, including optional `until`). User only: a device token gets
@@ -462,8 +473,8 @@ approval for another board is not one. An agent that has no such approval asks (
    words>", "device": "<the token's device>"}` (plus `"until"` when timed). It is recorded also when the board already
    had the values (`fields` is then empty); the board itself is then not written.
    `board approved board update <slug> [--parallel-tasks N] [--usage-stop-at N]
-   [--temporary true|false] [--until <time> | --until-reset] --said "<the user's words>"`
-   calls it.
+   [--temporary true|false] [--reserve-exempt true|false] [--until <time> | --until-reset]
+   --said "<the user's words>"` calls it.
    For lowering or turning off a bucket's weekly usage reserve,
    `POST /v1/usage/{provider}/{account}/approved` `[ApprovedUsageReserve]` `{said, reserve,
    until?}` → `[UsageBucket]` (and legacy `POST /v1/usage/approved` → `[UsageReserve]`,
@@ -1308,11 +1319,12 @@ duplicate links is refused (400 `invalid`), since its last item would take no re
   servers that predate it, which clients read as not held. `held_since` is when the
   latest of those boards was paused: a board keeps the time while it stays paused. The
   hooks end only a turn that began before it. Left out when not held, and by servers that
-  predate it. The weekly hard line (see "Usage") holds every active board the agent works
-  for in the same way (as coordinator only while its lease runs), only for an agent with
-  runtime `claude`, since the usage is the Claude account's: `held_since` is then
-  the later of the line's time and the latest pause, and `held_for_usage` is `true` (left
-  out otherwise, and by servers that predate it). A board that stopped running the
+  predate it. The weekly hard line (see "Usage") holds every active non-exempt board
+  (`reserve_exempt: false`) the agent works for in the same way (as coordinator only while
+  its lease runs), only for an agent whose runtime's provider bucket reached the hard line:
+  `held_since` is then the later of the line's time and the latest pause, and
+  `held_for_usage` is `true` (left out when the agent is only held by paused boards or
+  boards with `reserve_exempt: true`, and by servers that predate it). A board that stopped running the
   agent as its coordinator thread, while boards had such threads (autopilot off, closed,
   daemon dispatch, its device no longer a home device, or another thread named), holds that agent alone, for as long as the board
   exists: the board is in `held_by` and in `stood_down`
@@ -1334,14 +1346,18 @@ duplicate links is refused (400 `invalid`), since its last item would take no re
   reading, a `usage:` line follows the
   `hold:` line: in full snapshots always, in `delta` only while the board is over its
   `usage_stop_at` or its pace limit is 0 (it then has text even when nothing else
-  changed), never in `alerts`. With a pace (see "Usage"), the line ends
+  changed), never in `alerts`. With a pace (see "Usage"), for boards that are not
+  `reserve_exempt`, the line ends
   `· pace: today to 84.8% (allows 4.8), projected 80%, up to 3 tasks at once, reserve
   5.5%` (`one task at a time` within 2 points of the line), and at a limit of 0 it reads
   `week projected 85.3% >= today's line 84.8% -> today's share of the weekly usage is
   spent: start no new task or child thread; finish or park the tasks in doing. The next
   day's share starts 2026-11-10 01:00Z.` `json` and `yaml` add `pace` under `usage`
   with `reserve`, `allowance`, `line`, `projected`, `limit`, `next_day` and, at 0,
-  `action`. The `you:` line's limit is the smaller of `parallel_tasks` and the pace
+  `action`. On a `reserve_exempt` board, `pace` is omitted (its `usage:` line appends
+  `· reserve exempt`, and `json`/`yaml` set `reserve_exempt: true`) so weekly pace and
+  hard-reserve holds never apply there, while its own `usage_stop_at` still applies. The
+  `you:` line's limit is the smaller of `parallel_tasks` and the pace
   limit.
   It reads
   `5h 12% · week 74% · this board starts no new task at 90%` (adding `· stale` when the

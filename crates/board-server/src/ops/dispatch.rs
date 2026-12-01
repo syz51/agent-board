@@ -3545,26 +3545,28 @@ fn admit_candidate(
                 None,
             ));
         }
-        pace_limit = usage.pace_limit(board.parallel_tasks, cx.now);
-        // Review judges skip the soft daily pace hold (ask #203 / agent-board-618), and
-        // user-expedited triage/verdict/worker/review candidates on active autopilot boards
-        // bypass soft daily pace with 1 worker slot (`board.parallel_tasks.min(1)`);
-        // `usage_stop_at` (above) and the weekly hard reserve line still hold everything.
-        let hard_held = usage.hard_line_reached(cx.now);
-        if pace_limit == 0 {
-            if hard_held || (cand.kind != RunKind::Review && !expedite_soft_bypass) {
-                let detail = if hard_held {
-                    format!(
-                        "board {} held by weekly usage hard reserve pace limit (0)",
-                        board.slug
-                    )
-                } else {
-                    format!("board {} held by weekly usage pace limit (0)", board.slug)
-                };
-                return Err((DispatchHoldReason::Quota, detail, None));
-            }
-            if expedite_soft_bypass {
-                pace_limit = board.parallel_tasks.min(1);
+        if !board.reserve_exempt {
+            pace_limit = usage.pace_limit(board.parallel_tasks, cx.now);
+            // Review judges skip the soft daily pace hold (ask #203 / agent-board-618), and
+            // user-expedited triage/verdict/worker/review candidates on active autopilot boards
+            // bypass soft daily pace with 1 worker slot (`board.parallel_tasks.min(1)`);
+            // `usage_stop_at` (above) and the weekly hard reserve line still hold everything.
+            let hard_held = usage.hard_line_reached(cx.now);
+            if pace_limit == 0 {
+                if hard_held || (cand.kind != RunKind::Review && !expedite_soft_bypass) {
+                    let detail = if hard_held {
+                        format!(
+                            "board {} held by weekly usage hard reserve pace limit (0)",
+                            board.slug
+                        )
+                    } else {
+                        format!("board {} held by weekly usage pace limit (0)", board.slug)
+                    };
+                    return Err((DispatchHoldReason::Quota, detail, None));
+                }
+                if expedite_soft_bypass {
+                    pace_limit = board.parallel_tasks.min(1);
+                }
             }
         }
     }
@@ -3585,8 +3587,9 @@ fn admit_candidate(
         // Soft concurrency throttle once daily burn reaches 80% of today's share (or within
         // `PACE_NEAR_POINTS` of today's line): cap active workers to 1 across boards sharing
         // this quota bucket and record a Trail Rule `quota` hold so in-flight bursts do not
-        // overshoot the daily cap.
+        // overshoot the daily cap. Boards with `reserve_exempt` bypass weekly pace throttling.
         if !cand.zero_llm
+            && !board.reserve_exempt
             && let Some(ref usage) = state.usage
             && usage.soft_throttled(cx.now)
         {

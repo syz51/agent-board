@@ -10089,3 +10089,106 @@ async fn pull_dispatch_cancels_claimed_worker_when_task_is_no_longer_ready() {
     assert_eq!(patches_2[0].body["state"], "cancelled");
     assert!(daemon.db().list_resources().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn reserve_exempt_board_dispatches_workers_judges_and_wakes_under_hard_reserve() {
+    let day_start = at() - chrono::Duration::hours(2);
+    let resets = day_start + chrono::Duration::days(6);
+    let hard_usage = |week_pct: f64, five_hour_pct: f64| {
+        json!({
+            "five_hour": { "percent": five_hour_pct, "resets_at": at() + chrono::Duration::hours(3) },
+            "seven_day": { "percent": week_pct, "resets_at": resets },
+            "read_at": at(),
+            "device": DEVICE,
+            "pace": {
+                "reserve": 5.0,
+                "day_start": day_start,
+                "anchor": 0.0,
+                "line": 80.0,
+                "projected": week_pct,
+                "hard_since": at(),
+            }
+        })
+    };
+
+    // 1. Worker + judge dispatch under breached hard reserve (96% >= 95%, usage_stop_at = 99):
+    //    exempt board dispatches worker AND review judge; non-exempt board holds both!
+    let mut exempt_board = daemon_board(Some(DISPATCH));
+    exempt_board.usage_stop_at = 99;
+    exempt_board.parallel_tasks = 2;
+    exempt_board.reserve_exempt = true;
+
+    let ready_worker = task_fixture("factory-1", "Exempt worker task");
+    let review = review_task("factory-4", 0);
+    let mut e = judges_env(&[ready_worker.clone(), review.clone()]);
+    e.stub.on("GET /v1/boards", [exempt_board.clone()]);
+    e.stub
+        .on("POST /v1/boards/factory/coordinator", exempt_board.clone());
+    review_detail(&e, &review, vec![]);
+    e.stub.on("GET /v1/usage", hard_usage(96.0, 10.0));
+    e.daemon.reconcile(at()).await.unwrap();
+
+    assert!(
+        !e.daemon.usage_holds(&factory(), at()),
+        "reserve_exempt board must not be held by weekly pace/reserve"
+    );
+    assert!(
+        !e.daemon.usage_holds_hard(&factory(), at()),
+        "reserve_exempt board must not be hard-held by weekly reserve"
+    );
+    let started = titles(&e.t3);
+    assert!(
+        started.iter().any(|t| t.contains("review factory-4")),
+        "exempt board must dispatch review judge under hard reserve: {started:?}"
+    );
+    assert!(
+        started.iter().any(|t| t.contains("factory-1")),
+        "exempt board must dispatch worker under hard reserve: {started:?}"
+    );
+
+    // Same setup WITHOUT reserve_exempt: held!
+    let mut normal_board = exempt_board.clone();
+    normal_board.reserve_exempt = false;
+    let mut e_norm = judges_env(&[ready_worker, review.clone()]);
+    e_norm.stub.on("GET /v1/boards", [normal_board.clone()]);
+    e_norm
+        .stub
+        .on("POST /v1/boards/factory/coordinator", normal_board);
+    review_detail(&e_norm, &review, vec![]);
+    e_norm.stub.on("GET /v1/usage", hard_usage(96.0, 10.0));
+    e_norm.daemon.reconcile(at()).await.unwrap();
+    assert!(e_norm.daemon.usage_holds(&factory(), at()));
+    assert!(e_norm.daemon.usage_holds_hard(&factory(), at()));
+    assert!(
+        worker_starts(&e_norm.t3).is_empty(),
+        "non-exempt board must stay held under hard reserve"
+    );
+
+    // 2. usage_stop_at STILL holds an exempt board when breached (5h = 99% >= 99%)!
+    e.stub.on("GET /v1/usage", hard_usage(96.0, 99.0));
+    e.daemon
+        .reconcile(at() + chrono::Duration::minutes(1))
+        .await
+        .unwrap();
+    assert!(
+        e.daemon
+            .usage_holds_hard(&factory(), at() + chrono::Duration::minutes(1)),
+        "usage_stop_at must still hold reserve_exempt board"
+    );
+
+    // 3. Wake delivery under hard_since: exempt board delivers wakes while non-exempt holds them.
+    let (mut e_wake, agent) = owner_env(AgentState::Idle, None);
+    let mut wake_board = board_fixture("factory", &[]);
+    wake_board.reserve_exempt = true;
+    e_wake.stub.on("GET /v1/boards", [wake_board]);
+    e_wake.stub.on("GET /v1/usage", hard_usage(96.0, 10.0));
+    e_wake.daemon.reconcile(at()).await.unwrap();
+    let ev = answered(&e_wake, 21, 9, agent.as_str());
+    e_wake.daemon.on_event(&ev, at()).await.unwrap();
+    e_wake.daemon.flush(at()).await;
+    let text: String = e_wake.t3.sends().iter().map(|(_, m)| m.as_str()).collect();
+    assert!(
+        text.contains("ask #9"),
+        "exempt board must deliver wakes even under weekly hard reserve: {text}"
+    );
+}

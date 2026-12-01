@@ -98,6 +98,12 @@ pub struct UpdateBoard {
     /// A server that predates it ignores it, so a client checks the answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_stop_at: Option<u32>,
+    /// Whether this board is exempt from the account weekly usage reserve hard hold and
+    /// weekly pace throttling (see [`crate::Board::reserve_exempt`]). Turning it on is for
+    /// the user only; anyone may turn it off. A server that predates it ignores it, so a
+    /// client checks the answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserve_exempt: Option<bool>,
     /// Whether a home device daemon starts automatic verdict judges for pending proposals
     /// when autopilot is off (see [`crate::Board::verdict_judges`]). A server that predates
     /// it ignores it, so a client checks the answer.
@@ -2225,6 +2231,11 @@ mod tests {
         );
         assert_eq!(update.usage_stop_at, None);
         assert!(
+            !board.reserve_exempt,
+            "older servers default reserve_exempt to false"
+        );
+        assert_eq!(update.reserve_exempt, None);
+        assert!(
             board.verdict_judges,
             "older servers run automatic verdict judges off autopilot"
         );
@@ -2234,14 +2245,18 @@ mod tests {
         assert_eq!(unset["parallel_tasks"], serde_json::Value::Null);
         assert_eq!(unset["dispatch"], serde_json::Value::Null);
         assert_eq!(unset["usage_stop_at"], serde_json::Value::Null);
+        assert!(unset.get("reserve_exempt").is_none());
         assert!(unset.get("verdict_judges").is_none());
         let set: UpdateBoard = serde_json::from_value(serde_json::json!({
             "dispatch": "daemon",
+            "reserve_exempt": true,
             "verdict_judges": false,
         }))
         .unwrap();
         assert_eq!(set.dispatch, Some(Dispatch::Daemon));
+        assert_eq!(set.reserve_exempt, Some(true));
         assert_eq!(set.verdict_judges, Some(false));
+        assert_eq!(serde_json::to_value(&set).unwrap()["reserve_exempt"], true);
     }
 
     #[test]

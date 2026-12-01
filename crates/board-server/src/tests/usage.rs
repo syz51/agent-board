@@ -1845,3 +1845,304 @@ async fn approved_usage_bucket_reserve_targets_non_legacy_bucket_without_touchin
         json!({ "reserve": 3.0 })
     );
 }
+
+#[tokio::test]
+async fn reserve_exempt_guard_audit_and_hard_line_snapshot_isolation() {
+    let t = T::new();
+    t.board("exempt", &[REPO]).await;
+    t.board("normal", &[]).await;
+    t.board("paused-b", &[]).await;
+    t.register(ME, Some(REPO), None).await;
+    t.register("t3:normal", None, None).await;
+    t.register("t3:mixed", None, None).await;
+
+    // Default is false.
+    assert_eq!(
+        t.ok("GET", "/v1/boards/exempt", None, None).await["reserve_exempt"],
+        false
+    );
+
+    // 1. Unapproved agent PATCH attempting to enable reserve_exempt gets 403 naming both routes.
+    let (s, err) = t
+        .call(
+            "PATCH",
+            "/v1/boards/exempt",
+            Some(ME),
+            Some(json!({ "reserve_exempt": true })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 403, "{err}");
+    assert_eq!(err["code"], "forbidden");
+    let next = err["next"].as_str().unwrap();
+    assert!(
+        next.contains("board ask --set-reserve-exempt true")
+            && next.contains("board approved board update exempt --reserve-exempt true"),
+        "{next}"
+    );
+
+    // 2. Direct user PATCH enables reserve_exempt and writes a board_updated audit event.
+    let (s, updated) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/exempt",
+            Some(json!({ "reserve_exempt": true, "usage_stop_at": 100 })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{updated}");
+    assert_eq!(updated["reserve_exempt"], true);
+    let evs = t.ok("GET", "/v1/events?board=exempt", None, None).await["events"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let last = evs.last().unwrap();
+    assert_eq!(last["type"], "board_updated");
+    assert_eq!(last["payload"]["reserve_exempt"], true);
+    assert!(
+        last["payload"]["fields"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("reserve_exempt")),
+        "{last}"
+    );
+
+    // 3. Agent may restate true (no-op) and turn it off (false).
+    let (s, same) = t
+        .call(
+            "PATCH",
+            "/v1/boards/exempt",
+            Some(ME),
+            Some(json!({ "reserve_exempt": true })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{same}");
+    let (s, off) = t
+        .call(
+            "PATCH",
+            "/v1/boards/exempt",
+            Some(ME),
+            Some(json!({ "reserve_exempt": false })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{off}");
+    assert_eq!(off["reserve_exempt"], false);
+
+    // 4. Ask approval route enables reserve_exempt and records approved: "ask".
+    let (s, ask) = t
+        .call(
+            "POST",
+            "/v1/asks",
+            Some(ME),
+            Some(json!({
+                "board": "exempt",
+                "agent": ME,
+                "kind": "decision",
+                "question": "Exempt exempt from weekly reserve?",
+                "options": ["Keep protected"],
+                "change": { "reserve_exempt": true },
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{ask}");
+    assert_eq!(
+        ask["options"],
+        json!(["Apply: reserve_exempt=true", "Keep protected"])
+    );
+    let ask_id = ask["id"].as_i64().unwrap();
+    let (s, _) = t
+        .as_user(
+            "POST",
+            &format!("/v1/asks/{ask_id}/answer"),
+            Some(json!({ "answer": "Apply: reserve_exempt=true" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+    assert_eq!(
+        t.ok("GET", "/v1/boards/exempt", None, None).await["reserve_exempt"],
+        true
+    );
+    let evs = t.ok("GET", "/v1/events?board=exempt", None, None).await["events"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let ask_ev = evs
+        .iter()
+        .rev()
+        .find(|e| e["type"] == "board_updated")
+        .unwrap();
+    assert_eq!(ask_ev["payload"]["approved"], "ask", "{ask_ev}");
+    assert_eq!(ask_ev["payload"]["reserve_exempt"], true, "{ask_ev}");
+
+    // Turn back off, then test approved-in-chat route (device token refused 403; user token succeeds).
+    let (s, _) = t
+        .call(
+            "PATCH",
+            "/v1/boards/exempt",
+            Some(ME),
+            Some(json!({ "reserve_exempt": false })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+    let (s, denied) = t
+        .call(
+            "POST",
+            "/v1/boards/exempt/approved",
+            Some(ME),
+            Some(json!({
+                "said": "exempt this board",
+                "change": { "reserve_exempt": true },
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 403, "{denied}");
+
+    let bearer = format!("Bearer {}", t.user_token);
+    let (s, approved) = t
+        .send(
+            "POST",
+            "/v1/boards/exempt/approved",
+            &[("authorization", bearer.as_str()), ("x-board-agent", ME)],
+            Some(json!({
+                "said": "exempt this board from weekly reserve",
+                "change": { "reserve_exempt": true },
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{approved}");
+    assert_eq!(approved["reserve_exempt"], true);
+    let evs = t.ok("GET", "/v1/events?board=exempt", None, None).await["events"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let said_ev = evs.last().unwrap();
+    assert_eq!(said_ev["type"], "board_updated");
+    assert_eq!(said_ev["actor"], ME);
+    assert_eq!(said_ev["payload"]["approved"], "said");
+    assert_eq!(said_ev["payload"]["reserve_exempt"], true);
+    assert_eq!(
+        said_ev["payload"]["said"],
+        "exempt this board from weekly reserve"
+    );
+
+    // 5. Breach weekly hard reserve (95% >= 100 - 5.5 = 94.5%, with usage_stop_at = 100 on both).
+    let (s, _) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/normal",
+            Some(json!({ "usage_stop_at": 100 })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+    let (s, _) = t
+        .as_user("PUT", "/v1/usage/reserve", Some(json!({ "reserve": 5.5 })))
+        .await;
+    assert_eq!(s.as_u16(), 200);
+
+    let t_ex = t.task(ME, "exempt", "Exempt work").await;
+    assert!(t.claim(ME, &t_ex).await.0.is_success());
+    let t_norm = t.task("t3:normal", "normal", "Normal work").await;
+    assert!(t.claim("t3:normal", &t_norm).await.0.is_success());
+
+    // Pause `paused-b` at +1m, then breach hard reserve at +5m so hard_since > paused_at.
+    t.advance(TimeDelta::minutes(1));
+    let paused_at = at(1);
+    let (s, _) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/paused-b",
+            Some(json!({ "status": "paused" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+    let t_ex_mixed = t.task("t3:mixed", "exempt", "Mixed exempt work").await;
+    let t_p_mixed = t.task("t3:mixed", "paused-b", "Mixed paused work").await;
+    t.exec(&format!(
+        "UPDATE tasks SET status = 'doing', owner = 't3:mixed' WHERE id IN ('{t_ex_mixed}', '{t_p_mixed}')"
+    ));
+
+    t.advance(TimeDelta::minutes(4)); // +5m
+    let reset = 3 * 24 * 60;
+    t.ok("PUT", "/v1/usage", None, Some(week_reading(5, 95.0, reset)))
+        .await;
+
+    // Exempt active board is NOT held, has no pace stop, and shows `reserve exempt` in full snapshot.
+    let ex_alerts = t
+        .ok("GET", "/v1/snapshot?kind=alerts", Some(ME), None)
+        .await;
+    assert_eq!(ex_alerts["held_by"], Value::Null, "{ex_alerts}");
+    assert!(ex_alerts.get("held_for_usage").is_none(), "{ex_alerts}");
+    let ex_full = t.ok("GET", "/v1/snapshot?kind=full", Some(ME), None).await;
+    assert_eq!(ex_full["held_by"], Value::Null, "{ex_full}");
+    let uline = usage_line(ex_full["text"].as_str().unwrap()).unwrap();
+    assert!(
+        uline.contains("reserve exempt") && !uline.contains("pace:"),
+        "{uline}"
+    );
+    let ex_yaml = t
+        .ok("GET", "/v1/snapshot?kind=full&format=yaml", Some(ME), None)
+        .await;
+    assert!(
+        ex_yaml["text"]
+            .as_str()
+            .unwrap()
+            .contains("  reserve_exempt: true\n"),
+        "yaml snapshot must include reserve_exempt: true: {ex_yaml}"
+    );
+    let ex_json = t
+        .ok("GET", "/v1/snapshot?kind=full&format=json", Some(ME), None)
+        .await;
+    let ex_json_body: Value = serde_json::from_str(
+        ex_json["text"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .find(|l| l.starts_with('{'))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ex_json_body["usage"]["reserve_exempt"], true);
+    assert!(ex_json_body["usage"].get("pace").is_none());
+    let ex_delta = t.ok("GET", "/v1/snapshot?kind=delta", Some(ME), None).await;
+    assert_eq!(
+        ex_delta["text"], "",
+        "exempt board must not emit pace delta stop: {ex_delta}"
+    );
+
+    // Non-exempt active board IS held with held_for_usage = true and held_since = hard_since.
+    let norm_alerts = t
+        .ok("GET", "/v1/snapshot?kind=alerts", Some("t3:normal"), None)
+        .await;
+    assert_eq!(norm_alerts["held_by"], json!(["normal"]), "{norm_alerts}");
+    assert_eq!(norm_alerts["held_for_usage"], true, "{norm_alerts}");
+    assert_eq!(norm_alerts["held_since"], at(5), "{norm_alerts}");
+
+    // Mixed agent (active exempt + genuinely paused non-exempt): held ONLY by paused-b,
+    // with held_for_usage = false (absent) and held_since = paused_at (NOT hard_since!).
+    let mixed = t
+        .ok("GET", "/v1/snapshot?kind=alerts", Some("t3:mixed"), None)
+        .await;
+    assert_eq!(mixed["held_by"], json!(["paused-b"]), "{mixed}");
+    assert!(
+        mixed.get("held_for_usage").is_none(),
+        "genuinely paused board alone must not set held_for_usage: {mixed}"
+    );
+    assert_eq!(mixed["held_since"], paused_at, "{mixed}");
+
+    // 6. usage_stop_at STILL applies on the exempt board when breached (lower to 90% with 95% week).
+    let (s, _) = t
+        .call(
+            "PATCH",
+            "/v1/boards/exempt",
+            Some(ME),
+            Some(json!({ "usage_stop_at": 90 })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+    let ex_over = t.ok("GET", "/v1/snapshot?kind=delta", Some(ME), None).await;
+    assert!(
+        ex_over["text"]
+            .as_str()
+            .unwrap()
+            .contains("week 95% >= this board's stop at 90%"),
+        "usage_stop_at must still stop an exempt board: {ex_over}"
+    );
+}

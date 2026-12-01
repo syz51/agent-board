@@ -452,7 +452,7 @@ fn detect_starvation(cx: &mut Ctx<'_>, out: &mut PathologySweepSummary) -> Resul
         if !fresh_usages.is_empty()
             && fresh_usages.iter().all(|u| {
                 u.over(board.usage_stop_at, cx.now).is_some()
-                    || u.pace_limit(board.parallel_tasks, cx.now) == 0
+                    || (!board.reserve_exempt && u.pace_limit(board.parallel_tasks, cx.now) == 0)
             })
         {
             continue;

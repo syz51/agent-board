@@ -7473,3 +7473,227 @@ fn antigravity_long_turn_mid_turn_activity_and_pre_tool_use_catch_fast_subagent_
         "PreToolUse(invoke_subagent) must record last_subagent_launch_at before subagent SessionStart"
     );
 }
+
+#[test]
+fn reserve_exempt_board_allows_antigravity_pre_tool_use_under_hard_reserve_while_non_exempt_denies()
+{
+    use board_server::Clock;
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let clock = std::sync::Arc::new(board_server::ManualClock::new(
+        "2026-12-01T04:00:00Z".parse().unwrap(),
+    ));
+    let db_path = dir.path().join("board.db");
+    let db = board_server::Db::open(&db_path).unwrap();
+    let user_token =
+        board_server::create_device(&db_path, &"admin".parse().unwrap(), true).unwrap();
+    let dev_token = board_server::create_device(&db_path, &"mac".parse().unwrap(), false).unwrap();
+    let cfg = board_server::ServerConfig::new(&db_path);
+    let state = board_server::AppState::new(db, &cfg, clock.clone());
+    let (server_url, _server_handle) = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, board_server::app(state)).await;
+        });
+        (format!("http://{addr}"), handle)
+    });
+
+    // Seed two boards (exempt vs normal), set weekly reserve = 5.0%, and breach hard_since (96%).
+    rt.block_on(async {
+        let http = reqwest::Client::new();
+        for (slug, repo, exempt) in [
+            ("exempt", "github.com/o/exempt", true),
+            ("normal", "github.com/o/normal", false),
+        ] {
+            let r = http
+                .post(format!("{server_url}/v1/boards"))
+                .bearer_auth(&user_token)
+                .json(&json!({ "slug": slug, "title": slug, "repos": [repo] }))
+                .send()
+                .await
+                .unwrap();
+            assert!(r.status().is_success());
+            let r = http
+                .patch(format!("{server_url}/v1/boards/{slug}"))
+                .bearer_auth(&user_token)
+                .json(&json!({ "usage_stop_at": 100, "reserve_exempt": exempt }))
+                .send()
+                .await
+                .unwrap();
+            assert!(r.status().is_success());
+        }
+        let r = http
+            .put(format!("{server_url}/v1/usage/antigravity/default/reserve"))
+            .bearer_auth(&user_token)
+            .json(&json!({ "reserve": 5.0 }))
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success());
+    });
+
+    // Helper to create an isolated agent home + repo pointing at the real server.
+    let setup_agent = |name: &str, repo_url: &str| {
+        let home = dir.path().join(format!("home-{name}"));
+        let repo_parent = dir.path().join(format!("work-{name}"));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&repo_parent).unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            format!("server = {server_url:?}\ndevice = \"mac\"\n"),
+        )
+        .unwrap();
+        std::fs::write(home.join("token"), format!("{dev_token}\n")).unwrap();
+        let repo = common::git_repo(&repo_parent, repo_url);
+        (home, repo)
+    };
+
+    let run_agy = |home: &std::path::Path, repo: &std::path::Path, subcmd: &str, body: Value| {
+        let out = board(
+            home,
+            repo,
+            &[T3_SHARE, ("BOARD_TOKEN", dev_token.as_str())],
+            &["hook", subcmd, "--runtime", "antigravity"],
+            &body.to_string(),
+        );
+        assert!(out.status.success(), "{}", stderr(&out));
+        let s = stdout(&out);
+        serde_json::from_str::<Value>(s.trim()).unwrap()
+    };
+
+    let (ex_home, ex_repo) = setup_agent("ex", "https://github.com/o/exempt.git");
+    let (nm_home, nm_repo) = setup_agent("nm", "https://github.com/o/normal.git");
+
+    // Register both Antigravity sessions via SessionStart and claim a `doing` task on each board.
+    for (home, repo, slug) in [
+        (&ex_home, &ex_repo, "exempt"),
+        (&nm_home, &nm_repo, "normal"),
+    ] {
+        run_agy(
+            home,
+            repo,
+            "session-start",
+            json!({
+                "conversationId": format!("conv-{slug}"),
+                "workingDirectory": repo,
+                "hookEventName": "SessionStart",
+            }),
+        );
+        let agent_id = format!("antigravity:conv-{slug}");
+        rt.block_on(async {
+            let http = reqwest::Client::new();
+            let r = http
+                .post(format!("{server_url}/v1/tasks"))
+                .bearer_auth(&dev_token)
+                .header("X-Board-Agent", &agent_id)
+                .json(&json!({
+                    "board": slug,
+                    "title": format!("Work on {slug}"),
+                    "agent": agent_id,
+                    "claim": true,
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+        });
+        // Start turn 1 before hard_since breaches.
+        run_agy(
+            home,
+            repo,
+            "user-prompt-submit",
+            json!({
+                "conversationId": format!("conv-{slug}"),
+                "workingDirectory": repo,
+                "initialNumSteps": 2,
+                "lastUserInput": "continue",
+            }),
+        );
+    }
+
+    // Advance clock +2m and breach antigravity/default weekly hard reserve (96% >= 95%).
+    clock.advance(chrono::TimeDelta::minutes(2));
+    rt.block_on(async {
+        let http = reqwest::Client::new();
+        let now = clock.now();
+        let r = http
+            .put(format!("{server_url}/v1/usage/antigravity/default"))
+            .bearer_auth(&dev_token)
+            .json(&json!({
+                "seven_day": {
+                    "percent": 96.0,
+                    "resets_at": (now + chrono::TimeDelta::days(3)).to_rfc3339(),
+                },
+                "read_at": now.to_rfc3339(),
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    });
+
+    // Trigger PostToolUse heartbeat (force due by clearing last_heartbeat + backdating turn_started_at).
+    for (home, repo, slug) in [
+        (&ex_home, &ex_repo, "exempt"),
+        (&nm_home, &nm_repo, "normal"),
+    ] {
+        let agent_id: board_proto::AgentId = format!("antigravity:conv-{slug}").parse().unwrap();
+        let path = home
+            .join("state")
+            .join(format!("{}.json", board::state::file_stem(&agent_id)));
+        let mut local: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        local.as_object_mut().unwrap().remove("last_heartbeat");
+        local["turn_started_at"] = json!("2026-12-01T04:00:00Z");
+        std::fs::write(&path, local.to_string()).unwrap();
+
+        run_agy(
+            home,
+            repo,
+            "post-tool-use",
+            json!({
+                "conversationId": format!("conv-{slug}"),
+                "workingDirectory": repo,
+                "toolCall": { "id": "call-hb", "name": "read_file", "args": { "Path": "/x" } },
+            }),
+        );
+    }
+
+    // PreToolUse on exempt board MUST ALLOW run_command!
+    let ex_reply = run_agy(
+        &ex_home,
+        &ex_repo,
+        "pre-tool-use",
+        json!({
+            "conversationId": "conv-exempt",
+            "workingDirectory": ex_repo,
+            "toolCall": { "id": "call-ex-cmd", "name": "run_command", "args": { "CommandLine": "ls" } },
+        }),
+    );
+    assert_eq!(
+        ex_reply,
+        json!({"decision": "allow"}),
+        "exempt board PreToolUse must allow tool call under breached hard reserve: {ex_reply}"
+    );
+
+    // PreToolUse on non-exempt board MUST DENY run_command with weekly reserve reason!
+    let nm_reply = run_agy(
+        &nm_home,
+        &nm_repo,
+        "pre-tool-use",
+        json!({
+            "conversationId": "conv-normal",
+            "workingDirectory": nm_repo,
+            "toolCall": { "id": "call-nm-cmd", "name": "run_command", "args": { "CommandLine": "ls" } },
+        }),
+    );
+    assert_eq!(nm_reply["decision"], "deny", "{nm_reply}");
+    assert!(
+        nm_reply["reason"]
+            .as_str()
+            .unwrap()
+            .contains("weekly usage reached your reserve"),
+        "non-exempt board PreToolUse must deny under breached hard reserve: {nm_reply}"
+    );
+}

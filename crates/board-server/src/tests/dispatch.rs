@@ -9514,3 +9514,177 @@ async fn expedited_still_respects_all_hard_gates_and_limits() {
     );
     assert_eq!(t.get_task(&manual_prop).await["expedited"], true);
 }
+
+#[tokio::test]
+async fn reserve_exempt_bypasses_weekly_pace_and_hard_reserve_while_keeping_usage_stop_at() {
+    let t = T::new();
+    let tok = create_device(&t, "mac-ex").await;
+    t.register(WORKER, Some(REPO), None).await;
+    autopilot_board(&t, "exempt-d", &[REPO], 2).await;
+    autopilot_board(&t, "normal-d", &[REPO], 2).await;
+
+    // Raise usage_stop_at to 99 on both, and exempt only `exempt-d`.
+    for (slug, exempt) in [("exempt-d", true), ("normal-d", false)] {
+        let (s, v) = t
+            .as_user(
+                "PATCH",
+                &format!("/v1/boards/{slug}"),
+                Some(json!({ "usage_stop_at": 99, "reserve_exempt": exempt })),
+            )
+            .await;
+        assert_eq!(s.as_u16(), 200, "{v}");
+    }
+
+    let (s, v) = t
+        .as_user(
+            "PUT",
+            "/v1/usage/antigravity/default/reserve",
+            Some(json!({ "reserve": 5.0 })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+
+    let t0 = t.state.now();
+    let reset_5h = (t0 + TimeDelta::hours(4)).to_rfc3339();
+    let reset_7d = (t0 + TimeDelta::days(6)).to_rfc3339();
+    let report = |at: board_proto::Timestamp, seven_day: f64, five_hour: f64| {
+        json!({
+            "five_hour": { "percent": five_hour, "resets_at": reset_5h },
+            "seven_day": { "percent": seven_day, "resets_at": reset_7d },
+            "read_at": at.to_rfc3339(),
+        })
+    };
+
+    // Anchor at 0%, then enter 80% soft throttle zone (line = 95/6 = 15.83%, 80% = 12.67%).
+    let (s, _) = send_as(
+        &t,
+        &tok,
+        "PUT",
+        "/v1/usage/antigravity/default",
+        None,
+        Some(report(t0, 0.0, 10.0)),
+    )
+    .await;
+    assert_eq!(s, 200);
+    t.advance(TimeDelta::minutes(1));
+    let (s, _) = send_as(
+        &t,
+        &tok,
+        "PUT",
+        "/v1/usage/antigravity/default",
+        None,
+        Some(report(t.state.now(), 13.5, 10.0)),
+    )
+    .await;
+    assert_eq!(s, 200);
+
+    let ex1 = t.task(WORKER, "exempt-d", "Exempt task 1").await;
+    let ex2 = t.task(WORKER, "exempt-d", "Exempt task 2").await;
+    let norm1 = t.task(WORKER, "normal-d", "Normal task 1").await;
+
+    let claim_body = |kinds: &[&str], limit: u32| {
+        json!({
+            "device": "mac-ex",
+            "free_units": 6,
+            "max_claims": limit,
+            "runners": ["acp", "t3"],
+            "capabilities": ["git:cloneable"],
+            "repos": [REPO],
+            "supported_kinds": kinds,
+            "quota_bucket": { "provider": "antigravity", "account": "default" },
+        })
+    };
+
+    // 1. Under 80% soft throttle, exempt-d dispatches BOTH workers up to parallel_tasks=2!
+    let (s, resp) = claim_as(&t, &tok, claim_body(&["worker"], 2)).await;
+    assert_eq!(s, 200, "{resp}");
+    let claimed_ids: Vec<&str> = resp["claimed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["task_id"].as_str())
+        .collect();
+    assert!(
+        claimed_ids.contains(&ex1.as_str()) && claimed_ids.contains(&ex2.as_str()),
+        "exempt-d must bypass soft concurrency throttle and dispatch both workers: {resp}"
+    );
+    // Cancel those two runs so we can test hard reserve cleanly.
+    for c in resp["claimed"].as_array().unwrap() {
+        let rid = c["run"]["id"].as_str().unwrap();
+        let (s, v) = t
+            .as_user(
+                "PATCH",
+                &format!("/v1/runs/{rid}"),
+                Some(json!({ "state": "cancelled", "summary": "test reset" })),
+            )
+            .await;
+        assert_eq!(s.as_u16(), 200, "{v}");
+    }
+
+    // 2. Breach weekly hard reserve (96% >= 95%, below usage_stop_at=99):
+    //    exempt-d workers and review judges dispatch; normal-d is held with Quota!
+    t.advance(TimeDelta::minutes(1));
+    let (s, _) = send_as(
+        &t,
+        &tok,
+        "PUT",
+        "/v1/usage/antigravity/default",
+        None,
+        Some(report(t.state.now(), 96.0, 10.0)),
+    )
+    .await;
+    assert_eq!(s, 200);
+    let (s, resp) = claim_as(&t, &tok, claim_body(&["worker"], 4)).await;
+    assert_eq!(s, 200, "{resp}");
+    let claimed_ids: Vec<&str> = resp["claimed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["task_id"].as_str())
+        .collect();
+    assert!(
+        claimed_ids.contains(&ex1.as_str())
+            && claimed_ids.contains(&ex2.as_str())
+            && !claimed_ids.contains(&norm1.as_str()),
+        "under hard reserve, exempt-d must dispatch while normal-d stays held: {resp}"
+    );
+    assert!(
+        resp["holds_summary"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["reason"] == "quota"),
+        "normal-d must record a quota hold: {resp}"
+    );
+
+    // 3. usage_stop_at STILL holds exempt-d when 5h >= 99%!
+    let ex3 = t.task(WORKER, "exempt-d", "Exempt task 3").await;
+    for c in resp["claimed"].as_array().unwrap() {
+        let rid = c["run"]["id"].as_str().unwrap();
+        let (s, v) = t
+            .as_user(
+                "PATCH",
+                &format!("/v1/runs/{rid}"),
+                Some(json!({ "state": "cancelled", "summary": "test reset" })),
+            )
+            .await;
+        assert_eq!(s.as_u16(), 200, "{v}");
+    }
+    t.advance(TimeDelta::minutes(1));
+    let (s, _) = send_as(
+        &t,
+        &tok,
+        "PUT",
+        "/v1/usage/antigravity/default",
+        None,
+        Some(report(t.state.now(), 96.0, 99.0)),
+    )
+    .await;
+    assert_eq!(s, 200);
+    let (s, resp) = claim_as(&t, &tok, claim_body(&["worker"], 4)).await;
+    assert_eq!(s, 200, "{resp}");
+    assert!(
+        resp["claimed"].as_array().unwrap().is_empty(),
+        "usage_stop_at=99 must still hold exempt-d ({ex3}): {resp}"
+    );
+}

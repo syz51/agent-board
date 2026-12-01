@@ -698,11 +698,20 @@ high for it. There is no total cap.
     and the `you:` line's limit is the smaller of the two. At 0 the `usage:` line shows
     in deltas too, as for over, and the coordinator starts nothing new.
   - Hard line: at a weekly use of `100 - reserve`, every agent working for an active
-    board is held, as by a pause ("Pausing work"), with the usage as the reason. The
-    server dates it by its own clock when the reading arrives. The hooks end a turn
-    begun before it, and the daemon starts no turn for the boards' wake-ups. The hold
-    ends when the use falls below the line (a weekly reset) or the user lowers the
-    reserve.
+    non-exempt board (`reserve_exempt = false`) is held, as by a pause ("Pausing work"),
+    with the usage as the reason. The server dates it by its own clock when the reading
+    arrives. The hooks end a turn begun before it, and the daemon starts no turn for the
+    boards' wake-ups. The hold ends when the use falls below the line (a weekly reset) or
+    the user lowers the reserve.
+  - Per-board reserve exemption (`reserve_exempt`, default `false`): only the user (or an
+    approved change through an ask or `board approved board update --reserve-exempt true
+    --said "…"`) may turn it on; anyone may turn it off. An exempt board is excluded from
+    the weekly reserve hard hold (`held_by`/`held_for_usage`, hooks, wake-ups) and weekly
+    pace throttling (pull dispatch `pace_limit`/soft throttle, daemon worker/judge dispatch,
+    and snapshot `pace`), while non-exempt boards stay protected and the exempt board's own
+    `usage_stop_at` and explicit pauses still apply. Pathology starvation checks and
+    Telegram stalled alerts treat an exempt board as usage-held only when over its
+    `usage_stop_at`, never by weekly pace alone.
   - The day's anchor matches the day by its start; the reset time is rounded to the
     minute first, as the endpoint's moves by fractions of a second.
   - A reading past its weekly reset applies no pace. Once `now` crosses `day_start + 24h`,
