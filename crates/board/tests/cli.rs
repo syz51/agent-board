@@ -1834,12 +1834,22 @@ fn help_states_text_limits_and_enum_values() {
 #[test]
 fn an_unknown_enum_value_lists_the_accepted_ones() {
     let e = env();
+    // Covers `priority_arg()`.
     let out = e.run(&["add", "x", "--priority", "high"]);
     assert_eq!(out.status.code(), Some(2));
     let err = stderr(&out);
     assert!(
         err.contains("invalid value 'high' for '--priority <PRIORITY>'")
             && err.contains("[possible values: p1, p2, p3]"),
+        "{err}"
+    );
+    // Covers `enum_arg()` as well.
+    let out = e.run(&["ls", "--status", "bogus"]);
+    assert_eq!(out.status.code(), Some(2));
+    let err = stderr(&out);
+    assert!(
+        err.contains("invalid value 'bogus' for '--status <STATUS>'")
+            && err.contains("[possible values: open, doing, blocked, review, done, dropped]"),
         "{err}"
     );
     assert!(e.stub.requests().is_empty());

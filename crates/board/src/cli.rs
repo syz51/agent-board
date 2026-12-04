@@ -310,7 +310,7 @@ pub enum Command {
     /// Show your handoff, or replace it with --now and --next. Handoffs are per-agent, not per-task.
     Handoff {
         /// Ignored: handoffs are per-agent, not per-task (accepted so `board handoff <id> --now ...` works).
-        #[arg(value_name = "TASK", hide = true)]
+        #[arg(value_name = "TASK", hide = true, value_parser = parse_handoff_task)]
         task: Option<TaskId>,
         #[arg(long, requires = "next", help = at_most(
             &format!("Where the work stands. Aim for about {HANDOFF_NOW_AIM_CHARS} characters"),
@@ -721,6 +721,17 @@ fn priority_arg() -> impl clap::builder::TypedValueParser<Value = Priority> {
         other => {
             unreachable!("PossibleValuesParser only yields listed values or aliases: {other:?}")
         }
+    })
+}
+
+/// Parses the optional ignored positional task id on `board handoff`, emitting an actionable
+/// per-agent hint instead of a bare task-id syntax error when another positional argument is passed.
+fn parse_handoff_task(value: &str) -> std::result::Result<TaskId, String> {
+    value.parse::<TaskId>().map_err(|_| {
+        "handoffs are per-agent, not per-task: omit the positional argument and pass \
+         `--now <text> --next <text>` to update your handoff or `--of <agent>` to show \
+         another agent's handoff"
+            .to_owned()
     })
 }
 
@@ -3075,9 +3086,17 @@ mod tests {
         assert_eq!(now.as_deref(), Some("editing"));
         assert_eq!(next.as_deref(), Some("test"));
 
-        // Non-TaskId positional words (such as unquoted words or agent ids) are still rejected.
-        assert!(Cli::try_parse_from(["board", "handoff", "not-a-task"]).is_err());
-        assert!(Cli::try_parse_from(["board", "handoff", "t3:7f3a"]).is_err());
+        // Non-TaskId positional words (such as unquoted words or agent ids) are rejected with a
+        // targeted per-agent hint instead of a bare task-id syntax error.
+        for bad in ["not-a-task", "t3:7f3a"] {
+            let err = Cli::try_parse_from(["board", "handoff", bad])
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("per-agent") && err.contains("--of <agent>") && err.contains("--now"),
+                "{bad}: {err}"
+            );
+        }
     }
 
     #[test]
