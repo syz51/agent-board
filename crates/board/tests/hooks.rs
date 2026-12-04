@@ -4570,6 +4570,206 @@ fn local_t3_thread_launch_and_create_threads_handoff_registers_t3_parent() {
     );
 }
 
+#[test]
+fn antigravity_t3_thread_launch_recovers_parent_from_transcript_and_delayed_flush() {
+    const PARENT: &str = "11ae973f-ae65-4582-a232-352e82840913";
+    const CHILD_IMMEDIATE: &str = "mcp:launch:agy-immediate-1";
+    const CHILD_DELAYED: &str = "mcp:launch:agy-delayed-2";
+    const CHILD_IGNORED: &str = "mcp:launch:agy-interrupt-3";
+
+    let e = env();
+    let (t3, _, answer) = fake_t3(&e.home, false);
+    std::fs::write(
+        &answer,
+        json!({"thread": {
+            "title": "Launched child",
+            "link": "https://t3.example/t/1",
+            "parentThreadId": null,
+            "relationshipToParent": null,
+            "delegatedFrom": null
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let transcript_dir = e.home.join("agy-logs");
+    std::fs::create_dir_all(&transcript_dir).unwrap();
+    let transcript = transcript_dir.join("transcript.jsonl");
+    std::fs::write(
+        &transcript,
+        format!(
+            "{}\n{}\n",
+            json!({
+                "step_index": 0,
+                "source": "USER",
+                "type": "USER_INPUT",
+                "content": "Launch child threads"
+            }),
+            json!({
+                "step_index": 12,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": format!(
+                    "Created At: 2026-12-04T08:02:37+09:00\n{{\"threadId\":\"{CHILD_IMMEDIATE}\",\"status\":\"preparing\"}}"
+                )
+            }),
+        ),
+    )
+    .unwrap();
+
+    let parent_agent = format!("t3:{PARENT}");
+    e.stub.on(
+        "POST /v1/agents",
+        agent_fixture(&parent_agent, DEVICE, AgentState::Running),
+    );
+    e.stub.on(
+        &format!("POST /v1/agents/{}/state", enc(&parent_agent)),
+        agent_fixture(&parent_agent, DEVICE, AgentState::Running),
+    );
+
+    // 1. Immediate Antigravity PostToolUse with NO `toolResponse` on stdin resolves stepIdx=12
+    //    from `transcript.jsonl` and records `$BOARD_HOME/state/launched-threads/<child>.json`.
+    e.hook_env(
+        "post-tool-use",
+        "antigravity",
+        json!({
+            "conversationId": "conv-parent",
+            "transcriptPath": transcript,
+            "workingDirectory": e.repo,
+            "stepIdx": 12,
+            "toolCall": {
+                "id": "call-1",
+                "name": "mcp_t3-code_tool_call",
+                "args": {"name": "t3_thread_launch", "arguments": {"title": "Child 1"}}
+            }
+        }),
+        &[
+            ("T3CODE_THREAD_ID", PARENT),
+            ("T3CODE_CLI_PATH", t3.as_str()),
+        ],
+    );
+
+    // 2. Delayed flush: PostToolUse for stepIdx=13 fires BEFORE step 13 is written to
+    //    `transcript.jsonl`. Later, step 13 (and a non-launch interrupt at step 14) flush,
+    //    and the parent's next hook (`Stop`) records CHILD_DELAYED without touching CHILD_IGNORED.
+    e.hook_env(
+        "post-tool-use",
+        "antigravity",
+        json!({
+            "conversationId": "conv-parent",
+            "transcriptPath": transcript,
+            "workingDirectory": e.repo,
+            "stepIdx": 13,
+            "toolCall": {
+                "id": "call-2",
+                "name": "call_mcp_tool",
+                "args": {
+                    "ServerName": "t3-code",
+                    "ToolName": "tool_call",
+                    "Arguments": {"name": "create_threads", "arguments": {"threads": []}}
+                }
+            }
+        }),
+        &[
+            ("T3CODE_THREAD_ID", PARENT),
+            ("T3CODE_CLI_PATH", t3.as_str()),
+        ],
+    );
+
+    let mut existing = std::fs::read_to_string(&transcript).unwrap();
+    existing.push_str(&format!(
+        "{}\n{}\n",
+        json!({
+            "step_index": 13,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "content": format!(
+                "{{\"threads\":[{{\"threadId\":\"{CHILD_DELAYED}\"}}]}}"
+            )
+        }),
+        json!({
+            "step_index": 14,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "content": format!(
+                "{{\"threadId\":\"{CHILD_IGNORED}\",\"status\":\"interrupt_requested\"}}"
+            )
+        }),
+    ));
+    std::fs::write(&transcript, existing).unwrap();
+
+    e.hook_env(
+        "stop",
+        "antigravity",
+        json!({
+            "conversationId": "conv-parent",
+            "transcriptPath": transcript,
+            "workingDirectory": e.repo
+        }),
+        &[
+            ("T3CODE_THREAD_ID", PARENT),
+            ("T3CODE_CLI_PATH", t3.as_str()),
+        ],
+    );
+
+    // 3. Both launched children register `t3_parent = PARENT` on `SessionStart`.
+    for (child, sess) in [
+        (CHILD_IMMEDIATE, "conv-child-1"),
+        (CHILD_DELAYED, "conv-child-2"),
+    ] {
+        let child_agent = format!("t3:{child}");
+        e.stub.clear();
+        e.stub.on(
+            "POST /v1/agents",
+            agent_fixture(&child_agent, DEVICE, AgentState::Running),
+        );
+        e.hook_env(
+            "session-start",
+            "antigravity",
+            json!({
+                "conversationId": sess,
+                "workingDirectory": e.repo
+            }),
+            &[
+                ("T3CODE_THREAD_ID", child),
+                ("T3CODE_CLI_PATH", t3.as_str()),
+            ],
+        );
+        assert_eq!(
+            e.last_registered()["native_ids"]["t3_parent"],
+            PARENT,
+            "Antigravity child {child} must register t3_parent"
+        );
+    }
+
+    // 4. The non-launch `t3_thread_interrupt` step must NOT have been recorded as a child.
+    let ignored_agent = format!("t3:{CHILD_IGNORED}");
+    e.stub.clear();
+    e.stub.on(
+        "POST /v1/agents",
+        agent_fixture(&ignored_agent, DEVICE, AgentState::Running),
+    );
+    e.hook_env(
+        "session-start",
+        "antigravity",
+        json!({
+            "conversationId": "conv-ignored",
+            "workingDirectory": e.repo
+        }),
+        &[
+            ("T3CODE_THREAD_ID", CHILD_IGNORED),
+            ("T3CODE_CLI_PATH", t3.as_str()),
+        ],
+    );
+    assert!(
+        e.last_registered()["native_ids"].get("t3_parent").is_none(),
+        "non-launch interrupt step must not record t3_parent: {}",
+        e.last_registered()
+    );
+}
+
 /// Runs a hook two `claude` processes deep, as a `claude -p` started from a T3 thread's
 /// shell runs it: board <- claude <- claude <- this test. Both `claude`s are bash under
 /// that name, so the real process table shows the chain.

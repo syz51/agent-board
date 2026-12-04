@@ -206,6 +206,8 @@ pub fn normalize_input(runtime: Runtime, input: Value) -> Value {
         ("subagent_id", "agent_id"),
         ("toolResponse", "tool_response"),
         ("toolResult", "tool_response"),
+        ("stepIdx", "step_idx"),
+        ("stepIndex", "step_idx"),
     ] {
         let missing = map.get(dst).is_none_or(is_blank);
         if missing && let Some(val) = map.get(src).filter(|v| !is_blank(v)).cloned() {
@@ -746,10 +748,15 @@ async fn handle(
         // A daemon-managed T3 worker (`BOARD_MANAGED=1`) still records local
         // `t3_thread_launch` / `create_threads` children so they register `t3_parent`.
         if !hooks_explicitly_off
-            && event == HookEvent::PostToolUse
-            && is_thread_launch_tool(input)
             && t3_identity_applies(explicit_agent, env)
             && let Some(parent) = t3_thread_id()
+            && matches!(
+                event,
+                HookEvent::PostToolUse
+                    | HookEvent::UserPromptSubmit
+                    | HookEvent::Stop
+                    | HookEvent::SessionEnd
+            )
         {
             let session = input["session_id"].as_str().filter(|s| !s.is_empty());
             if detect_subagent_from_input_and_env(runtime, input, env, session).is_none()
@@ -758,7 +765,23 @@ async fn handle(
                     .await
                     .unwrap_or(true)
             {
-                record_launched_t3_threads(&home, &parent, input, Utc::now());
+                let now = Utc::now();
+                let managed_agent = format!("t3:{parent}").parse::<AgentId>().ok();
+                if runtime == Runtime::Antigravity
+                    && let Some(ref agent_id) = managed_agent
+                {
+                    let mut local: AgentLocal = state::load_agent(&home, agent_id);
+                    flush_pending_antigravity_launch_steps(
+                        &home, agent_id, &mut local, event, &parent, input, env, session, now,
+                    );
+                    if event == HookEvent::PostToolUse && is_thread_launch_tool(input) {
+                        record_launched_t3_threads_with_fallback(
+                            &home, agent_id, &mut local, runtime, &parent, input, env, session, now,
+                        );
+                    }
+                } else if event == HookEvent::PostToolUse && is_thread_launch_tool(input) {
+                    record_launched_t3_threads(&home, &parent, input, now);
+                }
             }
         }
         return Ok(Reply::Nothing);
@@ -982,6 +1005,15 @@ async fn handle(
     // launched it ends, which clears what the agent's state knew of that turn; and a local
     // `t3_thread_launch` / `create_threads` child needs its parent recorded even while the
     // server breaker is open.
+    if runtime == Runtime::Antigravity
+        && subagent.is_none()
+        && own_thread
+        && let Some(parent) = t3_thread_id()
+    {
+        flush_pending_antigravity_launch_steps(
+            &home, &agent, &mut local, event, &parent, input, env, session, now,
+        );
+    }
     if post && subagent.is_none() {
         if let Some(id) = launched_subagent(input) {
             let launched = local.turn_launch();
@@ -991,7 +1023,9 @@ async fn handle(
             && own_thread
             && let Some(parent) = t3_thread_id()
         {
-            record_launched_t3_threads(&home, &parent, input, now);
+            record_launched_t3_threads_with_fallback(
+                &home, &agent, &mut local, runtime, &parent, input, env, session, now,
+            );
         }
         if runtime == Runtime::Antigravity && input["tool_name"] == "invoke_subagent" {
             local.last_subagent_launch_at = Some(now);
@@ -1325,11 +1359,37 @@ fn parse_json_or_embedded_object(text: &str) -> Option<Value> {
 /// T3 MCP tools that launch top-level child threads whose `t3 thread show` output omits
 /// `parentThreadId` and `delegatedFrom` on local launches.
 const THREAD_LAUNCH_TOOLS: [&str; 2] = ["t3_thread_launch", "create_threads"];
+/// Maximum deferred Antigravity `step_index` entries kept while waiting for transcript flush.
+const PENDING_LAUNCH_STEPS_MAX: usize = 16;
+/// Maximum tail bytes read from an Antigravity JSONL transcript when resolving launch results.
+const LAUNCH_TRANSCRIPT_TAIL_BYTES: u64 = 512 * 1024;
 
-fn is_thread_launch_tool(input: &Value) -> bool {
-    let Some(tool) = input["tool_name"].as_str() else {
-        return false;
-    };
+/// Unwraps a plain or JSON-stringified tool name (`"t3_thread_launch"` or `"\"t3_thread_launch\""`).
+fn unwrap_tool_name(raw: &str) -> &str {
+    raw.trim().trim_matches('"')
+}
+
+fn is_launch_name_in_value(val: &Value) -> bool {
+    match val {
+        Value::String(s) => {
+            if THREAD_LAUNCH_TOOLS.contains(&unwrap_tool_name(s)) {
+                return true;
+            }
+            if let Ok(parsed) = serde_json::from_str::<Value>(s) {
+                return is_launch_name_in_value(&parsed);
+            }
+            false
+        }
+        Value::Object(map) => ["name", "tool_name", "ToolName"]
+            .iter()
+            .filter_map(|k| map.get(*k).and_then(Value::as_str))
+            .any(|n| THREAD_LAUNCH_TOOLS.contains(&unwrap_tool_name(n))),
+        _ => false,
+    }
+}
+
+fn is_thread_launch_tool_name_and_args(tool: &str, args: &Value) -> bool {
+    let tool = unwrap_tool_name(tool);
     if THREAD_LAUNCH_TOOLS.contains(&tool) {
         return true;
     }
@@ -1338,9 +1398,9 @@ fn is_thread_launch_tool(input: &Value) -> bool {
             return true;
         }
         if name == "tool_call" {
-            return input["tool_input"]["name"]
+            return args["name"]
                 .as_str()
-                .is_some_and(|n| THREAD_LAUNCH_TOOLS.contains(&n));
+                .is_some_and(|n| THREAD_LAUNCH_TOOLS.contains(&unwrap_tool_name(n)));
         }
     }
     if let Some(rest) = tool.strip_prefix("mcp_t3-code_") {
@@ -1348,18 +1408,37 @@ fn is_thread_launch_tool(input: &Value) -> bool {
             return true;
         }
         if rest == "tool_call" {
-            return input["tool_input"]["name"]
+            return args["name"]
                 .as_str()
-                .is_some_and(|n| THREAD_LAUNCH_TOOLS.contains(&n));
+                .is_some_and(|n| THREAD_LAUNCH_TOOLS.contains(&unwrap_tool_name(n)));
         }
     }
     if tool == "call_mcp_tool" {
-        return ["ToolName", "tool_name", "name"]
-            .iter()
-            .filter_map(|k| input["tool_input"][k].as_str())
-            .any(|n| THREAD_LAUNCH_TOOLS.contains(&n));
+        for key in ["ToolName", "tool_name", "name"] {
+            if let Some(n) = args[key].as_str().map(unwrap_tool_name) {
+                if THREAD_LAUNCH_TOOLS.contains(&n) {
+                    return true;
+                }
+                if n == "tool_call" {
+                    for arg_key in ["Arguments", "arguments"] {
+                        if let Some(inner) = args.get(arg_key)
+                            && is_launch_name_in_value(inner)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
     }
     false
+}
+
+fn is_thread_launch_tool(input: &Value) -> bool {
+    let Some(tool) = input["tool_name"].as_str() else {
+        return false;
+    };
+    is_thread_launch_tool_name_and_args(tool, &input["tool_input"])
 }
 
 fn valid_thread_id(raw: &str) -> Option<String> {
@@ -1444,20 +1523,268 @@ fn launched_t3_threads(input: &Value) -> Vec<String> {
     out
 }
 
-/// Saves `$BOARD_HOME/state/launched-threads/` records for each non-self child thread in a
-/// `PostToolUse` `t3_thread_launch` / `create_threads` response.
-fn record_launched_t3_threads(home: &Home, parent: &str, input: &Value, now: Timestamp) {
-    for child in launched_t3_threads(input) {
+/// Saves `$BOARD_HOME/state/launched-threads/` records for each non-self child thread id
+/// and returns how many distinct children were saved.
+fn save_launched_t3_threads(
+    home: &Home,
+    parent: &str,
+    children: &[String],
+    now: Timestamp,
+) -> usize {
+    let mut saved = 0usize;
+    for child in children {
         if child != parent {
             let record = state::LaunchedThread {
                 parent: parent.to_owned(),
                 at: now,
             };
-            if let Err(err) = state::save_launched_thread(home, &child, &record) {
-                tracing::debug!("recording launched thread {child}: {err:#}");
+            match state::save_launched_thread(home, child, &record) {
+                Ok(()) => saved += 1,
+                Err(err) => tracing::debug!("recording launched thread {child}: {err:#}"),
             }
         }
     }
+    saved
+}
+
+/// Saves `$BOARD_HOME/state/launched-threads/` records for each non-self child thread in a
+/// `PostToolUse` `t3_thread_launch` / `create_threads` response. Returns how many child
+/// threads were saved from `input["tool_response"]`.
+fn record_launched_t3_threads(home: &Home, parent: &str, input: &Value, now: Timestamp) -> usize {
+    let children = launched_t3_threads(input);
+    save_launched_t3_threads(home, parent, &children, now)
+}
+
+/// Records launched child threads from `input["tool_response"]`, falling back on Antigravity
+/// (whose `PostToolUse` stdin omits tool output) to reading the matching `step_idx` or latest
+/// planner launch result from `transcript.jsonl` / `transcript_full.jsonl` and queueing any
+/// not-yet-flushed `step_idx` on `local.pending_launch_steps`.
+#[allow(clippy::too_many_arguments)]
+fn record_launched_t3_threads_with_fallback(
+    home: &Home,
+    agent: &AgentId,
+    local: &mut AgentLocal,
+    runtime: Runtime,
+    parent: &str,
+    input: &Value,
+    env: impl Fn(&str) -> Option<String>,
+    session: Option<&str>,
+    now: Timestamp,
+) {
+    let recorded_from_input = record_launched_t3_threads(home, parent, input, now);
+    if runtime != Runtime::Antigravity || !is_thread_launch_tool(input) || recorded_from_input > 0 {
+        return;
+    }
+    let transcript = antigravity_transcript_path(input, env, session);
+    let step_idx = input["step_idx"].as_u64();
+    let mut found = Vec::new();
+    let mut unresolved = Vec::new();
+    if let Some(ref path) = transcript {
+        let steps: Vec<u64> = step_idx.into_iter().collect();
+        let (ids, missing) = extract_launched_t3_threads_from_antigravity_transcript(
+            path,
+            &steps,
+            step_idx.is_none(),
+        );
+        found = ids;
+        unresolved = missing;
+    } else if let Some(idx) = step_idx {
+        unresolved.push(idx);
+    }
+    save_launched_t3_threads(home, parent, &found, now);
+    if !unresolved.is_empty() {
+        let mut changed = false;
+        for idx in unresolved {
+            if !local.pending_launch_steps.contains(&idx) {
+                local.pending_launch_steps.push(idx);
+                changed = true;
+            }
+        }
+        if local.pending_launch_steps.len() > PENDING_LAUNCH_STEPS_MAX {
+            let excess = local.pending_launch_steps.len() - PENDING_LAUNCH_STEPS_MAX;
+            local.pending_launch_steps.drain(..excess);
+            changed = true;
+        }
+        if changed {
+            let _ = state::save_agent(home, agent, local);
+        }
+    }
+}
+
+/// Retries any previously unflushed Antigravity `t3_thread_launch` / `create_threads`
+/// transcript steps queued in `local.pending_launch_steps`.
+#[allow(clippy::too_many_arguments)]
+fn flush_pending_antigravity_launch_steps(
+    home: &Home,
+    agent: &AgentId,
+    local: &mut AgentLocal,
+    event: HookEvent,
+    parent: &str,
+    input: &Value,
+    env: impl Fn(&str) -> Option<String>,
+    session: Option<&str>,
+    now: Timestamp,
+) {
+    if local.pending_launch_steps.is_empty()
+        || !matches!(
+            event,
+            HookEvent::PostToolUse
+                | HookEvent::UserPromptSubmit
+                | HookEvent::Stop
+                | HookEvent::SessionEnd
+        )
+    {
+        return;
+    }
+    let mut unresolved = local.pending_launch_steps.clone();
+    if let Some(path) = antigravity_transcript_path(input, env, session) {
+        let (found, missing) = extract_launched_t3_threads_from_antigravity_transcript(
+            &path,
+            &local.pending_launch_steps,
+            false,
+        );
+        save_launched_t3_threads(home, parent, &found, now);
+        unresolved = missing;
+    }
+    if matches!(event, HookEvent::Stop | HookEvent::SessionEnd) {
+        unresolved.clear();
+    }
+    if unresolved != local.pending_launch_steps {
+        local.pending_launch_steps = unresolved;
+        let _ = state::save_agent(home, agent, local);
+    }
+}
+
+/// Reads up to the last `max_bytes` of `path` as JSONL objects (skipping any leading partial
+/// line when seeking past offset 0).
+fn read_jsonl_tail(path: &Path, max_bytes: u64) -> Vec<Value> {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
+        return Vec::new();
+    };
+    let seeked = len > max_bytes;
+    if seeked && file.seek(SeekFrom::End(-(max_bytes as i64))).is_err() {
+        return Vec::new();
+    }
+    let mut buf = Vec::new();
+    if file.read_to_end(&mut buf).is_err() || buf.is_empty() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let lines = text.lines();
+    let iter = lines.skip(usize::from(seeked));
+    iter.filter_map(|line| {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        serde_json::from_str::<Value>(trimmed).ok()
+    })
+    .collect()
+}
+
+/// Looks up the full `content` of `step_idx` in sibling `transcript_full.jsonl` when the
+/// compact `transcript.jsonl` entry truncated `content`.
+fn read_full_transcript_step_content(transcript_path: &Path, step_idx: u64) -> Option<Value> {
+    let full_path = transcript_path.with_file_name("transcript_full.jsonl");
+    if !full_path.is_file() {
+        return None;
+    }
+    // Try bounded tail first; fall back to a larger window if the step is slightly older.
+    for limit in [
+        LAUNCH_TRANSCRIPT_TAIL_BYTES,
+        LAUNCH_TRANSCRIPT_TAIL_BYTES * 8,
+    ] {
+        for rec in read_jsonl_tail(&full_path, limit).into_iter().rev() {
+            if rec["step_index"].as_u64() == Some(step_idx) {
+                return rec.get("content").cloned();
+            }
+        }
+    }
+    None
+}
+
+/// Extracts launched T3 thread ids from an Antigravity `transcript.jsonl` (and sibling
+/// `transcript_full.jsonl` when truncated).
+///
+/// - When `step_indices` is non-empty, resolves each exact `step_index` and returns
+///   `(found_thread_ids, unresolved_step_indices)` so steps that have not flushed to disk
+///   yet at `PostToolUse` time can be retried on the next parent hook.
+/// - When `scan_latest_planner` is true (fallback when `PostToolUse` omitted `stepIdx`),
+///   locates the most recent `PLANNER_RESPONSE` containing a `t3_thread_launch` /
+///   `create_threads` tool call and extracts `threadId`s only from the matching positional
+///   `GENERIC` result step(s), avoiding false positives from `t3_thread_read` or
+///   `t3_thread_interrupt`.
+fn extract_launched_t3_threads_from_antigravity_transcript(
+    path: &Path,
+    step_indices: &[u64],
+    scan_latest_planner: bool,
+) -> (Vec<String>, Vec<u64>) {
+    let records = read_jsonl_tail(path, LAUNCH_TRANSCRIPT_TAIL_BYTES);
+    let mut out = Vec::new();
+    let mut unresolved = Vec::new();
+
+    let extract_step = |target: u64, out: &mut Vec<String>| -> bool {
+        let Some(rec) = records
+            .iter()
+            .rev()
+            .find(|r| r["step_index"].as_u64() == Some(target))
+        else {
+            return false;
+        };
+        let has_content = rec
+            .get("content")
+            .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()));
+        let done = rec["status"].as_str() == Some("DONE");
+        if !has_content && !done {
+            return false;
+        }
+        let truncated = rec["truncated_fields"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|f| f.as_str() == Some("content")));
+        let content = if truncated {
+            read_full_transcript_step_content(path, target)
+                .unwrap_or_else(|| rec["content"].clone())
+        } else {
+            rec["content"].clone()
+        };
+        extract_launched_thread_ids(&content, 8, out);
+        true
+    };
+
+    for &target in step_indices {
+        if !extract_step(target, &mut out) {
+            unresolved.push(target);
+        }
+    }
+
+    if scan_latest_planner
+        && let Some((planner_step, launch_offsets)) = records.iter().rev().find_map(|rec| {
+            if rec["type"].as_str() != Some("PLANNER_RESPONSE") {
+                return None;
+            }
+            let planner_step = rec["step_index"].as_u64()?;
+            let calls = rec["tool_calls"].as_array()?;
+            let offsets: Vec<u64> = calls
+                .iter()
+                .enumerate()
+                .filter_map(|(i, tc)| {
+                    let name = tc["name"].as_str()?;
+                    is_thread_launch_tool_name_and_args(name, &tc["args"]).then_some(i as u64)
+                })
+                .collect();
+            (!offsets.is_empty()).then_some((planner_step, offsets))
+        })
+    {
+        for offset in launch_offsets {
+            let target = planner_step + 1 + offset;
+            let _ = extract_step(target, &mut out);
+        }
+    }
+
+    (out, unresolved)
 }
 
 /// `text` with its `hold:` lines replaced by one for a subagent the hold lets work on, which
@@ -2065,7 +2392,17 @@ async fn thread_at_start(
         return None;
     }
     let mut facts = match ask_t3(home, &id).await {
-        Ok(facts) => facts?,
+        Ok(Some(facts)) => facts,
+        Ok(None) => {
+            return launched_thread_parent(home, &id, now).map(|parent| SeenThread {
+                id,
+                facts: ThreadFacts {
+                    parent: Some(parent),
+                    ..ThreadFacts::default()
+                },
+                from: Source::LocalParent,
+            });
+        }
         Err(Late) => {
             if let Some(session) = session
                 && read_later(home, runtime, session, &mut cached, &id, now) == ReadLater::Started
@@ -2073,7 +2410,14 @@ async fn thread_at_start(
             {
                 tracing::debug!("recording the background read: {err:#}");
             }
-            return None;
+            return launched_thread_parent(home, &id, now).map(|parent| SeenThread {
+                id,
+                facts: ThreadFacts {
+                    parent: Some(parent),
+                    ..ThreadFacts::default()
+                },
+                from: Source::LocalParent,
+            });
         }
     };
     facts.parent = resolve_t3_parent(home, &id, &facts, now);
@@ -5248,5 +5592,109 @@ mod tests {
             registered_parent(&mixed, "thread-B").as_deref(),
             Some("parent-B")
         );
+    }
+
+    #[test]
+    fn antigravity_transcript_extracts_launched_threads_by_step_idx_and_planner_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("transcript.jsonl");
+        let full = dir.path().join("transcript_full.jsonl");
+        let lines = [
+            json!({
+                "step_index": 86,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [
+                    {"name": "mcp_t3-code_tool_call", "args": {"name": "\"t3_thread_launch\"", "arguments": "{}"}},
+                    {"name": "mcp_t3-code_tool_call", "args": {"name": "\"t3_thread_interrupt\"", "arguments": "{}"}},
+                    {"name": "call_mcp_tool", "args": {"ServerName": "t3-code", "ToolName": "tool_call", "Arguments": {"name": "create_threads"}}}
+                ]
+            }),
+            json!({
+                "step_index": 87,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": "Created At: 2026-12-04T08:02:37+09:00\n{\"threadId\":\"mcp:launch:child-87\",\"status\":\"preparing\"}"
+            }),
+            json!({
+                "step_index": 88,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": "Created At: 2026-12-04T08:02:38+09:00\n{\"threadId\":\"mcp:launch:not-launched-88\",\"status\":\"interrupt_requested\"}"
+            }),
+            json!({
+                "step_index": 89,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "DONE",
+                "truncated_fields": ["content"],
+                "content": "Created At: 2026-12-04T08:02:39+09:00\n{\"threads\":[{\"threadId\":\"mcp:launch:trunc"
+            }),
+        ];
+        std::fs::write(
+            &transcript,
+            lines
+                .iter()
+                .map(|l| serde_json::to_string(l).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            &full,
+            serde_json::to_string(&json!({
+                "step_index": 89,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": "{\"threads\":[{\"threadId\":\"mcp:launch:batch-a\"},{\"threadId\":\"mcp:launch:batch-b\"}]}"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Exact stepIdx resolves step 87, follows transcript_full.jsonl for truncated step 89,
+        // and leaves unflushed step 90 in `unresolved`.
+        let (found, unresolved) = extract_launched_t3_threads_from_antigravity_transcript(
+            &transcript,
+            &[87, 89, 90],
+            false,
+        );
+        assert_eq!(
+            found,
+            vec![
+                "mcp:launch:child-87",
+                "mcp:launch:batch-a",
+                "mcp:launch:batch-b"
+            ]
+        );
+        assert_eq!(unresolved, vec![90]);
+
+        // Planner fallback (when stepIdx is absent) extracts only launch call offsets (87, 89)
+        // and ignores non-launch `t3_thread_interrupt` at step 88.
+        let (fallback, missing) =
+            extract_launched_t3_threads_from_antigravity_transcript(&transcript, &[], true);
+        assert_eq!(
+            fallback,
+            vec![
+                "mcp:launch:child-87",
+                "mcp:launch:batch-a",
+                "mcp:launch:batch-b"
+            ]
+        );
+        assert!(missing.is_empty());
+
+        // `call_mcp_tool` wrapping `ToolName: "tool_call"` with `Arguments.name: "t3_thread_launch"`.
+        assert!(is_thread_launch_tool(&json!({
+            "tool_name": "call_mcp_tool",
+            "tool_input": {
+                "ServerName": "t3-code",
+                "ToolName": "tool_call",
+                "Arguments": {"name": "t3_thread_launch", "arguments": {"title": "Nested"}}
+            }
+        })));
     }
 }

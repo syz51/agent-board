@@ -2826,6 +2826,7 @@ impl<T: T3 + 'static> Daemon<T> {
         let boards = self.client().boards().await?;
         self.boards = boards.iter().map(|b| (b.slug.clone(), b.clone())).collect();
         self.refresh_usage(now).await;
+        self.reconcile_local_t3_agents(now).await;
 
         if self.is_pull_mode()
             && self
@@ -6492,6 +6493,186 @@ impl<T: T3 + 'static> Daemon<T> {
                 false
             }
         }
+    }
+
+    /// Reconciles local `t3:` interactive agents registered on this device against T3's live
+    /// thread status so interrupted, archived, or deleted T3 threads transition to `ended` or
+    /// `idle` within one reconcile pass instead of waiting `owner_left_secs` (1 hour) for
+    /// server-side `end_unseen`.
+    ///
+    /// Covers both:
+    /// - Local `t3:` agents currently marked `running` on the server (excluding active managed
+    ///   runs tracked by this daemon).
+    /// - Local `t3:` agents currently marked `idle` that still own an open/active task
+    ///   (`doing`/`review`/`blocked`) and have since been archived or deleted in T3.
+    pub async fn reconcile_local_t3_agents(&mut self, now: Timestamp) -> usize {
+        const LOCAL_T3_IDLE_GRACE: TimeDelta = TimeDelta::seconds(30);
+        const LOCAL_T3_SYNC_LIMIT: usize = 32;
+
+        let running_agents = match self
+            .client()
+            .agents_with_state(None, Some(AgentState::Running))
+            .await
+        {
+            Ok(list) => list,
+            Err(err) => {
+                tracing::debug!("listing running agents for local T3 sync: {err:#}");
+                return 0;
+            }
+        };
+
+        let mut candidates: Vec<Agent> = running_agents
+            .into_iter()
+            .filter(|a| {
+                a.device == self.ctx.device
+                    && a.id.source() == AgentSource::T3
+                    && !self.is_tracked_managed_agent(&a.id)
+            })
+            .collect();
+        let mut seen_ids: BTreeSet<AgentId> = candidates.iter().map(|a| a.id.clone()).collect();
+
+        // Also check `idle` local T3 agents that still own an active task (`doing`, `review`,
+        // or `blocked`) so archiving an idle thread in T3 marks it `ended` promptly too.
+        let mut idle_owners: BTreeSet<AgentId> = BTreeSet::new();
+        for status in [TaskStatus::Doing, TaskStatus::Review, TaskStatus::Blocked] {
+            if let Ok(tasks) = self
+                .client()
+                .tasks(&TaskQuery {
+                    status: Some(status),
+                    limit: Some(200),
+                    ..Default::default()
+                })
+                .await
+            {
+                for task in tasks {
+                    if let Some(owner) = task.owner
+                        && owner.source() == AgentSource::T3
+                        && !seen_ids.contains(&owner)
+                        && !self.is_tracked_managed_agent(&owner)
+                    {
+                        idle_owners.insert(owner);
+                    }
+                }
+            }
+        }
+        for owner in idle_owners {
+            if candidates.len() >= LOCAL_T3_SYNC_LIMIT {
+                break;
+            }
+            if let Ok(info) = self.client().agent_info(&owner).await
+                && info.device == self.ctx.device
+                && info.state == AgentState::Idle
+                && info.paused_until.is_none_or(|until| until <= now)
+            {
+                seen_ids.insert(info.id.clone());
+                candidates.push(info);
+            }
+        }
+
+        let mut synced = 0usize;
+        for agent in candidates.into_iter().take(LOCAL_T3_SYNC_LIMIT) {
+            let thread_id = agent.id.native();
+            let info = match tokio::time::timeout(
+                self.timing.thread_check,
+                self.t3.thread_info(thread_id),
+            )
+            .await
+            {
+                Ok(Ok(info)) => info,
+                Ok(Err(err)) => {
+                    tracing::debug!("checking local T3 thread {thread_id}: {err:#}");
+                    continue;
+                }
+                Err(_) => {
+                    tracing::debug!("timed out checking local T3 thread {thread_id}");
+                    continue;
+                }
+            };
+            let unseen = now - agent.last_seen;
+            let desired: Option<(AgentState, &'static str)> = match info {
+                Some(ref t) if t.archived && !t.busy => {
+                    Some((AgentState::Ended, "T3 thread is archived"))
+                }
+                Some(ref t)
+                    if !t.busy
+                        && t.worktree.as_deref().is_some_and(crate::t3::folder_gone)
+                        && unseen >= LOCAL_T3_IDLE_GRACE =>
+                {
+                    Some((AgentState::Ended, "T3 thread worktree is gone"))
+                }
+                Some(ref t)
+                    if agent.state == AgentState::Running
+                        && !t.busy
+                        && t.runs.unwrap_or(0) > 0
+                        && unseen >= LOCAL_T3_IDLE_GRACE
+                        && agent.paused_until.is_none_or(|until| until <= now) =>
+                {
+                    Some((AgentState::Idle, "T3 thread is no longer busy"))
+                }
+                None if agent.native_ids.contains_key("t3_thread")
+                    && unseen >= LOCAL_T3_IDLE_GRACE =>
+                {
+                    Some((AgentState::Ended, "T3 thread no longer exists"))
+                }
+                _ => None,
+            };
+            let Some((target_state, reason)) = desired else {
+                continue;
+            };
+            let token_usage = self
+                .t3_state_db_path
+                .as_deref()
+                .and_then(|db| crate::runner::read_t3_thread_token_usage(db, thread_id))
+                .map(board_proto::TokenUsage::from);
+            let update = board_proto::AgentStateUpdate {
+                state: target_state,
+                paused_until: None,
+                said: None,
+                token_usage,
+            };
+            match self
+                .client()
+                .with_agent(Some(agent.id.clone()))
+                .set_state(&agent.id, &update)
+                .await
+            {
+                Ok(_) => {
+                    let _ = self
+                        .db
+                        .remove_resource(&format!("interactive:{}", agent.id));
+                    tracing::info!(
+                        "synced local T3 agent {} ({:?} -> {:?}): {reason}",
+                        agent.id,
+                        agent.state,
+                        target_state
+                    );
+                    synced += 1;
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        "updating local T3 agent {} to {:?}: {err:#}",
+                        agent.id,
+                        target_state
+                    );
+                }
+            }
+        }
+        synced
+    }
+
+    /// True when `agent_id` belongs to an active managed run tracked by this daemon.
+    fn is_tracked_managed_agent(&self, agent_id: &AgentId) -> bool {
+        let native = agent_id.native();
+        self.state.managed_runs.values().any(|r| {
+            r.agent_id.as_ref() == Some(agent_id) || r.native_id.as_deref() == Some(native)
+        }) || self
+            .state
+            .workers
+            .values()
+            .any(|w| w.agent_id.as_ref() == Some(agent_id) || w.thread.as_deref() == Some(native))
+            || self.state.judges.iter().any(|j| {
+                j.agent_id.as_ref() == Some(agent_id) || j.thread.as_deref() == Some(native)
+            })
     }
 
     /// Polls `GET /v1/devices/{name}/wakes`, verifies any previously timed-out sticky wakes

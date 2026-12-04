@@ -1734,7 +1734,8 @@ pub(crate) fn claim(cx: &mut Ctx<'_>, id: &TaskId, agent: &AgentId) -> Result<Ta
         && !task.owner_stale
         && !task.status.is_closed()
     {
-        // A stand-in is told its step without counting as a refused claim.
+        // A stand-in or interactive recovery caller is told its step without counting as a
+        // refused claim.
         if let Some(state) = acts_for_owner(cx, &task, agent)? {
             let (session_state, who) = match state {
                 OwnerStandInState::Ended => (
@@ -1751,6 +1752,23 @@ pub(crate) fn claim(cx: &mut Ctx<'_>, id: &TaskId, agent: &AgentId) -> Result<Ta
                 ),
                 format!(
                     "{who}: take it with {}, or move or close it as its owner would",
+                    take_hint(id)
+                ),
+            ));
+        }
+        if let Some(state) = interactive_recovery_state(cx, &task, owner, agent)? {
+            let session_state = match state {
+                OwnerStandInState::Ended => "has ended",
+                OwnerStandInState::Idle => "is idle",
+            };
+            return Err(bad_transition(
+                format!(
+                    "{id} is {} and its owner {}'s session {session_state}; claim does not take it",
+                    status_str(task.status),
+                    owner_desc(cx, owner)?
+                ),
+                format!(
+                    "take it with {}, or release it with task_update {id} status=open",
                     take_hint(id)
                 ),
             ));
@@ -1974,16 +1992,25 @@ pub(crate) fn take(cx: &mut Ctx<'_>, id: &TaskId, agent: &AgentId) -> Result<Tas
             format!("reopen it first (task_update {id} status=open) if it needs more work"),
         ));
     }
-    let stand_in = !task.owner_stale;
-    if stand_in && acts_for_owner(cx, &task, agent)?.is_none() {
+    let stand_in = !task.owner_stale && acts_for_owner(cx, &task, agent)?.is_some();
+    let interactive_recovery = if !task.owner_stale && !stand_in {
+        interactive_recovery_state(cx, &task, &owner, agent)?
+    } else {
+        None
+    };
+    if !task.owner_stale && !stand_in && interactive_recovery.is_none() {
         let hours = cx.s.owner_stale_after_secs / 3600;
+        let reason_desc = if has_live_managed_run(cx, &task, &owner)? {
+            "a managed run is still active on it".to_owned()
+        } else {
+            owner_session_desc(cx, &owner)?
+        };
         return Err(refused(
             format!(
-                "take refused: {} owns {id} ({}); owners count as stale after {hours}h unseen",
+                "take refused: {} owns {id} ({reason_desc}); owners count as stale after {hours}h unseen",
                 owner_desc(cx, &owner)?,
-                owner_session_desc(cx, &owner)?
             ),
-            // A take starts work, so it waits even when the owner has left.
+            // A take starts work, so it waits even when the owner has left for managed workers.
             if left_unrun(cx, &task, &owner, agent)? {
                 format!(
                     "{}; to work on it yourself, take it once the owner is stale",
@@ -2030,6 +2057,17 @@ pub(crate) fn take(cx: &mut Ctx<'_>, id: &TaskId, agent: &AgentId) -> Result<Tas
         Some(id),
         if stand_in {
             serde_json::json!({ "from": owner, "status": status, "stand_in": true })
+        } else if let Some(state) = interactive_recovery {
+            let owner_state = match state {
+                OwnerStandInState::Ended => "ended",
+                OwnerStandInState::Idle => "idle",
+            };
+            serde_json::json!({
+                "from": owner,
+                "status": status,
+                "interactive_recovery": true,
+                "owner_state": owner_state,
+            })
         } else {
             serde_json::json!({ "from": owner, "status": status })
         },
@@ -2313,10 +2351,69 @@ fn acts_for_owner(cx: &Ctx<'_>, task: &Task, agent: &AgentId) -> Result<Option<O
     Ok(None)
 }
 
-/// What the task's creator or the agent that delegated its owner may do when standing in,
-/// for refusals of other callers.
+/// Whether an active `origin = 'managed'` run (excluding a waiting merge run) exists on
+/// `task` or `owner`.
+fn has_live_managed_run(cx: &Ctx<'_>, task: &Task, owner: &AgentId) -> Result<bool> {
+    Ok(cx.db.query_row(
+        "SELECT EXISTS( \
+             SELECT 1 FROM runs \
+             WHERE origin = 'managed' \
+               AND state IN ('queued', 'leased', 'starting', 'running', 'waiting_external') \
+               AND NOT (kind = 'merge' AND state = 'waiting_external') \
+               AND (task_id = ?1 OR agent_id = ?2) \
+         )",
+        params![task.id.as_str(), owner.as_str()],
+        |r| r.get(0),
+    )?)
+}
+
+/// Whether `agent` is currently executing an active daemon-dispatched managed `worker` run.
+/// Interactive user-directed sessions (and standalone CLI agents) return `false`.
+fn is_managed_worker(cx: &Ctx<'_>, agent: &AgentId) -> Result<bool> {
+    Ok(cx.db.query_row(
+        "SELECT EXISTS( \
+             SELECT 1 FROM runs \
+             WHERE origin = 'managed' \
+               AND kind = 'worker' \
+               AND agent_id = ?1 \
+               AND state IN ('queued', 'leased', 'starting', 'running', 'waiting_external') \
+         )",
+        [agent.as_str()],
+        |r| r.get(0),
+    )?)
+}
+
+/// Whether an interactive (non-managed-worker) `agent` may recover `task` from `owner`
+/// without waiting for `owner_stale`: `owner` has no live managed run on the task or itself,
+/// no usage-limit reset ahead, and no delegated thread at work, and its session is either
+/// left/ended (`OwnerStandInState::Ended`) or `idle` (`OwnerStandInState::Idle`).
+///
+/// Active peers (`running` and recently seen, `paused`, waiting on a usage-limit reset,
+/// delegating live work, or owning a live managed run) stay protected against concurrent
+/// clobbering, and daemon-dispatched managed workers never use this path.
+fn interactive_recovery_state(
+    cx: &Ctx<'_>,
+    task: &Task,
+    owner: &AgentId,
+    agent: &AgentId,
+) -> Result<Option<OwnerStandInState>> {
+    if owner == agent || is_managed_worker(cx, agent)? || has_live_managed_run(cx, task, owner)? {
+        return Ok(None);
+    }
+    if owner_left(cx, owner)? {
+        return Ok(Some(OwnerStandInState::Ended));
+    }
+    if owner_stand_in_state(cx, owner)? == Some(OwnerStandInState::Idle) {
+        return Ok(Some(OwnerStandInState::Idle));
+    }
+    Ok(None)
+}
+
+/// What the task's creator, delegating parent, or an interactive agent may do when standing
+/// in or recovering an ended/idle owner's task, for refusals of other callers.
 const STAND_IN_RULE: &str = "the task's creator may take, move or close it once the owner's \
-     session has ended, and the agents that delegated its owner once it is idle or ended";
+     session has ended, the agents that delegated its owner once it is idle or ended, and an \
+     interactive agent may release, move, hand over or take it once the owner is idle or ended";
 
 /// Why `owner` still holds its task against a caller that does not stand in for it, for
 /// refusals: the state of its session, and what of it is left to come back.
@@ -2367,7 +2464,12 @@ fn require_owner(cx: &Ctx<'_>, task: &Task, agent: &AgentId, action: &str) -> Re
         Some(_) if acts_for_owner(cx, task, agent)?.is_some() => Ok(()),
         Some(owner) => {
             let ended = owner_session_ended(cx, owner)?;
-            let message = if ended {
+            let live_managed = has_live_managed_run(cx, task, owner)?;
+            let message = if live_managed {
+                format!(
+                    "only the owner {owner} may {action} {id}: a managed run is still active on it"
+                )
+            } else if ended {
                 format!(
                     "{owner} owns {id} and its session has ended, but you do not stand in \
                      for it, so you may not {action} it"
@@ -2379,11 +2481,23 @@ fn require_owner(cx: &Ctx<'_>, task: &Task, agent: &AgentId, action: &str) -> Re
                 )
             };
             let left = left_unrun(cx, task, owner, agent)?;
-            let next = if action == "complete"
-                && (left || (task.status == TaskStatus::Review && task.owner_stale))
+            let interactive_review = action == "complete"
+                && task.status == TaskStatus::Review
+                && interactive_recovery_state(cx, task, owner, agent)?.is_some();
+            let next = if ended
+                && crate::ops::judges::has_coordinator_rights(cx, &task.board, agent)?
             {
                 format!(
-                    "the owner is stale or has left: close it in one step with {}",
+                    "the owner's session has ended; with the board's coordinator rights, hand \
+                     it to yourself first (task_update {id} owner={agent}), then {action} it"
+                )
+            } else if action == "complete"
+                && (left
+                    || interactive_review
+                    || (task.status == TaskStatus::Review && task.owner_stale))
+            {
+                format!(
+                    "the owner is stale, idle or has left: close it in one step with {}",
                     done_take_hint(id)
                 )
             } else if action == "complete" && review_takeable_after_managed_work(cx, task, owner)? {
@@ -2400,10 +2514,12 @@ fn require_owner(cx: &Ctx<'_>, task: &Task, agent: &AgentId, action: &str) -> Re
                 }
             } else if left {
                 left_owner_hint(id)
-            } else if ended && crate::ops::judges::has_coordinator_rights(cx, &task.board, agent)? {
+            } else if action == "complete"
+                && interactive_recovery_state(cx, task, owner, agent)?.is_some()
+            {
                 format!(
-                    "the owner's session has ended; with the board's coordinator rights, hand \
-                     it to yourself first (task_update {id} owner={agent}), then {action} it"
+                    "the owner is idle or has ended: take it first with {}, then {action} it",
+                    take_hint(id)
                 )
             } else {
                 let hours = cx.s.owner_stale_after_secs / 3600;
@@ -2447,6 +2563,11 @@ fn require_status_rights(
     if crate::ops::judges::has_coordinator_rights(cx, &task.board, agent)? {
         return Ok(());
     }
+    if let Some(owner) = task.owner.as_ref()
+        && interactive_recovery_state(cx, task, owner, agent)?.is_some()
+    {
+        return Ok(());
+    }
     require_owner(cx, task, agent, action)
 }
 
@@ -2470,6 +2591,12 @@ fn check_handover(
                 task.owner.as_ref() == Some(agent)
                     || crate::ops::judges::has_coordinator_rights(cx, &task.board, agent)?
                     || acts_for_owner(cx, task, agent)?.is_some()
+                    || match task.owner.as_ref() {
+                        Some(owner) => {
+                            interactive_recovery_state(cx, task, owner, agent)?.is_some()
+                        }
+                        None => false,
+                    }
             }
             None => false,
         };
@@ -3470,18 +3597,7 @@ fn review_takeable_after_managed_work(cx: &Ctx<'_>, task: &Task, owner: &AgentId
     if task.status != TaskStatus::Review {
         return Ok(false);
     }
-    let has_live_managed_run: bool = cx.db.query_row(
-        "SELECT EXISTS( \
-             SELECT 1 FROM runs \
-             WHERE origin = 'managed' \
-               AND state IN ('queued', 'leased', 'starting', 'running', 'waiting_external') \
-               AND NOT (kind = 'merge' AND state = 'waiting_external') \
-               AND (task_id = ?1 OR agent_id = ?2) \
-         )",
-        params![task.id.as_str(), owner.as_str()],
-        |r| r.get(0),
-    )?;
-    if has_live_managed_run {
+    if has_live_managed_run(cx, task, owner)? {
         return Ok(false);
     }
     let now = cx.now_ms();
@@ -3525,7 +3641,11 @@ fn review_takeable_after_managed_work(cx: &Ctx<'_>, task: &Task, owner: &AgentId
 /// work is finished. The take never moves the task to `doing`, so the doing limit does not
 /// apply. A task still in progress whose owner is only stale is taken with [`take`], which
 /// keeps the limit.
-fn done_take(cx: &Ctx<'_>, task: &Task, agent: &AgentId) -> Result<Option<AgentId>> {
+fn done_take(
+    cx: &Ctx<'_>,
+    task: &Task,
+    agent: &AgentId,
+) -> Result<Option<(AgentId, Option<OwnerStandInState>)>> {
     let id = &task.id;
     let Some(owner) = task.owner.as_ref().filter(|o| *o != agent) else {
         return Ok(None);
@@ -3535,16 +3655,46 @@ fn done_take(cx: &Ctx<'_>, task: &Task, agent: &AgentId) -> Result<Option<AgentI
         return Ok(None);
     }
     if left_unrun(cx, task, owner, agent)? || review_takeable_after_managed_work(cx, task, owner)? {
-        return Ok(Some(owner.clone()));
+        return Ok(Some((owner.clone(), None)));
+    }
+    if !task.owner_stale
+        && task.status == TaskStatus::Review
+        && let Some(state) = interactive_recovery_state(cx, task, owner, agent)?
+    {
+        return Ok(Some((owner.clone(), Some(state))));
     }
     if !task.owner_stale {
+        if task.status != TaskStatus::Review
+            && interactive_recovery_state(cx, task, owner, agent)?.is_some()
+        {
+            return Err(bad_transition(
+                format!(
+                    "{id} is {}; take on done closes an idle or ended owner's task only in review",
+                    status_str(task.status)
+                ),
+                if task.status.is_closed() {
+                    format!(
+                        "it is closed already; reopen it (task_update {id} status=open) if it needs more work"
+                    )
+                } else {
+                    format!(
+                        "take it first ({}), then finish its work and mark it done",
+                        take_hint(id)
+                    )
+                },
+            ));
+        }
         let hours = cx.s.owner_stale_after_secs / 3600;
         let ask = format!("ask the owner in a note (task_note {id}); {STAND_IN_RULE}");
+        let reason_desc = if has_live_managed_run(cx, task, owner)? {
+            "a managed run is still active on it".to_owned()
+        } else {
+            owner_session_desc(cx, owner)?
+        };
         return Err(refused(
             format!(
-                "take refused: {} owns {id} ({}); owners count as stale after {hours}h unseen",
+                "take refused: {} owns {id} ({reason_desc}); owners count as stale after {hours}h unseen",
                 owner_desc(cx, owner)?,
-                owner_session_desc(cx, owner)?
             ),
             if !task.status.is_closed() && nobody_runs(&get_board_uncounted(cx, &task.board)?) {
                 format!(
@@ -3576,7 +3726,7 @@ fn done_take(cx: &Ctx<'_>, task: &Task, agent: &AgentId) -> Result<Option<AgentI
             },
         ));
     }
-    Ok(Some(owner.clone()))
+    Ok(Some((owner.clone(), None)))
 }
 
 pub(crate) fn done(cx: &mut Ctx<'_>, id: &TaskId, req: DoneTask) -> Result<Task> {
@@ -3666,14 +3816,28 @@ pub(crate) fn done(cx: &mut Ctx<'_>, id: &TaskId, req: DoneTask) -> Result<Task>
             ],
         )?;
     }
-    if let Some(from) = &taken_from {
+    if let Some((from, recovery_state)) = &taken_from {
         join_board(cx, &task.board, &req.agent)?;
+        let payload = if let Some(state) = recovery_state {
+            let owner_state = match state {
+                OwnerStandInState::Ended => "ended",
+                OwnerStandInState::Idle => "idle",
+            };
+            serde_json::json!({
+                "from": from,
+                "status": task.status,
+                "interactive_recovery": true,
+                "owner_state": owner_state,
+            })
+        } else {
+            serde_json::json!({ "from": from, "status": task.status })
+        };
         cx.emit(
             Some(&task.board),
             req.agent.as_str(),
             EventType::TaskTaken,
             Some(id),
-            serde_json::json!({ "from": from, "status": task.status }),
+            payload,
         )?;
     }
     let new_owner = if taken_from.is_some() {

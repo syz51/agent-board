@@ -1343,6 +1343,21 @@ async fn a_quiet_review_of_a_left_owner_names_the_one_step_close() {
     t.advance(TimeDelta::hours(1));
     t.register(peer, Some(REPO), None).await;
     t.register(far, Some(OTHER_REPO), None).await;
+    t.ok(
+        "POST",
+        "/v1/runs",
+        None,
+        Some(json!({
+            "kind": "worker",
+            "origin": "managed",
+            "device": "mac",
+            "runner": "t3",
+            "agent_id": peer,
+            "state": "running",
+            "lease_ttl_secs": 3600,
+        })),
+    )
+    .await;
     assert_eq!(sweep_quiet_reviews(&t), 1);
     let delta = snapshot(&t, peer, "kind=delta").await;
     let want = format!(
@@ -1676,12 +1691,27 @@ async fn a_creator_is_told_of_a_quiet_review_only_once_it_may_take_it() {
         .await
     };
 
-    // The owner stopped a moment ago, and is neither ended nor stale: a take is refused,
-    // so the creator is not sent to one.
+    // The owner stopped a moment ago, and is neither ended nor stale: a managed worker's
+    // take is refused, so the creator is not sent to one.
     t.advance(TimeDelta::hours(25));
     for agent in [maker, child] {
         t.register(agent, Some(REPO), None).await;
     }
+    t.ok(
+        "POST",
+        "/v1/runs",
+        None,
+        Some(json!({
+            "kind": "worker",
+            "origin": "managed",
+            "device": "mac",
+            "runner": "t3",
+            "agent_id": maker,
+            "state": "running",
+            "lease_ttl_secs": 3600,
+        })),
+    )
+    .await;
     set_state(&t, child, "idle").await;
     assert_eq!(sweep_quiet_reviews(&t), 1);
     let delta = snapshot(&t, maker, "kind=delta").await;
