@@ -761,7 +761,27 @@ impl Client {
     }
 
     pub async fn agents(&self, board: Option<&BoardSlug>) -> Result<Vec<Agent>> {
-        let q: Vec<(&str, &str)> = board.iter().map(|b| ("board", b.as_str())).collect();
+        self.agents_with_state(board, None).await
+    }
+
+    pub async fn agents_with_state(
+        &self,
+        board: Option<&BoardSlug>,
+        state: Option<board_proto::AgentState>,
+    ) -> Result<Vec<Agent>> {
+        let mut q: Vec<(&str, &str)> = Vec::new();
+        if let Some(b) = board {
+            q.push(("board", b.as_str()));
+        }
+        if let Some(s) = state {
+            let state_str = match s {
+                board_proto::AgentState::Running => "running",
+                board_proto::AgentState::Idle => "idle",
+                board_proto::AgentState::Paused => "paused",
+                board_proto::AgentState::Ended => "ended",
+            };
+            q.push(("state", state_str));
+        }
         self.get_query("/v1/agents", &q).await
     }
 

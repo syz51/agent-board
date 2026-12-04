@@ -89,6 +89,11 @@ pub struct AgentLocal {
     /// subagent rather than a primary session takeover.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_subagent_launch_at: Option<Timestamp>,
+    /// Antigravity `step_index` values of `t3_thread_launch` / `create_threads` tool calls
+    /// whose result had not flushed to `transcript.jsonl` yet when `PostToolUse` ran, so a
+    /// following parent hook can still record `$BOARD_HOME/state/launched-threads/<child>.json`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_launch_steps: Vec<u64>,
 }
 
 /// An overlap alert the hooks showed: a peer's lease or edit of a path in a repo, as of `at`.

@@ -319,9 +319,9 @@ async fn only_the_owner_coordinator_or_user_change_an_owned_tasks_status() {
     let (s, v) = move_as(&t, U, true, &doing, "review").await;
     assert_eq!((s, v["owner"].as_str()), (200, Some(A)), "{v}");
 
-    // A stale owner's task is taken first, which is logged. Nobody runs the board now
-    // (autopilot off, the lease run out), and the owner has left, so a drop with a reason
-    // needs no take.
+    // A stale owner's task is taken first by a managed worker, which is logged. Nobody runs
+    // the board now (autopilot off, the lease run out), and the owner has left, so a drop
+    // with a reason needs no take.
     let doing = task_in(&t, TaskStatus::Doing).await;
     t.ok(
         "PATCH",
@@ -332,6 +332,7 @@ async fn only_the_owner_coordinator_or_user_change_an_owned_tasks_status() {
     .await;
     t.advance(stale_after() + TimeDelta::hours(1));
     t.register(B, Some(REPO), None).await;
+    start_managed_worker(&t, B).await;
     let (s, v) = move_as(&t, B, false, &doing, "review").await;
     assert_eq!(s, 403, "{v}");
     let next = v["next"].as_str().unwrap();
@@ -1376,6 +1377,8 @@ async fn done_with_take_closes_a_left_owners_review_task_on_a_board_nobody_runs(
     let working = task_in(&t, TaskStatus::Doing).await;
     let umbrella = t.task(B, "factory", "Umbrella").await;
     assert!(t.claim(B, &umbrella).await.0.is_success());
+    // Managed worker callers exercise the non-interactive left-owner / nobody-runs path.
+    start_managed_worker(&t, B).await;
 
     // The owner was seen a moment ago and its session runs: the task stays its own.
     let (s, v) = done_take(&t, B, &ended, pr.clone()).await;
@@ -1444,18 +1447,19 @@ async fn done_with_take_closes_a_left_owners_review_task_on_a_board_nobody_runs(
     refused(s, &v);
 
     // An ended session has left at once. Only an agent on the board's repositories closes
-    // its task.
+    // its task for a managed worker.
     t.register(A, Some(REPO), Some("main")).await;
     end_session(&t, A).await;
     let far = "claude:far";
     t.register(far, Some("github.com/example/other"), Some("main"))
         .await;
+    start_managed_worker(&t, far).await;
     let (s, v) = done_take(&t, far, &ended, pr.clone()).await;
     refused(s, &v);
     let (s, v) = done_take(&t, B, &ended, pr.clone()).await;
     closed_by_b(s, &v);
 
-    // On a board that a coordinator runs, the coordinator closes it: others wait.
+    // On a board that a coordinator runs, the coordinator closes it: managed workers wait.
     let run = t.task(A, "factory", "On a board with a coordinator").await;
     t.register(A, Some(REPO), Some("main")).await;
     assert!(t.claim(A, &run).await.0.is_success());
@@ -1463,6 +1467,7 @@ async fn done_with_take_closes_a_left_owners_review_task_on_a_board_nobody_runs(
     assert!(s.is_success(), "{v}");
     end_session(&t, A).await;
     t.register("claude:other", Some(REPO), Some("main")).await;
+    start_managed_worker(&t, "claude:other").await;
     let lease_until = (t.state.now() + TimeDelta::days(1)).timestamp_millis();
     t.exec(&format!(
         "UPDATE boards SET coordinator = '{B}', coordinator_device = 'mac', \
@@ -1562,6 +1567,9 @@ async fn done_with_take_closes_review_after_managed_worker_or_review_pass() {
     };
 
     // 1. Autopilot review task whose managed worker run succeeded and settled idle (<24h):
+    // Keep B as a managed worker so this test isolates `review_takeable_after_managed_work`
+    // separately from interactive recovery.
+    start_managed_worker(&t, B).await;
     let managed = task_in(&t, TaskStatus::Review).await;
     let worker_run = create_managed_run(&managed, "worker", A).await;
     // While the managed worker run is still live, done --take is refused.
@@ -1756,6 +1764,7 @@ async fn a_left_owners_task_is_dropped_with_a_reason_on_a_board_nobody_runs() {
     };
     let parked = task_in(&t, TaskStatus::Blocked).await;
     let why = "superseded by the new design";
+    start_managed_worker(&t, B).await;
 
     // The owner's session runs: the task is its own.
     let (s, v) = patch_as(&t, B, false, &parked, drop(Some(why))).await;
@@ -1784,10 +1793,11 @@ async fn a_left_owners_task_is_dropped_with_a_reason_on_a_board_nobody_runs() {
     t.register(B, Some(REPO), Some("main")).await;
     assert_eq!(t.get_task(&parked).await["owner_stale"], false);
 
-    // An agent off the board's repositories may not drop it.
+    // An agent off the board's repositories (as a managed worker) may not drop it.
     let far = "claude:far";
     t.register(far, Some("github.com/example/other"), Some("main"))
         .await;
+    start_managed_worker(&t, far).await;
     let (s, v) = patch_as(&t, far, false, &parked, drop(Some(why))).await;
     forbidden(s, &v);
     assert!(v["message"].as_str().unwrap().contains("has ended"), "{v}");
@@ -1976,6 +1986,7 @@ async fn stale_owners_can_be_taken_over() {
 
     t.advance(stale_after() - TimeDelta::hours(1));
     t.register(B, Some(REPO), Some("main")).await;
+    start_managed_worker(&t, B).await;
     assert_eq!(t.get_task(&id).await["owner_stale"], false);
     let (s, v) = t
         .call(
@@ -2904,6 +2915,7 @@ async fn a_handover_from_a_stale_owner_says_to_take_it_first() {
     let id = task_in(&t, TaskStatus::Review).await;
     t.advance(stale_after() + TimeDelta::minutes(1));
     t.register(B, Some(REPO), Some("main")).await;
+    start_managed_worker(&t, B).await;
     let (s, v) = patch_as(&t, B, false, &id, json!({ "owner": B })).await;
     assert_eq!((s, v["code"].as_str()), (403, Some("forbidden")), "{v}");
     assert!(v["next"].as_str().unwrap().contains("take=true"), "{v}");
@@ -3763,7 +3775,29 @@ const GRANDPARENT: &str = "t3:grand";
 const PARENT: &str = "t3:thread:delegated-task:g1-p1";
 const CHILD: &str = "t3:thread:delegated-task:p1-c1";
 const STAND_IN: &str = "the task's creator may take, move or close it once the owner's \
-     session has ended, and the agents that delegated its owner once it is idle or ended";
+     session has ended, the agents that delegated its owner once it is idle or ended, and an \
+     interactive agent may release, move, hand over or take it once the owner is idle or ended";
+
+/// Registers an active `origin = managed`, `kind = worker` run for `agent`, so tests can
+/// verify guards that restrict daemon-dispatched managed workers while interactive callers
+/// recover idle/ended owners directly.
+async fn start_managed_worker(t: &T, agent: &str) {
+    t.ok(
+        "POST",
+        "/v1/runs",
+        None,
+        Some(json!({
+            "kind": "worker",
+            "origin": "managed",
+            "device": "mac",
+            "runner": "t3",
+            "agent_id": agent,
+            "state": "running",
+            "lease_ttl_secs": 3600,
+        })),
+    )
+    .await;
+}
 
 /// Registers `agent` as a T3 thread that `parent` delegated, as the hooks do.
 async fn register_delegated(t: &T, agent: &str, parent: &str) {
@@ -3843,7 +3877,8 @@ async fn the_creator_or_a_delegating_parent_takes_an_ended_childs_task_at_once()
         false,
         "an owner whose session just ended is not stale"
     );
-    // An unrelated agent still waits until the owner is stale.
+    // An unrelated managed worker still waits until the owner is stale.
+    start_managed_worker(&t, B).await;
     let (s, v) = take(&t, B, &ids[0]).await;
     assert_eq!((s, v["code"].as_str()), (409, Some("claim_refused")), "{v}");
     // A plain claim by the parent names the take, and is not counted as refused.
@@ -3900,20 +3935,22 @@ async fn a_delegating_parent_closes_moves_or_hands_back_an_ended_childs_task() {
     ];
     end_session(&t, CHILD).await;
 
-    // An unrelated agent is refused on every route, with a hint naming who may act. Nobody
-    // runs this board, so for the task in review that is the one-step close.
+    // An unrelated managed worker is refused on every route, with a hint naming who may act.
+    // Nobody runs this board, so for the task in review that is the one-step close.
+    start_managed_worker(&t, B).await;
     let (s, v) = t.done(B, &closed, check(0)).await;
     assert_eq!((s.as_u16(), v["code"].as_str()), (403, Some("forbidden")));
     let one_step = format!("task_done {closed} take=true");
     assert!(v["next"].as_str().unwrap().contains(&one_step), "{v}");
-    // An agent on the board's repositories drops it only with a reason, and one elsewhere
-    // not at all.
+    // A managed worker on the board's repositories drops it only with a reason, and one
+    // elsewhere not at all.
     let (s, v) = patch_as(&t, B, false, &moved, json!({ "status": "dropped" })).await;
     assert_eq!((s, v["code"].as_str()), (400, Some("invalid")), "{v}");
     assert!(v["next"].as_str().unwrap().contains("reason=<why>"), "{v}");
     let far = "claude:far";
     t.register(far, Some("github.com/example/other"), Some("main"))
         .await;
+    start_managed_worker(&t, far).await;
     let (s, v) = patch_as(&t, far, false, &moved, json!({ "status": "dropped" })).await;
     assert_eq!((s, v["code"].as_str()), (403, Some("forbidden")), "{v}");
     assert!(v["next"].as_str().unwrap().contains(STAND_IN), "{v}");
@@ -4029,6 +4066,8 @@ async fn the_creator_releases_hands_over_or_closes_an_ended_owners_task() {
         "{v}"
     );
 
+    // A feedback item's reporter (as a managed worker) does not get creator stand-in.
+    start_managed_worker(&t, A).await;
     let (s, v) = take(&t, A, &item).await;
     assert_eq!((s, v["code"].as_str()), (409, Some("claim_refused")), "{v}");
     let (s, v) = t.done(A, &item, check(0)).await;
@@ -4271,7 +4310,9 @@ async fn idle_stand_in_refuses_creator_unrelated_paused_and_delegating_child() {
     delegation(&t).await;
     let id = childs_task(&t).await;
 
-    // 1. While the child is idle, creator-only (A) and unrelated (B) are both refused.
+    // 1. While the child is idle, managed workers (creator-only A and unrelated B) are refused.
+    start_managed_worker(&t, A).await;
+    start_managed_worker(&t, B).await;
     idle_session(&t, CHILD).await;
     for caller in [A, B] {
         let (s, v) = t.done(caller, &id, check(0)).await;
@@ -6622,4 +6663,374 @@ async fn expedited_is_user_only_audited_and_auto_cleared_on_close() {
     let (s, reopened_drop) = t.patch(A, &drop_id, json!({ "status": "open" })).await;
     assert_eq!(s.as_u16(), 200, "{reopened_drop}");
     assert_eq!(reopened_drop["expedited"], false);
+}
+
+#[tokio::test]
+async fn interactive_agent_recovers_ended_and_idle_owners_while_protecting_active_peers_and_blocking_managed_workers()
+ {
+    let t = setup_with(|c| c.defaults.max_doing_per_agent = 8).await;
+    // Autopilot is ON (the exact incident configuration where `nobody_runs` is false).
+    t.ok(
+        "PATCH",
+        "/v1/boards/factory",
+        None,
+        Some(json!({ "autopilot": true, "dispatch": "daemon" })),
+    )
+    .await;
+
+    let creator = "t3:earlier-creator";
+    let launched_owner = "t3:mcp:launch:child-8bfc";
+    let interactive_caller = "t3:interactive-b9df";
+    let managed_caller = "t3:managed-worker-1";
+    for agent in [creator, launched_owner, interactive_caller, managed_caller] {
+        t.register(agent, Some(REPO), Some("main")).await;
+    }
+    start_managed_worker(&t, managed_caller).await;
+
+    let make_doing = |title: &str| {
+        let t = &t;
+        let title = title.to_owned();
+        async move {
+            let id = t.task(creator, "factory", &title).await;
+            assert!(t.claim(launched_owner, &id).await.0.is_success());
+            id
+        }
+    };
+    let t_open = make_doing("Reset ended task to open").await;
+    let t_release = make_doing("Release ended task").await;
+    let t_take = make_doing("Take ended task").await;
+    let t_handover = make_doing("Hand over ended task").await;
+    let t_review = make_doing("Close ended review task").await;
+    assert!(
+        t.patch(launched_owner, &t_review, json!({ "status": "review" }))
+            .await
+            .0
+            .is_success()
+    );
+
+    // 1. While owner is actively running, BOTH interactive caller and managed worker are refused.
+    for caller in [interactive_caller, managed_caller] {
+        let (s, v) = patch_as(&t, caller, false, &t_open, json!({ "status": "open" })).await;
+        assert_eq!(
+            (s, v["code"].as_str()),
+            (403, Some("forbidden")),
+            "{caller}: {v}"
+        );
+        let (s, v) = take(&t, caller, &t_take).await;
+        assert_eq!(
+            (s, v["code"].as_str()),
+            (409, Some("claim_refused")),
+            "{caller}: {v}"
+        );
+    }
+
+    // 2. While owner is paused (without or with future paused_until), interactive caller is refused.
+    t.ok(
+        "POST",
+        &format!("/v1/agents/{launched_owner}/state"),
+        Some(launched_owner),
+        Some(json!({ "state": "paused" })),
+    )
+    .await;
+    let (s, v) = patch_as(
+        &t,
+        interactive_caller,
+        false,
+        &t_open,
+        json!({ "status": "open" }),
+    )
+    .await;
+    assert_eq!((s, v["code"].as_str()), (403, Some("forbidden")), "{v}");
+
+    let future_reset = (t.state.now() + TimeDelta::hours(4)).to_rfc3339();
+    t.ok(
+        "POST",
+        &format!("/v1/agents/{launched_owner}/state"),
+        Some(launched_owner),
+        Some(json!({ "state": "paused", "paused_until": future_reset })),
+    )
+    .await;
+    end_session(&t, launched_owner).await;
+    let (s, v) = patch_as(
+        &t,
+        interactive_caller,
+        false,
+        &t_open,
+        json!({ "status": "open" }),
+    )
+    .await;
+    assert_eq!((s, v["code"].as_str()), (403, Some("forbidden")), "{v}");
+
+    // 3. Clear paused_until and end session (no creator link, no t3_parent link, <24h):
+    //    - Live managed run on the task STILL blocks interactive recovery.
+    t.register(launched_owner, Some(REPO), Some("main")).await;
+    end_session(&t, launched_owner).await;
+    let live_run_id = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            None,
+            Some(json!({
+                "task_id": t_open,
+                "kind": "worker",
+                "origin": "managed",
+                "device": "mac",
+                "runner": "t3",
+                "agent_id": launched_owner,
+                "state": "running",
+                "lease_ttl_secs": 300,
+            })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (s, v) = patch_as(
+        &t,
+        interactive_caller,
+        false,
+        &t_open,
+        json!({ "status": "open" }),
+    )
+    .await;
+    assert_eq!((s, v["code"].as_str()), (403, Some("forbidden")), "{v}");
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap()
+            .contains("managed run is still active"),
+        "{v}"
+    );
+    t.ok(
+        "PATCH",
+        &format!("/v1/runs/{live_run_id}"),
+        None,
+        Some(json!({ "state": "cancelled" })),
+    )
+    .await;
+
+    //    - A live delegated child of `launched_owner` STILL blocks interactive recovery.
+    let grandchild = "t3:grandchild-active";
+    register_delegated(&t, grandchild, launched_owner).await;
+    let (s, v) = patch_as(
+        &t,
+        interactive_caller,
+        false,
+        &t_open,
+        json!({ "status": "open" }),
+    )
+    .await;
+    assert_eq!((s, v["code"].as_str()), (403, Some("forbidden")), "{v}");
+    end_session(&t, grandchild).await;
+
+    // 4. Now `launched_owner` is cleanly `ended` (neither stale nor parent/creator):
+    //    - Managed worker is STILL refused.
+    let (s, v) = patch_as(
+        &t,
+        managed_caller,
+        false,
+        &t_open,
+        json!({ "status": "open" }),
+    )
+    .await;
+    assert_eq!((s, v["code"].as_str()), (403, Some("forbidden")), "{v}");
+    let (s, v) = take(&t, managed_caller, &t_take).await;
+    assert_eq!((s, v["code"].as_str()), (409, Some("claim_refused")), "{v}");
+
+    //    - Plain `claim` by interactive caller points to `take`/`status=open` without stealing
+    //      or incrementing `claims_refused`.
+    let (s, v) = t.claim(interactive_caller, &t_open).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{v}"
+    );
+    assert!(v["next"].as_str().unwrap().contains("status=open"), "{v}");
+
+    //    - Interactive caller immediately resets to `open`, releases, hands over, takes, and
+    //      closes `review` with `done --take`.
+    let (s, v) = patch_as(
+        &t,
+        interactive_caller,
+        false,
+        &t_open,
+        json!({ "status": "open" }),
+    )
+    .await;
+    assert_eq!(
+        (s, v["status"].as_str(), v["owner"].as_str()),
+        (200, Some("open"), None),
+        "{v}"
+    );
+
+    let (s, v) = release(&t, interactive_caller, &t_release).await;
+    assert_eq!(
+        (s, v["status"].as_str(), v["owner"].as_str()),
+        (200, Some("open"), None),
+        "{v}"
+    );
+
+    let (s, v) = patch_as(
+        &t,
+        interactive_caller,
+        false,
+        &t_handover,
+        json!({ "owner": interactive_caller }),
+    )
+    .await;
+    assert_eq!(
+        (s, v["owner"].as_str()),
+        (200, Some(interactive_caller)),
+        "{v}"
+    );
+
+    let (s, v) = take(&t, interactive_caller, &t_take).await;
+    assert_eq!(
+        (s, v["owner"].as_str(), v["status"].as_str()),
+        (200, Some(interactive_caller), Some("doing")),
+        "{v}"
+    );
+    let take_events = events_of(&t, &t_take).await;
+    let taken_payload = &take_events.last().unwrap().1;
+    assert_eq!(taken_payload["interactive_recovery"], json!(true));
+    assert_eq!(taken_payload["owner_state"], json!("ended"));
+
+    let pr = json!([{ "kind": "pr", "value": "https://example.com/pull/99" }]);
+    let (s, v) = done_take(&t, interactive_caller, &t_review, pr).await;
+    assert_eq!(
+        (s, v["status"].as_str(), v["owner"].as_str()),
+        (200, Some("done"), Some(interactive_caller)),
+        "{v}"
+    );
+
+    // 5. Same interactive recovery when owner is `idle` (e.g., interrupted without archive):
+    t.register(launched_owner, Some(REPO), Some("main")).await;
+    let t_idle_open = make_doing("Reset idle task to open").await;
+    let t_idle_take = make_doing("Take idle task").await;
+    idle_session(&t, launched_owner).await;
+
+    let (s, v) = patch_as(
+        &t,
+        managed_caller,
+        false,
+        &t_idle_open,
+        json!({ "status": "open" }),
+    )
+    .await;
+    assert_eq!((s, v["code"].as_str()), (403, Some("forbidden")), "{v}");
+
+    let (s, v) = patch_as(
+        &t,
+        interactive_caller,
+        false,
+        &t_idle_open,
+        json!({ "status": "open" }),
+    )
+    .await;
+    assert_eq!(
+        (s, v["status"].as_str(), v["owner"].as_str()),
+        (200, Some("open"), None),
+        "{v}"
+    );
+
+    let (s, v) = take(&t, interactive_caller, &t_idle_take).await;
+    assert_eq!(
+        (s, v["owner"].as_str(), v["status"].as_str()),
+        (200, Some(interactive_caller), Some("doing")),
+        "{v}"
+    );
+
+    // 6. Cross-board managed judge, managed `command` run, and `dispatch:` agent without
+    //    coordinator rights are ALL refused interactive recovery on `factory`.
+    t.board("other", &["github.com/example/other"]).await;
+    let t_drop = make_doing("Drop idle task with reason").await;
+    idle_session(&t, launched_owner).await;
+
+    let other_judge = "t3:other-board-judge";
+    let cmd_runner = "t3:managed-cmd-runner";
+    let dispatch_agent = "dispatch:mac";
+    for agent in [other_judge, cmd_runner, dispatch_agent] {
+        t.register(agent, Some(REPO), Some("main")).await;
+    }
+    t.ok(
+        "POST",
+        "/v1/runs",
+        None,
+        Some(json!({
+            "board": "other",
+            "kind": "review",
+            "origin": "managed",
+            "device": "mac",
+            "runner": "t3",
+            "agent_id": other_judge,
+            "state": "running",
+            "lease_ttl_secs": 3600,
+        })),
+    )
+    .await;
+    t.ok(
+        "POST",
+        "/v1/runs",
+        None,
+        Some(json!({
+            "board": "factory",
+            "kind": "command",
+            "origin": "managed",
+            "device": "mac",
+            "runner": "t3",
+            "agent_id": cmd_runner,
+            "state": "running",
+            "lease_ttl_secs": 3600,
+        })),
+    )
+    .await;
+    for caller in [other_judge, cmd_runner, dispatch_agent] {
+        let (s, v) = patch_as(&t, caller, false, &t_drop, json!({ "status": "open" })).await;
+        assert_eq!(
+            (s, v["code"].as_str()),
+            (403, Some("forbidden")),
+            "{caller}: {v}"
+        );
+        let (s, v) = take(&t, caller, &t_drop).await;
+        assert_eq!(
+            (s, v["code"].as_str()),
+            (409, Some("claim_refused")),
+            "{caller}: {v}"
+        );
+    }
+
+    // 7. Dropping another owner's ended/idle task via interactive recovery requires `reason`
+    //    and records `left_owner` in the `task_updated` event payload.
+    let (s, v) = patch_as(
+        &t,
+        interactive_caller,
+        false,
+        &t_drop,
+        json!({ "status": "dropped" }),
+    )
+    .await;
+    assert_eq!((s, v["code"].as_str()), (400, Some("invalid")), "{v}");
+    let (s, v) = patch_as(
+        &t,
+        interactive_caller,
+        false,
+        &t_drop,
+        json!({ "status": "dropped", "reason": "cancelled on user instruction" }),
+    )
+    .await;
+    assert_eq!((s, v["status"].as_str()), (200, Some("dropped")), "{v}");
+    let drop_events = events_of(&t, &t_drop).await;
+    let drop_payload = &drop_events.last().unwrap().1;
+    assert_eq!(drop_payload["left_owner"], json!(launched_owner));
+
+    // Interactive recovery takes are not counted in `tasks_taken_stale` or `claims_refused`.
+    let stats = t.ok("GET", "/v1/stats", None, None).await;
+    assert_eq!(
+        (
+            stats["tasks_taken_stale"].as_u64(),
+            stats["claims_refused"].as_u64()
+        ),
+        (Some(0), Some(0)),
+        "{stats}"
+    );
 }

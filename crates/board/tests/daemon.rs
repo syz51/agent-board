@@ -1821,11 +1821,9 @@ async fn a_device_without_the_project_never_claims_the_lease() {
             .unwrap();
     }
     assert!(
-        e.stub
-            .requests()
-            .iter()
-            .all(|r| r.method == "GET" && ["/v1/boards", "/v1/usage"].contains(&r.path.as_str())),
-        "only board and usage reads: {:?}",
+        e.stub.requests().iter().all(|r| r.method == "GET"
+            && ["/v1/boards", "/v1/usage", "/v1/agents", "/v1/tasks"].contains(&r.path.as_str())),
+        "only read-only board/usage/agent/task reads: {:?}",
         e.stub.requests()
     );
     assert!(e.t3.calls().is_empty());
@@ -10190,5 +10188,153 @@ async fn reserve_exempt_board_dispatches_workers_judges_and_wakes_under_hard_res
     assert!(
         text.contains("ask #9"),
         "exempt board must deliver wakes even under weekly hard reserve: {text}"
+    );
+}
+
+#[tokio::test]
+async fn reconcile_local_t3_agents_syncs_archived_interrupted_and_idle_archived_threads() {
+    let archived_tid = "mcp:launch:archived-1";
+    let interrupted_tid = "mcp:launch:interrupted-2";
+    let idle_archived_tid = "mcp:launch:idle-archived-3";
+    let busy_tid = "mcp:launch:busy-4";
+    let fresh_tid = "mcp:launch:fresh-5";
+
+    let archived_agent_id: board_proto::AgentId = format!("t3:{archived_tid}").parse().unwrap();
+    let interrupted_agent_id: board_proto::AgentId =
+        format!("t3:{interrupted_tid}").parse().unwrap();
+    let idle_archived_agent_id: board_proto::AgentId =
+        format!("t3:{idle_archived_tid}").parse().unwrap();
+    let busy_agent_id: board_proto::AgentId = format!("t3:{busy_tid}").parse().unwrap();
+    let fresh_agent_id: board_proto::AgentId = format!("t3:{fresh_tid}").parse().unwrap();
+
+    let now = at() + chrono::Duration::minutes(2);
+    let make_agent = |id: &board_proto::AgentId, state: AgentState, last_seen: Timestamp| {
+        let mut a = agent_fixture(id.as_str(), DEVICE, state);
+        a.last_seen = last_seen;
+        a.native_ids
+            .insert("t3_thread".to_owned(), id.native().to_owned());
+        a
+    };
+
+    let running_agents = vec![
+        make_agent(
+            &archived_agent_id,
+            AgentState::Running,
+            now - chrono::Duration::seconds(5),
+        ),
+        make_agent(
+            &interrupted_agent_id,
+            AgentState::Running,
+            now - chrono::Duration::seconds(45),
+        ),
+        make_agent(
+            &busy_agent_id,
+            AgentState::Running,
+            now - chrono::Duration::seconds(45),
+        ),
+        make_agent(
+            &fresh_agent_id,
+            AgentState::Running,
+            now - chrono::Duration::seconds(10),
+        ),
+    ];
+    let idle_archived_agent = make_agent(
+        &idle_archived_agent_id,
+        AgentState::Idle,
+        now - chrono::Duration::minutes(1),
+    );
+
+    let mut owned_doing = task_fixture("factory-42", "Owned by idle archived thread");
+    owned_doing.status = TaskStatus::Doing;
+    owned_doing.owner = Some(idle_archived_agent_id.clone());
+
+    let mut e = env();
+    for (tid, archived, busy) in [
+        (archived_tid, true, false),
+        (interrupted_tid, false, false),
+        (idle_archived_tid, true, false),
+        (busy_tid, false, true),
+        (fresh_tid, false, false),
+    ] {
+        e.t3.threads.lock().unwrap().insert(
+            tid.to_owned(),
+            ThreadInfo {
+                archived,
+                runtime: Runtime::Antigravity,
+                worktree: None,
+                runs: Some(1),
+                busy,
+            },
+        );
+        e.t3.runs.lock().unwrap().insert(tid.to_owned(), 1);
+    }
+
+    let mut all_agents = running_agents;
+    all_agents.push(idle_archived_agent);
+    e.stub.on("GET /v1/agents", all_agents);
+    e.stub.on("GET /v1/tasks", vec![owned_doing]);
+    for (id, next_state) in [
+        (&archived_agent_id, AgentState::Ended),
+        (&interrupted_agent_id, AgentState::Idle),
+        (&idle_archived_agent_id, AgentState::Ended),
+    ] {
+        e.stub.on(
+            &format!("POST /v1/agents/{}/state", enc(id.as_str())),
+            agent_fixture(id.as_str(), DEVICE, next_state),
+        );
+    }
+
+    let synced = e.daemon.reconcile_local_t3_agents(now).await;
+    assert_eq!(
+        synced, 3,
+        "expected archived, interrupted, and idle-archived agents to sync"
+    );
+
+    let state_calls: Vec<(String, Option<String>)> = e
+        .stub
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "POST" && r.path.ends_with("/state"))
+        .map(|r| {
+            let st = r
+                .body
+                .get("state")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
+            (r.path, st)
+        })
+        .collect();
+    assert!(
+        state_calls.contains(&(
+            format!("/v1/agents/{}/state", enc(archived_agent_id.as_str())),
+            Some("ended".to_owned()),
+        )),
+        "archived thread must flip running -> ended immediately: {state_calls:?}"
+    );
+    assert!(
+        state_calls.contains(&(
+            format!("/v1/agents/{}/state", enc(interrupted_agent_id.as_str())),
+            Some("idle".to_owned()),
+        )),
+        "interrupted non-archived thread past grace must flip running -> idle: {state_calls:?}"
+    );
+    assert!(
+        state_calls.contains(&(
+            format!("/v1/agents/{}/state", enc(idle_archived_agent_id.as_str())),
+            Some("ended".to_owned()),
+        )),
+        "idle task-owning thread archived in T3 must flip idle -> ended: {state_calls:?}"
+    );
+    assert!(
+        !state_calls
+            .iter()
+            .any(|(p, _)| p.contains(&enc(busy_agent_id.as_str()))),
+        "busy thread must not be changed: {state_calls:?}"
+    );
+    assert!(
+        !state_calls
+            .iter()
+            .any(|(p, _)| p.contains(&enc(fresh_agent_id.as_str()))),
+        "non-archived thread within 30s grace must not be flipped to idle yet: {state_calls:?}"
     );
 }
