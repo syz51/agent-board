@@ -2010,7 +2010,7 @@ review, may rely on these shapes, which follow `/v1`'s compatibility rules:
   (`YYYY-MM-DD`, midnight UTC) or a duration back from now (`30m`, `12h`, `14d`); `--grep`
   is sent as `q`. Without `--json` it prints a header naming the window, then one line per
   signature: count, code, distinct agents, route, item, template and last time.
-- `board ls --board <slug> --json` → `[Task]` list from `GET /v1/tasks?board=<slug>`, for
+- `board ls --board <slug> --json` (alias `board list`) → `[Task]` list from `GET /v1/tasks?board=<slug>`, for
   example `board ls --board board-feedback --json` for the feedback items. It returns at
   most 200 tasks; pass `--limit <n>` (up to 1,000) for more. When more tasks match than
   the limit, the text output ends with a line `listed the first <n>; more match: …`
@@ -2075,7 +2075,14 @@ review, may rely on these shapes, which follow `/v1`'s compatibility rules:
   cannot be told and the whole task is printed, with a line saying so. `since` takes
   one task and no `--detailed`; `--json` prints the whole `[TaskDetail]`.
 - `board feedback [--about A] [--activity X] [--source agent|capture] [--signature S] <text>
-  --json` → `[FeedbackResult]` from `POST /v1/feedback`; `--about` defaults to `other`.
+  --json` → `[FeedbackResult]` from `POST /v1/feedback`; `--about` defaults to `other`. A bare
+  subcommand-like word such as `list` or `ls` without `--about`, `--activity`, `--source`,
+  `--signature` or extra text is refused before sending with a hint pointing to
+  `board ls --board board-feedback`.
+- Common CLI aliases: `board list` aliases `board ls`, `board lease-paths` aliases `board lease`,
+  `--acceptance` aliases `--accept` on `board add` and `board update`, `--priority` accepts
+  `1|2|3` (and `P1|P2|P3`) as aliases for `p1|p2|p3`, and `board handoff` accepts an optional
+  positional task id (ignored with a stderr note that handoffs are per-agent).
 - `board resolve <id> (--routed <task> | --duplicate <task> | --forwarded <reason> |
   --declined <reason> | --fixed <what changed>) --json` → `[Task]` from `POST /v1/feedback/{id}/resolve`.
 - `board runs [--board <slug>] [--task <id>] [--device <name>] [--kind <k>] [--origin

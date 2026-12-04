@@ -1834,12 +1834,22 @@ fn help_states_text_limits_and_enum_values() {
 #[test]
 fn an_unknown_enum_value_lists_the_accepted_ones() {
     let e = env();
-    let out = e.run(&["add", "x", "--priority", "1"]);
+    // Covers `priority_arg()`.
+    let out = e.run(&["add", "x", "--priority", "high"]);
     assert_eq!(out.status.code(), Some(2));
     let err = stderr(&out);
     assert!(
-        err.contains("invalid value '1' for '--priority <PRIORITY>'")
+        err.contains("invalid value 'high' for '--priority <PRIORITY>'")
             && err.contains("[possible values: p1, p2, p3]"),
+        "{err}"
+    );
+    // Covers `enum_arg()` as well.
+    let out = e.run(&["ls", "--status", "bogus"]);
+    assert_eq!(out.status.code(), Some(2));
+    let err = stderr(&out);
+    assert!(
+        err.contains("invalid value 'bogus' for '--status <STATUS>'")
+            && err.contains("[possible values: open, doing, blocked, review, done, dropped]"),
         "{err}"
     );
     assert!(e.stub.requests().is_empty());
@@ -5173,4 +5183,199 @@ fn board_reserve_exempt_cli_update_approved_and_ask_flags() {
         "{}",
         stdout(&out)
     );
+}
+
+#[test]
+fn cli_aliases_list_lease_paths_acceptance_and_numeric_priority_work() {
+    let e = env();
+    let task = task_fixture("factory-12", "Alias check");
+    e.stub.on("GET /v1/tasks", [&task]);
+
+    // `board list` aliases `board ls`.
+    let out = e.run(&["list", "--ready", "--board", "factory"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("factory-12"), "{}", stdout(&out));
+    let q = e.stub.requests_to("GET /v1/tasks")[0].query_pairs();
+    assert_eq!(q["board"], "factory");
+    assert_eq!(q["ready"], "true");
+
+    // `board lease-paths` aliases `board lease`.
+    let repo = git_repo(&e.cwd.join("repo"), "https://github.com/acme/web.git");
+    let now = chrono::Utc::now();
+    let lease = board_proto::Lease {
+        id: 42,
+        repo: "github.com/acme/web".into(),
+        glob: "src/**".into(),
+        agent: ME.parse().unwrap(),
+        task: Some("factory-12".parse().unwrap()),
+        created_at: Some(now),
+        expires_at: now + chrono::Duration::minutes(45),
+    };
+    e.stub.on(
+        "POST /v1/leases",
+        board_proto::LeaseResult {
+            leases: vec![lease],
+            conflicts: vec![],
+            later_conflicts: vec![],
+            warning: None,
+        },
+    );
+    let out = board(
+        &e.home,
+        &repo,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["lease-paths", "--task", "factory-12", "src/**"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("lease #42"), "{}", stdout(&out));
+    let lease_req = &e.stub.requests_to("POST /v1/leases")[0];
+    assert_eq!(lease_req.body["task"], "factory-12");
+    assert_eq!(lease_req.body["globs"], json!(["src/**"]));
+
+    // `board add --acceptance` and `--priority 1|2|3` normalize to wire `acceptance` and `p1|p2|p3`.
+    e.stub.on("POST /v1/tasks", &task);
+    for prio_in in ["1", "2", "3", "P2"] {
+        let out = e.run(&[
+            "add",
+            "Alias task",
+            "--board",
+            "factory",
+            "--acceptance",
+            "tests pass",
+            "--priority",
+            prio_in,
+        ]);
+        assert!(out.status.success(), "{prio_in}: {}", stderr(&out));
+    }
+    let adds = e.stub.requests_to("POST /v1/tasks");
+    assert_eq!(adds.len(), 4);
+    for (req, expected) in adds.iter().zip(["p1", "p2", "p3", "p2"]) {
+        assert_eq!(req.body["acceptance"], "tests pass");
+        assert_eq!(req.body["priority"], expected);
+    }
+
+    // `board update --acceptance` and `--priority 1|2|3` work the same way.
+    e.stub.on(
+        "GET /v1/tasks/factory-12",
+        TaskDetail {
+            task: task.clone(),
+            notes: vec![],
+            evidence: vec![],
+            blocks: vec![],
+            children: vec![],
+            child_tasks: vec![],
+            history: vec![],
+            handles: Default::default(),
+        },
+    );
+    e.stub.on("PATCH /v1/tasks/factory-12", &task);
+    let out = e.run(&[
+        "update",
+        "factory-12",
+        "--acceptance",
+        "updated checks",
+        "--priority",
+        "3",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let patch = &e.stub.requests_to("PATCH /v1/tasks/factory-12")[0];
+    assert_eq!(patch.body["acceptance"], "updated checks");
+    assert_eq!(patch.body["priority"], "p3");
+}
+
+#[test]
+fn handoff_accepts_optional_positional_task_id_with_per_agent_note() {
+    let e = env();
+    let path = format!("/v1/agents/{}/handoff", enc(ME));
+    let handoff = Handoff {
+        agent: ME.parse().unwrap(),
+        now: "working on cli".into(),
+        next: "run tests".into(),
+        blockers: "".into(),
+        updated_at: at(),
+        last_change_at: Some(at()),
+        version: 1,
+    };
+    e.stub.on(&format!("PUT {path}"), &handoff);
+
+    // Passing a positional task id with `--now`/`--next` saves the per-agent handoff and
+    // prints a clear stderr note explaining that handoffs are per-agent.
+    let out = e.run(&[
+        "handoff",
+        "factory-12",
+        "--now",
+        "working on cli",
+        "--next",
+        "run tests",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("handoff saved (version 1)"),
+        "{}",
+        stdout(&out)
+    );
+    let err = stderr(&out);
+    assert!(
+        err.contains("per-agent") && err.contains("factory-12"),
+        "{err}"
+    );
+    let puts = e.stub.requests_to(&format!("PUT {path}"));
+    assert_eq!(puts.len(), 1);
+    assert_eq!(puts[0].body["now"], "working on cli");
+    assert_eq!(puts[0].body["next"], "run tests");
+
+    // With `--json`, stdout stays valid JSON while the note goes to stderr.
+    e.stub.on(&format!("GET {path}"), &handoff);
+    let out = e.run(&["handoff", "factory-12", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let parsed: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(parsed["now"], "working on cli");
+    let err = stderr(&out);
+    assert!(
+        err.contains("per-agent") && err.contains("--of <agent>"),
+        "{err}"
+    );
+}
+
+#[test]
+fn feedback_guards_bare_subcommand_words_and_allows_explicit_reports() {
+    let e = env();
+    let item = task_fixture("board-feedback-1", "list");
+    e.stub.on(
+        "POST /v1/feedback",
+        board_proto::FeedbackResult {
+            task: item,
+            duplicate: false,
+            reports: 1,
+        },
+    );
+
+    // Bare subcommand-like words without flags or extra text fail without calling the server.
+    for word in ["list", "ls", "LIST", "  ls  ", "show", "status", "resolve"] {
+        let out = e.run(&["feedback", word]);
+        assert!(!out.status.success(), "{word:?} should fail");
+        let err = stderr(&out);
+        assert!(
+            err.contains("board ls --board board-feedback") && err.contains("not sent"),
+            "{word:?}: {err}"
+        );
+    }
+    assert!(
+        e.stub.requests().is_empty(),
+        "guard must refuse before any server call: {:?}",
+        e.stub.requests()
+    );
+
+    // Passing `--about`, `--signature`, or extra text still files normally.
+    for args in [
+        &["feedback", "--about", "board", "list"][..],
+        &["feedback", "--signature", "custom-sig", "ls"],
+        &["feedback", "list command fails on empty board"],
+        &["feedback", "list\ndetails about listing"],
+    ] {
+        let out = e.run(args);
+        assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+    }
+    assert_eq!(e.stub.requests_to("POST /v1/feedback").len(), 4);
 }

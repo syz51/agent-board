@@ -246,6 +246,7 @@ pub enum Command {
         detailed: bool,
     },
     /// List tasks.
+    #[command(visible_alias = "list")]
     Ls(LsArgs),
     /// Show a task with its evidence, every finding and decision note, and the latest plain
     /// notes (--detailed for all and the history).
@@ -306,8 +307,11 @@ pub enum Command {
         #[arg(long, default_value = "note", value_parser = enum_arg_hiding::<NoteKind>(&["feedback"]))]
         kind: NoteKind,
     },
-    /// Show your handoff, or replace it with --now and --next.
+    /// Show your handoff, or replace it with --now and --next. Handoffs are per-agent, not per-task.
     Handoff {
+        /// Ignored: handoffs are per-agent, not per-task (accepted so `board handoff <id> --now ...` works).
+        #[arg(value_name = "TASK", hide = true, value_parser = parse_handoff_task)]
+        task: Option<TaskId>,
         #[arg(long, requires = "next", help = at_most(
             &format!("Where the work stands. Aim for about {HANDOFF_NOW_AIM_CHARS} characters"),
             limits().handoff_now_max(),
@@ -328,6 +332,7 @@ pub enum Command {
         of: Option<board_proto::AgentId>,
     },
     /// Lease files (globs relative to the repo root) to warn peers.
+    #[command(visible_alias = "lease-paths")]
     Lease {
         #[arg(required = true)]
         globs: Vec<String>,
@@ -533,11 +538,11 @@ pub enum Command {
     /// Report something in a setup that cost a step: the server files a feedback item, or
     /// adds the report to the live one with the same signature.
     Feedback {
-        #[arg(long, default_value = "other", help = at_most(
-            "The setup it is about, such as board, skills:rust or t3",
+        #[arg(long, help = at_most(
+            "The setup it is about, such as board, skills:rust or t3 (default: other)",
             FEEDBACK_ABOUT_MAX,
         ))]
-        about: String,
+        about: Option<String>,
         /// What you were doing.
         #[arg(long, value_parser = enum_arg::<FeedbackActivity>())]
         activity: Option<FeedbackActivity>,
@@ -699,6 +704,79 @@ where
     );
     clap::builder::PossibleValuesParser::new(values)
         .map(|value| parse_enum::<T>(&value).expect("a listed value parses"))
+}
+
+/// Parses `--priority`, accepting canonical `p1|p2|p3` as well as numeric aliases `1|2|3`
+/// (and uppercase `P1|P2|P3`), while keeping `[possible values: p1, p2, p3]` in help.
+fn priority_arg() -> impl clap::builder::TypedValueParser<Value = Priority> {
+    clap::builder::PossibleValuesParser::new([
+        clap::builder::PossibleValue::new("p1").aliases(["1", "P1"]),
+        clap::builder::PossibleValue::new("p2").aliases(["2", "P2"]),
+        clap::builder::PossibleValue::new("p3").aliases(["3", "P3"]),
+    ])
+    .map(|value| match value.as_str() {
+        "p1" | "1" | "P1" => Priority::P1,
+        "p2" | "2" | "P2" => Priority::P2,
+        "p3" | "3" | "P3" => Priority::P3,
+        other => {
+            unreachable!("PossibleValuesParser only yields listed values or aliases: {other:?}")
+        }
+    })
+}
+
+/// Parses the optional ignored positional task id on `board handoff`, emitting an actionable
+/// per-agent hint instead of a bare task-id syntax error when another positional argument is passed.
+fn parse_handoff_task(value: &str) -> std::result::Result<TaskId, String> {
+    value.parse::<TaskId>().map_err(|_| {
+        "handoffs are per-agent, not per-task: omit the positional argument and pass \
+         `--now <text> --next <text>` to update your handoff or `--of <agent>` to show \
+         another agent's handoff"
+            .to_owned()
+    })
+}
+
+/// Bare single-word arguments that look like a mistaken subcommand on `board feedback`.
+const FEEDBACK_SUBCOMMAND_WORDS: &[&str] = &[
+    "list", "ls", "show", "status", "view", "get", "open", "live", "resolve", "add", "new",
+    "create", "help",
+];
+
+fn check_feedback_subcommand_guard(
+    about: Option<&str>,
+    activity: Option<FeedbackActivity>,
+    source: Option<FeedbackSource>,
+    signature: Option<&str>,
+    text: &str,
+) -> Result<()> {
+    if about.is_some() || activity.is_some() || source.is_some() || signature.is_some() {
+        return Ok(());
+    }
+    let trimmed = text.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !FEEDBACK_SUBCOMMAND_WORDS.contains(&lower.as_str()) {
+        return Ok(());
+    }
+    let hint = match lower.as_str() {
+        "show" | "view" | "get" => {
+            "to inspect feedback items, run `board ls --board board-feedback` or `board show <id>`"
+        }
+        "resolve" => {
+            "to resolve a feedback item, run `board resolve <id> --routed|--duplicate|--forwarded|--declined|--fixed ...` (or `board ls --board board-feedback` to list them)"
+        }
+        "add" | "new" | "create" => {
+            "to file feedback, pass the description directly: `board feedback --about <setup> \"<what happened>\"` (or `board ls --board board-feedback` to list items)"
+        }
+        "help" => {
+            "run `board feedback --help` for usage, or `board ls --board board-feedback` to list feedback items"
+        }
+        _ => {
+            "to list feedback items, run `board ls --board board-feedback` (add `--live` for open/active items)"
+        }
+    };
+    bail!(
+        "`board feedback` files a new feedback report and has no `{trimmed}` subcommand (not sent); \
+         {hint}. To intentionally file a report with that text, pass `--about <setup>` or include details."
+    );
 }
 
 #[derive(Debug, Args)]
@@ -888,7 +966,7 @@ pub struct AddArgs {
     repo: Option<String>,
     #[arg(long, default_value = "", help = at_most("Markdown that stands alone", limits().body_chars))]
     body: String,
-    #[arg(long = "accept", default_value = "", help = at_most(
+    #[arg(long = "accept", visible_alias = "acceptance", default_value = "", help = at_most(
         "How done is checked: one observable check per line",
         limits().body_chars,
     ))]
@@ -902,7 +980,8 @@ pub struct AddArgs {
     /// repeat for more.
     #[arg(long = "requires", value_name = "CAPABILITY")]
     requires: Vec<String>,
-    #[arg(long, value_parser = enum_arg::<Priority>())]
+    /// Task priority (also accepts 1, 2, 3).
+    #[arg(long, value_parser = priority_arg())]
     priority: Option<Priority>,
     /// May the coordinator start it without the user? Default: the board's autopilot. Set
     /// false only when the user must act or decide; waiting on a task is a blocker. A
@@ -949,9 +1028,10 @@ pub struct UpdateArgs {
     title: Option<String>,
     #[arg(long, help = at_most("New body", limits().body_chars))]
     body: Option<String>,
-    #[arg(long = "accept", help = at_most("New acceptance checks", limits().body_chars))]
+    #[arg(long = "accept", visible_alias = "acceptance", help = at_most("New acceptance checks", limits().body_chars))]
     acceptance: Option<String>,
-    #[arg(long, value_parser = enum_arg::<Priority>())]
+    /// Task priority (also accepts 1, 2, 3).
+    #[arg(long, value_parser = priority_arg())]
     priority: Option<Priority>,
     /// Comma-separated blockers; an empty value clears them.
     #[arg(long)]
@@ -1475,8 +1555,10 @@ impl Command {
             } => {
                 // A plain error, not reported: the server answers an over-long about
                 // with `about "…" is not a setup name`, under another signature.
-                check_chars("about", about, FEEDBACK_ABOUT_MAX)
-                    .map_err(|err| anyhow::anyhow!("{err}"))?;
+                if let Some(about) = about {
+                    check_chars("about", about, FEEDBACK_ABOUT_MAX)
+                        .map_err(|err| anyhow::anyhow!("{err}"))?;
+                }
                 check_opt("signature", signature, FEEDBACK_SIGNATURE_MAX)?;
                 ops::check_chars_or(
                     "text",
@@ -1552,6 +1634,27 @@ impl Command {
             Self::Cancel { .. } => "POST /v1/runs/{id}/cancel",
             _ => return None,
         })
+    }
+
+    /// Refuses accidental CLI misuse (such as `board feedback list`) before any request is sent.
+    fn check_cli_guards(&self) -> Result<()> {
+        if let Self::Feedback {
+            about,
+            activity,
+            source,
+            signature,
+            text,
+        } = self
+        {
+            check_feedback_subcommand_guard(
+                about.as_deref(),
+                *activity,
+                *source,
+                signature.as_deref(),
+                text,
+            )?;
+        }
+        Ok(())
     }
 
     /// Commands that act as the calling agent, which must then be registered.
@@ -1688,6 +1791,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
         }
         return Err(err);
     }
+    cli.command.check_cli_guards()?;
     if cli.command.acts_as_agent() {
         let ctx = ctx()?;
         let named = cli.agent.is_some() && !cli.register && !named_own.get();
@@ -1894,14 +1998,29 @@ async fn dispatch(cli: Cli) -> Result<()> {
         }
         Command::Note { id, text, kind } => ops::task_note(&ctx()?, &id, kind, text).await?,
         Command::Handoff {
+            task,
             now,
             next,
             blockers,
             of,
-        } => match (now, next) {
-            (Some(now), Some(next)) => ops::handoff_set(&ctx()?, now, next, blockers).await?,
-            _ => ops::handoff_show(&ctx()?, of).await?,
-        },
+        } => {
+            if let Some(task) = task {
+                if now.is_some() || of.is_some() {
+                    eprintln!(
+                        "board: note: handoffs are per-agent, not per-task; ignoring task id {task}"
+                    );
+                } else {
+                    eprintln!(
+                        "board: note: handoffs are per-agent, not per-task; ignoring task id {task} \
+                         (pass --of <agent> to show another agent's handoff)"
+                    );
+                }
+            }
+            match (now, next) {
+                (Some(now), Some(next)) => ops::handoff_set(&ctx()?, now, next, blockers).await?,
+                _ => ops::handoff_show(&ctx()?, of).await?,
+            }
+        }
         Command::Lease {
             globs,
             task,
@@ -2116,7 +2235,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             text,
         } => {
             let req = CreateFeedback {
-                about,
+                about: about.unwrap_or_else(|| "other".to_owned()),
                 text,
                 activity,
                 source,
@@ -2854,5 +2973,158 @@ mod tests {
             panic!("expected add");
         };
         assert_eq!(add.expedite, Some(true));
+    }
+
+    #[test]
+    fn cli_aliases_and_priority_normalization_parse_cleanly() {
+        // `board list` -> `Command::Ls`
+        let cli = Cli::try_parse_from(["board", "list", "--ready", "--board", "factory"]).unwrap();
+        let Command::Ls(ls) = cli.command else {
+            panic!("expected ls");
+        };
+        assert!(ls.ready);
+        assert_eq!(ls.board.as_ref().map(BoardSlug::as_str), Some("factory"));
+
+        // `board lease-paths` -> `Command::Lease`
+        let cli = Cli::try_parse_from(["board", "lease-paths", "--task", "factory-12", "src/**"])
+            .unwrap();
+        let Command::Lease { globs, task, .. } = cli.command else {
+            panic!("expected lease");
+        };
+        assert_eq!(globs, vec!["src/**"]);
+        assert_eq!(task.as_ref().map(TaskId::as_str), Some("factory-12"));
+
+        // `board add --acceptance` and `--priority 1|2|3|P1|P2|P3`
+        for (raw, expected) in [
+            ("p1", Priority::P1),
+            ("p2", Priority::P2),
+            ("p3", Priority::P3),
+            ("1", Priority::P1),
+            ("2", Priority::P2),
+            ("3", Priority::P3),
+            ("P1", Priority::P1),
+            ("P2", Priority::P2),
+            ("P3", Priority::P3),
+        ] {
+            let cli = Cli::try_parse_from([
+                "board",
+                "add",
+                "Task",
+                "--acceptance",
+                "tests pass",
+                "--priority",
+                raw,
+            ])
+            .unwrap();
+            let Command::Add(add) = cli.command else {
+                panic!("expected add");
+            };
+            assert_eq!(add.acceptance, "tests pass");
+            assert_eq!(add.priority, Some(expected), "{raw}");
+
+            let cli = Cli::try_parse_from([
+                "board",
+                "update",
+                "factory-12",
+                "--acceptance",
+                "checks pass",
+                "--priority",
+                raw,
+            ])
+            .unwrap();
+            let Command::Update(update) = cli.command else {
+                panic!("expected update");
+            };
+            assert_eq!(update.acceptance.as_deref(), Some("checks pass"));
+            assert_eq!(update.priority, Some(expected), "{raw}");
+        }
+
+        // Invalid priority values are rejected and still list canonical p1, p2, p3.
+        for bad in ["0", "4", "p4", "high"] {
+            let err = Cli::try_parse_from(["board", "add", "Task", "--priority", bad])
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("[possible values: p1, p2, p3]"),
+                "{bad}: {err}"
+            );
+        }
+
+        // Alias subcommand help keeps its `--json` shape.
+        let mut cmd = command();
+        for (alias, shape) in [
+            ("list", "a JSON array of tasks"),
+            ("lease-paths", "{leases: [...], conflicts: [...], warning?}"),
+        ] {
+            let err = cmd
+                .try_get_matches_from_mut(["board", alias, "--help"])
+                .unwrap_err();
+            let help = err.to_string();
+            assert!(help.contains(shape), "board {alias} --help: {help}");
+        }
+    }
+
+    #[test]
+    fn handoff_parses_optional_positional_task_id_and_rejects_non_task_words() {
+        let cli = Cli::try_parse_from([
+            "board",
+            "handoff",
+            "factory-12",
+            "--now",
+            "editing",
+            "--next",
+            "test",
+        ])
+        .unwrap();
+        let Command::Handoff {
+            task, now, next, ..
+        } = cli.command
+        else {
+            panic!("expected handoff");
+        };
+        assert_eq!(task.as_ref().map(TaskId::as_str), Some("factory-12"));
+        assert_eq!(now.as_deref(), Some("editing"));
+        assert_eq!(next.as_deref(), Some("test"));
+
+        // Non-TaskId positional words (such as unquoted words or agent ids) are rejected with a
+        // targeted per-agent hint instead of a bare task-id syntax error.
+        for bad in ["not-a-task", "t3:7f3a"] {
+            let err = Cli::try_parse_from(["board", "handoff", bad])
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("per-agent") && err.contains("--of <agent>") && err.contains("--now"),
+                "{bad}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn feedback_subcommand_guard_refuses_bare_words_and_allows_real_reports() {
+        for word in [
+            "list", "ls", "LIST", "  ls ", "show", "status", "view", "get", "open", "live",
+            "resolve", "add", "new", "create", "help",
+        ] {
+            let cli = Cli::try_parse_from(["board", "feedback", word]).unwrap();
+            let err = cli.command.check_cli_guards().unwrap_err().to_string();
+            assert!(
+                err.contains("board ls --board board-feedback") && err.contains("not sent"),
+                "{word:?}: {err}"
+            );
+        }
+
+        // Explicit flags or multi-word text pass the guard.
+        for args in [
+            &["board", "feedback", "--about", "board", "list"][..],
+            &["board", "feedback", "--signature", "sig", "ls"],
+            &["board", "feedback", "--activity", "review", "list"],
+            &["board", "feedback", "--source", "capture", "ls"],
+            &["board", "feedback", "list command is slow"],
+            &["board", "feedback", "list\nextra context"],
+            &["board", "feedback", "slow"],
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert!(cli.command.check_cli_guards().is_ok(), "{args:?}");
+        }
     }
 }
