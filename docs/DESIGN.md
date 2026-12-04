@@ -219,11 +219,12 @@ Types are in `crates/board-proto/src/model.rs`; the rules are summarized here.
   owner's session has ended, the task's creator and the threads that delegated the owner
   act as its owner at once (take, move, hand over, done), and the threads that delegated
   the owner also act as its owner while the child's session is `idle` (with no usage-limit
-  reset ahead and no delegated thread at work). Likewise, any interactive (non-managed-worker)
-  agent may release, move, hand over, take, or close (from `review` with `take=true`) a task
-  whose owner is `idle` or has left/ended with no live managed run, no usage-limit reset ahead,
-  and no delegate at work, while actively running, paused, and live-managed-run owners stay
-  protected against concurrent clobbering (and managed workers still wait until the owner is
+  reset ahead and no delegated thread at work). Likewise, any interactive (non-managed,
+  non-`dispatch:`) agent may release, move (with a `reason` when dropping), hand over, take,
+  or close (from `review` with `take=true`) a task whose owner is `idle` or has left/ended
+  with no live managed run, no usage-limit reset ahead, and no delegate at work, while actively
+  running, paused, and live-managed-run owners stay protected against concurrent clobbering
+  (and managed runs outside their board's coordinator rights still wait until the owner is
   stale). Local `board watch` daemons also reconcile local `t3:` interactive agents against
   T3's thread status each reconcile pass so interrupted or archived T3 threads transition to
   `idle`/`ended` promptly instead of waiting `owner_left_secs` (1 hour). File

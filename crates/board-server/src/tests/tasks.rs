@@ -6940,6 +6940,89 @@ async fn interactive_agent_recovers_ended_and_idle_owners_while_protecting_activ
         "{v}"
     );
 
+    // 6. Cross-board managed judge, managed `command` run, and `dispatch:` agent without
+    //    coordinator rights are ALL refused interactive recovery on `factory`.
+    t.board("other", &["github.com/example/other"]).await;
+    let t_drop = make_doing("Drop idle task with reason").await;
+    idle_session(&t, launched_owner).await;
+
+    let other_judge = "t3:other-board-judge";
+    let cmd_runner = "t3:managed-cmd-runner";
+    let dispatch_agent = "dispatch:mac";
+    for agent in [other_judge, cmd_runner, dispatch_agent] {
+        t.register(agent, Some(REPO), Some("main")).await;
+    }
+    t.ok(
+        "POST",
+        "/v1/runs",
+        None,
+        Some(json!({
+            "board": "other",
+            "kind": "review",
+            "origin": "managed",
+            "device": "mac",
+            "runner": "t3",
+            "agent_id": other_judge,
+            "state": "running",
+            "lease_ttl_secs": 3600,
+        })),
+    )
+    .await;
+    t.ok(
+        "POST",
+        "/v1/runs",
+        None,
+        Some(json!({
+            "board": "factory",
+            "kind": "command",
+            "origin": "managed",
+            "device": "mac",
+            "runner": "t3",
+            "agent_id": cmd_runner,
+            "state": "running",
+            "lease_ttl_secs": 3600,
+        })),
+    )
+    .await;
+    for caller in [other_judge, cmd_runner, dispatch_agent] {
+        let (s, v) = patch_as(&t, caller, false, &t_drop, json!({ "status": "open" })).await;
+        assert_eq!(
+            (s, v["code"].as_str()),
+            (403, Some("forbidden")),
+            "{caller}: {v}"
+        );
+        let (s, v) = take(&t, caller, &t_drop).await;
+        assert_eq!(
+            (s, v["code"].as_str()),
+            (409, Some("claim_refused")),
+            "{caller}: {v}"
+        );
+    }
+
+    // 7. Dropping another owner's ended/idle task via interactive recovery requires `reason`
+    //    and records `left_owner` in the `task_updated` event payload.
+    let (s, v) = patch_as(
+        &t,
+        interactive_caller,
+        false,
+        &t_drop,
+        json!({ "status": "dropped" }),
+    )
+    .await;
+    assert_eq!((s, v["code"].as_str()), (400, Some("invalid")), "{v}");
+    let (s, v) = patch_as(
+        &t,
+        interactive_caller,
+        false,
+        &t_drop,
+        json!({ "status": "dropped", "reason": "cancelled on user instruction" }),
+    )
+    .await;
+    assert_eq!((s, v["status"].as_str()), (200, Some("dropped")), "{v}");
+    let drop_events = events_of(&t, &t_drop).await;
+    let drop_payload = &drop_events.last().unwrap().1;
+    assert_eq!(drop_payload["left_owner"], json!(launched_owner));
+
     // Interactive recovery takes are not counted in `tasks_taken_stale` or `claims_refused`.
     let stats = t.ok("GET", "/v1/stats", None, None).await;
     assert_eq!(

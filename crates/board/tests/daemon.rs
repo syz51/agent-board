@@ -10269,12 +10269,10 @@ async fn reconcile_local_t3_agents_syncs_archived_interrupted_and_idle_archived_
         e.t3.runs.lock().unwrap().insert(tid.to_owned(), 1);
     }
 
-    e.stub.on("GET /v1/agents", running_agents);
+    let mut all_agents = running_agents;
+    all_agents.push(idle_archived_agent);
+    e.stub.on("GET /v1/agents", all_agents);
     e.stub.on("GET /v1/tasks", vec![owned_doing]);
-    e.stub.on(
-        &format!("GET /v1/agents/{}", enc(idle_archived_agent_id.as_str())),
-        idle_archived_agent,
-    );
     for (id, next_state) in [
         (&archived_agent_id, AgentState::Ended),
         (&interrupted_agent_id, AgentState::Idle),

@@ -903,10 +903,10 @@ moves between `review` and `blocked` directly as what it waits on changes.
 Who may change the status: anyone while the task has no owner or is `done` or `dropped`;
 otherwise only its owner, the board's coordinator (or a live judge of the board), the
 user (a `--user` token or the browser), an agent standing in for the owner (see "Standing in for an
-owner" below), or an interactive (non-managed-worker) agent recovering a task whose owner is
+owner" below), or an interactive (non-managed, non-`dispatch:`) agent recovering a task whose owner is
 `idle` or has left/ended with no live managed run, no usage-limit reset ahead and no delegated
 thread at work (see "Interactive recovery" below), else 403 `forbidden`. Another agent (such as
-a managed worker) takes a stale owner's task first (`/take`, which is logged), or, on a board
+a managed run or `dispatch:` agent without coordinator rights) takes a stale owner's task first (`/take`, which is logged), or, on a board
 nobody runs, drops the task of an owner that has left with a `reason` (see "Left owners"
 below). Moving a task to `open`, from any status, clears its owner.
 Moving it to `doing` makes the caller the owner, within the caller's `doing` limit; when
@@ -941,8 +941,9 @@ moving it to `review` or `blocked`, or marking it done, leaves the owner as it i
 that acts again is `running`, and the task is its own again.
 
 Interactive recovery: because user-directed interactive sessions act on the owner's behalf,
-any registered agent that is **not** executing an active `origin = managed`, `kind = worker`
-run may release (`POST /release` or `PATCH status=open`), move (`PATCH`), hand over
+any registered agent that is neither `dispatch:` nor executing an active `origin = managed`
+run may release (`POST /release` or `PATCH status=open`), move (`PATCH`; dropping another
+owner's task still requires a `reason` and records `left_owner`), hand over
 (`PATCH owner=…`), take (`POST /take`, logged with `interactive_recovery: true` and
 `owner_state: "ended" | "idle"`, excluded from `tasks_taken_stale`), or close in one step
 from `review` (`POST /done` with `take: true` and `pr` or passed `check` evidence) a task
@@ -952,7 +953,8 @@ after now), and no thread the owner delegated is at work. Active peers (`running
 seen, `paused`, waiting on a usage-limit reset, delegating live work, or owning a live managed
 run) remain protected against concurrent clobbering, and plain `POST /claim` still refuses
 owned tasks (returning 400 `invalid_transition` naming `take=true` and `status=open` rather
-than silently stealing). Managed workers and callers against active/paused/managed-run owners
+than silently stealing). Managed runs (outside their own board's coordinator rights), `dispatch:`
+agents without coordinator rights, and callers against active/paused/managed-run owners
 are refused with the refusal message naming the owner's session or managed-run state and `next`
 naming this rule. (Servers before this change required creator/`t3_parent` stand-in or a 24h
 stale wait for interactive agents too.)

@@ -759,7 +759,13 @@ async fn handle(
             )
         {
             let session = input["session_id"].as_str().filter(|s| !s.is_empty());
-            if detect_subagent_from_input_and_env(runtime, input, env, session).is_none()
+            let is_subagent = detect_subagent_from_input_and_env(runtime, input, env, session)
+                .is_some()
+                || (runtime == Runtime::Antigravity
+                    && antigravity_transcript_path(input, env, session)
+                        .map(|path| classify_antigravity_transcript(&path))
+                        == Some(AntigravityTranscriptKind::Subagent));
+            if !is_subagent
                 && let Ok(home) = Home::from_env()
                 && !nested_session(&home, event, runtime, session, explicit_agent)
                     .await
@@ -959,12 +965,31 @@ async fn handle(
         && !hooks_explicitly_enabled_by_env(env)
         && is_managed_local_run(&home, &agent)
     {
-        if event == HookEvent::PostToolUse
-            && subagent.is_none()
+        if subagent.is_none()
             && own_thread
             && let Some(parent) = t3_thread_id()
+            && matches!(
+                event,
+                HookEvent::PostToolUse
+                    | HookEvent::UserPromptSubmit
+                    | HookEvent::Stop
+                    | HookEvent::SessionEnd
+            )
         {
-            record_launched_t3_threads(&home, &parent, input, Utc::now());
+            let now = Utc::now();
+            if runtime == Runtime::Antigravity {
+                let mut local = state::load_agent(&home, &agent);
+                flush_pending_antigravity_launch_steps(
+                    &home, &agent, &mut local, event, &parent, input, env, session, now,
+                );
+                if event == HookEvent::PostToolUse && is_thread_launch_tool(input) {
+                    record_launched_t3_threads_with_fallback(
+                        &home, &agent, &mut local, runtime, &parent, input, env, session, now,
+                    );
+                }
+            } else if event == HookEvent::PostToolUse {
+                record_launched_t3_threads(&home, &parent, input, now);
+            }
         }
         return Ok(Reply::Nothing);
     }
@@ -1780,7 +1805,9 @@ fn extract_launched_t3_threads_from_antigravity_transcript(
     {
         for offset in launch_offsets {
             let target = planner_step + 1 + offset;
-            let _ = extract_step(target, &mut out);
+            if !extract_step(target, &mut out) && !unresolved.contains(&target) {
+                unresolved.push(target);
+            }
         }
     }
 

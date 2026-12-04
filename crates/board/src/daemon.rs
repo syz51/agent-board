@@ -2826,7 +2826,6 @@ impl<T: T3 + 'static> Daemon<T> {
         let boards = self.client().boards().await?;
         self.boards = boards.iter().map(|b| (b.slug.clone(), b.clone())).collect();
         self.refresh_usage(now).await;
-        self.reconcile_local_t3_agents(now).await;
 
         if self.is_pull_mode()
             && self
@@ -3029,6 +3028,8 @@ impl<T: T3 + 'static> Daemon<T> {
         self.dispatch_renewed
             .retain(|slug, _| boards.contains_key(slug));
         self.reconcile_stale_local_runs(now).await;
+        self.reconcile_local_t3_agents_budgeted(now, reconcile_deadline)
+            .await;
         self.sync_resource_ledger(now);
         self.save_at(now)
     }
@@ -3339,6 +3340,8 @@ impl<T: T3 + 'static> Daemon<T> {
             tracing::warn!("flushing telemetry outbox: {err:#}");
         }
         self.cleanup_ended_worktrees(now).await;
+        self.reconcile_local_t3_agents_budgeted(now, reconcile_deadline)
+            .await;
         self.state
             .merges
             .retain(|task, _| self.boards.contains_key(&task.board()));
@@ -6506,8 +6509,24 @@ impl<T: T3 + 'static> Daemon<T> {
     /// - Local `t3:` agents currently marked `idle` that still own an open/active task
     ///   (`doing`/`review`/`blocked`) and have since been archived or deleted in T3.
     pub async fn reconcile_local_t3_agents(&mut self, now: Timestamp) -> usize {
+        const LOCAL_T3_SYNC_BUDGET: Duration = Duration::from_secs(10);
+        let deadline = tokio::time::Instant::now() + LOCAL_T3_SYNC_BUDGET;
+        self.reconcile_local_t3_agents_budgeted(now, deadline).await
+    }
+
+    async fn reconcile_local_t3_agents_budgeted(
+        &mut self,
+        now: Timestamp,
+        reconcile_deadline: tokio::time::Instant,
+    ) -> usize {
         const LOCAL_T3_IDLE_GRACE: TimeDelta = TimeDelta::seconds(30);
         const LOCAL_T3_SYNC_LIMIT: usize = 32;
+        const LOCAL_T3_SYNC_BUDGET: Duration = Duration::from_secs(10);
+        let sync_deadline =
+            (tokio::time::Instant::now() + LOCAL_T3_SYNC_BUDGET).min(reconcile_deadline);
+        if tokio::time::Instant::now() >= sync_deadline {
+            return 0;
+        }
 
         let running_agents = match self
             .client()
@@ -6525,6 +6544,7 @@ impl<T: T3 + 'static> Daemon<T> {
             .into_iter()
             .filter(|a| {
                 a.device == self.ctx.device
+                    && a.state == AgentState::Running
                     && a.id.source() == AgentSource::T3
                     && !self.is_tracked_managed_agent(&a.id)
             })
@@ -6533,6 +6553,7 @@ impl<T: T3 + 'static> Daemon<T> {
 
         // Also check `idle` local T3 agents that still own an active task (`doing`, `review`,
         // or `blocked`) so archiving an idle thread in T3 marks it `ended` promptly too.
+        // Batch via a single `GET /v1/agents?state=idle` rather than N per-owner lookups.
         let mut idle_owners: BTreeSet<AgentId> = BTreeSet::new();
         for status in [TaskStatus::Doing, TaskStatus::Review, TaskStatus::Blocked] {
             if let Ok(tasks) = self
@@ -6555,37 +6576,55 @@ impl<T: T3 + 'static> Daemon<T> {
                 }
             }
         }
-        for owner in idle_owners {
-            if candidates.len() >= LOCAL_T3_SYNC_LIMIT {
-                break;
-            }
-            if let Ok(info) = self.client().agent_info(&owner).await
-                && info.device == self.ctx.device
-                && info.state == AgentState::Idle
-                && info.paused_until.is_none_or(|until| until <= now)
-            {
-                seen_ids.insert(info.id.clone());
-                candidates.push(info);
+        if !idle_owners.is_empty()
+            && candidates.len() < LOCAL_T3_SYNC_LIMIT
+            && let Ok(idle_agents) = self
+                .client()
+                .agents_with_state(None, Some(AgentState::Idle))
+                .await
+        {
+            for info in idle_agents {
+                if candidates.len() >= LOCAL_T3_SYNC_LIMIT {
+                    break;
+                }
+                if info.device == self.ctx.device
+                    && info.state == AgentState::Idle
+                    && idle_owners.contains(&info.id)
+                    && info.paused_until.is_none_or(|until| until <= now)
+                    && seen_ids.insert(info.id.clone())
+                {
+                    candidates.push(info);
+                }
             }
         }
 
         let mut synced = 0usize;
         for agent in candidates.into_iter().take(LOCAL_T3_SYNC_LIMIT) {
+            let remaining = sync_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                tracing::debug!(
+                    "local T3 agent sync reached its {}s budget; deferring remaining checks",
+                    LOCAL_T3_SYNC_BUDGET.as_secs()
+                );
+                break;
+            }
             let thread_id = agent.id.native();
-            let info = match tokio::time::timeout(
-                self.timing.thread_check,
-                self.t3.thread_info(thread_id),
-            )
-            .await
+            let check_timeout = self.timing.thread_check.min(remaining);
+            let info = match tokio::time::timeout(check_timeout, self.t3.thread_info(thread_id))
+                .await
             {
                 Ok(Ok(info)) => info,
                 Ok(Err(err)) => {
-                    tracing::debug!("checking local T3 thread {thread_id}: {err:#}");
-                    continue;
+                    tracing::debug!(
+                        "checking local T3 thread {thread_id}: {err:#}; stopping T3 sync for this pass"
+                    );
+                    break;
                 }
                 Err(_) => {
-                    tracing::debug!("timed out checking local T3 thread {thread_id}");
-                    continue;
+                    tracing::debug!(
+                        "timed out checking local T3 thread {thread_id}; stopping T3 sync for this pass"
+                    );
+                    break;
                 }
             };
             let unseen = now - agent.last_seen;

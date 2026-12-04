@@ -2367,14 +2367,19 @@ fn has_live_managed_run(cx: &Ctx<'_>, task: &Task, owner: &AgentId) -> Result<bo
     )?)
 }
 
-/// Whether `agent` is currently executing an active daemon-dispatched managed `worker` run.
-/// Interactive user-directed sessions (and standalone CLI agents) return `false`.
-fn is_managed_worker(cx: &Ctx<'_>, agent: &AgentId) -> Result<bool> {
+/// Whether `agent` is a `dispatch:` agent or is currently executing any active
+/// daemon-dispatched `origin = 'managed'` run (`worker`, `review`, `verdict`, `triage`,
+/// `goal`, `curate`, `merge`, `housekeeping`, `command`). Managed judges retain
+/// coordinator rights on their own board via `has_coordinator_rights`, while excluding all
+/// managed runs here keeps cross-board and autonomous worker boundaries intact.
+fn is_managed_agent(cx: &Ctx<'_>, agent: &AgentId) -> Result<bool> {
+    if agent.source() == board_proto::AgentSource::Dispatch {
+        return Ok(true);
+    }
     Ok(cx.db.query_row(
         "SELECT EXISTS( \
              SELECT 1 FROM runs \
              WHERE origin = 'managed' \
-               AND kind = 'worker' \
                AND agent_id = ?1 \
                AND state IN ('queued', 'leased', 'starting', 'running', 'waiting_external') \
          )",
@@ -2383,21 +2388,21 @@ fn is_managed_worker(cx: &Ctx<'_>, agent: &AgentId) -> Result<bool> {
     )?)
 }
 
-/// Whether an interactive (non-managed-worker) `agent` may recover `task` from `owner`
-/// without waiting for `owner_stale`: `owner` has no live managed run on the task or itself,
-/// no usage-limit reset ahead, and no delegated thread at work, and its session is either
+/// Whether an interactive (non-managed) `agent` may recover `task` from `owner` without
+/// waiting for `owner_stale`: `owner` has no live managed run on the task or itself, no
+/// usage-limit reset ahead, and no delegated thread at work, and its session is either
 /// left/ended (`OwnerStandInState::Ended`) or `idle` (`OwnerStandInState::Idle`).
 ///
 /// Active peers (`running` and recently seen, `paused`, waiting on a usage-limit reset,
 /// delegating live work, or owning a live managed run) stay protected against concurrent
-/// clobbering, and daemon-dispatched managed workers never use this path.
+/// clobbering, and daemon-dispatched managed runs / `dispatch:` agents never use this path.
 fn interactive_recovery_state(
     cx: &Ctx<'_>,
     task: &Task,
     owner: &AgentId,
     agent: &AgentId,
 ) -> Result<Option<OwnerStandInState>> {
-    if owner == agent || is_managed_worker(cx, agent)? || has_live_managed_run(cx, task, owner)? {
+    if owner == agent || is_managed_agent(cx, agent)? || has_live_managed_run(cx, task, owner)? {
         return Ok(None);
     }
     if owner_left(cx, owner)? {
@@ -2904,7 +2909,9 @@ pub(crate) fn update(
             ));
         }
         // On a board nobody runs, an agent on its repositories drops a task whose owner has
-        // left ([`left_unrun`]), and says why.
+        // left ([`left_unrun`]), and says why. When an interactive caller drops another
+        // owner's ended/idle task via interactive recovery (not owner, coordinator, user,
+        // or stand-in), require a drop reason and record `left_owner` for the Trail Rule too.
         if let Err(refusal) = require_status_rights(cx, &task, actor_agent, by_user, "move") {
             match (
                 actor_agent,
@@ -2924,6 +2931,23 @@ pub(crate) fn update(
                 }
                 _ => return Err(refusal),
             }
+        } else if to == TaskStatus::Dropped
+            && !by_user
+            && let (Some(agent), Some(owner)) = (actor_agent, task.owner.as_ref())
+            && owner != agent
+            && !crate::ops::judges::has_coordinator_rights(cx, &task.board, agent)?
+            && acts_for_owner(cx, &task, agent)?.is_none()
+        {
+            if req.reason.is_none() {
+                return Err(invalid(
+                    format!(
+                        "dropping {id} for its owner {}, who is idle or has ended, needs a reason",
+                        handle_of(cx, owner.as_str())?
+                    ),
+                    format!("send why with the drop: {}", drop_hint(id)),
+                ));
+            }
+            left_owner = Some(owner.clone());
         }
         // The proposal gate holds on every way into doing, not only claim: a proposal
         // moved to blocked and on to doing is still unaccepted.
