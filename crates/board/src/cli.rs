@@ -1445,6 +1445,7 @@ async fn serve(path: &std::path::Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[allow(clippy::disallowed_methods)] // CLI wall-clock boundary
 fn admin(cmd: AdminCommand, json: bool) -> anyhow::Result<()> {
     match cmd {
         AdminCommand::Device { name, user, db } => {
@@ -1773,6 +1774,7 @@ async fn report_refusal(ctx: &Ctx, route: &str, refused: &ops::Refused) {
     }
 }
 
+#[allow(clippy::disallowed_methods)] // CLI wall-clock boundary
 async fn dispatch(cli: Cli) -> Result<()> {
     let home = Home::from_env()?;
     let json = cli.json;

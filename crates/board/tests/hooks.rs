@@ -1,6 +1,8 @@
 //! `board hook` with recorded Claude Code payloads (shapes from
 //! code.claude.com/docs/en/hooks) and Codex payloads (learn.chatgpt.com/docs/hooks.md).
 
+#![allow(clippy::disallowed_methods)]
+
 mod common;
 
 use std::path::PathBuf;

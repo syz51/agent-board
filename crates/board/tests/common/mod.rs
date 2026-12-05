@@ -665,6 +665,7 @@ pub fn snapshot_fixture(kind: SnapshotKind, text: &str, seq: i64) -> Snapshot {
         kind,
         text: text.to_owned(),
         seq,
+        #[allow(clippy::disallowed_methods)]
         at: Utc::now(),
         held_by: Vec::new(),
         held_since: None,

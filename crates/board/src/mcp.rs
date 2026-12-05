@@ -926,6 +926,7 @@ impl BoardMcp {
         })
     }
 
+    #[allow(clippy::disallowed_methods)] // MCP tool call wall-clock boundary
     async fn call(&self, name: &str, mut args: Value) -> Result<String> {
         refuse_unknown_args(name, &args)?;
         // Taken here, so the argument types below refuse every field they do not read.

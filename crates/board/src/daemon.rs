@@ -12327,6 +12327,7 @@ pub fn lock_watch(home: &Home) -> Result<WatchLock> {
 
 /// Runs the daemon until interrupted or stopped (or one pass with `once`). Refuses to
 /// start while another daemon runs for the same `$BOARD_HOME`.
+#[allow(clippy::disallowed_methods)] // top-level daemon loop wall-clock boundary
 pub async fn run(home: Home, once: bool) -> Result<()> {
     let _lock = lock_watch(&home)?;
     // Listen first, so a stop during start-up is handled once the loop runs.

@@ -1,5 +1,7 @@
 //! `board lease` warnings name each overlapping lease's task, its status and its holder.
 
+#![allow(clippy::disallowed_methods)]
+
 mod common;
 
 use board_proto::{AgentState, Lease, LeaseResult, TaskDetail, TaskStatus};
