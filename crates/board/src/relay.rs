@@ -380,6 +380,7 @@ impl Upstream {
 
     /// Asks for the server's health on two connections at once, opening or keeping them, and
     /// prunes stale interactive `resource_ledger` entries left by crashed sessions.
+    #[allow(clippy::disallowed_methods)] // relay warm-up wall-clock boundary
     async fn warm(&self) {
         if let Some(db) = self.db.clone() {
             let now = Utc::now();
@@ -546,6 +547,7 @@ fn apply_ledger_action(
 
 /// Forwards one hook request: the route and query, the caller's agent and the JSON body,
 /// with the device token; nothing else the caller sent.
+#[allow(clippy::disallowed_methods)] // HTTP relay request wall-clock boundary
 async fn relay(State(up): State<Arc<Upstream>>, req: Request) -> Response {
     let (parts, body) = req.into_parts();
     let agent = parts

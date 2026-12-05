@@ -49,6 +49,7 @@ const LOGIN_FAILURE_WINDOW_SECS: i64 = 600;
 /// Injectable clock for deterministic expiry and rate-limit tests.
 pub type Clock = Arc<dyn Fn() -> Timestamp + Send + Sync>;
 
+#[allow(clippy::disallowed_methods)] // default wall-clock implementation for OAuth
 pub fn system_clock() -> Clock {
     Arc::new(Utc::now)
 }

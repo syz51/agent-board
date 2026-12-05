@@ -1,0 +1,9 @@
+# board-server must read time only through its injectable Clock trait
+# (crates/board-server/src/clock.rs) and never spawn host subprocesses.
+disallowed-methods = [
+    { path = "chrono::Utc::now", reason = "use the server's injectable Clock trait so expiry and staleness are testable" },
+    { path = "chrono::Local::now", reason = "use the server's injectable Clock trait so expiry and staleness are testable" },
+    { path = "std::time::SystemTime::now", reason = "use the server's injectable Clock trait so expiry and staleness are testable" },
+    { path = "std::process::Command::new", reason = "board-server never spawns subprocesses" },
+    { path = "tokio::process::Command::new", reason = "board-server never spawns subprocesses", allow-invalid = true },
+]

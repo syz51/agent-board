@@ -1,5 +1,7 @@
 //! The device daemon's start and wake decisions, with a fake `t3`.
 
+#![allow(clippy::disallowed_methods)]
+
 mod common;
 
 use std::collections::BTreeMap;

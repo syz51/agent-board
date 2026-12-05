@@ -3,6 +3,8 @@
 //! The `board` binary is a thin wrapper around [`cli::run`]; the modules are a library so
 //! integration tests can drive the daemon with a fake `t3`.
 
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 pub mod acp_runner;
 pub mod brief;
 pub mod cli;

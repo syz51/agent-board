@@ -2,6 +2,8 @@
 //! with the caller's agent and the daemon's token, and call the server directly when the
 //! relay is gone, of another build, or on an earlier login.
 
+#![allow(clippy::disallowed_methods)]
+
 mod common;
 
 use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
