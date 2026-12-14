@@ -6,8 +6,8 @@ import { DevState } from "../../dev/state.ts";
 import { renderRoute } from "../../test/render.tsx";
 import { api } from "../api/client.ts";
 import { queries } from "../live/query.ts";
-import type { OpenSource, SourceHandlers } from "../live/stream.ts";
-import { mergeRunEvents, RunDetailScreen } from "./runs.tsx";
+import type { SourceHandlers } from "../live/stream.ts";
+import { mergeRunEvents } from "./runs.tsx";
 
 const now = Date.parse("2026-11-06T12:00:00Z");
 const state = new DevState(() => now);
@@ -65,10 +65,6 @@ describe("RunDetailScreen", () => {
   test("streams live SSE run events and supports steering and cancelling active runs", async () => {
     const user = userEvent.setup();
     let sseHandlers: SourceHandlers | null = null;
-    const openSource: OpenSource = (_url, handlers) => {
-      sseHandlers = handlers;
-      return { close: () => {} };
-    };
 
     vi.spyOn(api, "steerRun").mockResolvedValue({
       wake_id: 42,
@@ -136,8 +132,6 @@ describe("RunDetailScreen", () => {
         expect(screen.getByText(/Cancel requested for run-01a2b3c4/)).toBeTruthy(),
       );
       expect(api.cancelRun).toHaveBeenCalledWith("run-01a2b3c4", "superseded");
-      void openSource;
-      void RunDetailScreen;
     } finally {
       globalThis.EventSource = origES;
     }
