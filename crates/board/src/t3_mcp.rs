@@ -2440,11 +2440,12 @@ mod tests {
     use std::collections::{BTreeMap, VecDeque};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use axum::Router;
+    use axum::body::{Body, to_bytes};
     use axum::extract::State;
     use axum::http::{HeaderMap, StatusCode};
     use axum::response::{IntoResponse, Response};
     use axum::routing::post;
+    use axum::{Json, Router};
     use board_proto::{DeviceRpcCall, Runtime};
     use tokio::net::TcpListener;
 
@@ -2626,10 +2627,12 @@ exit 1
         }
     }
 
+    const MAX_MOCK_MCP_BODY_BYTES: usize = 256 * 1024;
+
     async fn mock_mcp_post(
         State(state): State<MockMcpState>,
         headers: HeaderMap,
-        body: String,
+        body: Body,
     ) -> Response {
         let auth = headers
             .get("authorization")
@@ -2640,7 +2643,19 @@ exit 1
             .get("mcp-session-id")
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
-        let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        let parsed: Value = match to_bytes(body, MAX_MOCK_MCP_BODY_BYTES).await {
+            Ok(bytes) => Json::<Value>::from_bytes(&bytes)
+                .map(|Json(v)| v)
+                .unwrap_or(Value::Null),
+            Err(_) => {
+                return (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    [("content-type", "application/json")],
+                    r#"{"error":"request body too large"}"#,
+                )
+                    .into_response();
+            }
+        };
         let method = parsed["method"].as_str().unwrap_or("");
         let id = parsed.get("id").cloned().unwrap_or(Value::Null);
 
