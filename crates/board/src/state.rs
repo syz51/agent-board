@@ -74,11 +74,6 @@ pub struct AgentLocal {
     /// Cleared at turn boundaries ([`AgentLocal::end_turn_hold`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_halt: Option<String>,
-    /// Antigravity `PreInvocation` `initialNumSteps` for the active turn: constant across
-    /// every model invocation within one turn and larger on the next user turn, so mid-turn
-    /// `PreInvocation` hooks do not reset `turn_seen_at` / `hold_told`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub turn_initial_steps: Option<u64>,
     /// Active primary Antigravity `conversationId` recorded at `SessionStart`, used to
     /// distinguish mid-turn `invoke_subagent` conversations sharing the parent's `T3CODE_THREAD_ID`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -119,14 +114,13 @@ const PENDING_CONTEXT_MAX: usize = 20;
 
 impl AgentLocal {
     /// Forgets what the current turn knew of the hold: its prompt's time, whether the
-    /// prompt showed the hold, and any pending Antigravity halt or turn step marker.
-    /// For a new prompt, a new session, and the end of a turn.
+    /// prompt showed the hold, and any pending Antigravity halt. For a new prompt, a new
+    /// session, and the end of a turn.
     pub fn end_turn_hold(&mut self) {
         self.turn_seen_at = None;
         self.turn_active_at = None;
         self.hold_told = false;
         self.pending_halt = None;
-        self.turn_initial_steps = None;
     }
 
     /// Queues mid-turn context for delivery on the next `UserPromptSubmit` / `PreInvocation`
@@ -1016,12 +1010,16 @@ mod tests {
         local.turn_seen_at = Some("2030-01-01T10:00:00Z".parse().unwrap());
         local.hold_told = true;
         local.pending_halt = Some("paused".into());
-        local.turn_initial_steps = Some(7);
         local.end_turn_hold();
         assert_eq!(local.turn_seen_at, None);
         assert!(!local.hold_told);
         assert_eq!(local.pending_halt, None);
-        assert_eq!(local.turn_initial_steps, None);
+
+        // Legacy state files that persisted `turn_initial_steps` deserialize cleanly.
+        let legacy: AgentLocal =
+            serde_json::from_str(r#"{"seq":42,"offline_notified":false,"turn_initial_steps":49}"#)
+                .unwrap();
+        assert_eq!(legacy.seq, Some(42));
     }
 
     #[test]
