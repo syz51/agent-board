@@ -5627,7 +5627,8 @@ fn antigravity_post_tool_use_halt_is_proto_valid_and_stops_on_pre_tool_use_and_p
         "{deny}"
     );
 
-    // The next mid-turn PreInvocation terminates the turn with an errorMessage.
+    // The next mid-turn PreInvocation terminates the turn with an errorMessage even though
+    // Antigravity increases initialNumSteps on every model invocation within the same turn.
     let states_before = e.stub.requests_to(&agy_state_path()).len();
     let (reply, _) = e.hook(
         "user-prompt-submit",
@@ -5635,7 +5636,7 @@ fn antigravity_post_tool_use_halt_is_proto_valid_and_stops_on_pre_tool_use_and_p
         agy_base(
             &e,
             "PreInvocation",
-            json!({"initialNumSteps": 2, "invocationNum": 1, "lastUserInput": "continue"}),
+            json!({"initialNumSteps": 7, "invocationNum": 1, "lastUserInput": "continue"}),
         ),
     );
     let halt = reply.expect("PreInvocation halt");
@@ -5705,7 +5706,8 @@ fn antigravity_mid_turn_pre_invocation_halts_newly_paused_board() {
     );
 
     // Board pauses before the next 60s PostToolUse heartbeat: mid-turn PreInvocation catches
-    // it directly and terminates the turn without overwriting turn_seen_at.
+    // it directly and terminates the turn without overwriting turn_seen_at, even though
+    // initialNumSteps grew after the first model call's tool executions.
     serve_hold_at(&e, "2030-01-01T10:00:20Z", Some("2030-01-01T10:00:10Z"));
     let (reply, _) = e.hook(
         "user-prompt-submit",
@@ -5713,7 +5715,7 @@ fn antigravity_mid_turn_pre_invocation_halts_newly_paused_board() {
         agy_base(
             &e,
             "PreInvocation",
-            json!({"initialNumSteps": 3, "invocationNum": 1, "lastUserInput": "work"}),
+            json!({"initialNumSteps": 8, "invocationNum": 1, "lastUserInput": "work"}),
         ),
     );
     let halt = reply.expect("mid-turn PreInvocation halt");
@@ -5728,6 +5730,67 @@ fn antigravity_mid_turn_pre_invocation_halts_newly_paused_board() {
     assert_eq!(
         e.stub.requests_to(&agy_state_path()).last().unwrap().body["state"],
         "idle"
+    );
+}
+
+#[test]
+fn antigravity_mid_turn_claim_on_already_paused_board_does_not_halt_notification_turn() {
+    let e = env();
+    e.stub.on(
+        &agy_state_path(),
+        agent_fixture(AGY_AGENT, DEVICE, AgentState::Running),
+    );
+
+    let pr_merged = "Pull request #22 (https://example.com/pull/22) was merged into main by \
+                     owner as abc1234, so T3 Code stopped watching it.";
+
+    // Invocation 0 starts on a T3 PR merge notification while the agent owns no doing task on
+    // the paused board, so held_by is empty and the turn is allowed to proceed.
+    serve_hold_at(&e, "2030-01-01T10:00:00Z", None);
+    let (reply, _) = e.hook(
+        "user-prompt-submit",
+        "antigravity",
+        agy_base(
+            &e,
+            "PreInvocation",
+            json!({"initialNumSteps": 290, "lastUserInput": pr_merged}),
+        ),
+    );
+    assert_eq!(reply, Some(json!({})), "initial notification turn proceeds");
+
+    // Mid-turn, the agent claims a task on `factory`, which was ALREADY paused before this
+    // turn started. Antigravity fires the next PreInvocation with invocationNum > 0, a larger
+    // initialNumSteps, and the same lastUserInput notification prompt. Because this is
+    // mid-turn and held_since < turn_seen_at, the hook must NOT treat it as a fresh
+    // notification turn or halt it.
+    serve_hold_at(&e, "2030-01-01T10:00:30Z", Some("2029-12-01T00:00:00Z"));
+    let (reply, _) = e.hook(
+        "user-prompt-submit",
+        "antigravity",
+        agy_base(
+            &e,
+            "PreInvocation",
+            json!({
+                "initialNumSteps": 328,
+                "invocationNum": 4,
+                "lastUserInput": pr_merged,
+            }),
+        ),
+    );
+    assert!(
+        reply
+            .as_ref()
+            .and_then(|v| v.get("terminationBehavior"))
+            .is_none(),
+        "mid-turn PreInvocation after claiming on already-paused board must not halt: {reply:?}"
+    );
+    assert!(
+        !e.home.join("state/halted-notifications.jsonl").exists(),
+        "mid-turn invocation must not log a halted notification"
+    );
+    assert_eq!(
+        e.stub.requests_to(&agy_state_path()).last().unwrap().body["state"],
+        "running"
     );
 }
 
@@ -5803,7 +5866,7 @@ fn antigravity_post_tool_use_queues_context_and_flushes_once_on_pre_invocation()
         agy_base(
             &e,
             "PreInvocation",
-            json!({"initialNumSteps": 4, "invocationNum": 1, "lastUserInput": "edit"}),
+            json!({"initialNumSteps": 7, "invocationNum": 1, "lastUserInput": "edit"}),
         ),
     );
     let msg = agy_system_message(&reply);
@@ -5827,7 +5890,7 @@ fn antigravity_post_tool_use_queues_context_and_flushes_once_on_pre_invocation()
         agy_base(
             &e,
             "PreInvocation",
-            json!({"initialNumSteps": 4, "invocationNum": 2, "lastUserInput": "edit"}),
+            json!({"initialNumSteps": 11, "invocationNum": 2, "lastUserInput": "edit"}),
         ),
     );
     assert_eq!(reply, Some(json!({})), "no duplicate delivery: {}", e.ran());
@@ -5862,7 +5925,7 @@ fn antigravity_post_tool_use_queues_context_and_flushes_once_on_pre_invocation()
         agy_base(
             &e,
             "PreInvocation",
-            json!({"initialNumSteps": 4, "invocationNum": 3, "lastUserInput": "edit"}),
+            json!({"initialNumSteps": 15, "invocationNum": 3, "lastUserInput": "edit"}),
         ),
     );
     let combined = agy_system_message(&reply);
@@ -6035,7 +6098,7 @@ fn antigravity_held_pr_update_halts_and_offline_pre_invocation_flushes_pending_s
         agy_base(
             &e,
             "PreInvocation",
-            json!({"initialNumSteps": 2, "invocationNum": 1, "lastUserInput": "continue"}),
+            json!({"initialNumSteps": 6, "invocationNum": 1, "lastUserInput": "continue"}),
         ),
     );
     assert_eq!(reply, Some(json!({})), "queued context drained once");
@@ -6050,20 +6113,17 @@ fn antigravity_held_pr_update_halts_and_offline_pre_invocation_flushes_pending_s
         "pending_halt".into(),
         json!("board: factory paused, so this turn stopped."),
     );
-    local
-        .as_object_mut()
-        .unwrap()
-        .insert("turn_initial_steps".into(), json!(2));
     std::fs::write(&agent_path, local.to_string()).unwrap();
 
-    // Before Stop, offline mid-turn PreInvocation still enforces pending_halt.
+    // Before Stop, offline mid-turn PreInvocation still enforces pending_halt even as
+    // initialNumSteps grows across model calls.
     let (reply, _) = e.hook(
         "user-prompt-submit",
         "antigravity",
         agy_base(
             &e,
             "PreInvocation",
-            json!({"initialNumSteps": 2, "invocationNum": 2, "lastUserInput": "continue"}),
+            json!({"initialNumSteps": 10, "invocationNum": 2, "lastUserInput": "continue"}),
         ),
     );
     assert_eq!(
@@ -6359,7 +6419,7 @@ fn antigravity_pre_invocation_never_ping_pongs_full_snapshot_or_emits_bare_count
         agy_base(
             &e,
             "PreInvocation",
-            json!({"initialNumSteps": 2, "invocationNum": 1, "lastUserInput": "keep going"}),
+            json!({"initialNumSteps": 6, "invocationNum": 1, "lastUserInput": "keep going"}),
         ),
     );
     let msg = agy_system_message(&reply);
@@ -6375,7 +6435,7 @@ fn antigravity_pre_invocation_never_ping_pongs_full_snapshot_or_emits_bare_count
         agy_base(
             &e,
             "PreInvocation",
-            json!({"initialNumSteps": 2, "invocationNum": 2, "lastUserInput": "keep going"}),
+            json!({"initialNumSteps": 10, "invocationNum": 2, "lastUserInput": "keep going"}),
         ),
     );
     assert_eq!(reply, Some(json!({})));
@@ -6401,7 +6461,7 @@ fn antigravity_pre_invocation_never_ping_pongs_full_snapshot_or_emits_bare_count
         agy_base(
             &e,
             "PreInvocation",
-            json!({"initialNumSteps": 2, "invocationNum": 3, "lastUserInput": "keep going"}),
+            json!({"initialNumSteps": 14, "invocationNum": 3, "lastUserInput": "keep going"}),
         ),
     );
     assert_eq!(
@@ -7608,7 +7668,7 @@ fn antigravity_long_turn_mid_turn_activity_and_pre_tool_use_catch_fast_subagent_
         json!({
             "conversationId": "conv-long-parent",
             "workingDirectory": e.repo,
-            "initialNumSteps": 2,
+            "initialNumSteps": 42,
             "invocationNum": 9,
             "hookEventName": "PreInvocation",
         }),

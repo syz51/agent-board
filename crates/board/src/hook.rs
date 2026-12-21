@@ -1214,18 +1214,12 @@ async fn handle(
             if hook.primary_takeover {
                 hook.local.pending_context.clear();
             }
-            if hook.runtime == Runtime::Antigravity {
-                hook.local.turn_initial_steps = input["initialNumSteps"].as_u64().or_else(|| {
-                    (input["hookEventName"] == "PreInvocation"
-                        || input.get("invocationNum").is_some())
-                    .then_some(0)
-                });
-                if let Some(sess) = session
-                    && (hook.local.antigravity_session_id.is_none()
-                        || transcript_kind == AntigravityTranscriptKind::Primary)
-                {
-                    hook.local.antigravity_session_id = Some(sess.to_owned());
-                }
+            if hook.runtime == Runtime::Antigravity
+                && let Some(sess) = session
+                && (hook.local.antigravity_session_id.is_none()
+                    || transcript_kind == AntigravityTranscriptKind::Primary)
+            {
+                hook.local.antigravity_session_id = Some(sess.to_owned());
             }
         }
         HookEvent::UserPromptSubmit => {
@@ -3371,6 +3365,9 @@ impl Hook<'_> {
                 self.local.pending_halt = None;
                 return Ok(Reply::Halt(reason));
             }
+            if self.local.turn_seen_at.is_none() && snap.held_by.is_empty() {
+                self.local.turn_seen_at = Some(snap.at);
+            }
             self.set_state(AgentState::Running, None).await?;
             let mut text = self.keep(snap)?;
             if self.runtime == Runtime::Antigravity && is_counts_only_delta(&text) {
@@ -4350,25 +4347,24 @@ const TRANSCRIPT_MAX_BYTES: u64 = 16 * 1024 * 1024;
 /// Whether a `UserPromptSubmit` hook on Antigravity (`PreInvocation`) is a mid-turn model
 /// invocation rather than the start of a new user turn.
 ///
-/// Antigravity fires `PreInvocation` before every model call within a turn: `initialNumSteps`
-/// stays constant across all invocations of one turn and grows on the next user turn, while
-/// `invocationNum` increases on later invocations.
+/// Antigravity fires `PreInvocation` before every model call within a turn:
+/// - `invocationNum` is `0` (omitted in proto3 JSON) at the start of a turn, then `1`, `2`,
+///   ... before each follow-up model call after tool results return.
+/// - `initialNumSteps` is the trajectory step count at the start of *each* model call, so it
+///   grows across invocations of the same turn as well as across turns and cannot distinguish
+///   mid-turn calls from new turns.
 fn is_antigravity_mid_turn(runtime: Runtime, input: &Value, local: &AgentLocal) -> bool {
     if runtime != Runtime::Antigravity {
         return false;
     }
-    if let Some(prev) = local.turn_initial_steps {
-        if let Some(steps) = input["initialNumSteps"].as_u64() {
-            return steps == prev;
-        }
-        // Proto3 omits `initialNumSteps: 0`; when the turn began at 0 and `initialNumSteps`
-        // is still absent, a subsequent invocation belongs to the same turn.
-        if prev == 0 && input["invocationNum"].as_u64().is_some_and(|n| n > 0) {
-            return true;
-        }
+    if let Some(n) = input["invocationNum"].as_u64() {
+        return n > 0;
     }
-    if local.turn_seen_at.is_some() && input["invocationNum"].as_u64().is_some_and(|n| n > 0) {
-        return true;
+    // Proto3 omits `invocationNum: 0` on the first model call of a turn: when step or
+    // PreInvocation metadata is present without a non-zero `invocationNum`, this is a new
+    // turn even if `Stop` was missed and `pending_halt` remained.
+    if input["initialNumSteps"].as_u64().is_some() || input["hookEventName"] == "PreInvocation" {
+        return false;
     }
     local.pending_halt.is_some()
 }
@@ -4943,52 +4939,57 @@ mod tests {
             &local
         ));
         assert!(!is_antigravity_mid_turn(
+            Runtime::Antigravity,
+            &json!({"initialNumSteps": 2, "invocationNum": 0}),
+            &local
+        ));
+        assert!(!is_antigravity_mid_turn(
             Runtime::Claude,
             &json!({"initialNumSteps": 2, "invocationNum": 2}),
             &AgentLocal {
-                turn_initial_steps: Some(2),
                 pending_halt: Some("paused".into()),
                 ..AgentLocal::default()
             }
         ));
 
-        local.turn_initial_steps = Some(2);
+        // Follow-up model calls within a turn have invocationNum > 0 while initialNumSteps
+        // increases on every call as steps are appended to the trajectory.
         assert!(is_antigravity_mid_turn(
             Runtime::Antigravity,
-            &json!({"initialNumSteps": 2, "invocationNum": 1}),
+            &json!({"initialNumSteps": 7, "invocationNum": 1}),
             &local
         ));
-        // Next user turn increases initialNumSteps, even if Stop was missed and pending_halt stayed.
+        assert!(is_antigravity_mid_turn(
+            Runtime::Antigravity,
+            &json!({"invocationNum": 1}),
+            &local
+        ));
+
+        // Next user turn omits invocationNum (proto3 default 0), clearing stale pending_halt
+        // even if Stop was missed.
         local.pending_halt = Some("paused".into());
         assert!(!is_antigravity_mid_turn(
             Runtime::Antigravity,
             &json!({"initialNumSteps": 9}),
             &local
         ));
-
-        // Proto3 omits initialNumSteps=0 on the first turn.
-        let mut zero_turn = AgentLocal {
-            turn_initial_steps: Some(0),
-            ..AgentLocal::default()
-        };
-        assert!(is_antigravity_mid_turn(
-            Runtime::Antigravity,
-            &json!({"invocationNum": 1}),
-            &zero_turn
-        ));
         assert!(!is_antigravity_mid_turn(
             Runtime::Antigravity,
-            &json!({"initialNumSteps": 5}),
-            &zero_turn
+            &json!({"hookEventName": "PreInvocation"}),
+            &local
+        ));
+        // Mid-turn invocationNum > 0 still preserves pending_halt even as initialNumSteps grows.
+        assert!(is_antigravity_mid_turn(
+            Runtime::Antigravity,
+            &json!({"initialNumSteps": 12, "invocationNum": 2}),
+            &local
         ));
 
-        // Minimal payloads without step metadata fall back to pending_halt.
-        zero_turn.turn_initial_steps = None;
-        zero_turn.pending_halt = Some("paused".into());
+        // Minimal payloads without step/event metadata fall back to pending_halt.
         assert!(is_antigravity_mid_turn(
             Runtime::Antigravity,
             &json!({}),
-            &zero_turn
+            &local
         ));
     }
 
