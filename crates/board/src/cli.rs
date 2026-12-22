@@ -289,10 +289,23 @@ pub enum Command {
     /// the current doing task before claiming another, and claim one at a time (never batch
     /// or chain claims). Also resumes your own or nobody's task in review or blocked,
     /// clearing a blocked_reason you set, unless an open ask or another's holds it. Pending
-    /// proposals (the snapshot's "proposals to review") are not work and cannot be claimed:
-    /// a reviewer (not the proposer) writes a `verdict:` decision note and sets `--auto true`
-    /// (`board update <id> --auto true`) first.
-    Claim { id: TaskId },
+    /// proposals (the snapshot's "proposals to review") are not work and cannot be claimed
+    /// directly: a reviewer (not the proposer) can accept and claim a single-judge proposal in
+    /// one call with `--accept --verdict "<reason>"` (records one accept; proposals needing
+    /// two judges must not use it), or write a `verdict:` decision note and set `--auto true`
+    /// (`board update <id> --auto true`) first. If the user explicitly approved a proposal in
+    /// chat, run `board approved accept <id> --said "<their words>" --claim`.
+    Claim {
+        id: TaskId,
+        /// Accept a pending proposal and claim it in one transaction (non-proposers only;
+        /// requires --verdict; records one accept, so proposals needing two judges must not
+        /// use it).
+        #[arg(long, requires = "verdict")]
+        accept: bool,
+        /// Verdict reasoning for --accept (stored as a `verdict: accept` decision note).
+        #[arg(long, requires = "accept")]
+        verdict: Option<String>,
+    },
     /// Release a task you own back to open. First add a note that says which steps are
     /// done, and file what is not in the task (follow-up tasks, proposals).
     Release { id: TaskId },
@@ -2094,7 +2107,11 @@ async fn dispatch(cli: Cli) -> Result<()> {
             };
             ops::task_add(&ctx()?, new).await?
         }
-        Command::Claim { id } => ops::task_action(&ctx()?, &id, "claim").await?,
+        Command::Claim {
+            id,
+            accept,
+            verdict,
+        } => ops::task_claim(&ctx()?, &id, accept, verdict).await?,
         Command::Release { id } => ops::task_action(&ctx()?, &id, "release").await?,
         Command::Take { id } => ops::task_action(&ctx()?, &id, "take").await?,
         Command::Update(a) => {
@@ -2691,8 +2708,12 @@ mod tests {
         assert!(help.contains("Pending proposals"), "{help}");
         assert!(help.contains("proposals to review"), "{help}");
         assert!(help.contains("cannot be claimed"), "{help}");
+        assert!(help.contains("--accept"), "{help}");
+        assert!(help.contains("--verdict"), "{help}");
+        assert!(help.contains("two judges"), "{help}");
         assert!(help.contains("verdict:"), "{help}");
         assert!(help.contains("board update <id> --auto true"), "{help}");
+        assert!(help.contains("board approved accept"), "{help}");
     }
 
     #[test]

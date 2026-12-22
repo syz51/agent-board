@@ -90,6 +90,13 @@ pub fn enum_str<T: serde::Serialize>(value: &T) -> String {
         .unwrap_or_default()
 }
 
+/// Whether `task` is an active (non-closed) unaccepted proposal, derived from its own fields
+/// so servers that predate `proposal` still show the label.
+fn is_unaccepted_proposal(task: &Task) -> bool {
+    !task.status.is_closed()
+        && board_proto::is_unaccepted_proposal(task.auto, &task.body, task.feedback.is_some())
+}
+
 pub fn task_line(task: &Task) -> String {
     task_line_as(task, |id| task.owner_handle.as_deref().unwrap_or(id))
 }
@@ -131,8 +138,8 @@ fn task_line_as<'a>(task: &'a Task, who: impl Fn(&'a str) -> &'a str) -> String 
     }
     // From the task's fields, not `proposal`: servers that predate it send none and call a
     // pending proposal ready.
-    if task.is_pending_proposal() {
-        line.push_str(" proposal");
+    if is_unaccepted_proposal(task) {
+        line.push_str(" [unaccepted proposal — accept before claiming]");
     } else if task.ready {
         line.push_str(" ready");
     }
@@ -330,6 +337,16 @@ fn detail_parts(detail: &TaskDetail, show: Notes) -> (String, Vec<Value>, usize,
     );
     if let Some(parent) = &task.parent {
         let _ = write!(out, " · parent {parent}");
+    }
+    if is_unaccepted_proposal(task) {
+        let _ = write!(
+            out,
+            "\n[unaccepted proposal — not ready work: a non-proposer may accept and claim with \
+             `board claim {id} --accept --verdict \"<reason>\"` (MCP: task_claim {id} accept=true \
+             verdict=\"<reason>\") for single-judge proposals; if the user explicitly approved it \
+             in chat, run `board approved accept {id} --said \"<their words>\" --claim`]",
+            id = task.id
+        );
     }
     if let Some(fb) = &task.feedback {
         // `about` is a validated slug; the signature is agent-written, so quoted.
@@ -2842,5 +2859,85 @@ mod tests {
         let batch = task_details(&[("factory-77".parse().unwrap(), Ok(detail))]);
         assert!(!batch.contains(key_tail));
         assert!(batch.contains("1 oversized note clipped: task_show factory-77 --detailed"));
+    }
+
+    #[test]
+    fn unaccepted_proposals_render_prominent_label_and_banner_in_list_and_show() {
+        let at = "2026-12-22T10:00:00Z";
+        let make_detail = |status: &str, auto: bool, body: &str| -> TaskDetail {
+            serde_json::from_value(json!({
+                "task": {
+                    "id": "factory-91", "board": "factory", "parent": null,
+                    "title": "Cache build artifacts", "body": body, "acceptance": "",
+                    "status": status, "priority": "p2", "blocked_reason": null,
+                    "owner": null, "owner_stale": false, "blockers": [],
+                    "ready": status == "open" && auto, "not_before": null, "auto": auto,
+                    "created_by": "t3:proposer", "version": 1, "summary": null,
+                    "created_at": at, "updated_at": at,
+                },
+                "notes": [],
+                "evidence": [],
+                "blocks": [],
+                "children": [],
+                "history": [],
+                "handles": {},
+            }))
+            .unwrap()
+        };
+
+        // Open unaccepted proposal shows banner in list, show, and multi-task show.
+        let pending = make_detail("open", false, "Proposal: cache artifacts.");
+        let list = task_list(std::slice::from_ref(&pending.task));
+        assert!(
+            list.contains("[unaccepted proposal — accept before claiming]"),
+            "{list}"
+        );
+        let shown = task_detail(&pending, false);
+        assert!(
+            shown.contains("[unaccepted proposal — accept before claiming]"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("board claim factory-91 --accept --verdict"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("task_claim factory-91 accept=true"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("board approved accept factory-91 --said"),
+            "{shown}"
+        );
+        let batch = task_details(&[("factory-91".parse().unwrap(), Ok(pending))]);
+        assert!(
+            batch.contains("[unaccepted proposal — not ready work:"),
+            "{batch}"
+        );
+
+        // Blocked unaccepted proposal also shows the banner.
+        let blocked = make_detail("blocked", false, "Proposal: parked proposal.");
+        assert!(task_detail(&blocked, false).contains("[unaccepted proposal — not ready work:"));
+
+        // Accepted proposal, ordinary task, and dropped proposal do NOT show the banner.
+        for (label, detail) in [
+            ("accepted", make_detail("open", true, "Proposal: accepted.")),
+            ("ordinary", make_detail("open", false, "Normal task body.")),
+            (
+                "dropped",
+                make_detail("dropped", false, "Proposal: dropped."),
+            ),
+        ] {
+            let line = task_line(&detail.task);
+            let shown = task_detail(&detail, false);
+            assert!(
+                !line.contains("unaccepted proposal"),
+                "{label} line must not carry unaccepted proposal banner: {line}"
+            );
+            assert!(
+                !shown.contains("unaccepted proposal"),
+                "{label} detail must not carry unaccepted proposal banner: {shown}"
+            );
+        }
     }
 }

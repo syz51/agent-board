@@ -375,7 +375,7 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "task_claim",
         description: ToolDescription::Static(
-            "Claim a task: it moves to doing with you as owner; the result counts its notes, all to read. Hold no more than your doing limit (the snapshot's you: line shows it, usually 1): finish or park (review, blocked) the current task first, and claim one at a time, never in a parallel batch. Also resumes your own or nobody's task in review or blocked, clearing a blocked_reason you set, unless an open ask or another's holds it. Refused when another live agent owns it. Pending proposals (snapshot \"proposals to review\") are not work and cannot be claimed: a reviewer (not the proposer) writes a verdict: note and sets auto=true (task_update). take=true takes a task whose owner is stale, ended (if you created it), or idle/ended (if you delegated it). To release, set status open with task_update.",
+            "Claim a task into doing owned by you (result counts notes to read). Hold no more than your doing limit (snapshot you: line, usually 1): finish or park (review, blocked) current work first, and claim one at a time, never in a parallel batch. Resumes your own or unowned review/blocked task, clearing a blocked_reason you set, unless an open ask or another's holds it. Refused if another live agent owns it. Pending proposals (snapshot \"proposals to review\") cannot be claimed directly: a non-proposer may pass accept=true with verdict (one accept only; never for two-judge proposals), or write a verdict: note + task_update auto=true. take=true takes from a stale owner, ended owner (if you created it), or idle/ended owner (if you delegated it). Release via task_update status=open.",
         ),
         params: || {
             vec![
@@ -384,6 +384,24 @@ const TOOLS: &[ToolSpec] = &[
                     "take",
                     b(
                         "Take it from a stale owner, an ended owner whose task you created, or an idle/ended owner you delegated.",
+                    ),
+                    false,
+                ),
+                (
+                    "accept",
+                    b(
+                        "Non-proposer only: accept a pending proposal and claim in one call (needs verdict; one accept only, not for two-judge proposals).",
+                    ),
+                    false,
+                ),
+                (
+                    "verdict",
+                    s(
+                        &format!(
+                            "Accept reason for accept=true (stored as a verdict: accept decision note; max {} chars).",
+                            limits().note_chars
+                        ),
+                        limits().note_chars,
                     ),
                     false,
                 ),
@@ -1196,8 +1214,19 @@ impl BoardMcp {
             }
             "task_claim" => {
                 let a: ClaimArgs = parse(name, args)?;
-                let action = if a.take { "take" } else { "claim" };
-                ops::task_action(&ctx, &a.id, action).await?
+                if a.take && (a.accept || a.verdict.is_some()) {
+                    anyhow::bail!(
+                        "take=true cannot be combined with accept=true or verdict; accept a \
+                         pending proposal with task_claim id={} accept=true verdict=\"<reason>\" \
+                         without take",
+                        a.id
+                    );
+                }
+                if a.take {
+                    ops::task_action(&ctx, &a.id, "take").await?
+                } else {
+                    ops::task_claim(&ctx, &a.id, a.accept, a.verdict).await?
+                }
             }
             "task_update" => {
                 let a: UpdateArgs = parse(name, args)?;
@@ -1525,6 +1554,9 @@ struct ClaimArgs {
     id: TaskId,
     #[serde(default)]
     take: bool,
+    #[serde(default)]
+    accept: bool,
+    verdict: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1776,18 +1808,18 @@ mod tests {
         let claim = tools.iter().find(|t| t.name == "task_claim").unwrap();
         let claim = claim.description.as_deref().unwrap();
         for fact in [
-            "Hold no more than your doing limit (the snapshot's you: line shows it, usually 1)",
-            "finish or park (review, blocked) the current task first",
+            "Hold no more than your doing limit (snapshot you: line, usually 1)",
+            "finish or park (review, blocked) current work first",
             "claim one at a time, never in a parallel batch",
-            "Also resumes your own or nobody's task in review or blocked, clearing a \
-             blocked_reason you set, unless an open ask or another's holds it",
-            "Refused when another live agent owns it",
-            "Pending proposals (snapshot \"proposals to review\") are not work and cannot be \
-             claimed: a reviewer (not the proposer) writes a verdict: note and sets auto=true \
-             (task_update)",
-            "take=true takes a task whose owner is stale, ended (if you created it), or \
-             idle/ended (if you delegated it)",
-            "To release, set status open with task_update",
+            "Resumes your own or unowned review/blocked task, clearing a blocked_reason you set, \
+             unless an open ask or another's holds it",
+            "Refused if another live agent owns it",
+            "Pending proposals (snapshot \"proposals to review\") cannot be claimed directly: a \
+             non-proposer may pass accept=true with verdict (one accept only; never for two-judge \
+             proposals), or write a verdict: note + task_update auto=true",
+            "take=true takes from a stale owner, ended owner (if you created it), or idle/ended \
+             owner (if you delegated it)",
+            "Release via task_update status=open",
         ] {
             assert!(claim.contains(fact), "{fact}");
         }
@@ -1823,7 +1855,7 @@ mod tests {
         let instructions = INSTRUCTIONS.chars().count();
         assert!(instructions < 1_580, "instructions: {instructions}");
         let schemas = serde_json::to_string(&tools).unwrap().chars().count();
-        assert!(schemas < 19_200, "tool list: {schemas}");
+        assert!(schemas < 19_500, "tool list: {schemas}");
         // `kind` is a parameter, which every reader shows: no text asks to repeat it.
         for tool in &tools {
             let text = tool.description.as_deref().unwrap_or_default();
@@ -2474,5 +2506,40 @@ mod tests {
                 "task_done.{param} description must state {said}: {desc}"
             );
         }
+    }
+
+    #[test]
+    fn task_claim_schema_and_args_cover_accept_and_verdict() {
+        let tools = tools();
+        let claim = tools.iter().find(|t| t.name == "task_claim").unwrap();
+        let props = &claim.input_schema["properties"];
+        assert_eq!(props["accept"]["type"], "boolean");
+        assert_eq!(props["verdict"]["type"], "string");
+        assert_eq!(props["verdict"]["maxLength"], limits().note_chars);
+
+        let accept_desc = props["accept"]["description"]
+            .as_str()
+            .unwrap()
+            .to_lowercase();
+        assert!(accept_desc.contains("non-proposer"), "{accept_desc}");
+        assert!(accept_desc.contains("verdict"), "{accept_desc}");
+        assert!(accept_desc.contains("two-judge"), "{accept_desc}");
+
+        let parsed: ClaimArgs = parse(
+            "task_claim",
+            json!({
+                "id": "factory-12",
+                "accept": true,
+                "verdict": "reproduced on main, size S",
+            }),
+        )
+        .unwrap();
+        assert_eq!(parsed.id.as_str(), "factory-12");
+        assert!(!parsed.take);
+        assert!(parsed.accept);
+        assert_eq!(
+            parsed.verdict.as_deref(),
+            Some("reproduced on main, size S")
+        );
     }
 }

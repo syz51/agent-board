@@ -9182,3 +9182,357 @@ async fn list_tasks_filters_by_comma_separated_statuses_with_accurate_pagination
         );
     }
 }
+
+#[tokio::test]
+async fn claim_with_accept_atomically_accepts_for_non_proposer_and_refuses_proposer() {
+    let t = T::new();
+    let c = "t3:ccc";
+    t.register(A, None, None).await;
+    t.register(B, None, None).await;
+    t.register(c, None, None).await;
+    t.board("factory", &[]).await;
+
+    let prop = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Proposal: highlight unaccepted proposals",
+                "body": "Proposal: show a clear banner on unaccepted proposals."
+            }),
+        )
+        .await;
+
+    // Ordinary claim (without accept) refuses and names --accept / accept=true and approved accept.
+    let (s, v) = t.claim(B, &prop).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{v}"
+    );
+    let next = v["next"].as_str().unwrap();
+    assert!(
+        next.contains(&format!("board claim {prop} --accept --verdict")),
+        "{v}"
+    );
+    assert!(
+        next.contains(&format!("task_claim {prop} accept=true")),
+        "{v}"
+    );
+    assert!(
+        next.contains(&format!("board approved accept {prop}")),
+        "{v}"
+    );
+
+    // Passing verdict without accept=true is refused with 400 invalid.
+    let (s, v) = t
+        .call(
+            "POST",
+            &format!("/v1/tasks/{prop}/claim"),
+            Some(B),
+            Some(json!({ "agent": B, "verdict": "looks good" })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid")),
+        "{v}"
+    );
+
+    // Proposer self-accept via accept=true is refused with 403 forbidden (even with valid verdict)
+    // and leaves auto=false with zero notes.
+    for payload in [
+        json!({ "agent": A, "accept": true, "verdict": "self-accepting" }),
+        json!({ "agent": A, "accept": true }),
+    ] {
+        let (s, v) = t
+            .call(
+                "POST",
+                &format!("/v1/tasks/{prop}/claim"),
+                Some(A),
+                Some(payload),
+            )
+            .await;
+        assert_eq!(
+            (s.as_u16(), v["code"].as_str()),
+            (403, Some("forbidden")),
+            "{v}"
+        );
+        assert!(v["message"].as_str().unwrap().contains("proposer"), "{v}");
+        let hint = v["next"].as_str().unwrap();
+        assert!(
+            hint.contains(&format!("board approved accept {prop}")),
+            "{v}"
+        );
+        assert!(hint.contains("normal task"), "{v}");
+    }
+    let detail = t.ok("GET", &format!("/v1/tasks/{prop}"), None, None).await;
+    assert_eq!(detail["task"]["auto"], json!(false));
+    assert_eq!(detail["task"]["status"], json!("open"));
+    assert_eq!(detail["notes"].as_array().unwrap().len(), 0);
+
+    // Non-proposer with missing, blank, or non-accept verdict is refused with 400 invalid.
+    for payload in [
+        json!({ "agent": B, "accept": true }),
+        json!({ "agent": B, "accept": true, "verdict": "   " }),
+        json!({ "agent": B, "accept": true, "verdict": "verdict: decline — nope" }),
+    ] {
+        let (s, v) = t
+            .call(
+                "POST",
+                &format!("/v1/tasks/{prop}/claim"),
+                Some(B),
+                Some(payload),
+            )
+            .await;
+        assert_eq!(
+            (s.as_u16(), v["code"].as_str()),
+            (400, Some("invalid")),
+            "{v}"
+        );
+    }
+    let detail = t.ok("GET", &format!("/v1/tasks/{prop}"), None, None).await;
+    assert_eq!(detail["task"]["auto"], json!(false));
+    assert_eq!(detail["notes"].as_array().unwrap().len(), 0);
+
+    // Non-proposer accept=true with plain verdict text atomically writes a `verdict: accept`
+    // decision note, sets auto=true, and claims into doing.
+    let (s, claimed) = t
+        .call(
+            "POST",
+            &format!("/v1/tasks/{prop}/claim"),
+            Some(B),
+            Some(json!({
+                "agent": B,
+                "accept": true,
+                "verdict": "reproduced live on main, size S"
+            })),
+        )
+        .await;
+    assert!(s.is_success(), "{claimed}");
+    assert_eq!(
+        (
+            &claimed["status"],
+            &claimed["owner"],
+            &claimed["auto"],
+            &claimed["proposal"],
+        ),
+        (&json!("doing"), &json!(B), &json!(true), &json!(false))
+    );
+    let detail = t.ok("GET", &format!("/v1/tasks/{prop}"), None, None).await;
+    let notes = detail["notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0]["agent"], json!(B));
+    assert_eq!(notes[0]["kind"], json!("decision"));
+    assert_eq!(
+        notes[0]["text"],
+        json!("verdict: accept — reproduced live on main, size S")
+    );
+    let event_types: Vec<&str> = detail["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["type"].as_str())
+        .collect();
+    assert!(event_types.contains(&"note_added"), "{event_types:?}");
+    assert!(event_types.contains(&"task_updated"), "{event_types:?}");
+    assert!(event_types.contains(&"task_claimed"), "{event_types:?}");
+
+    // Existing `verdict: accept` prefix is preserved without doubling.
+    let prop2 = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Proposal: already prefixed verdict",
+                "body": "Proposal: test existing verdict prefix."
+            }),
+        )
+        .await;
+    let (s, claimed2) = t
+        .call(
+            "POST",
+            &format!("/v1/tasks/{prop2}/claim"),
+            Some(c),
+            Some(json!({
+                "agent": c,
+                "accept": true,
+                "verdict": "verdict: accept, size XS"
+            })),
+        )
+        .await;
+    assert!(s.is_success(), "{claimed2}");
+    let detail2 = t.ok("GET", &format!("/v1/tasks/{prop2}"), None, None).await;
+    assert_eq!(
+        detail2["notes"][0]["text"],
+        json!("verdict: accept, size XS")
+    );
+}
+
+#[tokio::test]
+async fn claim_with_accept_refuses_non_pending_tasks_and_rolls_back_on_claim_failure() {
+    let t = T::new();
+    t.register(A, None, None).await;
+    t.register(B, None, None).await;
+    t.board("factory", &[]).await;
+
+    // Ordinary (non-proposal) task refuses accept=true.
+    let ordinary = t.task(A, "factory", "Ordinary task").await;
+    let (s, v) = t
+        .call(
+            "POST",
+            &format!("/v1/tasks/{ordinary}/claim"),
+            Some(B),
+            Some(json!({ "agent": B, "accept": true, "verdict": "ok" })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{v}"
+    );
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap()
+            .contains("not a pending proposal"),
+        "{v}"
+    );
+
+    // Already-accepted proposal refuses accept=true.
+    let accepted = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Proposal: already accepted",
+                "body": "Proposal: already accepted."
+            }),
+        )
+        .await;
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{accepted}/notes"),
+        Some(B),
+        Some(json!({ "agent": B, "kind": "decision", "text": "verdict: accept" })),
+    )
+    .await;
+    let (s, v) = t.patch(B, &accepted, json!({ "auto": true })).await;
+    assert!(s.is_success(), "{v}");
+    let (s, v) = t
+        .call(
+            "POST",
+            &format!("/v1/tasks/{accepted}/claim"),
+            Some(B),
+            Some(json!({ "agent": B, "accept": true, "verdict": "accept again" })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{v}"
+    );
+    assert!(
+        v["message"].as_str().unwrap().contains("already accepted"),
+        "{v}"
+    );
+
+    // Blocked unaccepted proposal refuses accept=true until moved to open.
+    let blocked_prop = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Proposal: parked blocked",
+                "body": "Proposal: parked blocked."
+            }),
+        )
+        .await;
+    let (s, v) = t
+        .patch(
+            A,
+            &blocked_prop,
+            json!({ "status": "blocked", "blocked_reason": "waiting" }),
+        )
+        .await;
+    assert!(s.is_success(), "{v}");
+    let (s, v) = t
+        .call(
+            "POST",
+            &format!("/v1/tasks/{blocked_prop}/claim"),
+            Some(B),
+            Some(json!({ "agent": B, "accept": true, "verdict": "ok" })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{v}"
+    );
+    assert_eq!(t.get_task(&blocked_prop).await["auto"], json!(false));
+
+    // Atomicity: when the claim fails due to an unfinished blocker, doing limit, or open ask,
+    // no verdict note is written and auto stays false.
+    let blocker = t.task(A, "factory", "Blocker").await;
+    let gated = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Proposal: blocked by unfinished task",
+                "body": "Proposal: waits on blocker.",
+                "blockers": [blocker],
+            }),
+        )
+        .await;
+    let (s, v) = t
+        .call(
+            "POST",
+            &format!("/v1/tasks/{gated}/claim"),
+            Some(B),
+            Some(json!({ "agent": B, "accept": true, "verdict": "looks good" })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{v}"
+    );
+    let detail = t.ok("GET", &format!("/v1/tasks/{gated}"), None, None).await;
+    assert_eq!(detail["task"]["auto"], json!(false));
+    assert_eq!(detail["task"]["status"], json!("open"));
+    assert_eq!(detail["notes"].as_array().unwrap().len(), 0);
+
+    // Doing limit reached -> claim refused, zero notes, auto stays false.
+    let (s, v) = t.claim(B, &ordinary).await;
+    assert!(s.is_success(), "{v}");
+    let prop_limit = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Proposal: doing limit check",
+                "body": "Proposal: check doing limit rollback."
+            }),
+        )
+        .await;
+    let (s, v) = t
+        .call(
+            "POST",
+            &format!("/v1/tasks/{prop_limit}/claim"),
+            Some(B),
+            Some(json!({ "agent": B, "accept": true, "verdict": "looks good" })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (409, Some("claim_refused")),
+        "{v}"
+    );
+    let detail = t
+        .ok("GET", &format!("/v1/tasks/{prop_limit}"), None, None)
+        .await;
+    assert_eq!(detail["task"]["auto"], json!(false));
+    assert_eq!(detail["task"]["status"], json!("open"));
+    assert_eq!(detail["notes"].as_array().unwrap().len(), 0);
+}
