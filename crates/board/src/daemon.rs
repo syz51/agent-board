@@ -1432,8 +1432,8 @@ pub trait SelfRestarter: Send + Sync {
 /// Traps `TERM`/`HUP` so the detached helper survives `bootout` long enough to run
 /// `bootstrap` after `launchd` finishes tearing down the old job.
 #[cfg(any(target_os = "macos", test))]
-fn macos_self_restart_script(uid: u32, label: &str, default_plist: Option<&Path>) -> String {
-    let domain = format!("gui/{uid}");
+fn macos_self_restart_script(gui_domain: u32, label: &str, default_plist: Option<&Path>) -> String {
+    let domain = format!("gui/{gui_domain}");
     let service = format!("{domain}/{label}");
     let plist_expr = match default_plist {
         Some(p) => format!("'{}'", p.display().to_string().replace('\'', "'\\''")),
@@ -1485,14 +1485,14 @@ impl SelfRestarter for RealSelfRestarter {
             use std::process::Stdio;
             #[cfg(target_os = "macos")]
             let script = {
-                let uid = rustix::process::geteuid().as_raw();
+                let gui_domain = rustix::process::geteuid().as_raw();
                 let default_plist = dirs::home_dir().map(|h| {
                     h.join("Library")
                         .join("LaunchAgents")
                         .join(format!("{}.plist", crate::install::LAUNCHD_LABEL))
                 });
                 macos_self_restart_script(
-                    uid,
+                    gui_domain,
                     crate::install::LAUNCHD_LABEL,
                     default_plist.as_deref(),
                 )
@@ -1511,7 +1511,7 @@ impl SelfRestarter for RealSelfRestarter {
                 .process_group(0);
             let _child = cmd
                 .spawn()
-                .with_context(|| format!("spawning detached self-restart ({script})"))?;
+                .context("spawning detached self-restart helper")?;
             Ok(())
         }
         #[cfg(not(unix))]
@@ -15736,7 +15736,10 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
         std::fs::write(&plist, "<plist/>").unwrap();
         std::fs::write(&loaded_path, "").unwrap();
         let script = macos_self_restart_script(501, "dev.agent-board.watch", Some(&plist));
-        assert!(script.contains("trap '' TERM HUP"), "{script}");
+        assert!(
+            script.contains("trap '' TERM HUP"),
+            "macos self-restart script must trap TERM and HUP"
+        );
         let fast_script = script.replacen("sleep 1; ", "", 1);
         let out = std::process::Command::new("/bin/sh")
             .arg("-c")
