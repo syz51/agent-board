@@ -42,6 +42,7 @@ async fn serve_stops_on_sigterm() {
     assert_eq!(stream.status().as_u16(), 200);
     tokio::time::sleep(Duration::from_millis(200)).await;
 
+    #[allow(clippy::disallowed_methods)] // test sends SIGTERM to verify graceful shutdown
     let status = std::process::Command::new("kill")
         .args(["-TERM", &std::process::id().to_string()])
         .status()

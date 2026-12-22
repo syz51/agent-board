@@ -94,14 +94,30 @@ fn new_handle(cx: &Ctx<'_>, id: &AgentId) -> Result<String> {
 }
 
 pub(crate) fn register(cx: &mut Ctx<'_>, reg: Registration) -> Result<Agent> {
+    struct PreviousAgent {
+        device: String,
+        repo: Option<String>,
+        branch: Option<String>,
+        state: String,
+        role: String,
+    }
+
     let Registration { req, repo } = reg;
     let native_ids = serde_json::to_string(&req.native_ids).expect("maps serialize");
-    let previous: Option<(Option<String>, Option<String>, String, String)> = cx
+    let previous = cx
         .db
         .query_row(
-            "SELECT repo, branch, state, role FROM agents WHERE id = ?1",
+            "SELECT device, repo, branch, state, role FROM agents WHERE id = ?1",
             [req.id.as_str()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| {
+                Ok(PreviousAgent {
+                    device: r.get(0)?,
+                    repo: r.get(1)?,
+                    branch: r.get(2)?,
+                    state: r.get(3)?,
+                    role: r.get(4)?,
+                })
+            },
         )
         .optional()?;
     // The session-start hook registers every agent as a worker; an agent named as a
@@ -120,7 +136,7 @@ pub(crate) fn register(cx: &mut Ctx<'_>, reg: Registration) -> Result<Agent> {
     // registration landing in between keeps the coordinator's title too.
     let was_coordinator = previous
         .as_ref()
-        .is_some_and(|(_, _, _, role)| *role == enum_str(&AgentRole::Coordinator));
+        .is_some_and(|p| p.role == enum_str(&AgentRole::Coordinator));
     let title = req
         .title
         .as_deref()
@@ -177,8 +193,8 @@ pub(crate) fn register(cx: &mut Ctx<'_>, reg: Registration) -> Result<Agent> {
     // A registration marks the agent running, such as a T3 thread resumed after its idle
     // session was closed: announced like any state change, so followers such as the device
     // daemon see it.
-    if let Some((_, _, before, _)) = &previous
-        && before != "running"
+    if let Some(prev) = &previous
+        && prev.state != "running"
     {
         cx.emit(
             None,
@@ -186,13 +202,15 @@ pub(crate) fn register(cx: &mut Ctx<'_>, reg: Registration) -> Result<Agent> {
             EventType::AgentStateChanged,
             None,
             serde_json::json!({
-                "from": before,
+                "from": prev.state,
                 "to": AgentState::Running,
                 "paused_until": null,
             }),
         )?;
     }
-    let moved = previous.is_some_and(|(r, b, _, _)| r != repo || b != req.branch);
+    let moved = previous.is_some_and(|p| {
+        p.device != req.device.as_str() || p.repo != repo || p.branch != req.branch
+    });
     if is_new || moved {
         cx.emit(
             None,
@@ -202,6 +220,7 @@ pub(crate) fn register(cx: &mut Ctx<'_>, reg: Registration) -> Result<Agent> {
             serde_json::json!({
                 "new": is_new,
                 "runtime": req.runtime,
+                "device": req.device,
                 "repo": repo,
                 "branch": req.branch,
                 "forked_from": req.forked_from,

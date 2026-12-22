@@ -1,6 +1,8 @@
 //! `board hook` with recorded Claude Code payloads (shapes from
 //! code.claude.com/docs/en/hooks) and Codex payloads (learn.chatgpt.com/docs/hooks.md).
 
+#![allow(clippy::disallowed_methods)]
+
 mod common;
 
 use std::path::PathBuf;
@@ -6837,6 +6839,7 @@ fn managed_runs_suppress_board_hooks_via_env_and_local_db() {
         branch: Some("task/factory-7".into()),
         cost_units: 2,
         pid: None,
+        process_identity: None,
         state: board::local_db::LocalRunState::Running,
         lease_expires_at: None,
         created_at: now,

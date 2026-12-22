@@ -1,0 +1,25 @@
+# Copy to $BOARD_HOME/config.toml (default ~/.local/share/agent-board/config.toml)
+# on each runner device and fill in the placeholders.
+server = "https://board-host.your-tailnet.ts.net"
+device = "my-workstation"
+dispatch_mode = "auto"
+runs_at_once = 4
+runners = ["t3", "acp", "deterministic"]
+
+[projects]
+"github.com/org/repo" = "/path/to/repo"
+
+# Optional headless ACP runner for single-shot judges and autonomous workers.
+# [acp_runner]
+# bin = "/usr/local/bin/agy"
+# args = ["acp", "--dangerously-skip-permissions"]
+# model = "gemini-4-neon"
+
+# Optional lossless transcript archival (uploads raw JSONL verbatim with SHA-256
+# so `board logs <run-id> --transcript` can read completed runs across devices).
+# Under launchd/systemd where STORAGE_CATALOG / STORAGE_MACHINE are not inherited
+# from your login shell, pass `--catalog` and `--machine` explicitly in `command`.
+[archive]
+enabled = true
+uri_prefix = "cloud:archive/agent-board/runs"
+command = ["storagectl", "put", "{file}", "{uri}"]

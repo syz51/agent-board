@@ -342,13 +342,54 @@ pub fn limits() -> &'static board_server::Settings {
 }
 
 /// Soft target lengths the MCP descriptions and CLI help ask agents to aim for: the hard
-/// limits are ceilings so concise text fits on the first try without frequent refusals.
+/// limits are generous safety ceilings so text fits on the first try without routine refusals.
 pub const TITLE_AIM_CHARS: usize = 60;
 pub const NOTE_AIM_CHARS: usize = 800;
 pub const HANDOFF_NOW_AIM_CHARS: usize = 400;
 pub const HANDOFF_FIELD_AIM_CHARS: usize = 300;
 pub const SUMMARY_AIM_CHARS: usize = 800;
 pub const BODY_AIM_CHARS: usize = 3000;
+pub const RESOLUTION_REASON_AIM_CHARS: usize = 200;
+
+/// Soft-nudge thresholds: writes that succeed under the server's safety ceiling but exceed
+/// these thresholds are accepted losslessly (no error, no `api_errors`) and append a single
+/// non-blocking advisory line in CLI/MCP text output without changing JSON shapes.
+pub const TITLE_SOFT_NUDGE_CHARS: usize = 120;
+pub const NOTE_SOFT_NUDGE_CHARS: usize = 1_500;
+pub const SUMMARY_SOFT_NUDGE_CHARS: usize = 1_500;
+pub const BODY_SOFT_NUDGE_CHARS: usize = 6_000;
+pub const HANDOFF_NOW_SOFT_NUDGE_CHARS: usize = 800;
+pub const HANDOFF_FIELD_SOFT_NUDGE_CHARS: usize = 600;
+pub const RESOLUTION_REASON_SOFT_NUDGE_CHARS: usize = 280;
+
+/// Builds a concise single-line non-blocking advisory hint when one or more written text
+/// fields exceed their soft-nudge threshold while succeeding under the safety ceiling.
+pub fn soft_aim_nudge(fields: &[(&str, &str, usize, usize)]) -> Option<String> {
+    let mut over = Vec::new();
+    for &(field, value, threshold, aim) in fields {
+        let len = value.chars().count();
+        if len > threshold {
+            over.push(format!("{field} ({len} chars; aim ~{aim})"));
+        }
+    }
+    if over.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "hint: saved in full, but {} ran long — consider keeping future writes concise.",
+            over.join(", ")
+        ))
+    }
+}
+
+/// Appends [`soft_aim_nudge`] to `text` on a new line when any field exceeded its soft
+/// threshold. Leaves `text` unchanged otherwise.
+pub fn append_soft_aim_nudge(text: &mut String, fields: &[(&str, &str, usize, usize)]) {
+    if let Some(hint) = soft_aim_nudge(fields) {
+        text.push('\n');
+        text.push_str(&hint);
+    }
+}
 
 /// Text over a limit, refused before the request was sent, with the server's message and
 /// hint. The CLI reports it to the server (`POST /v1/errors`), so signals count it.
@@ -557,9 +598,57 @@ fn status_dispatcher_warning(
     None
 }
 
+/// Drops ended agents beyond [`STATUS_AGENTS`] (oldest `last_seen` first) when `!detailed`,
+/// returning how many ended agents were left out. Live (non-ended) agents always stay
+/// because they may own active work.
+pub(crate) fn bound_status_agents(agents: &mut Vec<board_proto::Agent>, detailed: bool) -> usize {
+    if detailed {
+        return 0;
+    }
+    let mut ended: Vec<Timestamp> = agents
+        .iter()
+        .filter(|a| a.state == AgentState::Ended)
+        .map(|a| a.last_seen)
+        .collect();
+    let keep = STATUS_AGENTS.saturating_sub(agents.len() - ended.len());
+    let more = ended.len().saturating_sub(keep);
+    if more > 0 {
+        ended.sort_unstable_by(|a, b| b.cmp(a));
+        // The server's order (by handle) stays; ties at the cut go by that order, while
+        // ended agents strictly newer than the cut always stay regardless of handle order.
+        let oldest_kept = keep.checked_sub(1).map(|i| ended[i]);
+        let mut ties_left = match oldest_kept {
+            Some(at) => keep - ended.iter().filter(|&&t| t > at).count(),
+            None => 0,
+        };
+        agents.retain(|a| {
+            if a.state != AgentState::Ended {
+                return true;
+            }
+            let Some(at) = oldest_kept else {
+                return false;
+            };
+            if a.last_seen > at {
+                true
+            } else if a.last_seen == at && ties_left > 0 {
+                ties_left -= 1;
+                true
+            } else {
+                false
+            }
+        });
+    }
+    more
+}
+
+pub(crate) fn status_agents_left_out_line(more: usize) -> String {
+    format!("left out {more} ended agents, seen before the ones listed: detailed lists every one")
+}
+
 /// Without `detailed`, leaves out the ended agents past [`STATUS_AGENTS`] agents, the ones
 /// seen longest ago, and says how many: a board keeps every agent of the last 7 days, most
 /// of them ended child threads. An agent that is not ended may own work, so it always shows.
+/// The board goal is always shown when non-empty.
 pub async fn status(ctx: &Ctx, board: Option<BoardSlug>, detailed: bool) -> Result<Output> {
     let mut lines = Vec::new();
     let me = match ctx.client.agent() {
@@ -581,36 +670,11 @@ pub async fn status(ctx: &Ctx, board: Option<BoardSlug>, detailed: bool) -> Resu
         Some(slug) => {
             let b = ctx.client.board(&slug).await?;
             let mut agents = ctx.client.agents(Some(&slug)).await?;
-            let mut more = 0;
-            if !detailed {
-                let mut ended: Vec<Timestamp> = agents
-                    .iter()
-                    .filter(|a| a.state == AgentState::Ended)
-                    .map(|a| a.last_seen)
-                    .collect();
-                let keep = STATUS_AGENTS.saturating_sub(agents.len() - ended.len());
-                more = ended.len().saturating_sub(keep);
-                if more > 0 {
-                    ended.sort_unstable_by(|a, b| b.cmp(a));
-                    // The server's order (by handle) stays; ties at the cut go by that order.
-                    let oldest_kept = keep.checked_sub(1).map(|i| ended[i]);
-                    let mut left = keep;
-                    agents.retain(|a| {
-                        if a.state != AgentState::Ended {
-                            return true;
-                        }
-                        let kept = left > 0 && oldest_kept.is_some_and(|at| a.last_seen >= at);
-                        left -= usize::from(kept);
-                        kept
-                    });
-                }
-            }
-            lines.push(render::board_detail(&b, &agents, detailed));
+            let more = bound_status_agents(&mut agents, detailed);
+            lines.push(render::board_detail(&b, &agents));
             let mut json = json!({"board": b, "agents": agents});
             if more > 0 {
-                lines.push(format!(
-                    "left out {more} ended agents, seen before the ones listed: detailed lists every one"
-                ));
+                lines.push(status_agents_left_out_line(more));
                 json["agents_left_out"] = json!(more);
             }
             if let Some(warning) = status_dispatcher_warning(ctx, &b, &warnings) {
@@ -978,6 +1042,24 @@ pub async fn task_add(ctx: &Ctx, new: NewTask) -> Result<Output> {
             );
         }
         text.push_str(&duplicates);
+        append_soft_aim_nudge(
+            &mut text,
+            &[
+                (
+                    "title",
+                    &task.title,
+                    TITLE_SOFT_NUDGE_CHARS,
+                    TITLE_AIM_CHARS,
+                ),
+                ("body", &task.body, BODY_SOFT_NUDGE_CHARS, BODY_AIM_CHARS),
+                (
+                    "acceptance",
+                    &task.acceptance,
+                    BODY_SOFT_NUDGE_CHARS,
+                    BODY_AIM_CHARS,
+                ),
+            ],
+        );
         return Ok(Output::new(text, &task));
     }
     // A server that predates `claim` ignores it and creates the task open: claim it now,
@@ -995,13 +1077,29 @@ pub async fn task_add(ctx: &Ctx, new: NewTask) -> Result<Output> {
     } else {
         task
     };
-    Ok(Output::new(
-        format!(
-            "added and claimed {}{duplicates}\n{CLAIM_HANDOFF_REMINDER}",
-            render::task_line(&task)
-        ),
-        &task,
-    ))
+    let mut text = format!(
+        "added and claimed {}{duplicates}\n{CLAIM_HANDOFF_REMINDER}",
+        render::task_line(&task)
+    );
+    append_soft_aim_nudge(
+        &mut text,
+        &[
+            (
+                "title",
+                &task.title,
+                TITLE_SOFT_NUDGE_CHARS,
+                TITLE_AIM_CHARS,
+            ),
+            ("body", &task.body, BODY_SOFT_NUDGE_CHARS, BODY_AIM_CHARS),
+            (
+                "acceptance",
+                &task.acceptance,
+                BODY_SOFT_NUDGE_CHARS,
+                BODY_AIM_CHARS,
+            ),
+        ],
+    );
+    Ok(Output::new(text, &task))
 }
 
 /// How many likely duplicates `task_add` names.
@@ -1032,11 +1130,26 @@ async fn likely_duplicates(ctx: &Ctx, task: &Task) -> Result<String> {
     if words.is_empty() {
         return Ok(String::new());
     }
+    // Keep `q` within `TASKS_Q_CHARS_MAX` so long titles never trigger a 400 on duplicate lookup.
+    let mut q = String::new();
+    for word in &words {
+        let sep = usize::from(!q.is_empty());
+        if q.chars().count() + sep + word.chars().count() > board_proto::TASKS_Q_CHARS_MAX {
+            break;
+        }
+        if !q.is_empty() {
+            q.push(' ');
+        }
+        q.push_str(word);
+    }
+    if q.is_empty() {
+        return Ok(String::new());
+    }
     let found = ctx
         .client
         .tasks(&TaskQuery {
             board: Some(task.board.clone()),
-            q: Some(words.join(" ")),
+            q: Some(q),
             closed: Some(false),
             limit: Some(20),
             ..TaskQuery::default()
@@ -1198,6 +1311,25 @@ pub async fn task_update(ctx: &Ctx, id: &TaskId, changes: TaskChanges) -> Result
     let wanted_owner = changes.owner.clone();
     // The server keeps a drop reason as a note even when the task changes no field.
     let sends_reason = changes.reason.is_some();
+    let nudge = {
+        let mut checked: Vec<(&str, &str, usize, usize)> = Vec::new();
+        if let Some(ref v) = changes.title {
+            checked.push(("title", v, TITLE_SOFT_NUDGE_CHARS, TITLE_AIM_CHARS));
+        }
+        if let Some(ref v) = changes.body {
+            checked.push(("body", v, BODY_SOFT_NUDGE_CHARS, BODY_AIM_CHARS));
+        }
+        if let Some(ref v) = changes.acceptance {
+            checked.push(("acceptance", v, BODY_SOFT_NUDGE_CHARS, BODY_AIM_CHARS));
+        }
+        if let Some(ref v) = changes.blocked_reason {
+            checked.push(("blocked_reason", v, NOTE_SOFT_NUDGE_CHARS, NOTE_AIM_CHARS));
+        }
+        if let Some(ref v) = changes.reason {
+            checked.push(("reason", v, NOTE_SOFT_NUDGE_CHARS, NOTE_AIM_CHARS));
+        }
+        soft_aim_nudge(&checked)
+    };
     // These fields only decide when an open task may start, so on a closed task they wait
     // for a reopen.
     let sets_readiness = changes.status.is_none()
@@ -1260,6 +1392,10 @@ pub async fn task_update(ctx: &Ctx, id: &TaskId, changes: TaskChanges) -> Result
     if released(ctx, Some(&before), &task) {
         text.push('\n');
         text.push_str(RELEASE_REMINDER);
+    }
+    if let Some(hint) = nudge {
+        text.push('\n');
+        text.push_str(&hint);
     }
     Ok(Output::new(text, &task))
 }
@@ -1325,6 +1461,9 @@ pub async fn task_done(
             "done needs evidence: a check with its exit code (--check <cmd> --exit <code>), a commit, a PR or an artifact"
         );
     }
+    let nudge = summary.as_deref().and_then(|s| {
+        soft_aim_nudge(&[("summary", s, SUMMARY_SOFT_NUDGE_CHARS, SUMMARY_AIM_CHARS)])
+    });
     let evidence = evidence.into_wire();
     let detail = ctx.client.task(id).await?;
     let task = ctx
@@ -1357,6 +1496,10 @@ pub async fn task_done(
     }
     text.push('\n');
     text.push_str(DONE_REMINDER);
+    if let Some(hint) = nudge {
+        text.push('\n');
+        text.push_str(&hint);
+    }
     Ok(Output::new(text, &task))
 }
 
@@ -1402,10 +1545,12 @@ pub async fn task_note(ctx: &Ctx, id: &TaskId, kind: NoteKind, text: String) -> 
             },
         )
         .await?;
-    Ok(Output::new(
-        format!("noted on {} (#{})", note.task, note.id),
-        &note,
-    ))
+    let mut out = format!("noted on {} (#{})", note.task, note.id);
+    append_soft_aim_nudge(
+        &mut out,
+        &[("text", &note.text, NOTE_SOFT_NUDGE_CHARS, NOTE_AIM_CHARS)],
+    );
+    Ok(Output::new(out, &note))
 }
 
 /// Replaces the caller's handoff, reading its version first.
@@ -1424,10 +1569,31 @@ pub async fn handoff_set(ctx: &Ctx, now: String, next: String, blockers: String)
             },
         )
         .await?;
-    Ok(Output::new(
-        format!("handoff saved (version {})", handoff.version),
-        &handoff,
-    ))
+    let mut out = format!("handoff saved (version {})", handoff.version);
+    append_soft_aim_nudge(
+        &mut out,
+        &[
+            (
+                "now",
+                &handoff.now,
+                HANDOFF_NOW_SOFT_NUDGE_CHARS,
+                HANDOFF_NOW_AIM_CHARS,
+            ),
+            (
+                "next",
+                &handoff.next,
+                HANDOFF_FIELD_SOFT_NUDGE_CHARS,
+                HANDOFF_FIELD_AIM_CHARS,
+            ),
+            (
+                "blockers",
+                &handoff.blockers,
+                HANDOFF_FIELD_SOFT_NUDGE_CHARS,
+                HANDOFF_FIELD_AIM_CHARS,
+            ),
+        ],
+    );
+    Ok(Output::new(out, &handoff))
 }
 
 pub async fn handoff_show(ctx: &Ctx, of: Option<AgentId>) -> Result<Output> {
@@ -2141,10 +2307,20 @@ const KEPT_ACTIVE: &str = "the server never pauses its feedback board, so triage
 pub async fn board_create(ctx: &Ctx, body: CreateBoard) -> Result<Output> {
     let board = ctx.client.create_board(&body).await?;
     check_temporary(&board, body.temporary, "created")?;
-    Ok(Output::new(
-        format!("created {}", render::board_line(&board)),
-        &board,
-    ))
+    let mut text = format!("created {}", render::board_line(&board));
+    append_soft_aim_nudge(
+        &mut text,
+        &[
+            (
+                "title",
+                &board.title,
+                TITLE_SOFT_NUDGE_CHARS,
+                TITLE_AIM_CHARS,
+            ),
+            ("goal", &board.goal, BODY_SOFT_NUDGE_CHARS, BODY_AIM_CHARS),
+        ],
+    );
+    Ok(Output::new(text, &board))
 }
 
 pub async fn board_update(ctx: &Ctx, slug: &BoardSlug, body: UpdateBoard) -> Result<Output> {
@@ -2257,6 +2433,14 @@ pub async fn board_update(ctx: &Ctx, slug: &BoardSlug, body: UpdateBoard) -> Res
     {
         text.push_str(&format!("\nwarning: {warning}"));
     }
+    let mut checked: Vec<(&str, &str, usize, usize)> = Vec::new();
+    if let Some(ref title) = body.title {
+        checked.push(("title", title, TITLE_SOFT_NUDGE_CHARS, TITLE_AIM_CHARS));
+    }
+    if let Some(ref goal) = body.goal {
+        checked.push(("goal", goal, BODY_SOFT_NUDGE_CHARS, BODY_AIM_CHARS));
+    }
+    append_soft_aim_nudge(&mut text, &checked);
     Ok(Output::new(text, &board))
 }
 
@@ -2893,16 +3077,36 @@ pub async fn feedback(ctx: &Ctx, req: CreateFeedback) -> Result<Output> {
     } else {
         format!("filed {}", render::task_line(task))
     };
-    Ok(Output::new(
-        format!("{text}\nthanks; carry on with your work"),
-        &result,
-    ))
+    let mut out = format!("{text}\nthanks; carry on with your work");
+    append_soft_aim_nudge(
+        &mut out,
+        &[(
+            "text",
+            req.text.trim(),
+            BODY_SOFT_NUDGE_CHARS,
+            BODY_AIM_CHARS,
+        )],
+    );
+    Ok(Output::new(out, &result))
 }
 
 /// Resolves a feedback item you own or an open one nobody owns (or as the user): it moves to done.
 pub async fn resolve(ctx: &Ctx, id: &TaskId, req: ResolveFeedback) -> Result<Output> {
+    let nudge = req.reason.as_deref().and_then(|r| {
+        soft_aim_nudge(&[(
+            "reason",
+            r,
+            RESOLUTION_REASON_SOFT_NUDGE_CHARS,
+            RESOLUTION_REASON_AIM_CHARS,
+        )])
+    });
     let task = ctx.client.resolve_feedback(id, &req).await?;
-    Ok(Output::new(render::task_line(&task), &task))
+    let mut out = render::task_line(&task);
+    if let Some(hint) = nudge {
+        out.push('\n');
+        out.push_str(&hint);
+    }
+    Ok(Output::new(out, &task))
 }
 
 fn device_line(device: &DeviceEntry) -> String {
@@ -2976,6 +3180,87 @@ pub async fn run_logs(
     let run = ctx.client.get_run(id).await?;
     let events = ctx.client.list_run_events(id, after_seq, limit).await?;
     Ok(Output::new(render::run_events(&run, &events), &events))
+}
+
+async fn load_run_transcript_raw(
+    ctx: &Ctx,
+    id: &RunId,
+) -> Result<(
+    String,
+    crate::transcript::TranscriptSource,
+    Option<String>,
+    Option<String>,
+)> {
+    let local_path = crate::state::transcript_path(&ctx.home, id.as_str());
+    if local_path.is_file() {
+        let raw = std::fs::read_to_string(&local_path)
+            .with_context(|| format!("reading local transcript {}", local_path.display()))?;
+        let run = ctx.client.get_run(id).await.ok();
+        let uri = run.as_ref().and_then(|r| r.transcript_uri.clone());
+        let sha = run.as_ref().and_then(|r| r.transcript_sha256.clone());
+        return Ok((raw, crate::transcript::TranscriptSource::Local, uri, sha));
+    }
+    let run = ctx.client.get_run(id).await?;
+    let state_label = serde_json::to_value(run.state)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| format!("{:?}", run.state));
+    let missing_context = format!(
+        "run {} (device {}, state {})",
+        run.id, run.device, state_label
+    );
+    let (raw, source) = crate::transcript::load_raw_transcript(
+        &local_path,
+        id.as_str(),
+        run.transcript_uri.as_deref(),
+        run.transcript_sha256.as_deref(),
+        &missing_context,
+    )
+    .await?;
+    Ok((raw, source, run.transcript_uri, run.transcript_sha256))
+}
+
+/// Reads an ACP run transcript locally or from `run.transcript_uri` via `storagectl get`,
+/// coalescing streaming chunks into numbered bounded entries (or printing entry `#N` unclipped).
+pub async fn run_logs_transcript(ctx: &Ctx, id: &RunId, entry: Option<usize>) -> Result<Output> {
+    let (raw, source, uri, sha) = load_run_transcript_raw(ctx, id).await?;
+    let parsed = crate::transcript::parse_acp_jsonl(&raw);
+    if let Some(entry_index) = entry {
+        let view = crate::transcript::build_single_entry_view(
+            id.as_str(),
+            source,
+            uri.as_deref(),
+            sha.as_deref(),
+            &parsed,
+            entry_index,
+        )?;
+        Ok(Output::new(
+            crate::transcript::render_single_entry_view(&view),
+            &view,
+        ))
+    } else {
+        let view = crate::transcript::build_transcript_view(
+            id.as_str(),
+            source,
+            uri.as_deref(),
+            sha.as_deref(),
+            &parsed,
+        );
+        Ok(Output::new(
+            crate::transcript::render_transcript_view(&view),
+            &view,
+        ))
+    }
+}
+
+/// Writes the verbatim raw JSONL transcript for `id` directly to stdout.
+pub async fn run_logs_transcript_raw(ctx: &Ctx, id: &RunId) -> Result<()> {
+    use std::io::Write as _;
+    let (raw, _, _, _) = load_run_transcript_raw(ctx, id).await?;
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_all(raw.as_bytes())?;
+    stdout.flush()?;
+    Ok(())
 }
 
 /// Tails live run events over SSE (`GET /v1/runs/{id}/events` with `Accept: text/event-stream`)
@@ -3505,12 +3790,79 @@ mod tests {
 
     #[test]
     fn over_long_text_is_refused_before_sending() {
-        assert!(check_chars("title", &"x".repeat(120), limits().title_chars).is_ok());
-        let err = check_chars("title", &"x".repeat(121), limits().title_chars).unwrap_err();
+        assert_eq!(limits().title_chars, 300);
+        assert!(check_chars("title", &"x".repeat(300), limits().title_chars).is_ok());
+        let err = check_chars("title", &"x".repeat(301), limits().title_chars).unwrap_err();
         assert_eq!(
             err.to_string(),
-            "title is 121 characters; the limit is 120 (not sent)\n\
-             next: shorten title to at most 120 characters, or put the detail in the body"
+            "title is 301 characters; the limit is 300 (not sent)\n\
+             next: shorten title to at most 300 characters, or put the detail in the body"
         );
+    }
+
+    #[test]
+    fn soft_aim_nudge_fires_only_above_threshold() {
+        assert_eq!(
+            soft_aim_nudge(&[(
+                "title",
+                &"x".repeat(TITLE_SOFT_NUDGE_CHARS),
+                TITLE_SOFT_NUDGE_CHARS,
+                TITLE_AIM_CHARS,
+            )]),
+            None
+        );
+        let hint = soft_aim_nudge(&[(
+            "title",
+            &"x".repeat(TITLE_SOFT_NUDGE_CHARS + 1),
+            TITLE_SOFT_NUDGE_CHARS,
+            TITLE_AIM_CHARS,
+        )])
+        .expect("nudge expected above soft threshold");
+        assert!(hint.contains("saved in full"), "{hint}");
+        assert!(hint.contains("title (121 chars; aim ~60)"), "{hint}");
+        assert!(!hint.contains('\n'), "nudge must stay single-line: {hint}");
+    }
+
+    #[test]
+    fn bound_status_agents_keeps_newer_ended_agents_even_across_ties() {
+        let base: Timestamp = "2026-12-22T12:00:00Z".parse().unwrap();
+        let older = base - chrono::TimeDelta::hours(2);
+        let make = |i: usize, state: AgentState, last_seen: Timestamp| board_proto::Agent {
+            id: format!("t3:a{i:03}").parse().unwrap(),
+            handle: format!("t3:a{i:03}"),
+            role: board_proto::AgentRole::Worker,
+            runtime: board_proto::Runtime::Claude,
+            device: "mac".parse().unwrap(),
+            repo: None,
+            branch: None,
+            cwd: None,
+            title: None,
+            forked_from: None,
+            native_ids: Default::default(),
+            boards: vec!["factory".parse().unwrap()],
+            state,
+            paused_until: None,
+            last_seen,
+            created_at: older,
+        };
+
+        // 25 older tied ended agents listed FIRST in handle order, then 5 newer ended agents,
+        // then 2 live agents: all 2 live + all 5 newer ended + 13 older tied ended must stay.
+        let mut agents: Vec<_> = (0..25)
+            .map(|i| make(i, AgentState::Ended, older))
+            .chain((25..30).map(|i| make(i, AgentState::Ended, base)))
+            .chain((30..32).map(|i| make(i, AgentState::Running, older)))
+            .collect();
+
+        let left_out = bound_status_agents(&mut agents, false);
+        assert_eq!(left_out, 12);
+        assert_eq!(agents.len(), STATUS_AGENTS);
+        for i in 25..32 {
+            let h = format!("t3:a{i:03}");
+            assert!(
+                agents.iter().any(|a| a.handle == h),
+                "expected {h} to be kept"
+            );
+        }
     }
 }

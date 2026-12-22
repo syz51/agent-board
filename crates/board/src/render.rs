@@ -57,6 +57,7 @@ pub fn title(text: &str) -> String {
 }
 
 /// `3m ago`, `2h ago`, `4d ago`, or `in 5m` for future times.
+#[allow(clippy::disallowed_methods)] // CLI relative-time rendering wall-clock boundary
 pub fn ago(at: Timestamp) -> String {
     ago_at(at, Utc::now())
 }
@@ -94,6 +95,7 @@ pub fn task_line(task: &Task) -> String {
 }
 
 /// [`task_line`], naming the owner as `who` gives it.
+#[allow(clippy::disallowed_methods)] // CLI task rendering wall-clock boundary
 fn task_line_as<'a>(task: &'a Task, who: impl Fn(&'a str) -> &'a str) -> String {
     let mut line = format!(
         "{} {} {} {}",
@@ -313,9 +315,9 @@ enum Notes {
     Compact,
 }
 
-/// A task's own lines, its peer text as lines that name the task, and how many plain
-/// notes were left out.
-fn detail_parts(detail: &TaskDetail, show: Notes) -> (String, Vec<Value>, usize) {
+/// A task's own lines, its peer text as lines that name the task, how many plain notes were
+/// left out, and how many rendered notes were clipped in compact mode.
+fn detail_parts(detail: &TaskDetail, show: Notes) -> (String, Vec<Value>, usize, usize) {
     let task = &detail.task;
     // Agents by their short handle, so long delegated ids stay readable.
     let handles = &detail.handles;
@@ -392,10 +394,21 @@ fn detail_parts(detail: &TaskDetail, show: Notes) -> (String, Vec<Value>, usize)
     for ask in &detail.asks {
         peer.push(task_ask_peer_line(&task.id, ask, handles));
     }
+    let mut clipped = 0;
     for note in notes {
-        peer.push(note_line(note, handles));
+        let max_chars = match show {
+            Notes::All => None,
+            Notes::Latest | Notes::Compact => Some(if is_plain(note.kind) {
+                COMPACT_PLAIN_NOTE_CHARS
+            } else {
+                COMPACT_KEY_NOTE_CHARS
+            }),
+        };
+        let (line, was_clipped) = note_line_capped(note, handles, max_chars);
+        clipped += usize::from(was_clipped);
+        peer.push(line);
     }
-    (out, peer, cut)
+    (out, peer, cut, clipped)
 }
 
 /// A task's own agent-written fields as lines of peer text, each naming its `field`.
@@ -458,7 +471,7 @@ fn drop_reason_line(
 
 pub fn task_detail(detail: &TaskDetail, detailed: bool) -> String {
     let show = if detailed { Notes::All } else { Notes::Latest };
-    let (mut out, mut peer, cut) = detail_parts(detail, show);
+    let (mut out, mut peer, cut, clipped) = detail_parts(detail, show);
     // The first line names the task, so its peer lines need not.
     for line in &mut peer {
         if let Some(fields) = line.as_object_mut() {
@@ -470,13 +483,32 @@ pub fn task_detail(detail: &TaskDetail, detailed: bool) -> String {
         out.push('\n');
         out.push_str(&block);
     }
-    if cut > 0 {
-        let _ = write!(
-            out,
-            "\n({}; every finding and decision is shown; pass detailed for all and the \
-             history)",
-            plural(cut, "older plain note", "older plain notes"),
-        );
+    match (cut, clipped) {
+        (0, 0) => {}
+        (cut, 0) => {
+            let _ = write!(
+                out,
+                "\n({}; every finding and decision is shown; pass detailed for all and the \
+                 history)",
+                plural(cut, "older plain note", "older plain notes"),
+            );
+        }
+        (0, clipped) => {
+            let _ = write!(
+                out,
+                "\n({} clipped; pass --detailed / detailed=true for full notes)",
+                plural(clipped, "oversized note", "oversized notes"),
+            );
+        }
+        (cut, clipped) => {
+            let _ = write!(
+                out,
+                "\n({}; {} clipped; pass --detailed / detailed=true for all notes and the \
+                 history)",
+                plural(cut, "older plain note", "older plain notes"),
+                plural(clipped, "oversized note", "oversized notes"),
+            );
+        }
     }
     if let Some(last) = detail.history.last() {
         let _ = write!(out, "\n{NEXT_READ} {}", last.seq);
@@ -617,12 +649,19 @@ pub fn task_details(tasks: &[(TaskId, Result<TaskDetail, String>)]) -> String {
     for (id, detail) in tasks {
         match detail {
             Ok(detail) => {
-                let (mut head, lines, cut) = detail_parts(detail, Notes::Compact);
+                let (mut head, lines, cut, clipped) = detail_parts(detail, Notes::Compact);
                 if cut > 0 {
                     let _ = write!(
                         head,
                         "\n{} not shown: task_show {id}",
                         plural(cut, "plain note", "plain notes")
+                    );
+                }
+                if clipped > 0 {
+                    let _ = write!(
+                        head,
+                        "\n{} clipped: task_show {id} --detailed",
+                        plural(clipped, "oversized note", "oversized notes")
                     );
                 }
                 heads.push(head);
@@ -642,6 +681,11 @@ pub fn task_details(tasks: &[(TaskId, Result<TaskDetail, String>)]) -> String {
 
 /// Plain notes `task_show` shows without detailed: the latest few.
 const PLAIN_NOTES: usize = 5;
+/// Maximum characters of a plain note shown in non-detailed `task_show` before clipping.
+const COMPACT_PLAIN_NOTE_CHARS: usize = 1_500;
+/// Maximum characters of a `finding` or `decision` note shown in non-detailed `task_show`
+/// before clipping; `--detailed` always renders every note losslessly.
+const COMPACT_KEY_NOTE_CHARS: usize = 4_000;
 
 /// Notes `task_show` cuts to the latest few without detailed: all but findings and
 /// decisions.
@@ -656,10 +700,31 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 
 /// A note as one line of peer text.
 fn note_line(note: &Note, handles: &BTreeMap<String, String>) -> Value {
-    json!({
-        "task": note.task, "field": "note", "kind": note.kind,
-        "by": short(handles, note.agent.as_str()), "at": note.at, "text": note.text,
-    })
+    note_line_capped(note, handles, None).0
+}
+
+/// A note as one line of peer text, optionally clipping `note.text` to `max_chars` (with a
+/// trailing `…`) in compact views. Returns `(line, was_clipped)`.
+fn note_line_capped(
+    note: &Note,
+    handles: &BTreeMap<String, String>,
+    max_chars: Option<usize>,
+) -> (Value, bool) {
+    let (text, clipped) = match max_chars {
+        Some(limit) if note.text.chars().count() > limit => {
+            let mut cut: String = note.text.chars().take(limit.saturating_sub(1)).collect();
+            cut.push('…');
+            (cut, true)
+        }
+        _ => (note.text.clone(), false),
+    };
+    (
+        json!({
+            "task": note.task, "field": "note", "kind": note.kind,
+            "by": short(handles, note.agent.as_str()), "at": note.at, "text": text,
+        }),
+        clipped,
+    )
 }
 
 /// What a claim adds below the task line: how many notes the task has, and to read them.
@@ -927,7 +992,7 @@ pub fn scheduler_tokens_lines(s: &board_proto::SchedulerStats) -> Vec<String> {
     lines
 }
 
-pub fn board_detail(board: &Board, agents: &[Agent], detailed: bool) -> String {
+pub fn board_detail(board: &Board, agents: &[Agent]) -> String {
     let mut out = board_line(board);
     if !board.repos.is_empty() {
         let _ = write!(out, "\nrepos {}", board.repos.join(", "));
@@ -940,7 +1005,7 @@ pub fn board_detail(board: &Board, agents: &[Agent], detailed: bool) -> String {
         let _ = write!(out, "\n{}", agent_line(agent));
     }
     let mut peer = Vec::new();
-    if detailed && !board.goal.is_empty() {
+    if !board.goal.is_empty() {
         peer.push(json!({"board": board.slug, "field": "goal", "text": board.goal}));
     }
     let block = peer_block(&peer);
@@ -1102,6 +1167,7 @@ pub fn usage(
     lines.join("\n")
 }
 
+#[allow(clippy::disallowed_methods)] // CLI agent rendering wall-clock boundary
 pub fn agent_line(agent: &Agent) -> String {
     let mut line = format!(
         "{} {} {} {} on {}",
@@ -2644,5 +2710,76 @@ mod tests {
         assert!(delta.contains("Approved \\u003cnow\\u003e"), "{delta}");
         assert!(!delta.contains("ask #10"), "{delta}");
         assert!(!delta.contains("\"Use A\""), "{delta}");
+    }
+
+    #[test]
+    fn compact_task_show_clips_oversized_notes_with_detailed_pointer_while_detailed_is_lossless() {
+        let at = "2026-12-22T10:00:00Z";
+        let plain_tail = "PLAIN_TAIL_MARKER";
+        let key_tail = "KEY_TAIL_MARKER";
+        let big_plain = format!("{}{plain_tail}", "p".repeat(COMPACT_PLAIN_NOTE_CHARS + 500));
+        let big_decision = format!("{}{key_tail}", "d".repeat(COMPACT_KEY_NOTE_CHARS + 500));
+        let medium_finding = format!("{}FINDING_END", "f".repeat(2_000));
+        let detail: TaskDetail = serde_json::from_value(json!({
+            "task": {
+                "id": "factory-77", "board": "factory", "parent": null, "title": "Long notes",
+                "body": "Body", "acceptance": "", "status": "doing", "priority": "p2",
+                "blocked_reason": null, "owner": "t3:a", "owner_stale": false,
+                "blockers": [], "ready": false, "not_before": null, "auto": true,
+                "created_by": "t3:a", "version": 1, "summary": null,
+                "created_at": at, "updated_at": at,
+            },
+            "notes": [
+                { "id": 1, "task": "factory-77", "agent": "t3:a", "kind": "note", "text": big_plain, "at": at },
+                { "id": 2, "task": "factory-77", "agent": "t3:a", "kind": "finding", "text": medium_finding, "at": at },
+                { "id": 3, "task": "factory-77", "agent": "t3:a", "kind": "decision", "text": big_decision, "at": at },
+            ],
+            "evidence": [],
+            "blocks": [],
+            "children": [],
+            "history": [],
+            "handles": {},
+        }))
+        .unwrap();
+
+        let compact = task_detail(&detail, false);
+        assert!(
+            !compact.contains(plain_tail),
+            "compact view must clip >{COMPACT_PLAIN_NOTE_CHARS}-char plain note"
+        );
+        assert!(
+            !compact.contains(key_tail),
+            "compact view must clip >{COMPACT_KEY_NOTE_CHARS}-char key note"
+        );
+        assert!(
+            compact.contains("FINDING_END"),
+            "2,000-char finding stays unclipped under {COMPACT_KEY_NOTE_CHARS}"
+        );
+        assert!(
+            compact.contains(
+                "2 oversized notes clipped; pass --detailed / detailed=true for full notes"
+            ),
+            "compact view must emit --detailed pointer: {compact}"
+        );
+
+        let full = task_detail(&detail, true);
+        assert!(
+            full.contains(plain_tail),
+            "detailed view must keep full plain note"
+        );
+        assert!(
+            full.contains(key_tail),
+            "detailed view must keep full key note"
+        );
+        assert!(full.contains("FINDING_END"));
+        assert!(
+            !full.contains("oversized note"),
+            "detailed view must not claim notes were clipped: {full}"
+        );
+
+        // Multi-task compact view also clips oversized key notes with a --detailed pointer.
+        let batch = task_details(&[("factory-77".parse().unwrap(), Ok(detail))]);
+        assert!(!batch.contains(key_tail));
+        assert!(batch.contains("1 oversized note clipped: task_show factory-77 --detailed"));
     }
 }

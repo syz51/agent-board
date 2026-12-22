@@ -53,8 +53,8 @@ task as id, ask_user as task; lease_paths takes globs (optional task, not paths)
 handoff_set needs now and next (no task); feedback_resolve requires id and kind; \
 ask_withdraw takes id only; priority p1|p2|p3; task_note kind note|finding|decision; \
 task_done takes checks [{command, exit_code}], commits, prs and artifacts as top-level \
-arguments; there is no evidence argument; limits: task_note text and task_done summary <=1500 \
-chars (aim ~800), title <=120 (aim ~60).";
+arguments; there is no evidence argument; limits: task_note text and task_done summary <=16000 \
+chars (aim ~800), title <=300 (aim ~60).";
 
 /// The server's name in the runtimes' MCP configuration, as `board install` writes it.
 /// Claude Code names its tools `mcp__<server>__<tool>`.
@@ -185,19 +185,19 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "board_status",
         description: ToolDescription::Static(
-            "Board state: counts, open asks, autopilot, coordinator and recent agents. Defaults to this repo's board; lists all boards if none.",
+            "Board state: goal, counts, open asks, autopilot, coordinator and recent agents. Defaults to this repo's board; lists all boards if none.",
         ),
         params: || {
             vec![
                 ("board", board_arg("Board slug."), false),
-                ("detailed", b("Include goal and 7d agents."), false),
+                ("detailed", b("Include all 7d ended agents."), false),
             ]
         },
     },
     ToolSpec {
         name: "task_list",
         description: ToolDescription::Static(
-            "List tasks by priority: defaults to this repo's open work. Filter by board, status, owner, ready, mine, parent, live, icebox or q (text search).",
+            "List tasks by priority; defaults to this repo's open work.",
         ),
         params: || {
             vec![
@@ -209,7 +209,14 @@ const TOOLS: &[ToolSpec] = &[
                     false,
                 ),
                 ("all_boards", b("List all boards."), false),
-                ("status", one_of(STATUSES, "Only this status."), false),
+                (
+                    "status",
+                    s(
+                        "Status or comma-separated list (open, doing, blocked, review, done, dropped); omit for non-closed (CLI --open).",
+                        crate::client::STATUS_LIST_MAX,
+                    ),
+                    false,
+                ),
                 ("include_closed", b("Include done/dropped."), false),
                 ("icebox", b("List Icebox tasks."), false),
                 (
@@ -283,7 +290,7 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "task_add",
         description: ToolDescription::Static(
-            "Add a task. Title: imperative, aim for ~60, at most 120 characters. Body: standalone markdown, aim for ~3000, at most 6000 characters. Acceptance: one observable check per line. Pass rank_top=true for user-asked work.",
+            "Add a task. Title: imperative, aim for ~60, at most 300 characters. Body: standalone markdown, aim for ~3000, at most 32000 characters. Acceptance: one observable check per line. Pass rank_top=true for user-asked work.",
         ),
         params: || {
             vec![
@@ -386,7 +393,7 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "task_update",
         description: ToolDescription::Static(
-            "Change a task: status, title (aim for ~60, at most 120 characters), body (aim for ~3000, at most 6000 characters), acceptance, priority, blockers (full list), blocked_reason, auto, not_before, owner. Done uses task_done. Before a release (status open), note the steps done and file what is not in the task: a follow-up task a check requires, found work, the user's part.",
+            "Change a task: status, title (aim for ~60, at most 300 characters), body (aim for ~3000, at most 32000 characters), acceptance, priority, blockers (full list), blocked_reason, auto, not_before, owner. Done uses task_done. Before a release (status open), note the steps done and file what is not in the task: a follow-up task a check requires, found work, the user's part.",
         ),
         params: || {
             vec![
@@ -587,7 +594,7 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "task_note",
         description: ToolDescription::Static(
-            "Add a note (aim for ~800, at most 1500 characters) to a task. Cite evidence. Kinds: note, finding, decision.",
+            "Add a note (aim for ~800, at most 16000 characters) to a task. Cite evidence. Kinds: note, finding, decision.",
         ),
         params: || {
             vec![
@@ -614,7 +621,7 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "handoff_set",
         description: ToolDescription::Static(
-            "Replace your handoff, read first after a restart: now (state of the work, aim for ~400, at most 800 characters), next (first concrete action) and blockers (aim for ~300, at most 600 characters each).",
+            "Replace your handoff, read first after a restart: now (state of the work, aim for ~400, at most 4000 characters), next (first concrete action) and blockers (aim for ~300, at most 2000 characters each).",
         ),
         params: || {
             vec![
@@ -1023,6 +1030,7 @@ impl BoardMcp {
         })
     }
 
+    #[allow(clippy::disallowed_methods)] // MCP tool call wall-clock boundary
     async fn call(&self, name: &str, mut args: Value) -> Result<String> {
         refuse_unknown_args(name, &args)?;
         // Taken here, so the argument types below refuse every field they do not read.
@@ -1091,13 +1099,14 @@ impl BoardMcp {
                     board => board,
                 };
                 let open = !a.include_closed
-                    && a.status.is_none()
+                    && a.status.is_empty()
                     && a.parent.is_none()
                     && !a.live
                     && a.q.is_none();
                 let query = TaskQuery {
                     board,
-                    status: a.status,
+                    status: None,
+                    statuses: a.status,
                     owner: a.owner,
                     ready: a.ready.then_some(true),
                     proposal: a.proposals.then_some(true),
@@ -1377,7 +1386,8 @@ struct ListArgs {
     board: Option<BoardSlug>,
     #[serde(default)]
     all_boards: bool,
-    status: Option<TaskStatus>,
+    #[serde(default, deserialize_with = "crate::client::deserialize_status_list")]
+    status: Vec<TaskStatus>,
     #[serde(default)]
     include_closed: bool,
     #[serde(default)]
@@ -2118,10 +2128,10 @@ mod tests {
         }
         let by_name = |name: &str| tools().into_iter().find(|t| t.name == name).unwrap();
         let add = by_name("task_add");
-        assert_eq!(add.input_schema["properties"]["title"]["maxLength"], 120);
-        assert_eq!(add.input_schema["properties"]["body"]["maxLength"], 6000);
+        assert_eq!(add.input_schema["properties"]["title"]["maxLength"], 300);
+        assert_eq!(add.input_schema["properties"]["body"]["maxLength"], 32000);
         let note = by_name("task_note");
-        assert_eq!(note.input_schema["properties"]["text"]["maxLength"], 1500);
+        assert_eq!(note.input_schema["properties"]["text"]["maxLength"], 16000);
         assert!(
             note.description
                 .as_deref()
@@ -2135,15 +2145,18 @@ mod tests {
             "feedback goes through the feedback tool"
         );
         let handoff = by_name("handoff_set");
-        assert_eq!(handoff.input_schema["properties"]["now"]["maxLength"], 800);
-        assert_eq!(handoff.input_schema["properties"]["next"]["maxLength"], 600);
+        assert_eq!(handoff.input_schema["properties"]["now"]["maxLength"], 4000);
+        assert_eq!(
+            handoff.input_schema["properties"]["next"]["maxLength"],
+            2000
+        );
         assert_eq!(
             handoff.input_schema["properties"]["blockers"]["maxLength"],
-            600
+            2000
         );
         assert_eq!(
             handoff.input_schema["properties"]["now"]["description"],
-            "Where the work stands; at most 800 characters; aim for ~400."
+            "Where the work stands; at most 4000 characters; aim for ~400."
         );
         let ask = by_name("ask_user");
         assert_eq!(
@@ -2151,7 +2164,7 @@ mod tests {
             1500
         );
         let update = by_name("task_update");
-        assert_eq!(update.input_schema["properties"]["title"]["maxLength"], 120);
+        assert_eq!(update.input_schema["properties"]["title"]["maxLength"], 300);
         // Agents sent a blocked reason with other statuses and were refused: the field says
         // when to leave it out, and where a drop's reason goes.
         assert!(
@@ -2166,7 +2179,7 @@ mod tests {
         let done = by_name("task_done");
         assert_eq!(
             done.input_schema["properties"]["summary"]["maxLength"],
-            1500
+            16000
         );
     }
 

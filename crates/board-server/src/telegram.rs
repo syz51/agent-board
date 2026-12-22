@@ -393,7 +393,7 @@ async fn ask_text(state: &AppState, id: i64) -> Result<(board_proto::Ask, String
         board.slug, ask.id
     );
     if let Some(task) = &task {
-        text.push_str(&format!("Task {}: {}\n", task.id, task.title));
+        text.push_str(&format!("Task {}: {}\n", task.id, cut(&task.title)));
     }
     text.push('\n');
     text.push_str(&ask.question);

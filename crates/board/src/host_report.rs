@@ -187,6 +187,7 @@ pub fn collect(
 }
 
 /// Collects and pushes health + schedule batches to the server.
+#[allow(clippy::disallowed_methods)] // host collector wall-clock boundary
 pub async fn collect_and_push(
     client: &Client,
     host: &DeviceName,
@@ -289,6 +290,7 @@ pub fn spawn_periodic(
 }
 
 /// Runs `board report-host` from the CLI.
+#[allow(clippy::disallowed_methods)] // host collector CLI wall-clock boundary
 pub async fn run_cli(
     home: &Home,
     config_path: Option<&Path>,
@@ -402,6 +404,7 @@ fn collect_versions(probes: &BTreeMap<String, Vec<String>>) -> BTreeMap<String, 
     versions
 }
 
+#[allow(clippy::disallowed_methods)] // host OS probe wall-clock boundary
 fn collect_uptime_secs() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
@@ -735,6 +738,7 @@ pub fn parse_docker_ps_lines(raw: &str) -> Vec<ContainerStatus> {
     out
 }
 
+#[allow(clippy::disallowed_methods)] // host OS probe wall-clock boundary
 fn collect_systemd_services(units: &[String]) -> Vec<ServiceStatus> {
     let mut args = vec![
         "show".to_owned(),

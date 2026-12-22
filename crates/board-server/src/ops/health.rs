@@ -186,6 +186,12 @@ pub(crate) fn validate_health_report(mut req: HostHealthReport) -> Result<HostHe
         }
     }
     for alert in &mut req.alerts {
+        if alert.severity == AlertSeverity::Unknown {
+            return Err(invalid(
+                format!("alert {:?} has unknown severity", alert.name),
+                "send alert severity as info, warning, or critical",
+            ));
+        }
         if let Some(state) = &alert.state {
             let trimmed = state.trim();
             if trimmed.is_empty() {

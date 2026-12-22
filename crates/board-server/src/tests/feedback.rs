@@ -746,13 +746,13 @@ async fn resolve_is_for_the_owner_or_the_user() {
             "POST",
             &path,
             Some(A),
-            Some(json!({ "kind": "declined", "reason": "x".repeat(281) })),
+            Some(json!({ "kind": "declined", "reason": "x".repeat(2001) })),
         )
         .await;
     assert_eq!(code, 400);
     assert_eq!(
         v["next"],
-        "shorten reason to at most 280 characters, or put the detail in a note on the item"
+        "shorten reason to at most 2000 characters, or put the detail in a note on the item"
     );
     let (code, _, _) = t
         .fail(
@@ -1050,7 +1050,7 @@ async fn reports_are_validated() {
         json!({ "about": "board", "text": "  " }),
         json!({ "about": "board", "text": "x", "source": "signal" }),
         json!({ "about": "board", "text": "x", "signature": "s".repeat(121) }),
-        json!({ "about": "board", "text": "x".repeat(6001) }),
+        json!({ "about": "board", "text": "x".repeat(32001) }),
         json!({ "about": "board", "text": "x", "activity": "napping" }),
     ] {
         let (code, _, v) = t
@@ -1073,15 +1073,15 @@ async fn reports_are_validated() {
             "POST",
             "/v1/feedback",
             Some(A),
-            Some(json!({ "about": "board", "text": "x".repeat(6001) })),
+            Some(json!({ "about": "board", "text": "x".repeat(32001) })),
         )
         .await;
     assert_eq!(
         v["next"],
-        "shorten text to at most 6000 characters, or keep to what happened and what it cost, \
+        "shorten text to at most 32000 characters, or keep to what happened and what it cost, \
          and add the rest as notes on the item"
     );
-    let long = format!("{}\nrest", "word ".repeat(30));
+    let long = format!("{}\nrest", "word ".repeat(70));
     let filed = report(
         &t,
         A,
@@ -1089,7 +1089,7 @@ async fn reports_are_validated() {
     )
     .await;
     let title = filed["task"]["title"].as_str().unwrap();
-    assert_eq!(title.chars().count(), 120);
+    assert_eq!(title.chars().count(), 300);
     assert!(title.ends_with('…'));
     assert_eq!(filed["task"]["feedback"]["source"], "capture");
     // The signature keeps the first 72 characters, as before titles took 80/120, so reports
@@ -1250,14 +1250,16 @@ async fn errors_lists_recorded_errors_per_signature_since_a_time() {
     let t = setup().await;
     t.board("factory", &[]).await;
     let task = t.task(A, "factory", "Noted").await;
-    let long = "x".repeat(1501);
+    let long = "x".repeat(16001);
     let note = |n: usize| json!({ "agent": A, "kind": "note", "text": long[..n].to_owned() });
     let notes_path = format!("/v1/tasks/{task}/notes");
     let missing = |n: u32| format!("/v1/tasks/factory-{}", 100 + n);
     // Two over-long notes from one agent: under the signal threshold, so no item.
-    t.fail("POST", &notes_path, Some(A), Some(note(1501))).await;
+    t.fail("POST", &notes_path, Some(A), Some(note(16001)))
+        .await;
     t.advance(TimeDelta::hours(1));
-    t.fail("POST", &notes_path, Some(A), Some(note(1501))).await;
+    t.fail("POST", &notes_path, Some(A), Some(note(16001)))
+        .await;
     // Three lookups of missing tasks from two agents: a signal item.
     for (n, agent) in [A, B, A].into_iter().enumerate() {
         t.fail("GET", &missing(n as u32), Some(agent), None).await;
@@ -1634,7 +1636,7 @@ async fn kept_errors_older_than_the_signal_window_do_not_count_toward_a_signal()
 }
 
 const NOTE_ROUTE: &str = "POST /v1/tasks/{id}/notes";
-const LONG_NOTE: &str = "text is 1501 characters; the limit is 1500";
+const LONG_NOTE: &str = "text is 16001 characters; the limit is 16000";
 
 /// Records a refusal `agent`'s client made before sending a note.
 async fn client_refusal(t: &T, agent: &str, body: Value) -> (u16, Value) {
@@ -1670,7 +1672,7 @@ async fn a_client_refusal_is_recorded_under_the_signature_of_the_servers_own() {
             "POST",
             &format!("/v1/tasks/{task}/notes"),
             Some(B),
-            Some(json!({ "agent": B, "kind": "note", "text": "x".repeat(1501) })),
+            Some(json!({ "agent": B, "kind": "note", "text": "x".repeat(16001) })),
         )
         .await;
     assert_eq!((status, code.as_str()), (400, "invalid"), "{v}");
@@ -1740,7 +1742,7 @@ async fn a_signal_from_both_sources_says_which_answered_and_later_client_reports
             "POST",
             &format!("/v1/tasks/{task}/notes"),
             Some(agent),
-            Some(json!({ "agent": agent, "kind": "note", "text": "x".repeat(1501) })),
+            Some(json!({ "agent": agent, "kind": "note", "text": "x".repeat(16001) })),
         )
         .await;
     }
@@ -1843,7 +1845,11 @@ async fn every_route_a_client_may_name_is_routed() {
         let path = template
             .replace("{id}", "x")
             .replace("{slug}", "x")
-            .replace("{name}", "x");
+            .replace("{name}", "x")
+            .replace("{provider}", "x")
+            .replace("{account}", "x")
+            .replace("{host}", "x")
+            .replace("{job_key}", "x");
         let (status, v) = t.call(method, &path, Some(A), Some(json!({}))).await;
         assert_ne!(status.as_u16(), 405, "{route}");
         assert_ne!(v["message"], "no such endpoint", "{route}");

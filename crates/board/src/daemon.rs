@@ -3807,6 +3807,15 @@ impl<T: T3 + 'static> Daemon<T> {
                 }
                 self.state.workers.remove(&task_id);
                 if let Some(wt_id) = worker.worktree_id.as_deref() {
+                    let source_run_id = worker.run_id.as_deref().unwrap_or(wt_id);
+                    self.stash_build_cache_before_cleanup(
+                        wt_id,
+                        std::slice::from_ref(&task_id),
+                        "worker",
+                        source_run_id,
+                        now,
+                    )
+                    .await;
                     self.cleanup_worktree(wt_id, now).await;
                 }
             }
@@ -3850,6 +3859,17 @@ impl<T: T3 + 'static> Daemon<T> {
                             .finish_local_run_by_session(thread, LocalRunState::Finished, now);
                 }
                 if let Some(wt_id) = judge.worktree_id.as_deref() {
+                    if judge.kind == JudgeKind::Review {
+                        let source_run_id = judge.run_id.as_deref().unwrap_or(wt_id);
+                        self.stash_build_cache_before_cleanup(
+                            wt_id,
+                            &judge.tasks,
+                            "review",
+                            source_run_id,
+                            now,
+                        )
+                        .await;
+                    }
                     self.cleanup_worktree(wt_id, now).await;
                 }
             } else {
@@ -3881,6 +3901,7 @@ impl<T: T3 + 'static> Daemon<T> {
             branch: None,
             cost_units: claimed.run.cost_units,
             pid: None,
+            process_identity: None,
             state: LocalRunState::Intent,
             lease_expires_at: claimed.run.lease_expires_at,
             created_at: now,
@@ -4285,6 +4306,12 @@ impl<T: T3 + 'static> Daemon<T> {
                         )
                     });
                     merge_deferred_this_tick.insert(task_id.clone(), stamp);
+                }
+                if matches!(outcome, MergeOutcome::MergedAndDone { .. }) {
+                    let slug = project_for_task_config(&config_snapshot, &board, None)
+                        .map(|(rk, p)| crate::worktree::repo_slug(rk.as_deref(), &p))
+                        .unwrap_or_else(|| crate::worktree::repo_slug(None, &home_root));
+                    let _ = self.worktrees.remove_task_build_cache(&slug, task_id).await;
                 }
                 if let Some(pending) = finish_claimed_merge_run(
                     self.client(),
@@ -5040,7 +5067,7 @@ impl<T: T3 + 'static> Daemon<T> {
                         .ctx
                         .config
                         .base_branch(&board.slug, repo_key.as_deref());
-                    let (wt, worktree_note) = self
+                    let (wt, mut worktree_note) = self
                         .prepare_after_merge_worktree(
                             &detail.task.id,
                             &project,
@@ -5051,6 +5078,19 @@ impl<T: T3 + 'static> Daemon<T> {
                             now,
                         )
                         .await?;
+                    if runner_kind == "t3"
+                        && wt.is_some()
+                        && let Some(cache_note) = self
+                            .t3_review_build_cache_note(
+                                &project,
+                                repo_key.as_deref(),
+                                &tasks,
+                                run_id.as_str(),
+                            )
+                            .await
+                    {
+                        worktree_note = Some(append_worktree_note(worktree_note, &cache_note));
+                    }
                     let brief = crate::brief::judge_brief_with_options(
                         crate::brief::JudgeKind::AfterMerge,
                         &board.slug,
@@ -5084,7 +5124,7 @@ impl<T: T3 + 'static> Daemon<T> {
                         .chain(std::iter::once(detail.task.updated_at))
                         .max()
                         .unwrap_or(detail.task.updated_at);
-                    let (wt, worktree_note, pr_view) = match self
+                    let (wt, mut worktree_note, pr_view) = match self
                         .prepare_claimed_review_worktree(
                             board,
                             detail,
@@ -5271,6 +5311,19 @@ impl<T: T3 + 'static> Daemon<T> {
                             ));
                         }
                     };
+                    if runner_kind == "t3"
+                        && wt.is_some()
+                        && let Some(cache_note) = self
+                            .t3_review_build_cache_note(
+                                &project,
+                                repo_key.as_deref(),
+                                &tasks,
+                                run_id.as_str(),
+                            )
+                            .await
+                    {
+                        worktree_note = Some(append_worktree_note(worktree_note, &cache_note));
+                    }
                     let brief = crate::brief::judge_brief_with_options(
                         crate::brief::JudgeKind::Review,
                         &board.slug,
@@ -5418,6 +5471,22 @@ impl<T: T3 + 'static> Daemon<T> {
                 .create(&project, repo_key.as_deref(), run_id.as_str(), spec, now)
                 .await
                 .context("creating daemon-managed worktree")?;
+            if claimed.run.kind == RunKind::Review {
+                let seed_tasks: Vec<TaskId> = if claimed.tasks.is_empty() {
+                    claimed.task_id.iter().cloned().collect()
+                } else {
+                    claimed.tasks.clone()
+                };
+                self.seed_review_worktree_build_cache(
+                    &project,
+                    repo_key.as_deref(),
+                    &seed_tasks,
+                    run_id.as_str(),
+                    &managed.path,
+                    now,
+                )
+                .await;
+            }
             worktree_id = Some(managed.id);
             worktree_path = Some(managed.path.clone());
             branch = Some(managed.branch);
@@ -5871,6 +5940,7 @@ impl<T: T3 + 'static> Daemon<T> {
                     rec.meta_json = serde_json::to_string(&serde_json::Value::Object(obj)).ok();
                     if clear_pid {
                         rec.pid = None;
+                        rec.process_identity = None;
                     }
                     rec.updated_at = now;
                     if let Err(err) = self.db.upsert_local_run(&rec) {
@@ -6459,6 +6529,7 @@ impl<T: T3 + 'static> Daemon<T> {
                             LocalRunState::Cancelled,
                             None,
                             None,
+                            None,
                             true,
                             now,
                         );
@@ -6470,6 +6541,21 @@ impl<T: T3 + 'static> Daemon<T> {
                         let _ =
                             self.enqueue_transcript_archive(&run_id, Some(run.board.clone()), now);
                         if let Some(wt_id) = run.worktree_id.as_deref() {
+                            if matches!(run.kind, RunKind::Worker | RunKind::Review) {
+                                let stash_tasks: Vec<TaskId> = if run.tasks.is_empty() {
+                                    run.task_id.iter().cloned().collect()
+                                } else {
+                                    run.tasks.clone()
+                                };
+                                self.stash_build_cache_before_cleanup(
+                                    wt_id,
+                                    &stash_tasks,
+                                    run_kind_str(run.kind),
+                                    run_id.as_str(),
+                                    now,
+                                )
+                                .await;
+                            }
                             self.cleanup_worktree(wt_id, now).await;
                         }
                     }
@@ -6480,7 +6566,7 @@ impl<T: T3 + 'static> Daemon<T> {
             } else {
                 // Flush any trailing live events before closing the run.
                 let _ = self.flush_run_events_for(&run_id, now).await;
-                let (server_state, local_state, reason) = match status.state {
+                let (desired_server_state, local_state, reason) = match status.state {
                     RunnerState::Succeeded => (RunState::Succeeded, LocalRunState::Finished, None),
                     RunnerState::Failed => (
                         RunState::Failed,
@@ -6500,6 +6586,15 @@ impl<T: T3 + 'static> Daemon<T> {
                     | RunnerState::Unknown => {
                         if status.runs.unwrap_or(0) > 0 {
                             (RunState::Succeeded, LocalRunState::Finished, None)
+                        } else if run.runner == "acp" {
+                            (
+                                RunState::Orphaned,
+                                LocalRunState::Orphaned,
+                                Some(format!(
+                                    "ACP run {run_id} interrupted before turn completed (runner state={:?}, runs={:?})",
+                                    status.state, status.runs
+                                )),
+                            )
                         } else {
                             (
                                 RunState::Failed,
@@ -6509,31 +6604,72 @@ impl<T: T3 + 'static> Daemon<T> {
                         }
                     }
                 };
-                let collected_usage = runner
+                let expected_from = if run.waiting_external {
+                    RunState::WaitingExternal
+                } else {
+                    RunState::Running
+                };
+                let server_state = choose_valid_terminal(expected_from, desired_server_state)
+                    .unwrap_or(desired_server_state);
+                let collected_usage = match runner
                     .collect_token_usage(&handle)
                     .await
-                    .filter(RunTokenUsage::is_non_zero);
+                    .filter(RunTokenUsage::is_non_zero)
+                {
+                    Some(usage) => Some(usage),
+                    None => {
+                        self.collect_local_run_tokens(
+                            &run_id,
+                            &run.runner,
+                            run.native_id.as_deref(),
+                            run.agent_id.as_ref(),
+                            Some(run.started_at),
+                            Some(now),
+                        )
+                        .await
+                    }
+                };
                 let outcome_val = collected_usage.map(|usage| usage.to_outcome_json());
+                if server_state == RunState::Orphaned {
+                    // Trail Rule: record interruption before closing the runner or mutating state.
+                    self.record_drop(
+                        "managed_run_interrupted",
+                        Some(&run.board),
+                        run.task_id.as_ref(),
+                        run.agent_id.as_ref(),
+                        reason
+                            .as_deref()
+                            .unwrap_or("interrupted managed run finalized as orphaned"),
+                        serde_json::json!({
+                            "run_id": run_id,
+                            "kind": run.kind,
+                            "runner": run.runner,
+                            "native_id": run.native_id,
+                            "runner_state": status.state,
+                            "runs": status.runs,
+                            "target_state": server_state,
+                            "outcome": outcome_val,
+                        }),
+                        now,
+                    );
+                }
                 runner.close(&handle).await;
                 let mut settled = true;
-                if let Err(err) = self
-                    .client()
-                    .update_run(
+                let mut final_server_state: Option<RunState> = None;
+                match self
+                    .patch_run_terminal(
                         &run_id,
-                        &UpdateRun {
-                            state: Some(server_state),
-                            reason: reason.clone(),
-                            outcome: outcome_val.clone().map(Some),
-                            ..UpdateRun::default()
-                        },
+                        expected_from,
+                        desired_server_state,
+                        reason.clone(),
+                        collected_usage,
                     )
                     .await
                 {
-                    if error_code(&err) == Some(ErrorCode::InvalidTransition) {
-                        if let Some(usage) = collected_usage {
-                            self.patch_missing_run_tokens(&run_id, None, usage).await;
-                        }
-                    } else if error_code(&err) != Some(ErrorCode::NotFound) {
+                    Ok(state) => {
+                        final_server_state = Some(state);
+                    }
+                    Err(err) => {
                         settled = false;
                         tracing::warn!(
                             "updating ended managed run {run_id} to {server_state:?}: {err:#}; keeping local_runs row active for retry"
@@ -6552,7 +6688,7 @@ impl<T: T3 + 'static> Daemon<T> {
                         );
                     }
                 }
-                if server_state == RunState::Succeeded {
+                if final_server_state == Some(RunState::Succeeded) {
                     self.llm_spawn_backoffs.clear_runner(&run.runner);
                     self.clear_runner_auth_backoff(&run.runner);
                 }
@@ -6560,6 +6696,7 @@ impl<T: T3 + 'static> Daemon<T> {
                     let _ = self.db.update_local_run_runtime(
                         run_id.as_str(),
                         local_state,
+                        None,
                         None,
                         None,
                         true,
@@ -6573,6 +6710,21 @@ impl<T: T3 + 'static> Daemon<T> {
                 }
                 let _ = self.enqueue_transcript_archive(&run_id, Some(run.board.clone()), now);
                 if let Some(wt_id) = run.worktree_id.as_deref() {
+                    if matches!(run.kind, RunKind::Worker | RunKind::Review) {
+                        let stash_tasks: Vec<TaskId> = if run.tasks.is_empty() {
+                            run.task_id.iter().cloned().collect()
+                        } else {
+                            run.tasks.clone()
+                        };
+                        self.stash_build_cache_before_cleanup(
+                            wt_id,
+                            &stash_tasks,
+                            run_kind_str(run.kind),
+                            run_id.as_str(),
+                            now,
+                        )
+                        .await;
+                    }
                     self.cleanup_worktree(wt_id, now).await;
                 }
             }
@@ -6636,6 +6788,7 @@ impl<T: T3 + 'static> Daemon<T> {
                     pending.local_state,
                     None,
                     None,
+                    None,
                     true,
                     now,
                 ) {
@@ -6660,6 +6813,36 @@ impl<T: T3 + 'static> Daemon<T> {
                 continue;
             }
 
+            let acp_guard_ctx = crate::process_identity::ProcessGuardContext {
+                home: &self.ctx.home,
+                now,
+                run_id: &rec.run_id,
+                action: "reconcile_stale_local_runs",
+            };
+            let acp_verification = if rec.runner == "acp" {
+                Some(crate::acp_runner::verify_persisted_process_group(
+                    rec.pid,
+                    rec.process_identity.as_ref(),
+                    &acp_guard_ctx,
+                ))
+            } else {
+                None
+            };
+            let acp_alive = matches!(
+                acp_verification,
+                Some(crate::process_identity::ProcessVerification::Verified(_))
+            );
+            let acp_mismatch_note = match acp_verification {
+                Some(crate::process_identity::ProcessVerification::Mismatch(ref m)) => {
+                    Some(format!(
+                        "; process identity mismatch ({}, trail: state/acp-process-mismatches.jsonl): {}",
+                        m.reason.as_str(),
+                        m.detail
+                    ))
+                }
+                _ => None,
+            };
+
             let mut server_run_for_tokens: Option<board_proto::Run> = None;
             let decision: Option<(Option<RunState>, LocalRunState, String, bool)> = if let Some(
                 ref run_id,
@@ -6674,29 +6857,30 @@ impl<T: T3 + 'static> Daemon<T> {
                             RunState::Orphaned => LocalRunState::Orphaned,
                             _ => LocalRunState::Failed,
                         };
-                        let teardown_acp =
-                            rec.runner == "acp" && crate::acp_runner::process_group_alive(rec.pid);
+                        let teardown_acp = rec.runner == "acp" && acp_alive;
                         let srv_state = server_run.state;
                         server_run_for_tokens = Some(server_run);
+                        let mismatch_suffix = acp_mismatch_note.as_deref().unwrap_or("");
                         Some((
                             None,
                             local_state,
                             format!(
-                                "server run {run_id} is already terminal ({srv_state:?}); reconciling stale local_runs row (was {:?})",
+                                "server run {run_id} is already terminal ({srv_state:?}); reconciling stale local_runs row (was {:?}){mismatch_suffix}",
                                 rec.state
                             ),
                             teardown_acp,
                         ))
                     }
                     Err(err) if error_code(&err) == Some(ErrorCode::NotFound) => {
-                        if rec.runner == "acp" && crate::acp_runner::process_group_alive(rec.pid) {
+                        if rec.runner == "acp" && acp_alive {
                             None
                         } else {
+                            let mismatch_suffix = acp_mismatch_note.as_deref().unwrap_or("");
                             Some((
                                 None,
                                 LocalRunState::Orphaned,
                                 format!(
-                                    "server run {run_id} not found (404); reconciling stale local_runs row (was {:?})",
+                                    "server run {run_id} not found (404); reconciling stale local_runs row (was {:?}){mismatch_suffix}",
                                     rec.state
                                 ),
                                 false,
@@ -6736,8 +6920,13 @@ impl<T: T3 + 'static> Daemon<T> {
                                 ))
                             }
                         } else if rec.state == LocalRunState::Intent || rec.session_id.is_none() {
+                            let desired = if rec.runner == "acp" {
+                                RunState::Orphaned
+                            } else {
+                                RunState::Failed
+                            };
                             Some((
-                                choose_valid_terminal(srv_state, RunState::Failed),
+                                choose_valid_terminal(srv_state, desired),
                                 LocalRunState::Orphaned,
                                 format!(
                                     "untracked {} run {run_id} stuck in {:?} without session handle across restart (server {srv_state:?})",
@@ -6746,14 +6935,15 @@ impl<T: T3 + 'static> Daemon<T> {
                                 false,
                             ))
                         } else if rec.runner == "acp" {
-                            if crate::acp_runner::process_group_alive(rec.pid) {
+                            if acp_alive {
                                 None
                             } else {
+                                let mismatch_suffix = acp_mismatch_note.as_deref().unwrap_or("");
                                 Some((
-                                    choose_valid_terminal(srv_state, RunState::Failed),
+                                    choose_valid_terminal(srv_state, RunState::Orphaned),
                                     LocalRunState::Orphaned,
                                     format!(
-                                        "untracked ACP run {run_id} process {:?} is no longer alive (server {srv_state:?})",
+                                        "untracked ACP run {run_id} process {:?} is no longer alive (server {srv_state:?}){mismatch_suffix}",
                                         rec.pid
                                     ),
                                     false,
@@ -6836,13 +7026,14 @@ impl<T: T3 + 'static> Daemon<T> {
             } else if rec.runner == DETERMINISTIC_RUNNER_KIND
                 || rec.state == LocalRunState::Intent
                 || rec.session_id.is_none()
-                || (rec.runner == "acp" && !crate::acp_runner::process_group_alive(rec.pid))
+                || (rec.runner == "acp" && !acp_alive)
             {
+                let mismatch_suffix = acp_mismatch_note.as_deref().unwrap_or("");
                 Some((
                     None,
                     LocalRunState::Orphaned,
                     format!(
-                        "untracked local-only {} run {} has no active handle (was {:?})",
+                        "untracked local-only {} run {} has no active handle (was {:?}){mismatch_suffix}",
                         rec.runner, rec.run_id, rec.state
                     ),
                     false,
@@ -6897,9 +7088,11 @@ impl<T: T3 + 'static> Daemon<T> {
                 now,
             );
             if teardown_acp {
-                crate::acp_runner::terminate_detached_process_group(
+                let _ = crate::acp_runner::terminate_detached_process_group(
                     rec.pid,
+                    rec.process_identity.as_ref(),
                     Duration::from_secs(2),
+                    &acp_guard_ctx,
                 )
                 .await;
             }
@@ -6987,10 +7180,15 @@ impl<T: T3 + 'static> Daemon<T> {
                 )
                 .await;
             }
-            if let Err(err) =
-                self.db
-                    .update_local_run_runtime(&rec.run_id, local_state, None, None, true, now)
-            {
+            if let Err(err) = self.db.update_local_run_runtime(
+                &rec.run_id,
+                local_state,
+                None,
+                None,
+                None,
+                true,
+                now,
+            ) {
                 tracing::warn!(
                     "marking stale local_runs row {} as {:?}: {err:#}",
                     rec.run_id,
@@ -7085,8 +7283,10 @@ impl<T: T3 + 'static> Daemon<T> {
             let desired_state = match local_rec.as_ref().map(|r| r.state) {
                 Some(LocalRunState::Finished) => RunState::Succeeded,
                 Some(LocalRunState::Cancelled) => RunState::Cancelled,
-                Some(LocalRunState::Failed | LocalRunState::Orphaned) => RunState::Failed,
+                Some(LocalRunState::Orphaned) => RunState::Orphaned,
+                Some(LocalRunState::Failed) => RunState::Failed,
                 None if srv_run.state == RunState::Leased => RunState::Cancelled,
+                None if srv_run.runner == "acp" => RunState::Orphaned,
                 _ => RunState::Failed,
             };
             let Some(target_state) = choose_valid_terminal(srv_run.state, desired_state) else {
@@ -7102,6 +7302,23 @@ impl<T: T3 + 'static> Daemon<T> {
                     srv_run.runner, srv_run.id, srv_run.state, self.ctx.device
                 ),
             };
+            let backfill_tokens = if srv_run.runner != DETERMINISTIC_RUNNER_KIND
+                && !outcome_has_tokens(srv_run.outcome.as_ref())
+            {
+                self.collect_local_run_tokens(
+                    &srv_run.id,
+                    &srv_run.runner,
+                    local_rec.as_ref().and_then(|r| r.session_id.as_deref()),
+                    srv_run.agent_id.as_ref(),
+                    srv_run.started_at.or(Some(srv_run.created_at)),
+                    srv_run.ended_at,
+                )
+                .await
+            } else {
+                None
+            };
+            let outcome = backfill_tokens
+                .map(|usage| Some(usage.merge_into_outcome_json(srv_run.outcome.as_ref())));
 
             // Trail Rule: record reconciliation before mutating server state.
             self.record_drop(
@@ -7117,6 +7334,7 @@ impl<T: T3 + 'static> Daemon<T> {
                     "server_state": srv_run.state,
                     "target_state": target_state,
                     "local_state": local_rec.as_ref().map(|r| r.state),
+                    "outcome": outcome.as_ref().and_then(|o| o.as_ref()),
                 }),
                 now,
             );
@@ -7128,6 +7346,7 @@ impl<T: T3 + 'static> Daemon<T> {
                     &UpdateRun {
                         state: Some(target_state),
                         reason: Some(clip_run_reason(&cause)),
+                        outcome,
                         ..UpdateRun::default()
                     },
                 )
@@ -7145,6 +7364,12 @@ impl<T: T3 + 'static> Daemon<T> {
                     reconciled += 1;
                 }
                 Err(err) if is_terminal_patch_settled(&err) => {
+                    if error_code(&err) == Some(ErrorCode::InvalidTransition)
+                        && let Some(usage) = backfill_tokens
+                    {
+                        self.patch_missing_run_tokens(&srv_run.id, None, usage)
+                            .await;
+                    }
                     let _ = self.db.remove_resource(&format!("run:{}", srv_run.id));
                     reconciled += 1;
                 }
@@ -8714,8 +8939,327 @@ impl<T: T3 + 'static> Daemon<T> {
                     .filter_map(|r| r.worktree_id.clone()),
             )
             .collect();
+        if let Ok(records) = self.worktrees.records() {
+            for record in records {
+                if active.contains(&record.id)
+                    || record.status == crate::worktree::WorktreeStatus::DirtySkipped
+                {
+                    continue;
+                }
+                if let Ok(Some(local_run)) = self.db.get_local_run(&record.id)
+                    && matches!(local_run.kind.as_str(), "worker" | "review" | "after-merge")
+                    && let Some(task_id) = local_run.task_id.as_ref()
+                {
+                    self.stash_build_cache_before_cleanup(
+                        &record.id,
+                        std::slice::from_ref(task_id),
+                        &local_run.kind,
+                        &local_run.run_id,
+                        now,
+                    )
+                    .await;
+                }
+            }
+        }
         if let Err(err) = self.worktrees.cleanup_ended(&active, now).await {
             tracing::warn!("cleaning up ended worktrees: {err:#}");
+        }
+        if let Err(err) = self.worktrees.prune_build_cache(now).await {
+            tracing::warn!("pruning build cache: {err:#}");
+        }
+    }
+
+    /// Collects candidate `target/` build-cache directories for a review of `tasks`, ordered
+    /// newest-first across `local_runs`, live in-memory runs, and the per-task stashed CoW
+    /// build cache. Never returns `project`'s shared `target/` or `exclude_worktree`'s own
+    /// `target/`.
+    pub(super) async fn collect_review_build_cache_candidates(
+        &self,
+        project: &Path,
+        repo_key: Option<&str>,
+        tasks: &[TaskId],
+        exclude_run_id: &str,
+        exclude_worktree: Option<&Path>,
+    ) -> Vec<crate::worktree::BuildCacheCandidate> {
+        let slug = crate::worktree::repo_slug(repo_key, project);
+        let canon_project = std::fs::canonicalize(project).ok();
+        let canon_exclude = exclude_worktree.and_then(|p| std::fs::canonicalize(p).ok());
+        let is_excluded_wt = |wt: &Path| {
+            let canon_wt = std::fs::canonicalize(wt).ok();
+            let same_project = match (canon_wt.as_deref(), canon_project.as_deref()) {
+                (Some(a), Some(b)) => a == b,
+                _ => wt == project,
+            };
+            let same_exclude = exclude_worktree.is_some_and(|ex| {
+                match (canon_wt.as_deref(), canon_exclude.as_deref()) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => wt == ex,
+                }
+            });
+            same_project || same_exclude
+        };
+
+        let mut candidates: Vec<crate::worktree::BuildCacheCandidate> = Vec::new();
+        for task_id in tasks {
+            if let Ok(rows) = self.db.list_local_runs_for_task(task_id) {
+                for rec in rows {
+                    if !matches!(rec.kind.as_str(), "worker" | "review" | "after-merge") {
+                        continue;
+                    }
+                    if !exclude_run_id.is_empty() && rec.run_id == exclude_run_id {
+                        continue;
+                    }
+                    let mut wt = rec
+                        .worktree_path
+                        .filter(|p| !p.as_os_str().is_empty() && !is_excluded_wt(p));
+                    if wt.is_none()
+                        && rec.runner == "t3"
+                        && let Some(tid) = rec.session_id.as_deref()
+                        && let Ok(Ok(Some(info))) =
+                            tokio::time::timeout(self.timing.thread_check, self.t3.thread_info(tid))
+                                .await
+                    {
+                        wt = info
+                            .worktree
+                            .filter(|p| !p.as_os_str().is_empty() && !is_excluded_wt(p));
+                    }
+                    if let Some(wt_path) = wt {
+                        candidates.push(crate::worktree::BuildCacheCandidate {
+                            target_dir: wt_path.join("target"),
+                            source_label: format!("{} worktree ({})", rec.kind, rec.run_id),
+                            updated_at: rec.updated_at,
+                        });
+                    }
+                }
+            }
+
+            if let Some(worker) = self.state.workers.get(task_id)
+                && worker.run_id.as_deref() != Some(exclude_run_id)
+                && let Some(wt_path) = worker.worktree_path.as_deref()
+                && !is_excluded_wt(wt_path)
+            {
+                candidates.push(crate::worktree::BuildCacheCandidate {
+                    target_dir: wt_path.join("target"),
+                    source_label: format!(
+                        "worker worktree ({})",
+                        worker.run_id.as_deref().unwrap_or("live")
+                    ),
+                    updated_at: worker.started_at,
+                });
+            }
+
+            for judge in &self.state.judges {
+                if judge.kind != JudgeKind::Review || !judge.tasks.contains(task_id) {
+                    continue;
+                }
+                if !exclude_run_id.is_empty() && judge.run_id.as_deref() == Some(exclude_run_id) {
+                    continue;
+                }
+                if let Some(wt_path) = judge.worktree_path.as_deref()
+                    && !is_excluded_wt(wt_path)
+                {
+                    candidates.push(crate::worktree::BuildCacheCandidate {
+                        target_dir: wt_path.join("target"),
+                        source_label: format!(
+                            "review worktree ({})",
+                            judge.run_id.as_deref().unwrap_or("live")
+                        ),
+                        updated_at: judge.started_at,
+                    });
+                }
+            }
+
+            for run in self.state.managed_runs.values() {
+                if !matches!(run.kind, RunKind::Worker | RunKind::Review) {
+                    continue;
+                }
+                if !exclude_run_id.is_empty() && run.run_id.as_str() == exclude_run_id {
+                    continue;
+                }
+                let matches_task =
+                    run.task_id.as_ref() == Some(task_id) || run.tasks.contains(task_id);
+                if !matches_task {
+                    continue;
+                }
+                if let Some(wt_path) = run.worktree_path.as_deref()
+                    && !is_excluded_wt(wt_path)
+                {
+                    candidates.push(crate::worktree::BuildCacheCandidate {
+                        target_dir: wt_path.join("target"),
+                        source_label: format!(
+                            "{} worktree ({})",
+                            run_kind_str(run.kind),
+                            run.run_id
+                        ),
+                        updated_at: run.last_renewed_at.unwrap_or(run.started_at),
+                    });
+                }
+            }
+
+            if let Some(stashed) = self.worktrees.task_build_cache_candidate(&slug, task_id) {
+                candidates.push(stashed);
+            }
+        }
+
+        candidates.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.target_dir.cmp(&b.target_dir))
+        });
+
+        let mut seen = BTreeSet::new();
+        candidates.retain(|c| {
+            let key = std::fs::canonicalize(&c.target_dir).unwrap_or_else(|_| c.target_dir.clone());
+            seen.insert(key)
+        });
+        candidates
+    }
+
+    /// Seeds a freshly created daemon-managed review worktree's `target/` directory via CoW
+    /// clone before spawning the review runner. Best-effort: never blocks or fails the review
+    /// launch when no cache exists or CoW cloning is unsupported.
+    pub(super) async fn seed_review_worktree_build_cache(
+        &self,
+        project: &Path,
+        repo_key: Option<&str>,
+        tasks: &[TaskId],
+        run_id: &str,
+        dst_worktree: &Path,
+        now: Timestamp,
+    ) {
+        if tasks.is_empty() {
+            return;
+        }
+        let candidates = self
+            .collect_review_build_cache_candidates(
+                project,
+                repo_key,
+                tasks,
+                run_id,
+                Some(dst_worktree),
+            )
+            .await;
+        if candidates.is_empty() {
+            return;
+        }
+        match self
+            .worktrees
+            .seed_review_target(dst_worktree, project, &candidates, now)
+            .await
+        {
+            Ok(crate::worktree::BuildCacheSeedOutcome::Seeded {
+                source_target,
+                source_label,
+            }) => {
+                tracing::info!(
+                    "review run {run_id}: seeded {}/target via CoW clone from {source_label} ({})",
+                    dst_worktree.display(),
+                    source_target.display()
+                );
+            }
+            Ok(crate::worktree::BuildCacheSeedOutcome::NotSeeded { reason }) => {
+                tracing::debug!(
+                    "review run {run_id}: build cache not seeded into {} ({reason})",
+                    dst_worktree.display()
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "review run {run_id}: build cache seeding failed for {}: {err:#}; proceeding with empty target/",
+                    dst_worktree.display()
+                );
+            }
+        }
+    }
+
+    /// Returns a brief hint for legacy T3-managed review worktrees pointing at the newest
+    /// existing non-empty `target/` directory for `tasks`, so the T3 judge can CoW-clone it
+    /// before its first build without racing the daemon.
+    pub(super) async fn t3_review_build_cache_note(
+        &self,
+        project: &Path,
+        repo_key: Option<&str>,
+        tasks: &[TaskId],
+        exclude_run_id: &str,
+    ) -> Option<String> {
+        if tasks.is_empty() {
+            return None;
+        }
+        let candidates = self
+            .collect_review_build_cache_candidates(project, repo_key, tasks, exclude_run_id, None)
+            .await;
+        for cand in candidates {
+            let Ok(meta) = tokio::fs::symlink_metadata(&cand.target_dir).await else {
+                continue;
+            };
+            if !meta.file_type().is_dir() {
+                continue;
+            }
+            let Ok(mut rd) = tokio::fs::read_dir(&cand.target_dir).await else {
+                continue;
+            };
+            if matches!(rd.next_entry().await, Ok(Some(_))) {
+                return Some(crate::brief::review_build_cache_note(&cand.target_dir));
+            }
+        }
+        None
+    }
+
+    /// Preserves a worker or review worktree's `target/` directory in the per-task CoW build
+    /// cache right before [`Self::cleanup_worktree`] removes the worktree, so a following
+    /// review or re-review can still seed from it.
+    pub(super) async fn stash_build_cache_before_cleanup(
+        &self,
+        worktree_id: &str,
+        tasks: &[TaskId],
+        source_kind: &str,
+        source_run_id: &str,
+        now: Timestamp,
+    ) {
+        if tasks.is_empty() {
+            return;
+        }
+        let record = match self.worktrees.store().get(worktree_id) {
+            Ok(Some(rec)) => rec,
+            _ => return,
+        };
+        if !record.path.join("target").exists() {
+            return;
+        }
+        for task_id in tasks {
+            match self
+                .worktrees
+                .stash_build_cache(
+                    &record.repo_slug,
+                    task_id,
+                    &record.path,
+                    source_kind,
+                    source_run_id,
+                    now,
+                )
+                .await
+            {
+                Ok(crate::worktree::BuildCacheStashOutcome::Stashed { cache_target }) => {
+                    tracing::debug!(
+                        "stashed build cache for {task_id} from {source_kind} {source_run_id} at {}",
+                        cache_target.display()
+                    );
+                }
+                Ok(
+                    crate::worktree::BuildCacheStashOutcome::NoTarget
+                    | crate::worktree::BuildCacheStashOutcome::Unsupported { .. },
+                ) => {}
+                Ok(crate::worktree::BuildCacheStashOutcome::Failed { error }) => {
+                    tracing::warn!(
+                        "stashing build cache for {task_id} from {worktree_id} failed: {error}"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "stashing build cache for {task_id} from {worktree_id} failed: {err:#}"
+                    );
+                }
+            }
         }
     }
 
@@ -9574,6 +10118,15 @@ impl<T: T3 + 'static> Daemon<T> {
                 }
                 self.sync_resource_ledger(now);
                 if let Some(wt_id) = worker.worktree_id.as_deref() {
+                    let source_run_id = worker.run_id.as_deref().unwrap_or(wt_id);
+                    self.stash_build_cache_before_cleanup(
+                        wt_id,
+                        std::slice::from_ref(&task),
+                        "worker",
+                        source_run_id,
+                        now,
+                    )
+                    .await;
                     self.cleanup_worktree(wt_id, now).await;
                 }
             }
@@ -9949,6 +10502,7 @@ impl<T: T3 + 'static> Daemon<T> {
             branch: intended_branch,
             cost_units,
             pid: None,
+            process_identity: None,
             state: LocalRunState::Intent,
             lease_expires_at: None,
             created_at: now,
@@ -12808,6 +13362,7 @@ pub fn lock_watch(home: &Home) -> Result<WatchLock> {
 
 /// Runs the daemon until interrupted or stopped (or one pass with `once`). Refuses to
 /// start while another daemon runs for the same `$BOARD_HOME`.
+#[allow(clippy::disallowed_methods)] // top-level daemon loop wall-clock boundary
 pub async fn run(home: Home, once: bool) -> Result<()> {
     let _lock = lock_watch(&home)?;
     // Listen first, so a stop during start-up is handled once the loop runs.
@@ -13150,15 +13705,342 @@ impl<T: T3 + 'static> Daemon<T> {
         Ok(())
     }
 
-    /// Sends what is queued, within [`Timing::stop_budget`], and saves the state before
-    /// exiting. A flush cut short, here or by the stop request, loses nothing still queued;
-    /// lines it was sending count as maybe delivered, to be looked for in the thread.
-    async fn stop(&mut self) -> Result<()> {
+    /// Sends a terminal `PATCH /v1/runs/{id}` transition for `run_id`, resolving state skew
+    /// via [`choose_valid_terminal`] (or backfilling missing token usage when the server run
+    /// is already terminal).
+    ///
+    /// Returns `Ok(final_server_state)` when settled on the server (including `404 NotFound`
+    /// or already-terminal), or `Err(err)` on transient failures that should be deferred via
+    /// [`Self::defer_local_run_terminal_sync`].
+    async fn patch_run_terminal(
+        &self,
+        run_id: &RunId,
+        expected_from: RunState,
+        desired_state: RunState,
+        reason: Option<String>,
+        collected_usage: Option<RunTokenUsage>,
+    ) -> Result<RunState> {
+        let initial_state =
+            choose_valid_terminal(expected_from, desired_state).unwrap_or(desired_state);
+        let outcome_val = collected_usage.map(|usage| usage.to_outcome_json());
+        match self
+            .client()
+            .update_run(
+                run_id,
+                &UpdateRun {
+                    state: Some(initial_state),
+                    reason: reason.clone(),
+                    outcome: outcome_val.clone().map(Some),
+                    ..UpdateRun::default()
+                },
+            )
+            .await
+        {
+            Ok(updated) => Ok(updated.state),
+            Err(err) if error_code(&err) == Some(ErrorCode::NotFound) => Ok(initial_state),
+            Err(err) if error_code(&err) == Some(ErrorCode::InvalidTransition) => {
+                match self.client().get_run(run_id).await {
+                    Ok(srv) if srv.state.is_terminal() => {
+                        if let Some(usage) = collected_usage {
+                            self.patch_missing_run_tokens(
+                                run_id,
+                                Some(srv.outcome.as_ref()),
+                                usage,
+                            )
+                            .await;
+                        }
+                        Ok(srv.state)
+                    }
+                    Ok(srv) => {
+                        let Some(fallback_state) = choose_valid_terminal(srv.state, desired_state)
+                        else {
+                            return Ok(srv.state);
+                        };
+                        let outcome = collected_usage
+                            .map(|usage| Some(usage.merge_into_outcome_json(srv.outcome.as_ref())));
+                        match self
+                            .client()
+                            .update_run(
+                                run_id,
+                                &UpdateRun {
+                                    state: Some(fallback_state),
+                                    reason,
+                                    outcome,
+                                    ..UpdateRun::default()
+                                },
+                            )
+                            .await
+                        {
+                            Ok(updated) => Ok(updated.state),
+                            Err(retry_err)
+                                if error_code(&retry_err) == Some(ErrorCode::NotFound) =>
+                            {
+                                Ok(fallback_state)
+                            }
+                            Err(retry_err)
+                                if error_code(&retry_err) == Some(ErrorCode::InvalidTransition) =>
+                            {
+                                if let Some(usage) = collected_usage {
+                                    self.patch_missing_run_tokens(run_id, None, usage).await;
+                                }
+                                Ok(fallback_state)
+                            }
+                            Err(retry_err) => Err(retry_err),
+                        }
+                    }
+                    Err(get_err) if error_code(&get_err) == Some(ErrorCode::NotFound) => {
+                        Ok(initial_state)
+                    }
+                    Err(get_err) => Err(get_err),
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Finalizes all in-flight ACP runs tracked in `managed_runs` on graceful daemon shutdown
+    /// (`Daemon::stop`): tears down local child processes, preserves cumulative partial token
+    /// usage (in-memory or from the ACP transcript JSONL), writes a Trail Rule record before
+    /// mutating server/local state, transitions runs to `preempted` (or `orphaned` via
+    /// [`choose_valid_terminal`]) on the server and `orphaned` in `daemon.db` (deferring
+    /// `pending_terminal_sync` if the server is unreachable or the stop budget expires), and
+    /// leaves non-ACP (e.g. T3) runs intact across the restart.
+    async fn finalize_in_flight_acp_runs_on_stop(
+        &mut self,
+        now: Timestamp,
+        deadline: tokio::time::Instant,
+    ) {
+        let acp_run_ids = self.active_acp_run_ids();
+        if acp_run_ids.is_empty() {
+            return;
+        }
+        for run_id in acp_run_ids {
+            let Some(run) = self.state.managed_runs.get(&run_id).cloned() else {
+                continue;
+            };
+            let runner = self.runners.resolve(Some(&run.runner)).ok();
+            let handle = run.native_id.as_deref().map(|native_id| {
+                let mut h = RunHandle::new(&run.runner, native_id);
+                if let Some(wd) = &run.worktree_path {
+                    h = h.with_workdir(wd);
+                }
+                if let Some(aid) = &run.agent_id {
+                    h = h.with_agent_id(aid.clone());
+                }
+                h
+            });
+
+            // Collect partial token usage before closing the runner removes the in-memory slot.
+            let runner_usage =
+                if let (Some(runner), Some(handle)) = (runner.as_ref(), handle.as_ref()) {
+                    runner
+                        .collect_token_usage(handle)
+                        .await
+                        .filter(RunTokenUsage::is_non_zero)
+                } else {
+                    None
+                };
+            let mut collected_usage = match runner_usage {
+                Some(usage) => Some(usage),
+                None => {
+                    self.collect_local_run_tokens(
+                        &run_id,
+                        &run.runner,
+                        run.native_id.as_deref(),
+                        run.agent_id.as_ref(),
+                        Some(run.started_at),
+                        Some(now),
+                    )
+                    .await
+                }
+            };
+            let expected_from = if run.waiting_external {
+                RunState::WaitingExternal
+            } else {
+                RunState::Running
+            };
+            let target_server_state = choose_valid_terminal(expected_from, RunState::Preempted)
+                .unwrap_or(RunState::Orphaned);
+            let reason = clip_run_reason(&format!(
+                "daemon stopping on {}: interrupted in-flight ACP run {run_id}",
+                self.ctx.device
+            ));
+
+            // Trail Rule ("Record before you act"): persist drop record before tearing down
+            // the local child process or mutating server/daemon.db state.
+            self.record_drop(
+                "daemon_stop_acp_preempted",
+                Some(&run.board),
+                run.task_id.as_ref(),
+                run.agent_id.as_ref(),
+                &reason,
+                serde_json::json!({
+                    "run_id": run_id,
+                    "kind": run.kind,
+                    "runner": run.runner,
+                    "native_id": run.native_id,
+                    "target_state": target_server_state,
+                    "outcome": collected_usage.map(|usage| usage.to_outcome_json()),
+                }),
+                now,
+            );
+
+            let (local_pid, local_identity) = self
+                .db
+                .get_local_run(run_id.as_str())
+                .ok()
+                .flatten()
+                .map(|rec| (rec.pid, rec.process_identity))
+                .unwrap_or((None, None));
+
+            // Stop the child process cleanly within a bounded share of the remaining stop budget.
+            let mut closed_cleanly = false;
+            if let (Some(runner), Some(handle)) = (runner.as_ref(), handle.as_ref()) {
+                let close_budget = deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .min(Duration::from_secs(2));
+                // Even when the stop budget is already exhausted, briefly poll `close()` first so
+                // the runner drops its supervisor control channel before any fallback process-group
+                // kill (avoiding a race where the supervisor treats EOF as Failed).
+                let initial_budget = close_budget.max(Duration::from_millis(50));
+                closed_cleanly = tokio::time::timeout(initial_budget, runner.close(handle))
+                    .await
+                    .is_ok();
+            }
+            if !closed_cleanly && local_pid.is_some() {
+                let guard_ctx = crate::process_identity::ProcessGuardContext {
+                    home: &self.ctx.home,
+                    now,
+                    run_id: run_id.as_str(),
+                    action: "daemon_stop_acp_preempted",
+                };
+                if matches!(
+                    crate::acp_runner::terminate_detached_process_group(
+                        local_pid,
+                        local_identity.as_ref(),
+                        Duration::from_millis(80),
+                        &guard_ctx,
+                    )
+                    .await,
+                    crate::acp_runner::TerminateDetachedOutcome::Signaled
+                ) && let (Some(runner), Some(handle)) = (runner.as_ref(), handle.as_ref())
+                {
+                    let _ = tokio::time::timeout(Duration::from_millis(200), runner.close(handle))
+                        .await;
+                }
+            }
+
+            // Re-check local transcript JSONL after child teardown in case final usage flushed
+            // during exit.
+            if collected_usage.is_none() {
+                collected_usage = self
+                    .collect_local_run_tokens(
+                        &run_id,
+                        &run.runner,
+                        run.native_id.as_deref(),
+                        run.agent_id.as_ref(),
+                        Some(run.started_at),
+                        Some(now),
+                    )
+                    .await;
+            }
+            let outcome_val = collected_usage.map(|usage| usage.to_outcome_json());
+
+            let patch_budget = deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .min(Duration::from_secs(3));
+            let patch_outcome = if patch_budget.is_zero() {
+                Err(anyhow::anyhow!("stop budget exhausted before server PATCH"))
+            } else {
+                match tokio::time::timeout(
+                    patch_budget,
+                    self.patch_run_terminal(
+                        &run_id,
+                        expected_from,
+                        RunState::Preempted,
+                        Some(reason.clone()),
+                        collected_usage,
+                    ),
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => Err(anyhow::anyhow!(
+                        "server PATCH timed out after {}ms during daemon stop",
+                        patch_budget.as_millis()
+                    )),
+                }
+            };
+
+            match patch_outcome {
+                Ok(_) => {
+                    let has_row = self
+                        .db
+                        .get_local_run(run_id.as_str())
+                        .ok()
+                        .flatten()
+                        .is_some();
+                    if has_row {
+                        let _ = self.db.update_local_run_runtime(
+                            run_id.as_str(),
+                            LocalRunState::Orphaned,
+                            None,
+                            None,
+                            None,
+                            true,
+                            now,
+                        );
+                    } else {
+                        let mut rec = local_run_from_managed(&run, now);
+                        rec.state = LocalRunState::Orphaned;
+                        rec.pid = None;
+                        rec.process_identity = None;
+                        let _ = self.db.upsert_local_run(&rec);
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "preempting in-flight ACP run {run_id} on server during stop: {err:#}; persisting pending_terminal_sync for next startup"
+                    );
+                    self.defer_local_run_terminal_sync(
+                        &run_id,
+                        &PendingTerminalSync {
+                            server_state: target_server_state,
+                            local_state: LocalRunState::Orphaned,
+                            reason: Some(reason),
+                            outcome: outcome_val,
+                        },
+                        true,
+                        Some(local_run_from_managed(&run, now)),
+                        now,
+                    );
+                }
+            }
+            let _ = self.db.remove_resource(&format!("run:{run_id}"));
+            self.state.managed_runs.remove(&run_id);
+            let _ = self.enqueue_transcript_archive(&run_id, Some(run.board.clone()), now);
+        }
+        self.sync_resource_ledger(now);
+    }
+
+    /// Finalizes in-flight ACP runs, sends what is queued within [`Timing::stop_budget`], and
+    /// saves the state before exiting. A flush cut short, here or by the stop request, loses
+    /// nothing still queued; lines it was sending count as maybe delivered, to be looked for
+    /// in the thread.
+    pub async fn stop(&mut self) -> Result<()> {
         tracing::info!("stopping");
         self.note_cut_sends();
         let budget = self.timing.stop_budget;
+        let deadline = tokio::time::Instant::now() + budget;
         let now = (self.clock)();
-        if tokio::time::timeout(budget, self.flush(now)).await.is_err() {
+        self.finalize_in_flight_acp_runs_on_stop(now, deadline)
+            .await;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero()
+            || tokio::time::timeout(remaining, self.flush(now))
+                .await
+                .is_err()
+        {
             tracing::warn!(
                 "stopping: sending the queued wake-ups took over {}s; the rest wait for the next start",
                 budget.as_secs()
@@ -13899,6 +14781,17 @@ fn run_kind_str(kind: RunKind) -> &'static str {
     }
 }
 
+pub(super) fn append_worktree_note(existing: Option<String>, extra: &str) -> String {
+    match existing {
+        Some(mut prev) if !prev.trim().is_empty() => {
+            prev.push('\n');
+            prev.push_str(extra);
+            prev
+        }
+        _ => extra.to_owned(),
+    }
+}
+
 /// Classifies the reasoning-effort tier for a `RunKind::Review` judge run.
 ///
 /// Conservative policy:
@@ -14260,7 +15153,21 @@ fn is_terminal_patch_settled(err: &anyhow::Error) -> bool {
 }
 
 fn choose_valid_terminal(from: RunState, desired: RunState) -> Option<RunState> {
-    [desired, RunState::Failed, RunState::Cancelled]
+    let candidates = match desired {
+        RunState::Preempted => [
+            RunState::Preempted,
+            RunState::Orphaned,
+            RunState::Failed,
+            RunState::Cancelled,
+        ],
+        _ => [
+            desired,
+            RunState::Failed,
+            RunState::Cancelled,
+            RunState::Orphaned,
+        ],
+    };
+    candidates
         .into_iter()
         .find(|&target| from.can_transition_to(target))
 }
@@ -14305,6 +15212,7 @@ fn local_run_from_claimed(
         branch: None,
         cost_units: claimed.run.cost_units,
         pid: None,
+        process_identity: None,
         state,
         lease_expires_at: claimed.run.lease_expires_at,
         created_at: now,
@@ -14325,6 +15233,7 @@ fn local_run_from_managed(run: &ManagedRun, now: Timestamp) -> LocalRunRecord {
         branch: run.branch.clone(),
         cost_units: run.cost_units,
         pid: None,
+        process_identity: None,
         state: LocalRunState::Running,
         lease_expires_at: run.lease_expires_at,
         created_at: run.started_at,
@@ -14362,7 +15271,7 @@ fn valid_transcript_uri(uri: &str) -> bool {
     !trimmed.is_empty()
         && trimmed == uri
         && trimmed.chars().count() <= TRANSCRIPT_URI_MAX_CHARS
-        && !trimmed.chars().any(char::is_control)
+        && !trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
 fn archive_retry_delay(attempts: u32) -> TimeDelta {
@@ -14448,7 +15357,14 @@ async fn run_archive_command(cfg: &ArchiveConfig, job: &TranscriptArchiveJob) ->
         .map(str::trim)
         .find(|line| !line.is_empty())
         .map(str::to_owned);
-    printed_uri.or(default_uri).ok_or_else(|| {
+    // Upload tools like `storagectl put {file} {uri}` print human status text on stdout
+    // (`sent /path/file.jsonl to cloud:archive/...`). Only override `default_uri` when
+    // stdout is a bare single-token URI without whitespace.
+    let bare_printed = printed_uri
+        .as_ref()
+        .filter(|line| !line.chars().any(char::is_whitespace))
+        .cloned();
+    bare_printed.or(default_uri).or(printed_uri).ok_or_else(|| {
         anyhow::anyhow!(
             "archive command {:?} printed no URI on stdout and [archive] uri_prefix is not set",
             program
@@ -15861,7 +16777,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
             "status": "active",
             "autopilot": true,
             "coordinator": null,
-            "home_devices": ["test-dev"],
+            "home_devices": ["test-mac"],
             "counts": {
                 "open": 1,
                 "doing": 0,
@@ -16022,7 +16938,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                 board: Some(board_slug.clone()),
                 task_id: Some(task_id.clone()),
                 agent_id: None,
-                device: "test-dev".parse().unwrap(),
+                device: "test-mac".parse().unwrap(),
                 kind: RunKind::Worker,
                 origin: board_proto::RunOrigin::Managed,
                 runner: "acp".to_owned(),
@@ -19123,7 +20039,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                 "status": "active",
                 "autopilot": autopilot,
                 "coordinator": null,
-                "home_devices": ["test-dev"],
+                "home_devices": ["test-mac"],
                 "counts": {
                     "open": 1, "doing": 0, "blocked": 0, "review": 0,
                     "done": 0, "dropped": 0, "ready": 1, "ready_auto": 1,
@@ -19226,7 +20142,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                 board: Some(kb_board.clone()),
                 task_id: None,
                 agent_id: None,
-                device: "test-dev".parse().unwrap(),
+                device: "test-mac".parse().unwrap(),
                 kind: RunKind::Verdict,
                 origin: board_proto::RunOrigin::Managed,
                 runner: "acp".to_owned(),
@@ -19286,7 +20202,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                 board: Some(gone_board.clone()),
                 task_id: None,
                 agent_id: None,
-                device: "test-dev".parse().unwrap(),
+                device: "test-mac".parse().unwrap(),
                 kind: RunKind::Worker,
                 origin: board_proto::RunOrigin::Managed,
                 runner: "acp".to_owned(),
@@ -19964,5 +20880,1588 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
         assert!(daemon.db().list_resources().unwrap().is_empty());
         assert_eq!(daemon.free_units_for_claim(), 6);
         assert_eq!(daemon.build_heartbeat_at(now).free_units, Some(6));
+    }
+
+    #[tokio::test]
+    async fn daemon_stop_preempts_in_flight_acp_runs_with_trail_and_partial_tokens() {
+        let srv = UsageStubServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let now: Timestamp = "2026-11-30T12:00:00Z".parse().unwrap();
+        let board: BoardSlug = "agent-board".parse().unwrap();
+
+        let acp_mem_run: RunId = "run-stop-acp-mem".parse().unwrap();
+        let acp_transcript_run: RunId = "run-stop-acp-transcript".parse().unwrap();
+        let acp_retry_run: RunId = "run-stop-acp-retry".parse().unwrap();
+        let t3_run: RunId = "run-stop-t3-keep".parse().unwrap();
+
+        // Write partial mid-turn transcript usage for `acp_transcript_run` and `acp_retry_run`.
+        let transcript_dir = home.state_dir().join("transcripts");
+        std::fs::create_dir_all(&transcript_dir).unwrap();
+        std::fs::write(
+            transcript_dir.join(format!("{acp_transcript_run}.jsonl")),
+            concat!(
+                r#"{"dir":"agent","payload":{"method":"session/update","params":{"update":{"usage":{"inputTokens":12000,"cachedReadTokens":38000,"outputTokens":750,"thoughtTokens":180}}}}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            transcript_dir.join(format!("{acp_retry_run}.jsonl")),
+            concat!(
+                r#"{"dir":"agent","payload":{"method":"session/update","params":{"update":{"usage":{"inputTokens":4000,"cachedReadTokens":6000,"outputTokens":200,"thoughtTokens":50}}}}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        for rid in [&acp_mem_run, &acp_transcript_run] {
+            srv.responses.lock().unwrap().insert(
+                ("PATCH".to_owned(), format!("/v1/runs/{rid}")),
+                (
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "id": rid,
+                        "board": board,
+                        "kind": "review",
+                        "origin": "managed",
+                        "device": "test-mac",
+                        "runner": "acp",
+                        "state": "preempted",
+                        "cost_units": 2,
+                        "created_at": now.to_rfc3339(),
+                        "updated_at": now.to_rfc3339()
+                    }),
+                ),
+            );
+        }
+        // Transient 502 for `acp_retry_run` during stop -> deferred via pending_terminal_sync.
+        srv.responses.lock().unwrap().insert(
+            ("PATCH".to_owned(), format!("/v1/runs/{acp_retry_run}")),
+            (
+                StatusCode::BAD_GATEWAY,
+                serde_json::json!({ "error": "temporary outage" }),
+            ),
+        );
+
+        let fake_acp = Arc::new(crate::runner::FakeRunner::new("acp"));
+        fake_acp.set_status(
+            "sess-mem",
+            RunnerStatus {
+                state: RunnerState::Running,
+                runnable: true,
+                busy: true,
+                runtime: Some(Runtime::Antigravity),
+                workdir: Some(dir.path().to_path_buf()),
+                runs: Some(1),
+            },
+        );
+        fake_acp.set_token_usage(
+            "sess-mem",
+            RunTokenUsage {
+                tokens_in: 90_000,
+                cached_tokens: 60_000,
+                tokens_out: 1_500,
+                reasoning_tokens: 300,
+            },
+        );
+
+        let mut daemon = srv
+            .make_daemon(
+                &home,
+                Config::default(),
+                UsageSource::Antigravity {
+                    cli_bin: None,
+                    snapshots: vec![],
+                },
+            )
+            .with_clock(Arc::new(move || now));
+        daemon.runners.register(fake_acp);
+
+        // Seed active backoffs to verify stop preemption does NOT clear them.
+        daemon.runner_auth_backoffs.record(
+            "acp".to_owned(),
+            TimeDelta::seconds(120),
+            now + TimeDelta::seconds(120),
+            1,
+            "auth_required".to_owned(),
+        );
+        daemon.llm_spawn_backoffs.entries.insert(
+            LlmSpawnKey {
+                kind: RunKind::Review,
+                board: board.clone(),
+                task_id: None,
+                runner: "acp".to_owned(),
+            },
+            LlmSpawnFailEntry {
+                until: now + TimeDelta::seconds(120),
+                attempts: 1,
+                observed_at: now,
+                task_stamp: None,
+                hold_kind: false,
+            },
+        );
+
+        for (rid, native, runner_name) in [
+            (&acp_mem_run, "sess-mem", "acp"),
+            (&acp_transcript_run, "sess-tr", "acp"),
+            (&acp_retry_run, "sess-retry", "acp"),
+            (&t3_run, "thr-keep", "t3"),
+        ] {
+            let managed = ManagedRun {
+                run_id: rid.clone(),
+                board: board.clone(),
+                kind: RunKind::Review,
+                task_id: None,
+                tasks: vec![],
+                runner: runner_name.to_owned(),
+                native_id: Some(native.to_owned()),
+                agent_id: None,
+                worktree_id: None,
+                worktree_path: Some(dir.path().to_path_buf()),
+                branch: None,
+                cost_units: 2,
+                title: format!("review {rid}"),
+                started_at: now - TimeDelta::seconds(60),
+                last_renewed_at: Some(now - TimeDelta::seconds(10)),
+                lease_expires_at: Some(now + TimeDelta::minutes(2)),
+                noted: false,
+                waiting_external: false,
+                last_event_seq: 0,
+            };
+            daemon
+                .db
+                .upsert_local_run(&local_run_from_managed(&managed, now))
+                .unwrap();
+            daemon.state.managed_runs.insert(rid.clone(), managed);
+        }
+
+        daemon.stop().await.unwrap();
+
+        // Non-ACP (T3) runs survive daemon stop untouched; all ACP runs are removed.
+        assert!(daemon.state.managed_runs.contains_key(&t3_run));
+        assert!(!daemon.state.managed_runs.contains_key(&acp_mem_run));
+        assert!(!daemon.state.managed_runs.contains_key(&acp_transcript_run));
+        assert!(!daemon.state.managed_runs.contains_key(&acp_retry_run));
+
+        // Backoffs remain active (never cleared on preemption).
+        assert!(daemon.runner_auth_backoffs.is_backed_off("acp", now));
+        assert!(!daemon.llm_spawn_backoffs.entries.is_empty());
+
+        // Server received `preempted` with exact partial tokens (never `succeeded`).
+        let bodies = srv.bodies.lock().unwrap().clone();
+        let mem_patch = bodies
+            .iter()
+            .find(|(m, p, _)| m == "PATCH" && p == &format!("/v1/runs/{acp_mem_run}"))
+            .map(|(_, _, b)| b.clone())
+            .expect("expected PATCH for in-memory ACP run");
+        assert_eq!(mem_patch["state"], "preempted");
+        assert_eq!(
+            mem_patch["outcome"],
+            serde_json::json!({
+                "tokens_in": 90_000,
+                "cached_tokens": 60_000,
+                "tokens_out": 1_500,
+                "reasoning_tokens": 300,
+                "warm_cache_hit": true,
+            })
+        );
+
+        let tr_patch = bodies
+            .iter()
+            .find(|(m, p, _)| m == "PATCH" && p == &format!("/v1/runs/{acp_transcript_run}"))
+            .map(|(_, _, b)| b.clone())
+            .expect("expected PATCH for transcript-fallback ACP run");
+        assert_eq!(tr_patch["state"], "preempted");
+        assert_eq!(
+            tr_patch["outcome"],
+            serde_json::json!({
+                "tokens_in": 50_000,
+                "cached_tokens": 38_000,
+                "tokens_out": 750,
+                "reasoning_tokens": 180,
+                "warm_cache_hit": true,
+            })
+        );
+
+        // `daemon.db` marks settled ACP runs `Orphaned` (pid cleared); 502 run holds
+        // `pending_terminal_sync` with `Preempted` + partial tokens for next startup.
+        for rid in [&acp_mem_run, &acp_transcript_run] {
+            let row = daemon.db.get_local_run(rid.as_str()).unwrap().unwrap();
+            assert_eq!(row.state, LocalRunState::Orphaned, "{rid}: {row:?}");
+            assert_eq!(row.pid, None);
+        }
+        let retry_row = daemon
+            .db
+            .get_local_run(acp_retry_run.as_str())
+            .unwrap()
+            .unwrap();
+        assert_eq!(retry_row.state, LocalRunState::Running);
+        let pending = parse_pending_terminal_sync(retry_row.meta_json.as_deref())
+            .expect("expected pending_terminal_sync after 502 on stop");
+        assert_eq!(pending.server_state, RunState::Preempted);
+        assert_eq!(pending.local_state, LocalRunState::Orphaned);
+        assert_eq!(
+            pending.outcome,
+            Some(serde_json::json!({
+                "tokens_in": 10_000,
+                "cached_tokens": 6_000,
+                "tokens_out": 200,
+                "reasoning_tokens": 50,
+                "warm_cache_hit": true,
+            }))
+        );
+
+        // Trail Rule records written to `daemon-drops.jsonl` for every preempted ACP run.
+        let drops: Vec<serde_json::Value> =
+            std::fs::read_to_string(home.state_dir().join("daemon-drops.jsonl"))
+                .unwrap()
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+        for rid in [&acp_mem_run, &acp_transcript_run, &acp_retry_run] {
+            assert!(
+                drops.iter().any(|v| {
+                    v["kind"] == "daemon_stop_acp_preempted"
+                        && v["subject"]["run_id"] == rid.as_str()
+                }),
+                "missing daemon_stop_acp_preempted trail record for {rid}: {drops:?}"
+            );
+        }
+
+        // Server recovers -> reconcile_stale_local_runs finishes the deferred Preempted PATCH.
+        srv.responses.lock().unwrap().insert(
+            ("PATCH".to_owned(), format!("/v1/runs/{acp_retry_run}")),
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "id": acp_retry_run,
+                    "board": board,
+                    "kind": "review",
+                    "origin": "managed",
+                    "device": "test-mac",
+                    "runner": "acp",
+                    "state": "preempted",
+                    "cost_units": 2,
+                    "created_at": now.to_rfc3339(),
+                    "updated_at": now.to_rfc3339()
+                }),
+            ),
+        );
+        let reconciled = daemon
+            .reconcile_stale_local_runs(now + TimeDelta::seconds(5))
+            .await;
+        assert_eq!(reconciled, 1);
+        assert_eq!(
+            daemon
+                .db
+                .get_local_run(acp_retry_run.as_str())
+                .unwrap()
+                .unwrap()
+                .state,
+            LocalRunState::Orphaned
+        );
+    }
+
+    #[tokio::test]
+    async fn restart_recovery_orphans_interrupted_acp_runs_with_transcript_tokens_and_preserves_backoffs()
+     {
+        let srv = UsageStubServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let now: Timestamp = "2026-11-30T13:00:00Z".parse().unwrap();
+        let board: BoardSlug = "agent-board".parse().unwrap();
+
+        let tracked_run: RunId = "run-crash-acp-tracked".parse().unwrap();
+        let untracked_run: RunId = "run-crash-acp-untracked".parse().unwrap();
+
+        // Write partial mid-turn ACP transcripts for both crashed runs.
+        let transcript_dir = home.state_dir().join("transcripts");
+        std::fs::create_dir_all(&transcript_dir).unwrap();
+        std::fs::write(
+            transcript_dir.join(format!("{tracked_run}.jsonl")),
+            concat!(
+                r#"{"dir":"agent","payload":{"method":"session/update","params":{"update":{"usage":{"inputTokens":25000,"cachedReadTokens":75000,"outputTokens":1200,"thoughtTokens":350}}}}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            transcript_dir.join(format!("{untracked_run}.jsonl")),
+            concat!(
+                r#"{"dir":"agent","payload":{"method":"session/update","params":{"update":{"usage":{"inputTokens":8000,"cachedReadTokens":22000,"outputTokens":400,"thoughtTokens":90}}}}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        for rid in [&tracked_run, &untracked_run] {
+            srv.responses.lock().unwrap().insert(
+                ("PATCH".to_owned(), format!("/v1/runs/{rid}")),
+                (
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "id": rid,
+                        "board": board,
+                        "kind": "review",
+                        "origin": "managed",
+                        "device": "test-mac",
+                        "runner": "acp",
+                        "state": "orphaned",
+                        "cost_units": 2,
+                        "created_at": now.to_rfc3339(),
+                        "updated_at": now.to_rfc3339()
+                    }),
+                ),
+            );
+        }
+        srv.responses.lock().unwrap().insert(
+            ("GET".to_owned(), format!("/v1/runs/{untracked_run}")),
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "id": untracked_run,
+                    "board": board,
+                    "kind": "review",
+                    "origin": "managed",
+                    "device": "air",
+                    "runner": "acp",
+                    "state": "running",
+                    "cost_units": 2,
+                    "created_at": (now - TimeDelta::seconds(90)).to_rfc3339(),
+                    "started_at": (now - TimeDelta::seconds(85)).to_rfc3339(),
+                    "updated_at": (now - TimeDelta::seconds(30)).to_rfc3339()
+                }),
+            ),
+        );
+        srv.responses.lock().unwrap().insert(
+            ("GET".to_owned(), "/v1/runs".to_owned()),
+            (StatusCode::OK, serde_json::json!([])),
+        );
+
+        let mut daemon = srv
+            .make_daemon(
+                &home,
+                Config::default(),
+                UsageSource::Antigravity {
+                    cli_bin: None,
+                    snapshots: vec![],
+                },
+            )
+            .with_clock(Arc::new(move || now));
+
+        // Register a fresh real AcpRunner backed by daemon.db (simulating post-crash restart).
+        let acp_runner = Arc::new(crate::acp_runner::AcpRunner::new(
+            crate::config::AcpRunnerConfig::default(),
+            home.clone(),
+            daemon.db.clone(),
+        ));
+        daemon.runners.register(acp_runner);
+
+        // Seed active backoffs so we verify recovery never clears them.
+        daemon.runner_auth_backoffs.record(
+            "acp".to_owned(),
+            TimeDelta::seconds(120),
+            now + TimeDelta::seconds(120),
+            1,
+            "auth_required".to_owned(),
+        );
+        daemon.llm_spawn_backoffs.entries.insert(
+            LlmSpawnKey {
+                kind: RunKind::Review,
+                board: board.clone(),
+                task_id: None,
+                runner: "acp".to_owned(),
+            },
+            LlmSpawnFailEntry {
+                until: now + TimeDelta::seconds(120),
+                attempts: 1,
+                observed_at: now,
+                task_stamp: None,
+                hold_kind: false,
+            },
+        );
+
+        // 1. Tracked in `managed_runs` + dead pre-restart `Running` row in `local_runs`.
+        let tracked_managed = ManagedRun {
+            run_id: tracked_run.clone(),
+            board: board.clone(),
+            kind: RunKind::Review,
+            task_id: None,
+            tasks: vec![],
+            runner: "acp".to_owned(),
+            native_id: Some("sess-crash-tracked".to_owned()),
+            agent_id: Some("antigravity:sess-crash-tracked".parse().unwrap()),
+            worktree_id: None,
+            worktree_path: Some(dir.path().to_path_buf()),
+            branch: None,
+            cost_units: 2,
+            title: "crashed review tracked".to_owned(),
+            started_at: now - TimeDelta::seconds(120),
+            last_renewed_at: Some(now - TimeDelta::seconds(30)),
+            lease_expires_at: Some(now + TimeDelta::minutes(2)),
+            noted: false,
+            waiting_external: false,
+            last_event_seq: 0,
+        };
+        let mut tracked_local = local_run_from_managed(&tracked_managed, now);
+        tracked_local.pid = Some(999_998);
+        daemon.db.upsert_local_run(&tracked_local).unwrap();
+        daemon
+            .state
+            .managed_runs
+            .insert(tracked_run.clone(), tracked_managed);
+
+        // 2. Untracked in `managed_runs`, dead pre-restart `Running` row in `local_runs`.
+        daemon
+            .db
+            .upsert_local_run(&LocalRunRecord {
+                run_id: untracked_run.to_string(),
+                task_id: None,
+                board: board.clone(),
+                kind: "review".to_owned(),
+                runner: "acp".to_owned(),
+                session_id: Some("sess-crash-untracked".to_owned()),
+                worktree_path: Some(dir.path().to_path_buf()),
+                branch: None,
+                cost_units: 2,
+                pid: Some(999_999),
+                process_identity: None,
+                state: LocalRunState::Running,
+                lease_expires_at: None,
+                created_at: now - TimeDelta::seconds(90),
+                updated_at: now - TimeDelta::seconds(30),
+                meta_json: None,
+            })
+            .unwrap();
+
+        daemon.renew_runs(now).await.unwrap();
+        let reconciled = daemon.reconcile_stale_local_runs(now).await;
+        assert_eq!(reconciled, 1);
+
+        // Neither path cleared `llm_spawn_backoffs` or `runner_auth_backoffs`.
+        assert!(daemon.runner_auth_backoffs.is_backed_off("acp", now));
+        assert!(!daemon.llm_spawn_backoffs.entries.is_empty());
+
+        // Both runs were finalized on server as `orphaned` (never `succeeded` or `failed`)
+        // with their partial transcript tokens preserved.
+        let bodies = srv.bodies.lock().unwrap().clone();
+        let tracked_patch = bodies
+            .iter()
+            .find(|(m, p, _)| m == "PATCH" && p == &format!("/v1/runs/{tracked_run}"))
+            .map(|(_, _, b)| b.clone())
+            .expect("expected PATCH for tracked crashed ACP run");
+        assert_eq!(tracked_patch["state"], "orphaned");
+        assert_eq!(
+            tracked_patch["outcome"],
+            serde_json::json!({
+                "tokens_in": 100_000,
+                "cached_tokens": 75_000,
+                "tokens_out": 1_200,
+                "reasoning_tokens": 350,
+                "warm_cache_hit": true,
+            })
+        );
+
+        let untracked_patch = bodies
+            .iter()
+            .find(|(m, p, _)| m == "PATCH" && p == &format!("/v1/runs/{untracked_run}"))
+            .map(|(_, _, b)| b.clone())
+            .expect("expected PATCH for untracked crashed ACP run");
+        assert_eq!(untracked_patch["state"], "orphaned");
+        assert_eq!(
+            untracked_patch["outcome"],
+            serde_json::json!({
+                "tokens_in": 30_000,
+                "cached_tokens": 22_000,
+                "tokens_out": 400,
+                "reasoning_tokens": 90,
+                "warm_cache_hit": true,
+            })
+        );
+
+        // Both `local_runs` rows are marked `Orphaned` with `pid = None`.
+        for rid in [&tracked_run, &untracked_run] {
+            let row = daemon.db.get_local_run(rid.as_str()).unwrap().unwrap();
+            assert_eq!(row.state, LocalRunState::Orphaned, "{rid}: {row:?}");
+            assert_eq!(row.pid, None);
+        }
+
+        // Trail Rule records written to `daemon-drops.jsonl`.
+        let drops: Vec<serde_json::Value> =
+            std::fs::read_to_string(home.state_dir().join("daemon-drops.jsonl"))
+                .unwrap()
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+        assert!(
+            drops.iter().any(|v| {
+                v["kind"] == "managed_run_interrupted"
+                    && v["subject"]["run_id"] == tracked_run.as_str()
+            }),
+            "missing managed_run_interrupted trail record: {drops:?}"
+        );
+        assert!(
+            drops.iter().any(|v| {
+                v["kind"] == "reconcile_stale_local_run"
+                    && v["subject"]["run_id"] == untracked_run.as_str()
+            }),
+            "missing reconcile_stale_local_run trail record: {drops:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn daemon_stop_preempts_live_acp_child_process_and_preserves_mid_turn_tokens() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let srv = UsageStubServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let now: Timestamp = "2026-11-30T14:00:00Z".parse().unwrap();
+        let board: BoardSlug = "agent-board".parse().unwrap();
+        let run_id: RunId = "run-live-acp-stop".parse().unwrap();
+
+        let script_path = dir.path().join("slow-acp.sh");
+        let ready_file = dir.path().join("turn-started");
+        let script = format!(
+            r#"#!/bin/sh
+trap '' TERM
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true}}}}}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"sess-live-stop"}}}}'
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sess-live-stop","update":{{"usage":{{"inputTokens":15000,"cachedReadTokens":45000,"outputTokens":800,"thoughtTokens":220}}}}}}}}'
+      printf 'ready' > "{ready}"
+      sleep 30
+      ;;
+  esac
+done
+"#,
+            ready = ready_file.display(),
+        );
+        std::fs::write(&script_path, script).unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        srv.responses.lock().unwrap().insert(
+            ("PATCH".to_owned(), format!("/v1/runs/{run_id}")),
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "id": run_id,
+                    "board": board,
+                    "kind": "review",
+                    "origin": "managed",
+                    "device": "test-mac",
+                    "runner": "acp",
+                    "state": "preempted",
+                    "cost_units": 2,
+                    "created_at": now.to_rfc3339(),
+                    "updated_at": now.to_rfc3339()
+                }),
+            ),
+        );
+
+        let mut daemon = srv
+            .make_daemon(
+                &home,
+                Config::default(),
+                UsageSource::Antigravity {
+                    cli_bin: None,
+                    snapshots: vec![],
+                },
+            )
+            .with_clock(Arc::new(move || now));
+
+        let acp_runner = Arc::new(crate::acp_runner::AcpRunner::new(
+            crate::config::AcpRunnerConfig {
+                bin: Some(script_path),
+                ..crate::config::AcpRunnerConfig::default()
+            },
+            home.clone(),
+            daemon.db.clone(),
+        ));
+        daemon
+            .runners
+            .register(Arc::clone(&acp_runner) as Arc<dyn Runner>);
+
+        let spec = crate::runner::RunSpec {
+            run_id: run_id.to_string(),
+            title: "live acp review".to_owned(),
+            prompt: "review PR".to_owned(),
+            model: None,
+            worktree: None,
+            metadata: BTreeMap::from([
+                ("board".to_owned(), board.to_string()),
+                ("kind".to_owned(), "review".to_owned()),
+            ]),
+        };
+        let handle = acp_runner.spawn(&spec, dir.path()).await.unwrap();
+
+        // Wait until the live ACP child has emitted mid-turn usage and entered sleep.
+        for _ in 0..100 {
+            if ready_file.exists() && acp_runner.token_usage(&handle).is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            acp_runner.token_usage(&handle).is_some(),
+            "expected live ACP child to report mid-turn usage before stop"
+        );
+        let child_rec = daemon.db.get_local_run(run_id.as_str()).unwrap().unwrap();
+        let child_pid = child_rec.pid;
+        let check_ctx = crate::process_identity::ProcessGuardContext {
+            home: &home,
+            now,
+            run_id: run_id.as_str(),
+            action: "test_check",
+        };
+        assert!(
+            crate::acp_runner::process_group_alive(
+                child_pid,
+                child_rec.process_identity.as_ref(),
+                &check_ctx,
+            ),
+            "expected live ACP child pid {child_pid:?} before Daemon::stop"
+        );
+
+        daemon.state.managed_runs.insert(
+            run_id.clone(),
+            ManagedRun {
+                run_id: run_id.clone(),
+                board: board.clone(),
+                kind: RunKind::Review,
+                task_id: None,
+                tasks: vec![],
+                runner: "acp".to_owned(),
+                native_id: Some(handle.native_id.clone()),
+                agent_id: handle.agent_id.clone(),
+                worktree_id: None,
+                worktree_path: Some(dir.path().to_path_buf()),
+                branch: None,
+                cost_units: 2,
+                title: "live acp review".to_owned(),
+                started_at: now - TimeDelta::seconds(30),
+                last_renewed_at: Some(now - TimeDelta::seconds(5)),
+                lease_expires_at: Some(now + TimeDelta::minutes(2)),
+                noted: false,
+                waiting_external: false,
+                last_event_seq: 0,
+            },
+        );
+
+        daemon.stop().await.unwrap();
+
+        // Child process group was torn down cleanly.
+        assert!(
+            !child_pid.is_some_and(crate::process_identity::raw_process_group_exists),
+            "expected ACP child pid {child_pid:?} to be terminated on Daemon::stop"
+        );
+
+        // Server received `preempted` with the mid-turn partial token usage.
+        let bodies = srv.bodies.lock().unwrap().clone();
+        let patch = bodies
+            .iter()
+            .find(|(m, p, _)| m == "PATCH" && p == &format!("/v1/runs/{run_id}"))
+            .map(|(_, _, b)| b.clone())
+            .expect("expected PATCH for live ACP run on stop");
+        assert_eq!(patch["state"], "preempted");
+        assert_eq!(
+            patch["outcome"],
+            serde_json::json!({
+                "tokens_in": 60_000,
+                "cached_tokens": 45_000,
+                "tokens_out": 800,
+                "reasoning_tokens": 220,
+                "warm_cache_hit": true,
+            })
+        );
+
+        // `daemon.db` row is `Orphaned` with `pid = None`.
+        let row = daemon.db.get_local_run(run_id.as_str()).unwrap().unwrap();
+        assert_eq!(row.state, LocalRunState::Orphaned);
+        assert_eq!(row.pid, None);
+
+        // Trail Rule record exists.
+        let drops = std::fs::read_to_string(home.state_dir().join("daemon-drops.jsonl")).unwrap();
+        assert!(
+            drops.contains("daemon_stop_acp_preempted") && drops.contains(run_id.as_str()),
+            "missing daemon_stop_acp_preempted trail entry: {drops}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn daemon_stop_terminates_live_acp_child_when_stop_budget_is_zero() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let srv = UsageStubServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let now: Timestamp = "2026-11-30T14:15:00Z".parse().unwrap();
+        let board: BoardSlug = "agent-board".parse().unwrap();
+        let run_id: RunId = "run-live-acp-zero-budget".parse().unwrap();
+
+        let script_path = dir.path().join("zero-budget-acp.sh");
+        let ready_file = dir.path().join("turn-started");
+        let script = format!(
+            r#"#!/bin/sh
+trap '' TERM
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true}}}}}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"sess-zero-budget"}}}}'
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sess-zero-budget","update":{{"usage":{{"inputTokens":8000,"cachedReadTokens":12000,"outputTokens":300,"thoughtTokens":50}}}}}}}}'
+      printf 'ready' > "{ready}"
+      sleep 30
+      ;;
+  esac
+done
+"#,
+            ready = ready_file.display(),
+        );
+        std::fs::write(&script_path, script).unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut daemon = srv
+            .make_daemon(
+                &home,
+                Config::default(),
+                UsageSource::Antigravity {
+                    cli_bin: None,
+                    snapshots: vec![],
+                },
+            )
+            .with_clock(Arc::new(move || now));
+        daemon.timing.stop_budget = Duration::ZERO;
+
+        let acp_runner = Arc::new(crate::acp_runner::AcpRunner::new(
+            crate::config::AcpRunnerConfig {
+                bin: Some(script_path),
+                ..crate::config::AcpRunnerConfig::default()
+            },
+            home.clone(),
+            daemon.db.clone(),
+        ));
+        daemon
+            .runners
+            .register(Arc::clone(&acp_runner) as Arc<dyn Runner>);
+
+        let spec = crate::runner::RunSpec {
+            run_id: run_id.to_string(),
+            title: "zero budget acp review".to_owned(),
+            prompt: "review PR".to_owned(),
+            model: None,
+            worktree: None,
+            metadata: BTreeMap::from([
+                ("board".to_owned(), board.to_string()),
+                ("kind".to_owned(), "review".to_owned()),
+            ]),
+        };
+        let handle = acp_runner.spawn(&spec, dir.path()).await.unwrap();
+
+        for _ in 0..100 {
+            if ready_file.exists() && acp_runner.token_usage(&handle).is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            acp_runner.token_usage(&handle).is_some(),
+            "expected live ACP child to report mid-turn usage before stop"
+        );
+        let child_rec = daemon.db.get_local_run(run_id.as_str()).unwrap().unwrap();
+        let child_pid = child_rec.pid;
+        let check_ctx = crate::process_identity::ProcessGuardContext {
+            home: &home,
+            now,
+            run_id: run_id.as_str(),
+            action: "test_check",
+        };
+        assert!(
+            crate::acp_runner::process_group_alive(
+                child_pid,
+                child_rec.process_identity.as_ref(),
+                &check_ctx,
+            ),
+            "expected live ACP child pid {child_pid:?} before Daemon::stop"
+        );
+
+        daemon.state.managed_runs.insert(
+            run_id.clone(),
+            ManagedRun {
+                run_id: run_id.clone(),
+                board: board.clone(),
+                kind: RunKind::Review,
+                task_id: None,
+                tasks: vec![],
+                runner: "acp".to_owned(),
+                native_id: Some(handle.native_id.clone()),
+                agent_id: handle.agent_id.clone(),
+                worktree_id: None,
+                worktree_path: Some(dir.path().to_path_buf()),
+                branch: None,
+                cost_units: 2,
+                title: "zero budget acp review".to_owned(),
+                started_at: now - TimeDelta::seconds(30),
+                last_renewed_at: Some(now - TimeDelta::seconds(5)),
+                lease_expires_at: Some(now + TimeDelta::minutes(2)),
+                noted: false,
+                waiting_external: false,
+                last_event_seq: 0,
+            },
+        );
+
+        daemon.stop().await.unwrap();
+
+        // Fallback process-group termination still killed the SIGTERM-ignoring child cleanly.
+        assert!(
+            !child_pid.is_some_and(crate::process_identity::raw_process_group_exists),
+            "expected ACP child pid {child_pid:?} to be terminated even with zero stop_budget"
+        );
+
+        // Because `stop_budget == 0` exhausted `patch_budget`, `daemon.db` keeps the row
+        // non-terminal (`Running`, NOT overwritten with `Failed` by `run_supervisor`) with
+        // `pid = None` and `pending_terminal_sync` queued for `reconcile_stale_local_runs`.
+        let row = daemon.db.get_local_run(run_id.as_str()).unwrap().unwrap();
+        assert_eq!(row.state, LocalRunState::Running);
+        assert_eq!(row.pid, None);
+        let meta: serde_json::Value =
+            serde_json::from_str(row.meta_json.as_deref().unwrap()).unwrap();
+        assert_eq!(meta["pending_terminal_sync"]["server_state"], "preempted");
+        assert_eq!(meta["pending_terminal_sync"]["local_state"], "orphaned");
+        assert_eq!(
+            meta["pending_terminal_sync"]["outcome"],
+            serde_json::json!({
+                "tokens_in": 20_000,
+                "cached_tokens": 12_000,
+                "tokens_out": 300,
+                "reasoning_tokens": 50,
+                "warm_cache_hit": true,
+            })
+        );
+
+        // Trail Rule record exists.
+        let drops = std::fs::read_to_string(home.state_dir().join("daemon-drops.jsonl")).unwrap();
+        assert!(
+            drops.contains("daemon_stop_acp_preempted") && drops.contains(run_id.as_str()),
+            "missing daemon_stop_acp_preempted trail entry: {drops}"
+        );
+    }
+
+    #[tokio::test]
+    async fn daemon_review_build_cache_reuse_missing_and_rereview() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let now: Timestamp = "2026-12-22T12:00:00Z".parse().unwrap();
+        let t1 = now + TimeDelta::minutes(1);
+        let t2 = now + TimeDelta::minutes(2);
+        let t3 = now + TimeDelta::minutes(3);
+        let t4 = now + TimeDelta::minutes(4);
+        let t5 = now + TimeDelta::minutes(5);
+        let board_slug: BoardSlug = "agent-board".parse().unwrap();
+        let repo_key = "github.com/org/agent-board";
+
+        // Create bare origin + local project checkout with `.gitignore` (`/target`) and PR branch.
+        let origin = dir.path().join("origin.git");
+        let repo = dir.path().join("project");
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        std::fs::create_dir_all(&origin).unwrap();
+        run_git(&origin, &["init", "--bare", "--initial-branch=main"]);
+        run_git(
+            dir.path(),
+            &["clone", origin.to_str().unwrap(), repo.to_str().unwrap()],
+        );
+        std::fs::write(repo.join(".gitignore"), "/target\n").unwrap();
+        std::fs::write(repo.join("src.txt"), "main-v0\n").unwrap();
+        run_git(&repo, &["add", ".gitignore", "src.txt"]);
+        run_git(&repo, &["commit", "-m", "init"]);
+        run_git(&repo, &["push", "-u", "origin", "main"]);
+        run_git(&repo, &["checkout", "-b", "task/agent-board-506"]);
+        std::fs::write(repo.join("src.txt"), "pr-head-v1\n").unwrap();
+        run_git(&repo, &["add", "src.txt"]);
+        run_git(&repo, &["commit", "-m", "pr head"]);
+        run_git(&repo, &["push", "-u", "origin", "task/agent-board-506"]);
+        run_git(&repo, &["checkout", "main"]);
+
+        let mut cfg = Config::default();
+        cfg.projects.insert(repo_key.to_owned(), repo.clone());
+        let srv = UsageStubServer::start().await;
+        let mut daemon = srv
+            .make_daemon(
+                &home,
+                cfg,
+                UsageSource::Antigravity {
+                    cli_bin: None,
+                    snapshots: vec![],
+                },
+            )
+            .with_clock(Arc::new(move || now));
+        daemon.worktrees = daemon.worktrees.clone().with_test_copy_fallback();
+
+        let task: TaskId = "agent-board-506".parse().unwrap();
+        let task_missing: TaskId = "agent-board-507".parse().unwrap();
+
+        // 1. Live worker worktree exists with `target/` + dirty & untracked source files.
+        let worker1 = daemon
+            .worktrees
+            .create(
+                &repo,
+                Some(repo_key),
+                "run-worker-1",
+                &crate::t3::NewWorktree {
+                    base: "origin/task/agent-board-506".to_owned(),
+                    branch: "task/agent-board-506-w1".to_owned(),
+                },
+                t1,
+            )
+            .await
+            .unwrap();
+        let w1_dep = worker1
+            .path
+            .join("target")
+            .join("debug")
+            .join("deps")
+            .join("libshared.rlib");
+        std::fs::create_dir_all(w1_dep.parent().unwrap()).unwrap();
+        std::fs::write(&w1_dep, b"worker1-compiled").unwrap();
+        std::fs::write(worker1.path.join("src.txt"), "dirty-worker-edit\n").unwrap();
+        std::fs::write(worker1.path.join("untracked_leak.rs"), "leak\n").unwrap();
+        daemon
+            .db
+            .upsert_local_run(&LocalRunRecord {
+                run_id: "run-worker-1".to_owned(),
+                task_id: Some(task.clone()),
+                board: board_slug.clone(),
+                kind: "worker".to_owned(),
+                runner: "acp".to_owned(),
+                session_id: Some("sess-w1".to_owned()),
+                worktree_path: Some(worker1.path.clone()),
+                branch: Some(worker1.branch.clone()),
+                cost_units: 2,
+                pid: None,
+                process_identity: None,
+                state: LocalRunState::Finished,
+                lease_expires_at: None,
+                created_at: t1,
+                updated_at: t1,
+                meta_json: None,
+            })
+            .unwrap();
+
+        // T3 legacy fallback note points at live worker target/ when present, None when missing.
+        let t3_note = daemon
+            .t3_review_build_cache_note(&repo, Some(repo_key), std::slice::from_ref(&task), "")
+            .await
+            .expect("expected T3 build cache hint when worker target/ exists");
+        assert!(
+            t3_note.contains(&worker1.path.join("target").to_string_lossy().to_string()),
+            "unexpected T3 build cache note: {t3_note}"
+        );
+        assert!(
+            daemon
+                .t3_review_build_cache_note(
+                    &repo,
+                    Some(repo_key),
+                    std::slice::from_ref(&task_missing),
+                    "",
+                )
+                .await
+                .is_none(),
+            "expected no T3 build cache hint when worker worktree is missing"
+        );
+
+        // Review #1 starts while worker worktree exists -> seeds target/ ONLY, PR head isolated.
+        let rev1 = daemon
+            .worktrees
+            .prepare_review(
+                &repo,
+                Some(repo_key),
+                &task,
+                "run-review-1",
+                crate::worktree::ReviewTarget::PullRequest("task/agent-board-506"),
+                t2,
+            )
+            .await
+            .unwrap()
+            .expect("review 1 worktree");
+        daemon
+            .seed_review_worktree_build_cache(
+                &repo,
+                Some(repo_key),
+                std::slice::from_ref(&task),
+                "run-review-1",
+                &rev1.handle.path,
+                t2,
+            )
+            .await;
+        assert_eq!(
+            std::fs::read(
+                rev1.handle
+                    .path
+                    .join("target")
+                    .join("debug")
+                    .join("deps")
+                    .join("libshared.rlib")
+            )
+            .unwrap(),
+            b"worker1-compiled"
+        );
+        assert_eq!(
+            std::fs::read_to_string(rev1.handle.path.join("src.txt")).unwrap(),
+            "pr-head-v1\n"
+        );
+        assert!(!rev1.handle.path.join("untracked_leak.rs").exists());
+
+        // 2. Re-review #2 after Review #1 finishes and BOTH worker & review #1 worktrees are
+        //    removed: Review #1 stashes its updated build cache before cleanup, so Review #2
+        //    reuses Review #1's newer output.
+        std::fs::write(
+            rev1.handle
+                .path
+                .join("target")
+                .join("debug")
+                .join("deps")
+                .join("libshared.rlib"),
+            b"review1-updated",
+        )
+        .unwrap();
+        daemon
+            .db
+            .upsert_local_run(&LocalRunRecord {
+                run_id: "run-review-1".to_owned(),
+                task_id: Some(task.clone()),
+                board: board_slug.clone(),
+                kind: "review".to_owned(),
+                runner: "acp".to_owned(),
+                session_id: Some("sess-r1".to_owned()),
+                worktree_path: Some(rev1.handle.path.clone()),
+                branch: Some(rev1.handle.branch.clone()),
+                cost_units: 2,
+                pid: None,
+                process_identity: None,
+                state: LocalRunState::Finished,
+                lease_expires_at: None,
+                created_at: t2,
+                updated_at: t2,
+                meta_json: None,
+            })
+            .unwrap();
+        daemon
+            .stash_build_cache_before_cleanup(
+                &rev1.handle.id,
+                std::slice::from_ref(&task),
+                "review",
+                "run-review-1",
+                t3,
+            )
+            .await;
+        daemon.cleanup_worktree(&rev1.handle.id, t3).await;
+        // Also remove the dirty worker worktree so NO prior worktree exists on disk.
+        std::fs::remove_dir_all(&worker1.path).unwrap();
+        assert!(!rev1.handle.path.exists() && !worker1.path.exists());
+
+        let rev2 = daemon
+            .worktrees
+            .prepare_review(
+                &repo,
+                Some(repo_key),
+                &task,
+                "run-review-2",
+                crate::worktree::ReviewTarget::PullRequest("task/agent-board-506"),
+                t4,
+            )
+            .await
+            .unwrap()
+            .expect("review 2 worktree");
+        daemon
+            .seed_review_worktree_build_cache(
+                &repo,
+                Some(repo_key),
+                std::slice::from_ref(&task),
+                "run-review-2",
+                &rev2.handle.path,
+                t4,
+            )
+            .await;
+        assert_eq!(
+            std::fs::read(
+                rev2.handle
+                    .path
+                    .join("target")
+                    .join("debug")
+                    .join("deps")
+                    .join("libshared.rlib")
+            )
+            .unwrap(),
+            b"review1-updated"
+        );
+
+        // 3. Missing worker worktree (or worker worktree without target/) builds as today.
+        let wt_no_target = dir.path().join("worker-507-no-target");
+        std::fs::create_dir_all(&wt_no_target).unwrap();
+        daemon
+            .db
+            .upsert_local_run(&LocalRunRecord {
+                run_id: "run-worker-507".to_owned(),
+                task_id: Some(task_missing.clone()),
+                board: board_slug.clone(),
+                kind: "worker".to_owned(),
+                runner: "acp".to_owned(),
+                session_id: Some("sess-w507".to_owned()),
+                worktree_path: Some(wt_no_target),
+                branch: None,
+                cost_units: 2,
+                pid: None,
+                process_identity: None,
+                state: LocalRunState::Finished,
+                lease_expires_at: None,
+                created_at: t1,
+                updated_at: t1,
+                meta_json: None,
+            })
+            .unwrap();
+        let rev_missing = daemon
+            .worktrees
+            .prepare_review(
+                &repo,
+                Some(repo_key),
+                &task_missing,
+                "run-review-507",
+                crate::worktree::ReviewTarget::PullRequest("task/agent-board-506"),
+                t5,
+            )
+            .await
+            .unwrap()
+            .expect("missing-target review worktree");
+        daemon
+            .seed_review_worktree_build_cache(
+                &repo,
+                Some(repo_key),
+                std::slice::from_ref(&task_missing),
+                "run-review-507",
+                &rev_missing.handle.path,
+                t5,
+            )
+            .await;
+        assert!(
+            !rev_missing.handle.path.join("target").exists(),
+            "missing/empty worker target/ must leave review target/ absent"
+        );
+
+        // Trail Rule events recorded for stash and seed.
+        let events =
+            std::fs::read_to_string(home.state_dir().join("worktree-events.jsonl")).unwrap();
+        assert!(
+            events.contains("\"action\":\"build_cache_seeded\"")
+                && events.contains("\"action\":\"build_cache_stashed\""),
+            "expected build_cache_seeded and build_cache_stashed Trail Rule entries: {events}"
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_claimed_review_seeds_target_before_spawn_and_across_rereview_cleanup() {
+        use crate::runner::{FakeRunner, RunnerState, RunnerStatus};
+
+        let srv = UsageStubServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let origin = dir.path().join("origin.git");
+        let repo = dir.path().join("project");
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        std::fs::create_dir_all(&origin).unwrap();
+        run_git(&origin, &["init", "--bare", "--initial-branch=main"]);
+        run_git(
+            dir.path(),
+            &["clone", origin.to_str().unwrap(), repo.to_str().unwrap()],
+        );
+        std::fs::write(repo.join(".gitignore"), "/target\n").unwrap();
+        std::fs::write(repo.join("src.txt"), "main-v0\n").unwrap();
+        run_git(&repo, &["add", ".gitignore", "src.txt"]);
+        run_git(&repo, &["commit", "-m", "init"]);
+        run_git(&repo, &["push", "-u", "origin", "main"]);
+        run_git(&repo, &["checkout", "-b", "task/agent-board-506"]);
+        std::fs::write(repo.join("src.txt"), "pr-head-v1\n").unwrap();
+        run_git(&repo, &["add", "src.txt"]);
+        run_git(&repo, &["commit", "-m", "pr head"]);
+        run_git(&repo, &["push", "-u", "origin", "task/agent-board-506"]);
+        run_git(&repo, &["checkout", "main"]);
+
+        let t0: Timestamp = "2026-12-22T13:00:00Z".parse().unwrap();
+        let t1 = t0 + TimeDelta::minutes(1);
+        let t2 = t0 + TimeDelta::minutes(2);
+        let t3 = t0 + TimeDelta::minutes(3);
+        let t4 = t0 + TimeDelta::minutes(4);
+        let board_slug: BoardSlug = "agent-board".parse().unwrap();
+        let task_id: TaskId = "agent-board-506".parse().unwrap();
+        let repo_key = "github.com/org/agent-board".to_owned();
+
+        let board_json = serde_json::json!({
+            "slug": board_slug,
+            "title": "Agent Board",
+            "goal": "",
+            "repos": [repo_key],
+            "status": "active",
+            "autopilot": true,
+            "coordinator": null,
+            "home_devices": ["test-mac"],
+            "counts": {
+                "open": 1,
+                "doing": 0,
+                "blocked": 0,
+                "review": 0,
+                "done": 0,
+                "dropped": 0,
+                "ready": 1,
+                "ready_auto": 1,
+            },
+            "open_asks": 0,
+            "created_at": t0.to_rfc3339(),
+            "updated_at": t0.to_rfc3339(),
+        });
+        srv.responses.lock().unwrap().insert(
+            ("GET".to_owned(), format!("/v1/boards/{board_slug}")),
+            (StatusCode::OK, board_json.clone()),
+        );
+        srv.responses.lock().unwrap().insert(
+            ("GET".to_owned(), "/v1/boards".to_owned()),
+            (StatusCode::OK, serde_json::json!([board_json])),
+        );
+        srv.responses.lock().unwrap().insert(
+            ("GET".to_owned(), "/v1/runs".to_owned()),
+            (StatusCode::OK, serde_json::json!([])),
+        );
+        srv.responses.lock().unwrap().insert(
+            ("POST".to_owned(), "/v1/agents/register".to_owned()),
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "id": "dispatch:test-mac",
+                    "device": "test-mac",
+                    "runtime": "antigravity",
+                    "role": "coordinator",
+                    "state": "running",
+                    "created_at": t0.to_rfc3339(),
+                    "updated_at": t0.to_rfc3339(),
+                }),
+            ),
+        );
+        srv.responses.lock().unwrap().insert(
+            ("POST".to_owned(), format!("/v1/tasks/{task_id}/notes")),
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "id": 1,
+                    "task": task_id,
+                    "agent": "dispatch:test-dev",
+                    "kind": "note",
+                    "text": "started",
+                    "at": t0.to_rfc3339(),
+                }),
+            ),
+        );
+
+        let set_task_status = |status: &str, branch_note: Option<&str>| {
+            let notes = branch_note
+                .map(|b| {
+                    vec![serde_json::json!({
+                        "id": 10,
+                        "task": task_id,
+                        "agent": "dispatch:test-mac",
+                        "kind": "note",
+                        "text": format!("note: the dispatcher started a worker for this task on branch {b}: acp run worker"),
+                        "at": t0.to_rfc3339(),
+                    })]
+                })
+                .unwrap_or_default();
+            srv.responses.lock().unwrap().insert(
+                ("GET".to_owned(), format!("/v1/tasks/{task_id}")),
+                (
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "task": {
+                            "id": task_id,
+                            "board": board_slug,
+                            "parent": null,
+                            "title": "Build cache task",
+                            "body": "",
+                            "acceptance": "",
+                            "priority": "p2",
+                            "status": status,
+                            "blocked_reason": null,
+                            "owner": null,
+                            "owner_stale": false,
+                            "blockers": [],
+                            "ready": true,
+                            "auto": true,
+                            "repo": repo_key,
+                            "version": 1,
+                            "created_by": "t3:user",
+                            "created_at": t0.to_rfc3339(),
+                            "updated_at": t0.to_rfc3339(),
+                        },
+                        "notes": notes,
+                        "evidence": [],
+                        "blocks": [],
+                        "children": [],
+                        "history": [],
+                    }),
+                ),
+            );
+        };
+
+        let stub_run_patch = |rid: &RunId, kind: &str, at: Timestamp| {
+            srv.responses.lock().unwrap().insert(
+                ("PATCH".to_owned(), format!("/v1/runs/{rid}")),
+                (
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "id": rid,
+                        "board": board_slug,
+                        "task_id": task_id,
+                        "device": "test-mac",
+                        "kind": kind,
+                        "origin": "managed",
+                        "runner": "acp",
+                        "state": "running",
+                        "cost_units": 2,
+                        "lease_expires_at": (at + TimeDelta::minutes(3)).to_rfc3339(),
+                        "created_at": at.to_rfc3339(),
+                        "updated_at": at.to_rfc3339(),
+                    }),
+                ),
+            );
+        };
+
+        let make_claimed = |rid: &RunId, kind: RunKind, at: Timestamp| ClaimedRun {
+            run: board_proto::Run {
+                id: rid.clone(),
+                board: Some(board_slug.clone()),
+                task_id: Some(task_id.clone()),
+                agent_id: None,
+                device: "test-mac".parse().unwrap(),
+                kind,
+                origin: board_proto::RunOrigin::Managed,
+                runner: "acp".to_owned(),
+                state: RunState::Leased,
+                cost_units: 2,
+                policy_version: None,
+                title: Some(format!("{rid} test")),
+                worktree_branch: None,
+                cwd: None,
+                attach_hint: None,
+                transcript_uri: None,
+                transcript_sha256: None,
+                conflict_locks: vec![],
+                outcome: None,
+                lease_expires_at: Some(at + TimeDelta::minutes(3)),
+                started_at: None,
+                ended_at: None,
+                created_at: at,
+                updated_at: at,
+            },
+            board: board_slug.clone(),
+            task_id: Some(task_id.clone()),
+            tasks: vec![task_id.clone()],
+            score: 1.0,
+            score_breakdown: board_proto::ScoreBreakdown::default(),
+            conflict_keys: vec![],
+            housekeeping_action: None,
+        };
+
+        let fake_acp = Arc::new(FakeRunner::new("acp"));
+        let mut cfg = Config {
+            dispatch_mode: DispatchMode::Pull,
+            ..Config::default()
+        };
+        cfg.projects.insert(repo_key.clone(), repo.clone());
+        let mut daemon = srv
+            .make_daemon(&home, cfg, UsageSource::Server)
+            .with_clock(Arc::new(move || t0));
+        daemon.runners =
+            RunnerRegistry::new().with_runner(Arc::clone(&fake_acp) as Arc<dyn Runner>);
+        daemon.worktrees = daemon.worktrees.clone().with_test_copy_fallback();
+
+        // Step 1: Claim and run Worker via `execute_claimed_run`, build `target/`, then finish via `renew_runs`.
+        let w_run: RunId = "run-pull-worker-1".parse().unwrap();
+        set_task_status("open", None);
+        stub_run_patch(&w_run, "worker", t0);
+        let mut merge_deferred = BTreeMap::new();
+        daemon
+            .execute_claimed_run(
+                make_claimed(&w_run, RunKind::Worker, t0),
+                t0,
+                &mut merge_deferred,
+            )
+            .await;
+        let w_spawn = fake_acp.spawns().pop().unwrap_or_else(|| {
+            panic!(
+                "worker not spawned; requests={:?} bodies={:?}",
+                srv.requests.lock().unwrap(),
+                srv.bodies.lock().unwrap()
+            );
+        });
+        let w_dep = w_spawn
+            .workdir
+            .join("target")
+            .join("debug")
+            .join("deps")
+            .join("libworker.rlib");
+        std::fs::create_dir_all(w_dep.parent().unwrap()).unwrap();
+        std::fs::write(&w_dep, b"pull-worker-v1").unwrap();
+        fake_acp.set_status(
+            &w_spawn.handle.native_id,
+            RunnerStatus {
+                state: RunnerState::Succeeded,
+                runnable: false,
+                busy: false,
+                runtime: Some(Runtime::Antigravity),
+                workdir: Some(w_spawn.workdir.clone()),
+                runs: Some(1),
+            },
+        );
+        daemon.renew_runs(t1).await.unwrap();
+        // Worker worktree was cleaned up, yet its build cache was stashed automatically!
+        assert!(
+            !w_spawn.workdir.exists(),
+            "clean worker worktree should be removed after renew_runs"
+        );
+
+        // Step 2: Claim and start Review #1 -> `workdir/target` is seeded BEFORE `FakeRunner::spawn`!
+        let r1_run: RunId = "run-pull-review-1".parse().unwrap();
+        set_task_status("review", Some("task/agent-board-506"));
+        stub_run_patch(&r1_run, "review", t2);
+        daemon
+            .execute_claimed_run(
+                make_claimed(&r1_run, RunKind::Review, t2),
+                t2,
+                &mut merge_deferred,
+            )
+            .await;
+        let r1_spawn = fake_acp.spawns().pop().unwrap_or_else(|| {
+            panic!(
+                "review 1 not spawned; requests={:?} bodies={:?}",
+                srv.requests.lock().unwrap(),
+                srv.bodies.lock().unwrap()
+            );
+        });
+        assert_eq!(
+            std::fs::read(
+                r1_spawn
+                    .workdir
+                    .join("target")
+                    .join("debug")
+                    .join("deps")
+                    .join("libworker.rlib")
+            )
+            .unwrap(),
+            b"pull-worker-v1",
+            "Review #1 worktree must already have worker's build cache before spawn"
+        );
+        assert_eq!(
+            std::fs::read_to_string(r1_spawn.workdir.join("src.txt")).unwrap(),
+            "pr-head-v1\n"
+        );
+
+        // Step 3: Review #1 updates `target/` and finishes -> `renew_runs` stashes & cleans up.
+        std::fs::write(
+            r1_spawn
+                .workdir
+                .join("target")
+                .join("debug")
+                .join("deps")
+                .join("libreview1.rlib"),
+            b"pull-review1-v2",
+        )
+        .unwrap();
+        fake_acp.set_status(
+            &r1_spawn.handle.native_id,
+            RunnerStatus {
+                state: RunnerState::Succeeded,
+                runnable: false,
+                busy: false,
+                runtime: Some(Runtime::Antigravity),
+                workdir: Some(r1_spawn.workdir.clone()),
+                runs: Some(1),
+            },
+        );
+        daemon.renew_runs(t3).await.unwrap();
+        assert!(!r1_spawn.workdir.exists());
+
+        // Step 4: Re-review #2 starts via `execute_claimed_run` -> gets Review #1's build output!
+        let r2_run: RunId = "run-pull-review-2".parse().unwrap();
+        stub_run_patch(&r2_run, "review", t4);
+        daemon
+            .execute_claimed_run(
+                make_claimed(&r2_run, RunKind::Review, t4),
+                t4,
+                &mut merge_deferred,
+            )
+            .await;
+        let r2_spawn = fake_acp.spawns().pop().unwrap_or_else(|| {
+            panic!(
+                "review 2 not spawned; requests={:?} bodies={:?}",
+                srv.requests.lock().unwrap(),
+                srv.bodies.lock().unwrap()
+            );
+        });
+        assert_eq!(
+            std::fs::read(
+                r2_spawn
+                    .workdir
+                    .join("target")
+                    .join("debug")
+                    .join("deps")
+                    .join("libreview1.rlib")
+            )
+            .unwrap(),
+            b"pull-review1-v2",
+            "Re-review #2 worktree must reuse Review #1's build output"
+        );
     }
 }

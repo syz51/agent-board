@@ -135,14 +135,14 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "board_status",
         title: "Board Status",
-        description: "Detailed state of one board: counts, repos, home devices, autopilot, open asks, and active/recent agents.",
+        description: "State of one board: goal, counts, repos, home devices, autopilot, open asks, and active/recent agents.",
         safety: ToolSafety::ReadOnly,
         params: || {
             vec![
                 ("board", s("Board slug.", SLUG_MAX), true),
                 (
                     "detailed",
-                    b("Include the board goal and all agents seen in the last 7 days."),
+                    b("Include all ended agents seen in the last 7 days."),
                     false,
                 ),
             ]
@@ -160,7 +160,14 @@ const TOOLS: &[ToolSpec] = &[
                     s("Board slug (omit for all boards).", SLUG_MAX),
                     false,
                 ),
-                ("status", one_of(STATUSES, "Filter by status."), false),
+                (
+                    "status",
+                    s(
+                        "Filter by status or comma-separated statuses (open, doing, blocked, review, done, dropped); omit for non-closed (CLI --open).",
+                        crate::client::STATUS_LIST_MAX,
+                    ),
+                    false,
+                ),
                 (
                     "ready",
                     b("Only ready open tasks with all blockers done."),
@@ -1129,6 +1136,7 @@ impl FleetMcp {
         Ok(())
     }
 
+    #[allow(clippy::disallowed_methods)] // MCP HTTP tool call wall-clock boundary
     pub async fn call(&self, name: &str, args: Value) -> Result<String> {
         refuse_unknown_args(name, &args)?;
         let now = Utc::now();
@@ -1145,24 +1153,32 @@ impl FleetMcp {
             }
             "board_status" => {
                 let a: BoardStatusArgs = parse(name, args)?;
-                let (board, agents) = tokio::try_join!(
+                let (board, mut agents) = tokio::try_join!(
                     self.user_client.board(&a.board),
                     self.user_client.agents(Some(&a.board))
                 )?;
-                Ok(render::board_detail(&board, &agents, a.detailed))
+                let more = crate::ops::bound_status_agents(&mut agents, a.detailed);
+                let mut text = render::board_detail(&board, &agents);
+                if more > 0 {
+                    text.push('\n');
+                    text.push_str(&crate::ops::status_agents_left_out_line(more));
+                }
+                Ok(text)
             }
             "tasks_list" => {
                 let a: TasksListArgs = parse(name, args)?;
+                let closed = (!a.include_closed && a.status.is_empty()).then_some(false);
                 let q = TaskQuery {
                     board: a.board,
-                    status: a.status,
+                    status: None,
+                    statuses: a.status,
                     owner: None,
                     ready: a.ready.then_some(true),
                     proposal: a.proposal.then_some(true),
                     mine: None,
                     parent: a.parent,
                     live: a.live.then_some(true),
-                    closed: (!a.include_closed && a.status.is_none()).then_some(false),
+                    closed,
                     icebox: None,
                     q: a.q,
                     since: None,
@@ -1330,7 +1346,31 @@ impl FleetMcp {
                     expedited: None,
                 };
                 let task = self.agent_client.create_task(&body).await?;
-                Ok(format!("added {}", render::task_line(&task)))
+                let mut out = format!("added {}", render::task_line(&task));
+                ops::append_soft_aim_nudge(
+                    &mut out,
+                    &[
+                        (
+                            "title",
+                            &task.title,
+                            ops::TITLE_SOFT_NUDGE_CHARS,
+                            ops::TITLE_AIM_CHARS,
+                        ),
+                        (
+                            "body",
+                            &task.body,
+                            ops::BODY_SOFT_NUDGE_CHARS,
+                            ops::BODY_AIM_CHARS,
+                        ),
+                        (
+                            "acceptance",
+                            &task.acceptance,
+                            ops::BODY_SOFT_NUDGE_CHARS,
+                            ops::BODY_AIM_CHARS,
+                        ),
+                    ],
+                );
+                Ok(out)
             }
             "task_note" => {
                 let a: TaskNoteArgs = parse(name, args)?;
@@ -1341,18 +1381,67 @@ impl FleetMcp {
                     text: a.text,
                 };
                 let note = self.agent_client.add_note(&a.id, &body).await?;
-                Ok(format!(
+                let mut out = format!(
                     "noted {} #{} ({})",
                     a.id,
                     note.id,
                     render::enum_str(&note.kind)
-                ))
+                );
+                ops::append_soft_aim_nudge(
+                    &mut out,
+                    &[(
+                        "text",
+                        &note.text,
+                        ops::NOTE_SOFT_NUDGE_CHARS,
+                        ops::NOTE_AIM_CHARS,
+                    )],
+                );
+                Ok(out)
             }
             "task_update" => {
                 let a: TaskUpdateArgs = parse(name, args)?;
                 self.ensure_agent_registered().await?;
                 let current = self.user_client.task(&a.id).await?;
                 let not_before = ops::parse_not_before(a.not_before.as_deref())?;
+                let nudge = {
+                    let mut checked: Vec<(&str, &str, usize, usize)> = Vec::new();
+                    if let Some(ref v) = a.title {
+                        checked.push((
+                            "title",
+                            v,
+                            ops::TITLE_SOFT_NUDGE_CHARS,
+                            ops::TITLE_AIM_CHARS,
+                        ));
+                    }
+                    if let Some(ref v) = a.body {
+                        checked.push(("body", v, ops::BODY_SOFT_NUDGE_CHARS, ops::BODY_AIM_CHARS));
+                    }
+                    if let Some(ref v) = a.acceptance {
+                        checked.push((
+                            "acceptance",
+                            v,
+                            ops::BODY_SOFT_NUDGE_CHARS,
+                            ops::BODY_AIM_CHARS,
+                        ));
+                    }
+                    if let Some(ref v) = a.blocked_reason {
+                        checked.push((
+                            "blocked_reason",
+                            v,
+                            ops::NOTE_SOFT_NUDGE_CHARS,
+                            ops::NOTE_AIM_CHARS,
+                        ));
+                    }
+                    if let Some(ref v) = a.reason {
+                        checked.push((
+                            "reason",
+                            v,
+                            ops::NOTE_SOFT_NUDGE_CHARS,
+                            ops::NOTE_AIM_CHARS,
+                        ));
+                    }
+                    ops::soft_aim_nudge(&checked)
+                };
                 let body = UpdateTask {
                     agent: Some(self.agent_id.clone().into()),
                     version: current.task.version,
@@ -1383,7 +1472,12 @@ impl FleetMcp {
                     expedited: None,
                 };
                 let updated = self.agent_client.update_task(&a.id, &body).await?;
-                Ok(format!("updated {}", render::task_line(&updated)))
+                let mut out = format!("updated {}", render::task_line(&updated));
+                if let Some(hint) = nudge {
+                    out.push('\n');
+                    out.push_str(&hint);
+                }
+                Ok(out)
             }
             "tasks_rank" => {
                 let a: TasksRankArgs = parse(name, args)?;
@@ -1422,13 +1516,26 @@ impl FleetMcp {
             }
             "feedback_resolve" => {
                 let a: FeedbackResolveArgs = parse(name, args)?;
+                let nudge = a.reason.as_deref().and_then(|r| {
+                    ops::soft_aim_nudge(&[(
+                        "reason",
+                        r,
+                        ops::RESOLUTION_REASON_SOFT_NUDGE_CHARS,
+                        ops::RESOLUTION_REASON_AIM_CHARS,
+                    )])
+                });
                 let body = ResolveFeedback {
                     kind: a.kind,
                     task: a.task,
                     reason: a.reason,
                 };
                 let task = self.user_client.resolve_feedback(&a.id, &body).await?;
-                Ok(format!("resolved {}", render::task_line(&task)))
+                let mut out = format!("resolved {}", render::task_line(&task));
+                if let Some(hint) = nudge {
+                    out.push('\n');
+                    out.push_str(&hint);
+                }
+                Ok(out)
             }
             "run_steer" => {
                 let a: RunSteerArgs = parse(name, args)?;
@@ -1483,6 +1590,14 @@ impl FleetMcp {
             }
             "board_update" => {
                 let a: BoardUpdateArgs = parse(name, args)?;
+                let nudge = a.goal.as_deref().and_then(|g| {
+                    ops::soft_aim_nudge(&[(
+                        "goal",
+                        g,
+                        ops::BODY_SOFT_NUDGE_CHARS,
+                        ops::BODY_AIM_CHARS,
+                    )])
+                });
                 let body = UpdateBoard {
                     title: None,
                     goal: a.goal,
@@ -1502,7 +1617,12 @@ impl FleetMcp {
                     curate_every_secs: None,
                 };
                 let board = self.user_client.update_board(&a.board, &body).await?;
-                Ok(format!("updated {}", render::board_line(&board)))
+                let mut out = format!("updated {}", render::board_line(&board));
+                if let Some(hint) = nudge {
+                    out.push('\n');
+                    out.push_str(&hint);
+                }
+                Ok(out)
             }
             "board_approve" => {
                 let a: BoardApproveArgs = parse(name, args)?;
@@ -2416,7 +2536,8 @@ struct BoardStatusArgs {
 #[serde(deny_unknown_fields)]
 struct TasksListArgs {
     board: Option<BoardSlug>,
-    status: Option<TaskStatus>,
+    #[serde(default, deserialize_with = "crate::client::deserialize_status_list")]
+    status: Vec<TaskStatus>,
     #[serde(default)]
     ready: bool,
     #[serde(default)]

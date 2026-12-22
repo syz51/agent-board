@@ -1,0 +1,654 @@
+//! `/v1` wire compatibility and open/closed enum contract tests.
+//!
+//! These tests mechanize the compatibility rules for `board-proto`:
+//! - Every open enum has `#[serde(other)] Unknown` so older clients decode newer values safely.
+//! - Every closed enum rejects unknown strings and keeps its existing wire spellings intact.
+//! - Core `/v1` response structs deserialize legacy minimal JSON payloads (additive fields must
+//!   always carry `#[serde(default)]`).
+
+use board_proto::*;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+fn assert_open_enum<T>(known: &[(T, &str)], unknown_variant: T)
+where
+    T: Copy + Eq + std::fmt::Debug + Serialize + DeserializeOwned,
+{
+    for &(variant, wire) in known {
+        let serialized = serde_json::to_value(variant).expect("serialize variant");
+        assert_eq!(
+            serialized,
+            Value::String(wire.to_owned()),
+            "wire spelling drifted for {variant:?}"
+        );
+        let parsed: T =
+            serde_json::from_value(Value::String(wire.to_owned())).expect("deserialize variant");
+        assert_eq!(parsed, variant, "round-trip mismatch for {wire:?}");
+    }
+
+    let unknown: T = serde_json::from_value(Value::String("__future_v1_variant__".to_owned()))
+        .expect("open enum must decode unknown strings via #[serde(other)]");
+    assert_eq!(
+        unknown, unknown_variant,
+        "unknown wire value must decode to Unknown"
+    );
+}
+
+fn assert_closed_enum<T>(known: &[(T, &str)])
+where
+    T: Copy + Eq + std::fmt::Debug + Serialize + DeserializeOwned,
+{
+    for &(variant, wire) in known {
+        let serialized = serde_json::to_value(variant).expect("serialize variant");
+        assert_eq!(
+            serialized,
+            Value::String(wire.to_owned()),
+            "wire spelling drifted for {variant:?}"
+        );
+        let parsed: T =
+            serde_json::from_value(Value::String(wire.to_owned())).expect("deserialize variant");
+        assert_eq!(parsed, variant, "round-trip mismatch for {wire:?}");
+    }
+
+    let err = serde_json::from_value::<T>(Value::String("__future_v1_variant__".to_owned()));
+    assert!(
+        err.is_err(),
+        "closed enum must reject unrecognized wire values"
+    );
+}
+
+#[test]
+fn all_open_enums_decode_unknown_and_pin_wire_spellings() {
+    assert_open_enum(
+        &[(BoardKind::Project, "project"), (BoardKind::Inbox, "inbox")],
+        BoardKind::Unknown,
+    );
+    assert_open_enum(
+        &[
+            (TaskOrigin::User, "user"),
+            (TaskOrigin::Feedback, "feedback"),
+            (TaskOrigin::Agent, "agent"),
+        ],
+        TaskOrigin::Unknown,
+    );
+    assert_open_enum(
+        &[
+            (TaskSize::Xs, "xs"),
+            (TaskSize::S, "s"),
+            (TaskSize::M, "m"),
+            (TaskSize::L, "l"),
+        ],
+        TaskSize::Unknown,
+    );
+    assert_open_enum(
+        &[
+            (DeviceRole::Control, "control"),
+            (DeviceRole::Runner, "runner"),
+            (DeviceRole::ServiceHost, "service_host"),
+        ],
+        DeviceRole::Unknown,
+    );
+    assert_open_enum(
+        &[
+            (DeviceStatus::Online, "online"),
+            (DeviceStatus::Stale, "stale"),
+            (DeviceStatus::Offline, "offline"),
+        ],
+        DeviceStatus::Unknown,
+    );
+    assert_open_enum(
+        &[
+            (ResourceWeight::Light, "light"),
+            (ResourceWeight::Standard, "standard"),
+            (ResourceWeight::Heavy, "heavy"),
+        ],
+        ResourceWeight::Unknown,
+    );
+    assert_open_enum(
+        &[
+            (TaintEffect::NoSchedule, "no_schedule"),
+            (TaintEffect::PreferNoSchedule, "prefer_no_schedule"),
+        ],
+        TaintEffect::Unknown,
+    );
+    assert_open_enum(
+        &[
+            (RunKind::Worker, "worker"),
+            (RunKind::Review, "review"),
+            (RunKind::Verdict, "verdict"),
+            (RunKind::Triage, "triage"),
+            (RunKind::Goal, "goal"),
+            (RunKind::Curate, "curate"),
+            (RunKind::Merge, "merge"),
+            (RunKind::Housekeeping, "housekeeping"),
+            (RunKind::Command, "command"),
+            (RunKind::Interactive, "interactive"),
+        ],
+        RunKind::Unknown,
+    );
+    assert_open_enum(
+        &[
+            (RunOrigin::Managed, "managed"),
+            (RunOrigin::Interactive, "interactive"),
+        ],
+        RunOrigin::Unknown,
+    );
+    assert_open_enum(
+        &[
+            (RunState::Queued, "queued"),
+            (RunState::Leased, "leased"),
+            (RunState::Starting, "starting"),
+            (RunState::Running, "running"),
+            (RunState::WaitingExternal, "waiting_external"),
+            (RunState::Succeeded, "succeeded"),
+            (RunState::Failed, "failed"),
+            (RunState::Preempted, "preempted"),
+            (RunState::Orphaned, "orphaned"),
+            (RunState::Cancelled, "cancelled"),
+        ],
+        RunState::Unknown,
+    );
+    assert_open_enum(
+        &[
+            (RunEventKind::Phase, "phase"),
+            (RunEventKind::Tool, "tool"),
+            (RunEventKind::Note, "note"),
+            (RunEventKind::Message, "message"),
+            (RunEventKind::Pr, "pr"),
+            (RunEventKind::Error, "error"),
+            (RunEventKind::Cancelled, "cancelled"),
+            (RunEventKind::Done, "done"),
+        ],
+        RunEventKind::Unknown,
+    );
+    assert_open_enum(
+        &[
+            (DispatchHoldReason::Drain, "drain"),
+            (DispatchHoldReason::Quota, "quota"),
+            (DispatchHoldReason::ConflictKey, "conflict_key"),
+            (DispatchHoldReason::LeaseOverlap, "lease_overlap"),
+            (DispatchHoldReason::Capacity, "capacity"),
+            (DispatchHoldReason::Taint, "taint"),
+            (DispatchHoldReason::Requires, "requires"),
+            (DispatchHoldReason::ParallelTasks, "parallel_tasks"),
+            (DispatchHoldReason::JudgeCap, "judge_cap"),
+            (DispatchHoldReason::Runner, "runner"),
+            (DispatchHoldReason::Repo, "repo"),
+            (DispatchHoldReason::SpawnBackoff, "spawn_backoff"),
+            (DispatchHoldReason::LoadSpread, "load_spread"),
+        ],
+        DispatchHoldReason::Unknown,
+    );
+    assert_open_enum(
+        &[
+            (AutotuneMode::Off, "off"),
+            (AutotuneMode::Propose, "propose"),
+            (AutotuneMode::Apply, "apply"),
+        ],
+        AutotuneMode::Unknown,
+    );
+    assert_open_enum(
+        &[
+            (AutotuneDecision::Keep, "keep"),
+            (AutotuneDecision::Promoted, "promoted"),
+            (AutotuneDecision::Proposed, "proposed"),
+            (AutotuneDecision::RolledBack, "rolled_back"),
+            (
+                AutotuneDecision::SkippedInsufficientData,
+                "skipped_insufficient_data",
+            ),
+        ],
+        AutotuneDecision::Unknown,
+    );
+    assert_open_enum(
+        &[
+            (ResolutionKind::Routed, "routed"),
+            (ResolutionKind::Duplicate, "duplicate"),
+            (ResolutionKind::Forwarded, "forwarded"),
+            (ResolutionKind::Declined, "declined"),
+            (ResolutionKind::Fixed, "fixed"),
+        ],
+        ResolutionKind::Unknown,
+    );
+    assert_open_enum(
+        &[
+            (EventType::BoardCreated, "board_created"),
+            (EventType::BoardUpdated, "board_updated"),
+            (EventType::BoardJoined, "board_joined"),
+            (EventType::TaskCreated, "task_created"),
+            (EventType::TaskClaimed, "task_claimed"),
+            (EventType::TaskReleased, "task_released"),
+            (EventType::TaskTaken, "task_taken"),
+            (EventType::TaskUpdated, "task_updated"),
+            (EventType::TaskDone, "task_done"),
+            (EventType::NoteAdded, "note_added"),
+            (EventType::EvidenceAdded, "evidence_added"),
+            (EventType::HandoffUpdated, "handoff_updated"),
+            (EventType::LeaseCreated, "lease_created"),
+            (EventType::LeaseReleased, "lease_released"),
+            (EventType::LeaseExpired, "lease_expired"),
+            (EventType::FilesTouched, "files_touched"),
+            (EventType::AgentRegistered, "agent_registered"),
+            (EventType::AgentStateChanged, "agent_state_changed"),
+            (EventType::AskCreated, "ask_created"),
+            (EventType::AskAnswered, "ask_answered"),
+            (EventType::AskWithdrawn, "ask_withdrawn"),
+            (EventType::DeviceUpdated, "device_updated"),
+            (EventType::RunCreated, "run_created"),
+            (EventType::RunUpdated, "run_updated"),
+            (EventType::RunOrphaned, "run_orphaned"),
+            (EventType::RunCancelled, "run_cancelled"),
+            (EventType::RunSteered, "run_steered"),
+            (
+                EventType::SchedulerPolicyUpdated,
+                "scheduler_policy_updated",
+            ),
+            (EventType::UsageReserveUpdated, "usage_reserve_updated"),
+            (EventType::HostHealthUpdated, "host_health_updated"),
+            (EventType::SchedulesUpdated, "schedules_updated"),
+        ],
+        EventType::Unknown,
+    );
+    assert_open_enum(
+        &[
+            (HealthPosture::Healthy, "healthy"),
+            (HealthPosture::Degraded, "degraded"),
+            (HealthPosture::Incident, "incident"),
+        ],
+        HealthPosture::Unknown,
+    );
+    assert_open_enum(
+        &[
+            (AlertSeverity::Info, "info"),
+            (AlertSeverity::Warning, "warning"),
+            (AlertSeverity::Critical, "critical"),
+        ],
+        AlertSeverity::Unknown,
+    );
+    assert_open_enum(
+        &[
+            (ServiceState::Running, "running"),
+            (ServiceState::Stopped, "stopped"),
+            (ServiceState::Failed, "failed"),
+            (ServiceState::Degraded, "degraded"),
+        ],
+        ServiceState::Unknown,
+    );
+    assert_open_enum(
+        &[
+            (BackupState::Ok, "ok"),
+            (BackupState::Stale, "stale"),
+            (BackupState::Failed, "failed"),
+        ],
+        BackupState::Unknown,
+    );
+    assert_open_enum(
+        &[
+            (ScheduleSource::Launchd, "launchd"),
+            (ScheduleSource::Systemd, "systemd"),
+            (ScheduleSource::T3, "t3"),
+            (ScheduleSource::Cron, "cron"),
+            (ScheduleSource::Github, "github"),
+            (ScheduleSource::Board, "board"),
+            (ScheduleSource::Other, "other"),
+        ],
+        ScheduleSource::Unknown,
+    );
+    assert_open_enum(
+        &[
+            (ScheduleCategory::Backup, "backup"),
+            (ScheduleCategory::Monitoring, "monitoring"),
+            (ScheduleCategory::AgentOps, "agent_ops"),
+            (ScheduleCategory::Sync, "sync"),
+            (ScheduleCategory::Security, "security"),
+            (ScheduleCategory::Maintenance, "maintenance"),
+            (ScheduleCategory::Research, "research"),
+            (ScheduleCategory::App, "app"),
+            (ScheduleCategory::Os, "os"),
+            (ScheduleCategory::Other, "other"),
+        ],
+        ScheduleCategory::Unknown,
+    );
+    assert_open_enum(
+        &[
+            (ScheduleState::Ok, "ok"),
+            (ScheduleState::Running, "running"),
+            (ScheduleState::Failing, "failing"),
+            (ScheduleState::Overdue, "overdue"),
+            (ScheduleState::NeverRun, "never_run"),
+            (ScheduleState::Disabled, "disabled"),
+        ],
+        ScheduleState::Unknown,
+    );
+
+    // Tagged open enum: HousekeepingAction
+    let unknown_hk: HousekeepingAction =
+        serde_json::from_value(json!({"action": "future_housekeeping_op", "extra": 1}))
+            .expect("HousekeepingAction must decode unknown actions as Unknown");
+    assert_eq!(unknown_hk, HousekeepingAction::Unknown);
+}
+
+#[test]
+fn all_closed_enums_reject_unknown_and_pin_wire_spellings() {
+    assert_closed_enum(&[
+        (BoardStatus::Active, "active"),
+        (BoardStatus::Paused, "paused"),
+        (BoardStatus::Closed, "closed"),
+    ]);
+    assert_closed_enum(&[(Dispatch::Thread, "thread"), (Dispatch::Daemon, "daemon")]);
+    assert_closed_enum(&[
+        (JudgeKind::Review, "review"),
+        (JudgeKind::Verdict, "verdict"),
+        (JudgeKind::Goal, "goal"),
+        (JudgeKind::Triage, "triage"),
+    ]);
+    assert_closed_enum(&[
+        (TaskStatus::Open, "open"),
+        (TaskStatus::Doing, "doing"),
+        (TaskStatus::Blocked, "blocked"),
+        (TaskStatus::Review, "review"),
+        (TaskStatus::Done, "done"),
+        (TaskStatus::Dropped, "dropped"),
+    ]);
+    assert_closed_enum(&[
+        (Priority::P1, "p1"),
+        (Priority::P2, "p2"),
+        (Priority::P3, "p3"),
+    ]);
+    assert_closed_enum(&[
+        (FeedbackActivity::Explore, "explore"),
+        (FeedbackActivity::Research, "research"),
+        (FeedbackActivity::Design, "design"),
+        (FeedbackActivity::Plan, "plan"),
+        (FeedbackActivity::Build, "build"),
+        (FeedbackActivity::Review, "review"),
+        (FeedbackActivity::Operate, "operate"),
+        (FeedbackActivity::Other, "other"),
+    ]);
+    assert_closed_enum(&[
+        (FeedbackSource::Agent, "agent"),
+        (FeedbackSource::Capture, "capture"),
+        (FeedbackSource::Signal, "signal"),
+    ]);
+    assert_closed_enum(&[
+        (Runtime::Claude, "claude"),
+        (Runtime::Codex, "codex"),
+        (Runtime::Opencode, "opencode"),
+        (Runtime::Antigravity, "antigravity"),
+    ]);
+    assert_closed_enum(&[
+        (AgentState::Running, "running"),
+        (AgentState::Idle, "idle"),
+        (AgentState::Paused, "paused"),
+        (AgentState::Ended, "ended"),
+    ]);
+    assert_closed_enum(&[
+        (AgentRole::Worker, "worker"),
+        (AgentRole::Coordinator, "coordinator"),
+    ]);
+    assert_closed_enum(&[
+        (NoteKind::Note, "note"),
+        (NoteKind::Finding, "finding"),
+        (NoteKind::Decision, "decision"),
+        (NoteKind::Feedback, "feedback"),
+    ]);
+    assert_closed_enum(&[
+        (EvidenceKind::Check, "check"),
+        (EvidenceKind::Commit, "commit"),
+        (EvidenceKind::Pr, "pr"),
+        (EvidenceKind::Artifact, "artifact"),
+    ]);
+    assert_closed_enum(&[(AskKind::Decision, "decision"), (AskKind::Action, "action")]);
+    assert_closed_enum(&[
+        (AskStatus::Open, "open"),
+        (AskStatus::Answered, "answered"),
+        (AskStatus::Withdrawn, "withdrawn"),
+    ]);
+    assert_closed_enum(&[
+        (SnapshotKind::Full, "full"),
+        (SnapshotKind::Delta, "delta"),
+        (SnapshotKind::Alerts, "alerts"),
+    ]);
+    assert_closed_enum(&[
+        (SnapshotFormat::Lines, "lines"),
+        (SnapshotFormat::Json, "json"),
+        (SnapshotFormat::Yaml, "yaml"),
+    ]);
+    assert_closed_enum(&[
+        (ErrorCode::Unauthorized, "unauthorized"),
+        (ErrorCode::Forbidden, "forbidden"),
+        (ErrorCode::NotFound, "not_found"),
+        (ErrorCode::Invalid, "invalid"),
+        (ErrorCode::VersionConflict, "version_conflict"),
+        (ErrorCode::ClaimRefused, "claim_refused"),
+        (ErrorCode::EvidenceRequired, "evidence_required"),
+        (ErrorCode::InvalidTransition, "invalid_transition"),
+        (ErrorCode::Internal, "internal"),
+    ]);
+}
+
+#[test]
+fn legacy_minimal_v1_payloads_deserialize_without_new_additive_fields() {
+    let ts = "2026-11-06T12:00:00Z";
+
+    // Minimal v1 Board (predates kind, temporary, parallel_tasks, reserve_exempt, etc.)
+    let board: Board = serde_json::from_value(json!({
+        "slug": "app",
+        "title": "App",
+        "goal": "",
+        "status": "active",
+        "repos": [],
+        "autopilot": false,
+        "coordinator": null,
+        "home_devices": [],
+        "counts": {
+            "open": 0,
+            "ready": 0,
+            "doing": 0,
+            "blocked": 0,
+            "review": 0,
+            "done": 0,
+            "dropped": 0
+        },
+        "open_asks": 0,
+        "created_at": ts,
+        "updated_at": ts
+    }))
+    .expect("legacy Board JSON must deserialize");
+    assert_eq!(board.kind, BoardKind::Project);
+    assert!(!board.temporary);
+    assert!(!board.reserve_exempt);
+
+    // Minimal v1 Task (predates origin, size, cooled_at, expedited, scheduler metadata)
+    let task: Task = serde_json::from_value(json!({
+        "id": "app-1",
+        "board": "app",
+        "parent": null,
+        "title": "Legacy task",
+        "body": "",
+        "acceptance": "",
+        "status": "open",
+        "priority": "p2",
+        "blocked_reason": null,
+        "owner": null,
+        "owner_stale": false,
+        "blockers": [],
+        "ready": true,
+        "auto": true,
+        "created_by": "t3:legacy",
+        "version": 1,
+        "created_at": ts,
+        "updated_at": ts
+    }))
+    .expect("legacy Task JSON must deserialize");
+    assert_eq!(task.origin, None);
+    assert_eq!(task.size, None);
+    assert!(!task.expedited);
+
+    // Minimal v1 Snapshot (predates held_by, held_since)
+    let snap: Snapshot = serde_json::from_value(json!({
+        "kind": "full",
+        "text": "",
+        "seq": 1,
+        "at": ts
+    }))
+    .expect("legacy Snapshot JSON must deserialize");
+    assert!(snap.held_by.is_empty());
+
+    // Minimal v1 ApiError (next optional)
+    let err: ApiError = serde_json::from_value(json!({
+        "code": "invalid",
+        "message": "bad input"
+    }))
+    .expect("legacy ApiError JSON must deserialize");
+    assert_eq!(err.code, ErrorCode::Invalid);
+    assert_eq!(err.next, None);
+}
+
+#[test]
+fn wire_prefix_and_header_names_stay_stable() {
+    assert_eq!(API_PREFIX, "/v1");
+    assert_eq!(AGENT_HEADER, "x-board-agent");
+    assert_eq!(VERSION_HEADER, "x-board-version");
+    assert_eq!(COMMIT_HEADER, "x-board-commit");
+    assert_eq!(BUILT_HEADER, "x-board-built");
+    assert_eq!(FEATURES_HEADER, "x-board-features");
+}
+
+/// Mechanized from recurring ablation defect (A1, A2 creating a closed enum without
+/// `#[serde(other)] Unknown`): every `pub enum` declared in `crates/board-proto/src/` must be
+/// explicitly classified here as open (with `#[serde(other)]`) or closed (or non-wire).
+#[test]
+fn every_public_enum_in_board_proto_is_classified_open_or_closed() {
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::path::PathBuf;
+
+    let src_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let open_enums: BTreeSet<&str> = [
+        "BoardKind",
+        "TaskOrigin",
+        "TaskSize",
+        "DeviceRole",
+        "DeviceStatus",
+        "ResourceWeight",
+        "TaintEffect",
+        "RunKind",
+        "RunOrigin",
+        "RunState",
+        "RunEventKind",
+        "HousekeepingAction",
+        "DispatchHoldReason",
+        "AutotuneMode",
+        "AutotuneDecision",
+        "ResolutionKind",
+        "EventType",
+        "HealthPosture",
+        "AlertSeverity",
+        "ServiceState",
+        "BackupState",
+        "ScheduleSource",
+        "ScheduleCategory",
+        "ScheduleState",
+    ]
+    .into_iter()
+    .collect();
+
+    let closed_or_nonwire_enums: BTreeSet<&str> = [
+        "BoardStatus",
+        "Dispatch",
+        "JudgeKind",
+        "UsageWindowKind",
+        "TaskStatus",
+        "Priority",
+        "FeedbackActivity",
+        "FeedbackSource",
+        "Runtime",
+        "AgentState",
+        "AgentRole",
+        "NoteKind",
+        "EvidenceKind",
+        "AskKind",
+        "AskStatus",
+        "SnapshotKind",
+        "SnapshotFormat",
+        "ErrorCode",
+        "AgentSource",
+        "RequestActor",
+    ]
+    .into_iter()
+    .collect();
+
+    let mut discovered = BTreeSet::new();
+    let mut open_missing_serde_other = Vec::new();
+
+    for entry in fs::read_dir(&src_dir).expect("read board-proto/src") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let content = fs::read_to_string(&path).expect("read rs file");
+        let lines: Vec<&str> = content.lines().collect();
+        for (i, line) in lines.iter().enumerate() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("pub enum ") {
+                let name = rest
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .next()
+                    .unwrap_or("");
+                if name.is_empty() {
+                    continue;
+                }
+                discovered.insert(name.to_owned());
+
+                if open_enums.contains(name) {
+                    // Scan the enum's brace-delimited body for `#[serde(other)]`.
+                    let mut depth = 0usize;
+                    let mut started = false;
+                    let mut has_other = false;
+                    for body_line in &lines[i..] {
+                        if body_line.contains("#[serde(other)]") {
+                            has_other = true;
+                        }
+                        for ch in body_line.chars() {
+                            if ch == '{' {
+                                depth += 1;
+                                started = true;
+                            } else if ch == '}' {
+                                depth = depth.saturating_sub(1);
+                            }
+                        }
+                        if started && depth == 0 {
+                            break;
+                        }
+                    }
+                    if !has_other {
+                        open_missing_serde_other.push(name.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    let classified: BTreeSet<String> = open_enums
+        .iter()
+        .chain(closed_or_nonwire_enums.iter())
+        .map(|s| (*s).to_owned())
+        .collect();
+    let unclassified: Vec<_> = discovered.difference(&classified).cloned().collect();
+    let stale: Vec<_> = classified.difference(&discovered).cloned().collect();
+
+    assert!(
+        unclassified.is_empty(),
+        "new pub enum(s) in board-proto must be added to v1_contract.rs (default to open with #[serde(other)] Unknown for /v1 forward compatibility): {unclassified:?}"
+    );
+    assert!(
+        stale.is_empty(),
+        "v1_contract.rs lists removed enum(s): {stale:?}"
+    );
+    assert!(
+        open_missing_serde_other.is_empty(),
+        "open enum(s) missing #[serde(other)] Unknown: {open_missing_serde_other:?}"
+    );
+}

@@ -5,6 +5,7 @@ mod agents;
 mod asks;
 mod auth;
 mod boards;
+mod contract;
 mod device_rpc;
 mod devices;
 mod dispatch;

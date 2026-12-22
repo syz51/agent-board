@@ -2622,7 +2622,11 @@ async fn schedule_feedback_failure_threshold_dedup_redaction_running_and_recover
                     "last_run_at": iso(t2),
                     "last_exit_code": 124,
                     "run_count": 2,
-                    "last_error": "upload failed: https://admin:supersecret@db.internal/b Authorization: Bearer ghp_1234567890abcdef"
+                    "last_error": concat!(
+                        "upload failed: https://admin:supersecret@db.internal/b Authorization: Bearer ",
+                        "ghp_",
+                        "1234567890abcdef"
+                    )
                 }
             ]
         })),
@@ -2646,7 +2650,7 @@ async fn schedule_feedback_failure_threshold_dedup_redaction_running_and_recover
     assert!(body.contains("<redacted>"), "{body}");
     assert!(!body.contains("supersecret"), "secret leaked: {body}");
     assert!(
-        !body.contains("ghp_1234567890abcdef"),
+        !body.contains(concat!("ghp_", "1234567890abcdef")),
         "token leaked: {body}"
     );
 

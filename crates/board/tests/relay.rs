@@ -2,6 +2,8 @@
 //! with the caller's agent and the daemon's token, and call the server directly when the
 //! relay is gone, of another build, or on an earlier login.
 
+#![allow(clippy::disallowed_methods)]
+
 mod common;
 
 use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
@@ -619,6 +621,7 @@ async fn relay_passively_accounts_interactive_sessions_in_daemon_db_without_extr
         branch: Some("task/factory-1".to_owned()),
         cost_units: 2,
         pid: None,
+        process_identity: None,
         state: LocalRunState::Running,
         lease_expires_at: None,
         created_at: now,
