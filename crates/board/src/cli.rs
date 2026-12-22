@@ -7,11 +7,11 @@ use anyhow::{Context, Result, bail};
 use board_proto::{
     ASK_OPTION_CHARS_MAX, AdminUpdateDevice, AskKind, BoardSlug, BoardStatus, CreateBoard,
     CreateFeedback, DeviceName, DeviceRole, EVIDENCE_ITEMS_MAX, EVIDENCE_VALUE_CHARS_MAX,
-    FEEDBACK_ABOUT_MAX, FEEDBACK_SIGNATURE_MAX, FeedbackActivity, FeedbackSource, NoteKind,
-    Priority, RESOLUTION_REASON_CHARS_MAX, RUN_CANCEL_REASON_CHARS_MAX, RUN_EVENTS_LIMIT_MAX,
-    RUN_STEER_MESSAGE_CHARS_MAX, RUNS_LIMIT_MAX, ResolutionKind, ResolveFeedback, RunFilter, RunId,
-    RunKind, RunOrigin, RunState, SUMMARY_CHARS_MAX, SnapshotFormat, SnapshotKind, Taint,
-    TaintEffect, TaskId, TaskStatus, UpdateBoard,
+    EventType, FEEDBACK_ABOUT_MAX, FEEDBACK_SIGNATURE_MAX, FeedbackActivity, FeedbackSource,
+    NoteKind, Priority, RESOLUTION_REASON_CHARS_MAX, RUN_CANCEL_REASON_CHARS_MAX,
+    RUN_EVENTS_LIMIT_MAX, RUN_STEER_MESSAGE_CHARS_MAX, RUNS_LIMIT_MAX, ResolutionKind,
+    ResolveFeedback, RunFilter, RunId, RunKind, RunOrigin, RunState, SUMMARY_CHARS_MAX,
+    SnapshotFormat, SnapshotKind, Taint, TaintEffect, TaskId, TaskStatus, UpdateBoard,
 };
 use clap::builder::TypedValueParser as _;
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -55,10 +55,13 @@ const JSON_SHAPES: &[(&str, &str)] = &[
         "status",
         "{board, agents} for a board, or {boards: [...]} when none resolves",
     ),
-    ("ls", "a JSON array of tasks"),
+    (
+        "ls",
+        "a JSON array of task objects [{id, board, title, status, priority, owner, ready, ...}] (optional/zero fields like child_count, rank, summary are omitted unless set)",
+    ),
     (
         "show",
-        "{task, notes, evidence, blocks, children, child_tasks?, history}",
+        "{task: {id, title, status, ...}, notes, evidence, blocks, children, child_tasks?, history, handles?} (task fields are under .task; multiple ids print {tasks, not_shown})",
     ),
     ("add", "the task object {id, status, owner, ...}"),
     ("claim", "the task object {id, status, owner, ...}"),
@@ -146,7 +149,10 @@ const JSON_SHAPES: &[(&str, &str)] = &[
         "approved accept",
         "the task object {id, status, priority, auto, ...}",
     ),
-    ("log", "{events: [...], next_since}"),
+    (
+        "log",
+        "{events: [{seq, at, actor, board, task, type, payload}], next_since} (see --type for event types and docs/API.md for payloads)",
+    ),
     (
         "stats",
         "{days, tasks_created, tasks_done, ..., boards: [...]} (or SchedulerStats with --scheduler)",
@@ -489,10 +495,22 @@ pub enum Command {
     },
     /// Show the event log.
     Log {
+        /// Only events for this board (omit for events across all boards).
         #[arg(long)]
         board: Option<BoardSlug>,
+        /// Only events with sequence number greater than this (`next_since` from an earlier page).
         #[arg(long)]
         since: Option<i64>,
+        /// Only events of this type; repeat or comma-separate for several (e.g. `board_updated`
+        /// for board pause/resume changes).
+        #[arg(
+            long = "type",
+            value_name = "TYPE",
+            value_delimiter = ',',
+            value_parser = enum_arg_excluding::<EventType>(&["unknown"]),
+        )]
+        types: Vec<EventType>,
+        /// Maximum number of events to return (server max 1000).
         #[arg(long, default_value_t = 50)]
         limit: u32,
     },
@@ -2329,8 +2347,9 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Command::Log {
             board,
             since,
+            types,
             limit,
-        } => ops::log(&ctx()?, since, board.as_ref(), Some(limit)).await?,
+        } => ops::log(&ctx()?, since, board.as_ref(), &types, Some(limit)).await?,
         Command::Snapshot {
             kind,
             format,
@@ -2648,7 +2667,10 @@ mod tests {
         let mut cmd = command();
         for (args, shape) in [
             (&["asks"][..], "a JSON array of asks"),
-            (&["log"], "{events: [...], next_since}"),
+            (
+                &["log"],
+                "{events: [{seq, at, actor, board, task, type, payload}], next_since}",
+            ),
             (&["board", "delete"], "{deleted: slug}"),
         ] {
             let err = cmd
@@ -3166,7 +3188,10 @@ mod tests {
         // Alias subcommand help keeps its `--json` shape.
         let mut cmd = command();
         for (alias, shape) in [
-            ("list", "a JSON array of tasks"),
+            (
+                "list",
+                "a JSON array of task objects [{id, board, title, status, priority, owner, ready, ...}]",
+            ),
             ("lease-paths", "{leases: [...], conflicts: [...], warning?}"),
         ] {
             let err = cmd
