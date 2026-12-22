@@ -170,9 +170,23 @@ impl Env {
 
     fn agent_ok(&self) {
         self.stub.on(
+            "POST /v1/agents",
+            agent_fixture(CLAUDE_AGENT, DEVICE, AgentState::Running),
+        );
+        self.stub.on(
             &state_path(),
             agent_fixture(CLAUDE_AGENT, DEVICE, AgentState::Running),
         );
+    }
+
+    /// Marks `agent` as already registered in local hook state (`AgentLocal::registered`),
+    /// as after a successful `SessionStart` or prior hook registration.
+    fn mark_registered(&self, agent: &str) {
+        let home = board::config::Home::at(self.home.clone());
+        let id: board_proto::AgentId = agent.parse().unwrap();
+        let mut local = board::state::load_agent(&home, &id);
+        local.registered = true;
+        board::state::save_agent(&home, &id, &local).unwrap();
     }
 }
 
@@ -552,6 +566,10 @@ fn edit_tool_touches_carry_the_files_modification_time() {
 fn codex_apply_patch_records_each_patched_file() {
     let e = env();
     let codex_agent = "codex:thr_123";
+    e.stub.on(
+        "POST /v1/agents",
+        agent_fixture(codex_agent, DEVICE, AgentState::Running),
+    );
     e.stub.on(
         &format!("POST /v1/agents/{}/state", enc(codex_agent)),
         agent_fixture(codex_agent, DEVICE, AgentState::Running),
@@ -1318,6 +1336,10 @@ fn unknown_hook_events_are_ignored() {
 fn codex_shell_calls_record_the_files_they_changed() {
     let e = env();
     let codex_agent = "codex:thr_123";
+    e.stub.on(
+        "POST /v1/agents",
+        agent_fixture(codex_agent, DEVICE, AgentState::Running),
+    );
     e.stub.on(
         &format!("POST /v1/agents/{}/state", enc(codex_agent)),
         agent_fixture(codex_agent, DEVICE, AgentState::Running),
@@ -2689,6 +2711,11 @@ fn a_held_threads_t3_notifications_end_before_the_model_runs() {
 #[test]
 fn antigravity_held_wrapped_notification_halts_without_blocking_following_user_prompt() {
     let e = env();
+    e.mark_registered(AGY_AGENT);
+    e.stub.on(
+        "POST /v1/agents",
+        agent_fixture(AGY_AGENT, DEVICE, AgentState::Running),
+    );
     e.stub.on(
         &agy_state_path(),
         agent_fixture(AGY_AGENT, DEVICE, AgentState::Running),
@@ -5570,6 +5597,10 @@ fn agy_heartbeat_due_again(e: &Env) {
 fn antigravity_post_tool_use_halt_is_proto_valid_and_stops_on_pre_tool_use_and_pre_invocation() {
     let e = env();
     e.stub.on(
+        "POST /v1/agents",
+        agent_fixture(AGY_AGENT, DEVICE, AgentState::Running),
+    );
+    e.stub.on(
         &agy_state_path(),
         agent_fixture(AGY_AGENT, DEVICE, AgentState::Running),
     );
@@ -5689,6 +5720,10 @@ fn antigravity_post_tool_use_halt_is_proto_valid_and_stops_on_pre_tool_use_and_p
 fn antigravity_mid_turn_pre_invocation_halts_newly_paused_board() {
     let e = env();
     e.stub.on(
+        "POST /v1/agents",
+        agent_fixture(AGY_AGENT, DEVICE, AgentState::Running),
+    );
+    e.stub.on(
         &agy_state_path(),
         agent_fixture(AGY_AGENT, DEVICE, AgentState::Running),
     );
@@ -5736,6 +5771,10 @@ fn antigravity_mid_turn_pre_invocation_halts_newly_paused_board() {
 #[test]
 fn antigravity_mid_turn_claim_on_already_paused_board_does_not_halt_notification_turn() {
     let e = env();
+    e.stub.on(
+        "POST /v1/agents",
+        agent_fixture(AGY_AGENT, DEVICE, AgentState::Running),
+    );
     e.stub.on(
         &agy_state_path(),
         agent_fixture(AGY_AGENT, DEVICE, AgentState::Running),
@@ -5797,6 +5836,10 @@ fn antigravity_mid_turn_claim_on_already_paused_board_does_not_halt_notification
 #[test]
 fn antigravity_mid_turn_anchors_turn_seen_at_after_offline_invocation_zero() {
     let e = env();
+    e.stub.on(
+        "POST /v1/agents",
+        agent_fixture(AGY_AGENT, DEVICE, AgentState::Running),
+    );
     e.stub.on(
         &agy_state_path(),
         agent_fixture(AGY_AGENT, DEVICE, AgentState::Running),
@@ -5870,6 +5913,10 @@ fn antigravity_mid_turn_anchors_turn_seen_at_after_offline_invocation_zero() {
 #[test]
 fn antigravity_background_stop_does_not_falsely_halt_on_preexisting_pause() {
     let e = env();
+    e.stub.on(
+        "POST /v1/agents",
+        agent_fixture(AGY_AGENT, DEVICE, AgentState::Running),
+    );
     e.stub.on(
         &agy_state_path(),
         agent_fixture(AGY_AGENT, DEVICE, AgentState::Running),
@@ -6060,6 +6107,10 @@ fn t3_scheduled_thread_is_exempt_from_pause_usage_and_notification_holds() {
         let sched_agent = format!("t3:{tid}");
         let sched_state_path = format!("POST /v1/agents/{}/state", enc(&sched_agent));
         e.stub.on(
+            "POST /v1/agents",
+            agent_fixture(&sched_agent, DEVICE, AgentState::Running),
+        );
+        e.stub.on(
             &sched_state_path,
             agent_fixture(&sched_agent, DEVICE, AgentState::Running),
         );
@@ -6231,6 +6282,10 @@ fn t3_scheduled_thread_is_exempt_from_pause_usage_and_notification_holds() {
 fn antigravity_post_tool_use_queues_context_and_flushes_once_on_pre_invocation() {
     let e = env();
     e.stub.on(
+        "POST /v1/agents",
+        agent_fixture(AGY_AGENT, DEVICE, AgentState::Running),
+    );
+    e.stub.on(
         &agy_state_path(),
         agent_fixture(AGY_AGENT, DEVICE, AgentState::Running),
     );
@@ -6370,6 +6425,10 @@ fn antigravity_post_tool_use_queues_context_and_flushes_once_on_pre_invocation()
 fn antigravity_stop_populates_said_from_transcript_path() {
     let e = env();
     e.stub.on(
+        "POST /v1/agents",
+        agent_fixture(AGY_AGENT, DEVICE, AgentState::Running),
+    );
+    e.stub.on(
         &agy_state_path(),
         agent_fixture(AGY_AGENT, DEVICE, AgentState::Idle),
     );
@@ -6440,6 +6499,11 @@ fn antigravity_stop_populates_said_from_transcript_path() {
 #[test]
 fn antigravity_held_pr_update_halts_and_offline_pre_invocation_flushes_pending_state() {
     let e = env();
+    e.mark_registered(AGY_AGENT);
+    e.stub.on(
+        "POST /v1/agents",
+        agent_fixture(AGY_AGENT, DEVICE, AgentState::Running),
+    );
     e.stub.on(
         &agy_state_path(),
         agent_fixture(AGY_AGENT, DEVICE, AgentState::Running),
@@ -7021,13 +7085,194 @@ fn antigravity_subagents_do_not_absorb_parent_session_start_snapshots() {
 }
 
 #[test]
+fn first_non_session_start_hook_proactively_registers_with_zero_not_found() {
+    let e = env();
+    e.agent_ok();
+    e.stub
+        .on("POST /v1/touches", TouchResult { overlaps: vec![] });
+    e.stub.on(
+        "GET /v1/snapshot",
+        snapshot_fixture(
+            SnapshotKind::Delta,
+            "<board>\nalerts: proactive\n</board>",
+            12,
+        ),
+    );
+    e.stub.on("GET /v1/tasks", Vec::<board_proto::Task>::new());
+    e.stub.on_error(
+        &format!("GET /v1/agents/{}/handoff", enc(CLAUDE_AGENT)),
+        404,
+        "not_found",
+        "no handoff",
+        "",
+    );
+
+    // 1. UserPromptSubmit without prior SessionStart registers proactively BEFORE state/snapshot.
+    let prompt = e.with("UserPromptSubmit", json!({"prompt": "continue"}));
+    let (reply, _) = e.hook("user-prompt-submit", "claude", prompt.clone());
+    assert!(
+        context(&reply, "UserPromptSubmit").contains("alerts: proactive"),
+        "{reply:?}"
+    );
+    let routes: Vec<String> = e
+        .stub
+        .requests()
+        .into_iter()
+        .map(|r| format!("{} {}", r.method, r.path))
+        .collect();
+    assert_eq!(
+        routes,
+        vec![
+            "POST /v1/agents".to_owned(),
+            state_path(),
+            "GET /v1/snapshot".to_owned(),
+        ],
+        "first non-SessionStart hook must register proactively before state/snapshot"
+    );
+    let reg = e.first_registered();
+    assert_eq!(reg["id"], CLAUDE_AGENT);
+    assert_eq!(reg["runtime"], "claude");
+    assert_eq!(reg["device"], DEVICE);
+    assert_eq!(reg["role"], "worker");
+    assert_eq!(reg["repo"], "github.com/syz51/agent-board");
+    assert_eq!(reg["branch"], "feature/x");
+    assert_eq!(reg["cwd"], e.repo.to_string_lossy().as_ref());
+    assert_eq!(reg["native_ids"]["claude_session"], SESSION);
+
+    // AgentLocal persists `registered: true`, so the next hook skips POST /v1/agents.
+    let home = board::config::Home::at(e.home.clone());
+    let local = board::state::load_agent(&home, &CLAUDE_AGENT.parse().unwrap());
+    assert!(local.registered, "AgentLocal must persist registered=true");
+    e.stub.clear();
+    let (reply, _) = e.hook("user-prompt-submit", "claude", prompt);
+    assert!(context(&reply, "UserPromptSubmit").contains("alerts: proactive"));
+    let routes: Vec<String> = e
+        .stub
+        .requests()
+        .into_iter()
+        .map(|r| format!("{} {}", r.method, r.path))
+        .collect();
+    assert_eq!(
+        routes,
+        vec![state_path(), "GET /v1/snapshot".to_owned()],
+        "persisted registered flag must avoid redundant POST /v1/agents"
+    );
+
+    // 2. PostToolUse (touches + heartbeat) on fresh unregistered state registers BEFORE touches.
+    e.stub.clear();
+    let _ = std::fs::remove_dir_all(e.home.join("state"));
+    let edit = e.with(
+        "PostToolUse",
+        json!({
+            "tool_name": "Edit",
+            "tool_input": {"file_path": e.repo.join("src/lib.rs")},
+            "tool_use_id": "toolu_proactive",
+        }),
+    );
+    let _ = e.hook("post-tool-use", "claude", edit);
+    let routes: Vec<String> = e
+        .stub
+        .requests()
+        .into_iter()
+        .map(|r| format!("{} {}", r.method, r.path))
+        .collect();
+    assert_eq!(routes[0], "POST /v1/agents");
+    assert_eq!(routes[1], "POST /v1/touches");
+    assert_eq!(routes[2], state_path());
+    assert_eq!(routes[3], "GET /v1/snapshot");
+    assert_eq!(e.stub.requests_to("POST /v1/agents").len(), 1);
+
+    // 3. Stop, StopFailure, SessionEnd each register proactively before posting state.
+    for (event, payload, expected_state) in [
+        (
+            "stop",
+            e.with("Stop", json!({"last_assistant_message": "Done."})),
+            "idle",
+        ),
+        (
+            "stop-failure",
+            e.with(
+                "StopFailure",
+                json!({"error": "rate_limit", "error_details": "limit reached; resets at 2026-11-26T10:00:00Z"}),
+            ),
+            "paused",
+        ),
+        ("session-end", e.with("SessionEnd", json!({})), "ended"),
+    ] {
+        e.stub.clear();
+        let _ = std::fs::remove_dir_all(e.home.join("state"));
+        e.hook(event, "claude", payload);
+        let routes: Vec<String> = e
+            .stub
+            .requests()
+            .into_iter()
+            .map(|r| format!("{} {}", r.method, r.path))
+            .collect();
+        assert_eq!(
+            routes,
+            vec!["POST /v1/agents".to_owned(), state_path()],
+            "{event} must register proactively before posting state"
+        );
+        assert_eq!(
+            e.stub.requests_to(&state_path())[0].body["state"],
+            expected_state,
+            "{event}"
+        );
+    }
+
+    // 4. Held notification prompt on an unregistered agent registers before snapshot, then
+    //    marks idle before halting, and persists `registered` so the next held notification
+    //    sends only GET /v1/snapshot.
+    e.stub.clear();
+    let _ = std::fs::remove_dir_all(e.home.join("state"));
+    let mut held = snapshot_fixture(SnapshotKind::Delta, "", 5);
+    held.text = "<board>\nhold: factory paused -> stop\n</board>".into();
+    held.held_by = vec!["factory".parse().unwrap()];
+    e.stub.on("GET /v1/snapshot", held);
+    let notif = e.with(
+        "UserPromptSubmit",
+        json!({"prompt": "Background task completed."}),
+    );
+    let (reply, _) = e.hook("user-prompt-submit", "claude", notif.clone());
+    assert_eq!(reply.as_ref().unwrap()["continue"], false);
+    let routes: Vec<String> = e
+        .stub
+        .requests()
+        .into_iter()
+        .map(|r| format!("{} {}", r.method, r.path))
+        .collect();
+    assert_eq!(
+        routes,
+        vec![
+            "POST /v1/agents".to_owned(),
+            "GET /v1/snapshot".to_owned(),
+            state_path(),
+        ]
+    );
+    assert_eq!(e.stub.requests_to(&state_path())[0].body["state"], "idle");
+
+    e.stub.clear();
+    let (reply, _) = e.hook("user-prompt-submit", "claude", notif);
+    assert_eq!(reply.as_ref().unwrap()["continue"], false);
+    let routes: Vec<String> = e
+        .stub
+        .requests()
+        .into_iter()
+        .map(|r| format!("{} {}", r.method, r.path))
+        .collect();
+    assert_eq!(
+        routes,
+        vec!["GET /v1/snapshot".to_owned()],
+        "second held notification must not re-register or post state"
+    );
+}
+
+#[test]
 fn state_post_not_found_registers_with_session_start_identity_and_retries_once() {
     let e = env();
-    e.stub.on(
-        "POST /v1/agents",
-        agent_fixture(CLAUDE_AGENT, DEVICE, AgentState::Running),
-    );
     e.agent_ok();
+    // Simulate an agent previously registered whose record was wiped on the server.
+    e.mark_registered(CLAUDE_AGENT);
     e.stub.once_error(
         &state_path(),
         404,
@@ -7078,7 +7323,7 @@ fn state_post_not_found_registers_with_session_start_identity_and_retries_once()
     assert_eq!(reg["native_ids"]["claude_session"], SESSION);
 
     // Retry-only-once guard: when the server keeps answering not_found after register,
-    // the hook registers once, retries state once, and stops.
+    // the hook registers once, retries state once, clears local.registered, and stops.
     e.stub.clear();
     e.stub.on_error(
         &state_path(),
@@ -7100,16 +7345,19 @@ fn state_post_not_found_registers_with_session_start_identity_and_retries_once()
         vec![state_path(), "POST /v1/agents".to_owned(), state_path(),],
         "must register at most once and retry state at most once"
     );
+    let home = board::config::Home::at(e.home.clone());
+    let local = board::state::load_agent(&home, &CLAUDE_AGENT.parse().unwrap());
+    assert!(
+        !local.registered,
+        "persistent not_found after retry must clear local.registered"
+    );
 }
 
 #[test]
 fn other_hook_state_posts_and_touches_register_and_retry_once_on_not_found() {
     let e = env();
-    e.stub.on(
-        "POST /v1/agents",
-        agent_fixture(CLAUDE_AGENT, DEVICE, AgentState::Running),
-    );
     e.agent_ok();
+    e.mark_registered(CLAUDE_AGENT);
     e.stub
         .on("POST /v1/touches", TouchResult { overlaps: vec![] });
     e.stub.on(
@@ -7147,10 +7395,11 @@ fn other_hook_state_posts_and_touches_register_and_retry_once_on_not_found() {
     assert_eq!(e.stub.requests_to("POST /v1/touches").len(), 2);
     assert_eq!(e.stub.requests_to(&state_path()).len(), 1);
 
-    // 2. PostToolUse heartbeat-only (after clearing agent state so heartbeat is due):
+    // 2. PostToolUse heartbeat-only (after clearing heartbeat while keeping registered=true):
     //    state gets not_found -> registers once and retries state once.
     e.stub.clear();
     let _ = std::fs::remove_dir_all(e.home.join("state"));
+    e.mark_registered(CLAUDE_AGENT);
     e.stub.once_error(
         &state_path(),
         404,
@@ -7237,12 +7486,6 @@ fn snapshot_not_found_before_state_registers_with_t3_identity_and_retries_once()
         "GET /v1/snapshot",
         snapshot_fixture(SnapshotKind::Delta, "<board>\nalerts: ok\n</board>", 30),
     );
-    e.stub.once_error(
-        "GET /v1/snapshot",
-        404,
-        "not_found",
-        &format!("agent {agent} is not registered"),
-    );
 
     // Fake `t3` returning title, link and parentThreadId for the delegated thread.
     let (t3, _log, answer) = fake_t3(&e.home, false);
@@ -7260,10 +7503,53 @@ fn snapshot_not_found_before_state_registers_with_t3_identity_and_retries_once()
         .to_string(),
     )
     .unwrap();
-    // T3 notification prompt fetches snapshot BEFORE posting state.
+    // 1. Fresh unregistered T3 notification prompt registers proactively with T3 identity
+    //    BEFORE fetching snapshot (zero 404s).
     let prompt = e.with(
         "UserPromptSubmit",
         json!({"prompt": "Background task completed."}),
+    );
+    let (reply, _) = e.hook_env(
+        "user-prompt-submit",
+        "claude",
+        prompt.clone(),
+        &[("T3CODE_THREAD_ID", thread), ("T3CODE_CLI_PATH", &t3)],
+    );
+    assert!(context(&reply, "UserPromptSubmit").contains("alerts: ok"));
+
+    let routes: Vec<String> = e
+        .stub
+        .requests()
+        .into_iter()
+        .map(|r| format!("{} {}", r.method, r.path))
+        .collect();
+    assert_eq!(
+        routes,
+        vec![
+            "POST /v1/agents".to_owned(),
+            "GET /v1/snapshot".to_owned(),
+            agent_state_path.clone(),
+        ]
+    );
+    let reg = e.first_registered();
+    assert_eq!(reg["id"], agent);
+    assert_eq!(reg["title"], "Delegated child");
+    assert_eq!(reg["native_ids"]["t3_thread"], thread);
+    assert_eq!(reg["native_ids"]["t3_parent"], "parent-1");
+    assert_eq!(
+        reg["native_ids"]["t3_link"],
+        "https://app.example.test/threads/env/child-1"
+    );
+    assert_eq!(reg["native_ids"]["claude_session"], SESSION);
+
+    // 2. Fallback: now that local.registered == true, a server reset returning 404 not_found
+    //    on GET /v1/snapshot still triggers register_once() with T3 identity and retries once.
+    e.stub.clear();
+    e.stub.once_error(
+        "GET /v1/snapshot",
+        404,
+        "not_found",
+        &format!("agent {agent} is not registered"),
     );
     let (reply, _) = e.hook_env(
         "user-prompt-submit",
@@ -7272,7 +7558,6 @@ fn snapshot_not_found_before_state_registers_with_t3_identity_and_retries_once()
         &[("T3CODE_THREAD_ID", thread), ("T3CODE_CLI_PATH", &t3)],
     );
     assert!(context(&reply, "UserPromptSubmit").contains("alerts: ok"));
-
     let routes: Vec<String> = e
         .stub
         .requests()
@@ -7291,13 +7576,7 @@ fn snapshot_not_found_before_state_registers_with_t3_identity_and_retries_once()
     let reg = e.first_registered();
     assert_eq!(reg["id"], agent);
     assert_eq!(reg["title"], "Delegated child");
-    assert_eq!(reg["native_ids"]["t3_thread"], thread);
     assert_eq!(reg["native_ids"]["t3_parent"], "parent-1");
-    assert_eq!(
-        reg["native_ids"]["t3_link"],
-        "https://app.example.test/threads/env/child-1"
-    );
-    assert_eq!(reg["native_ids"]["claude_session"], SESSION);
 }
 
 #[tokio::test]
@@ -7403,7 +7682,7 @@ async fn session_whose_start_hook_ran_during_outage_registers_on_next_prompt() {
     )
     .unwrap();
 
-    // 3. Next prompt runs: recovers from not_found, registers the agent, and retries state.
+    // 3. Next prompt runs: proactively registers before state/snapshot with zero 404s.
     let prompt_payload = json!({
         "session_id": SESSION,
         "cwd": repo,
@@ -7431,6 +7710,21 @@ async fn session_whose_start_hook_ran_during_outage_registers_on_next_prompt() {
     assert_eq!(
         agent.native_ids.get("claude_session").map(String::as_str),
         Some(SESSION)
+    );
+    let errors = client
+        .errors(&board::client::ErrorsQuery {
+            since: None,
+            code: Some(board_proto::ErrorCode::NotFound),
+            route: None,
+            q: None,
+            limit: 100,
+        })
+        .await
+        .expect("read server error log");
+    assert!(
+        errors.signatures.is_empty(),
+        "proactive registration must record zero 404 not_found errors on server: {:?}",
+        errors.signatures
     );
 }
 

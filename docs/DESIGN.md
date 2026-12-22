@@ -1724,7 +1724,12 @@ agrees, after checking it.
   refuses to create it claimed, keeps it out of `ready` and out of `doing` (by claim or by a
   status change) until an accept sets `auto`, and lists it apart from ready work in
   snapshots, with who filed it (`Task.proposal`, API.md). Feedback items are triaged
-  instead, whatever their text.
+  instead, whatever their text. When the user explicitly approves a pending proposal in an
+  interactive session, the calling agent may promote (and optionally prioritize, rank to
+  top, or claim) it through `POST /v1/tasks/{id}/approved-accept` (`board approved accept`),
+  which requires the device's `--user` login, a registered `X-Board-Agent`, and the user's
+  quoted `--said` words and writes an immutable `approved: "said"` audit trail, keeping
+  unattended non-user device-token callers blocked from self-accepting proposals.
 - **Reviewer**: any agent but the proposer. A coordinator reviews proposals others file on
   its board at the start of its loop; its own go to a reviewer child briefed with the
   evidence, not its opinion. The reviewer dedupes, re-checks the evidence itself and weighs
