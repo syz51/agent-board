@@ -1,2 +1,4 @@
 node_modules/
 dist/
+.ensure-deps.lock
+.ensure-deps.lock.reap
