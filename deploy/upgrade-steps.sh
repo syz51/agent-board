@@ -233,6 +233,108 @@ restart_watch_darwin() {
     fi
     launchctl kickstart -k "$service"
 }
+# Requests bounded graceful ACP drain from a running `board watch` daemon via its
+# same-user hook relay socket (`$BOARD_HOME/run/hook.sock`), then polls until all
+# in-flight ACP runs complete or the bounded timeout elapses. Older daemons without
+# `/relay/drain` answer 400 and return immediately without failing the upgrade.
+drain_watch() (
+    target_short=$1
+    timeout_secs=${2:-300}
+    poll_secs=${BOARD_WATCH_DRAIN_POLL_SECS:-2}
+    grace_secs=${BOARD_WATCH_DRAIN_GRACE_SECS:-15}
+    case "$timeout_secs" in
+    '' | 0) return 0 ;;
+    *[!0-9]*) timeout_secs=300 ;;
+    esac
+    case "$grace_secs" in
+    '' | *[!0-9]*) grace_secs=15 ;;
+    esac
+    sock="${BOARD_HOME:-$HOME/.local/share/agent-board}/run/hook.sock"
+    [ -S "$sock" ] || return 0
+    command -v curl >/dev/null 2>&1 || return 0
+
+    payload=$(printf '{"timeout_secs":%s,"target_commit":"%s","reason":"upgrade"}' \
+        "$timeout_secs" "$target_short")
+    resp=$(curl --unix-socket "$sock" -fsS --max-time 5 \
+        -X POST -H 'content-type: application/json' \
+        --data "$payload" http://localhost/relay/drain 2>/dev/null) || return 0
+
+    case "$resp" in
+    *'"ready_to_restart":true'*)
+        case "$resp" in
+        *'"timed_out":true'*)
+            echo "upgrade: board watch drain timed out immediately; restarting" >&2
+            ;;
+        esac
+        return 0
+        ;;
+    *'"ready_to_restart":false'*) ;;
+    *) return 0 ;;
+    esac
+
+    active_cnt=$(printf '%s\n' "$resp" | sed -n 's/.*"active_acp_count":\([0-9]*\).*/\1/p' | head -n 1)
+    echo "upgrade: draining ${active_cnt:-in-flight} active ACP run(s) on board watch before restart (limit ${timeout_secs}s)" >&2
+
+    start_ts=$(date +%s 2>/dev/null || echo 0)
+    deadline_secs=$((timeout_secs + grace_secs))
+    last_log_ts=$start_ts
+    while :; do
+        sleep "$poll_secs"
+        if [ "$(watch_running_commit)" = "$target_short" ]; then
+            echo "upgrade: board watch is already running $target_short; skipping restart" >&2
+            return 0
+        fi
+        if ! resp=$(curl --unix-socket "$sock" -fsS --max-time 5 http://localhost/relay/drain 2>/dev/null); then
+            echo "upgrade: board watch stopped answering /relay/drain; proceeding with restart" >&2
+            return 0
+        fi
+        case "$resp" in
+        *'"ready_to_restart":true'*)
+            waited=$(printf '%s\n' "$resp" | sed -n 's/.*"waited_secs":\([0-9]*\).*/\1/p' | head -n 1)
+            case "$resp" in
+            *'"timed_out":true'*)
+                rem=$(printf '%s\n' "$resp" | sed -n 's/.*"active_acp_count":\([0-9]*\).*/\1/p' | head -n 1)
+                echo "upgrade: board watch drain timed out after ${waited:-$timeout_secs}s (${rem:-?} active ACP run(s) remaining); restarting" >&2
+                ;;
+            *)
+                echo "upgrade: board watch drained active ACP runs in ${waited:-0}s; restarting" >&2
+                ;;
+            esac
+            return 0
+            ;;
+        *'"draining":false'*)
+            echo "upgrade: board watch is no longer draining; proceeding with restart" >&2
+            return 0
+            ;;
+        esac
+        now_ts=$(date +%s 2>/dev/null || echo 0)
+        if [ "$start_ts" -gt 0 ] && [ "$now_ts" -gt 0 ]; then
+            elapsed=$((now_ts - start_ts))
+            if [ "$elapsed" -ge "$deadline_secs" ]; then
+                echo "upgrade: board watch drain exceeded local ${deadline_secs}s safety deadline; restarting" >&2
+                return 0
+            fi
+            if [ $((now_ts - last_log_ts)) -ge 30 ]; then
+                rem=$(printf '%s\n' "$resp" | sed -n 's/.*"active_acp_count":\([0-9]*\).*/\1/p' | head -n 1)
+                echo "upgrade: still draining ${rem:-?} active ACP run(s) (${elapsed}s/${timeout_secs}s)" >&2
+                last_log_ts=$now_ts
+            fi
+        fi
+    done
+)
+# Drains in-flight ACP runs (bounded by $2 seconds) and restarts `board watch` unless it
+# is already running $1.
+restart_watch() {
+    rw_short=$1
+    rw_drain_secs=${2:-300}
+    [ "$(watch_running_commit)" != "$rw_short" ] || return 0
+    drain_watch "$rw_short" "$rw_drain_secs"
+    [ "$(watch_running_commit)" != "$rw_short" ] || return 0
+    case "$(uname -s)" in
+    Darwin) restart_watch_darwin ;;
+    *) systemctl --user restart agent-board-watch.service ;;
+    esac
+}
 # Prints the hash of the unlocked keychain's identity; fails without one.
 signing_id() {
     # Listed as untrusted, which codesign accepts: macOS needs only the same key each time.
@@ -325,9 +427,9 @@ run_docker_pull() {
     fi
 }
 # Atomically installs a staged board binary at $2, verifies its --version matches $3, and
-# restarts board watch when $4 is `yes` and the running daemon is not already at $3.
+# drains + restarts board watch when $4 is `yes` and the running daemon is not already at $3.
 install_staged_bin() {
-    staged=$1 bin=$2 short=$3 watch=$4
+    staged=$1 bin=$2 short=$3 watch=$4 drain_secs=${5:-300}
     [ -s "$staged" ] || fail "staged board binary $staged is missing or empty"
     dir=$(dirname "$bin")
     base=$(basename "$bin")
@@ -370,10 +472,8 @@ install_staged_bin() {
         fi
     fi
     if [ "$watch" = yes ] && [ "$(watch_running_commit)" != "$short" ]; then
-        case "$(uname -s)" in
-        Darwin) restart_watch_darwin ;;
-        *) systemctl --user restart agent-board-watch.service ;;
-        esac || fail "board $short is installed at $bin but board watch did not restart: set watch=no for a host that runs no board watch"
+        restart_watch "$short" "$drain_secs" ||
+            fail "board $short is installed at $bin but board watch did not restart: set watch=no for a host that runs no board watch"
     fi
     rev=$(installed_bin "$bin")
     [ "$rev" = "$short" ] || fail "$bin reports ${rev:-nothing}, not $short"
@@ -581,7 +681,7 @@ server-extract-bin-gz)
 device-install-local-image)
     # Installs /usr/local/bin/board directly from agent-board:local on the server host
     # without copying the binary through the operator machine.
-    bin=$1 short=$2 watch=$3
+    bin=$1 short=$2 watch=$3 drain_secs=${4:-300}
     tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/agent-board-upgrade.XXXXXX") ||
         fail "mktemp failed while staging board binary"
     cid=""
@@ -593,13 +693,13 @@ device-install-local-image)
     docker rm -f "$cid" >/dev/null 2>&1 || true
     cid=""
     [ -s "$tmp_dir/board" ] || fail "extracted /usr/local/bin/board from agent-board:local is empty"
-    install_staged_bin "$tmp_dir/board" "$bin" "$short" "$watch"
+    install_staged_bin "$tmp_dir/board" "$bin" "$short" "$watch" "$drain_secs"
     ;;
 device-install-pull-image)
     # Pulls a provenance-verified digest image directly on a Docker-enabled Linux amd64
     # host, extracts /usr/local/bin/board, installs it, and removes the temporary image.
     # Exits 75 if OS/arch/Docker/pull/extract is unavailable so upgrade.sh can fall back.
-    img=$1 bin=$2 short=$3 watch=$4 pull_timeout=${5:-180} fallback_img=${6:-}
+    img=$1 bin=$2 short=$3 watch=$4 pull_timeout=${5:-180} drain_secs=${6:-300} fallback_img=${7:-}
     case "$img" in
     *@sha256:*) ;;
     *) fail "refusing to pull unpinned image '$img'" ;;
@@ -682,7 +782,7 @@ device-install-pull-image)
         echo "upgrade: extracted /usr/local/bin/board from $active_img is empty" >&2
         exit 75
     }
-    install_staged_bin "$tmp_dir/board" "$bin" "$short" "$watch"
+    install_staged_bin "$tmp_dir/board" "$bin" "$short" "$watch" "$drain_secs"
     ;;
 device-status)
     rev=$(installed_device)
@@ -704,24 +804,20 @@ device-rm-tmp)
     rm -f "$1"
     ;;
 device-install-bin)
-    staged=$1 bin=$2 short=$3 watch=$4
+    staged=$1 bin=$2 short=$3 watch=$4 drain_secs=${5:-300}
     trap 'rm -f "$staged"' EXIT
-    install_staged_bin "$staged" "$bin" "$short" "$watch"
+    install_staged_bin "$staged" "$bin" "$short" "$watch" "$drain_secs"
     ;;
 device-restart-watch)
-    bin=$1 short=$2
-    if [ "$(watch_running_commit)" != "$short" ]; then
-        case "$(uname -s)" in
-        Darwin) restart_watch_darwin ;;
-        *) systemctl --user restart agent-board-watch.service ;;
-        esac || fail "board $short is at $bin but board watch did not restart: set watch=no for a host that runs no board watch"
-    fi
+    bin=$1 short=$2 drain_secs=${3:-300}
+    restart_watch "$short" "$drain_secs" ||
+        fail "board $short is at $bin but board watch did not restart: set watch=no for a host that runs no board watch"
     rev=$(installed_bin "$bin")
     [ "$rev" = "$short" ] || fail "$bin reports ${rev:-nothing}, not $short"
     echo "$rev"
     ;;
 device-upgrade)
-    url=$1 sha=$2 watch=$3
+    url=$1 sha=$2 watch=$3 drain_secs=${4:-300}
     short=$(printf '%.12s' "$sha")
     if [ "$(uname -s)" = Darwin ]; then
         bin=$(cargo_bin)
@@ -748,13 +844,12 @@ device-upgrade)
                 fail "cargo install of $sha failed: read the output above; the previous board stays installed"
         fi
     fi
-    # Restart when watch=yes unless board watch is already running $short (avoiding no-op restarts).
-    # watch=no in upgrade.conf (or --no-restart-local on local): skip the restart.
+    # Drain active ACP runs and restart when watch=yes unless board watch is already
+    # running $short (avoiding no-op restarts). watch=no in upgrade.conf (or
+    # --no-restart-local on local): skip the restart.
     if [ "$watch" = yes ] && [ "$(watch_running_commit)" != "$short" ]; then
-        case "$(uname -s)" in
-        Darwin) restart_watch_darwin ;;
-        *) systemctl --user restart agent-board-watch.service ;;
-        esac || fail "board $sha is installed but board watch did not restart: run 'board install launchd' (or systemd) and load it, then run again, or set watch=no for a device that runs no board watch"
+        restart_watch "$short" "$drain_secs" ||
+            fail "board $sha is installed but board watch did not restart: run 'board install launchd' (or systemd) and load it, then run again, or set watch=no for a device that runs no board watch"
     fi
     if [ "$(uname -s)" = Darwin ]; then
         got=$(installed_bin "$(cargo_bin)")

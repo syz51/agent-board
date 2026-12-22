@@ -154,6 +154,9 @@ mirror_re='^[A-Za-z0-9][A-Za-z0-9._-]*(:[0-9]{1,5})?$'
 pull_timeout=${BOARD_DOCKER_PULL_TIMEOUT_SECS:-180}
 [[ $pull_timeout =~ ^[1-9][0-9]*$ ]] ||
     die "BOARD_DOCKER_PULL_TIMEOUT_SECS must be a positive integer number of seconds"
+drain_secs=${BOARD_WATCH_DRAIN_SECS:-300}
+[[ $drain_secs =~ ^[0-9]+$ ]] && [ "$drain_secs" -le 600 ] ||
+    die "BOARD_WATCH_DRAIN_SECS must be an integer between 0 and 600 seconds"
 server=""
 clone=/opt/agent-board
 db=/var/lib/agent-board/board.db
@@ -649,7 +652,7 @@ while [ $i -lt ${#devices[@]} ]; do
             continue
         elif [ "${device_prev[$i]}" = "$sha" ]; then
             echo "device $host: restarting board watch"
-            now=$(run_on "$host" "${device_ids[$i]}" device-restart-watch "${device_bin[$i]}" "$short") ||
+            now=$(run_on "$host" "${device_ids[$i]}" device-restart-watch "${device_bin[$i]}" "$short" "$drain_secs") ||
                 die "$host stopped (see above); the server and the devices before it run $short. Fix it and run the same command again: finished hosts are skipped. $rollback_hint"
             device_now+=("$now")
             i=$((i + 1))
@@ -657,7 +660,7 @@ while [ $i -lt ${#devices[@]} ]; do
         fi
         if [ "$host" = "$server" ]; then
             echo "device $host: installing locally from server image (${device_bin[$i]})"
-            now=$(run_on "$host" "${device_ids[$i]}" device-install-local-image "${device_bin[$i]}" "$short" "$effective_watch") ||
+            now=$(run_on "$host" "${device_ids[$i]}" device-install-local-image "${device_bin[$i]}" "$short" "$effective_watch" "$drain_secs") ||
                 die "$host stopped (see above); the server and the devices before it run $short. Fix it and run the same command again: finished hosts are skipped. $rollback_hint"
             device_now+=("$now")
             i=$((i + 1))
@@ -674,7 +677,7 @@ while [ $i -lt ${#devices[@]} ]; do
                 echo "device $host: installing from verified image (${device_bin[$i]})"
             fi
             rc=0
-            now=$(run_on "$host" "${device_ids[$i]}" device-install-pull-image "$pull_img" "${device_bin[$i]}" "$short" "$effective_watch" "$pull_timeout" "$fallback_img") || rc=$?
+            now=$(run_on "$host" "${device_ids[$i]}" device-install-pull-image "$pull_img" "${device_bin[$i]}" "$short" "$effective_watch" "$pull_timeout" "$drain_secs" "$fallback_img") || rc=$?
             if [ $rc = 0 ]; then
                 device_now+=("$now")
                 i=$((i + 1))
@@ -695,7 +698,7 @@ while [ $i -lt ${#devices[@]} ]; do
             run_on "$host" "${device_ids[$i]}" device-rm-tmp "$remote_tmp" >/dev/null 2>&1 || true
             die "copying board binary to $host stopped (see above); the server and the devices before it run $short. Fix it and run the same command again: finished hosts are skipped. $rollback_hint"
         fi
-        now=$(run_on "$host" "${device_ids[$i]}" device-install-bin "$remote_tmp" "${device_bin[$i]}" "$short" "$effective_watch") ||
+        now=$(run_on "$host" "${device_ids[$i]}" device-install-bin "$remote_tmp" "${device_bin[$i]}" "$short" "$effective_watch" "$drain_secs") ||
             die "$host stopped (see above); the server and the devices before it run $short. Fix it and run the same command again: finished hosts are skipped. $rollback_hint"
         device_now+=("$now")
         i=$((i + 1))
@@ -713,7 +716,7 @@ while [ $i -lt ${#devices[@]} ]; do
     else
         echo "device $host: installing"
     fi
-    now=$(run_on "$host" "${device_ids[$i]}" device-upgrade "$git_url" "$sha" "$effective_watch") ||
+    now=$(run_on "$host" "${device_ids[$i]}" device-upgrade "$git_url" "$sha" "$effective_watch" "$drain_secs") ||
         die "$host stopped (see above); the server and the devices before it run $short. Fix it and run the same command again: finished hosts are skipped. $rollback_hint"
     device_now+=("$now")
     i=$((i + 1))

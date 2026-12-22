@@ -406,7 +406,11 @@ host.
   within 0.1 seconds) names the hook's own build and server; otherwise it calls the server
   directly. So a daemon left on an older binary after an upgrade, or stopped, is passed by.
   The relay rereads the server and token when `config.toml` changes, as `board login`
-  rewrites it. It keeps two connections to the server warm (a health check on both every
+  rewrites it. It also serves a local same-user control route (`POST /relay/drain` and
+  `GET /relay/drain`, never forwarded to the server) so `deploy/upgrade.sh` can ask
+  `board watch` to pause new claims and drain in-flight ACP runs up to a bounded timeout
+  (default 300 seconds, max 600) before stopping the service, writing Trail Rule records
+  (`started`, `drained`, `timeout`) to `$BOARD_HOME/state/self-restart-drains.jsonl`. It keeps two connections to the server warm (a health check on both every
   30 seconds, idle ones kept five minutes), sends a request again once when a kept
   connection fails without a timeout, and gives up on the server after two seconds. When it
   gets no connection or answer, it answers `502` or `504` with `X-Board-Relay: unreachable`

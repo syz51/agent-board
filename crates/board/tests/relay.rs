@@ -733,3 +733,106 @@ async fn relayed_beat_and_fetch_registers_once_and_retries_both_on_not_found() {
         "snapshot fetch must retry once"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relay_drain_endpoint_validates_and_coordinates_with_daemon_control() {
+    use board::relay::{DrainControl, DrainOutcome, DrainStatus};
+    use std::sync::Arc;
+
+    let e = env();
+    let drain = Arc::new(DrainControl::new());
+    let _relay = relay::start_with_drain(
+        &e.home(),
+        &e.stub.url,
+        DAEMON_TOKEN.to_owned(),
+        Arc::clone(&drain),
+    )
+    .unwrap();
+    let http = reqwest::Client::builder()
+        .unix_socket(e.run_dir().join("hook.sock"))
+        .build()
+        .unwrap();
+
+    // 1. Initial GET /relay/drain reports idle state (not forwarded to server).
+    let st: DrainStatus = http
+        .get(url("/relay/drain"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!st.draining && !st.ready_to_restart && st.active_acp_count == 0);
+    assert!(
+        e.stub.requests_to("GET /relay/drain").is_empty(),
+        "drain endpoint must stay local to hook.sock"
+    );
+
+    // 2. Invalid requests are rejected with 400 + x-board-relay: refused.
+    for bad in [
+        r#"{"timeout_secs": -1}"#,
+        r#"{"timeout_secs": 601}"#,
+        r#"{"unknown_field": true}"#,
+        r#"not json"#,
+    ] {
+        let resp = http
+            .post(url("/relay/drain"))
+            .header("content-type", "application/json")
+            .body(bad)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "body={bad}");
+        assert_eq!(resp.headers()[relay::RELAY_HEADER], "refused");
+    }
+
+    // 3. Valid POST /relay/drain with an attached daemon wakes it immediately and waits for ack.
+    drain.set_attached(true);
+    let drain_bg = Arc::clone(&drain);
+    let responder = tokio::spawn(async move {
+        drain_bg.notify_handle().notified().await;
+        let snap = drain_bg.snapshot().expect("drain cycle must be active");
+        assert_eq!(snap.timeout_secs, 240);
+        assert_eq!(snap.target_commit.as_deref(), Some("abcdef123456"));
+        assert_eq!(snap.reason, "upgrade");
+        drain_bg.record_progress(snap.epoch, true, vec!["run-acp-live".to_owned()]);
+    });
+
+    let st: DrainStatus = http
+        .post(url("/relay/drain"))
+        .json(&json!({
+            "timeout_secs": 240,
+            "target_commit": "abcdef123456",
+            "reason": "upgrade",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    responder.await.unwrap();
+    assert!(st.draining && st.acknowledged && !st.ready_to_restart);
+    assert_eq!(st.active_acp_runs, vec!["run-acp-live".to_owned()]);
+    assert_eq!(st.active_acp_count, 1);
+
+    // 4. Once daemon finishes drain, GET /relay/drain reports `ready_to_restart: true`.
+    let snap = drain.snapshot().unwrap();
+    drain.finish(
+        snap.epoch,
+        DrainOutcome::Drained,
+        vec![],
+        true,
+        chrono::Utc::now(),
+    );
+    let st: DrainStatus = http
+        .get(url("/relay/drain"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(st.draining && st.acknowledged && st.ready_to_restart && st.drained && !st.timed_out);
+    assert_eq!(st.active_acp_count, 0);
+}

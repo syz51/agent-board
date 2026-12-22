@@ -2274,6 +2274,7 @@ fn following_env(request: Duration) -> Env {
         stop_budget: Duration::from_secs(1),
         thread_check: Duration::from_secs(10),
         reconnect_first: Duration::from_secs(1),
+        drain_poll_every: Duration::from_millis(50),
     };
     stub.on("GET /v1/boards", Vec::<Board>::new());
     Env {
@@ -10435,5 +10436,211 @@ async fn follow_fast_syncs_interrupted_local_t3_thread_before_reconcile_every() 
             .iter()
             .any(|r| r.method == "POST" && r.path == busy_path),
         "genuinely busy local T3 thread must remain untouched"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn external_drain_over_hook_sock_blocks_pull_claims_and_completes_when_acp_finishes() {
+    use board::daemon::ManagedRun;
+    use board::relay::{self, DrainStatus};
+    use board::runner::{FakeRunner, RunnerState, RunnerStatus};
+    use board_proto::{Run, RunId, RunKind, RunOrigin, RunState};
+
+    let mut e = following_env(Duration::from_secs(2));
+    // Short reconcile_every so at least one full pull reconcile executes while draining.
+    e.daemon.timing.reconcile_every = Duration::from_millis(120);
+    e.daemon.timing.drain_poll_every = Duration::from_millis(40);
+    e.daemon.set_dispatch_claim_supported(true);
+
+    let home = Home::at(e._dir.path().join("home"));
+    let fake = FakeRunner::new("acp").with_home(home.clone());
+    let run_id: RunId = "run-acp-live-e2e".parse().unwrap();
+    let sess = "sess-live-e2e";
+    fake.set_status(
+        sess,
+        RunnerStatus {
+            state: RunnerState::Running,
+            runnable: true,
+            busy: true,
+            runtime: Some(Runtime::Antigravity),
+            workdir: None,
+            runs: Some(1),
+        },
+    );
+    e.daemon = e.daemon.with_runner(fake.clone());
+    e.daemon.state.managed_runs.insert(
+        run_id.clone(),
+        ManagedRun {
+            run_id: run_id.clone(),
+            board: "agent-board".parse().unwrap(),
+            task_id: None,
+            tasks: vec![],
+            kind: RunKind::Review,
+            runner: "acp".into(),
+            native_id: Some(sess.to_owned()),
+            agent_id: None,
+            worktree_id: None,
+            worktree_path: None,
+            branch: None,
+            cost_units: 2,
+            title: "e2e review".into(),
+            started_at: chrono::Utc::now(),
+            last_renewed_at: None,
+            lease_expires_at: None,
+            noted: false,
+            waiting_external: false,
+            last_event_seq: 0,
+        },
+    );
+
+    let now = chrono::Utc::now();
+    let run_fixture = Run {
+        id: run_id.clone(),
+        board: Some("agent-board".parse().unwrap()),
+        task_id: None,
+        kind: RunKind::Review,
+        origin: RunOrigin::Managed,
+        device: DEVICE.parse().unwrap(),
+        runner: "acp".into(),
+        agent_id: None,
+        state: RunState::Running,
+        cost_units: 2,
+        policy_version: None,
+        worktree_branch: None,
+        cwd: None,
+        title: Some("e2e review".into()),
+        attach_hint: None,
+        transcript_uri: None,
+        transcript_sha256: None,
+        conflict_locks: vec![],
+        lease_expires_at: Some(now + chrono::TimeDelta::seconds(180)),
+        created_at: now,
+        started_at: Some(now),
+        ended_at: None,
+        updated_at: now,
+        outcome: None,
+    };
+    let patch_route = format!("PATCH /v1/runs/{}", run_id.as_str());
+    e.stub.on(&patch_route, run_fixture);
+    e.stub.on(
+        "POST /v1/dispatch/claim",
+        json!({ "runs": [], "holds": [], "next_poll_ms": 5000 }),
+    );
+    e.stub
+        .on(&format!("GET /v1/devices/{DEVICE}/wakes"), json!([]));
+    e.stub.on_stream("GET /v1/events", vec![]);
+
+    let _relay = relay::start_with_drain(
+        &home,
+        &e.stub.url,
+        TOKEN.to_owned(),
+        e.daemon.drain_control(),
+    )
+    .unwrap();
+    let http = reqwest::Client::builder()
+        .unix_socket(relay::socket_path(&home))
+        .build()
+        .unwrap();
+
+    let (stopper, mut shutdown) = board::daemon::Shutdown::manual();
+    let stub = e.stub.clone();
+    let test_driver = async {
+        // Wait briefly for initial follow() startup reconcile, then clear recorded requests.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        stub.clear();
+
+        // 1. Request external drain over hook.sock while ACP run is active.
+        let st: DrainStatus = http
+            .post("http://relay.invalid/relay/drain")
+            .json(&json!({
+                "timeout_secs": 240,
+                "target_commit": "deadbeef1234",
+                "reason": "upgrade",
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            st.draining && st.acknowledged && !st.ready_to_restart && st.active_acp_count == 1,
+            "unexpected initial drain status: {st:?}"
+        );
+        assert_eq!(st.active_acp_runs, vec!["run-acp-live-e2e".to_owned()]);
+
+        // 2. Let at least one reconcile tick pass while draining: zero new pull claims!
+        tokio::time::sleep(Duration::from_millis(260)).await;
+        assert!(
+            stub.requests_to("POST /v1/dispatch/claim").is_empty(),
+            "drain mode must block POST /v1/dispatch/claim while waiting for active ACP runs"
+        );
+        assert!(
+            !stub.requests_to(&patch_route).is_empty(),
+            "active ACP run lease must still be renewed while draining"
+        );
+
+        // 3. Complete the in-flight ACP run; Step::DrainPoll reaps it within milliseconds.
+        fake.set_status(
+            sess,
+            RunnerStatus {
+                state: RunnerState::Succeeded,
+                runnable: false,
+                busy: false,
+                runtime: Some(Runtime::Antigravity),
+                workdir: None,
+                runs: Some(1),
+            },
+        );
+
+        let mut final_st = None;
+        for _ in 0..50 {
+            let st: DrainStatus = http
+                .get("http://relay.invalid/relay/drain")
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if st.ready_to_restart {
+                final_st = Some(st);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let final_st = final_st.expect("drain must flip ready_to_restart once ACP run finishes");
+        assert!(final_st.drained && !final_st.timed_out && final_st.active_acp_count == 0);
+
+        // Claims stay blocked during post-drain restart grace window too.
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        assert!(
+            stub.requests_to("POST /v1/dispatch/claim").is_empty(),
+            "post-drain restart grace window must continue blocking new claims"
+        );
+        assert!(
+            stub.requests_to(&patch_route)
+                .iter()
+                .any(|r| r.body["state"] == "succeeded"),
+            "completed ACP run must be patched to succeeded before ready_to_restart"
+        );
+        stopper.stop();
+    };
+
+    let (followed, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(e.daemon.follow(&mut shutdown), test_driver)
+    })
+    .await
+    .expect("daemon follow loop did not exit");
+    followed.unwrap();
+
+    let trail =
+        std::fs::read_to_string(home.state_dir().join("self-restart-drains.jsonl")).unwrap();
+    assert!(
+        trail.contains("\"trigger\":\"external_drain\"")
+            && trail.contains("\"outcome\":\"started\"")
+            && trail.contains("\"outcome\":\"drained\"")
+            && trail.contains("\"installed_commit\":\"deadbeef1234\""),
+        "{trail}"
     );
 }

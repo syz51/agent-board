@@ -387,12 +387,16 @@ nothing. With `--yes` it:
    reports that commit. Then it removes the image the old container ran; it removes no
    other image.
 7. On each device, runs `cargo install --git ... --rev <sha> --locked --force board` unless
-   it is already installed, signs it on macOS (see below), restarts `board watch` (launchd
-   or the systemd user unit) unless the device has `watch=no`, its running `board watch`
-   daemon already reports that commit on `hook.sock`, or `--no-restart-local` was passed
-   for `device local` (used by `board watch` during deterministic after-merge deploys so
-   it finishes `task_done` and marks its run `succeeded` before self-restarting), and
-   checks `cargo install --list`.
+   it is already installed, signs it on macOS (see below), drains in-flight ACP runs on
+   `board watch` via `POST/GET /relay/drain` on `$BOARD_HOME/run/hook.sock` (bounded by
+   `BOARD_WATCH_DRAIN_SECS`, default `300`, range `0..=600`; `0` skips draining; daemons
+   that predate `/relay/drain` fall back immediately; Trail Rule entries are recorded in
+   `$BOARD_HOME/state/self-restart-drains.jsonl`), restarts `board watch` (launchd or the
+   systemd user unit) unless the device has `watch=no`, its running `board watch` daemon
+   already reports that commit on `hook.sock`, or `--no-restart-local` was passed for
+   `device local` (used by `board watch` during deterministic after-merge deploys so it
+   finishes `task_done` and marks its run `succeeded` before draining and self-restarting),
+   and checks `cargo install --list`.
 8. Prints each device's revision, the previous ones, and the rollback command.
 
 It stops at the first failed step and says what to do next. A failed server step leaves
