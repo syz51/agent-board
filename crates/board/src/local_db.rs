@@ -971,6 +971,24 @@ impl LocalDb {
             .map_err(Into::into)
     }
 
+    /// Lists `local_runs` rows for `task_id`, newest first (by `updated_at`, then
+    /// `created_at`, then `run_id`), for locating the most recent worker or review build
+    /// output on this device.
+    pub fn list_local_runs_for_task(&self, task_id: &TaskId) -> Result<Vec<LocalRunRecord>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT run_id, task_id, board, kind, runner, session_id, worktree_path, branch, \
+                    cost_units, pid, state, lease_expires_at, created_at, updated_at, \
+                    meta_json, process_identity_json \
+               FROM local_runs \
+              WHERE task_id = ?1 \
+              ORDER BY updated_at DESC, created_at DESC, run_id DESC",
+        )?;
+        let rows = stmt.query_map([task_id.as_str()], local_run_from_row)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
     // -------------------------------------------------------------------------
     // resource_ledger (live weighted capacity accounting)
     // -------------------------------------------------------------------------
@@ -2527,5 +2545,46 @@ mod tests {
         let synced = db.get_local_run("legacy-run-1").unwrap().unwrap();
         assert_eq!(synced.pid, None);
         assert_eq!(synced.process_identity, None);
+    }
+
+    #[test]
+    fn list_local_runs_for_task_returns_newest_first_for_matching_task() {
+        let db = LocalDb::open_in_memory().unwrap();
+        let board: BoardSlug = "agent-board".parse().unwrap();
+        let task_a: TaskId = "agent-board-506".parse().unwrap();
+        let task_b: TaskId = "agent-board-999".parse().unwrap();
+
+        let make =
+            |run_id: &str, task: &TaskId, kind: &str, created: i64, updated: i64| LocalRunRecord {
+                run_id: run_id.to_owned(),
+                task_id: Some(task.clone()),
+                board: board.clone(),
+                kind: kind.to_owned(),
+                runner: "acp".to_owned(),
+                session_id: None,
+                worktree_path: Some(PathBuf::from(format!("/wt/{run_id}"))),
+                branch: None,
+                cost_units: 2,
+                pid: None,
+                process_identity: None,
+                state: LocalRunState::Finished,
+                lease_expires_at: None,
+                created_at: at(created),
+                updated_at: at(updated),
+                meta_json: None,
+            };
+
+        db.upsert_local_run(&make("run-w1", &task_a, "worker", 10, 20))
+            .unwrap();
+        db.upsert_local_run(&make("run-other", &task_b, "worker", 15, 99))
+            .unwrap();
+        db.upsert_local_run(&make("run-r1", &task_a, "review", 25, 40))
+            .unwrap();
+        db.upsert_local_run(&make("run-w2", &task_a, "worker", 45, 60))
+            .unwrap();
+
+        let rows = db.list_local_runs_for_task(&task_a).unwrap();
+        let ids: Vec<&str> = rows.iter().map(|r| r.run_id.as_str()).collect();
+        assert_eq!(ids, vec!["run-w2", "run-r1", "run-w1"]);
     }
 }
