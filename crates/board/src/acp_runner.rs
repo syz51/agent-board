@@ -45,6 +45,12 @@ use crate::state;
 /// Default handshake timeout for `initialize` and `session/new` / `session/load`.
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Maximum per-phase grace wait during [`Runner::close`] process-group teardown (stdin EOF wait
+/// and `SIGTERM` wait before `SIGKILL`), kept well below `Daemon::stop`'s per-run close budget so
+/// closing a busy ACP child under the default 15s `cancel_grace_secs` never times out and strands
+/// its process group.
+const CLOSE_TEARDOWN_GRACE: Duration = Duration::from_millis(250);
+
 /// Maximum normalized [`RunEvent`]s kept in memory per session (full raw traffic is always
 /// appended to `$BOARD_HOME/state/transcripts/<run-id>.jsonl`).
 const MAX_IN_MEMORY_EVENTS: usize = 10_000;
@@ -380,29 +386,33 @@ impl AcpRunner {
             .or(rec.worktree_path.clone())
             .unwrap_or_else(|| PathBuf::from("."));
         let live_pre_restart = rec.pid.filter(|&pid| process_group_alive(Some(pid)));
-        let (state, runnable, busy, pid, pgid) = match rec.state {
-            LocalRunState::Cancelled => (RunnerState::Cancelled, false, false, None, None),
-            LocalRunState::Failed | LocalRunState::Orphaned => {
-                (RunnerState::Failed, false, false, None, None)
-            }
+        let (state, runnable, busy, runs, pid, pgid) = match rec.state {
+            LocalRunState::Cancelled => (RunnerState::Cancelled, false, false, 0, None, None),
+            LocalRunState::Failed => (RunnerState::Failed, false, false, 0, None, None),
+            LocalRunState::Orphaned => (RunnerState::Gone, false, false, 0, None, None),
+            LocalRunState::Finished => (RunnerState::Idle, true, false, 1, None, None),
             LocalRunState::Running | LocalRunState::Starting | LocalRunState::Intent
                 if live_pre_restart.is_some() =>
             {
                 // A process from before restart is still running in its own process group.
-                // Keep its pgid so cancel() terminates it cleanly, and refuse concurrent
-                // respawn in send() until it finishes or is cancelled.
+                // Keep its pgid so cancel()/close() terminates it cleanly, and refuse concurrent
+                // respawn in send() until it finishes or is cancelled. Keep `runs = 0` because
+                // the pre-restart turn never reached `LocalRunState::Finished`.
                 (
                     RunnerState::Running,
                     false,
                     true,
+                    0,
                     live_pre_restart,
                     live_pre_restart,
                 )
             }
-            LocalRunState::Finished
-            | LocalRunState::Running
-            | LocalRunState::Starting
-            | LocalRunState::Intent => (RunnerState::Idle, true, false, None, None),
+            LocalRunState::Running | LocalRunState::Starting | LocalRunState::Intent => {
+                // Pre-restart process is dead without reaching `LocalRunState::Finished`:
+                // never map an interrupted run to `Idle(runs=1)` (which `renew_runs` would
+                // misclassify as `Succeeded`).
+                (RunnerState::Gone, false, false, 0, None, None)
+            }
         };
         let active_session_id = rec.session_id.unwrap_or_else(|| handle.native_id.clone());
         // Preserve strictly monotonic event sequence numbers across daemon restarts so
@@ -452,7 +462,7 @@ impl AcpRunner {
                 state,
                 runnable,
                 busy,
-                runs: 1,
+                runs,
                 pid,
                 pgid,
                 next_seq: persisted_seq.saturating_add(1).max(1),
@@ -1579,43 +1589,48 @@ impl Runner for AcpRunner {
 
     fn close<'a>(&'a self, handle: &'a RunHandle) -> BoxFuture<'a, ()> {
         Box::pin(async move {
-            let slot = {
-                let mut guard = self
-                    .inner
-                    .sessions
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                let removed = guard.remove(&handle.native_id);
-                if let Some(ref slot) = removed {
-                    guard.retain(|_, v| !Arc::ptr_eq(v, slot));
-                }
-                removed
+            // Keep `slot` in `self.inner.sessions` (and `supervisor` / `pgid` intact) until
+            // teardown completes so cancelling or timing out `close()` never detaches a live
+            // process group from `AcpRunnerInner::drop` or a retry.
+            let slot = match self.lookup_slot(&handle.native_id) {
+                Some(slot) => Some(slot),
+                None => self.recover_slot_from_db(handle).ok().flatten(),
             };
             let Some(slot) = slot else {
                 return;
             };
+            let close_grace = self.inner.cancel_grace.min(CLOSE_TEARDOWN_GRACE);
             let mut control = slot.control.lock().await;
             control.cmd_tx = None;
-            if let Some(mut task) = control.supervisor.take() {
-                let wait = self.inner.cancel_grace + Duration::from_secs(3);
-                if tokio::time::timeout(wait, &mut task).await.is_err() {
+            if let Some(task) = control.supervisor.as_mut() {
+                let wait = close_grace.saturating_mul(2) + Duration::from_millis(800);
+                if tokio::time::timeout(wait, task).await.is_ok() {
+                    control.supervisor = None;
+                } else if let Some(task) = control.supervisor.take() {
                     task.abort();
                     let _ = task.await;
                 }
             }
             let orphan_pgid = {
-                let mut shared = slot.shared.lock().unwrap_or_else(PoisonError::into_inner);
-                let pgid = shared.pgid.take();
-                shared.pid = None;
-                pgid
+                let shared = slot.shared.lock().unwrap_or_else(PoisonError::into_inner);
+                shared.pgid
             };
             if process_group_alive(orphan_pgid) {
-                terminate_detached_process_group(
-                    orphan_pgid,
-                    self.inner.cancel_grace.min(Duration::from_secs(2)),
-                )
-                .await;
+                terminate_detached_process_group(orphan_pgid, close_grace).await;
             }
+            {
+                let mut shared = slot.shared.lock().unwrap_or_else(PoisonError::into_inner);
+                shared.pid = None;
+                shared.pgid = None;
+            }
+            drop(control);
+            let mut guard = self
+                .inner
+                .sessions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.remove(&handle.native_id);
+            guard.retain(|_, v| !Arc::ptr_eq(v, &slot));
         })
     }
 }
@@ -1690,7 +1705,7 @@ async fn run_supervisor(
                             let _ = teardown_process_group(
                                 &mut proc.child,
                                 proc.pgid,
-                                ctx.cancel_grace.min(Duration::from_secs(2)),
+                                ctx.cancel_grace.min(CLOSE_TEARDOWN_GRACE),
                             )
                             .await;
                             {
@@ -2238,7 +2253,7 @@ async fn run_supervisor(
                         let _ = teardown_process_group(
                             &mut proc.child,
                             proc.pgid,
-                            ctx.cancel_grace.min(Duration::from_secs(2)),
+                            ctx.cancel_grace.min(CLOSE_TEARDOWN_GRACE),
                         )
                         .await;
                         {
@@ -3702,6 +3717,184 @@ done
                 tokens_out: 350,
                 reasoning_tokens: 80,
             })
+        );
+    }
+
+    #[tokio::test]
+    async fn recover_slot_from_db_maps_dead_in_flight_rows_to_gone_not_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let db = LocalDb::open_for_home(&home).unwrap();
+        let now: Timestamp = "2026-11-30T12:00:00Z".parse().unwrap();
+        let board: BoardSlug = "agent-board".parse().unwrap();
+
+        for (run_id, case_id, state) in [
+            ("run-dead-intent", "sess-dead-intent", LocalRunState::Intent),
+            (
+                "run-dead-starting",
+                "sess-dead-starting",
+                LocalRunState::Starting,
+            ),
+            (
+                "run-dead-running",
+                "sess-dead-running",
+                LocalRunState::Running,
+            ),
+            (
+                "run-dead-orphaned",
+                "sess-dead-orphaned",
+                LocalRunState::Orphaned,
+            ),
+            ("run-clean-done", "sess-clean-done", LocalRunState::Finished),
+        ] {
+            db.upsert_local_run(&LocalRunRecord {
+                run_id: run_id.to_owned(),
+                task_id: None,
+                board: board.clone(),
+                kind: "review".to_owned(),
+                runner: "acp".to_owned(),
+                session_id: Some(case_id.to_owned()),
+                worktree_path: Some(dir.path().to_path_buf()),
+                branch: None,
+                cost_units: 2,
+                // Dead PID (never alive in test).
+                pid: if state == LocalRunState::Finished {
+                    None
+                } else {
+                    Some(999_999)
+                },
+                state,
+                lease_expires_at: None,
+                created_at: now,
+                updated_at: now,
+                meta_json: None,
+            })
+            .unwrap();
+        }
+
+        let runner = AcpRunner::new(AcpRunnerConfig::default(), home, db);
+        for case_id in [
+            "sess-dead-intent",
+            "sess-dead-starting",
+            "sess-dead-running",
+            "sess-dead-orphaned",
+        ] {
+            let handle = RunHandle::new("acp", case_id);
+            let status = runner.status(&handle).await.unwrap();
+            assert_eq!(
+                status.state,
+                RunnerState::Gone,
+                "dead pre-restart {case_id} must map to Gone, not Idle: {status:?}"
+            );
+            assert!(!status.runnable, "{case_id} must not be runnable");
+            assert!(!status.busy, "{case_id} must not be busy");
+            assert_eq!(
+                status.runs,
+                Some(0),
+                "dead pre-restart {case_id} must report runs=Some(0): {status:?}"
+            );
+            assert!(
+                runner
+                    .send(&handle, &SteerMessage::new("should fail"))
+                    .await
+                    .is_err(),
+                "dead pre-restart {case_id} must reject send()"
+            );
+        }
+
+        let clean = runner
+            .status(&RunHandle::new("acp", "sess-clean-done"))
+            .await
+            .unwrap();
+        assert_eq!(clean.state, RunnerState::Idle);
+        assert!(clean.runnable);
+        assert!(!clean.busy);
+        assert_eq!(clean.runs, Some(1));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn close_keeps_slot_when_timed_out_so_drop_kills_live_process_group() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let db = LocalDb::open_for_home(&home).unwrap();
+        let script_path = dir.path().join("stubborn-acp.sh");
+        let ready_file = dir.path().join("ready");
+        let script = format!(
+            r#"#!/bin/sh
+trap '' TERM
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true}}}}}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"sess-stubborn"}}}}'
+      ;;
+    *'"method":"session/prompt"'*)
+      printf 'ready' > "{ready}"
+      sleep 30
+      ;;
+  esac
+done
+"#,
+            ready = ready_file.display(),
+        );
+        std::fs::write(&script_path, script).unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let runner = AcpRunner::new(
+            AcpRunnerConfig {
+                bin: Some(script_path),
+                ..AcpRunnerConfig::default()
+            },
+            home,
+            db.clone(),
+        );
+        let spec = RunSpec {
+            run_id: "run-stubborn-close".to_owned(),
+            title: "stubborn close test".to_owned(),
+            prompt: "work".to_owned(),
+            model: None,
+            worktree: None,
+            metadata: BTreeMap::from([
+                ("board".to_owned(), "agent-board".to_owned()),
+                ("kind".to_owned(), "review".to_owned()),
+            ]),
+        };
+        let handle = runner.spawn(&spec, dir.path()).await.unwrap();
+        for _ in 0..100 {
+            if ready_file.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ready_file.exists(), "expected stubborn ACP child to start");
+        let child_pid = db.get_local_run("run-stubborn-close").unwrap().unwrap().pid;
+        assert!(process_group_alive(child_pid));
+
+        // Cancel `close()` well before teardown can finish.
+        let timed_out =
+            tokio::time::timeout(Duration::from_millis(20), runner.close(&handle)).await;
+        assert!(timed_out.is_err(), "expected 20ms close timeout to fire");
+        assert!(
+            runner.lookup_slot(&handle.native_id).is_some(),
+            "slot must remain registered until teardown completes"
+        );
+
+        // Dropping the runner must still SIGKILL the still-registered process group.
+        drop(runner);
+        for _ in 0..50 {
+            if !process_group_alive(child_pid) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !process_group_alive(child_pid),
+            "expected AcpRunnerInner::drop to kill live process group after timed-out close"
         );
     }
 }
