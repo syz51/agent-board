@@ -1,19 +1,20 @@
 //! Atomic pull-based scheduler (`POST /v1/dispatch/claim`):
 //! Kueue-style Admission, Kubernetes Filter/Taints, Slurm Multifactor Score/Fair-Share/Backfill,
-//! fleet-wide `conflict_keys`, and 3-minute renewable `Run` leases inside one `BEGIN IMMEDIATE`
-//! transaction (`docs/SCHEDULER_DESIGN.md`, Sections 2, 3, 6.4).
+//! fleet-wide `conflict_keys`, and 3-minute renewable `Run` leases split across a read-only
+//! enumeration/filtering phase (`prepare_claim`) and a brief `BEGIN IMMEDIATE` revalidation +
+//! grant transaction (`commit_claim`) (`docs/SCHEDULER_DESIGN.md`, Sections 2, 3, 6.4).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use board_proto::{
-    AgentId, Board, BoardKind, BoardSlug, BoardStatus, ClaimedRun, ConflictKeySpec,
-    DISPATCH_MAX_CLAIMS_DEFAULT, DISPATCH_MAX_CLAIMS_LIMIT, DeviceEntry, DeviceName, DeviceRole,
-    DeviceStatus, DispatchClaimRequest, DispatchClaimResponse, DispatchHoldReason,
-    DispatchHoldSummary, EventType, GIT_CLONE_CAPABILITY, GIT_CLONE_ON_DEMAND_FEATURE,
-    HousekeepingAction, JudgeKind, LEGACY_USAGE_ACCOUNT, LEGACY_USAGE_PROVIDER, Note, Priority,
-    ResourceWeight, Run, RunId, RunKind, RunOrigin, RunState, SchedulerPolicy, SchedulerWeights,
-    ScoreBreakdown, Taint, TaintEffect, TaintToleration, Task, TaskAffinity, TaskId, TaskOrigin,
-    TaskSize, Timestamp, Usage, W_AGE_MAX,
+    AgentId, Board, BoardKind, BoardSlug, ClaimedRun, ConflictKeySpec, DISPATCH_MAX_CLAIMS_DEFAULT,
+    DISPATCH_MAX_CLAIMS_LIMIT, DeviceEntry, DeviceName, DeviceRole, DeviceStatus,
+    DispatchClaimRequest, DispatchClaimResponse, DispatchHoldReason, DispatchHoldSummary,
+    EventType, GIT_CLONE_CAPABILITY, GIT_CLONE_ON_DEMAND_FEATURE, HousekeepingAction, JudgeKind,
+    LEGACY_USAGE_ACCOUNT, LEGACY_USAGE_PROVIDER, Note, Priority, ResourceWeight, Run, RunId,
+    RunKind, RunOrigin, RunState, SchedulerPolicy, SchedulerWeights, ScoreBreakdown, Taint,
+    TaintEffect, TaintToleration, Task, TaskAffinity, TaskId, TaskOrigin, TaskSize, Timestamp,
+    Usage, W_AGE_MAX,
 };
 use chrono::DateTime;
 use rusqlite::{OptionalExtension, named_params, params};
@@ -33,7 +34,7 @@ use crate::ops::runs::{
 };
 use crate::ops::tasks::{ENTERED_DOING, LAST_RUN, delegate_at_work};
 use crate::ops::usage::{get_bucket, validate_bucket_key};
-use crate::store::{list_boards, load_tasks};
+use crate::store::{list_active_boards_uncounted, load_tasks};
 use crate::text::normalize_repo;
 
 /// Maximum active judges allowed per board at once.
@@ -126,7 +127,7 @@ const PEER_YIELD_GRACE_MS: i64 = 75 * 1000;
 /// fresh grace window instead of bypassing load spreading forever.
 const PEER_YIELD_WINDOW_MS: i64 = 10 * 60 * 1000;
 
-/// Validated `POST /v1/dispatch/claim` input passed into the `BEGIN IMMEDIATE` transaction.
+/// Validated `POST /v1/dispatch/claim` input passed to [`prepare_claim`] and [`commit_claim`].
 #[derive(Debug, Clone)]
 pub(crate) struct ValidatedClaim {
     pub device: DeviceName,
@@ -244,9 +245,51 @@ struct Candidate {
     affinity: Option<TaskAffinity>,
     preferred_runner: Option<String>,
     conflict_keys: Vec<ConflictKeySpec>,
+    explicit_conflict_keys: Vec<ConflictKeySpec>,
     likely_paths: Vec<String>,
     housekeeping_action: Option<HousekeepingAction>,
     existing_run: Option<(RunId, RunState)>,
+    existing_run_updated_at: Option<i64>,
+    task_version: Option<i64>,
+    read_board_parallel_tasks: Option<u32>,
+    is_after_merge: bool,
+    verdict_fast_lane: bool,
+}
+
+/// Precomputed Stage 3b (`llm_spawn_fail_backoff`) result for a specific runner on `req.device`.
+struct PrecomputedBackoff {
+    runner: String,
+    hold: Option<(usize, i64, i64)>,
+}
+
+struct PreparedCandidate {
+    cand: Candidate,
+    spawn_backoff: Option<PrecomputedBackoff>,
+    peer_spawn_backoffs: HashSet<DeviceName>,
+    load_spread_grace_elapsed: Option<bool>,
+}
+
+struct PreparedReady {
+    candidates: Vec<PreparedCandidate>,
+    recent_board_units: HashMap<BoardSlug, u64>,
+    total_recent_units: u64,
+    read_req_active_managed_units: u32,
+    read_review_tasks: HashMap<TaskId, (BoardSlug, i64, bool)>,
+    read_max_event_seq: i64,
+    checked_peers: HashSet<DeviceName>,
+}
+
+enum PreparedPlan {
+    Draining,
+    Empty,
+    Ready(Box<PreparedReady>),
+}
+
+/// Output of the read-only scheduling phase ([`prepare_claim`]), handed to [`commit_claim`]
+/// inside `BEGIN IMMEDIATE` for strict atomic revalidation and grant.
+pub(crate) struct PreparedClaim {
+    req: ValidatedClaim,
+    plan: PreparedPlan,
 }
 
 struct LiveJudgeRow {
@@ -313,21 +356,22 @@ impl SchedulerState {
     }
 }
 
-/// Runs the 5-stage scheduler pipeline inside one `BEGIN IMMEDIATE` SQLite transaction.
-pub(crate) fn claim(
-    cx: &mut Ctx<'_>,
-    actor: &str,
-    req: ValidatedClaim,
-) -> Result<DispatchClaimResponse> {
+/// Stage 1 + read-only Stage 3 / Stage 3b precomputation run on a read-only WAL connection
+/// outside SQLite's `BEGIN IMMEDIATE` writer lock.
+pub(crate) fn prepare_claim(cx: &Ctx<'_>, req: ValidatedClaim) -> Result<PreparedClaim> {
     let device = get_active_entry(cx, &req.device)?;
     if device.drain {
-        return Ok(DispatchClaimResponse {
-            claimed: Vec::new(),
-            holds_summary: vec![DispatchHoldSummary {
-                reason: DispatchHoldReason::Drain,
-                count: 1,
-                detail: Some(format!("device {} is draining", device.name)),
-            }],
+        return Ok(PreparedClaim {
+            req,
+            plan: PreparedPlan::Draining,
+        });
+    }
+
+    let active_boards = list_active_boards_uncounted(cx)?;
+    if active_boards.is_empty() {
+        return Ok(PreparedClaim {
+            req,
+            plan: PreparedPlan::Empty,
         });
     }
 
@@ -348,58 +392,34 @@ pub(crate) fn claim(
     };
     let eff_taints = effective_device_taints(&device);
 
-    // Load global state once inside this transaction.
-    let active_boards: Vec<Board> = list_boards(cx)?
-        .into_iter()
-        .filter(|b| b.status == BoardStatus::Active)
-        .collect();
-    if active_boards.is_empty() {
-        return Ok(DispatchClaimResponse::default());
-    }
-
-    let active_policy = crate::ops::policy::active(cx)?;
+    let read_max_event_seq: i64 = cx
+        .db
+        .prepare_cached("SELECT COALESCE(MAX(seq), 0) FROM events")?
+        .query_row([], |r| r.get(0))?;
     let active_runs = load_active_managed_runs(cx)?;
     let live_judges = load_live_judges(cx)?;
-    crate::ops::runs::sweep_waiting_external_write_locks(cx)?;
-    let conflict_locks = load_conflict_locks(cx)?;
-    let active_doing_leases = load_active_doing_leases(cx)?;
+    let conflict_locks = load_conflict_locks_effective(cx)?;
     let all_devices = list_device_entries_with_free_updated(cx)?;
-    let req_free_updated_at = all_devices
-        .iter()
-        .find(|(d, _)| d.name == req.device)
-        .and_then(|(_, updated_at)| *updated_at);
     let (active_managed_by_device, online_peers) =
         build_online_peers(&req.device, &all_devices, &active_runs);
-    let mut usage =
-        get_bucket(cx, &req.quota_provider, &req.quota_account)?.and_then(|b| b.as_usage());
-    if usage.is_none()
-        && (req.quota_provider != LEGACY_USAGE_PROVIDER
-            || req.quota_account != LEGACY_USAGE_ACCOUNT)
-    {
-        usage =
-            get_bucket(cx, LEGACY_USAGE_PROVIDER, LEGACY_USAGE_ACCOUNT)?.and_then(|b| b.as_usage());
-    }
+    let read_req_active_managed_units = active_managed_by_device
+        .get(&req.device)
+        .copied()
+        .unwrap_or(0);
     let (recent_board_units, total_recent_units) = load_recent_consumption(cx)?;
 
-    // Doing tasks across active boards (for parallel_tasks union and blocker independence).
+    // Doing tasks across active boards (for housekeeping and blocker independence).
     let doing_tasks = load_tasks(
         cx,
         "t.status = 'doing' AND EXISTS (SELECT 1 FROM boards b WHERE b.slug = t.board AND b.status = 'active')",
         &Vec::new(),
     )?;
-    let mut doing_tasks_by_board: HashMap<BoardSlug, HashSet<TaskId>> = HashMap::new();
     let mut blocked_by_in_progress: HashSet<TaskId> = HashSet::new();
     for t in &doing_tasks {
-        doing_tasks_by_board
-            .entry(t.board.clone())
-            .or_default()
-            .insert(t.id.clone());
         for b in &t.blockers {
             blocked_by_in_progress.insert(b.clone());
         }
     }
-
-    // Also include blockers of tasks that already have an active managed worker run.
     let active_worker_task_ids: Vec<TaskId> = active_runs
         .iter()
         .filter(|r| r.kind == RunKind::Worker)
@@ -421,47 +441,274 @@ pub(crate) fn claim(
         boards_map.insert(b.slug.clone(), b.clone());
     }
 
-    // Compute worker union slots and judge counts.
+    let review_tasks = load_tasks(
+        cx,
+        "t.status = 'review' AND EXISTS (SELECT 1 FROM boards b WHERE b.slug = t.board AND b.status = 'active' AND b.autopilot = 1)",
+        &Vec::new(),
+    )?;
+    let mut read_review_tasks: HashMap<TaskId, (BoardSlug, i64, bool)> =
+        HashMap::with_capacity(review_tasks.len());
+
+    // Stage 1: Candidate Enumeration across all active boards (read-only).
+    let raw_candidates = enumerate_candidates(
+        cx,
+        &active_boards,
+        &boards_map,
+        &active_runs,
+        &live_judges,
+        &conflict_locks,
+        &doing_tasks,
+        &review_tasks,
+        &blocked_by_in_progress,
+        &mut read_review_tasks,
+    )?;
+
+    let checked_peers: HashSet<DeviceName> =
+        online_peers.iter().map(|p| p.entry.name.clone()).collect();
+
+    // Read-only filtering & precomputation of DB-backed spawn-backoff and load-spread grace
+    // windows outside the writer lock. Candidates that fail Stage 3 or Stage 3b are kept so
+    // `commit_claim` preserves exact Stage 2 -> Stage 3 -> Stage 3b hold-reason precedence.
+    let mut candidates = Vec::with_capacity(raw_candidates.len());
+    for cand in raw_candidates {
+        if !req.supported_kinds.contains(&cand.kind) {
+            continue;
+        }
+        let mut spawn_backoff = None;
+        let mut peer_spawn_backoffs = HashSet::new();
+        let mut load_spread_grace = None;
+        if let Ok(chosen_runner) = filter_candidate(
+            &cand,
+            &eff_taints,
+            eff_caps,
+            eff_runners,
+            eff_repos,
+            &device.protocol_features,
+        ) {
+            let hold = llm_spawn_fail_backoff(cx, &req.device, &chosen_runner, &cand)?;
+            let backed_off = hold.is_some();
+            spawn_backoff = Some(PrecomputedBackoff {
+                runner: chosen_runner,
+                hold,
+            });
+            if !backed_off && !online_peers.is_empty() {
+                for peer in &online_peers {
+                    if let Ok(peer_runner) = filter_candidate(
+                        &cand,
+                        &peer.eff_taints,
+                        &peer.entry.capabilities,
+                        &peer.entry.runners,
+                        &peer.entry.repos,
+                        &peer.entry.protocol_features,
+                    ) && llm_spawn_fail_backoff(cx, &peer.entry.name, &peer_runner, &cand)?
+                        .is_some()
+                    {
+                        peer_spawn_backoffs.insert(peer.entry.name.clone());
+                    }
+                }
+                load_spread_grace = Some(load_spread_grace_elapsed(cx, &cand)?);
+            }
+        }
+        candidates.push(PreparedCandidate {
+            cand,
+            spawn_backoff,
+            peer_spawn_backoffs,
+            load_spread_grace_elapsed: load_spread_grace,
+        });
+    }
+
+    Ok(PreparedClaim {
+        req,
+        plan: PreparedPlan::Ready(Box::new(PreparedReady {
+            candidates,
+            recent_board_units,
+            total_recent_units,
+            read_req_active_managed_units,
+            read_review_tasks,
+            read_max_event_seq,
+            checked_peers,
+        })),
+    })
+}
+
+/// Runs inside one brief `BEGIN IMMEDIATE` transaction: reloads fresh concurrency, device,
+/// board, lock, lease, and quota state, strictly revalidates candidate freshness and admission
+/// before granting, updates `devices.free_units`, and records deduplicated holds.
+pub(crate) fn commit_claim(
+    cx: &mut Ctx<'_>,
+    actor: &str,
+    prepared: PreparedClaim,
+) -> Result<DispatchClaimResponse> {
+    let PreparedClaim { req, plan } = prepared;
+    let device = get_active_entry(cx, &req.device)?;
+    if device.drain || matches!(plan, PreparedPlan::Draining) {
+        return Ok(DispatchClaimResponse {
+            claimed: Vec::new(),
+            holds_summary: vec![DispatchHoldSummary {
+                reason: DispatchHoldReason::Drain,
+                count: 1,
+                detail: Some(format!("device {} is draining", device.name)),
+            }],
+        });
+    }
+    let mut ready = match plan {
+        PreparedPlan::Draining => unreachable!(),
+        PreparedPlan::Empty => return Ok(DispatchClaimResponse::default()),
+        PreparedPlan::Ready(r) => *r,
+    };
+
+    let active_boards = list_active_boards_uncounted(cx)?;
+    if active_boards.is_empty() {
+        return Ok(DispatchClaimResponse::default());
+    }
+
+    let eff_runners: &[String] = if req.runners.is_empty() {
+        &device.runners
+    } else {
+        &req.runners
+    };
+    let eff_caps: &[String] = if req.capabilities.is_empty() {
+        &device.capabilities
+    } else {
+        &req.capabilities
+    };
+    let eff_repos: &[String] = if req.repos.is_empty() {
+        &device.repos
+    } else {
+        &req.repos
+    };
+    let eff_taints = effective_device_taints(&device);
+
+    // Reconcile any legacy `waiting_external` write/merge locks before reading `conflict_locks`.
+    crate::ops::runs::sweep_waiting_external_write_locks(cx)?;
+
+    let write_max_event_seq: i64 = cx
+        .db
+        .prepare_cached("SELECT COALESCE(MAX(seq), 0) FROM events")?
+        .query_row([], |r| r.get(0))?;
+    let active_policy = crate::ops::policy::active(cx)?;
+    let active_runs = load_active_managed_runs(cx)?;
+    let live_judges = load_live_judges(cx)?;
+    let conflict_locks = load_conflict_locks(cx)?;
+    let active_doing_leases = load_active_doing_leases(cx)?;
+    let all_devices = list_device_entries_with_free_updated(cx)?;
+    let req_free_updated_at = all_devices
+        .iter()
+        .find(|(d, _)| d.name == req.device)
+        .and_then(|(_, updated_at)| *updated_at);
+    let (active_managed_by_device, online_peers) =
+        build_online_peers(&req.device, &all_devices, &active_runs);
+    let mut usage =
+        get_bucket(cx, &req.quota_provider, &req.quota_account)?.and_then(|b| b.as_usage());
+    if usage.is_none()
+        && (req.quota_provider != LEGACY_USAGE_PROVIDER
+            || req.quota_account != LEGACY_USAGE_ACCOUNT)
+    {
+        usage =
+            get_bucket(cx, LEGACY_USAGE_PROVIDER, LEGACY_USAGE_ACCOUNT)?.and_then(|b| b.as_usage());
+    }
+
+    let DoingAndBlocked {
+        doing_tasks_by_board,
+        blocked_by_in_progress,
+    } = load_doing_and_blocked_lightweight(cx, &active_runs)?;
+
+    let mut boards_map: HashMap<BoardSlug, Board> = HashMap::with_capacity(active_boards.len());
+    for b in active_boards {
+        boards_map.insert(b.slug.clone(), b);
+    }
+
+    // Refresh derived `repo:<repo>:write` conflict key caps if `board.parallel_tasks` changed
+    // between `prepare_claim` and `commit_claim`.
+    for pc in &mut ready.candidates {
+        if pc.cand.kind == RunKind::Worker
+            && let Some(board) = boards_map.get(&pc.cand.board)
+            && pc.cand.read_board_parallel_tasks != Some(board.parallel_tasks)
+        {
+            let derived = pc.cand.repo.as_ref().map(|r| ConflictKeySpec {
+                key: format!("repo:{r}:write"),
+                max: board.parallel_tasks,
+            });
+            pc.cand.conflict_keys = merge_conflict_keys(derived, &pc.cand.explicit_conflict_keys);
+            pc.cand.read_board_parallel_tasks = Some(board.parallel_tasks);
+        }
+    }
+
+    // Compute fresh worker union slots, judge counts, and active-run exclusion sets.
     let mut unclaimed_worker_runs_by_board: HashMap<BoardSlug, usize> = HashMap::new();
     let mut active_judges_by_board: HashMap<BoardSlug, usize> = HashMap::new();
     let mut active_judge_agents: HashSet<(BoardSlug, AgentId)> = HashSet::new();
     let mut off_autopilot_verdicts: usize = 0;
+    let mut active_task_kinds: HashSet<(TaskId, RunKind)> = HashSet::new();
+    let mut waiting_merge_runs: HashMap<TaskId, &Run> = HashMap::new();
+    let mut active_boards_with_runs: HashSet<BoardSlug> = HashSet::new();
+    let mut active_verdict_tasks: HashSet<TaskId> = HashSet::new();
+    let mut active_triage_tasks: HashSet<TaskId> = HashSet::new();
+    let mut active_curate_boards: HashSet<BoardSlug> = HashSet::new();
 
     for run in &active_runs {
-        let Some(ref board) = run.board else {
-            continue;
-        };
-        if !boards_map.contains_key(board) {
-            continue;
-        }
-        if run.kind == RunKind::Worker
-            && matches!(
-                run.state,
-                RunState::Leased | RunState::Starting | RunState::Running
-            )
-        {
-            let already_doing = run.task_id.as_ref().is_some_and(|tid| {
-                doing_tasks_by_board
-                    .get(board)
-                    .is_some_and(|set| set.contains(tid))
-            });
-            if !already_doing {
-                *unclaimed_worker_runs_by_board
-                    .entry(board.clone())
-                    .or_insert(0) += 1;
+        if let Some(ref board) = run.board {
+            active_boards_with_runs.insert(board.clone());
+            if run.kind == RunKind::Curate && run.state.is_live() {
+                active_curate_boards.insert(board.clone());
+            }
+            if boards_map.contains_key(board) {
+                if run.kind == RunKind::Worker
+                    && matches!(
+                        run.state,
+                        RunState::Leased | RunState::Starting | RunState::Running
+                    )
+                {
+                    let already_doing = run.task_id.as_ref().is_some_and(|tid| {
+                        doing_tasks_by_board
+                            .get(board)
+                            .is_some_and(|set| set.contains(tid))
+                    });
+                    if !already_doing {
+                        *unclaimed_worker_runs_by_board
+                            .entry(board.clone())
+                            .or_insert(0) += 1;
+                    }
+                }
+                if is_judge_kind(run.kind) && run.state.is_live() {
+                    *active_judges_by_board.entry(board.clone()).or_insert(0) += 1;
+                    if let Some(ref agent) = run.agent_id {
+                        active_judge_agents.insert((board.clone(), agent.clone()));
+                    }
+                    if run.kind == RunKind::Verdict
+                        && boards_map.get(board).is_some_and(|b| !b.autopilot)
+                    {
+                        off_autopilot_verdicts += 1;
+                    }
+                }
             }
         }
-        if is_judge_kind(run.kind) && run.state.is_live() {
-            *active_judges_by_board.entry(board.clone()).or_insert(0) += 1;
-            if let Some(ref agent) = run.agent_id {
-                active_judge_agents.insert((board.clone(), agent.clone()));
+        if let Some(ref tid) = run.task_id {
+            if run.kind == RunKind::Merge && run.state == RunState::WaitingExternal {
+                waiting_merge_runs.insert(tid.clone(), run);
+                continue;
             }
-            if run.kind == RunKind::Verdict && boards_map.get(board).is_some_and(|b| !b.autopilot) {
-                off_autopilot_verdicts += 1;
+            active_task_kinds.insert((tid.clone(), run.kind));
+            if run.kind == RunKind::Verdict {
+                active_verdict_tasks.insert(tid.clone());
+            }
+            if run.kind == RunKind::Triage {
+                active_triage_tasks.insert(tid.clone());
             }
         }
     }
+
+    let mut legacy_judge_tasks: HashSet<(JudgeKind, TaskId)> = HashSet::new();
+    let mut legacy_boards_with_judges: HashSet<BoardSlug> = HashSet::new();
+    let mut legacy_verdict_boards: HashSet<BoardSlug> = HashSet::new();
     for judge in &live_judges {
+        legacy_boards_with_judges.insert(judge.board.clone());
+        if judge.kind == JudgeKind::Verdict {
+            legacy_verdict_boards.insert(judge.board.clone());
+        }
+        for tid in &judge.tasks {
+            legacy_judge_tasks.insert((judge.kind, tid.clone()));
+        }
         if !judge.running || !boards_map.contains_key(&judge.board) {
             continue;
         }
@@ -478,31 +725,28 @@ pub(crate) fn claim(
         }
     }
 
-    // Review tasks across active autopilot boards (for Review/Merge candidates and
-    // worker review-backlog / post-merge deploy-backlog backpressure, classified in one pass
-    // inside `enumerate_candidates` to avoid duplicate SQLite lookups).
-    let review_tasks = load_tasks(
-        cx,
-        "t.status = 'review' AND EXISTS (SELECT 1 FROM boards b WHERE b.slug = t.board AND b.status = 'active' AND b.autopilot = 1)",
-        &Vec::new(),
-    )?;
-    let mut review_count_by_board: HashMap<BoardSlug, usize> = HashMap::new();
-    let mut deploy_backlog_by_board: HashMap<BoardSlug, usize> = HashMap::new();
+    let active_merge_head_by_repo =
+        load_active_merge_heads_by_repo(cx, &waiting_merge_runs, &boards_map)?;
 
-    // Stage 1: Candidate Enumeration across all active boards.
-    let candidates = enumerate_candidates(
-        cx,
-        &active_boards,
-        &boards_map,
-        &active_runs,
-        &live_judges,
-        &conflict_locks,
-        &doing_tasks,
-        &review_tasks,
-        &blocked_by_in_progress,
-        &mut review_count_by_board,
-        &mut deploy_backlog_by_board,
-    )?;
+    let (review_count_by_board, deploy_backlog_by_board) =
+        refresh_review_backlogs_lightweight(cx, &ready, write_max_event_seq)?;
+
+    let fresh = FreshDispatchView {
+        active_runs: &active_runs,
+        active_task_kinds,
+        waiting_merge_runs,
+        active_merge_head_by_repo,
+        active_boards_with_runs,
+        active_verdict_tasks,
+        active_triage_tasks,
+        active_curate_boards,
+        legacy_judge_tasks,
+        legacy_boards_with_judges,
+        legacy_verdict_boards,
+        blocked_by_in_progress,
+        read_max_event_seq: ready.read_max_event_seq,
+        write_max_event_seq,
+    };
 
     let mut state = SchedulerState {
         boards: boards_map,
@@ -514,18 +758,24 @@ pub(crate) fn claim(
         off_autopilot_verdicts,
         conflict_locks,
         active_doing_leases,
-        recent_board_units,
-        total_recent_units,
+        recent_board_units: ready.recent_board_units,
+        total_recent_units: ready.total_recent_units,
         usage,
     };
 
-    let mut remaining_units = req.free_units;
     let mut req_active_managed_units = active_managed_by_device
         .get(&req.device)
         .copied()
         .unwrap_or(0);
+    // Deduct units claimed concurrently on `req.device` between `prepare_claim` and
+    // `commit_claim` so overlapping requests from the same device cannot oversubscribe it.
+    let concurrent_claimed_on_device =
+        req_active_managed_units.saturating_sub(ready.read_req_active_managed_units);
+    let mut remaining_units = req.free_units.saturating_sub(concurrent_claimed_on_device);
+
     let mut claimed_keys: HashSet<String> = HashSet::new();
     let mut claimed_task_kinds: HashSet<(TaskId, RunKind)> = HashSet::new();
+    let mut stale_keys: HashSet<String> = HashSet::new();
     let mut claimed: Vec<ClaimedRun> = Vec::new();
     let mut first_pass_holds: Vec<HoldRecord> = Vec::new();
 
@@ -533,10 +783,11 @@ pub(crate) fn claim(
         let (req_eff_free, req_cap, req_free_ratio) =
             requesting_device_free_ratio(&device, remaining_units, req_active_managed_units);
         let mut round_holds: Vec<HoldRecord> = Vec::new();
-        let mut eligible: Vec<(&Candidate, String, ScoreBreakdown)> = Vec::new();
+        let mut eligible: Vec<(&PreparedCandidate, String, ScoreBreakdown)> = Vec::new();
 
-        for cand in &candidates {
-            if claimed_keys.contains(&cand.key) {
+        for pc in &ready.candidates {
+            let cand = &pc.cand;
+            if claimed_keys.contains(&cand.key) || stale_keys.contains(&cand.key) {
                 continue;
             }
             if cand.kind != RunKind::Command
@@ -545,14 +796,20 @@ pub(crate) fn claim(
             {
                 continue;
             }
-            if !req.supported_kinds.contains(&cand.kind) {
-                continue;
-            }
             let Some(board) = state.boards.get(&cand.board) else {
                 continue;
             };
+            if !is_candidate_in_memory_fresh(
+                cand,
+                board,
+                &state,
+                &fresh,
+                cx.s.default_goal_review_every_secs,
+            ) {
+                continue;
+            }
 
-            // Stage 2: Admission Gate (Kueue-style global constraints).
+            // Stage 2: Admission Gate (revalidated atomically against fresh write-tx state).
             if let Err((reason, detail, conflict_key)) = admit_candidate(cx, cand, board, &state) {
                 round_holds.push(HoldRecord {
                     key: cand.key.clone(),
@@ -565,7 +822,7 @@ pub(crate) fn claim(
                 continue;
             }
 
-            // Stage 3: Filter (K8s predicates: taints, requires, runner, repo).
+            // Stage 3: Filter (re-checked in memory against fresh device state).
             let chosen_runner = match filter_candidate(
                 cand,
                 &eff_taints,
@@ -588,12 +845,13 @@ pub(crate) fn claim(
                 }
             };
 
-            // Stage 3b: Per-(device, runner, kind, subject) fast spawn-failure backoff for
-            // pull-dispatched LLM runs so deterministic local spawn errors cannot tight-loop,
-            // while still letting alternate eligible devices claim immediately.
-            if let Some((streak, backoff_ms, remaining_secs)) =
-                llm_spawn_fail_backoff(cx, &req.device, &chosen_runner, cand)?
-            {
+            // Stage 3b: Fast spawn-failure backoff (uses read-phase precomputation when the
+            // selected runner matches; falls back to querying if the runner changed).
+            let backoff = match &pc.spawn_backoff {
+                Some(pre) if pre.runner == chosen_runner => pre.hold,
+                _ => llm_spawn_fail_backoff(cx, &req.device, &chosen_runner, cand)?,
+            };
+            if let Some((streak, backoff_ms, remaining_secs)) = backoff {
                 round_holds.push(HoldRecord {
                     key: cand.key.clone(),
                     board: cand.board.clone(),
@@ -610,9 +868,6 @@ pub(crate) fn claim(
                 continue;
             }
 
-            // Base multifactor score (before backfill) computed for both fitting and
-            // capacity-blocked candidates so backfill knows if a higher-scoring heavier
-            // candidate couldn't fit.
             let breakdown = compute_base_score(
                 cx,
                 cand,
@@ -623,13 +878,14 @@ pub(crate) fn claim(
                 &state,
                 &active_policy.weights,
             );
-            eligible.push((cand, chosen_runner, breakdown));
+            eligible.push((pc, chosen_runner, breakdown));
         }
 
         // Capacity partition + cross-device load spreading + Slurm backfill bonus.
         let mut max_blocked_score = f64::NEG_INFINITY;
-        let mut fitting: Vec<(&Candidate, String, ScoreBreakdown)> = Vec::new();
-        for (cand, runner, breakdown) in eligible {
+        let mut fitting: Vec<(&PreparedCandidate, String, ScoreBreakdown)> = Vec::new();
+        for (pc, runner, breakdown) in eligible {
+            let cand = &pc.cand;
             if cand.cost_units > remaining_units {
                 let total = breakdown.total();
                 if total > max_blocked_score {
@@ -648,7 +904,7 @@ pub(crate) fn claim(
                 });
             } else if let Some(detail) = should_yield_to_peer(
                 cx,
-                cand,
+                pc,
                 &device,
                 eff_repos,
                 &eff_taints,
@@ -657,6 +913,7 @@ pub(crate) fn claim(
                 req_cap,
                 req_free_ratio,
                 &online_peers,
+                &ready.checked_peers,
             )? {
                 round_holds.push(HoldRecord {
                     key: cand.key.clone(),
@@ -667,7 +924,7 @@ pub(crate) fn claim(
                     conflict_key: None,
                 });
             } else {
-                fitting.push((cand, runner, breakdown));
+                fitting.push((pc, runner, breakdown));
             }
         }
 
@@ -690,10 +947,10 @@ pub(crate) fn claim(
         }
 
         // Apply backfill bonus when a higher-scoring heavier candidate couldn't fit.
-        for (cand, _, breakdown) in &mut fitting {
+        for (pc, _, breakdown) in &mut fitting {
             if max_blocked_score.is_finite() && max_blocked_score > breakdown.total() {
                 breakdown.backfill =
-                    active_policy.weights.w_backfill / f64::from(cand.cost_units.max(1));
+                    active_policy.weights.w_backfill / f64::from(pc.cand.cost_units.max(1));
             }
         }
 
@@ -701,24 +958,42 @@ pub(crate) fn claim(
         fitting.sort_by(|(a, _, sa), (b, _, sb)| {
             sb.total()
                 .total_cmp(&sa.total())
-                .then_with(|| a.created_at.cmp(&b.created_at))
-                .then_with(|| a.board.cmp(&b.board))
-                .then_with(|| a.task_id.cmp(&b.task_id))
-                .then_with(|| a.key.cmp(&b.key))
+                .then_with(|| a.cand.created_at.cmp(&b.cand.created_at))
+                .then_with(|| a.cand.board.cmp(&b.cand.board))
+                .then_with(|| a.cand.task_id.cmp(&b.cand.task_id))
+                .then_with(|| a.cand.key.cmp(&b.cand.key))
         });
 
-        let (winner, chosen_runner, breakdown) = fitting.remove(0);
+        // Stage 5: Revalidate the winning candidate's DB rows inside `BEGIN IMMEDIATE` before
+        // granting; if it mutated between read and write, skip it and try the next candidate.
+        let mut granted_winner: Option<(&Candidate, ClaimedRun)> = None;
+        for (pc, chosen_runner, breakdown) in fitting {
+            let cand = &pc.cand;
+            let Some(board) = state.boards.get(&cand.board) else {
+                stale_keys.insert(cand.key.clone());
+                continue;
+            };
+            if !revalidate_candidate_db(cx, cand, board, &fresh)? {
+                stale_keys.insert(cand.key.clone());
+                continue;
+            }
+            let granted = grant_candidate(
+                cx,
+                actor,
+                &req.device,
+                cand,
+                &chosen_runner,
+                breakdown,
+                &active_policy,
+            )?;
+            granted_winner = Some((cand, granted));
+            break;
+        }
 
-        // Stage 5: Atomic Grant.
-        let granted = grant_candidate(
-            cx,
-            actor,
-            &req.device,
-            winner,
-            &chosen_runner,
-            breakdown,
-            &active_policy,
-        )?;
+        let Some((winner, granted)) = granted_winner else {
+            break;
+        };
+
         remaining_units = remaining_units.saturating_sub(winner.cost_units);
         req_active_managed_units = req_active_managed_units.saturating_add(winner.cost_units);
         claimed_keys.insert(winner.key.clone());
@@ -997,7 +1272,7 @@ fn load_spread_grace_elapsed(cx: &Ctx<'_>, cand: &Candidate) -> Result<bool> {
 #[allow(clippy::too_many_arguments)]
 fn should_yield_to_peer(
     cx: &Ctx<'_>,
-    cand: &Candidate,
+    pc: &PreparedCandidate,
     device: &DeviceEntry,
     eff_repos: &[String],
     eff_taints: &[Taint],
@@ -1006,7 +1281,9 @@ fn should_yield_to_peer(
     req_cap: u32,
     req_free_ratio: f64,
     online_peers: &[OnlinePeer],
+    checked_peers: &HashSet<DeviceName>,
 ) -> Result<Option<String>> {
+    let cand = &pc.cand;
     // An idle device with zero active managed runs always claims immediately (preventing
     // fixed `reserve_runs` deductions on smaller-capacity hosts from starving them while
     // guaranteeing livelock-freedom).
@@ -1061,7 +1338,12 @@ fn should_yield_to_peer(
         ) else {
             continue;
         };
-        if llm_spawn_fail_backoff(cx, &peer.entry.name, &peer_runner, cand)?.is_some() {
+        let peer_backed_off = if checked_peers.contains(&peer.entry.name) {
+            pc.peer_spawn_backoffs.contains(&peer.entry.name)
+        } else {
+            llm_spawn_fail_backoff(cx, &peer.entry.name, &peer_runner, cand)?.is_some()
+        };
+        if peer_backed_off {
             continue;
         }
         chosen_peer = Some(peer);
@@ -1071,7 +1353,11 @@ fn should_yield_to_peer(
     let Some(peer) = chosen_peer else {
         return Ok(None);
     };
-    if load_spread_grace_elapsed(cx, cand)? {
+    let grace_elapsed = match pc.load_spread_grace_elapsed {
+        Some(elapsed) => elapsed,
+        None => load_spread_grace_elapsed(cx, cand)?,
+    };
+    if grace_elapsed {
         return Ok(None);
     }
 
@@ -1302,6 +1588,786 @@ fn load_conflict_locks(cx: &Ctx<'_>) -> Result<HashMap<String, (u32, u32)>> {
         );
     }
     Ok(map)
+}
+
+/// Read-only view of `conflict_locks` for [`prepare_claim`] that ignores stale
+/// `waiting_external` locks (`repo:*:write` or any lock on a `waiting_external` `merge` run)
+/// that [`commit_claim`] will reconcile via `sweep_waiting_external_write_locks`.
+fn load_conflict_locks_effective(cx: &Ctx<'_>) -> Result<HashMap<String, (u32, u32)>> {
+    let mut map: HashMap<String, (u32, u32)> = HashMap::new();
+    let mut stmt = cx.db.prepare_cached(
+        "SELECT cl.key, cl.max_holders, r.state, r.kind \
+         FROM conflict_locks cl \
+         LEFT JOIN runs r ON r.id = cl.run_id",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        let key: String = r.get(0)?;
+        let max_holders: u32 = r.get(1)?;
+        let state: Option<String> = r.get(2)?;
+        let kind: Option<String> = r.get(3)?;
+        if state.as_deref() == Some("waiting_external")
+            && (kind.as_deref() == Some("merge") || crate::ops::runs::is_repo_write_lock_key(&key))
+        {
+            continue;
+        }
+        map.entry(key)
+            .and_modify(|(count, min_max)| {
+                *count += 1;
+                *min_max = (*min_max).min(max_holders);
+            })
+            .or_insert((1, max_holders));
+    }
+    Ok(map)
+}
+
+struct DoingAndBlocked {
+    doing_tasks_by_board: HashMap<BoardSlug, HashSet<TaskId>>,
+    blocked_by_in_progress: HashSet<TaskId>,
+}
+
+/// Lightweight replacement for `load_tasks(doing)` inside [`commit_claim`]: loads only
+/// `(task_id, board)` for `doing` tasks on active boards and `blocked_by_in_progress`
+/// (blockers of `doing` tasks and active managed worker runs).
+fn load_doing_and_blocked_lightweight(
+    cx: &Ctx<'_>,
+    active_runs: &[Run],
+) -> Result<DoingAndBlocked> {
+    let mut doing_tasks_by_board: HashMap<BoardSlug, HashSet<TaskId>> = HashMap::new();
+    let mut stmt = cx.db.prepare_cached(
+        "SELECT t.id, t.board FROM tasks t \
+         JOIN boards b ON b.slug = t.board \
+         WHERE t.status = 'doing' AND b.status = 'active'",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        let tid: TaskId = parse_id(&r.get::<_, String>(0)?)?;
+        let board: BoardSlug = parse_id(&r.get::<_, String>(1)?)?;
+        doing_tasks_by_board.entry(board).or_default().insert(tid);
+    }
+    drop(rows);
+    drop(stmt);
+
+    let mut blocked_by_in_progress: HashSet<TaskId> = HashSet::new();
+    let mut stmt = cx.db.prepare_cached(
+        "SELECT tb.blocker FROM task_blockers tb \
+         JOIN tasks t ON t.id = tb.task \
+         JOIN boards b ON b.slug = t.board \
+         WHERE t.status = 'doing' AND b.status = 'active'",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        blocked_by_in_progress.insert(parse_id(&r.get::<_, String>(0)?)?);
+    }
+    drop(rows);
+    drop(stmt);
+
+    let active_worker_task_ids: Vec<TaskId> = active_runs
+        .iter()
+        .filter(|r| r.kind == RunKind::Worker)
+        .filter_map(|r| r.task_id.clone())
+        .collect();
+    if !active_worker_task_ids.is_empty() {
+        let json_ids = crate::store::json_ids(active_worker_task_ids.iter().map(TaskId::as_str));
+        let mut stmt = cx.db.prepare_cached(
+            "SELECT blocker FROM task_blockers WHERE task IN (SELECT value FROM json_each(?1))",
+        )?;
+        let rows = stmt.query_map([&json_ids], |r| parse_id::<TaskId>(&r.get::<_, String>(0)?))?;
+        for row in rows {
+            blocked_by_in_progress.insert(row?);
+        }
+    }
+
+    Ok(DoingAndBlocked {
+        doing_tasks_by_board,
+        blocked_by_in_progress,
+    })
+}
+
+/// Computes the current serializing pre-merge head task per repo from fresh `waiting_merge_runs`
+/// so concurrent pre-merge `Merge` claims preserve single-file pre-merge serialization.
+fn load_active_merge_heads_by_repo(
+    cx: &Ctx<'_>,
+    waiting_merge_runs: &HashMap<TaskId, &Run>,
+    boards_map: &HashMap<BoardSlug, Board>,
+) -> Result<HashMap<String, TaskId>> {
+    let now_ms = cx.now_ms();
+    let mut heads: HashMap<String, (i64, Priority, u32, TaskId)> = HashMap::new();
+    for (tid, run) in waiting_merge_runs {
+        if !is_serializing_merge_head_run(run, now_ms) {
+            continue;
+        }
+        let row: Option<(String, Option<String>, String, Option<u32>)> = cx
+            .db
+            .prepare_cached(
+                "SELECT board, repo, priority, rank FROM tasks \
+                 WHERE id = ?1 AND status = 'review'",
+            )?
+            .query_row([tid.as_str()], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .optional()?;
+        let Some((board_raw, task_repo, prio_raw, rank)) = row else {
+            continue;
+        };
+        let board_slug: BoardSlug = parse_id(&board_raw)?;
+        let Some(board) = boards_map.get(&board_slug) else {
+            continue;
+        };
+        let Some(repo) = task_repo.or_else(|| board.repos.first().cloned()) else {
+            continue;
+        };
+        let prio: Priority = parse_enum(&prio_raw)?;
+        let candidate_key = (
+            waiting_merge_active_since_ms(run),
+            prio,
+            rank.unwrap_or(u32::MAX),
+            tid.clone(),
+        );
+        match heads.get(&repo) {
+            Some(existing) if *existing <= candidate_key => {}
+            _ => {
+                heads.insert(repo, candidate_key);
+            }
+        }
+    }
+    Ok(heads
+        .into_iter()
+        .map(|(r, (_, _, _, tid))| (r, tid))
+        .collect())
+}
+
+/// Refreshes per-board `review` and post-merge `deploy` backlog counts inside [`commit_claim`]
+/// without running `load_tasks`, reusing the read-phase classification for unchanged review
+/// tasks and re-classifying only tasks that entered or mutated since `read_max_event_seq`.
+fn refresh_review_backlogs_lightweight(
+    cx: &Ctx<'_>,
+    ready: &PreparedReady,
+    write_max_event_seq: i64,
+) -> Result<(HashMap<BoardSlug, usize>, HashMap<BoardSlug, usize>)> {
+    if !ready
+        .candidates
+        .iter()
+        .any(|c| c.cand.kind == RunKind::Worker)
+    {
+        return Ok((HashMap::new(), HashMap::new()));
+    }
+    let rows: Vec<(TaskId, BoardSlug, i64)> = cx
+        .db
+        .prepare_cached(
+            "SELECT t.id, t.board, t.updated_at FROM tasks t \
+             JOIN boards b ON b.slug = t.board \
+             WHERE t.status = 'review' AND b.status = 'active' AND b.autopilot = 1",
+        )?
+        .query_map([], |r| {
+            Ok((
+                parse_id(&r.get::<_, String>(0)?)?,
+                parse_id(&r.get::<_, String>(1)?)?,
+                r.get(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+
+    let events_unchanged = write_max_event_seq == ready.read_max_event_seq;
+    let mut review_count_by_board: HashMap<BoardSlug, usize> = HashMap::new();
+    let mut deploy_backlog_by_board: HashMap<BoardSlug, usize> = HashMap::new();
+    for (tid, board, updated_at) in rows {
+        let is_post_merge_deploy = match ready.read_review_tasks.get(&tid) {
+            Some((prev_board, prev_updated, prev_is_deploy))
+                if events_unchanged && *prev_board == board && *prev_updated == updated_at =>
+            {
+                *prev_is_deploy
+            }
+            Some((prev_board, prev_updated, prev_is_deploy))
+                if *prev_board == board
+                    && *prev_updated == updated_at
+                    && !cx.exists(
+                        "SELECT 1 FROM events WHERE task = ?1 AND seq > ?2 \
+                         AND type IN ('note_added', 'task_updated')",
+                        params![tid.as_str(), ready.read_max_event_seq],
+                    )? =>
+            {
+                *prev_is_deploy
+            }
+            _ => match crate::ops::runs::standing_review_pass(cx, &tid)? {
+                Some(pass) => {
+                    has_after_merge_checks(&pass.text)
+                        && after_merge_ready_at(cx, &tid, pass.id)?.is_some()
+                }
+                None => false,
+            },
+        };
+        if is_post_merge_deploy {
+            *deploy_backlog_by_board.entry(board).or_insert(0) += 1;
+        } else {
+            *review_count_by_board.entry(board).or_insert(0) += 1;
+        }
+    }
+    Ok((review_count_by_board, deploy_backlog_by_board))
+}
+
+struct FreshDispatchView<'a> {
+    active_runs: &'a [Run],
+    active_task_kinds: HashSet<(TaskId, RunKind)>,
+    waiting_merge_runs: HashMap<TaskId, &'a Run>,
+    active_merge_head_by_repo: HashMap<String, TaskId>,
+    active_boards_with_runs: HashSet<BoardSlug>,
+    active_verdict_tasks: HashSet<TaskId>,
+    active_triage_tasks: HashSet<TaskId>,
+    active_curate_boards: HashSet<BoardSlug>,
+    legacy_judge_tasks: HashSet<(JudgeKind, TaskId)>,
+    legacy_boards_with_judges: HashSet<BoardSlug>,
+    legacy_verdict_boards: HashSet<BoardSlug>,
+    blocked_by_in_progress: HashSet<TaskId>,
+    read_max_event_seq: i64,
+    write_max_event_seq: i64,
+}
+
+/// Fast in-memory freshness check inside [`commit_claim`] against the write-transaction's
+/// active runs, live judges, doing tasks, board flags, and active merge heads.
+fn is_candidate_in_memory_fresh(
+    cand: &Candidate,
+    board: &Board,
+    state: &SchedulerState,
+    fresh: &FreshDispatchView<'_>,
+    default_goal_review_every_secs: Option<u64>,
+) -> bool {
+    match cand.kind {
+        RunKind::Worker => {
+            if !board.autopilot {
+                return false;
+            }
+            let Some(ref tid) = cand.task_id else {
+                return false;
+            };
+            if fresh
+                .active_task_kinds
+                .contains(&(tid.clone(), RunKind::Worker))
+                || state
+                    .doing_tasks_by_board
+                    .get(&cand.board)
+                    .is_some_and(|set| set.contains(tid))
+                || fresh.blocked_by_in_progress.contains(tid)
+            {
+                return false;
+            }
+        }
+        RunKind::Review => {
+            if !board.autopilot {
+                return false;
+            }
+            for tid in &cand.tasks {
+                if fresh
+                    .active_task_kinds
+                    .contains(&(tid.clone(), RunKind::Review))
+                    || fresh
+                        .legacy_judge_tasks
+                        .contains(&(JudgeKind::Review, tid.clone()))
+                {
+                    return false;
+                }
+            }
+            if !cand.is_after_merge
+                && let Some(ref tid) = cand.task_id
+                && fresh
+                    .active_task_kinds
+                    .contains(&(tid.clone(), RunKind::Worker))
+            {
+                return false;
+            }
+        }
+        RunKind::Merge => {
+            if !board.autopilot {
+                return false;
+            }
+            for tid in &cand.tasks {
+                if fresh
+                    .active_task_kinds
+                    .contains(&(tid.clone(), RunKind::Merge))
+                {
+                    return false;
+                }
+            }
+            if let Some((ref existing_id, RunState::WaitingExternal)) = cand.existing_run {
+                let matching = fresh
+                    .waiting_merge_runs
+                    .values()
+                    .find(|r| r.id == *existing_id);
+                let Some(run) = matching else {
+                    return false;
+                };
+                if let Some(expected_updated) = cand.existing_run_updated_at
+                    && run.updated_at.timestamp_millis() != expected_updated
+                {
+                    return false;
+                }
+            } else {
+                for tid in &cand.tasks {
+                    if fresh.waiting_merge_runs.contains_key(tid) {
+                        return false;
+                    }
+                }
+            }
+            if !cand.is_after_merge
+                && let Some(ref repo) = cand.repo
+                && let Some(head_id) = fresh.active_merge_head_by_repo.get(repo)
+                && cand.task_id.as_ref() != Some(head_id)
+            {
+                return false;
+            }
+        }
+        RunKind::Verdict => {
+            if !board.verdict_judges {
+                return false;
+            }
+            if board.autopilot
+                && !crate::ops::boards::curate_disabled(board)
+                && !cand.verdict_fast_lane
+            {
+                return false;
+            }
+            if !board.autopilot && fresh.legacy_verdict_boards.contains(&cand.board) {
+                return false;
+            }
+            for tid in &cand.tasks {
+                if fresh.active_verdict_tasks.contains(tid)
+                    || fresh
+                        .legacy_judge_tasks
+                        .contains(&(JudgeKind::Verdict, tid.clone()))
+                {
+                    return false;
+                }
+            }
+        }
+        RunKind::Triage => {
+            if !board.autopilot {
+                return false;
+            }
+            for tid in &cand.tasks {
+                if fresh.active_triage_tasks.contains(tid)
+                    || fresh
+                        .legacy_judge_tasks
+                        .contains(&(JudgeKind::Triage, tid.clone()))
+                {
+                    return false;
+                }
+            }
+        }
+        RunKind::Goal => {
+            if !board.autopilot
+                || board.goal.trim().is_empty()
+                || crate::ops::boards::goal_review_disabled(board, default_goal_review_every_secs)
+            {
+                return false;
+            }
+            if fresh.active_boards_with_runs.contains(&cand.board)
+                || fresh.legacy_boards_with_judges.contains(&cand.board)
+                || state
+                    .doing_tasks_by_board
+                    .get(&cand.board)
+                    .is_some_and(|set| !set.is_empty())
+            {
+                return false;
+            }
+        }
+        RunKind::Curate => {
+            if !board.autopilot
+                || board.kind != BoardKind::Project
+                || crate::ops::boards::effective_curate_every_secs(board).is_none()
+                || fresh.active_curate_boards.contains(&cand.board)
+            {
+                return false;
+            }
+        }
+        RunKind::Housekeeping => {
+            if !board.autopilot {
+                return false;
+            }
+            if let Some(ref tid) = cand.task_id
+                && fresh
+                    .active_task_kinds
+                    .contains(&(tid.clone(), RunKind::Housekeeping))
+            {
+                return false;
+            }
+        }
+        RunKind::Command => {
+            if !board.autopilot {
+                return false;
+            }
+            let Some((ref existing_id, RunState::Queued)) = cand.existing_run else {
+                return false;
+            };
+            if !fresh
+                .active_runs
+                .iter()
+                .any(|r| r.id == *existing_id && r.state == RunState::Queued)
+            {
+                return false;
+            }
+        }
+        RunKind::Interactive | RunKind::Unknown => return false,
+    }
+    true
+}
+
+/// Primary-key DB freshness check called inside `BEGIN IMMEDIATE` right before granting the
+/// winning candidate so concurrent writes (`task_claim`, `task_update`, `task_done`,
+/// `run_create`, `ask_answer`, etc.) between [`prepare_claim`] and [`commit_claim`] never
+/// produce a stale grant or double-claim.
+fn revalidate_candidate_db(
+    cx: &Ctx<'_>,
+    cand: &Candidate,
+    board: &Board,
+    fresh: &FreshDispatchView<'_>,
+) -> Result<bool> {
+    let now = cx.now_ms();
+    let cutoff = cx.stale_cutoff();
+    match cand.kind {
+        RunKind::Worker => {
+            let Some(ref tid) = cand.task_id else {
+                return Ok(false);
+            };
+            let sql = format!(
+                "SELECT t.board, t.version, t.repo, t.requires_json, t.tolerations_json, \
+                        t.conflict_keys_json \
+                 FROM tasks t \
+                 WHERE t.id = :id \
+                   AND {} \
+                   AND t.auto = 1 \
+                   AND NOT EXISTS (SELECT 1 FROM feedback rf WHERE rf.task = t.id)",
+                ready_sql("t")
+            );
+            type WorkerCheckRow = (
+                String,
+                i64,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+            );
+            let row: Option<WorkerCheckRow> = cx
+                .db
+                .prepare_cached(&sql)?
+                .query_row(
+                    named_params! { ":id": tid.as_str(), ":now": now, ":cutoff": cutoff },
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((
+                row_board,
+                row_version,
+                row_repo,
+                row_requires,
+                row_tolerations,
+                row_conflict_keys,
+            )) = row
+            else {
+                return Ok(false);
+            };
+            if row_board != cand.board.as_str() {
+                return Ok(false);
+            }
+            if cand.task_version.is_some_and(|v| v != row_version) {
+                let eff_repo = row_repo.or_else(|| board.repos.first().cloned());
+                let requires: Vec<String> = row_requires
+                    .as_deref()
+                    .map(parse_json)
+                    .transpose()?
+                    .unwrap_or_default();
+                let tolerations: Vec<TaintToleration> = row_tolerations
+                    .as_deref()
+                    .map(parse_json)
+                    .transpose()?
+                    .unwrap_or_default();
+                let explicit_keys: Vec<ConflictKeySpec> = row_conflict_keys
+                    .as_deref()
+                    .map(parse_json)
+                    .transpose()?
+                    .unwrap_or_default();
+                if eff_repo != cand.repo
+                    || requires != cand.requires
+                    || tolerations != cand.tolerations
+                    || explicit_keys != cand.explicit_conflict_keys
+                {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        RunKind::Review => {
+            for tid in &cand.tasks {
+                if !cx.exists(
+                    "SELECT 1 FROM tasks WHERE id = ?1 AND board = ?2 AND status = 'review'",
+                    params![tid.as_str(), cand.board.as_str()],
+                )? {
+                    return Ok(false);
+                }
+            }
+            if !cand.is_after_merge
+                && fresh.write_max_event_seq != fresh.read_max_event_seq
+                && let Some(ref tid) = cand.task_id
+            {
+                if crate::ops::runs::standing_review_pass(cx, tid)?.is_some() {
+                    return Ok(false);
+                }
+                let owner: Option<String> = cx
+                    .db
+                    .prepare_cached("SELECT owner FROM tasks WHERE id = ?1")?
+                    .query_row([tid.as_str()], |r| r.get(0))
+                    .optional()?
+                    .flatten();
+                if let Some(owner_raw) = owner
+                    && let Ok(owner_id) = owner_raw.parse::<AgentId>()
+                {
+                    let owner_state: Option<String> = cx
+                        .db
+                        .prepare_cached("SELECT state FROM agents WHERE id = ?1")?
+                        .query_row([owner_id.as_str()], |r| r.get(0))
+                        .optional()?;
+                    if owner_state.as_deref() == Some("running")
+                        && !crate::ops::tasks::owner_left(cx, &owner_id)?
+                        && !crate::ops::runs::is_finished_managed_agent(cx, &owner_id)?
+                    {
+                        return Ok(false);
+                    }
+                }
+            }
+            Ok(true)
+        }
+        RunKind::Merge => {
+            for tid in &cand.tasks {
+                if !cx.exists(
+                    "SELECT 1 FROM tasks WHERE id = ?1 AND board = ?2 AND status = 'review'",
+                    params![tid.as_str(), cand.board.as_str()],
+                )? {
+                    return Ok(false);
+                }
+                if cand.existing_run.is_none()
+                    && fresh.write_max_event_seq != fresh.read_max_event_seq
+                    && cx.exists(
+                        "SELECT 1 FROM events \
+                         WHERE task = ?1 AND seq > ?2 \
+                           AND type IN ('run_created', 'run_updated') \
+                           AND json_extract(payload, '$.kind') = 'merge'",
+                        params![tid.as_str(), fresh.read_max_event_seq],
+                    )?
+                {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        RunKind::Verdict => {
+            let sql = format!(
+                "SELECT 1 FROM tasks t \
+                 WHERE t.id = :id AND t.board = :board \
+                   AND {} AND t.cooled_at IS NULL",
+                proposal_sql("t")
+            );
+            for tid in &cand.tasks {
+                let exists = cx
+                    .db
+                    .prepare_cached(&sql)?
+                    .query_row(
+                        named_params! { ":id": tid.as_str(), ":board": cand.board.as_str() },
+                        |_| Ok(()),
+                    )
+                    .optional()?
+                    .is_some();
+                if !exists {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        RunKind::Triage => {
+            let sql = format!(
+                "SELECT 1 FROM tasks t \
+                 WHERE t.id = :id AND t.board = :board \
+                   AND {} \
+                   AND EXISTS (SELECT 1 FROM feedback ff WHERE ff.task = t.id)",
+                ready_sql("t")
+            );
+            for tid in &cand.tasks {
+                let exists = cx
+                    .db
+                    .prepare_cached(&sql)?
+                    .query_row(
+                        named_params! {
+                            ":id": tid.as_str(),
+                            ":board": cand.board.as_str(),
+                            ":now": now,
+                            ":cutoff": cutoff,
+                        },
+                        |_| Ok(()),
+                    )
+                    .optional()?
+                    .is_some();
+                if !exists {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        RunKind::Goal => {
+            if fresh.write_max_event_seq != fresh.read_max_event_seq {
+                if cx.exists(
+                    "SELECT 1 FROM tasks WHERE board = ?1 AND status IN ('doing', 'review')",
+                    [cand.board.as_str()],
+                )? {
+                    return Ok(false);
+                }
+                let rdy_sql = format!(
+                    "SELECT 1 FROM tasks t \
+                     WHERE t.board = :board AND {} AND t.auto = 1 \
+                       AND NOT EXISTS (SELECT 1 FROM feedback rf WHERE rf.task = t.id)",
+                    ready_sql("t")
+                );
+                let has_ready = cx
+                    .db
+                    .prepare_cached(&rdy_sql)?
+                    .query_row(
+                        named_params! {
+                            ":board": cand.board.as_str(),
+                            ":now": now,
+                            ":cutoff": cutoff,
+                        },
+                        |_| Ok(()),
+                    )
+                    .optional()?
+                    .is_some();
+                if has_ready {
+                    return Ok(false);
+                }
+                if cx.exists(
+                    "SELECT 1 FROM events \
+                     WHERE board = ?1 AND seq > ?2 \
+                       AND type IN ('run_created', 'run_updated') \
+                       AND json_extract(payload, '$.kind') = 'goal'",
+                    params![cand.board.as_str(), fresh.read_max_event_seq],
+                )? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        RunKind::Curate => {
+            if fresh.write_max_event_seq != fresh.read_max_event_seq
+                && cx.exists(
+                    "SELECT 1 FROM events \
+                     WHERE board = ?1 AND seq > ?2 \
+                       AND type IN ('run_created', 'run_updated') \
+                       AND json_extract(payload, '$.kind') = 'curate'",
+                    params![cand.board.as_str(), fresh.read_max_event_seq],
+                )?
+            {
+                return Ok(false);
+            }
+            Ok(true)
+        }
+        RunKind::Housekeeping => match &cand.housekeeping_action {
+            Some(HousekeepingAction::AnswerGoneAsker {
+                ask_id,
+                task_id,
+                asker,
+            }) => {
+                if !cx.exists(
+                    "SELECT 1 FROM asks WHERE id = ?1 AND status = 'answered' AND task = ?2",
+                    params![ask_id, task_id.as_str()],
+                )? {
+                    return Ok(false);
+                }
+                let is_dispatch_asker = asker
+                    .as_ref()
+                    .is_some_and(|a| a.source() == board_proto::AgentSource::Dispatch);
+                let task_ok = if is_dispatch_asker {
+                    cx.exists(
+                        "SELECT 1 FROM tasks WHERE id = ?1 AND status = 'blocked'",
+                        [task_id.as_str()],
+                    )?
+                } else {
+                    cx.exists(
+                        "SELECT 1 FROM tasks WHERE id = ?1 AND status IN ('doing', 'blocked', 'review')",
+                        [task_id.as_str()],
+                    )?
+                };
+                if !task_ok {
+                    return Ok(false);
+                }
+                if let Some(asker_id) = asker {
+                    if cx.exists(
+                        "SELECT 1 FROM sticky_wakes \
+                         WHERE agent_id = ?1 AND delivered_at IS NULL \
+                           AND (expires_at IS NULL OR expires_at > ?2)",
+                        params![asker_id.as_str(), now],
+                    )? {
+                        return Ok(false);
+                    }
+                    if !is_dispatch_asker && fresh.write_max_event_seq != fresh.read_max_event_seq {
+                        let marker = format!("ask #{ask_id}");
+                        if cx.exists(
+                            "SELECT 1 FROM notes n \
+                             JOIN asks a ON a.id = ?2 \
+                             WHERE n.task = ?1 AND n.kind = 'decision' \
+                               AND n.at >= COALESCE(a.answered_at, a.created_at) \
+                               AND instr(n.text, ?3) > 0",
+                            params![task_id.as_str(), ask_id, marker],
+                        )? {
+                            return Ok(false);
+                        }
+                    }
+                }
+                Ok(true)
+            }
+            Some(HousekeepingAction::ReleaseAwayOwner { task_id, owner, .. }) => {
+                if !cx.exists(
+                    "SELECT 1 FROM tasks WHERE id = ?1 AND status = 'doing' AND owner = ?2",
+                    params![task_id.as_str(), owner.as_str()],
+                )? {
+                    return Ok(false);
+                }
+                if fresh.write_max_event_seq != fresh.read_max_event_seq {
+                    let agent_info: Option<(String, Option<i64>)> = cx
+                        .db
+                        .prepare_cached("SELECT state, paused_until FROM agents WHERE id = ?1")?
+                        .query_row([owner.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
+                        .optional()?;
+                    let Some((state, paused_until)) = agent_info else {
+                        return Ok(false);
+                    };
+                    if state == "running"
+                        || (matches!(state.as_str(), "paused" | "ended")
+                            && paused_until.is_some_and(|p| p > now))
+                        || delegate_at_work(cx, owner)?
+                    {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            Some(HousekeepingAction::Unknown) | None => Ok(false),
+        },
+        RunKind::Command => {
+            let Some((ref run_id, RunState::Queued)) = cand.existing_run else {
+                return Ok(false);
+            };
+            cx.exists(
+                "SELECT 1 FROM runs WHERE id = ?1 AND state = 'queued'",
+                [run_id.as_str()],
+            )
+        }
+        RunKind::Interactive | RunKind::Unknown => Ok(false),
+    }
 }
 
 /// Loads live file leases held by active `doing` tasks (or untagged live leases held by an
@@ -1683,8 +2749,7 @@ fn enumerate_candidates(
     doing_tasks: &[Task],
     review_tasks: &[Task],
     blocked_by_in_progress: &HashSet<TaskId>,
-    review_count_by_board: &mut HashMap<BoardSlug, usize>,
-    deploy_backlog_by_board: &mut HashMap<BoardSlug, usize>,
+    read_review_tasks: &mut HashMap<TaskId, (BoardSlug, i64, bool)>,
 ) -> Result<Vec<Candidate>> {
     let mut out: Vec<Candidate> = Vec::new();
 
@@ -1778,6 +2843,7 @@ fn enumerate_candidates(
         let eff_prio = task.effective_priority.unwrap_or(task.priority);
         let ready_at = task.ready_at.unwrap_or(task.created_at);
         let blocker_fanout = blocker_fanout_map.get(&task.id).copied().unwrap_or(0);
+        let task_version = task.version;
         out.push(Candidate {
             key: format!("worker:{}", task.id),
             kind: RunKind::Worker,
@@ -1803,9 +2869,15 @@ fn enumerate_candidates(
             affinity: task.affinity,
             preferred_runner: task.preferred_runner,
             conflict_keys,
+            explicit_conflict_keys: task.conflict_keys,
             likely_paths,
             housekeeping_action: None,
             existing_run: None,
+            existing_run_updated_at: None,
+            task_version: Some(task_version),
+            read_board_parallel_tasks: Some(board.parallel_tasks),
+            is_after_merge: false,
+            verdict_fast_lane: false,
         });
     }
 
@@ -1851,9 +2923,10 @@ fn enumerate_candidates(
                 None
             };
             if let Some(ready_at_ms) = ready_at_ms {
-                *deploy_backlog_by_board
-                    .entry(task.board.clone())
-                    .or_insert(0) += 1;
+                read_review_tasks.insert(
+                    task.id.clone(),
+                    (task.board.clone(), task.updated_at.timestamp_millis(), true),
+                );
                 // Standard mechanical `deploy/upgrade.sh --yes` after-merge checks run
                 // deterministically inside `DeterministicRunner` at 0 LLM tokens, falling
                 // back to the LLM `AfterMerge` review judge if custom checks exist or if
@@ -1911,7 +2984,14 @@ fn enumerate_candidates(
                         });
                 }
             } else {
-                *review_count_by_board.entry(task.board.clone()).or_insert(0) += 1;
+                read_review_tasks.insert(
+                    task.id.clone(),
+                    (
+                        task.board.clone(),
+                        task.updated_at.timestamp_millis(),
+                        false,
+                    ),
+                );
                 boards_with_inflight_pre_merge.insert(task.board.clone());
                 pre_merge_entries.push(PreMergeEntry {
                     task,
@@ -1921,7 +3001,14 @@ fn enumerate_candidates(
                 });
             }
         } else {
-            *review_count_by_board.entry(task.board.clone()).or_insert(0) += 1;
+            read_review_tasks.insert(
+                task.id.clone(),
+                (
+                    task.board.clone(),
+                    task.updated_at.timestamp_millis(),
+                    false,
+                ),
+            );
             boards_with_inflight_pre_merge.insert(task.board.clone());
             // Pre-merge Review candidate (LLM, standard cost 2), gated on owner/PR readiness.
             if active_task_kinds.contains(&(task.id.clone(), RunKind::Review))
@@ -1955,9 +3042,15 @@ fn enumerate_candidates(
                 affinity: task.affinity.clone(),
                 preferred_runner: single_shot_judge_preferred_runner(task.preferred_runner.clone()),
                 conflict_keys: task.conflict_keys.clone(),
+                explicit_conflict_keys: Vec::new(),
                 likely_paths: Vec::new(),
                 housekeeping_action: None,
                 existing_run: None,
+                existing_run_updated_at: None,
+                task_version: None,
+                read_board_parallel_tasks: None,
+                is_after_merge: false,
+                verdict_fast_lane: false,
             });
         }
     }
@@ -2025,25 +3118,29 @@ fn enumerate_candidates(
                 .copied()
                 .unwrap_or(0)
                 > 1;
-        let existing_waiting = if let Some(waiting_merge) = waiting_merge_runs.get(&task.id) {
-            if is_waiting_merge_in_cooldown(
-                cx,
-                &task.id,
-                &pass_note,
-                waiting_merge,
-                has_queued_siblings,
-            )? {
-                continue;
-            }
-            Some((waiting_merge.id.clone(), RunState::WaitingExternal))
-        } else {
-            if let Some(latest_merge) = latest_merge_runs.get(&task.id)
-                && is_merge_in_cooldown(cx, &task.id, &pass_note, latest_merge)?
-            {
-                continue;
-            }
-            None
-        };
+        let (existing_waiting, existing_updated_at) =
+            if let Some(waiting_merge) = waiting_merge_runs.get(&task.id) {
+                if is_waiting_merge_in_cooldown(
+                    cx,
+                    &task.id,
+                    &pass_note,
+                    waiting_merge,
+                    has_queued_siblings,
+                )? {
+                    continue;
+                }
+                (
+                    Some((waiting_merge.id.clone(), RunState::WaitingExternal)),
+                    Some(waiting_merge.updated_at.timestamp_millis()),
+                )
+            } else {
+                if let Some(latest_merge) = latest_merge_runs.get(&task.id)
+                    && is_merge_in_cooldown(cx, &task.id, &pass_note, latest_merge)?
+                {
+                    continue;
+                }
+                (None, None)
+            };
         let derived = repo.as_ref().map(|r| ConflictKeySpec {
             key: format!("repo:{r}:merge"),
             max: 1,
@@ -2074,9 +3171,15 @@ fn enumerate_candidates(
             affinity: task.affinity.clone(),
             preferred_runner: Some("deterministic".to_owned()),
             conflict_keys,
+            explicit_conflict_keys: Vec::new(),
             likely_paths: Vec::new(),
             housekeeping_action: None,
             existing_run: existing_waiting,
+            existing_run_updated_at: existing_updated_at,
+            task_version: None,
+            read_board_parallel_tasks: None,
+            is_after_merge: false,
+            verdict_fast_lane: false,
         });
     }
 
@@ -2164,10 +3267,12 @@ fn enumerate_candidates(
                 first.task.id
             )
         };
-        let existing_waiting = entries
+        let existing_waiting_run = entries
             .iter()
-            .find_map(|e| waiting_merge_runs.get(&e.task.id))
-            .map(|r| (r.id.clone(), RunState::WaitingExternal));
+            .find_map(|e| waiting_merge_runs.get(&e.task.id).copied());
+        let existing_waiting =
+            existing_waiting_run.map(|r| (r.id.clone(), RunState::WaitingExternal));
+        let existing_updated_at = existing_waiting_run.map(|r| r.updated_at.timestamp_millis());
         out.push(Candidate {
             key: format!("merge:{}", first.task.id),
             kind: RunKind::Merge,
@@ -2197,9 +3302,15 @@ fn enumerate_candidates(
             affinity: first.task.affinity.clone(),
             preferred_runner: Some("deterministic".to_owned()),
             conflict_keys,
+            explicit_conflict_keys: Vec::new(),
             likely_paths: Vec::new(),
             housekeeping_action: None,
             existing_run: existing_waiting,
+            existing_run_updated_at: existing_updated_at,
+            task_version: None,
+            read_board_parallel_tasks: None,
+            is_after_merge: true,
+            verdict_fast_lane: false,
         });
     }
 
@@ -2294,9 +3405,15 @@ fn enumerate_candidates(
                 first.task.preferred_runner.clone(),
             ),
             conflict_keys,
+            explicit_conflict_keys: Vec::new(),
             likely_paths: Vec::new(),
             housekeeping_action: None,
             existing_run: None,
+            existing_run_updated_at: None,
+            task_version: None,
+            read_board_parallel_tasks: None,
+            is_after_merge: true,
+            verdict_fast_lane: false,
         });
     }
 
@@ -2421,6 +3538,12 @@ fn enumerate_candidates(
             } else {
                 lock_key.clone()
             };
+            let verdict_fast_lane = batch.iter().all(|p| {
+                p.expedited
+                    || p.effective_priority.unwrap_or(p.priority) == Priority::P1
+                    || p.origin == Some(TaskOrigin::User)
+                    || p.report_count >= VERDICT_FAST_LANE_REPORTS
+            });
             out.push(Candidate {
                 key,
                 kind: RunKind::Verdict,
@@ -2451,9 +3574,15 @@ fn enumerate_candidates(
                     key: lock_key.clone(),
                     max: 1,
                 }],
+                explicit_conflict_keys: Vec::new(),
                 likely_paths: Vec::new(),
                 housekeeping_action: None,
                 existing_run: None,
+                existing_run_updated_at: None,
+                task_version: None,
+                read_board_parallel_tasks: None,
+                is_after_merge: false,
+                verdict_fast_lane,
             });
         }
     }
@@ -2529,9 +3658,15 @@ fn enumerate_candidates(
                     key: lock_key,
                     max: 1,
                 }],
+                explicit_conflict_keys: Vec::new(),
                 likely_paths: Vec::new(),
                 housekeeping_action: None,
                 existing_run: None,
+                existing_run_updated_at: None,
+                task_version: None,
+                read_board_parallel_tasks: None,
+                is_after_merge: false,
+                verdict_fast_lane: false,
             });
         }
 
@@ -2597,9 +3732,15 @@ fn enumerate_candidates(
                     first.preferred_runner.clone(),
                 ),
                 conflict_keys,
+                explicit_conflict_keys: Vec::new(),
                 likely_paths: Vec::new(),
                 housekeeping_action: None,
                 existing_run: None,
+                existing_run_updated_at: None,
+                task_version: None,
+                read_board_parallel_tasks: None,
+                is_after_merge: false,
+                verdict_fast_lane: false,
             });
         }
     }
@@ -2681,9 +3822,15 @@ fn enumerate_candidates(
                 key: lock_key,
                 max: 1,
             }],
+            explicit_conflict_keys: Vec::new(),
             likely_paths: Vec::new(),
             housekeeping_action: None,
             existing_run: None,
+            existing_run_updated_at: None,
+            task_version: None,
+            read_board_parallel_tasks: None,
+            is_after_merge: false,
+            verdict_fast_lane: false,
         });
     }
 
@@ -2770,9 +3917,15 @@ fn enumerate_candidates(
                 key: lock_key,
                 max: 1,
             }],
+            explicit_conflict_keys: Vec::new(),
             likely_paths: Vec::new(),
             housekeeping_action: None,
             existing_run: None,
+            existing_run_updated_at: None,
+            task_version: None,
+            read_board_parallel_tasks: None,
+            is_after_merge: false,
+            verdict_fast_lane: false,
         });
     }
 
@@ -2868,9 +4021,15 @@ fn enumerate_candidates(
             affinity,
             preferred_runner: Some(run.runner.clone()),
             conflict_keys,
+            explicit_conflict_keys: Vec::new(),
             likely_paths: Vec::new(),
             housekeeping_action: None,
             existing_run: Some((run.id.clone(), RunState::Queued)),
+            existing_run_updated_at: Some(run.updated_at.timestamp_millis()),
+            task_version: None,
+            read_board_parallel_tasks: None,
+            is_after_merge: false,
+            verdict_fast_lane: false,
         });
     }
 
@@ -3004,6 +4163,7 @@ fn enumerate_housekeeping(
                 key: lock_key,
                 max: 1,
             }],
+            explicit_conflict_keys: Vec::new(),
             likely_paths: Vec::new(),
             housekeeping_action: Some(HousekeepingAction::AnswerGoneAsker {
                 ask_id,
@@ -3011,6 +4171,11 @@ fn enumerate_housekeeping(
                 asker: Some(asker),
             }),
             existing_run: None,
+            existing_run_updated_at: None,
+            task_version: None,
+            read_board_parallel_tasks: None,
+            is_after_merge: false,
+            verdict_fast_lane: false,
         });
     }
 
@@ -3141,6 +4306,7 @@ fn enumerate_housekeeping(
                 key: lock_key,
                 max: 1,
             }],
+            explicit_conflict_keys: Vec::new(),
             likely_paths: Vec::new(),
             housekeeping_action: Some(HousekeepingAction::ReleaseAwayOwner {
                 task_id: task.id.clone(),
@@ -3148,6 +4314,11 @@ fn enumerate_housekeeping(
                 away_since,
             }),
             existing_run: None,
+            existing_run_updated_at: None,
+            task_version: None,
+            read_board_parallel_tasks: None,
+            is_after_merge: false,
+            verdict_fast_lane: false,
         });
     }
 

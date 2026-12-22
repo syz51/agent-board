@@ -1658,7 +1658,10 @@ async fn dispatch_claim(
     let actor = run_actor(&caller);
     Ok(Json(
         state
-            .write(move |cx| dispatch::claim(cx, &actor, req))
+            .read_then_write(
+                move |cx| dispatch::prepare_claim(cx, req),
+                move |cx, prepared| dispatch::commit_claim(cx, &actor, prepared),
+            )
             .await?,
     ))
 }

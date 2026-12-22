@@ -411,6 +411,8 @@ fn complete_tasks(cx: &Ctx<'_>, mut tasks: Vec<Task>) -> Result<Vec<Task>> {
         })?
         .collect::<rusqlite::Result<_>>()?;
 
+    let mut feedback_by_task = crate::ops::feedback::load_batch(cx, &with_feedback)?;
+
     for task in &mut tasks {
         task.child_count = child_counts.get(task.id.as_str()).copied().unwrap_or(0);
         task.report_count = report_counts.get(task.id.as_str()).copied().unwrap_or(0);
@@ -452,9 +454,7 @@ fn complete_tasks(cx: &Ctx<'_>, mut tasks: Vec<Task>) -> Result<Vec<Task>> {
             && !owner_live
             && !waiting
             && !task.proposal;
-        if with_feedback.contains(task.id.as_str()) {
-            task.feedback = crate::ops::feedback::load(cx, &task.id)?;
-        }
+        task.feedback = feedback_by_task.remove(task.id.as_str());
     }
     Ok(tasks)
 }
@@ -754,6 +754,18 @@ pub(crate) fn all_ready_counts_sql() -> String {
 /// Every board's open asks.
 pub(crate) const ALL_OPEN_ASKS: &str =
     "SELECT board, COUNT(*) FROM asks WHERE status = 'open' GROUP BY board";
+
+/// Every active board without its task or ask counts (see [`get_board_uncounted`]).
+pub(crate) fn list_active_boards_uncounted(cx: &Ctx<'_>) -> Result<Vec<Board>> {
+    let now_ms = cx.now_ms();
+    Ok(cx
+        .db
+        .prepare_cached(&format!(
+            "SELECT {BOARD_COLUMNS} FROM boards WHERE status = 'active' ORDER BY slug"
+        ))?
+        .query_map([], |r| board_row(r, now_ms))?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
 
 /// Every board with its counts, as [`get_board`] gives each, in four statements however
 /// many boards there are.

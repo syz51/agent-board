@@ -1262,6 +1262,39 @@ fn reopen_declined(cx: &mut Ctx<'_>, item: &TaskId, reporter: &AgentId, actor: &
     Ok(())
 }
 
+fn feedback_from_row(r: &rusqlite::Row<'_>, col: usize) -> rusqlite::Result<Feedback> {
+    let resolution = match r.get::<_, Option<String>>(col + 7)? {
+        Some(kind) => Some(FeedbackResolution {
+            kind: parse_enum(&kind)?,
+            task: r
+                .get::<_, Option<String>>(col + 8)?
+                .map(|t| parse_id(&t))
+                .transpose()?,
+            reason: r.get(col + 9)?,
+            at: ts(r.get(col + 10)?),
+            by: r.get(col + 11)?,
+        }),
+        None => None,
+    };
+    Ok(Feedback {
+        about: r.get(col)?,
+        activity: r
+            .get::<_, Option<String>>(col + 1)?
+            .map(|a| parse_enum(&a))
+            .transpose()?,
+        source: parse_enum(&r.get::<_, String>(col + 2)?)?,
+        signature: r.get(col + 3)?,
+        reports: r.get(col + 4)?,
+        reporters: parse_json(&r.get::<_, String>(col + 5)?)?,
+        last_reported_at: ts(r.get(col + 6)?),
+        resolution,
+        recurs: r
+            .get::<_, Option<String>>(col + 12)?
+            .map(|t| parse_id(&t))
+            .transpose()?,
+    })
+}
+
 /// The feedback part of task `id`, if it is a feedback item. Its `reports`, `reporters`
 /// and `last_reported_at` include those of the items resolved as its duplicates, and
 /// theirs: counted when read, never copied, so each report keeps one row (the stats count
@@ -1271,39 +1304,7 @@ pub(crate) fn load(cx: &Ctx<'_>, id: &TaskId) -> Result<Option<Feedback>> {
         .db
         .prepare_cached(CLUSTER)?
         .query_map(params![id.as_str(), DUPLICATE_DEPTH_MAX as i64], |r| {
-            let resolution = match r.get::<_, Option<String>>(8)? {
-                Some(kind) => Some(FeedbackResolution {
-                    kind: parse_enum(&kind)?,
-                    task: r
-                        .get::<_, Option<String>>(9)?
-                        .map(|t| parse_id(&t))
-                        .transpose()?,
-                    reason: r.get(10)?,
-                    at: ts(r.get(11)?),
-                    by: r.get(12)?,
-                }),
-                None => None,
-            };
-            Ok((
-                r.get::<_, String>(0)?,
-                Feedback {
-                    about: r.get(1)?,
-                    activity: r
-                        .get::<_, Option<String>>(2)?
-                        .map(|a| parse_enum(&a))
-                        .transpose()?,
-                    source: parse_enum(&r.get::<_, String>(3)?)?,
-                    signature: r.get(4)?,
-                    reports: r.get(5)?,
-                    reporters: parse_json(&r.get::<_, String>(6)?)?,
-                    last_reported_at: ts(r.get(7)?),
-                    resolution,
-                    recurs: r
-                        .get::<_, Option<String>>(13)?
-                        .map(|t| parse_id(&t))
-                        .transpose()?,
-                },
-            ))
+            Ok((r.get::<_, String>(0)?, feedback_from_row(r, 1)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let merged = rows.len() > 1;
@@ -1348,6 +1349,121 @@ pub(crate) fn load(cx: &Ctx<'_>, id: &TaskId) -> Result<Option<Feedback>> {
     Ok(Some(feedback))
 }
 
+/// Loads the [`Feedback`] part of every task in `ids` in at most two statements (one
+/// recursive CTE for all duplicate clusters and, when any cluster merges duplicates, one
+/// batched query over `feedback_reports`), producing the exact same result per task as
+/// [`load`].
+pub(crate) fn load_batch(
+    cx: &Ctx<'_>,
+    ids: &std::collections::HashSet<String>,
+) -> Result<std::collections::HashMap<String, Feedback>> {
+    use std::collections::{HashMap, HashSet};
+
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let json = crate::store::json_ids(ids.iter().map(String::as_str));
+
+    struct ClusterAcc {
+        own: Option<Feedback>,
+        members: Vec<String>,
+        reports: u32,
+        listed: Vec<AgentId>,
+        last_reported_at: Option<Timestamp>,
+    }
+
+    let mut clusters: HashMap<String, ClusterAcc> = HashMap::with_capacity(ids.len());
+    {
+        let mut stmt = cx.db.prepare_cached(BATCH_CLUSTER)?;
+        let mut rows = stmt.query(params![&json, DUPLICATE_DEPTH_MAX as i64])?;
+        while let Some(r) = rows.next()? {
+            let root: String = r.get(0)?;
+            let task: String = r.get(1)?;
+            let mut feedback = feedback_from_row(r, 2)?;
+            let acc = clusters.entry(root.clone()).or_insert_with(|| ClusterAcc {
+                own: None,
+                members: Vec::new(),
+                reports: 0,
+                listed: Vec::new(),
+                last_reported_at: None,
+            });
+            acc.reports = acc.reports.saturating_add(feedback.reports);
+            acc.listed.extend(std::mem::take(&mut feedback.reporters));
+            acc.last_reported_at = acc.last_reported_at.max(Some(feedback.last_reported_at));
+            if task == root {
+                acc.own = Some(feedback);
+            }
+            acc.members.push(task);
+        }
+    }
+
+    let mut merged_members: HashSet<&str> = HashSet::new();
+    for acc in clusters.values() {
+        if acc.own.is_some() && acc.members.len() > 1 {
+            for m in &acc.members {
+                merged_members.insert(m.as_str());
+            }
+        }
+    }
+
+    let mut report_agents_by_task: HashMap<String, Vec<(AgentId, i64)>> = HashMap::new();
+    if !merged_members.is_empty() {
+        let member_json = crate::store::json_ids(merged_members.into_iter());
+        let mut stmt = cx.db.prepare_cached(BATCH_FEEDBACK_REPORT_AGENTS)?;
+        let mut rows = stmt.query([&member_json])?;
+        while let Some(r) = rows.next()? {
+            let task: String = r.get(0)?;
+            let agent: AgentId = parse_id(&r.get::<_, String>(1)?)?;
+            let max_id: i64 = r.get(2)?;
+            report_agents_by_task
+                .entry(task)
+                .or_default()
+                .push((agent, max_id));
+        }
+    }
+
+    let mut out: HashMap<String, Feedback> = HashMap::with_capacity(clusters.len());
+    for (root, acc) in clusters {
+        let Some(mut feedback) = acc.own else {
+            continue;
+        };
+        let last_reported_at = acc.last_reported_at.unwrap_or(feedback.last_reported_at);
+        if acc.members.len() <= 1 {
+            feedback.reporters = acc.listed;
+            out.insert(root, feedback);
+            continue;
+        }
+        let mut max_id_by_agent: HashMap<AgentId, i64> = HashMap::new();
+        for member in &acc.members {
+            if let Some(entries) = report_agents_by_task.get(member) {
+                for (agent, max_id) in entries {
+                    max_id_by_agent
+                        .entry(agent.clone())
+                        .and_modify(|cur| *cur = (*cur).max(*max_id))
+                        .or_insert(*max_id);
+                }
+            }
+        }
+        let mut by_row: Vec<(AgentId, i64)> = max_id_by_agent.into_iter().collect();
+        by_row.sort_by_key(|(_, max_id)| *max_id);
+        let by_row: Vec<AgentId> = by_row.into_iter().map(|(a, _)| a).collect();
+        let listed_only: Vec<AgentId> = acc
+            .listed
+            .into_iter()
+            .filter(|a| !by_row.contains(a))
+            .collect();
+        let mut reporters = Vec::new();
+        for agent in listed_only.into_iter().chain(by_row) {
+            push_reporter(&mut reporters, agent);
+        }
+        feedback.reports = acc.reports;
+        feedback.reporters = reporters;
+        feedback.last_reported_at = last_reported_at;
+        out.insert(root, feedback);
+    }
+    Ok(out)
+}
+
 /// Adds `agent` as the newest of `reporters`, keeping the latest [`REPORTERS_MAX`].
 fn push_reporter(reporters: &mut Vec<AgentId>, agent: AgentId) {
     reporters.retain(|a| a != &agent);
@@ -1373,6 +1489,33 @@ pub(crate) const CLUSTER: &str = concat!(
      resolution, resolution_task, resolution_reason, resolved_at, resolved_by, recurs \
      FROM feedback WHERE task IN (SELECT task FROM cluster) ORDER BY last_reported_at, rowid"
 );
+
+/// The items of the duplicate clusters for every feedback task id in JSON array `?1`
+/// (up to `?2` duplicate links deep), ordered per root by oldest last report first.
+pub(crate) const BATCH_CLUSTER: &str = "\
+    WITH RECURSIVE cluster (root, task, depth) AS ( \
+        SELECT j.value, j.value, 0 FROM json_each(?1) j \
+        UNION \
+        SELECT c.root, f.task, c.depth + 1 \
+        FROM cluster c \
+        JOIN feedback f ON f.resolution_task = c.task AND f.resolution = 'duplicate' \
+        WHERE c.depth < ?2 \
+    ) \
+    SELECT c.root, f.task, f.about, f.activity, f.source, f.signature, f.reports, f.reporters, \
+           f.last_reported_at, f.resolution, f.resolution_task, f.resolution_reason, \
+           f.resolved_at, f.resolved_by, f.recurs \
+    FROM (SELECT DISTINCT root, task FROM cluster) c \
+    JOIN feedback f ON f.task = c.task \
+    ORDER BY c.root, f.last_reported_at, f.rowid";
+
+/// Each reporter's newest `feedback_reports.id` per feedback task in JSON array `?1`,
+/// along `feedback_reports_task`. Used by [`load_batch`] to merge reporter order across
+/// duplicate clusters without running a second recursive CTE per root.
+pub(crate) const BATCH_FEEDBACK_REPORT_AGENTS: &str = "\
+    SELECT task, agent, MAX(id) \
+    FROM feedback_reports \
+    WHERE task IN (SELECT value FROM json_each(?1)) \
+    GROUP BY task, agent";
 
 /// The agents that reported the cluster, by their newest report, oldest first.
 pub(crate) const CLUSTER_REPORTERS: &str = concat!(
