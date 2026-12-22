@@ -1358,8 +1358,19 @@ use, autopilot off). Items get `auto` from that board's autopilot.
   line, at most 280 characters) is required for forwarded, declined and fixed. Any other
   `kind` is 400 `invalid`. The item moves to
   `done` with artifact evidence naming the resolution (`feedback routed to factory-12`), and
-  its `task_done` event carries `resolution`. 400 `invalid_transition` when the item is
-  already done or dropped (reopen it first; reopening clears the resolution); 400 `invalid`
+  its `task_done` event carries `resolution`. A `done` item whose existing resolution is
+  `routed`, `duplicate` or `declined` may be re-resolved in one call without reopening it
+  (so it never passes through `open` and no triage can start on it) by its resolver, a
+  coordinator or live judge of the feedback board or of the currently routed task's board
+  (for example, a verdict judge merging a proposal and re-routing its feedback item onto the
+  merge target), or the user: the item stays `done` (`done_at` unchanged; `owner` updated
+  when an agent re-resolves it), a new artifact evidence row naming the new and previous
+  resolutions is appended, and a `task_updated` event records `fields` (`["feedback"]`, plus
+  `"resolution_reason"` when `reason` is set), `re_resolved: true`, `previous_resolution`,
+  `resolution` and `evidence` (with `previous_owner` when the owner changes). Other callers
+  get 403 `forbidden` naming the existing resolution. 400 `invalid_transition` (naming the
+  existing resolution when present) when the item is `dropped`, or `done` with `forwarded`,
+  `fixed` or no resolution (reopen it first; reopening clears the resolution); 400 `invalid`
   when the task is not a feedback item or `task` does not exist. A plain task on the
   feedback board (added with `task_add`, or filed before feedback items existed) is resolved
   as an item about `other`, reported once by its creator, with the signature of its title.

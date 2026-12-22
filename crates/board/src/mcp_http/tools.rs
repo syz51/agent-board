@@ -845,7 +845,7 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "feedback_resolve",
         title: "Resolve Feedback",
-        description: "Resolve a board-feedback item as duplicate, routed (with target task id), forwarded, fixed, or declined.",
+        description: "Resolve a board-feedback item (or re-resolve a done routed, duplicate, or declined item in one call) as duplicate, routed (with target task id), forwarded, fixed, or declined.",
         safety: ToolSafety::Write,
         params: || {
             vec![

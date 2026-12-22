@@ -800,7 +800,7 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "feedback_resolve",
         description: ToolDescription::Static(
-            "Resolve a feedback item you own or nobody owns: routed to the task doing the work, duplicate of an earlier item that still takes reports (never a closed one), forwarded elsewhere, declined, or fixed by you directly, with a reason for the last three. It moves to done.",
+            "Resolve a feedback item (yours or unowned): routed to a task, duplicate of a live item, forwarded, declined, or fixed by you (reason for last three). Moves to done; its resolver, a coordinator/judge, or the user can re-resolve a done routed/duplicate/declined item in one call.",
         ),
         params: || {
             vec![
@@ -1711,6 +1711,16 @@ mod tests {
                 .as_deref()
                 .unwrap()
                 .contains("only when every acceptance check passes.")
+        );
+        let resolve = tools.iter().find(|t| t.name == "feedback_resolve").unwrap();
+        assert!(
+            resolve
+                .description
+                .as_deref()
+                .unwrap()
+                .contains("re-resolve a done"),
+            "{:?}",
+            resolve.description
         );
     }
 
