@@ -4023,6 +4023,65 @@ fn done_take(
     Ok(Some((owner.clone(), None)))
 }
 
+/// Checks that an unowned `task` can be claimed by `agent` as part of `done`: the same
+/// guards as [`claim`] / [`resume`], minus the `doing` limit since `done` leaves `doing`
+/// at once. Closed tasks and unclaimable states are refused with `400 invalid_transition`.
+fn check_claimable_for_done(cx: &Ctx<'_>, task: &Task, agent: &AgentId) -> Result<()> {
+    let id = &task.id;
+    if task.status.is_closed() {
+        return Err(bad_transition(
+            format!(
+                "{id} is {}; only doing, review or blocked tasks can be done",
+                status_str(task.status)
+            ),
+            format!(
+                "it is closed already; reopen it (task_update {id} status=open) if it needs more \
+                 work"
+            ),
+        ));
+    }
+    if !matches!(
+        task.status,
+        TaskStatus::Open | TaskStatus::Review | TaskStatus::Blocked
+    ) {
+        return Err(bad_transition(
+            format!(
+                "{id} is {}; only open, review or blocked unowned tasks can be claimed and done",
+                status_str(task.status)
+            ),
+            format!("re-read {id} (task_show {id})"),
+        ));
+    }
+    if matches!(task.status, TaskStatus::Review | TaskStatus::Blocked) {
+        if let Some(reason) = &task.blocked_reason {
+            return Err(bad_transition(
+                format!("{id} is blocked for \"{reason}\", so claiming does not resume it"),
+                format!(
+                    "once \"{reason}\" no longer holds, clear the reason with task_update {id} \
+                     status=open, then mark it done (task_done {id})"
+                ),
+            ));
+        }
+        if let Some(ask) = open_ask(cx, id)? {
+            return Err(bad_transition(
+                format!("{id} waits on ask #{ask}, so it cannot be done yet"),
+                format!(
+                    "wait for the user's answer to ask #{ask}, or {}; then mark it done",
+                    withdraw_hint(ask)
+                ),
+            ));
+        }
+    }
+    if board_proto::is_unaccepted_proposal(task.auto, &task.body, task.feedback.is_some()) {
+        return Err(unaccepted_proposal(id));
+    }
+    if task.status != TaskStatus::Blocked {
+        check_blockers_done(cx, task, agent)?;
+    }
+    check_not_before(cx, task)?;
+    Ok(())
+}
+
 pub(crate) fn done(cx: &mut Ctx<'_>, id: &TaskId, req: DoneTask) -> Result<Task> {
     touch_agent(cx, &req.agent)?;
     let task = get_task(cx, id)?;
@@ -4034,13 +4093,21 @@ pub(crate) fn done(cx: &mut Ctx<'_>, id: &TaskId, req: DoneTask) -> Result<Task>
     } else {
         None
     };
-    if taken_from.is_none() {
+    let claimed = if taken_from.is_none() && task.owner.is_none() {
+        check_claimable_for_done(cx, &task, &req.agent)?;
+        true
+    } else {
+        false
+    };
+    if taken_from.is_none() && !claimed {
         require_owner(cx, &task, &req.agent, "complete")?;
-    } else if !req.evidence.iter().any(|e| match e.kind {
-        EvidenceKind::Pr => true,
-        EvidenceKind::Check => e.exit_code == Some(0),
-        _ => false,
-    }) {
+    } else if taken_from.is_some()
+        && !req.evidence.iter().any(|e| match e.kind {
+            EvidenceKind::Pr => true,
+            EvidenceKind::Check => e.exit_code == Some(0),
+            _ => false,
+        })
+    {
         // The closer did not do the work, so it shows that the work landed.
         return Err(Error::api(
             ErrorCode::EvidenceRequired,
@@ -4050,10 +4117,12 @@ pub(crate) fn done(cx: &mut Ctx<'_>, id: &TaskId, req: DoneTask) -> Result<Task>
     }
     // The owner closes its blocked task directly: the wait often ends off the board, and
     // resuming it first would hit the doing limit. Done clears `blocked_reason`.
-    if !matches!(
-        task.status,
-        TaskStatus::Doing | TaskStatus::Review | TaskStatus::Blocked
-    ) {
+    if !claimed
+        && !matches!(
+            task.status,
+            TaskStatus::Doing | TaskStatus::Review | TaskStatus::Blocked
+        )
+    {
         return Err(bad_transition(
             format!(
                 "{id} is {}; only doing, review or blocked tasks can be done",
@@ -4133,21 +4202,33 @@ pub(crate) fn done(cx: &mut Ctx<'_>, id: &TaskId, req: DoneTask) -> Result<Task>
             Some(id),
             payload,
         )?;
+    } else if claimed {
+        join_board(cx, &task.board, &req.agent)?;
+        cx.emit(
+            Some(&task.board),
+            req.agent.as_str(),
+            EventType::TaskClaimed,
+            Some(id),
+            serde_json::json!({ "previous_owner": null }),
+        )?;
     }
-    let new_owner = if taken_from.is_some() {
+    let new_owner = if taken_from.is_some() || claimed {
         Some(&req.agent)
     } else {
         task.owner.as_ref()
     };
+    let claim_doing_since = claimed.then_some(now);
     cx.db.execute(
         "UPDATE tasks SET status = 'done', done_at = ?2, blocked_reason = NULL, summary = ?3, \
          rank = NULL, cooled_at = NULL, ready_at = NULL, expedited = 0, owner = ?4, \
+         doing_since = COALESCE(doing_since, ?5), \
          version = version + 1, updated_at = ?2 WHERE id = ?1",
         params![
             id.as_str(),
             now,
             req.summary,
-            new_owner.map(AgentId::as_str)
+            new_owner.map(AgentId::as_str),
+            claim_doing_since,
         ],
     )?;
     // Refresh `ready_at` on open non-cooled dependents whose last blocker just completed.
