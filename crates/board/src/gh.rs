@@ -4,7 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use futures_util::future::BoxFuture;
@@ -146,6 +147,9 @@ const VIEW_FIELDS: &str = "url,state,isDraft,baseRefName,headRefName,headRefOid,
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// How long a repository's allowed merge method (`gh repo view`) stays cached per process.
+const REPO_VIEW_CACHE_TTL: Duration = Duration::from_secs(3600);
+
 /// GitHub records each Actions job it never started for billing as a failed check run with no
 /// steps and one failure-level annotation, on path `.github`, whose message starts with this
 /// text. GitHub may add notice-level annotations on `.github`, such as a runner label's
@@ -185,9 +189,18 @@ query($owner: String!, $name: String!, $oid: GitObjectID!) { \
 #[derive(Debug, Clone)]
 pub struct GhCli {
     pub bin: PathBuf,
+    merge_flag_cache: Arc<Mutex<BTreeMap<String, (&'static str, Instant)>>>,
 }
 
 impl GhCli {
+    /// Creates a `GhCli` wrapping `bin` with an empty repository merge-method cache.
+    pub fn new(bin: PathBuf) -> Self {
+        Self {
+            bin,
+            merge_flag_cache: Arc::new(Mutex::new(BTreeMap::new())),
+        }
+    }
+
     /// `gh` from `PATH`, else from where Homebrew or a package puts it: a daemon started by
     /// the system has a short `PATH`.
     pub fn locate() -> Self {
@@ -200,7 +213,7 @@ impl GhCli {
             .map(|dir| dir.join("gh"))
             .find(|bin| bin.is_file())
             .unwrap_or_else(|| PathBuf::from("gh"));
-        Self { bin }
+        Self::new(bin)
     }
 
     /// Runs `gh <args>` in `project` and returns (exit success, stdout, stderr).
@@ -227,9 +240,20 @@ impl GhCli {
         ))
     }
 
-    /// The flag of the first merge method the pull request's repository allows.
+    /// The flag of the first merge method the pull request's repository allows (cached per repo).
     async fn merge_flag(&self, project: &Path, pr: &str) -> Result<&'static str> {
         let repo = repo_of(pr).with_context(|| format!("{pr} is no pull request URL"))?;
+        {
+            let guard = self
+                .merge_flag_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(&(flag, cached_at)) = guard.get(&repo)
+                && cached_at.elapsed() < REPO_VIEW_CACHE_TTL
+            {
+                return Ok(flag);
+            }
+        }
         let args = [
             "repo",
             "view",
@@ -242,7 +266,12 @@ impl GhCli {
             bail!("gh repo view failed: {}", stderr.trim());
         }
         let value: Value = serde_json::from_str(&stdout).context("gh repo view --json")?;
-        Ok(merge_flag(&value))
+        let flag = merge_flag(&value);
+        self.merge_flag_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(repo, (flag, Instant::now()));
+        Ok(flag)
     }
 
     /// The check-run ids of failed Actions jobs on `head_oid` that GitHub never started for
@@ -1881,7 +1910,7 @@ mod tests {
         std::fs::write(&fake_gh, script).unwrap();
         std::fs::set_permissions(&fake_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let cli = GhCli { bin: fake_gh };
+        let cli = GhCli::new(fake_gh);
 
         // Case 1: passing checks -> exactly 1 gh call (no GraphQL call).
         std::fs::write(
@@ -2079,7 +2108,7 @@ mod tests {
         std::fs::write(&fake_gh, script).unwrap();
         std::fs::set_permissions(&fake_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let cli = GhCli { bin: fake_gh };
+        let cli = GhCli::new(fake_gh);
         let url = "https://github.com/o/r/pull/7";
         cli.ready(dir.path(), url).await.unwrap();
         assert_eq!(
@@ -2092,6 +2121,50 @@ mod tests {
         assert!(
             err.to_string().contains("gh pr ready failed"),
             "unexpected error: {err:#}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn merge_caches_repo_view_flag_across_merges_in_same_repo() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_gh = dir.path().join("gh");
+        let log = dir.path().join("gh.log");
+        let script = format!(
+            "#!/bin/sh\necho \"$*\" >> \"{}\"\nif [ \"$1\" = \"repo\" ]; then\n  echo '{{\"mergeCommitAllowed\":false,\"squashMergeAllowed\":true,\"rebaseMergeAllowed\":false}}'\nfi\n",
+            log.display(),
+        );
+        std::fs::write(&fake_gh, script).unwrap();
+        std::fs::set_permissions(&fake_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cli = GhCli::new(fake_gh);
+        cli.merge(dir.path(), "https://github.com/o/r/pull/1", "aaa111")
+            .await
+            .unwrap();
+        cli.merge(dir.path(), "https://github.com/o/r/pull/2", "bbb222")
+            .await
+            .unwrap();
+
+        let calls: Vec<String> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let repo_views = calls
+            .iter()
+            .filter(|line| line.starts_with("repo view "))
+            .count();
+        assert_eq!(
+            repo_views, 1,
+            "expected cached gh repo view, calls: {calls:?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|l| l.contains("pr merge https://github.com/o/r/pull/2 --squash")),
+            "calls: {calls:?}"
         );
     }
 

@@ -204,4 +204,45 @@ describe("EventStream", () => {
     t.stream.stop();
     expect(t.clock.pending.size).toBe(0);
   });
+
+  test("stale initialSeq completion after offline or restart never opens a leaked source", async () => {
+    const resolvers: Array<{ resolve: (n: number) => void; reject: (e: Error) => void }> = [];
+    const t = setup({
+      initialSeq: () =>
+        new Promise<number>((resolve, reject) => {
+          resolvers.push({ resolve, reject });
+        }),
+    });
+
+    // Going offline while initialSeq is in flight invalidates that connect epoch.
+    t.stream.start();
+    expect(resolvers.length).toBe(1);
+    t.setOnline(false);
+    t.stream.offline();
+    resolvers[0]!.resolve(10);
+    await flush();
+    expect(t.sources.length).toBe(0);
+    expect(t.stream.seq).toBeNull();
+    expect(t.states.at(-1)).toEqual({ kind: "offline" });
+
+    // Coming back online then stopping + restarting supersedes the in-flight connect attempt.
+    t.setOnline(true);
+    t.stream.online();
+    expect(resolvers.length).toBe(2);
+    t.stream.stop();
+    t.stream.start();
+    expect(resolvers.length).toBe(3);
+
+    // Rejecting the superseded second attempt must not schedule a retry or disrupt the third.
+    resolvers[1]!.reject(new Error("stale failure"));
+    await flush();
+    expect(t.clock.pending.size).toBe(0);
+    expect(t.sources.length).toBe(0);
+
+    // Resolving the current third attempt opens exactly one EventSource.
+    resolvers[2]!.resolve(25);
+    await flush();
+    expect(t.sources.length).toBe(1);
+    expect(t.last().url).toBe("/v1/events?since=25");
+  });
 });
