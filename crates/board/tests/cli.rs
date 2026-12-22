@@ -1234,17 +1234,39 @@ fn errors_asks_since_a_time_and_prints_one_line_per_signature_or_the_json() {
     let log = board_proto::ErrorLog {
         since: at("2026-11-07T07:45:00Z"),
         retention_days: 35,
-        signatures: vec![board_proto::ErrorSignature {
-            signature: "signal:invalid:0123456789ab".into(),
-            code: "invalid".into(),
-            route: "POST /v1/tasks/{id}/notes".into(),
-            template: "text is N characters; the limit is N".into(),
-            count: 2,
-            agents: 1,
-            first_at: at("2026-11-07T08:00:00Z"),
-            last_at: at("2026-11-08T09:30:00Z"),
-            item: None,
-        }],
+        signatures: vec![
+            board_proto::ErrorSignature {
+                signature: "signal:invalid:0123456789ab".into(),
+                code: "invalid".into(),
+                route: "POST /v1/tasks/{id}/notes".into(),
+                template: "text is N characters; the limit is N".into(),
+                count: 2,
+                agents: 1,
+                first_at: at("2026-11-07T08:00:00Z"),
+                last_at: at("2026-11-08T09:30:00Z"),
+                item: None,
+                tasks: vec![],
+            },
+            board_proto::ErrorSignature {
+                signature: "signal:not_found:5d7bb2fad796".into(),
+                code: "not_found".into(),
+                route: "GET /v1/tasks/{id}".into(),
+                template: "task ID does not exist".into(),
+                count: 6,
+                agents: 2,
+                first_at: at("2026-11-07T08:00:00Z"),
+                last_at: at("2026-11-08T10:00:00Z"),
+                item: Some("board-feedback-6".parse().unwrap()),
+                tasks: vec![
+                    "factory-6".into(),
+                    "factory-5".into(),
+                    "factory-4".into(),
+                    "factory-3".into(),
+                    "factory-2".into(),
+                    "factory-1".into(),
+                ],
+            },
+        ],
     };
     e.stub.on("GET /v1/errors", &log);
 
@@ -1261,7 +1283,8 @@ fn errors_asks_since_a_time_and_prints_one_line_per_signature_or_the_json() {
     assert_eq!(
         stdout(&out).trim(),
         "API errors since 2026-11-07 07:45Z (kept 35 days)\n\
-         2 × invalid from 1 agent · POST /v1/tasks/{id}/notes · no item · \"text is N characters; the limit is N\" · last 2026-11-08 09:30Z"
+         2 × invalid from 1 agent · POST /v1/tasks/{id}/notes · no item · \"text is N characters; the limit is N\" · last 2026-11-08 09:30Z\n\
+         6 × not_found from 2 agents · GET /v1/tasks/{id} · board-feedback-6 · \"task ID does not exist\" · last 2026-11-08 10:00Z · tasks factory-6, factory-5, factory-4, factory-3, factory-2 (+1)"
     );
     assert_eq!(
         e.stub.requests_to("GET /v1/errors")[0].query,

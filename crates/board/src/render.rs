@@ -1241,6 +1241,9 @@ pub fn lease_result(result: &LeaseResult, holders: &LeaseHolders) -> String {
     lines.join("\n")
 }
 
+/// Most target task ids shown inline per signature in `board errors` text output.
+const RENDER_ERROR_TASKS_MAX: usize = 5;
+
 /// `board errors`: one line per signature, most first, after a header naming the window.
 pub fn errors(log: &ErrorLog) -> String {
     let since = log.since.format("%Y-%m-%d %H:%MZ");
@@ -1264,6 +1267,18 @@ pub fn errors(log: &ErrorLog) -> String {
             e.template,
             e.last_at.format("%Y-%m-%d %H:%MZ"),
         );
+        if !e.tasks.is_empty() {
+            let shown: Vec<&str> = e
+                .tasks
+                .iter()
+                .take(RENDER_ERROR_TASKS_MAX)
+                .map(String::as_str)
+                .collect();
+            let _ = write!(out, " · tasks {}", shown.join(", "));
+            if e.tasks.len() > RENDER_ERROR_TASKS_MAX {
+                let _ = write!(out, " (+{})", e.tasks.len() - RENDER_ERROR_TASKS_MAX);
+            }
+        }
     }
     out
 }
