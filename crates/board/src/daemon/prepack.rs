@@ -294,7 +294,7 @@ pub(crate) fn format_goal_context_with_dropped(
         if cut {
             let _ = writeln!(
                 out,
-                "(goal truncated; run `board status --board {} --detailed` if needed)",
+                "(goal truncated; run `board status --board {}` if needed)",
                 board.slug
             );
         }
@@ -629,7 +629,7 @@ pub(crate) fn format_curate_context(
         if cut {
             let _ = writeln!(
                 out,
-                "(goal truncated; run `board status --board {} --detailed` if needed)",
+                "(goal truncated; run `board status --board {}` if needed)",
                 board.slug
             );
         }
@@ -1660,7 +1660,7 @@ pub(crate) fn format_verdict_context(
     let goal_section = if !board_goal.trim().is_empty() {
         let (goal, cut) = truncate_chars_flag(board_goal.trim(), VERDICT_GOAL_BUDGET);
         let note = if cut {
-            "\n(goal truncated; run `board status --detailed` if needed)"
+            "\n(goal truncated; run `board status` if needed)"
         } else {
             ""
         };
@@ -3326,5 +3326,67 @@ channel = "board"
             "prepack note output must stay bounded: {} chars",
             out.chars().count()
         );
+    }
+
+    #[test]
+    fn truncated_goal_pointers_use_plain_board_status_without_detailed() {
+        let long_goal = "g".repeat(2_500);
+        let board = Board {
+            slug: "factory".parse().unwrap(),
+            title: "Factory".to_owned(),
+            goal: long_goal.clone(),
+            status: board_proto::BoardStatus::Active,
+            autopilot: true,
+            temporary: false,
+            repos: vec!["github.com/o/r".to_owned()],
+            home_devices: vec!["mac".parse().unwrap()],
+            coordinator: None,
+            parallel_tasks: 1,
+            parallel_tasks_until: None,
+            parallel_tasks_prev: None,
+            usage_stop_at: 90,
+            usage_stop_at_until: None,
+            usage_stop_at_prev: None,
+            reserve_exempt: false,
+            verdict_judges: true,
+            goal_review_every_secs: None,
+            kind: board_proto::BoardKind::Project,
+            curate_every_secs: None,
+            dispatch: board_proto::Dispatch::Daemon,
+            counts: board_proto::StatusCounts {
+                open: 0,
+                doing: 0,
+                blocked: 0,
+                review: 0,
+                done: 0,
+                dropped: 0,
+                ready: 0,
+                ready_auto: Some(0),
+            },
+            open_asks: 0,
+            created_at: ts("2026-11-01T00:00:00Z"),
+            updated_at: ts("2026-11-24T12:00:00Z"),
+        };
+
+        let goal_ctx = format_goal_context(&board, None, &[], &[]);
+        assert!(
+            goal_ctx.contains("(goal truncated; run `board status --board factory` if needed)"),
+            "goal prepack pointer must use plain board status: {goal_ctx}"
+        );
+        assert!(!goal_ctx.contains("board status --board factory --detailed"));
+
+        let curate_ctx = format_curate_context(&board, &[], &[], None, ts("2026-11-24T12:00:00Z"));
+        assert!(
+            curate_ctx.contains("(goal truncated; run `board status --board factory` if needed)"),
+            "curate prepack pointer must use plain board status: {curate_ctx}"
+        );
+        assert!(!curate_ctx.contains("board status --board factory --detailed"));
+
+        let verdict_ctx = format_verdict_context(&long_goal, &[], &[]);
+        assert!(
+            verdict_ctx.contains("(goal truncated; run `board status` if needed)"),
+            "verdict prepack pointer must use plain board status: {verdict_ctx}"
+        );
+        assert!(!verdict_ctx.contains("board status --detailed"));
     }
 }

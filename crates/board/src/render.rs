@@ -992,7 +992,7 @@ pub fn scheduler_tokens_lines(s: &board_proto::SchedulerStats) -> Vec<String> {
     lines
 }
 
-pub fn board_detail(board: &Board, agents: &[Agent], detailed: bool) -> String {
+pub fn board_detail(board: &Board, agents: &[Agent]) -> String {
     let mut out = board_line(board);
     if !board.repos.is_empty() {
         let _ = write!(out, "\nrepos {}", board.repos.join(", "));
@@ -1005,7 +1005,7 @@ pub fn board_detail(board: &Board, agents: &[Agent], detailed: bool) -> String {
         let _ = write!(out, "\n{}", agent_line(agent));
     }
     let mut peer = Vec::new();
-    if detailed && !board.goal.is_empty() {
+    if !board.goal.is_empty() {
         peer.push(json!({"board": board.slug, "field": "goal", "text": board.goal}));
     }
     let block = peer_block(&peer);

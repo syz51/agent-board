@@ -185,12 +185,12 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "board_status",
         description: ToolDescription::Static(
-            "Board state: counts, open asks, autopilot, coordinator and recent agents. Defaults to this repo's board; lists all boards if none.",
+            "Board state: goal, counts, open asks, autopilot, coordinator and recent agents. Defaults to this repo's board; lists all boards if none.",
         ),
         params: || {
             vec![
                 ("board", board_arg("Board slug."), false),
-                ("detailed", b("Include goal and 7d agents."), false),
+                ("detailed", b("Include all 7d ended agents."), false),
             ]
         },
     },
