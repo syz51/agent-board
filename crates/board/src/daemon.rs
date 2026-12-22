@@ -2860,18 +2860,20 @@ impl<T: T3 + 'static> Daemon<T> {
         }
     }
 
-    /// Weighted device load description with exact unit numbers (`active`, `max`, `reserve`,
-    /// `free`, `needed`) for Trail Rule hold records and board notes whenever a weighted
-    /// limit is configured or triggers a hold.
+    /// Weighted device load description with exact unit numbers (`active`, `max`, `managed`,
+    /// `interactive`, `reserve`, `free`, `needed`) for Trail Rule hold records and board notes
+    /// whenever a weighted limit is configured or triggers a hold.
     pub(super) fn weighted_load(&self, needed_units: u32) -> (usize, String) {
         let max_units = self.bounded_weight_units().unwrap_or(0);
         let reserve = device::reserve_units(&self.ctx.config);
-        let active = self.db.active_units().unwrap_or(0);
-        let free = max_units.saturating_sub(reserve).saturating_sub(active);
+        let (managed, interactive) = self.db.active_units_by_origin().unwrap_or((0, 0));
+        let active = managed.saturating_add(interactive);
+        let free = crate::local_db::compute_free_units(max_units, reserve, managed, interactive);
         let others = self.other_turns();
         let mut text = format!(
-            "device {} has {active} of {max_units} weight units active ({reserve} reserved, \
-             {free} free, need {needed_units}): {} managed runs, {} turns of other threads",
+            "device {} has {active} of {max_units} weight units active ({managed} managed, \
+             {interactive} interactive, {reserve} reserved interactive floor, {free} free, \
+             need {needed_units}): {} managed runs, {} turns of other threads",
             self.ctx.device,
             self.own_runs(),
             others.len()
@@ -19017,5 +19019,120 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
             }),
             "expected folder_gone missing_local_project trail record: {drops:?}"
         );
+    }
+
+    #[test]
+    fn weighted_capacity_treats_reserve_runs_as_interactive_headroom_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let now: Timestamp = "2026-12-22T15:00:00Z".parse().unwrap();
+        let cfg = Config {
+            server: Some("http://127.0.0.1:1".to_owned()),
+            device: Some("test-mac".parse().unwrap()),
+            weight_units: Some(8),
+            reserve_runs: Some(1),
+            ..Config::default()
+        };
+        let client = Client::new(
+            cfg.server.as_deref().unwrap(),
+            "test-token".to_owned(),
+            None,
+            None,
+        )
+        .unwrap();
+        let ctx = Ctx {
+            home,
+            config: cfg,
+            device: "test-mac".parse().unwrap(),
+            repo: crate::identity::RepoInfo::default(),
+            known: None,
+            client,
+        };
+        let mut daemon = Daemon::new(ctx, T3Cli::locate(None));
+        let make_managed = |id: &str, units: u32| ManagedRun {
+            run_id: id.parse().unwrap(),
+            board: "agent-board".parse().unwrap(),
+            kind: RunKind::Worker,
+            task_id: None,
+            tasks: vec![],
+            runner: "acp".to_owned(),
+            native_id: Some(format!("acp-{id}")),
+            agent_id: None,
+            worktree_id: None,
+            worktree_path: None,
+            branch: None,
+            cost_units: units,
+            title: format!("worker {id}"),
+            started_at: now,
+            last_renewed_at: None,
+            lease_expires_at: Some(now + TimeDelta::minutes(3)),
+            noted: false,
+            waiting_external: false,
+            last_event_seq: 0,
+        };
+
+        // 1. Idle (0 managed, 0 interactive): 8 - 0 - max(0, 2) = 6 free.
+        daemon.running = Some(device::Running::default());
+        daemon.sync_resource_ledger(now);
+        assert_eq!(daemon.free_units_for_claim(), 6);
+        assert_eq!(daemon.build_heartbeat_at(now).free_units, Some(6));
+        assert!(!daemon.weighted_full(6));
+        assert!(daemon.weighted_full(7));
+
+        // 2. Measured baseline: 3 interactive T3 turns (6u), 0 managed => 2 free (NOT 0).
+        daemon.running = Some(device::Running {
+            threads: ["int-1", "int-2", "int-3"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            unread: Vec::new(),
+        });
+        daemon.sync_resource_ledger(now);
+        assert_eq!(daemon.free_units_for_claim(), 2);
+        assert_eq!(daemon.build_heartbeat_at(now).free_units, Some(2));
+        assert!(!daemon.weighted_full(2));
+        assert!(daemon.weighted_full(4));
+        let (max_units, load_text) = daemon.weighted_load(4);
+        assert_eq!(max_units, 8);
+        assert!(
+            load_text.contains("6 of 8 weight units active")
+                && load_text.contains("0 managed")
+                && load_text.contains("6 interactive")
+                && load_text.contains("2 reserved")
+                && load_text.contains("2 free")
+                && load_text.contains("need 4"),
+            "unexpected weighted_load text: {load_text}"
+        );
+
+        // 3. 1 managed standard run (2u) + 1 interactive (2u) => 8 - 2 - max(2, 2) = 4 free.
+        let r1 = make_managed("run-m1", 2);
+        daemon.state.managed_runs.insert(r1.run_id.clone(), r1);
+        daemon.running = Some(device::Running {
+            threads: ["int-1".to_owned()].into_iter().collect(),
+            unread: Vec::new(),
+        });
+        daemon.sync_resource_ledger(now);
+        assert_eq!(daemon.free_units_for_claim(), 4);
+        assert_eq!(daemon.build_heartbeat_at(now).free_units, Some(4));
+        assert!(!daemon.weighted_full(4));
+        assert!(daemon.weighted_full(5));
+
+        // 4. 3 managed standard runs (6u) + 0 interactive => 8 - 6 - max(0, 2) = 0 free
+        //    (interactive floor still reserves 2u headroom when no interactive turn is active).
+        let r2 = make_managed("run-m2", 2);
+        let r3 = make_managed("run-m3", 2);
+        daemon.state.managed_runs.insert(r2.run_id.clone(), r2);
+        daemon.state.managed_runs.insert(r3.run_id.clone(), r3);
+        daemon.running = Some(device::Running::default());
+        daemon.sync_resource_ledger(now);
+        assert_eq!(daemon.free_units_for_claim(), 0);
+        assert_eq!(daemon.build_heartbeat_at(now).free_units, Some(0));
+        assert!(daemon.weighted_full(1));
+
+        // 5. Setting reserve_runs = 0 removes the floor => 8 - 6 - 0 = 2 free.
+        daemon.ctx.config.reserve_runs = Some(0);
+        assert_eq!(daemon.free_units_for_claim(), 2);
+        assert_eq!(daemon.build_heartbeat_at(now).free_units, Some(2));
+        assert!(!daemon.weighted_full(2));
     }
 }

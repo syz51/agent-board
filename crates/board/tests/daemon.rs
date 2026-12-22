@@ -9419,9 +9419,9 @@ async fn weighted_resource_ledger_enforces_heavy_standard_light_and_interactive_
     let dir = tempfile::tempdir().unwrap();
     let stub = Stub::start();
     let t3 = FakeT3::default();
-    // 6 total units, reserve_runs = 1 (2 units reserved) => 4 daemon units available.
-    // With 1 interactive thread (2 units), only 2 free units remain:
-    // heavy (4 units) MUST be held while light (1 unit) fits!
+    // 6 total units, reserve_runs = 1 (2u interactive floor) => 4 daemon units available with
+    // 0 or 1 interactive thread (2u). With 2 interactive threads (4u), only 2 free units remain
+    // (6 - 0 managed - max(4 interactive, 2 reserve) = 2), so heavy (4 units) MUST be held!
     let config = Config {
         server: Some(stub.url.clone()),
         device: Some(DEVICE.parse().unwrap()),
@@ -9448,7 +9448,10 @@ async fn weighted_resource_ledger_enforces_heavy_standard_light_and_interactive_
         "GET /v1/boards/factory/judges",
         Vec::<board_proto::Judge>::new(),
     );
-    t3.running.lock().unwrap().push("interactive-1".into());
+    t3.running
+        .lock()
+        .unwrap()
+        .extend(["interactive-1".into(), "interactive-2".into()]);
 
     // First reconcile: heavy (4 units) is first in priority order and exceeds free_units (2),
     // so it is held.
@@ -9458,21 +9461,24 @@ async fn weighted_resource_ledger_enforces_heavy_standard_light_and_interactive_
         "4-unit heavy task must not start when only 2 free units remain"
     );
     let ledger = daemon.db().list_resources().unwrap();
-    assert!(
+    assert_eq!(
         ledger
             .iter()
-            .any(|r| r.origin == ResourceOrigin::Interactive && r.cost_units == 2),
-        "interactive turn accounted as 2 units: {ledger:?}"
+            .filter(|r| r.origin == ResourceOrigin::Interactive && r.cost_units == 2)
+            .count(),
+        2,
+        "two interactive turns accounted as 2 units each: {ledger:?}"
     );
     assert_eq!(daemon.db().free_units(6, 2).unwrap(), 2);
 
-    // Clear the interactive turn: now 4 free units are available, so heavy (4 units) starts!
-    t3.running.lock().unwrap().clear();
+    // Drop to 1 interactive turn (2u): it uses the 2u interactive floor without double-charging,
+    // leaving 6 - 0 - max(2, 2) = 4 free units so heavy (4 units) starts!
+    t3.running.lock().unwrap().truncate(1);
     daemon.reconcile(minute(1)).await.unwrap();
     assert_eq!(worker_starts(&t3).len(), 1);
     assert!(daemon.state.workers.contains_key(&heavy.id));
     assert_eq!(daemon.state.workers[&heavy.id].cost_units, Some(4));
-    assert_eq!(daemon.db().active_units().unwrap(), 4);
+    assert_eq!(daemon.db().active_units().unwrap(), 6);
     assert_eq!(daemon.db().free_units(6, 2).unwrap(), 0);
 
     // Weighted hold record must report exact weighted unit numbers (never usize::MAX!).
@@ -9487,11 +9493,13 @@ async fn weighted_resource_ledger_enforces_heavy_standard_light_and_interactive_
         "must never print usize::MAX in hold record: {holds_text}"
     );
 
-    // With heavy (4 units) occupying all 4 daemon units, light (1 unit) is ALSO held.
+    // With heavy (4 units) occupying all 4 daemon units, light (1 unit) is ALSO held — even
+    // when interactive drops to 0, because the 2u interactive headroom floor protects those 2u.
     assert!(!daemon.state.workers.contains_key(&light.id));
 
     // Also verify send_heartbeat refreshes interactive turns even without a reconcile:
-    // adding an interactive turn reduces free_units, and clearing it restores free_units.
+    // 1 interactive turn (2u) fits within the 2u reserve floor (4 free), a 2nd interactive turn
+    // (4u) reduces free_units to 2, and clearing all interactive turns restores 4 free.
     let hb_route = format!("PUT /v1/devices/{DEVICE}/heartbeat");
     stub.on(
         &hb_route,
@@ -9515,16 +9523,25 @@ async fn weighted_resource_ledger_enforces_heavy_standard_light_and_interactive_
         },
     );
     daemon.state.workers.clear();
-    t3.running.lock().unwrap().push("interactive-hb".into());
+    {
+        let mut running = t3.running.lock().unwrap();
+        running.clear();
+        running.push("interactive-hb-1".into());
+    }
     assert!(daemon.send_heartbeat(minute(2)).await.unwrap());
     let hb1: board_proto::DeviceHeartbeat =
         serde_json::from_value(stub.requests_to(&hb_route)[0].body.clone()).unwrap();
-    assert_eq!(hb1.free_units, Some(2));
-    t3.running.lock().unwrap().clear();
+    assert_eq!(hb1.free_units, Some(4));
+    t3.running.lock().unwrap().push("interactive-hb-2".into());
     assert!(daemon.send_heartbeat(minute(3)).await.unwrap());
     let hb2: board_proto::DeviceHeartbeat =
         serde_json::from_value(stub.requests_to(&hb_route)[1].body.clone()).unwrap();
-    assert_eq!(hb2.free_units, Some(4));
+    assert_eq!(hb2.free_units, Some(2));
+    t3.running.lock().unwrap().clear();
+    assert!(daemon.send_heartbeat(minute(4)).await.unwrap());
+    let hb3: board_proto::DeviceHeartbeat =
+        serde_json::from_value(stub.requests_to(&hb_route)[2].body.clone()).unwrap();
+    assert_eq!(hb3.free_units, Some(4));
 }
 
 #[tokio::test]
