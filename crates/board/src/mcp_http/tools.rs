@@ -13,9 +13,9 @@ use board_proto::{
     AGENT_TITLE_CHARS_MAX, AddNote, AdminUpdateDevice, AgentId, AgentRole, ApprovedBoardChange,
     Ask, Board, BoardChange, BoardSlug, BoardStatus, CancelRunRequest, CreateRun, CreateTask,
     DeviceEntry, DeviceName, DeviceRole, DeviceRpcRequest, DeviceStatus, NoteKind, Priority,
-    RankTasks, RegisterAgent, ResolutionKind, ResolveFeedback, ResourceWeight, Run, RunFilter,
-    RunId, RunKind, RunOrigin, RunState, Runtime, SteerRunRequest, TaskAffinity, TaskId,
-    TaskStatus, Timestamp, UpdateBoard, UpdateTask, Usage, UsageReserve,
+    RESOLUTION_REASON_CHARS_MAX, RankTasks, RegisterAgent, ResolutionKind, ResolveFeedback,
+    ResourceWeight, Run, RunFilter, RunId, RunKind, RunOrigin, RunState, Runtime, SteerRunRequest,
+    TaskAffinity, TaskId, TaskStatus, Timestamp, UpdateBoard, UpdateTask, Usage, UsageReserve,
 };
 use chrono::Utc;
 use rmcp::model::{
@@ -865,7 +865,10 @@ const TOOLS: &[ToolSpec] = &[
                 ),
                 (
                     "reason",
-                    s("Explanation (required for forwarded/fixed/declined).", 500),
+                    s(
+                        "Explanation (required for forwarded/fixed/declined).",
+                        RESOLUTION_REASON_CHARS_MAX,
+                    ),
                     false,
                 ),
             ]
@@ -2756,6 +2759,23 @@ mod tests {
         assert_eq!(
             by_name("run_steer").input_schema["properties"]["message"]["maxLength"],
             4000
+        );
+    }
+
+    #[test]
+    fn feedback_resolve_reason_schema_uses_proto_limit() {
+        let all = tools();
+        let resolve = all
+            .iter()
+            .find(|t| t.name == "feedback_resolve")
+            .expect("feedback_resolve tool must exist");
+        let max_len = resolve.input_schema["properties"]["reason"]["maxLength"]
+            .as_u64()
+            .expect("feedback_resolve.reason must declare maxLength");
+        assert_eq!(
+            max_len,
+            board_proto::RESOLUTION_REASON_CHARS_MAX as u64,
+            "feedback_resolve.reason maxLength must match board_proto::RESOLUTION_REASON_CHARS_MAX"
         );
     }
 }
