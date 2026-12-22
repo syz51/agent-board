@@ -2258,14 +2258,14 @@ pub(crate) fn ack_wake(
 // Dispatcher-agnostic standing `review: pass` verification
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReviewVerdict {
+pub(crate) enum ReviewVerdict {
     Pass,
     Fail,
     Void,
 }
 
 /// Parses a `review:` decision note verdict, matching `crates/board/src/daemon/judges.rs`.
-fn review_verdict(text: &str) -> Option<ReviewVerdict> {
+pub(crate) fn review_verdict(text: &str) -> Option<ReviewVerdict> {
     let mut rest = text.trim_start();
     for kind in ["decision:", "finding:", "note:"] {
         if let Some(after) = rest.strip_prefix(kind) {
