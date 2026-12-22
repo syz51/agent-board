@@ -2524,6 +2524,7 @@ channel = "board"
                 ready_auto: Some(0),
             },
             open_asks: 0,
+            paused_at: None,
             created_at: ts("2026-11-01T00:00:00Z"),
             updated_at: ts("2026-11-24T12:00:00Z"),
         };
@@ -2726,6 +2727,7 @@ channel = "board"
                 ready_auto: Some(3),
             },
             open_asks: 0,
+            paused_at: None,
             created_at: ts("2026-11-01T00:00:00Z"),
             updated_at: now,
         };
@@ -2878,6 +2880,7 @@ channel = "board"
             dispatch: board_proto::Dispatch::Daemon,
             counts: board_proto::StatusCounts::default(),
             open_asks: 0,
+            paused_at: None,
             created_at: ts("2026-10-01T00:00:00Z"),
             updated_at: now,
         };
@@ -3158,6 +3161,7 @@ channel = "board"
             dispatch: board_proto::Dispatch::Daemon,
             counts: board_proto::StatusCounts::default(),
             open_asks: 0,
+            paused_at: None,
             created_at: ts("2026-11-01T00:00:00Z"),
             updated_at: now,
         };
@@ -3364,6 +3368,7 @@ channel = "board"
                 ready_auto: Some(0),
             },
             open_asks: 0,
+            paused_at: None,
             created_at: ts("2026-11-01T00:00:00Z"),
             updated_at: ts("2026-11-24T12:00:00Z"),
         };

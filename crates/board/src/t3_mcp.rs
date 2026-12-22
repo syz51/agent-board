@@ -13,10 +13,11 @@
 //!    short injectable-clock TTL cache that invalidates immediately when runs start, receive
 //!    messages, or stop.
 //! 4. Routing read operations (`t3_thread_read`, `t3_thread_list`, `t3_project_list`) and
-//!    full-access write operations (`t3_thread_launch`, `t3_thread_send` when the session token
-//!    carries `rtc: "full-access"` and `orchestration:operate`) over `/mcp`, falling back
-//!    automatically to [`T3Cli`] when runtime state or the MCP tool is unavailable, while
-//!    preserving fail-closed safety when the T3 server is dead or unreachable.
+//!    full-access write operations (`t3_thread_launch`, `t3_thread_send`,
+//!    `t3_thread_interrupt` when the session token carries `rtc: "full-access"` and
+//!    `orchestration:operate`) over `/mcp`, falling back automatically to [`T3Cli`] when
+//!    runtime state or the MCP tool is unavailable, while preserving fail-closed safety when
+//!    the T3 server is dead or unreachable.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -35,9 +36,9 @@ use tokio::sync::Mutex as AsyncMutex;
 use crate::config::ThreadModel;
 use crate::t3::{
     BUSY_STATUSES, ListedThread, NewWorktree, RECENT_MESSAGES, RecentMessages, RunningBatch,
-    SendMode, T3, T3Cli, T3Rpc, ThreadFacts, ThreadInfo, TimedOut, is_unknown_thread,
-    parse_recent_messages, parse_running_threads, parse_thread_facts, parse_thread_id,
-    parse_thread_info, parse_threads_titled,
+    SendMode, T3, T3Cli, T3Rpc, ThreadFacts, ThreadInfo, TimedOut, is_interrupt_idempotent_error,
+    is_unknown_thread, parse_recent_messages, parse_running_threads, parse_thread_facts,
+    parse_thread_id, parse_thread_info, parse_threads_titled,
 };
 
 /// Default TTL for the cached device-wide running-thread list.
@@ -1653,6 +1654,37 @@ impl T3Mcp {
         Ok(())
     }
 
+    async fn try_interrupt_mcp(&self, thread: &str) -> std::result::Result<(), McpError> {
+        let session = self.ensure_session(None).await?;
+        if !session.full_access_writes {
+            return Err(McpError::ToolError {
+                code: Some("capability_denied".to_owned()),
+                message: "MCP session does not carry full-access write ceiling".to_owned(),
+            });
+        }
+        match self
+            .call_tool("t3_thread_interrupt", json!({ "threadId": thread }), false)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(McpError::ToolError { code, message })
+                if code.as_deref().is_some_and(|c| {
+                    matches!(
+                        c,
+                        "thread_not_found"
+                            | "no_active_run"
+                            | "run_not_active"
+                            | "already_terminal"
+                            | "run_already_terminal"
+                    )
+                }) || is_interrupt_idempotent_error("", &message, thread) =>
+            {
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     async fn running_threads_cli_fallback(
         &self,
         projects: &[&Path],
@@ -1800,6 +1832,20 @@ impl T3 for T3Mcp {
                 self.inner.cli.send_with_mode(thread, message, mode).await
             }
             Err(err) => Err(anyhow::anyhow!("t3 thread send failed: {err}")),
+        };
+        self.invalidate_running_cache();
+        res
+    }
+
+    async fn interrupt(&self, thread: &str) -> Result<()> {
+        self.invalidate_running_cache();
+        let res = match self.try_interrupt_mcp(thread).await {
+            Ok(()) => Ok(()),
+            Err(McpError::Timeout(op)) => Err(anyhow::Error::new(TimedOut(op))),
+            Err(err) if err.should_fallback_to_cli() || err.is_write_capability_refusal() => {
+                self.inner.cli.interrupt(thread).await
+            }
+            Err(err) => Err(anyhow::anyhow!("t3 thread interrupt failed: {err}")),
         };
         self.invalidate_running_cache();
         res
@@ -2559,6 +2605,10 @@ fi
 if [ "$1" = "thread" ] && [ "$2" = "send" ]; then
   cat > /dev/null
   echo 'Sent.'
+  exit 0
+fi
+if [ "$1" = "thread" ] && [ "$2" = "interrupt" ]; then
+  echo '{{"status":"interrupted"}}'
   exit 0
 fi
 if [ "$1" = "thread" ] && [ "$2" = "show" ]; then
@@ -3373,6 +3423,25 @@ exit 1
                     "delivery": "steered"
                 }
             }),
+            "t3_thread_interrupt" => match args["threadId"].as_str().unwrap_or("") {
+                "t-idle" => json!({
+                    "isError": true,
+                    "structuredContent": {
+                        "error": { "code": "no_active_run", "message": "Thread has no active run" }
+                    }
+                }),
+                "t-missing" => json!({
+                    "isError": true,
+                    "structuredContent": {
+                        "error": { "code": "thread_not_found", "message": "Thread t-missing was not found." }
+                    }
+                }),
+                _ => json!({
+                    "structuredContent": {
+                        "interrupted": true
+                    }
+                }),
+            },
             other => panic!("unexpected MCP tool call: {other}"),
         });
 
@@ -3451,20 +3520,24 @@ exit 1
         let r_after = device::running_threads(&t3_ro, &cfg).await;
         assert_eq!(r_after.threads, BTreeSet::from(["live-v2".to_owned()]));
 
-        // Read-only token fell back to CLI for start/send (never sent `t3_thread_launch`/`t3_thread_send`).
+        // Read-only token fell back to CLI for start/send/interrupt (never sent MCP write tools).
         let launched_ro = t3_ro
             .start_thread(&repo_a, "title", "prompt", None, None)
             .await
             .unwrap();
         assert_eq!(launched_ro, "cli-started-1");
+        t3_ro.interrupt("t-1").await.unwrap();
         let ro_log = std::fs::read_to_string(&log_ro).unwrap();
         assert!(ro_log.contains("thread send --mode auto t-1 -"), "{ro_log}");
         assert!(ro_log.contains("thread start --json"), "{ro_log}");
+        assert!(ro_log.contains("thread interrupt --json t-1"), "{ro_log}");
         assert!(
             !mock
                 .calls()
                 .iter()
-                .any(|(name, _)| name == "t3_thread_launch" || name == "t3_thread_send")
+                .any(|(name, _)| name == "t3_thread_launch"
+                    || name == "t3_thread_send"
+                    || name == "t3_thread_interrupt")
         );
 
         // 2. Full-access token (`rtc: "full-access"` + `orchestration:operate`): routes
@@ -3493,6 +3566,9 @@ exit 1
             .send_with_mode("mcp-launched-1", "steer now", SendMode::Steer)
             .await
             .unwrap();
+        t3_fa.interrupt("mcp-launched-1").await.unwrap();
+        t3_fa.interrupt("t-idle").await.unwrap();
+        t3_fa.interrupt("t-missing").await.unwrap();
 
         let fa_calls = mock.calls();
         let launch_call = fa_calls
@@ -3512,9 +3588,20 @@ exit 1
         assert_eq!(send_call.1["threadId"], "mcp-launched-1");
         assert_eq!(send_call.1["mode"], "steer");
 
+        let interrupt_calls: Vec<&str> = fa_calls
+            .iter()
+            .filter(|(name, _)| name == "t3_thread_interrupt")
+            .filter_map(|(_, args)| args["threadId"].as_str())
+            .collect();
+        assert_eq!(
+            interrupt_calls,
+            vec!["mcp-launched-1", "t-idle", "t-missing"]
+        );
+
         let fa_log = std::fs::read_to_string(&log_fa).unwrap();
         assert!(!fa_log.contains("thread start"), "{fa_log}");
         assert!(!fa_log.contains("thread send"), "{fa_log}");
+        assert!(!fa_log.contains("thread interrupt"), "{fa_log}");
 
         srv.abort();
     }

@@ -58,6 +58,10 @@ impl T3 for NoopT3 {
         anyhow::bail!("unexpected T3 send call in FakeRunner pull test")
     }
 
+    async fn interrupt(&self, _: &str) -> Result<()> {
+        Ok(())
+    }
+
     async fn thread_info(&self, _: &str) -> Result<Option<ThreadInfo>> {
         Ok(None)
     }
@@ -6008,6 +6012,10 @@ impl T3 for ToggleT3 {
 
     async fn send(&self, _: &str, _: &str) -> Result<()> {
         anyhow::bail!("unexpected send in T3 hold alert test")
+    }
+
+    async fn interrupt(&self, _: &str) -> Result<()> {
+        Ok(())
     }
 
     async fn thread_info(&self, _: &str) -> Result<Option<ThreadInfo>> {

@@ -10,6 +10,8 @@
 //!   stdin; `queue` (the default) gives a busy thread the message as its next turn, while
 //!   `auto` steers a running turn mid-flight when supported (falling back to default `queue`
 //!   delivery on older `t3` binaries that lack `--mode`).
+//! - `t3 thread interrupt --json <thread>`: interrupts the thread's active turn, treating
+//!   `no_active_run`, already-terminal runs, and unknown threads idempotently as success.
 //! - `t3 thread show --json --messages 1 <thread>`: the thread's state, with its own worktree
 //!   (`worktreePath`, null for a thread in its project folder) and how many runs it had
 //!   (`runCount`); with `--messages 0` the hooks read a thread's title, link and, for a
@@ -313,6 +315,11 @@ pub trait T3: Send + Sync {
         self.send(thread, message)
     }
 
+    /// Interrupts a thread's active running turn (`t3 thread interrupt --json <thread>` or
+    /// `t3_thread_interrupt`), treating `no_active_run`, already-terminal runs, and unknown
+    /// threads idempotently as success.
+    fn interrupt(&self, thread: &str) -> impl Future<Output = Result<()>> + Send;
+
     /// The thread's state, or `None` when T3 does not know it.
     fn thread_info(&self, thread: &str) -> impl Future<Output = Result<Option<ThreadInfo>>> + Send;
 
@@ -406,6 +413,10 @@ impl<T: T3> T3 for Arc<T> {
         mode: SendMode,
     ) -> impl Future<Output = Result<()>> + Send {
         (**self).send_with_mode(thread, message, mode)
+    }
+
+    fn interrupt(&self, thread: &str) -> impl Future<Output = Result<()>> + Send {
+        (**self).interrupt(thread)
     }
 
     fn thread_info(&self, thread: &str) -> impl Future<Output = Result<Option<ThreadInfo>>> + Send {
@@ -747,6 +758,24 @@ impl T3 for T3Cli {
         Ok(())
     }
 
+    async fn interrupt(&self, thread: &str) -> Result<()> {
+        let (ok, stdout, stderr) = self
+            .run(&["thread", "interrupt", "--json", thread], None)
+            .await?;
+        if !ok {
+            if is_interrupt_idempotent_error(&stdout, &stderr, thread) {
+                return Ok(());
+            }
+            let detail = if stderr.trim().is_empty() {
+                stdout.trim()
+            } else {
+                stderr.trim()
+            };
+            bail!("t3 thread interrupt failed: {detail}");
+        }
+        Ok(())
+    }
+
     async fn thread_info(&self, thread: &str) -> Result<Option<ThreadInfo>> {
         Ok(self
             .thread_show(thread, "1")
@@ -902,6 +931,42 @@ pub fn is_unknown_thread(stderr: &str, thread: &str) -> bool {
             "thread {} is no longer available",
             thread.to_ascii_lowercase()
         ))
+}
+
+/// Whether a `t3 thread interrupt` or `t3_thread_interrupt` failure indicates an idempotent
+/// already-idle, already-terminal, or unknown-thread outcome rather than an operational error.
+pub fn is_interrupt_idempotent_error(stdout: &str, stderr: &str, thread: &str) -> bool {
+    let combined = format!("{stdout}\n{stderr}");
+    if is_unknown_thread(&combined, thread) {
+        return true;
+    }
+    let lower = combined.to_ascii_lowercase();
+    const IDEMPOTENT_MARKERS: &[&str] = &[
+        "thread_not_found",
+        "no_active_run",
+        "no active run",
+        "no active turn",
+        "no running turn",
+        "run_not_active",
+        "thread is idle",
+        "thread has no active",
+        "nothing to interrupt",
+        "already_terminal",
+        "already terminal",
+        "run_already_terminal",
+        "already ended",
+        "already finished",
+        "already completed",
+        "already cancelled",
+        "already canceled",
+        "already interrupted",
+        "already stopped",
+        "already failed",
+        "already archived",
+        "is archived",
+        "terminal state",
+    ];
+    IDEMPOTENT_MARKERS.iter().any(|m| lower.contains(m))
 }
 
 /// Whether `t3 thread send --mode …` failed because the installed `t3` binary predates the
@@ -1617,6 +1682,106 @@ mod tests {
         assert!(!is_unsupported_send_mode_flag(
             "",
             "Invalid value for --mode: bogus"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn interrupt_calls_t3_thread_interrupt_and_handles_idempotent_and_cli_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("calls");
+        let bin = dir.path().join("t3");
+        crate::test_script::write_script(
+            &bin,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
+                 case \"$*\" in\n\
+                   *t-ok*) echo '{{\"status\":\"interrupted\",\"threadId\":\"t-ok\"}}'; exit 0 ;;\n\
+                   *t-idle*) echo '{{\"error\":{{\"code\":\"no_active_run\",\"message\":\"no active run\"}}}}' >&2; exit 1 ;;\n\
+                   *t-terminal*) echo 'Run is already_terminal' >&2; exit 1 ;;\n\
+                   *t-unknown*) echo 'Thread t-unknown was not found.' >&2; exit 1 ;;\n\
+                   *t-down*) echo 'T3 Code server is not running' >&2; exit 1 ;;\n\
+                   *t-old*) echo 'Unknown command: interrupt' >&2; exit 1 ;;\n\
+                   *) echo 'unexpected' >&2; exit 1 ;;\n\
+                 esac\n",
+                log.display()
+            ),
+        );
+        let t3 = T3Cli::locate(Some(&bin));
+
+        // Active turn interrupted cleanly.
+        t3.interrupt("t-ok").await.unwrap();
+        // Idempotent outcomes succeed cleanly.
+        t3.interrupt("t-idle").await.unwrap();
+        t3.interrupt("t-terminal").await.unwrap();
+        t3.interrupt("t-unknown").await.unwrap();
+
+        // Operational / CLI failures surface cleanly as errors.
+        let down = t3.interrupt("t-down").await.unwrap_err();
+        assert!(
+            down.to_string().contains("t3 thread interrupt failed")
+                && down.to_string().contains("T3 Code server is not running"),
+            "{down:#}"
+        );
+        let old = t3.interrupt("t-old").await.unwrap_err();
+        assert!(
+            old.to_string().contains("t3 thread interrupt failed")
+                && old.to_string().contains("Unknown command: interrupt"),
+            "{old:#}"
+        );
+
+        let recorded = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            recorded.lines().collect::<Vec<_>>(),
+            [
+                "thread interrupt --json t-ok",
+                "thread interrupt --json t-idle",
+                "thread interrupt --json t-terminal",
+                "thread interrupt --json t-unknown",
+                "thread interrupt --json t-down",
+                "thread interrupt --json t-old",
+            ]
+        );
+    }
+
+    #[test]
+    fn interrupt_idempotent_error_distinguishes_terminal_states_from_server_outages() {
+        assert!(is_interrupt_idempotent_error("", "no_active_run", "t-1"));
+        assert!(is_interrupt_idempotent_error(
+            r#"{"code":"already_terminal"}"#,
+            "",
+            "t-1"
+        ));
+        assert!(is_interrupt_idempotent_error(
+            "",
+            "Run is in a terminal state",
+            "t-1"
+        ));
+        assert!(is_interrupt_idempotent_error(
+            "",
+            "Thread t-1 was not found.",
+            "t-1"
+        ));
+        assert!(is_interrupt_idempotent_error(
+            "",
+            "Thread t-1 is no longer available.",
+            "t-1"
+        ));
+        // Operational failures must never match as idempotent success.
+        assert!(!is_interrupt_idempotent_error(
+            "",
+            "T3 Code server is not running",
+            "t-1"
+        ));
+        assert!(!is_interrupt_idempotent_error(
+            "",
+            "connection refused",
+            "t-1"
+        ));
+        assert!(!is_interrupt_idempotent_error(
+            "",
+            "Unknown command: interrupt",
+            "t-1"
         ));
     }
 }
