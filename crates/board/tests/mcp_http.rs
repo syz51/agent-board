@@ -1618,6 +1618,7 @@ async fn board_status_mcp_http_shows_goal_and_bounds_200_ended_agents() {
                         paused_until: None,
                         said: None,
                         token_usage: None,
+                        stop: None,
                     },
                 )
                 .await

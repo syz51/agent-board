@@ -1,6 +1,6 @@
 use board_proto::{
-    Agent, AgentId, AgentRole, AgentSource, AgentState, AgentStateUpdate, DeviceName, EventType,
-    Handoff, PutHandoff, RegisterAgent,
+    AddNote, Agent, AgentId, AgentRole, AgentSource, AgentState, AgentStateUpdate, AgentStopRecord,
+    BoardSlug, DeviceName, EventType, Handoff, NoteKind, PutHandoff, RegisterAgent, TaskId,
 };
 use rusqlite::{OptionalExtension, params};
 use sha2::{Digest, Sha256};
@@ -308,6 +308,11 @@ pub(crate) fn list(
     load_agents(cx, &filter.join(" AND "), &params)
 }
 
+/// Maximum length of [`AgentStopRecord::cause`].
+const STOP_CAUSE_CHARS_MAX: usize = 500;
+/// Maximum number of boards named in [`AgentStopRecord::boards`].
+const STOP_BOARDS_MAX: usize = 20;
+
 pub(crate) fn validate_state(update: &AgentStateUpdate) -> Result<()> {
     if update.paused_until.is_some() && update.state != AgentState::Paused {
         return Err(invalid(
@@ -315,7 +320,106 @@ pub(crate) fn validate_state(update: &AgentStateUpdate) -> Result<()> {
             "send state=paused with paused_until, or leave paused_until out",
         ));
     }
+    if let Some(stop) = &update.stop {
+        if stop.cause.trim().is_empty() {
+            return Err(invalid(
+                "stop.cause is empty",
+                "send a non-empty cause describing why the turn stopped",
+            ));
+        }
+        check_line("stop.cause", &stop.cause, STOP_CAUSE_CHARS_MAX)?;
+        if let Some(link) = &stop.thread_link {
+            check_line("stop.thread_link", link, board_proto::NATIVE_ID_CHARS_MAX)?;
+            if !link.starts_with(board_proto::T3_LINK_PREFIX)
+                || link.len() == board_proto::T3_LINK_PREFIX.len()
+                || link.chars().any(char::is_whitespace)
+            {
+                return Err(invalid(
+                    "stop.thread_link is not an https:// link",
+                    "send the thread's https:// link as stop.thread_link, or leave it out",
+                ));
+            }
+        }
+        if stop.boards.len() > STOP_BOARDS_MAX {
+            return Err(invalid(
+                format!("stop.boards has more than {STOP_BOARDS_MAX} entries"),
+                format!("send at most {STOP_BOARDS_MAX} paused board slugs in stop.boards"),
+            ));
+        }
+    }
     Ok(())
+}
+
+/// Records a durable stop note on every task `id` currently owns in `doing` and returns the
+/// structured stop payload to attach to the `agent_state_changed` event (`agent-board-619`).
+fn record_stop_notes(
+    cx: &mut Ctx<'_>,
+    id: &AgentId,
+    device: &DeviceName,
+    native_ids: &std::collections::BTreeMap<String, String>,
+    stop: &AgentStopRecord,
+) -> Result<serde_json::Value> {
+    let stop_at = stop.at.unwrap_or(cx.now);
+    let cause = stop.cause.trim();
+    let thread_link = stop
+        .thread_link
+        .as_deref()
+        .or_else(|| native_ids.get("t3_link").map(String::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let link_part = match thread_link {
+        Some(link) => format!("thread {link}"),
+        None => format!("agent {id}"),
+    };
+    let closing_part = if stop.closing_step_ran {
+        "closing step ran: yes"
+    } else {
+        "closing step ran: no"
+    };
+    let text = format!(
+        "Turn stopped at {} ({cause}): {link_part}; {closing_part}.",
+        stop_at.to_rfc3339()
+    );
+    let doing: Vec<(TaskId, BoardSlug)> = cx
+        .db
+        .prepare_cached(
+            "SELECT id, board FROM tasks WHERE owner = ?1 AND status = 'doing' ORDER BY id",
+        )?
+        .query_map([id.as_str()], |r| {
+            Ok((
+                parse_id::<TaskId>(&r.get::<_, String>(0)?)?,
+                parse_id::<BoardSlug>(&r.get::<_, String>(1)?)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut boards: Vec<BoardSlug> = Vec::new();
+    for slug in &stop.boards {
+        if !boards.contains(slug) {
+            boards.push(slug.clone());
+        }
+    }
+    for (task_id, board) in doing {
+        if !boards.contains(&board) {
+            boards.push(board);
+        }
+        crate::ops::tasks::add_note(
+            cx,
+            &task_id,
+            AddNote {
+                agent: id.clone(),
+                kind: NoteKind::Note,
+                text: text.clone(),
+            },
+        )?;
+    }
+    Ok(serde_json::json!({
+        "at": stop_at,
+        "cause": cause,
+        "closing_step_ran": stop.closing_step_ran,
+        "thread_link": thread_link,
+        "device": device,
+        "boards": boards,
+    }))
 }
 
 /// Heartbeat and lifecycle. Renews the agent's leases and coordinator lease; `ended`
@@ -325,15 +429,22 @@ pub(crate) fn validate_state(update: &AgentStateUpdate) -> Result<()> {
 /// `paused_until` when it is marked `ended`: T3 closes a session left idle for 30 minutes,
 /// but the limit holds until the reset, so the daemon does not wake it before then.
 pub(crate) fn set_state(cx: &mut Ctx<'_>, id: &AgentId, update: AgentStateUpdate) -> Result<Agent> {
-    let (before, waited_until): (String, Option<i64>) = cx
-        .db
-        .query_row(
-            "SELECT state, paused_until FROM agents WHERE id = ?1",
-            [id.as_str()],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?
-        .ok_or_else(|| agent_missing(id))?;
+    let (before, waited_until, device, native_ids_raw): (String, Option<i64>, DeviceName, String) =
+        cx.db
+            .query_row(
+                "SELECT state, paused_until, device, native_ids FROM agents WHERE id = ?1",
+                [id.as_str()],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        parse_id::<DeviceName>(&r.get::<_, String>(2)?)?,
+                        r.get(3)?,
+                    ))
+                },
+            )
+            .optional()?
+            .ok_or_else(|| agent_missing(id))?;
     let paused_until = match update.state {
         AgentState::Ended => waited_until.filter(|&until| until > cx.now_ms()).map(ts),
         _ => update.paused_until,
@@ -368,18 +479,30 @@ pub(crate) fn set_state(cx: &mut Ctx<'_>, id: &AgentId, update: AgentStateUpdate
             params![id.as_str(), now, expires(cx, cx.s.coordinator_ms())],
         )?;
     }
-    // A kept turn ending also announces itself, so the user's views refresh.
-    if before != state || update.state == AgentState::Paused || said {
+    let stop_payload = match update.stop.as_ref() {
+        Some(stop) => {
+            let native_ids: std::collections::BTreeMap<String, String> =
+                serde_json::from_str(&native_ids_raw).unwrap_or_default();
+            Some(record_stop_notes(cx, id, &device, &native_ids, stop)?)
+        }
+        None => None,
+    };
+    // A kept turn ending or stop record also announces itself, so views and daemons refresh.
+    if before != state || update.state == AgentState::Paused || said || stop_payload.is_some() {
+        let mut payload = serde_json::json!({
+            "from": before,
+            "to": update.state,
+            "paused_until": paused_until,
+        });
+        if let Some(stop) = stop_payload {
+            payload["stop"] = stop;
+        }
         cx.emit(
             None,
             id.as_str(),
             EventType::AgentStateChanged,
             None,
-            serde_json::json!({
-                "from": before,
-                "to": update.state,
-                "paused_until": paused_until,
-            }),
+            payload,
         )?;
     }
     crate::ops::runs::sync_for_agent_state(cx, id, update.state, update.token_usage.as_ref())?;
