@@ -8,19 +8,22 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use board_proto::{
     AgentId, Board, BoardKind, BoardSlug, BoardStatus, ClaimedRun, ConflictKeySpec,
     DISPATCH_MAX_CLAIMS_DEFAULT, DISPATCH_MAX_CLAIMS_LIMIT, DeviceEntry, DeviceName, DeviceRole,
-    DispatchClaimRequest, DispatchClaimResponse, DispatchHoldReason, DispatchHoldSummary,
-    EventType, GIT_CLONE_CAPABILITY, GIT_CLONE_ON_DEMAND_FEATURE, HousekeepingAction, JudgeKind,
-    LEGACY_USAGE_ACCOUNT, LEGACY_USAGE_PROVIDER, Note, Priority, ResourceWeight, Run, RunId,
-    RunKind, RunOrigin, RunState, SchedulerPolicy, SchedulerWeights, ScoreBreakdown, Taint,
-    TaintEffect, TaintToleration, Task, TaskAffinity, TaskId, TaskOrigin, TaskSize, Timestamp,
-    Usage, W_AGE_MAX,
+    DeviceStatus, DispatchClaimRequest, DispatchClaimResponse, DispatchHoldReason,
+    DispatchHoldSummary, EventType, GIT_CLONE_CAPABILITY, GIT_CLONE_ON_DEMAND_FEATURE,
+    HousekeepingAction, JudgeKind, LEGACY_USAGE_ACCOUNT, LEGACY_USAGE_PROVIDER, Note, Priority,
+    ResourceWeight, Run, RunId, RunKind, RunOrigin, RunState, SchedulerPolicy, SchedulerWeights,
+    ScoreBreakdown, Taint, TaintEffect, TaintToleration, Task, TaskAffinity, TaskId, TaskOrigin,
+    TaskSize, Timestamp, Usage, W_AGE_MAX,
 };
 use chrono::DateTime;
 use rusqlite::{OptionalExtension, named_params, params};
 
 use crate::db::{Ctx, enum_str, parse_enum, parse_id, parse_json, proposal_sql, ready_sql, ts};
 use crate::error::{Result, invalid};
-use crate::ops::devices::{check_token_list, get_active_entry};
+use crate::ops::devices::{
+    check_token_list, get_active_entry,
+    list_entries_with_free_updated as list_device_entries_with_free_updated,
+};
 use crate::ops::expires;
 use crate::ops::judges::LIVE as LIVE_JUDGE;
 use crate::ops::runs::{
@@ -111,6 +114,17 @@ const ALL_MANAGED_KINDS: [RunKind; 9] = [
 
 /// Deduplication window for persisting `scheduler_holds` rows per `(board, task_id, reason)`.
 const HOLD_DEDUP_MS: i64 = 3_600_000;
+/// Minimum free-capacity ratio advantage (`peer_ratio - req_ratio`) required before the
+/// requesting device yields a candidate to an online eligible peer. Strict inequality prevents
+/// livelock: the peer(s) achieving the fleet maximum ratio always claim immediately.
+const LOAD_SPREAD_RATIO_EPS: f64 = 1e-6;
+/// Grace window (75s — past one 60s `reconcile_every` cycle, shorter than 90s
+/// `device_stale_secs`) during which a candidate yielded via `load_spread` waits for an online
+/// eligible peer to claim it before the requesting device takes it so work is never stranded.
+const PEER_YIELD_GRACE_MS: i64 = 75 * 1000;
+/// Window after which an old unclaimed `load_spread` hold expires so a later retry starts a
+/// fresh grace window instead of bypassing load spreading forever.
+const PEER_YIELD_WINDOW_MS: i64 = 10 * 60 * 1000;
 
 /// Validated `POST /v1/dispatch/claim` input passed into the `BEGIN IMMEDIATE` transaction.
 #[derive(Debug, Clone)]
@@ -349,6 +363,13 @@ pub(crate) fn claim(
     crate::ops::runs::sweep_waiting_external_write_locks(cx)?;
     let conflict_locks = load_conflict_locks(cx)?;
     let active_doing_leases = load_active_doing_leases(cx)?;
+    let all_devices = list_device_entries_with_free_updated(cx)?;
+    let req_free_updated_at = all_devices
+        .iter()
+        .find(|(d, _)| d.name == req.device)
+        .and_then(|(_, updated_at)| *updated_at);
+    let (active_managed_by_device, online_peers) =
+        build_online_peers(&req.device, &all_devices, &active_runs);
     let mut usage =
         get_bucket(cx, &req.quota_provider, &req.quota_account)?.and_then(|b| b.as_usage());
     if usage.is_none()
@@ -499,12 +520,18 @@ pub(crate) fn claim(
     };
 
     let mut remaining_units = req.free_units;
+    let mut req_active_managed_units = active_managed_by_device
+        .get(&req.device)
+        .copied()
+        .unwrap_or(0);
     let mut claimed_keys: HashSet<String> = HashSet::new();
     let mut claimed_task_kinds: HashSet<(TaskId, RunKind)> = HashSet::new();
     let mut claimed: Vec<ClaimedRun> = Vec::new();
     let mut first_pass_holds: Vec<HoldRecord> = Vec::new();
 
     for claim_round in 0..req.max_claims {
+        let (req_eff_free, req_cap, req_free_ratio) =
+            requesting_device_free_ratio(&device, remaining_units, req_active_managed_units);
         let mut round_holds: Vec<HoldRecord> = Vec::new();
         let mut eligible: Vec<(&Candidate, String, ScoreBreakdown)> = Vec::new();
 
@@ -599,7 +626,7 @@ pub(crate) fn claim(
             eligible.push((cand, chosen_runner, breakdown));
         }
 
-        // Capacity partition + Slurm backfill bonus.
+        // Capacity partition + cross-device load spreading + Slurm backfill bonus.
         let mut max_blocked_score = f64::NEG_INFINITY;
         let mut fitting: Vec<(&Candidate, String, ScoreBreakdown)> = Vec::new();
         for (cand, runner, breakdown) in eligible {
@@ -619,6 +646,26 @@ pub(crate) fn claim(
                     ),
                     conflict_key: None,
                 });
+            } else if let Some(detail) = should_yield_to_peer(
+                cx,
+                cand,
+                &device,
+                eff_repos,
+                &eff_taints,
+                req_active_managed_units,
+                req_eff_free,
+                req_cap,
+                req_free_ratio,
+                &online_peers,
+            )? {
+                round_holds.push(HoldRecord {
+                    key: cand.key.clone(),
+                    board: cand.board.clone(),
+                    task_id: cand.task_id.clone(),
+                    reason: DispatchHoldReason::LoadSpread,
+                    detail,
+                    conflict_key: None,
+                });
             } else {
                 fitting.push((cand, runner, breakdown));
             }
@@ -627,14 +674,15 @@ pub(crate) fn claim(
         if claim_round == 0 {
             first_pass_holds = round_holds;
         } else {
-            // Preserve quota holds triggered on follow-up rounds of a multi-claim burst
-            // (e.g., daily pace soft throttle capping a burst at 1 worker) so Trail Rule
-            // `scheduler_holds` and `holds_summary` always record the throttle.
-            first_pass_holds.extend(
-                round_holds
-                    .into_iter()
-                    .filter(|h| h.reason == DispatchHoldReason::Quota),
-            );
+            // Preserve quota and load-spread holds triggered on follow-up rounds of a
+            // multi-claim burst so Trail Rule `scheduler_holds` and `holds_summary` always
+            // record the throttle or peer yield.
+            first_pass_holds.extend(round_holds.into_iter().filter(|h| {
+                matches!(
+                    h.reason,
+                    DispatchHoldReason::Quota | DispatchHoldReason::LoadSpread
+                )
+            }));
         }
 
         if fitting.is_empty() {
@@ -672,6 +720,7 @@ pub(crate) fn claim(
             &active_policy,
         )?;
         remaining_units = remaining_units.saturating_sub(winner.cost_units);
+        req_active_managed_units = req_active_managed_units.saturating_add(winner.cost_units);
         claimed_keys.insert(winner.key.clone());
         if winner.kind != RunKind::Command {
             if let Some(ref tid) = winner.task_id {
@@ -728,6 +777,27 @@ pub(crate) fn claim(
         claimed.push(granted);
     }
 
+    // Refresh the requesting device's stored `free_units` and `free_units_updated_at` when it
+    // is already heartbeating (without touching `heartbeat_at` so staleness stays
+    // heartbeat-driven) so peers polling immediately after this call see fresh post-claim /
+    // interactive utilization without double-subtracting runs already reflected here.
+    if device.heartbeat_at.is_some() {
+        let updated_free = match device.capacity.map(|c| c.weight_units) {
+            Some(cap) => remaining_units.min(cap),
+            None => remaining_units,
+        };
+        let now_ms = cx.now_ms();
+        if device.free_units != Some(updated_free)
+            || req_free_updated_at.is_none_or(|at| at < now_ms)
+        {
+            cx.db.execute(
+                "UPDATE devices SET free_units = ?2, free_units_updated_at = ?3 \
+                 WHERE name = ?1 AND revoked_at IS NULL",
+                params![req.device.as_str(), updated_free, now_ms],
+            )?;
+        }
+    }
+
     // Persist deduplicated rolling telemetry holds for unclaimed candidates, then summarize.
     record_scheduler_holds(
         cx,
@@ -741,6 +811,283 @@ pub(crate) fn claim(
         claimed,
         holds_summary,
     })
+}
+
+struct OnlinePeer {
+    entry: DeviceEntry,
+    eff_taints: Vec<Taint>,
+    cap_units: u32,
+    effective_free: u32,
+    active_managed_units: u32,
+    free_ratio: f64,
+}
+
+fn build_online_peers(
+    req_device: &DeviceName,
+    all_devices: &[(DeviceEntry, Option<i64>)],
+    active_runs: &[Run],
+) -> (HashMap<DeviceName, u32>, Vec<OnlinePeer>) {
+    let mut active_managed_by_device: HashMap<DeviceName, u32> = HashMap::new();
+    let mut active_run_starts: HashMap<DeviceName, Vec<(i64, u32)>> = HashMap::new();
+    for run in active_runs {
+        if run.origin != RunOrigin::Managed
+            || !matches!(
+                run.state,
+                RunState::Leased | RunState::Starting | RunState::Running
+            )
+        {
+            continue;
+        }
+        *active_managed_by_device
+            .entry(run.device.clone())
+            .or_insert(0) += run.cost_units;
+        active_run_starts
+            .entry(run.device.clone())
+            .or_default()
+            .push((run.created_at.timestamp_millis(), run.cost_units));
+    }
+
+    let mut peers = Vec::new();
+    for (dev, free_units_updated_at) in all_devices {
+        if dev.name == *req_device || dev.drain || dev.status != DeviceStatus::Online {
+            continue;
+        }
+        let Some(cap_units) = dev.capacity.map(|c| c.weight_units).filter(|&u| u > 0) else {
+            continue;
+        };
+        let Some(reported_free) = dev.free_units else {
+            continue;
+        };
+        let Some(hb_ms) = dev.heartbeat_at.map(|t| t.timestamp_millis()) else {
+            continue;
+        };
+        let free_at_ms = free_units_updated_at.map_or(hb_ms, |u| u.max(hb_ms));
+        let all_active = active_managed_by_device
+            .get(&dev.name)
+            .copied()
+            .unwrap_or(0);
+        let post_update: u32 = active_run_starts.get(&dev.name).map_or(0, |starts| {
+            starts
+                .iter()
+                .filter(|(created_at, _)| *created_at > free_at_ms)
+                .map(|(_, units)| *units)
+                .sum()
+        });
+        let effective_free = reported_free
+            .saturating_sub(post_update)
+            .min(cap_units.saturating_sub(all_active));
+        if effective_free == 0 {
+            continue;
+        }
+        let eff_taints = effective_device_taints(dev);
+        let free_ratio = f64::from(effective_free) / f64::from(cap_units);
+        peers.push(OnlinePeer {
+            entry: dev.clone(),
+            eff_taints,
+            cap_units,
+            effective_free,
+            active_managed_units: all_active,
+            free_ratio,
+        });
+    }
+
+    peers.sort_by(|a, b| {
+        (a.active_managed_units > 0)
+            .cmp(&(b.active_managed_units > 0))
+            .then_with(|| b.free_ratio.total_cmp(&a.free_ratio))
+            .then_with(|| b.entry.preference.cmp(&a.entry.preference))
+            .then_with(|| b.effective_free.cmp(&a.effective_free))
+            .then_with(|| a.entry.name.cmp(&b.entry.name))
+    });
+    (active_managed_by_device, peers)
+}
+
+fn requesting_device_free_ratio(
+    device: &DeviceEntry,
+    remaining_units: u32,
+    req_active_managed_units: u32,
+) -> (u32, u32, f64) {
+    let (eff_free, cap) = match device.capacity.map(|c| c.weight_units).filter(|&u| u > 0) {
+        Some(cap) => {
+            let eff = remaining_units.min(cap.saturating_sub(req_active_managed_units));
+            (eff, cap.max(remaining_units))
+        }
+        None => {
+            let cap = remaining_units
+                .saturating_add(req_active_managed_units)
+                .max(1);
+            (remaining_units, cap)
+        }
+    };
+    (eff_free, cap, f64::from(eff_free) / f64::from(cap))
+}
+
+fn count_untolerated_soft_taints(taints: &[Taint], cand: &Candidate) -> usize {
+    let cand_weight = weight_label(cand.weight_tier);
+    taints
+        .iter()
+        .filter(|t| {
+            if t.effect != TaintEffect::PreferNoSchedule {
+                return false;
+            }
+            if is_tolerated(t, &cand.tolerations) {
+                return false;
+            }
+            if t.key == "weight"
+                && let Some(ref val) = t.value
+                && val != cand_weight
+            {
+                return false;
+            }
+            true
+        })
+        .count()
+}
+
+fn latest_candidate_run_activity_ms(
+    cx: &Ctx<'_>,
+    board: &BoardSlug,
+    task_id: Option<&TaskId>,
+) -> Result<Option<i64>> {
+    if let Some(tid) = task_id {
+        Ok(cx
+            .db
+            .prepare_cached(
+                "SELECT MAX(CASE WHEN updated_at > created_at THEN updated_at ELSE created_at END) \
+                 FROM runs \
+                 WHERE origin = 'managed' AND task_id = ?1",
+            )?
+            .query_row([tid.as_str()], |r| r.get(0))?)
+    } else {
+        Ok(cx
+            .db
+            .prepare_cached(
+                "SELECT MAX(CASE WHEN updated_at > created_at THEN updated_at ELSE created_at END) \
+                 FROM runs \
+                 WHERE origin = 'managed' AND board = ?1 AND task_id IS NULL",
+            )?
+            .query_row([board.as_str()], |r| r.get(0))?)
+    }
+}
+
+fn load_spread_grace_elapsed(cx: &Ctx<'_>, cand: &Candidate) -> Result<bool> {
+    let now = cx.now_ms();
+    let window_start = now.saturating_sub(PEER_YIELD_WINDOW_MS);
+    let after_run = latest_candidate_run_activity_ms(cx, &cand.board, cand.task_id.as_ref())?
+        .unwrap_or(i64::MIN);
+    let floor = window_start.max(after_run);
+    let first_hold_at: Option<i64> = cx
+        .db
+        .prepare_cached(
+            "SELECT MIN(at) FROM scheduler_holds \
+             WHERE board IS ?1 AND task_id IS ?2 AND reason = 'load_spread' \
+               AND at > ?3",
+        )?
+        .query_row(
+            params![
+                cand.board.as_str(),
+                cand.task_id.as_ref().map(TaskId::as_str),
+                floor,
+            ],
+            |r| r.get(0),
+        )?;
+    Ok(first_hold_at.is_some_and(|at| now.saturating_sub(at) >= PEER_YIELD_GRACE_MS))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn should_yield_to_peer(
+    cx: &Ctx<'_>,
+    cand: &Candidate,
+    device: &DeviceEntry,
+    eff_repos: &[String],
+    eff_taints: &[Taint],
+    req_active_managed_units: u32,
+    req_eff_free: u32,
+    req_cap: u32,
+    req_free_ratio: f64,
+    online_peers: &[OnlinePeer],
+) -> Result<Option<String>> {
+    // An idle device with zero active managed runs always claims immediately (preventing
+    // fixed `reserve_runs` deductions on smaller-capacity hosts from starving them while
+    // guaranteeing livelock-freedom).
+    if req_active_managed_units == 0 || online_peers.is_empty() {
+        return Ok(None);
+    }
+    if cand
+        .affinity
+        .as_ref()
+        .and_then(|a| a.prefer_device.as_ref())
+        == Some(&device.name)
+    {
+        return Ok(None);
+    }
+
+    let req_soft_taints = count_untolerated_soft_taints(eff_taints, cand);
+    let req_has_warm_repo = cand.needs_local_repo
+        && cand
+            .repo
+            .as_ref()
+            .is_some_and(|r| eff_repos.iter().any(|dr| dr == r));
+
+    let mut chosen_peer: Option<&OnlinePeer> = None;
+    for peer in online_peers {
+        let peer_is_less_loaded = peer.active_managed_units == 0
+            || peer.free_ratio > req_free_ratio + LOAD_SPREAD_RATIO_EPS;
+        if !peer_is_less_loaded {
+            continue;
+        }
+        if peer.effective_free < cand.cost_units {
+            continue;
+        }
+        if count_untolerated_soft_taints(&peer.eff_taints, cand) > req_soft_taints {
+            continue;
+        }
+        if req_has_warm_repo
+            && !peer
+                .entry
+                .repos
+                .iter()
+                .any(|dr| Some(dr.as_str()) == cand.repo.as_deref())
+        {
+            continue;
+        }
+        let Ok(peer_runner) = filter_candidate(
+            cand,
+            &peer.eff_taints,
+            &peer.entry.capabilities,
+            &peer.entry.runners,
+            &peer.entry.repos,
+            &peer.entry.protocol_features,
+        ) else {
+            continue;
+        };
+        if llm_spawn_fail_backoff(cx, &peer.entry.name, &peer_runner, cand)?.is_some() {
+            continue;
+        }
+        chosen_peer = Some(peer);
+        break;
+    }
+
+    let Some(peer) = chosen_peer else {
+        return Ok(None);
+    };
+    if load_spread_grace_elapsed(cx, cand)? {
+        return Ok(None);
+    }
+
+    Ok(Some(format!(
+        "{} yielded by {} ({req_eff_free}/{req_cap}u free, {:.0}%, {}u active) to online peer {} ({}/{}u free, {:.0}%, {}u active, cost {}u)",
+        cand.title,
+        device.name,
+        req_free_ratio * 100.0,
+        req_active_managed_units,
+        peer.entry.name,
+        peer.effective_free,
+        peer.cap_units,
+        peer.free_ratio * 100.0,
+        peer.active_managed_units,
+        cand.cost_units,
+    )))
 }
 
 struct HoldRecord {
@@ -762,13 +1109,14 @@ fn is_recorded_hold_reason(reason: DispatchHoldReason) -> bool {
             | DispatchHoldReason::Taint
             | DispatchHoldReason::Requires
             | DispatchHoldReason::SpawnBackoff
+            | DispatchHoldReason::LoadSpread
     )
 }
 
 /// Persists compact hold telemetry rows (rate-limited to one row per `(board, task_id,
-/// reason, conflict_key, policy_version)` per hour) so `GET /v1/stats/scheduler` and
-/// `conflict_hot` pathology detection have exact empirical hold counts without bloating
-/// the database.
+/// reason, conflict_key, policy_version)` per hour, or per `load_spread` yield episode) so
+/// `GET /v1/stats/scheduler` and `conflict_hot` pathology detection have exact empirical hold
+/// counts without bloating the database.
 fn record_scheduler_holds(
     cx: &Ctx<'_>,
     device: &DeviceName,
@@ -777,7 +1125,7 @@ fn record_scheduler_holds(
     claimed_keys: &HashSet<String>,
 ) -> Result<()> {
     let now = cx.now_ms();
-    let cutoff = now.saturating_sub(HOLD_DEDUP_MS);
+    let default_cutoff = now.saturating_sub(HOLD_DEDUP_MS);
     let mut seen_this_call: HashSet<(&str, Option<&str>, DispatchHoldReason, Option<&str>)> =
         HashSet::new();
     for hold in holds {
@@ -789,6 +1137,14 @@ fn record_scheduler_holds(
         if !seen_this_call.insert((hold.board.as_str(), task_str, hold.reason, ck_str)) {
             continue;
         }
+        let cutoff = if hold.reason == DispatchHoldReason::LoadSpread {
+            let run_floor =
+                latest_candidate_run_activity_ms(cx, &hold.board, hold.task_id.as_ref())?
+                    .unwrap_or(i64::MIN);
+            now.saturating_sub(PEER_YIELD_GRACE_MS).max(run_floor)
+        } else {
+            default_cutoff
+        };
         let reason_str = enum_str(&hold.reason);
         let already: bool = cx
             .db

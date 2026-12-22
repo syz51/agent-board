@@ -1586,6 +1586,40 @@ fn admin(cmd: AdminCommand, json: bool) -> anyhow::Result<()> {
                 println!("{}", serde_json::to_string_pretty(&cmp)?);
             } else {
                 println!("{}", ops::render_replay_comparison(&cmp));
+                let fmt_runs = |runs: &std::collections::BTreeMap<board_proto::DeviceName, u32>| {
+                    runs.iter()
+                        .map(|(d, n)| format!("{d}={n}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                if let Some(ref c) = cmp.candidate {
+                    println!(
+                        "device_util_gini:  {:>16.4} {:>16.4} {:>+12.4}",
+                        cmp.baseline.device_utilization_gini,
+                        c.device_utilization_gini,
+                        c.device_utilization_gini - cmp.baseline.device_utilization_gini
+                    );
+                    if !cmp.baseline.device_runs.is_empty() || !c.device_runs.is_empty() {
+                        println!(
+                            "device_runs ({}): {}",
+                            cmp.baseline.policy_version,
+                            fmt_runs(&cmp.baseline.device_runs)
+                        );
+                        println!(
+                            "device_runs ({}): {}",
+                            c.policy_version,
+                            fmt_runs(&c.device_runs)
+                        );
+                    }
+                } else {
+                    println!(
+                        "  device_util_gini: {:.4}",
+                        cmp.baseline.device_utilization_gini
+                    );
+                    if !cmp.baseline.device_runs.is_empty() {
+                        println!("  device_runs:     {}", fmt_runs(&cmp.baseline.device_runs));
+                    }
+                }
             }
         }
         AdminCommand::DeviceUpdate { .. } => {

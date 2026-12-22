@@ -1829,7 +1829,18 @@ Section 3.3).
        `started_at IS NULL` or `ended_at - started_at <= 30s`, holding with `spawn_backoff` and
        recording hourly-deduplicated `scheduler_holds` rows without blocking alternate eligible
        devices; cleared early when the task/batch updates or another managed run succeeds on that
-       `(device, runner)` or `(subject, kind)`), and weighted `free_units` fit.
+       `(device, runner)` or `(subject, kind)`), weighted `free_units` fit, and cross-device
+       load spreading: once the requesting device already has at least one active managed run
+       (`leased | starting | running`), when a fitting candidate can also run on an online
+       (`heartbeat_at` within `device_stale_secs`), non-draining peer with sufficient effective
+       `free_units`, equal or fewer un-tolerated `PreferNoSchedule` taints, warm-repo parity,
+       no `spawn_backoff`, and either zero active managed runs or a strictly higher
+       free-capacity ratio (`free_units / capacity`), and the candidate does not explicitly set
+       `affinity.prefer_device` to the caller, the requesting device yields it with
+       `load_spread` (recording one Trail Rule `scheduler_holds` row per yield episode and
+       refreshing the caller's stored `free_units` when already heartbeating) for up to a
+       75-second anti-stranding grace window before taking it anyway so sleeping or
+       locally-holding peers never strand work.
     4. **Strict Economic Score & Backfill**: scores candidates in strict non-overlapping bands:
        `kind`, then `expedited` above normal `effective_priority` (`expedited P1..P3 > P1 > P2 > P3`), then explicit Frontier `rank` (`1..K`)
        strictly above unranked deterministic WSJF (`impact / size_weight`, `report_count`, blocker
@@ -2053,8 +2064,8 @@ Generic, config-driven telemetry and scheduled-job endpoints shared by `board re
   [--json]` opens `<file>` strictly read-only and deterministically replays historical
   tasks/runs under both the active baseline policy and an optional candidate policy,
   printing a comparative table (or `[ReplayComparison]` JSON) of `tasks_scheduled`,
-  `p50_wait_secs`, `p90_wait_secs`, `fair_share_gini`, `conflict_blocks`, `backfill_count`,
-  and `locality_hits`. Over HTTP with a `--user` token, `board admin device-update <name>`
+  `p50_wait_secs`, `p90_wait_secs`, `fair_share_gini`, `device_utilization_gini`,
+  `device_runs`, `conflict_blocks`, `backfill_count`, and `locality_hits`. Over HTTP with a `--user` token, `board admin device-update <name>`
   calls `PATCH /v1/admin/devices/{name}`, and `board devices` lists `GET /v1/devices`.
 
 ### CLI output for scripts

@@ -1807,6 +1807,13 @@ pub struct ReplayMetrics {
     pub p90_wait_secs: Option<f64>,
     /// Gini coefficient of per-board scheduled `weight_unit_minutes` (`0.0` = equal, `1.0` = max skew).
     pub fair_share_gini: f64,
+    /// Gini coefficient of per-device normalized utilization (`weight_unit_minutes / capacity_units`)
+    /// across non-draining eligible runner devices (`0.0` = proportional to capacity, `1.0` = max skew).
+    #[serde(default)]
+    pub device_utilization_gini: f64,
+    /// Per-device count of scheduled runs in this replay pass.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub device_runs: BTreeMap<DeviceName, u32>,
     pub conflict_blocks: u32,
     pub backfill_count: u32,
     pub locality_hits: u32,
@@ -2682,12 +2689,32 @@ mod tests {
         assert_eq!(req.quota_bucket, None);
         assert_eq!(req.max_claims, None);
 
-        // Open enums deserialize future values as Unknown.
+        // Open enums deserialize known and future values cleanly.
+        assert_eq!(
+            serde_json::from_value::<DispatchHoldReason>(serde_json::json!("load_spread")).unwrap(),
+            DispatchHoldReason::LoadSpread
+        );
+        assert_eq!(
+            serde_json::to_value(DispatchHoldReason::LoadSpread).unwrap(),
+            serde_json::json!("load_spread")
+        );
         assert_eq!(
             serde_json::from_value::<DispatchHoldReason>(serde_json::json!("future_reason"))
                 .unwrap(),
             DispatchHoldReason::Unknown
         );
+        // Older ReplayMetrics payloads without fleet-balance fields deserialize with defaults.
+        let legacy_replay: ReplayMetrics = serde_json::from_value(serde_json::json!({
+            "policy_version": "v1-default",
+            "tasks_scheduled": 12,
+            "fair_share_gini": 0.1,
+            "conflict_blocks": 0,
+            "backfill_count": 1,
+            "locality_hits": 12
+        }))
+        .unwrap();
+        assert_eq!(legacy_replay.device_utilization_gini, 0.0);
+        assert!(legacy_replay.device_runs.is_empty());
         assert_eq!(
             serde_json::from_value::<HousekeepingAction>(serde_json::json!({
                 "action": "future_cleanup",
