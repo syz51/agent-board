@@ -12531,3 +12531,337 @@ async fn verdict_hold_skips_unchanged_pending_proposal_until_change_or_blocker_d
         "held fast-lane proposal must neither re-dispatch verdict nor starve goal review: {cf_hold}"
     );
 }
+
+#[tokio::test]
+async fn verdict_hold_post_terminal_run_patch_does_not_swallow_waking_changes() {
+    let t = T::new();
+    let tok = create_device(&t, "mac-pro").await;
+    t.register(WORKER, Some(REPO), None).await;
+    t.register(REVIEWER, Some(REPO), None).await;
+
+    let (s, v) = t
+        .as_user(
+            "POST",
+            "/v1/boards",
+            Some(json!({
+                "slug": "manual",
+                "title": "Manual",
+                "repos": [REPO],
+                "autopilot": false,
+                "verdict_judges": true,
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+
+    let blocker = t.task(WORKER, "manual", "Compute counts first").await;
+    let prop = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "manual",
+                "title": "Proposal: Act on counts",
+                "body": "Proposal: wait for counts",
+                "priority": "p2",
+                "auto": false,
+                "blockers": [blocker],
+            }),
+        )
+        .await;
+
+    let claim_verdict = || {
+        json!({
+            "device": "mac-pro",
+            "free_units": 8,
+            "runners": ["acp", "t3", "deterministic"],
+            "repos": [REPO],
+            "supported_kinds": ["verdict"],
+            "max_claims": 2,
+        })
+    };
+
+    t.advance(TimeDelta::seconds(95));
+    let (s, c1) = claim_as(&t, &tok, claim_verdict()).await;
+    assert_eq!(s, 200, "{c1}");
+    let run1 = c1["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{run1}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": REVIEWER })),
+        )
+        .await
+        .0,
+        200
+    );
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{prop}/notes"),
+        Some(REVIEWER),
+        Some(json!({
+            "agent": REVIEWER,
+            "kind": "decision",
+            "text": "No verdict yet; waiting on blocker."
+        })),
+    )
+    .await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{run1}"),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // 1. A waking note arrives AFTER `run1` succeeded, followed by an async post-terminal
+    //    `transcript_uri`/`transcript_sha256` PATCH on `run1`. The post-terminal PATCH must
+    //    NOT advance `end_seq` past the waking note.
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{prop}/notes"),
+        Some(WORKER),
+        Some(json!({
+            "agent": WORKER,
+            "kind": "note",
+            "text": "Added new evidence after run1 succeeded."
+        })),
+    )
+    .await;
+    let (ps, pv) = send_as(
+        &t,
+        &tok,
+        "PATCH",
+        &format!("/v1/runs/{run1}"),
+        None,
+        Some(json!({
+            "transcript_uri": "s3://bucket/run1.jsonl",
+            "transcript_sha256": "deadbeef0123456789"
+        })),
+    )
+    .await;
+    assert_eq!(ps, 200, "{pv}");
+
+    let (s, c2) = claim_as(&t, &tok, claim_verdict()).await;
+    assert_eq!(s, 200, "{c2}");
+    assert_eq!(
+        c2["claimed"][0]["tasks"],
+        json!([prop]),
+        "post-terminal transcript_uri PATCH must not swallow intervening waking note: {c2}"
+    );
+    let run2 = c2["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+
+    // 2. Same check for a blocker finishing (`task_done`) followed by a post-terminal
+    //    `transcript_uri` PATCH (and with the judge leaving no note during `run2`, then
+    //    a note from the same agent after `succeeded` must NOT be misclassified as in-run).
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{run2}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": REVIEWER })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{run2}"),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    assert_eq!(t.claim(WORKER, &blocker).await.0, 200);
+    assert_eq!(t.done(WORKER, &blocker, check(0)).await.0.as_u16(), 200);
+    let (ps, pv) = send_as(
+        &t,
+        &tok,
+        "PATCH",
+        &format!("/v1/runs/{run2}"),
+        None,
+        Some(json!({
+            "transcript_uri": "s3://bucket/run2.jsonl",
+            "transcript_sha256": "0123456789abcdef"
+        })),
+    )
+    .await;
+    assert_eq!(ps, 200, "{pv}");
+
+    let (s, c3) = claim_as(&t, &tok, claim_verdict()).await;
+    assert_eq!(s, 200, "{c3}");
+    assert_eq!(
+        c3["claimed"][0]["tasks"],
+        json!([prop]),
+        "post-terminal transcript_uri PATCH must not swallow intervening blocker task_done: {c3}"
+    );
+}
+
+#[tokio::test]
+async fn revalidate_verdict_rejects_stale_candidate_after_concurrent_batched_verdict_run() {
+    use board_proto::{DispatchClaimRequest, RunKind};
+
+    let t = T::new();
+    let tok_a = create_device(&t, "runner-a").await;
+    create_device(&t, "runner-b").await;
+    t.register(WORKER, Some(REPO), None).await;
+    t.register(REVIEWER, Some(REPO), None).await;
+
+    let (s, v) = t
+        .as_user(
+            "POST",
+            "/v1/boards",
+            Some(json!({
+                "slug": "manual",
+                "title": "Manual",
+                "repos": [REPO],
+                "autopilot": false,
+                "verdict_judges": true,
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+
+    // Start with `prop2` alone so `runner-b`'s `prepare_claim` produces a verdict candidate
+    // covering `[prop2]`.
+    let prop2 = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "manual",
+                "title": "Proposal: Secondary batch item",
+                "body": "Proposal: p2 item",
+                "priority": "p2",
+                "auto": false,
+            }),
+        )
+        .await;
+    t.advance(TimeDelta::seconds(95));
+
+    let req_b = crate::ops::dispatch::validate_claim(DispatchClaimRequest {
+        device: "runner-b".parse().unwrap(),
+        free_units: 8,
+        runners: vec![
+            "acp".to_owned(),
+            "t3".to_owned(),
+            "deterministic".to_owned(),
+        ],
+        capabilities: Vec::new(),
+        repos: vec![REPO.to_owned()],
+        supported_kinds: vec![RunKind::Verdict],
+        quota_bucket: None,
+        max_claims: Some(1),
+    })
+    .unwrap();
+    let db = t.state.db();
+    let prep_b = db
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::prepare_claim(cx, req_b)
+        })
+        .unwrap();
+
+    // Between `runner-b`'s `prepare_claim` and `commit_claim`, a higher-priority `prop1`
+    // appears and `runner-a` claims and completes a batched verdict run `[prop1, prop2]`
+    // whose `runs.task_id` / `events.task` is `prop1` (so `prop2` is non-primary).
+    let prop1 = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "manual",
+                "title": "Proposal: Primary batch item",
+                "body": "Proposal: p1 item",
+                "priority": "p1",
+                "auto": false,
+            }),
+        )
+        .await;
+    t.advance(TimeDelta::seconds(95));
+    let (s, c_a) = claim_as(
+        &t,
+        &tok_a,
+        json!({
+            "device": "runner-a",
+            "free_units": 8,
+            "runners": ["acp", "t3", "deterministic"],
+            "repos": [REPO],
+            "supported_kinds": ["verdict"],
+            "max_claims": 1,
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{c_a}");
+    assert_eq!(c_a["claimed"][0]["tasks"], json!([prop1, prop2]));
+    assert_eq!(c_a["claimed"][0]["run"]["task_id"], json!(prop1));
+    let run_a = c_a["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_a,
+            "PATCH",
+            &format!("/v1/runs/{run_a}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": REVIEWER })),
+        )
+        .await
+        .0,
+        200
+    );
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{prop2}/notes"),
+        Some(REVIEWER),
+        Some(json!({
+            "agent": REVIEWER,
+            "kind": "decision",
+            "text": "No verdict yet; waiting on external evidence."
+        })),
+    )
+    .await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_a,
+            "PATCH",
+            &format!("/v1/runs/{run_a}"),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // `runner-b` now commits its stale `PreparedClaim` for `[prop2]`. Because `run_a`
+    // created/updated a verdict run on the same board since `prep_b`'s snapshot (even though
+    // `run_a`'s `events.task` was `prop1`, not `prop2`), revalidation must reject the stale
+    // candidate instead of double-dispatching `prop2`.
+    let res_b = db
+        .write(
+            || t.state.now(),
+            t.state.settings(),
+            |cx| crate::ops::dispatch::commit_claim(cx, "dispatch:runner-b", prep_b),
+        )
+        .unwrap();
+    assert!(
+        res_b.claimed.is_empty(),
+        "stale verdict candidate for non-primary batched task {prop2} must be rejected: {res_b:?}"
+    );
+}

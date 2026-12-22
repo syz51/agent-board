@@ -11247,3 +11247,122 @@ async fn verdict_judge_retries_after_judge_retry_when_task_unreadable_after_end(
         "unreadable proposal must be retried after JUDGE_RETRY"
     );
 }
+
+#[tokio::test]
+async fn verdict_judge_holds_proposal_with_already_dropped_blocker() {
+    let minute = chrono::Duration::minutes(1);
+
+    // 1. Proposal whose blocker is ALREADY `dropped` when the verdict judge finishes must
+    //    stay held (not enter an infinite re-dispatch loop on every reconcile tick).
+    {
+        let mut p = proposal("factory-10", None, 0);
+        p.blockers = vec!["factory-9".parse().unwrap()];
+        let mut blk = ready_task("factory-9", board_proto::Priority::P2, -10);
+        blk.status = TaskStatus::Dropped;
+        let mut e = judges_env(std::slice::from_ref(&p));
+        e.t3.ids
+            .lock()
+            .unwrap()
+            .extend([J1.to_owned(), J2.to_owned()]);
+
+        e.daemon.reconcile(at()).await.unwrap();
+        assert_eq!(worker_starts(&e.t3).len(), 1);
+
+        let pending = task_note(
+            1,
+            &p,
+            &format!("t3:{J1}"),
+            "decision",
+            "No verdict yet; waiting on follow-up.",
+        );
+        review_detail(&e, &p, vec![pending]);
+        review_detail(&e, &blk, vec![]);
+        judges_at_work(&e, &[judge(J1, "verdict", &["factory-10"], false)]);
+
+        e.daemon.reconcile(at() + minute).await.unwrap();
+        assert_eq!(worker_starts(&e.t3).len(), 1);
+        assert!(
+            e.daemon.state.judge_retry["verdict:factory-10"]
+                .undone_blockers
+                .is_empty(),
+            "already-dropped blocker must not be recorded in undone_blockers"
+        );
+
+        // Next tick and past JUDGE_RETRY must NOT re-dispatch another verdict judge.
+        e.daemon.reconcile(at() + minute * 2).await.unwrap();
+        e.daemon
+            .reconcile(at() + minute + board::daemon::JUDGE_RETRY)
+            .await
+            .unwrap();
+        assert_eq!(
+            worker_starts(&e.t3).len(),
+            1,
+            "proposal with already-dropped blocker must stay held, not re-dispatch"
+        );
+    }
+
+    // 2. An `open` blocker that later becomes `dropped` DOES wake the held proposal once,
+    //    and if the next judge still leaves it pending, it stays held thereafter.
+    {
+        let mut p = proposal("factory-10", None, 0);
+        p.blockers = vec!["factory-9".parse().unwrap()];
+        let mut blk = ready_task("factory-9", board_proto::Priority::P2, -10);
+        blk.status = TaskStatus::Open;
+        let mut e = judges_env(std::slice::from_ref(&p));
+        e.t3.ids
+            .lock()
+            .unwrap()
+            .extend([J1.to_owned(), J2.to_owned()]);
+
+        e.daemon.reconcile(at()).await.unwrap();
+        assert_eq!(worker_starts(&e.t3).len(), 1);
+
+        let n1 = task_note(
+            1,
+            &p,
+            &format!("t3:{J1}"),
+            "decision",
+            "No verdict yet; waiting on factory-9.",
+        );
+        review_detail(&e, &p, vec![n1.clone()]);
+        review_detail(&e, &blk, vec![]);
+        judges_at_work(&e, &[judge(J1, "verdict", &["factory-10"], false)]);
+        e.daemon.reconcile(at() + minute).await.unwrap();
+        assert_eq!(
+            e.daemon.state.judge_retry["verdict:factory-10"].undone_blockers,
+            vec!["factory-9".parse::<board_proto::TaskId>().unwrap()]
+        );
+
+        // Transition blocker from Open -> Dropped -> wakes proposal once.
+        blk.status = TaskStatus::Dropped;
+        review_detail(&e, &blk, vec![]);
+        e.daemon.reconcile(at() + minute * 2).await.unwrap();
+        assert_eq!(
+            worker_starts(&e.t3).len(),
+            2,
+            "open blocker transitioning to dropped must wake held proposal"
+        );
+
+        // Second judge also leaves pending while blocker is now already dropped -> stays held.
+        let n2 = task_note(
+            2,
+            &p,
+            &format!("t3:{J2}"),
+            "decision",
+            "No verdict yet; still pending.",
+        );
+        review_detail(&e, &p, vec![n1, n2]);
+        judges_at_work(&e, &[judge(J2, "verdict", &["factory-10"], false)]);
+        e.daemon.reconcile(at() + minute * 3).await.unwrap();
+        e.daemon.reconcile(at() + minute * 4).await.unwrap();
+        e.daemon
+            .reconcile(at() + minute * 3 + board::daemon::JUDGE_RETRY)
+            .await
+            .unwrap();
+        assert_eq!(
+            worker_starts(&e.t3).len(),
+            2,
+            "second judge leaving pending with now-dropped blocker must stay held"
+        );
+    }
+}

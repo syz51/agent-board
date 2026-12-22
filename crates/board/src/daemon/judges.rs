@@ -2326,9 +2326,10 @@ impl<T: T3 + 'static> Daemon<T> {
                             for (blocker_id, b_read) in
                                 detail.task.blockers.iter().zip(blocker_reads)
                             {
-                                let is_done =
-                                    b_read.is_ok_and(|bd| bd.task.status == TaskStatus::Done);
-                                if !is_done {
+                                let is_terminal = b_read.is_ok_and(|bd| {
+                                    matches!(bd.task.status, TaskStatus::Done | TaskStatus::Dropped)
+                                });
+                                if !is_terminal {
                                     undone_blockers.push(blocker_id.clone());
                                 }
                             }

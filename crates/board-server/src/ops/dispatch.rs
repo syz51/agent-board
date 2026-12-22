@@ -2201,6 +2201,17 @@ fn revalidate_candidate_db(
             Ok(true)
         }
         RunKind::Verdict => {
+            if fresh.write_max_event_seq != fresh.read_max_event_seq
+                && cx.exists(
+                    "SELECT 1 FROM events \
+                     WHERE board = ?1 AND seq > ?2 \
+                       AND type IN ('run_created', 'run_updated') \
+                       AND json_extract(payload, '$.kind') = 'verdict'",
+                    params![cand.board.as_str(), fresh.read_max_event_seq],
+                )?
+            {
+                return Ok(false);
+            }
             let sql = format!(
                 "SELECT 1 FROM tasks t \
                  WHERE t.id = :id AND t.board = :board \
@@ -2218,17 +2229,6 @@ fn revalidate_candidate_db(
                     .optional()?
                     .is_some();
                 if !exists {
-                    return Ok(false);
-                }
-                if fresh.write_max_event_seq != fresh.read_max_event_seq
-                    && cx.exists(
-                        "SELECT 1 FROM events \
-                         WHERE task = ?1 AND seq > ?2 \
-                           AND type IN ('run_created', 'run_updated') \
-                           AND json_extract(payload, '$.kind') = 'verdict'",
-                        params![tid.as_str(), fresh.read_max_event_seq],
-                    )?
-                {
                     return Ok(false);
                 }
             }
@@ -4667,7 +4667,16 @@ fn load_latest_succeeded_verdict_runs(
          ORDER BY r.ended_at DESC, r.rowid DESC",
     )?;
     let mut seq_stmt = cx.db.prepare_cached(
-        "SELECT MIN(e.seq), MAX(e.seq) \
+        "SELECT MIN(e.seq), \
+                COALESCE( \
+                    MAX(CASE \
+                        WHEN e.type = 'run_updated' \
+                             AND json_extract(e.payload, '$.to') = 'succeeded' THEN e.seq \
+                        WHEN e.type = 'run_created' \
+                             AND json_extract(e.payload, '$.state') = 'succeeded' THEN e.seq \
+                    END), \
+                    MAX(e.seq) \
+                ) \
          FROM events e \
          WHERE json_extract(e.payload, '$.run_id') = ?1 \
            AND e.type IN ('run_created', 'run_updated')",
