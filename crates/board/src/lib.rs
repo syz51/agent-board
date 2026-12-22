@@ -28,6 +28,7 @@ pub mod runner;
 pub mod state;
 pub mod t3;
 pub mod t3_mcp;
+pub mod transcript;
 pub mod usage;
 pub mod worktree;
 

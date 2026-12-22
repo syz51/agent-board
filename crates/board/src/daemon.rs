@@ -14834,7 +14834,7 @@ fn valid_transcript_uri(uri: &str) -> bool {
     !trimmed.is_empty()
         && trimmed == uri
         && trimmed.chars().count() <= TRANSCRIPT_URI_MAX_CHARS
-        && !trimmed.chars().any(char::is_control)
+        && !trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
 fn archive_retry_delay(attempts: u32) -> TimeDelta {
@@ -14920,7 +14920,14 @@ async fn run_archive_command(cfg: &ArchiveConfig, job: &TranscriptArchiveJob) ->
         .map(str::trim)
         .find(|line| !line.is_empty())
         .map(str::to_owned);
-    printed_uri.or(default_uri).ok_or_else(|| {
+    // Upload tools like `storagectl put {file} {uri}` print human status text on stdout
+    // (`sent /path/file.jsonl to cloud:archive/...`). Only override `default_uri` when
+    // stdout is a bare single-token URI without whitespace.
+    let bare_printed = printed_uri
+        .as_ref()
+        .filter(|line| !line.chars().any(char::is_whitespace))
+        .cloned();
+    bare_printed.or(default_uri).or(printed_uri).ok_or_else(|| {
         anyhow::anyhow!(
             "archive command {:?} printed no URI on stdout and [archive] uri_prefix is not set",
             program
