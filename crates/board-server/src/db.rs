@@ -58,6 +58,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0041_device_sleepable.sql"),
     include_str!("../migrations/0042_task_expedited.sql"),
     include_str!("../migrations/0043_board_reserve_exempt.sql"),
+    include_str!("../migrations/0044_api_errors_task.sql"),
 ];
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
