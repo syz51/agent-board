@@ -408,15 +408,21 @@ server-upgrade)
     [ "$(cat "$lock/owner" 2>/dev/null)" = "$token" ] ||
         fail "this run no longer holds the upgrade lock in $clone: run again"
     # Keep the lock mtime fresh during long --build or image pull steps so the 30-minute
-    # idle-lock reaper never replaces a legitimately running server upgrade.
+    # idle-lock reaper never replaces a legitimately running server upgrade. Redirect stdio
+    # and kill the child sleep on TERM so ssh/test pipes close immediately on exit.
     (
+        sleep_pid=""
+        trap 'if [ -n "$sleep_pid" ]; then kill "$sleep_pid" >/dev/null 2>&1 || true; fi; exit 0' TERM INT HUP
         while [ "$(cat "$lock/owner" 2>/dev/null)" = "$token" ]; do
             touch "$lock" 2>/dev/null || true
-            sleep 60
+            sleep 60 &
+            sleep_pid=$!
+            wait "$sleep_pid" 2>/dev/null || break
+            sleep_pid=""
         done
-    ) &
+    ) </dev/null >/dev/null 2>&1 &
     lock_hb_pid=$!
-    trap 'kill "$lock_hb_pid" >/dev/null 2>&1 || true' EXIT
+    trap 'kill "$lock_hb_pid" >/dev/null 2>&1 || true; wait "$lock_hb_pid" >/dev/null 2>&1 || true' EXIT
     data=$(dirname "$db")
     if [ ! -r "$data" ] || [ ! -w "$data" ]; then
         fail "$(id -un) cannot read and write $data, where the backup goes: run the server steps as root"
