@@ -10457,10 +10457,9 @@ impl<T: T3 + 'static> Daemon<T> {
         entry.worktree_path = resolved_wt_path.clone();
 
         // Check all live T3 threads in `entry.project` when this worker ran on T3 or a T3
-        // runner is configured on this device (skip on ACP-only / headless hosts where T3 is
-        // absent so `running_threads` does not fail closed).
-        let check_t3_threads =
-            is_t3_worker || self.runner.kind() == "t3" || self.runners.get("t3").is_some();
+        // runner is registered on this device (skip on ACP-only / headless hosts where no T3
+        // runner is registered so `running_threads` does not fail closed).
+        let check_t3_threads = is_t3_worker || self.runners.get("t3").is_some();
         let mut live_other_thread: Option<String> = None;
         if check_t3_threads {
             match tokio::time::timeout(
@@ -24659,6 +24658,7 @@ done
         let mut daemon = srv
             .make_daemon(&home, cfg, UsageSource::Server)
             .with_clock(Arc::new(move || t0));
+        daemon.t3 = Arc::new(T3Cli::locate(Some(Path::new("/nonexistent/t3-missing"))));
         daemon.runners =
             RunnerRegistry::new().with_runner(Arc::clone(&fake_acp) as Arc<dyn Runner>);
         daemon.worktrees = daemon.worktrees.clone().with_test_copy_fallback();
