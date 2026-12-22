@@ -621,6 +621,7 @@ async fn relay_passively_accounts_interactive_sessions_in_daemon_db_without_extr
         branch: Some("task/factory-1".to_owned()),
         cost_units: 2,
         pid: None,
+        process_identity: None,
         state: LocalRunState::Running,
         lease_expires_at: None,
         created_at: now,

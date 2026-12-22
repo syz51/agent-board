@@ -18,13 +18,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Home;
 use crate::daemon::{UnsureMessage, UnsureWakes, Wake, WakeQueue, WatchState};
+pub use crate::process_identity::ProcessIdentity;
 use crate::worktree::{WORKTREES_STATE_NAME, WorktreeRecord, WorktreeStatus, WorktreeStore};
 
 /// Filename of the local daemon SQLite database inside `$BOARD_HOME/state/`.
 pub const DAEMON_DB_NAME: &str = "daemon.db";
 
 /// Current `PRAGMA user_version` of `daemon.db`.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 const LEGACY_WATCH_NAME: &str = "watch";
 const KV_MIGRATED_WATCH: &str = "migrated_watch_json";
@@ -93,6 +94,8 @@ pub struct LocalRunRecord {
     pub branch: Option<String>,
     pub cost_units: u32,
     pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_identity: Option<ProcessIdentity>,
     pub state: LocalRunState,
     pub lease_expires_at: Option<Timestamp>,
     pub created_at: Timestamp,
@@ -669,17 +672,24 @@ impl LocalDb {
         Ok(())
     }
 
-    /// Updates a `local_runs` row's runtime state, optional `session_id`, and `pid` (`Some(pid)`
-    /// sets the OS pid; `None` clears it when `clear_pid` is true, else preserves the prior pid).
+    /// Updates a `local_runs` row's runtime state, optional `session_id`, `pid`, and
+    /// `process_identity` (`Some(pid)` sets the OS pid and replaces `process_identity_json`
+    /// atomically; `clear_pid = true` clears both `pid` and `process_identity_json`).
+    #[allow(clippy::too_many_arguments)]
     pub fn update_local_run_runtime(
         &self,
         run_id: &str,
         state: LocalRunState,
         session_id: Option<&str>,
         pid: Option<u32>,
+        process_identity: Option<&ProcessIdentity>,
         clear_pid: bool,
         updated_at: Timestamp,
     ) -> Result<()> {
+        let identity_json = process_identity
+            .map(serde_json::to_string)
+            .transpose()
+            .context("serializing process_identity")?;
         let mut conn = self.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
@@ -687,13 +697,19 @@ impl LocalDb {
                 SET state = ?1,
                     session_id = COALESCE(?2, session_id),
                     pid = CASE WHEN ?3 THEN ?4 ELSE COALESCE(?4, pid) END,
-                    updated_at = ?5
-              WHERE run_id = ?6",
+                    process_identity_json = CASE
+                        WHEN ?3 THEN ?5
+                        WHEN ?4 IS NOT NULL THEN ?5
+                        ELSE COALESCE(?5, process_identity_json)
+                    END,
+                    updated_at = ?6
+              WHERE run_id = ?7",
             params![
                 state.as_str(),
                 session_id,
                 clear_pid,
                 pid.map(i64::from),
+                identity_json,
                 ts_ms(updated_at),
                 run_id,
             ],
@@ -792,6 +808,7 @@ impl LocalDb {
             "UPDATE local_runs
                 SET meta_json = ?1,
                     pid = CASE WHEN ?2 THEN NULL ELSE pid END,
+                    process_identity_json = CASE WHEN ?2 THEN NULL ELSE process_identity_json END,
                     updated_at = ?3
               WHERE run_id = ?4",
             params![next_meta, clear_pid, ts_ms(updated_at), run_id],
@@ -808,7 +825,8 @@ impl LocalDb {
         if let Some(direct) = conn
             .query_row(
                 "SELECT run_id, task_id, board, kind, runner, session_id, worktree_path, branch, \
-                        cost_units, pid, state, lease_expires_at, created_at, updated_at, meta_json \
+                        cost_units, pid, state, lease_expires_at, created_at, updated_at, \
+                        meta_json, process_identity_json \
                    FROM local_runs WHERE session_id = ?1 \
                   ORDER BY updated_at DESC, run_id DESC LIMIT 1",
                 [session_id],
@@ -821,7 +839,8 @@ impl LocalDb {
 
         let mut stmt = conn.prepare(
             "SELECT run_id, task_id, board, kind, runner, session_id, worktree_path, branch, \
-                    cost_units, pid, state, lease_expires_at, created_at, updated_at, meta_json \
+                    cost_units, pid, state, lease_expires_at, created_at, updated_at, \
+                    meta_json, process_identity_json \
                FROM local_runs WHERE meta_json IS NOT NULL \
               ORDER BY updated_at DESC, run_id DESC",
         )?;
@@ -910,7 +929,8 @@ impl LocalDb {
         let conn = self.lock();
         conn.query_row(
             "SELECT run_id, task_id, board, kind, runner, session_id, worktree_path, branch, \
-                    cost_units, pid, state, lease_expires_at, created_at, updated_at, meta_json \
+                    cost_units, pid, state, lease_expires_at, created_at, updated_at, \
+                    meta_json, process_identity_json \
                FROM local_runs WHERE run_id = ?1",
             [run_id],
             local_run_from_row,
@@ -925,7 +945,8 @@ impl LocalDb {
         let conn = self.lock();
         let mut stmt = conn.prepare(
             "SELECT run_id, task_id, board, kind, runner, session_id, worktree_path, branch, \
-                    cost_units, pid, state, lease_expires_at, created_at, updated_at, meta_json \
+                    cost_units, pid, state, lease_expires_at, created_at, updated_at, \
+                    meta_json, process_identity_json \
                FROM local_runs \
               WHERE state NOT IN ('finished', 'failed', 'cancelled', 'orphaned') \
               ORDER BY created_at ASC, run_id ASC",
@@ -940,7 +961,8 @@ impl LocalDb {
         let conn = self.lock();
         let mut stmt = conn.prepare(
             "SELECT run_id, task_id, board, kind, runner, session_id, worktree_path, branch, \
-                    cost_units, pid, state, lease_expires_at, created_at, updated_at, meta_json \
+                    cost_units, pid, state, lease_expires_at, created_at, updated_at, \
+                    meta_json, process_identity_json \
                FROM local_runs \
               ORDER BY created_at ASC, run_id ASC",
         )?;
@@ -1322,10 +1344,27 @@ fn configure_and_init(conn: &Connection, disk: bool) -> Result<()> {
     }
 
     let version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version < SCHEMA_VERSION {
+    if version < 1 {
         conn.execute_batch(SCHEMA_V1)
             .context("initializing daemon.db schema v1")?;
+    }
+    if version < 2 {
+        migrate_v1_to_v2(conn).context("migrating daemon.db schema v1 -> v2")?;
+    }
+    if version < SCHEMA_VERSION {
         conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+    }
+    Ok(())
+}
+
+fn migrate_v1_to_v2(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(local_runs)")?;
+    let has_col = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(std::result::Result::ok)
+        .any(|name| name == "process_identity_json");
+    if !has_col {
+        conn.execute_batch("ALTER TABLE local_runs ADD COLUMN process_identity_json TEXT;")?;
     }
     Ok(())
 }
@@ -1523,6 +1562,7 @@ fn seed_local_runs_from_watch_tx(
                 .cost_units
                 .unwrap_or(crate::daemon::device::STANDARD_RUN_UNITS),
             pid: None,
+            process_identity: None,
             state: if worker.thread.is_some() {
                 LocalRunState::Running
             } else {
@@ -1555,6 +1595,7 @@ fn seed_local_runs_from_watch_tx(
             branch: None,
             cost_units: crate::daemon::device::cost_units_for_judge(judge.kind),
             pid: None,
+            process_identity: None,
             state: if judge.thread.is_some() {
                 LocalRunState::Running
             } else {
@@ -1580,11 +1621,18 @@ fn judge_kind_str(kind: board_proto::JudgeKind) -> &'static str {
 }
 
 fn upsert_local_run_tx(tx: &rusqlite::Transaction<'_>, run: &LocalRunRecord) -> Result<()> {
+    let process_identity_json = run
+        .process_identity
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .context("serializing process_identity")?;
     tx.execute(
         "INSERT INTO local_runs (
             run_id, task_id, board, kind, runner, session_id, worktree_path, branch,
-            cost_units, pid, state, lease_expires_at, created_at, updated_at, meta_json
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+            cost_units, pid, state, lease_expires_at, created_at, updated_at, meta_json,
+            process_identity_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
          ON CONFLICT(run_id) DO UPDATE SET
             task_id = excluded.task_id,
             board = excluded.board,
@@ -1598,7 +1646,8 @@ fn upsert_local_run_tx(tx: &rusqlite::Transaction<'_>, run: &LocalRunRecord) -> 
             state = excluded.state,
             lease_expires_at = excluded.lease_expires_at,
             updated_at = excluded.updated_at,
-            meta_json = excluded.meta_json",
+            meta_json = excluded.meta_json,
+            process_identity_json = excluded.process_identity_json",
         params![
             run.run_id,
             run.task_id.as_ref().map(TaskId::as_str),
@@ -1617,6 +1666,7 @@ fn upsert_local_run_tx(tx: &rusqlite::Transaction<'_>, run: &LocalRunRecord) -> 
             ts_ms(run.created_at),
             ts_ms(run.updated_at),
             run.meta_json,
+            process_identity_json,
         ],
     )?;
     Ok(())
@@ -1632,6 +1682,10 @@ fn local_run_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LocalRunRecord>
     let lease_raw: Option<i64> = r.get(11)?;
     let created_raw: i64 = r.get(12)?;
     let updated_raw: i64 = r.get(13)?;
+    let process_identity_raw: Option<String> = r.get(15)?;
+    let process_identity = process_identity_raw
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<ProcessIdentity>(raw).ok());
 
     let board = board_raw.parse::<BoardSlug>().map_err(|err| {
         rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(err))
@@ -1653,6 +1707,7 @@ fn local_run_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LocalRunRecord>
         branch: r.get(7)?,
         cost_units: u32::try_from(cost_raw.max(0)).unwrap_or(u32::MAX),
         pid: pid_raw.and_then(|p| u32::try_from(p).ok()),
+        process_identity,
         state: LocalRunState::parse(&state_raw),
         lease_expires_at: lease_raw.map(ms_ts),
         created_at: ms_ts(created_raw),
@@ -2337,5 +2392,140 @@ mod tests {
                 .payload_json
                 .contains("s3://archive-bucket/runs/b/run-1.jsonl")
         );
+    }
+
+    #[test]
+    fn migrates_v1_daemon_db_to_v2_and_persists_process_identity_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("daemon.db");
+
+        // Build a legacy schema v1 database without `process_identity_json`.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.execute_batch("PRAGMA user_version = 1;").unwrap();
+            conn.execute(
+                "INSERT INTO local_runs (
+                    run_id, task_id, board, kind, runner, session_id, worktree_path, branch,
+                    cost_units, pid, state, lease_expires_at, created_at, updated_at, meta_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                params![
+                    "legacy-run-1",
+                    "factory-1",
+                    "factory",
+                    "worker",
+                    "acp",
+                    "acp-legacy-sess",
+                    "/tmp/wt",
+                    "task/factory-1",
+                    2i64,
+                    4242i64,
+                    "running",
+                    Option::<i64>::None,
+                    ts_ms(at(10)),
+                    ts_ms(at(11)),
+                    Option::<String>::None,
+                ],
+            )
+            .unwrap();
+        }
+
+        // Opening through LocalDb migrates v1 -> v2 cleanly and preserves legacy rows with
+        // `process_identity: None`.
+        let db = LocalDb::open_path(&db_path).unwrap();
+        let (_, version) = db.pragmas().unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+
+        let legacy = db
+            .get_local_run("legacy-run-1")
+            .unwrap()
+            .expect("legacy row preserved");
+        assert_eq!(legacy.pid, Some(4242));
+        assert_eq!(legacy.process_identity, None);
+
+        // Persisting a new process identity alongside pid round-trips cleanly.
+        let id1 = ProcessIdentity {
+            boot_session: "boot-1".to_owned(),
+            start_time: "12345".to_owned(),
+            executable: Some("/usr/local/bin/acp".to_owned()),
+            argv_fingerprint: Some("deadbeef".to_owned()),
+        };
+        db.update_local_run_runtime(
+            "legacy-run-1",
+            LocalRunState::Running,
+            None,
+            Some(5000),
+            Some(&id1),
+            false,
+            at(20),
+        )
+        .unwrap();
+        let updated = db.get_local_run("legacy-run-1").unwrap().unwrap();
+        assert_eq!(updated.pid, Some(5000));
+        assert_eq!(updated.process_identity.as_ref(), Some(&id1));
+
+        // Replacing pid with None identity does NOT keep stale identity from previous pid.
+        db.update_local_run_runtime(
+            "legacy-run-1",
+            LocalRunState::Running,
+            None,
+            Some(5001),
+            None,
+            false,
+            at(25),
+        )
+        .unwrap();
+        let replaced = db.get_local_run("legacy-run-1").unwrap().unwrap();
+        assert_eq!(replaced.pid, Some(5001));
+        assert_eq!(replaced.process_identity, None);
+
+        // Clearing pid also clears process_identity atomically.
+        db.update_local_run_runtime(
+            "legacy-run-1",
+            LocalRunState::Running,
+            None,
+            Some(5002),
+            Some(&id1),
+            false,
+            at(30),
+        )
+        .unwrap();
+        db.update_local_run_runtime(
+            "legacy-run-1",
+            LocalRunState::Finished,
+            None,
+            None,
+            None,
+            true,
+            at(35),
+        )
+        .unwrap();
+        let cleared = db.get_local_run("legacy-run-1").unwrap().unwrap();
+        assert_eq!(cleared.pid, None);
+        assert_eq!(cleared.process_identity, None);
+
+        // record_local_run_pending_terminal_sync with clear_pid=true clears process_identity too.
+        db.update_local_run_runtime(
+            "legacy-run-1",
+            LocalRunState::Running,
+            None,
+            Some(5003),
+            Some(&id1),
+            false,
+            at(40),
+        )
+        .unwrap();
+        assert!(
+            db.record_local_run_pending_terminal_sync(
+                "legacy-run-1",
+                &serde_json::json!({"server_state": "failed"}),
+                true,
+                at(45),
+            )
+            .unwrap()
+        );
+        let synced = db.get_local_run("legacy-run-1").unwrap().unwrap();
+        assert_eq!(synced.pid, None);
+        assert_eq!(synced.process_identity, None);
     }
 }

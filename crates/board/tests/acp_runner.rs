@@ -15,11 +15,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use board::acp_runner::{AcpRunner, build_launch_command};
+use board::acp_runner::{
+    AcpRunner, TerminateDetachedOutcome, build_launch_command, process_group_alive,
+    terminate_detached_process_group,
+};
 use board::config::{AcpPermissionPolicy, AcpRunnerConfig, CgroupConfig, Home, ThreadModel};
-use board::local_db::{LocalDb, LocalRunState};
+use board::local_db::{LocalDb, LocalRunRecord, LocalRunState};
+use board::process_identity::{ProcessGuardContext, ProcessIdentity, capture_process_identity};
 use board::runner::{
-    Clock, FakeRunner, RunEventKind, RunSpec, Runner, RunnerRegistry, RunnerState, SteerMessage,
+    Clock, FakeRunner, RunEventKind, RunHandle, RunSpec, Runner, RunnerRegistry, RunnerState,
+    SteerMessage,
 };
 use board_proto::Timestamp;
 
@@ -1479,6 +1484,7 @@ async fn spawn_marks_local_run_failed_with_no_pid_when_send_session_prompt_fails
         branch: None,
         cost_units: 2,
         pid: None,
+        process_identity: None,
         state: LocalRunState::Starting,
         lease_expires_at: None,
         created_at: pre_ts,
@@ -1500,5 +1506,380 @@ async fn spawn_marks_local_run_failed_with_no_pid_when_send_session_prompt_fails
         .expect("pre-existing local_runs row remains present");
     assert_eq!(pre_rec.state, LocalRunState::Failed);
     assert_eq!(pre_rec.pid, None);
+    assert_eq!(pre_rec.process_identity, None);
     assert_eq!(pre_rec.session_id.as_deref(), Some("acp-sess-2"));
+}
+
+struct ChildGuard(std::process::Child);
+
+impl ChildGuard {
+    fn spawn_sleep_pgid() -> Self {
+        use std::os::unix::process::CommandExt as _;
+        let child = std::process::Command::new("sleep")
+            .arg("60")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .process_group(0)
+            .spawn()
+            .expect("spawn sleep process group");
+        Self(child)
+    }
+
+    fn pid(&self) -> u32 {
+        self.0.id()
+    }
+
+    fn is_running(&mut self) -> bool {
+        self.0.try_wait().unwrap().is_none()
+    }
+
+    async fn wait_exited(&mut self, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        while self.is_running() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !self.is_running(),
+            "child {} did not exit within {timeout:?}",
+            self.pid()
+        );
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn read_mismatch_trail(home: &Home) -> Vec<serde_json::Value> {
+    let path = home.state_dir().join("acp-process-mismatches.jsonl");
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn spawn_persists_process_identity_and_clears_it_on_cancel() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    let workdir = dir.path().join("work");
+    let fake_state = dir.path().join("fake-state");
+    std::fs::create_dir_all(&workdir).unwrap();
+    std::fs::create_dir_all(&fake_state).unwrap();
+    let bin = write_fake_acp_server(dir.path());
+    let db = LocalDb::open_for_home(&home).unwrap();
+
+    let mut env = BTreeMap::new();
+    env.insert(
+        "FAKE_ACP_DIR".to_owned(),
+        fake_state.to_string_lossy().into_owned(),
+    );
+
+    let runner = AcpRunner::new(
+        AcpRunnerConfig {
+            bin: Some(bin),
+            args: vec![],
+            env,
+            ..AcpRunnerConfig::default()
+        },
+        home,
+        db.clone(),
+    )
+    .with_clock(fixed_clock("2026-11-30T12:00:00Z"))
+    .with_cancel_grace(Duration::from_millis(100));
+
+    let spec = RunSpec {
+        run_id: "run-persist-id".to_owned(),
+        title: "Persist process identity".to_owned(),
+        prompt: "Hello".to_owned(),
+        model: None,
+        worktree: None,
+        metadata: BTreeMap::new(),
+    };
+    let handle = runner.spawn(&spec, &workdir).await.unwrap();
+
+    wait_for(Duration::from_secs(5), || async {
+        let st = runner.status(&handle).await.unwrap();
+        st.state == RunnerState::Idle && !st.busy
+    })
+    .await;
+
+    let row = db.get_local_run("run-persist-id").unwrap().unwrap();
+    assert!(row.pid.is_some());
+    let identity = row
+        .process_identity
+        .expect("spawn must persist ProcessIdentity alongside pid");
+    assert!(!identity.boot_session.is_empty());
+    assert!(!identity.start_time.is_empty());
+    assert!(identity.executable.is_some());
+
+    runner.cancel(&handle, "done").await.unwrap();
+    let after = db.get_local_run("run-persist-id").unwrap().unwrap();
+    assert_eq!(after.pid, None);
+    assert_eq!(after.process_identity, None);
+}
+
+#[tokio::test]
+async fn process_group_guard_signals_only_verified_match_and_records_mismatches() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    let now: Timestamp = "2026-11-30T12:15:00Z".parse().unwrap();
+
+    // 1. Live PGID with mismatched boot_session, start_time, executable, or legacy None identity
+    //    must NEVER be signaled, must report not alive, and must write Trail Rule records.
+    let mut unrelated = ChildGuard::spawn_sleep_pgid();
+    let unrelated_pid = unrelated.pid();
+    let real_id = capture_process_identity(unrelated_pid)
+        .expect("capture_process_identity must succeed on live sleep process");
+
+    let cases: Vec<(&str, Option<ProcessIdentity>, &str)> = vec![
+        (
+            "run-boot-mismatch",
+            Some(ProcessIdentity {
+                boot_session: "rebooted-boot-session".to_owned(),
+                ..real_id.clone()
+            }),
+            "boot_session_mismatch",
+        ),
+        (
+            "run-start-mismatch",
+            Some(ProcessIdentity {
+                start_time: "Thu Jan 1 00:00:00 1970".to_owned(),
+                ..real_id.clone()
+            }),
+            "start_time_mismatch",
+        ),
+        (
+            "run-exe-mismatch",
+            Some(ProcessIdentity {
+                executable: Some("/nonexistent/other-binary".to_owned()),
+                ..real_id.clone()
+            }),
+            "executable_mismatch",
+        ),
+        ("run-legacy-no-id", None, "missing_process_identity"),
+    ];
+
+    for (run_id, expected, expected_reason) in &cases {
+        let ctx = ProcessGuardContext {
+            home: &home,
+            now,
+            run_id,
+            action: "test_check",
+        };
+        assert!(
+            !process_group_alive(Some(unrelated_pid), expected.as_ref(), &ctx),
+            "{run_id} must not report mismatched/legacy PGID as alive"
+        );
+        let outcome = terminate_detached_process_group(
+            Some(unrelated_pid),
+            expected.as_ref(),
+            Duration::from_millis(100),
+            &ctx,
+        )
+        .await;
+        assert_eq!(outcome, TerminateDetachedOutcome::RefusedMismatch);
+        assert!(
+            unrelated.is_running(),
+            "unrelated process {unrelated_pid} was signaled during {run_id}!"
+        );
+
+        let trail = read_mismatch_trail(&home);
+        assert!(
+            trail.iter().any(|entry| {
+                entry["run_id"] == *run_id
+                    && entry["pgid"] == unrelated_pid
+                    && entry["reason"] == *expected_reason
+            }),
+            "expected Trail Rule mismatch for {run_id}/{expected_reason}, got: {trail:?}"
+        );
+    }
+
+    // 2. Live PGID with matching ProcessIdentity MUST report alive and be signaled cleanly.
+    let mut matching = ChildGuard::spawn_sleep_pgid();
+    let matching_pid = matching.pid();
+    let matching_id = capture_process_identity(matching_pid)
+        .expect("capture_process_identity must succeed on matching process");
+    let trail_len_before = read_mismatch_trail(&home).len();
+    let match_ctx = ProcessGuardContext {
+        home: &home,
+        now,
+        run_id: "run-matching-pgid",
+        action: "test_match",
+    };
+    assert!(process_group_alive(
+        Some(matching_pid),
+        Some(&matching_id),
+        &match_ctx
+    ));
+    let outcome = terminate_detached_process_group(
+        Some(matching_pid),
+        Some(&matching_id),
+        Duration::from_millis(200),
+        &match_ctx,
+    )
+    .await;
+    assert_eq!(outcome, TerminateDetachedOutcome::Signaled);
+    matching.wait_exited(Duration::from_secs(3)).await;
+    assert_eq!(
+        read_mismatch_trail(&home).len(),
+        trail_len_before,
+        "matching live PGID must not write a mismatch trail entry"
+    );
+}
+
+#[tokio::test]
+async fn recovered_acp_slots_verify_identity_across_recover_cancel_and_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    let workdir = dir.path().join("work");
+    std::fs::create_dir_all(&workdir).unwrap();
+    let db = LocalDb::open_for_home(&home).unwrap();
+    let now: Timestamp = "2026-11-30T12:30:00Z".parse().unwrap();
+
+    let runner = AcpRunner::new(AcpRunnerConfig::default(), home.clone(), db.clone())
+        .with_clock(fixed_clock("2026-11-30T12:30:00Z"))
+        .with_cancel_grace(Duration::from_millis(150));
+
+    // A. Matching detached PGID: recover_slot_from_db sees Running, cancel() terminates it.
+    let mut match_cancel = ChildGuard::spawn_sleep_pgid();
+    let match_cancel_pid = match_cancel.pid();
+    let match_cancel_id = capture_process_identity(match_cancel_pid).unwrap();
+    db.upsert_local_run(&LocalRunRecord {
+        run_id: "run-rec-match-cancel".to_owned(),
+        task_id: None,
+        board: "agent-board".parse().unwrap(),
+        kind: "worker".to_owned(),
+        runner: "acp".to_owned(),
+        session_id: Some("sess-rec-match-cancel".to_owned()),
+        worktree_path: Some(workdir.clone()),
+        branch: None,
+        cost_units: 2,
+        pid: Some(match_cancel_pid),
+        process_identity: Some(match_cancel_id),
+        state: LocalRunState::Running,
+        lease_expires_at: None,
+        created_at: now,
+        updated_at: now,
+        meta_json: None,
+    })
+    .unwrap();
+    let handle_mc = RunHandle::new("acp", "sess-rec-match-cancel").with_workdir(&workdir);
+    let status_mc = runner.status(&handle_mc).await.unwrap();
+    assert_eq!(status_mc.state, RunnerState::Running);
+    assert!(status_mc.busy);
+    runner.cancel(&handle_mc, "preempted").await.unwrap();
+    match_cancel.wait_exited(Duration::from_secs(3)).await;
+
+    // B. Matching detached PGID: close() terminates it even when uncached in memory.
+    let mut match_close = ChildGuard::spawn_sleep_pgid();
+    let match_close_pid = match_close.pid();
+    let match_close_id = capture_process_identity(match_close_pid).unwrap();
+    db.upsert_local_run(&LocalRunRecord {
+        run_id: "run-rec-match-close".to_owned(),
+        task_id: None,
+        board: "agent-board".parse().unwrap(),
+        kind: "worker".to_owned(),
+        runner: "acp".to_owned(),
+        session_id: Some("sess-rec-match-close".to_owned()),
+        worktree_path: Some(workdir.clone()),
+        branch: None,
+        cost_units: 2,
+        pid: Some(match_close_pid),
+        process_identity: Some(match_close_id),
+        state: LocalRunState::Running,
+        lease_expires_at: None,
+        created_at: now,
+        updated_at: now,
+        meta_json: None,
+    })
+    .unwrap();
+    let handle_mcl = RunHandle::new("acp", "sess-rec-match-close").with_workdir(&workdir);
+    runner.close(&handle_mcl).await;
+    match_close.wait_exited(Duration::from_secs(3)).await;
+
+    // C. Mismatched recycled PID and legacy row: recover_slot_from_db treats as gone (Gone),
+    //    cancel() and close() refuse to signal, and Trail Rule records are written.
+    let mut unrelated = ChildGuard::spawn_sleep_pgid();
+    let unrelated_pid = unrelated.pid();
+    let unrelated_id = capture_process_identity(unrelated_pid).unwrap();
+
+    db.upsert_local_run(&LocalRunRecord {
+        run_id: "run-rec-mismatch-cancel".to_owned(),
+        task_id: None,
+        board: "agent-board".parse().unwrap(),
+        kind: "worker".to_owned(),
+        runner: "acp".to_owned(),
+        session_id: Some("sess-rec-mismatch-cancel".to_owned()),
+        worktree_path: Some(workdir.clone()),
+        branch: None,
+        cost_units: 2,
+        pid: Some(unrelated_pid),
+        process_identity: Some(ProcessIdentity {
+            boot_session: "prior-boot".to_owned(),
+            ..unrelated_id.clone()
+        }),
+        state: LocalRunState::Running,
+        lease_expires_at: None,
+        created_at: now,
+        updated_at: now,
+        meta_json: None,
+    })
+    .unwrap();
+    let handle_mm = RunHandle::new("acp", "sess-rec-mismatch-cancel").with_workdir(&workdir);
+    let st_mm = runner.status(&handle_mm).await.unwrap();
+    assert_eq!(st_mm.state, RunnerState::Gone);
+    assert!(!st_mm.runnable);
+    assert!(!st_mm.busy);
+    assert_eq!(st_mm.runs, Some(0));
+    runner.cancel(&handle_mm, "cleanup").await.unwrap();
+    assert!(
+        unrelated.is_running(),
+        "cancel() must not signal mismatched PGID"
+    );
+
+    db.upsert_local_run(&LocalRunRecord {
+        run_id: "run-rec-legacy-close".to_owned(),
+        task_id: None,
+        board: "agent-board".parse().unwrap(),
+        kind: "worker".to_owned(),
+        runner: "acp".to_owned(),
+        session_id: Some("sess-rec-legacy-close".to_owned()),
+        worktree_path: Some(workdir.clone()),
+        branch: None,
+        cost_units: 2,
+        pid: Some(unrelated_pid),
+        process_identity: None,
+        state: LocalRunState::Running,
+        lease_expires_at: None,
+        created_at: now,
+        updated_at: now,
+        meta_json: None,
+    })
+    .unwrap();
+    let handle_leg = RunHandle::new("acp", "sess-rec-legacy-close").with_workdir(&workdir);
+    runner.close(&handle_leg).await;
+    assert!(
+        unrelated.is_running(),
+        "close() must not signal legacy row PGID without process_identity"
+    );
+
+    let trail = read_mismatch_trail(&home);
+    assert!(trail.iter().any(|e| {
+        e["run_id"] == "run-rec-mismatch-cancel"
+            && e["pgid"] == unrelated_pid
+            && e["reason"] == "boot_session_mismatch"
+    }));
+    assert!(trail.iter().any(|e| {
+        e["run_id"] == "run-rec-legacy-close"
+            && e["pgid"] == unrelated_pid
+            && e["reason"] == "missing_process_identity"
+    }));
 }

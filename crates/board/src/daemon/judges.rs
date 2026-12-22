@@ -2645,6 +2645,7 @@ impl<T: T3 + 'static> Daemon<T> {
             branch: intended_branch,
             cost_units,
             pid: None,
+            process_identity: None,
             state: LocalRunState::Intent,
             lease_expires_at: None,
             created_at: now,
