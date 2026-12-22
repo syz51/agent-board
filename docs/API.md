@@ -2113,8 +2113,9 @@ review, may rely on these shapes, which follow `/v1`'s compatibility rules:
   `--acceptance` aliases `--accept` on `board add` and `board update`, `--priority` accepts
   `1|2|3` (and `P1|P2|P3`) as aliases for `p1|p2|p3`, `board done` accepts an optional
   positional summary argument and `--note` as aliases for `--summary` (rejecting duplicate
-  summaries), and `board handoff` accepts an optional positional task id (ignored with a
-  stderr note that handoffs are per-agent).
+  summaries), and `board handoff` accepts an optional leading `set` alias (requiring `--now`
+  and `--next`) and/or an optional positional task id (ignored with a stderr note that handoffs
+  are per-agent).
 - `board resolve <id> (--routed <task> | --duplicate <task> | --forwarded <reason> |
   --declined <reason> | --fixed <what changed>) --json` → `[Task]` from `POST /v1/feedback/{id}/resolve`.
 - `board runs [--board <slug>] [--task <id>] [--device <name>] [--kind <k>] [--origin

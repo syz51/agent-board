@@ -5413,6 +5413,165 @@ fn handoff_accepts_optional_positional_task_id_with_per_agent_note() {
 }
 
 #[test]
+fn handoff_accepts_set_alias_and_reports_per_agent_errors_for_invalid_positionals() {
+    let e = env();
+    let path = format!("/v1/agents/{}/handoff", enc(ME));
+    let handoff = Handoff {
+        agent: ME.parse().unwrap(),
+        now: "working on cli".into(),
+        next: "run tests".into(),
+        blockers: "none".into(),
+        updated_at: at(),
+        last_change_at: Some(at()),
+        version: 1,
+    };
+    e.stub.on(&format!("PUT {path}"), &handoff);
+
+    // `board handoff set --now ... --next ...` succeeds without printing an ignored-task note.
+    let out = e.run(&[
+        "handoff",
+        "set",
+        "--now",
+        "working on cli",
+        "--next",
+        "run tests",
+        "--blockers",
+        "none",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("handoff saved (version 1)"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(
+        !stderr(&out).contains("ignoring task id"),
+        "unexpected ignored-task note: {}",
+        stderr(&out)
+    );
+
+    // `board handoff set <task-id> --now ... --next ...` succeeds and prints the per-agent note.
+    let out = e.run(&[
+        "handoff",
+        "set",
+        "factory-12",
+        "--now",
+        "working on cli",
+        "--next",
+        "run tests",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("handoff saved (version 1)"),
+        "{}",
+        stdout(&out)
+    );
+    let err = stderr(&out);
+    assert!(
+        err.contains("per-agent") && err.contains("factory-12"),
+        "{err}"
+    );
+
+    // With `--json`, stdout stays valid JSON while the ignored-task note goes to stderr.
+    let out = e.run(&[
+        "handoff",
+        "set",
+        "factory-12",
+        "--now",
+        "working on cli",
+        "--next",
+        "run tests",
+        "--json",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let parsed: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(parsed["now"], "working on cli");
+    let err = stderr(&out);
+    assert!(
+        err.contains("per-agent") && err.contains("factory-12"),
+        "{err}"
+    );
+
+    let puts = e.stub.requests_to(&format!("PUT {path}"));
+    assert_eq!(puts.len(), 3);
+    assert_eq!(puts[0].body["now"], "working on cli");
+    assert_eq!(puts[0].body["next"], "run tests");
+    assert_eq!(puts[0].body["blockers"], "none");
+    assert_eq!(puts[1].body["now"], "working on cli");
+    assert_eq!(puts[1].body["next"], "run tests");
+
+    // `board handoff set` without `--now`/`--next` is rejected with a clear per-agent usage error
+    // and makes no server request.
+    let before = e.stub.requests().len();
+    for args in [
+        &["handoff", "set"][..],
+        &["handoff", "set", "factory-12"],
+        &["handoff", "set", "--of", "t3:7f3a"],
+    ] {
+        let out = e.run(args);
+        assert!(!out.status.success(), "{args:?} should fail");
+        let err = stderr(&out);
+        assert!(
+            err.contains("per-agent")
+                && err.contains("--now")
+                && err.contains("--next")
+                && err.contains("--of <agent>"),
+            "{args:?}: {err}"
+        );
+    }
+
+    // Invalid or extra positional arguments report a clear per-agent error on the first attempt
+    // instead of clap's bare `unexpected argument` error, and make no server request.
+    for args in [
+        &["handoff", "not-a-task"][..],
+        &["handoff", "t3:7f3a"],
+        &["handoff", "foo", "bar"],
+        &[
+            "handoff",
+            "factory-12",
+            "extra",
+            "--now",
+            "a",
+            "--next",
+            "b",
+        ],
+        &["handoff", "set", "not-a-task", "--now", "a", "--next", "b"],
+        &[
+            "handoff",
+            "set",
+            "factory-12",
+            "extra",
+            "--now",
+            "a",
+            "--next",
+            "b",
+        ],
+        &["handoff", "set", "set", "--now", "a", "--next", "b"],
+        &["handoff", "factory-12", "set", "--now", "a", "--next", "b"],
+    ] {
+        let out = e.run(args);
+        assert!(!out.status.success(), "{args:?} should fail");
+        let err = stderr(&out);
+        assert!(
+            err.contains("per-agent")
+                && err.contains("--now")
+                && err.contains("--next")
+                && err.contains("--of <agent>"),
+            "{args:?}: {err}"
+        );
+        assert!(
+            !err.contains("unexpected argument '"),
+            "{args:?} hit bare clap error: {err}"
+        );
+    }
+    assert_eq!(
+        e.stub.requests().len(),
+        before,
+        "invalid handoff invocations must fail before sending any server request"
+    );
+}
+
+#[test]
 fn feedback_guards_bare_subcommand_words_and_allows_explicit_reports() {
     let e = env();
     let item = task_fixture("board-feedback-1", "list");
