@@ -1972,16 +1972,15 @@ pub(crate) fn record_refusal(cx: &mut Ctx<'_>, id: &TaskId, agent: &AgentId) -> 
     Ok(())
 }
 
-/// Takes a task whose owner is stale, or whose owner the caller stands in for
-/// ([`acts_for_owner`]).
+/// Takes a task whose owner is stale, whose owner the caller stands in for
+/// ([`acts_for_owner`]), or whose owner qualifies for interactive recovery. When nobody owns
+/// the task, delegates to [`claim`] so every claim/resume guard applies and `task_claimed`
+/// (or `task_updated` on resume) is emitted rather than `task_taken`.
 pub(crate) fn take(cx: &mut Ctx<'_>, id: &TaskId, agent: &AgentId) -> Result<Task> {
     touch_agent(cx, agent)?;
     let task = get_task(cx, id)?;
     let Some(owner) = task.owner.clone() else {
-        return Err(bad_transition(
-            format!("nobody owns {id}"),
-            format!("claim it with task_claim {id}"),
-        ));
+        return claim(cx, id, agent);
     };
     if owner == *agent {
         return Ok(task);
