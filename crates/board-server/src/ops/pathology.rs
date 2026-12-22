@@ -798,10 +798,281 @@ fn detect_spawn_fail(cx: &mut Ctx<'_>, out: &mut PathologySweepSummary) -> Resul
     Ok(())
 }
 
+fn reason_has_word(reason: &str, word: &str) -> bool {
+    reason
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok == word)
+}
+
+/// Returns true if `haystack` contains `phrase` at ASCII alphanumeric boundaries on edges where
+/// `phrase` starts or ends with an ASCII alphanumeric byte. When `reject_negated` is true,
+/// matches immediately preceded by a negation word (`not`, `never`, `isn't`, etc.) are skipped.
+fn contains_bounded_phrase(haystack: &str, phrase: &str, reject_negated: bool) -> bool {
+    let bytes = haystack.as_bytes();
+    let check_start = phrase
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphanumeric);
+    let check_end = phrase
+        .as_bytes()
+        .last()
+        .is_some_and(u8::is_ascii_alphanumeric);
+    let mut offset = 0;
+    while let Some(pos) = haystack[offset..].find(phrase) {
+        let start = offset + pos;
+        let end = start + phrase.len();
+        let start_ok = !check_start || start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let end_ok = !check_end || end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if start_ok && end_ok {
+            let negated = reject_negated
+                && haystack[..start]
+                    .trim_end()
+                    .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
+                    .next()
+                    .is_some_and(|prev| {
+                        matches!(
+                            prev,
+                            "not"
+                                | "never"
+                                | "isn't"
+                                | "wasn't"
+                                | "aren't"
+                                | "weren't"
+                                | "haven't"
+                                | "hasn't"
+                        )
+                    });
+            if !negated {
+                return true;
+            }
+        }
+        offset = start + haystack[start..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+fn has_numbered_ref(lower: &str, prefixes: &[&str]) -> bool {
+    let bytes = lower.as_bytes();
+    for prefix in prefixes {
+        let check_start = prefix
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric);
+        let mut offset = 0;
+        while let Some(pos) = lower[offset..].find(prefix) {
+            let start = offset + pos;
+            let after = start + prefix.len();
+            let start_ok = !check_start || start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+            if start_ok && bytes.get(after).is_some_and(u8::is_ascii_digit) {
+                return true;
+            }
+            offset = start + lower[start..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    false
+}
+
+fn has_commit_hash(lower: &str) -> bool {
+    if lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| {
+            (7..=40).contains(&tok.len())
+                && tok.bytes().all(|b| b.is_ascii_hexdigit())
+                && tok.bytes().any(|b| b.is_ascii_digit())
+                && tok.bytes().any(|b| b.is_ascii_alphabetic())
+        })
+    {
+        return true;
+    }
+    let bytes = lower.as_bytes();
+    let mut offset = 0;
+    while let Some(pos) = lower[offset..].find("commit ") {
+        let start = offset + pos;
+        let start_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        if start_ok {
+            let rest = lower[start + "commit ".len()..].trim_start_matches(['`', '"', '\'']);
+            let tok = rest
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .next()
+                .unwrap_or("");
+            if (7..=40).contains(&tok.len()) && tok.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return true;
+            }
+        }
+        offset = start + 1;
+    }
+    false
+}
+
+fn has_file_ext(segment: &str) -> bool {
+    let Some((stem, ext)) = segment.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty()
+        && stem.bytes().any(|b| b.is_ascii_alphabetic())
+        && (1..=8).contains(&ext.len())
+        && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+        && ext.bytes().any(|b| b.is_ascii_alphabetic())
+}
+
+fn has_file_path(lower: &str) -> bool {
+    const WRAP: &[char] = &[
+        '(', ')', '[', ']', '{', '}', '<', '>', '\'', '"', '`', ',', ';', '!', '?',
+    ];
+    for raw in lower.split_whitespace() {
+        let token = raw.trim_matches(WRAP).trim_end_matches(['.', ':']);
+        if token.is_empty() || token.contains("://") {
+            continue;
+        }
+        let (before_line, has_line) = match token.split_once(':') {
+            Some((p, rest)) if rest.as_bytes().first().is_some_and(u8::is_ascii_digit) => (p, true),
+            _ => (token, false),
+        };
+        let path_part = before_line.split_once('#').map_or(before_line, |(p, _)| p);
+
+        if path_part.contains('/') {
+            let segments: Vec<&str> = path_part.split('/').filter(|s| !s.is_empty()).collect();
+            if segments.len() < 2 {
+                continue;
+            }
+            let all_path_chars = segments.iter().all(|seg| {
+                seg.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'~' | b'*')
+                })
+            });
+            if !all_path_chars {
+                continue;
+            }
+            let has_alpha_seg = segments
+                .iter()
+                .any(|seg| seg.bytes().any(|b| b.is_ascii_alphabetic()));
+            if !has_alpha_seg {
+                continue;
+            }
+            let explicit_root = path_part.starts_with('/')
+                || path_part.starts_with("./")
+                || path_part.starts_with("~/");
+            if segments.last().is_some_and(|last| has_file_ext(last)) || explicit_root {
+                return true;
+            }
+        } else if has_line && has_file_ext(path_part) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_task_id_marker(lower: &str, board_slugs: &HashSet<String>) -> bool {
+    const NON_TASK_PREFIXES: &[&str] = &[
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
+        "sha", "utf", "ascii", "iso", "rfc", "http", "https", "tls", "ssl", "ipv", "base", "x86",
+        "arm", "ec", "step", "phase", "part", "item", "issue", "level", "tier", "priority",
+        "version", "stage", "round", "attempt", "retry", "day", "week", "month", "year", "hour",
+        "min", "sec",
+    ];
+
+    for raw in lower.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')) {
+        let tok = raw.trim_matches('-');
+        let Some((slug, num)) = tok.rsplit_once('-') else {
+            continue;
+        };
+        if !(1..=6).contains(&num.len())
+            || num.starts_with('0')
+            || !num.bytes().all(|b| b.is_ascii_digit())
+        {
+            continue;
+        }
+        if slug.is_empty()
+            || slug.len() > 40
+            || !slug.as_bytes()[0].is_ascii_alphabetic()
+            || slug.ends_with('-')
+            || slug.contains("--")
+        {
+            continue;
+        }
+        if board_slugs.contains(slug) {
+            return true;
+        }
+        if slug.len() >= 2 && !NON_TASK_PREFIXES.contains(&slug) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_drop_evidence(lower: &str, board_slugs: &HashSet<String>) -> bool {
+    has_numbered_ref(
+        lower,
+        &["pr #", "pr#", "pull request #", "/pull/", "note #"],
+    ) || contains_bounded_phrase(lower, "evidence:", false)
+        || contains_bounded_phrase(lower, "audit (", false)
+        || reason_has_word(lower, "audited")
+        || has_commit_hash(lower)
+        || has_file_path(lower)
+        || has_task_id_marker(lower, board_slugs)
+}
+
+fn is_excluded_drop_reason(reason: &str, board_slugs: &HashSet<String>) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    if lower.contains("duplicate")
+        || lower.contains("superseded")
+        || lower.contains("user dropped")
+        || lower.contains("user-directed drop")
+        || lower.contains("user chose to drop")
+        || lower.starts_with("verdict: merge")
+    {
+        return true;
+    }
+
+    const ALREADY_DONE_PHRASES: &[&str] = &[
+        "already shipped",
+        "already implemented",
+        "already fixed",
+        "already resolved",
+        "already solved",
+        "already landed",
+        "already merged",
+        "already done",
+        "already complete",
+        "already completed",
+        "already addressed",
+    ];
+    if ALREADY_DONE_PHRASES
+        .iter()
+        .any(|phrase| contains_bounded_phrase(&lower, phrase, true))
+    {
+        return true;
+    }
+
+    if !has_drop_evidence(&lower, board_slugs) {
+        return false;
+    }
+
+    if contains_bounded_phrase(&lower, "obsolete", true) {
+        return true;
+    }
+
+    const EVIDENCED_DONE_PHRASES: &[&str] = &[
+        "completed:",
+        "completed in",
+        "completed by",
+        "completed (",
+        "implemented:",
+        "implemented in",
+        "implemented by",
+        "implemented for",
+        "implemented (",
+        "long complete",
+    ];
+    EVIDENCED_DONE_PHRASES
+        .iter()
+        .any(|phrase| contains_bounded_phrase(&lower, phrase, true))
+}
+
 /// 6. `signal:board:drop_burst` — a board saw >= `DROP_BURST_MIN_DROPS` (5) non-duplicate /
-///    non-shipped agent drops OR >= `DROP_BURST_MIN_CUTS` (3) `cut: ..., dropped:` verdict
-///    clauses in the last 24 hours. Surfaces potential information loss to `board-feedback`
-///    for automated healing audit.
+///    non-already-done / non-evidenced-obsolete agent drops OR >= `DROP_BURST_MIN_CUTS` (3)
+///    `cut: ..., dropped:` verdict clauses in the last 24 hours. Surfaces potential information
+///    loss to `board-feedback` for automated healing audit.
 fn detect_drop_burst(cx: &mut Ctx<'_>, out: &mut PathologySweepSummary) -> Result<()> {
     let now = cx.now_ms();
     let from = now.saturating_sub(ROLLING_DAY_MS);
@@ -833,24 +1104,25 @@ fn detect_drop_burst(cx: &mut Ctx<'_>, out: &mut PathologySweepSummary) -> Resul
         })?
         .collect::<rusqlite::Result<_>>()?;
 
+    let board_slugs: HashSet<String> = if dropped_rows.is_empty() {
+        HashSet::new()
+    } else {
+        cx.db
+            .prepare_cached("SELECT slug FROM boards")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+
     for (task_id, board, updated_at) in dropped_rows {
         let (dropped_by, reason) = crate::ops::updates::load_drop_attribution(cx, &task_id)?;
         // Direct user drops (`dropped_by.is_none()`) are intentional user calls; skip them.
         if dropped_by.is_none() {
             continue;
         }
-        if let Some(reason) = reason {
-            let lower = reason.to_ascii_lowercase();
-            if lower.contains("already shipped")
-                || lower.contains("duplicate")
-                || lower.contains("superseded")
-                || lower.contains("user dropped")
-                || lower.contains("user-directed drop")
-                || lower.contains("user chose to drop")
-                || lower.starts_with("verdict: merge")
-            {
-                continue;
-            }
+        if let Some(reason) = reason
+            && is_excluded_drop_reason(&reason, &board_slugs)
+        {
+            continue;
         }
         let entry = by_board.entry(board).or_default();
         entry.dropped_tasks.push((task_id, updated_at));
@@ -882,12 +1154,6 @@ fn detect_drop_burst(cx: &mut Ctx<'_>, out: &mut PathologySweepSummary) -> Resul
             ))
         })?
         .collect::<rusqlite::Result<_>>()?;
-
-    fn reason_has_word(reason: &str, word: &str) -> bool {
-        reason
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|tok| tok == word)
-    }
 
     for (note_id, task_id, board, at, text) in cut_rows {
         let cut_lines: Vec<String> = board_proto::extract_dropped_verdict_cuts(&text)
