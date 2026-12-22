@@ -2037,7 +2037,9 @@ Generic, config-driven telemetry and scheduled-job endpoints shared by `board re
 - On the server host, `board admin device <name> [--user] --db <file>` creates a device
   without HTTP (the first user token comes from here), `board admin telegram-pair
   [--replace] --db <file>` prints a one-time Telegram pairing code (see `DEPLOY.md`),
-  `board admin backup --db <file> --out <new file>` writes a consistent copy, and
+  `board admin backup --db <file> --out <new file> [--lock-timeout <duration>]` writes a
+  consistent copy (serializing concurrent backups via `<file>.backup.lock`, waiting 300s by
+  default), and
   `board admin replay-schedule --db <file> [--policy <toml|json>] [--days N] [--since T]
   [--json]` opens `<file>` strictly read-only and deterministically replays historical
   tasks/runs under both the active baseline policy and an optional candidate policy,
