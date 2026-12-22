@@ -1704,7 +1704,8 @@ pub struct Daemon<T: T3 + 'static> {
     /// Sticky wake ids that timed out once, were verified missing from the runner, and are
     /// allowed at most one resend before being held/dropped with a Trail Rule record.
     sticky_resent: BTreeSet<i64>,
-    /// Sticky wake ids already resent once after a timeout so they are never sent a third time.
+    /// Sticky wake ids already resent once after a timeout or expired unconfirmed past
+    /// [`WAKE_TTL`] so they are not sent again.
     sticky_exhausted: BTreeSet<i64>,
     pub state: WatchState,
     boards: BTreeMap<BoardSlug, Board>,
@@ -7491,6 +7492,9 @@ impl<T: T3 + 'static> Daemon<T> {
         if self.wakes_unsupported {
             return Ok(0);
         }
+        if self.prune_expired_unsure_wakes(now, true) > 0 {
+            let _ = self.save_at(now);
+        }
         let mut delivered = self.verify_unsure_sticky_wakes(now).await;
         let wakes = match self.client().list_device_wakes(&self.ctx.device).await {
             Ok(wakes) => wakes,
@@ -7728,6 +7732,7 @@ impl<T: T3 + 'static> Daemon<T> {
                     }
                     for (wake_id, msg) in exhausted {
                         self.sticky_exhausted.insert(wake_id);
+                        self.sticky_resent.remove(&wake_id);
                         self.record_drop(
                             "sticky_wake_resend_missing",
                             msg.wakes.first().map(|w| &w.board),
@@ -10847,7 +10852,63 @@ impl<T: T3 + 'static> Daemon<T> {
     /// send timed out is looked for in the thread [`SEND_CHECK_AFTER`] later, while the
     /// agent's next lines wait, and its wake-ups are queued again, once, when the thread
     /// never got it (see [`UnsureWakes`]).
+    /// Prunes timed-out wake-up messages older than [`WAKE_TTL`] from `state.unsure_wakes`,
+    /// marks any expired [`WakeAbout::Sticky`] wake ids exhausted (clearing `sticky_resent`) so
+    /// `poll_sticky_wakes` does not re-send them, and writes a Trail Rule `unsure_wake_expired`
+    /// drop for each. When `sticky_only` is true, non-sticky unsure messages are left for
+    /// [`Self::flush`].
+    fn prune_expired_unsure_wakes(&mut self, now: Timestamp, sticky_only: bool) -> usize {
+        let mut expired_unsure = Vec::new();
+        for (agent, unsure) in &mut self.state.unsure_wakes {
+            unsure.messages.retain(|m| {
+                let is_sticky = m
+                    .wakes
+                    .iter()
+                    .any(|w| matches!(w.about, WakeAbout::Sticky { .. }));
+                if sticky_only && !is_sticky {
+                    return true;
+                }
+                let live = now - m.since < WAKE_TTL;
+                if !live {
+                    tracing::warn!(
+                        "waking {agent}: a timed-out message was not found in time; what it \
+                         carried is dropped"
+                    );
+                    expired_unsure.push((agent.clone(), m.clone()));
+                }
+                live
+            });
+        }
+        let expired_count = expired_unsure.len();
+        for (agent, msg) in expired_unsure {
+            for wake in &msg.wakes {
+                if let WakeAbout::Sticky { wake_id, .. } = wake.about {
+                    self.sticky_exhausted.insert(wake_id);
+                    self.sticky_resent.remove(&wake_id);
+                }
+            }
+            self.record_drop(
+                "unsure_wake_expired",
+                msg.wakes.first().map(|w| &w.board),
+                None,
+                Some(&agent),
+                &format!(
+                    "timed-out wake-up message {} was not confirmed within WAKE_TTL ({}s)",
+                    msg.digest,
+                    WAKE_TTL.num_seconds()
+                ),
+                serde_json::to_value(&msg).unwrap_or_default(),
+                now,
+            );
+        }
+        self.state
+            .unsure_wakes
+            .retain(|_, unsure| !unsure.messages.is_empty());
+        expired_count
+    }
+
     pub async fn flush(&mut self, now: Timestamp) {
+        self.prune_expired_unsure_wakes(now, false);
         if (self.dispatch_claim_supported == Some(true)
             || self.ctx.config.dispatch_mode == DispatchMode::Pull
             || !self.state.managed_runs.is_empty())
@@ -10874,38 +10935,6 @@ impl<T: T3 + 'static> Daemon<T> {
             }
             Some(None) | None => {}
         }
-        let mut expired_unsure = Vec::new();
-        for (agent, unsure) in &mut self.state.unsure_wakes {
-            unsure.messages.retain(|m| {
-                let live = now - m.since < WAKE_TTL;
-                if !live {
-                    tracing::warn!(
-                        "waking {agent}: a timed-out message was not found in time; what it \
-                         carried is dropped"
-                    );
-                    expired_unsure.push((agent.clone(), m.clone()));
-                }
-                live
-            });
-        }
-        for (agent, msg) in expired_unsure {
-            self.record_drop(
-                "unsure_wake_expired",
-                msg.wakes.first().map(|w| &w.board),
-                None,
-                Some(&agent),
-                &format!(
-                    "timed-out wake-up message {} was not confirmed within WAKE_TTL ({}s)",
-                    msg.digest,
-                    WAKE_TTL.num_seconds()
-                ),
-                serde_json::to_value(&msg).unwrap_or_default(),
-                now,
-            );
-        }
-        self.state
-            .unsure_wakes
-            .retain(|_, unsure| !unsure.messages.is_empty());
         let agents: BTreeSet<&AgentId> = self
             .state
             .wakes
