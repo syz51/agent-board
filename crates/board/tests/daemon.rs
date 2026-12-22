@@ -2265,6 +2265,7 @@ fn following_env(request: Duration) -> Env {
     daemon.state.last_seq = Some(5);
     daemon.timing = board::daemon::Timing {
         reconcile_every: Duration::from_secs(60),
+        local_t3_sync_every: Duration::from_secs(60),
         flush_every: Duration::from_millis(100),
         heartbeat_every: Duration::from_secs(60),
         stream_idle: Duration::from_secs(60),
@@ -10220,12 +10221,12 @@ async fn reconcile_local_t3_agents_syncs_archived_interrupted_and_idle_archived_
         make_agent(
             &archived_agent_id,
             AgentState::Running,
-            now - chrono::Duration::seconds(5),
+            now - chrono::Duration::seconds(1),
         ),
         make_agent(
             &interrupted_agent_id,
             AgentState::Running,
-            now - chrono::Duration::seconds(45),
+            now - chrono::Duration::seconds(6),
         ),
         make_agent(
             &busy_agent_id,
@@ -10235,7 +10236,7 @@ async fn reconcile_local_t3_agents_syncs_archived_interrupted_and_idle_archived_
         make_agent(
             &fresh_agent_id,
             AgentState::Running,
-            now - chrono::Duration::seconds(10),
+            now - chrono::Duration::seconds(2),
         ),
     ];
     let idle_archived_agent = make_agent(
@@ -10316,7 +10317,7 @@ async fn reconcile_local_t3_agents_syncs_archived_interrupted_and_idle_archived_
             format!("/v1/agents/{}/state", enc(interrupted_agent_id.as_str())),
             Some("idle".to_owned()),
         )),
-        "interrupted non-archived thread past grace must flip running -> idle: {state_calls:?}"
+        "interrupted non-archived thread past 5s grace must flip running -> idle: {state_calls:?}"
     );
     assert!(
         state_calls.contains(&(
@@ -10335,6 +10336,100 @@ async fn reconcile_local_t3_agents_syncs_archived_interrupted_and_idle_archived_
         !state_calls
             .iter()
             .any(|(p, _)| p.contains(&enc(fresh_agent_id.as_str()))),
-        "non-archived thread within 30s grace must not be flipped to idle yet: {state_calls:?}"
+        "non-archived thread within 5s grace must not be flipped to idle yet: {state_calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn follow_fast_syncs_interrupted_local_t3_thread_before_reconcile_every() {
+    assert_eq!(
+        board::daemon::Timing::default().local_t3_sync_every,
+        Duration::from_secs(5),
+        "default local T3 sync cadence must run every 5s"
+    );
+
+    let interrupted_tid = "mcp:fast-sync:interrupted-1";
+    let busy_tid = "mcp:fast-sync:busy-2";
+    let interrupted_id: board_proto::AgentId = format!("t3:{interrupted_tid}").parse().unwrap();
+    let busy_id: board_proto::AgentId = format!("t3:{busy_tid}").parse().unwrap();
+
+    let mut e = following_env(Duration::from_secs(2));
+    // Reconcile is 60s, while local_t3_sync_every fires quickly (50ms).
+    e.daemon.timing.reconcile_every = Duration::from_secs(60);
+    e.daemon.timing.local_t3_sync_every = Duration::from_millis(50);
+
+    // Start both threads busy during the initial reconcile on follow() start.
+    for tid in [interrupted_tid, busy_tid] {
+        e.t3.threads.lock().unwrap().insert(
+            tid.to_owned(),
+            ThreadInfo {
+                archived: false,
+                runtime: Runtime::Antigravity,
+                worktree: None,
+                runs: Some(1),
+                busy: true,
+            },
+        );
+        e.t3.runs.lock().unwrap().insert(tid.to_owned(), 1);
+    }
+
+    let now = chrono::Utc::now();
+    let make_running = |id: &board_proto::AgentId| {
+        let mut a = agent_fixture(id.as_str(), DEVICE, AgentState::Running);
+        a.last_seen = now - chrono::Duration::seconds(10);
+        a.native_ids
+            .insert("t3_thread".to_owned(), id.native().to_owned());
+        a
+    };
+    e.stub.on(
+        "GET /v1/agents",
+        vec![make_running(&interrupted_id), make_running(&busy_id)],
+    );
+    e.stub.on(
+        &format!("POST /v1/agents/{}/state", enc(interrupted_id.as_str())),
+        agent_fixture(interrupted_id.as_str(), DEVICE, AgentState::Idle),
+    );
+    e.stub.on(
+        &format!("POST /v1/agents/{}/state", enc(busy_id.as_str())),
+        agent_fixture(busy_id.as_str(), DEVICE, AgentState::Idle),
+    );
+
+    // Once the initial reconcile completes, simulate `interrupted_tid` becoming `!busy`
+    // in T3 without firing Stop while `busy_tid` stays genuinely busy.
+    let t3_flip = e.t3.clone();
+    let flip_tid = interrupted_tid.to_owned();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        if let Some(info) = t3_flip.threads.lock().unwrap().get_mut(&flip_tid) {
+            info.busy = false;
+        }
+    });
+
+    let interrupted_path = format!("/v1/agents/{}/state", enc(interrupted_id.as_str()));
+    let busy_path = format!("/v1/agents/{}/state", enc(busy_id.as_str()));
+    let (elapsed, _) = follow_until(&mut e, Duration::from_secs(3), |stub, _| {
+        stub.requests()
+            .iter()
+            .any(|r| r.method == "POST" && r.path == interrupted_path && r.body["state"] == "idle")
+    })
+    .await;
+
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "interrupted thread must sync via fast local_t3_sync_every tick, not 60s reconcile (took {elapsed:?})"
+    );
+    assert!(
+        e.stub
+            .requests()
+            .iter()
+            .any(|r| r.method == "POST" && r.path == interrupted_path && r.body["state"] == "idle"),
+        "expected interrupted local T3 thread to sync running -> idle"
+    );
+    assert!(
+        !e.stub
+            .requests()
+            .iter()
+            .any(|r| r.method == "POST" && r.path == busy_path),
+        "genuinely busy local T3 thread must remain untouched"
     );
 }
