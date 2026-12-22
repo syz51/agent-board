@@ -53,9 +53,30 @@ watch_running_commit() {
 health() {
     curl -fsS --max-time 3 "http://127.0.0.1:$1/healthz" 2>/dev/null || true
 }
-compose() {
-    docker compose -f deploy/compose.yaml "$@"
-}
+compose() (
+    # Include host-specific Compose override(s) under /etc/agent-board without
+    # dirtying the server clone (for example cgroup_parent, mem_limit, and pids_limit).
+    override_dir=${BOARD_COMPOSE_OVERRIDE_DIR:-/etc/agent-board}
+    override_dir=${override_dir%/}
+    argc=$#
+    set -- "$@" -f deploy/compose.yaml
+    if [ -f "$override_dir/compose.override.yaml" ]; then
+        set -- "$@" -f "$override_dir/compose.override.yaml"
+    fi
+    for f in "$override_dir"/compose.*.yaml; do
+        [ -f "$f" ] || continue
+        case "$f" in
+        */compose.override.yaml) continue ;;
+        esac
+        set -- "$@" -f "$f"
+    done
+    while [ "$argc" -gt 0 ]; do
+        set -- "$@" "$1"
+        shift
+        argc=$((argc - 1))
+    done
+    exec docker compose "$@"
+)
 # Signs a staged board binary on a fresh temp inode with this Mac's own code-signing
 # identity, made on first use, so macOS privacy grants survive upgrades and live `$bin`
 # is never modified in place (modifying a signed Mach-O in place on Apple Silicon

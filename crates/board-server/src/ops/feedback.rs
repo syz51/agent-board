@@ -30,6 +30,12 @@ const NOTE_EVERY_MS: i64 = 3_600_000;
 pub(crate) const DUPLICATE_DEPTH_MAX: usize = 8;
 /// Characters of a normalized error message kept.
 const TEMPLATE_MAX: usize = 200;
+/// Longest target task id stored in `api_errors.task`, in characters.
+const ERROR_TASK_CHARS_MAX: usize = 120;
+/// Distinct target task ids listed per signature in `GET /v1/errors`.
+const ERROR_TASKS_MAX: usize = 50;
+/// Distinct target task ids listed on a signal feedback item (body or repeat note).
+const SIGNAL_TASKS_MAX: usize = 20;
 
 /// A validated report.
 #[derive(Debug, Clone)]
@@ -1889,6 +1895,8 @@ pub(crate) struct ApiErrorSeen {
     pub route: String,
     pub message: String,
     pub source: ErrorSource,
+    /// Target `{id}` path parameter when the route names a task, else `None`.
+    pub task: Option<String>,
 }
 
 /// Who answered a recorded error (`api_errors.source`).
@@ -1933,6 +1941,7 @@ pub(crate) fn validate_client_error(req: ClientError, agent: AgentId) -> Result<
         route: req.route,
         message: req.message,
         source: ErrorSource::Client,
+        task: None,
     })
 }
 
@@ -1972,6 +1981,42 @@ pub(crate) fn is_expected(code: ErrorCode, route: &str, message: &str) -> bool {
             .any(|(c, r, start)| *c == code && *r == route && message.starts_with(start))
 }
 
+/// Cleans and bounds a target task id from a request path before storing it in
+/// `api_errors`: replaces control characters with spaces, trims whitespace, drops empty
+/// values and caps length at [`ERROR_TASK_CHARS_MAX`]. Keeps malformed strings as well as
+/// valid `TaskId`s so `not_found` signals capture guessed ids too.
+fn clean_error_task(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(cut(trimmed, ERROR_TASK_CHARS_MAX))
+}
+
+/// Distinct non-null target task ids recorded for `signature` at or after `since`,
+/// newest hit first, capped at `limit`.
+fn distinct_error_tasks(
+    cx: &Ctx<'_>,
+    signature: &str,
+    since: i64,
+    limit: usize,
+) -> Result<Vec<String>> {
+    let tasks = cx
+        .db
+        .prepare_cached(
+            "SELECT task FROM api_errors \
+             WHERE signature = ?1 AND at >= ?2 AND task IS NOT NULL \
+             GROUP BY task ORDER BY MAX(at) DESC, MAX(id) DESC LIMIT ?3",
+        )?
+        .query_map(params![signature, since, limit as i64], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    Ok(tasks)
+}
+
 /// Records an error answered to an agent, unless it [`is_expected`]. Once its signature
 /// reaches the signal threshold it files feedback (source `signal`); later ones add to that
 /// item while it is live.
@@ -1981,12 +2026,14 @@ pub(crate) fn record_error(cx: &mut Ctx<'_>, e: ApiErrorSeen) -> Result<Option<T
     }
     let code = enum_str(&e.code);
     let template = cut(&normalize(&e.message, true), TEMPLATE_MAX);
+    // The target task id stays out of the signature hash so clustering does not change.
     let hash = crate::auth::hex(&Sha256::digest(format!("{} {template}", e.route)));
     let signature = format!("signal:{code}:{}", &hash[..12]);
+    let task = e.task.as_deref().and_then(clean_error_task);
     let now = cx.now_ms();
     cx.db.execute(
-        "INSERT INTO api_errors (signature, agent, code, route, template, at, source) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO api_errors (signature, agent, code, route, template, at, source, task) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             signature,
             e.agent.as_str(),
@@ -1994,17 +2041,38 @@ pub(crate) fn record_error(cx: &mut Ctx<'_>, e: ApiErrorSeen) -> Result<Option<T
             e.route,
             template,
             now,
-            enum_str(&e.source)
+            enum_str(&e.source),
+            task,
         ],
     )?;
     let earlier = match prior(cx, &signature)? {
         Prior::Live(item) => {
-            let summary = match e.source {
+            let mut summary = match e.source {
                 ErrorSource::Server => format!("{code} from {}", e.route),
                 ErrorSource::Client => {
                     format!("{code} from {}, refused by the client", e.route)
                 }
             };
+            if task.is_some() {
+                let mut since = now - cx.s.signal_window_ms();
+                let recurs: Option<String> = cx
+                    .db
+                    .prepare_cached("SELECT recurs FROM feedback WHERE task = ?1")?
+                    .query_row([item.as_str()], |r| r.get(0))
+                    .optional()?
+                    .flatten();
+                if let Some(earlier) = recurs {
+                    let last: i64 = cx
+                        .db
+                        .prepare_cached(CHAIN_LAST_REPORTED)?
+                        .query_row(params![earlier, DUPLICATE_DEPTH_MAX as i64], |r| r.get(0))?;
+                    since = since.max(last + 1);
+                }
+                let tasks = distinct_error_tasks(cx, &signature, since, SIGNAL_TASKS_MAX)?;
+                if !tasks.is_empty() {
+                    summary.push_str(&format!(" (tasks: {})", tasks.join(", ")));
+                }
+            }
             add_report(cx, &item, &e.agent, &summary, true)?;
             return Ok(Some(item));
         }
@@ -2056,13 +2124,19 @@ pub(crate) fn record_error(cx: &mut Ctx<'_>, e: ApiErrorSeen) -> Result<Option<T
     };
     let days = cx.s.signal_window_days;
     let listed: Vec<&str> = agents.iter().map(AgentId::as_str).collect();
+    let tasks = distinct_error_tasks(cx, &signature, from, SIGNAL_TASKS_MAX)?;
+    let tasks_line = if tasks.is_empty() {
+        String::new()
+    } else {
+        format!("\nTasks: {}", tasks.join(", "))
+    };
     let title = cut(
         &format!("{code} from {}: {template}", e.route),
         cx.s.title_chars,
     );
     let body = format!(
         "{title}\n\n{answered} from {} agents within {days} days.\n\nRoute: {}\n\
-         Message (normalized): {template}\nAgents: {}",
+         Message (normalized): {template}\nAgents: {}{tasks_line}",
         agents.len(),
         e.route,
         listed.join(", "),
@@ -2109,7 +2183,12 @@ pub(crate) fn record_error(cx: &mut Ctx<'_>, e: ApiErrorSeen) -> Result<Option<T
                 if let Some(target) = routed_task(cx, &item)? {
                     revive_if_cooled(cx, &target, "server", &item)?;
                 }
-                note_reports(cx, &item, &report.reporter, "server", &report.title, true)?;
+                let summary = if tasks.is_empty() {
+                    report.title.clone()
+                } else {
+                    format!("{} (tasks: {})", report.title, tasks.join(", "))
+                };
+                note_reports(cx, &item, &report.reporter, "server", &summary, true)?;
                 reopen_declined(cx, &item, &report.reporter, "server")?;
                 get_task(cx, &item)?
             }
@@ -2316,6 +2395,7 @@ pub(crate) fn errors(cx: &Ctx<'_>, f: &ErrorsFilter) -> Result<ErrorLog> {
         .into_iter()
         .map(
             |(signature, code, route, template, count, agents, first, last, item)| {
+                let tasks = distinct_error_tasks(cx, &signature, f.since, ERROR_TASKS_MAX)?;
                 Ok(ErrorSignature {
                     signature,
                     code,
@@ -2326,6 +2406,7 @@ pub(crate) fn errors(cx: &Ctx<'_>, f: &ErrorsFilter) -> Result<ErrorLog> {
                     first_at: ts(first),
                     last_at: ts(last),
                     item: item.as_deref().map(parse_id).transpose()?,
+                    tasks,
                 })
             },
         )
