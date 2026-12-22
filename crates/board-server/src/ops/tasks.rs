@@ -1407,27 +1407,9 @@ pub(crate) fn search_words(q: Option<&str>) -> Result<Vec<String>> {
     Ok(words)
 }
 
-/// The FTS5 query of search words: each word is a phrase (its parts in a row, such as
-/// `mcp` and `rs` of `mcp.rs`) that may go on (`snap` finds `snapshot`), and the index
-/// stems both sides. Every word must match, or with `any` at least one.
-/// A task id is searched whole and in the id column too: `factory-12` does not find
-/// `factory-120`. Other words skip the id column, where a board's slug would match each
-/// of its tasks.
-/// A word without a letter or digit holds nothing the index stores: it is left out, and
-/// a search of such words alone is None, which finds nothing.
+/// Builds the FTS5 query for search words; see [`crate::search::search_query`].
 fn search_query(words: &[String], any: bool) -> Option<String> {
-    let terms: Vec<String> = words
-        .iter()
-        .filter(|w| w.chars().any(char::is_alphanumeric))
-        .map(|w| {
-            if w.parse::<TaskId>().is_ok() {
-                format!("\"{w}\"")
-            } else {
-                format!("{{title body notes}} : \"{}\"*", w.replace('"', "\"\""))
-            }
-        })
-        .collect();
-    (!terms.is_empty()).then(|| terms.join(if any { " OR " } else { " AND " }))
+    crate::search::search_query(words, any)
 }
 
 pub(crate) fn list(cx: &Ctx<'_>, filter: TaskFilter) -> Result<Vec<Task>> {
@@ -1587,8 +1569,9 @@ pub(crate) fn list(cx: &Ctx<'_>, filter: TaskFilter) -> Result<Vec<Task>> {
     ) else {
         return Ok(Vec::new());
     };
+    let han_terms = crate::search::han_highlight_terms(&filter.words);
     let found = |query: &str, rank: &str, after: Option<&str>, limit: usize| {
-        found_page(cx, &clauses, &params, query, rank, after, limit)
+        found_page(cx, &clauses, &params, query, rank, after, limit, &han_terms)
     };
     let not_listed = || {
         invalid(
@@ -1625,6 +1608,7 @@ const AFTER_IN_LIST_ORDER: &str = "(t.priority, t.rank IS NULL, COALESCE(t.rank,
 
 /// One page of a search with the FTS5 query `query`, after the task `after` when given.
 /// None when the search does not list that task: its place is its rank by `rank_sql`.
+#[allow(clippy::too_many_arguments)]
 fn found_page(
     cx: &Ctx<'_>,
     clauses: &[&str],
@@ -1633,6 +1617,7 @@ fn found_page(
     rank_sql: &str,
     after: Option<&str>,
     limit: usize,
+    han_terms: &[Vec<char>],
 ) -> Result<Option<Vec<Task>>> {
     let mut clauses = clauses.to_vec();
     let mut params = params.clone();
@@ -1660,7 +1645,15 @@ fn found_page(
         params.push((":rank", rank));
         params.push((":after", after));
     }
-    load_tasks_found(cx, rank_sql, &clauses.join(" AND "), &params, limit).map(Some)
+    load_tasks_found(
+        cx,
+        rank_sql,
+        &clauses.join(" AND "),
+        &params,
+        limit,
+        han_terms,
+    )
+    .map(Some)
 }
 
 /// The tasks the agent has in `doing`, other than `except`.
