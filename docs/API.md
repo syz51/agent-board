@@ -76,6 +76,7 @@ Every error is `[ApiError]` `{code, message, next}` with these statuses:
 | 404 | `not_found` |
 | 409 | `version_conflict`, `claim_refused` |
 | 500 | `internal` |
+| 503 | `internal` (with `Retry-After`, when the server's bounded write queue is full or a queued write times out waiting for the writer) |
 
 `next` tells an agent what to do, for example `"claim refused: t3:c2d0 owns factory-12
 (seen 2m ago); pick another task from ready"`. For text over a limit the message is
@@ -2250,5 +2251,8 @@ no nonce.
 | Device heartbeat age before `GET /v1/devices` marks it `stale` (`device_stale_secs`) | 90 seconds |
 | Batch-coalescing debounce window for `triage` and `verdict` (`judge_batch_debounce_secs`) | 90 seconds (`0` disables) |
 | Minimum batch size bypassing triage/verdict debounce (`judge_batch_min_size`) | 3 items (clamped to `>= 1`) |
+| SQLite page cache size (`sqlite_writer_cache_kib`, `sqlite_reader_cache_kib`) | 32,768 KiB (32 MiB) on the writer, 8,192 KiB (8 MiB) per read connection |
+| Bounded async write queue (`max_write_waiters`, `write_queue_timeout_secs`) | 64 queued waiters behind the active writer (`0` allows 0 queued), 15 seconds max wait (`0` disables timeout); excess or timed-out writes fail fast with HTTP 503 and `Retry-After` |
+| Initial delay before the first sweeper tick after startup (`sweeper_initial_delay_secs`) | 15 seconds (`0` runs immediately) |
 
 All defaults are server settings, tuned through the feedback loop (`DESIGN.md`).

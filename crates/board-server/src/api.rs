@@ -236,7 +236,8 @@ async fn record_errors(
         None
     };
     let response = next.run(req).await;
-    if let Some(headers) = headers
+    if response.status() != StatusCode::SERVICE_UNAVAILABLE
+        && let Some(headers) = headers
         && let Some(error) = response.extensions().get::<ApiError>()
         && !feedback::is_expected(error.code, &route, &error.message)
         // Only authenticated callers: a request without a valid token never writes.

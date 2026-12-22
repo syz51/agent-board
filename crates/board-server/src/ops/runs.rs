@@ -3963,23 +3963,31 @@ pub(crate) fn cancel(
     })
 }
 
+/// SQL for [`prune_run_events`]: drives from distinct `run_id` values still present in
+/// `run_events` (covering PK scan) and probes `runs` by primary key instead of scanning
+/// the entire `runs` table every minute.
+pub(crate) const PRUNE_RUN_EVENTS_SQL: &str = "\
+    DELETE FROM run_events \
+    WHERE run_id IN ( \
+        SELECT re.run_id \
+        FROM (SELECT DISTINCT run_id FROM run_events) re \
+        JOIN runs r ON r.id = re.run_id \
+        WHERE r.state IN ('succeeded', 'failed', 'preempted', 'orphaned', 'cancelled') \
+          AND ( \
+              (r.transcript_uri IS NOT NULL AND COALESCE(r.updated_at, r.ended_at, r.created_at) <= ?1) \
+              OR COALESCE(r.ended_at, r.updated_at, r.created_at) <= ?2 \
+          ) \
+    )";
+
 /// Prunes `run_events` for terminal runs older than retention (7 days after `ended_at`), or
 /// once `transcript_uri` has been recorded and the 1-hour grace period has elapsed.
 pub(crate) fn prune_run_events(cx: &Ctx<'_>) -> Result<usize> {
     let now = cx.now_ms();
     let archived_cutoff = now.saturating_sub(RUN_EVENTS_ARCHIVED_GRACE_MS);
     let retention_cutoff = now.saturating_sub(RUN_EVENTS_RETENTION_MS);
-    let removed = cx.db.execute(
-        "DELETE FROM run_events \
-         WHERE run_id IN ( \
-             SELECT id FROM runs \
-             WHERE state IN ('succeeded', 'failed', 'preempted', 'orphaned', 'cancelled') \
-               AND ( \
-                   (transcript_uri IS NOT NULL AND COALESCE(updated_at, ended_at, created_at) <= ?1) \
-                   OR COALESCE(ended_at, updated_at, created_at) <= ?2 \
-               ) \
-         )",
-        params![archived_cutoff, retention_cutoff],
-    )?;
+    let removed = cx
+        .db
+        .prepare_cached(PRUNE_RUN_EVENTS_SQL)?
+        .execute(params![archived_cutoff, retention_cutoff])?;
     Ok(removed)
 }
