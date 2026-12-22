@@ -303,9 +303,9 @@ pub struct ArchiveConfig {
     #[serde(default)]
     pub enabled: bool,
     /// Command template executed directly (no shell) to upload a transcript file. Supports
-    /// `{file}`, `{run_id}`, `{board}`, and `{uri}` placeholders in each argument. Prints the
-    /// uploaded URI on stdout (falling back to `{uri}` derived from `uri_prefix` when stdout
-    /// is empty).
+    /// `{file}`, `{run_id}`, `{board}`, and `{uri}` placeholders in each argument. Uses a bare
+    /// URI printed on stdout when present, otherwise falls back to `{uri}` derived from
+    /// `uri_prefix` (ignoring multi-word status lines such as `storagectl put` output).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<Vec<String>>,
     /// Optional object storage URI prefix (for example `"s3://archive-bucket/runs/"`), used

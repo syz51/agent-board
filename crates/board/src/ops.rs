@@ -3159,6 +3159,87 @@ pub async fn run_logs(
     Ok(Output::new(render::run_events(&run, &events), &events))
 }
 
+async fn load_run_transcript_raw(
+    ctx: &Ctx,
+    id: &RunId,
+) -> Result<(
+    String,
+    crate::transcript::TranscriptSource,
+    Option<String>,
+    Option<String>,
+)> {
+    let local_path = crate::state::transcript_path(&ctx.home, id.as_str());
+    if local_path.is_file() {
+        let raw = std::fs::read_to_string(&local_path)
+            .with_context(|| format!("reading local transcript {}", local_path.display()))?;
+        let run = ctx.client.get_run(id).await.ok();
+        let uri = run.as_ref().and_then(|r| r.transcript_uri.clone());
+        let sha = run.as_ref().and_then(|r| r.transcript_sha256.clone());
+        return Ok((raw, crate::transcript::TranscriptSource::Local, uri, sha));
+    }
+    let run = ctx.client.get_run(id).await?;
+    let state_label = serde_json::to_value(run.state)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| format!("{:?}", run.state));
+    let missing_context = format!(
+        "run {} (device {}, state {})",
+        run.id, run.device, state_label
+    );
+    let (raw, source) = crate::transcript::load_raw_transcript(
+        &local_path,
+        id.as_str(),
+        run.transcript_uri.as_deref(),
+        run.transcript_sha256.as_deref(),
+        &missing_context,
+    )
+    .await?;
+    Ok((raw, source, run.transcript_uri, run.transcript_sha256))
+}
+
+/// Reads an ACP run transcript locally or from `run.transcript_uri` via `storagectl get`,
+/// coalescing streaming chunks into numbered bounded entries (or printing entry `#N` unclipped).
+pub async fn run_logs_transcript(ctx: &Ctx, id: &RunId, entry: Option<usize>) -> Result<Output> {
+    let (raw, source, uri, sha) = load_run_transcript_raw(ctx, id).await?;
+    let parsed = crate::transcript::parse_acp_jsonl(&raw);
+    if let Some(entry_index) = entry {
+        let view = crate::transcript::build_single_entry_view(
+            id.as_str(),
+            source,
+            uri.as_deref(),
+            sha.as_deref(),
+            &parsed,
+            entry_index,
+        )?;
+        Ok(Output::new(
+            crate::transcript::render_single_entry_view(&view),
+            &view,
+        ))
+    } else {
+        let view = crate::transcript::build_transcript_view(
+            id.as_str(),
+            source,
+            uri.as_deref(),
+            sha.as_deref(),
+            &parsed,
+        );
+        Ok(Output::new(
+            crate::transcript::render_transcript_view(&view),
+            &view,
+        ))
+    }
+}
+
+/// Writes the verbatim raw JSONL transcript for `id` directly to stdout.
+pub async fn run_logs_transcript_raw(ctx: &Ctx, id: &RunId) -> Result<()> {
+    use std::io::Write as _;
+    let (raw, _, _, _) = load_run_transcript_raw(ctx, id).await?;
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_all(raw.as_bytes())?;
+    stdout.flush()?;
+    Ok(())
+}
+
 /// Tails live run events over SSE (`GET /v1/runs/{id}/events` with `Accept: text/event-stream`)
 /// cleanly until Ctrl-C, a terminal event (`done`/`cancelled`), or stream end.
 pub async fn run_logs_follow(

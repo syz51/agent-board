@@ -868,17 +868,28 @@ pub struct RunsArgs {
 
 #[derive(Debug, Args)]
 pub struct LogsArgs {
-    /// Run id whose structured events to read.
+    /// Run id whose structured events or transcript to read.
     id: RunId,
     /// Tail live events over SSE until Ctrl-C or the run finishes.
-    #[arg(short = 'f', long)]
+    #[arg(short = 'f', long, conflicts_with_all = ["transcript", "entry", "raw"])]
     follow: bool,
     /// Return only events with `seq` strictly greater than this value.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["transcript", "entry", "raw"])]
     after_seq: Option<i64>,
     /// Maximum events to return in non-follow mode (1 to 200).
-    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=i64::from(RUN_EVENTS_LIMIT_MAX)))]
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=i64::from(RUN_EVENTS_LIMIT_MAX)), conflicts_with_all = ["transcript", "entry", "raw"])]
     limit: Option<u32>,
+    /// Read the ACP run transcript coalesced into numbered bounded entries (fetches archived
+    /// `transcript_uri` via `storagectl get` when absent locally).
+    #[arg(long)]
+    transcript: bool,
+    /// Print one coalesced transcript entry (`#N`, 1-based) completely unclipped (implies
+    /// `--transcript`).
+    #[arg(long, value_name = "N", conflicts_with = "raw")]
+    entry: Option<std::num::NonZeroUsize>,
+    /// Print the raw JSONL transcript verbatim (implies `--transcript`).
+    #[arg(long, conflicts_with = "entry")]
+    raw: bool,
 }
 
 /// The briefs `board brief` prints.
@@ -1930,10 +1941,17 @@ async fn dispatch(cli: Cli) -> Result<()> {
             ops::runs(&ctx()?, &filter, chrono::Utc::now()).await?
         }
         Command::Logs(a) => {
-            if a.follow {
-                return ops::run_logs_follow(&ctx()?, &a.id, a.after_seq, a.limit, json).await;
+            if a.raw {
+                return ops::run_logs_transcript_raw(&ctx()?, &a.id).await;
             }
-            ops::run_logs(&ctx()?, &a.id, a.after_seq, a.limit).await?
+            if a.transcript || a.entry.is_some() {
+                ops::run_logs_transcript(&ctx()?, &a.id, a.entry.map(std::num::NonZeroUsize::get))
+                    .await?
+            } else if a.follow {
+                return ops::run_logs_follow(&ctx()?, &a.id, a.after_seq, a.limit, json).await;
+            } else {
+                ops::run_logs(&ctx()?, &a.id, a.after_seq, a.limit).await?
+            }
         }
         Command::Steer { id, message } => ops::steer_run(&ctx()?, &id, message).await?,
         Command::Cancel { id, reason } => ops::cancel_run(&ctx()?, &id, reason).await?,
@@ -2998,6 +3016,51 @@ mod tests {
         assert!(logs.follow);
         assert_eq!(logs.after_seq, Some(5));
         assert_eq!(logs.limit, Some(100));
+        assert!(!logs.transcript);
+        assert_eq!(logs.entry, None);
+        assert!(!logs.raw);
+
+        let cli = Cli::try_parse_from([
+            "board",
+            "logs",
+            "run-01a2b3",
+            "--transcript",
+            "--entry",
+            "3",
+        ])
+        .unwrap();
+        let Command::Logs(logs) = cli.command else {
+            panic!("expected logs");
+        };
+        assert!(logs.transcript);
+        assert_eq!(logs.entry.map(std::num::NonZeroUsize::get), Some(3));
+        assert!(!logs.raw);
+
+        let cli =
+            Cli::try_parse_from(["board", "logs", "run-01a2b3", "--transcript", "--raw"]).unwrap();
+        let Command::Logs(logs) = cli.command else {
+            panic!("expected logs");
+        };
+        assert!(logs.transcript);
+        assert!(logs.raw);
+
+        assert!(
+            Cli::try_parse_from([
+                "board",
+                "logs",
+                "run-01a2b3",
+                "--transcript",
+                "--entry",
+                "0"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["board", "logs", "run-01a2b3", "-f", "--transcript"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["board", "logs", "run-01a2b3", "--entry", "1", "--raw"]).is_err()
+        );
 
         let cli = Cli::try_parse_from(["board", "steer", "run-01a2b3", "focus on tests"]).unwrap();
         assert!(matches!(cli.command, Command::Steer { .. }));
