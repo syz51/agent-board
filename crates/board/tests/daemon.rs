@@ -9582,7 +9582,7 @@ async fn periodic_device_heartbeat_reports_capacity_free_units_and_degrades_on_4
     assert_eq!(cap.mem_gib, Some(48));
     assert!(cap.cpu_cores.is_some());
     assert_eq!(sent.free_units, Some(10));
-    assert!(sent.capabilities.contains(&"git:cloneable".to_owned()));
+    assert!(!sent.capabilities.contains(&"git:cloneable".to_owned()));
     assert!(sent.capabilities.contains(&"tool:xcode".to_owned()));
     assert!(
         sent.capabilities

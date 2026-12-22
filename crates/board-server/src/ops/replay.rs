@@ -86,6 +86,7 @@ struct SimDevice {
     name: DeviceName,
     capacity_units: u32,
     capabilities: Vec<String>,
+    protocol_features: Vec<String>,
     runners: Vec<String>,
     repos: Vec<String>,
     taints: Vec<Taint>,
@@ -302,7 +303,8 @@ fn load_sim_devices(conn: &Connection) -> Result<Vec<SimDevice>> {
     let mut out = Vec::new();
     let mut stmt = conn.prepare(
         "SELECT d.name, d.role, d.capacity_json, d.capabilities_json, d.runners_json, \
-                d.repos_json, d.taints_json, d.preference, d.drain, d.heartbeat_at, d.user \
+                d.repos_json, d.taints_json, d.preference, d.drain, d.heartbeat_at, d.user, \
+                d.protocol_features_json \
          FROM devices d WHERE d.revoked_at IS NULL ORDER BY d.name",
     )?;
     let mut rows = stmt.query([])?;
@@ -321,6 +323,7 @@ fn load_sim_devices(conn: &Connection) -> Result<Vec<SimDevice>> {
         let drain: bool = r.get::<_, i64>(8)? != 0;
         let heartbeat_at: Option<i64> = r.get(9)?;
         let is_user: bool = r.get::<_, i64>(10)? != 0;
+        let mut protocol_features: Vec<String> = parse_json(&r.get::<_, String>(11)?)?;
 
         let used_in_runs = has_runs
             && conn.query_row(
@@ -340,8 +343,13 @@ fn load_sim_devices(conn: &Connection) -> Result<Vec<SimDevice>> {
         if runners.is_empty() && role == DeviceRole::Runner {
             runners = vec!["acp".into(), "deterministic".into(), "t3".into()];
         }
-        if capabilities.is_empty() && role == DeviceRole::Runner {
-            capabilities = vec!["git:cloneable".into()];
+        if heartbeat_at.is_none()
+            && repos.is_empty()
+            && capabilities.is_empty()
+            && role == DeviceRole::Runner
+        {
+            capabilities = vec![board_proto::GIT_CLONE_CAPABILITY.into()];
+            protocol_features = vec![board_proto::GIT_CLONE_ON_DEMAND_FEATURE.into()];
         }
 
         // Reuse `effective_device_taints` so role=control / role=service_host isolation
@@ -361,7 +369,7 @@ fn load_sim_devices(conn: &Connection) -> Result<Vec<SimDevice>> {
             repos: repos.clone(),
             taints: raw_taints,
             preference,
-            protocol_features: Vec::new(),
+            protocol_features: protocol_features.clone(),
             heartbeat_at: None,
         };
         let taints = effective_device_taints(&entry);
@@ -371,6 +379,7 @@ fn load_sim_devices(conn: &Connection) -> Result<Vec<SimDevice>> {
             name,
             capacity_units,
             capabilities,
+            protocol_features,
             runners,
             repos,
             taints,
@@ -802,8 +811,11 @@ fn device_can_run(dev: &SimDevice, item: &SimItem) -> bool {
         && let Some(ref repo) = item.repo
     {
         let has_warm = dev.repos.iter().any(|r| r == repo);
-        let cloneable = dev.capabilities.iter().any(|c| c == "git:cloneable");
-        if !has_warm && !cloneable {
+        let can_clone = crate::ops::dispatch::supports_on_demand_clone(
+            &dev.capabilities,
+            &dev.protocol_features,
+        );
+        if !has_warm && !can_clone {
             return false;
         }
     }

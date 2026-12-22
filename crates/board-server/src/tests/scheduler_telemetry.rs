@@ -64,6 +64,27 @@ async fn heartbeat_device(
     repos: &[&str],
     units: u32,
 ) {
+    heartbeat_device_with_features(
+        t,
+        token,
+        name,
+        caps,
+        repos,
+        units,
+        &["v1-json", "runs-v1", "dispatch-claim-v1"],
+    )
+    .await;
+}
+
+async fn heartbeat_device_with_features(
+    t: &T,
+    token: &str,
+    name: &str,
+    caps: &[&str],
+    repos: &[&str],
+    units: u32,
+    features: &[&str],
+) {
     let (s, v) = send_as(
         t,
         token,
@@ -78,7 +99,7 @@ async fn heartbeat_device(
             "capabilities": caps,
             "runners": ["acp", "deterministic", "t3"],
             "repos": repos,
-            "protocol_features": ["v1-json", "runs-v1", "dispatch-claim-v1"]
+            "protocol_features": features
         })),
     )
     .await;
@@ -1271,9 +1292,34 @@ async fn deterministic_offline_replay_compares_baseline_and_candidate_policies()
     autopilot_board(&t, "alpha", &[repo_a], 2).await;
     autopilot_board(&t, "beta", &[repo_b], 2).await;
 
-    // mac-pro has 6u and repo_a warm; mac-air has 2u and repo_b warm (enables backfill + locality!).
-    heartbeat_device(&t, &pro_tok, "mac-pro", &["git:cloneable"], &[repo_a], 6).await;
-    heartbeat_device(&t, &air_tok, "mac-air", &["git:cloneable"], &[repo_b], 2).await;
+    // mac-pro has 6u and repo_a warm; mac-air has 2u and repo_b warm, both advertising
+    // `git-clone-on-demand-v1` alongside `git:cloneable` so cross-repo backfill + locality apply.
+    let clone_features = &[
+        "v1-json",
+        "runs-v1",
+        "dispatch-claim-v1",
+        board_proto::GIT_CLONE_ON_DEMAND_FEATURE,
+    ];
+    heartbeat_device_with_features(
+        &t,
+        &pro_tok,
+        "mac-pro",
+        &["git:cloneable"],
+        &[repo_a],
+        6,
+        clone_features,
+    )
+    .await;
+    heartbeat_device_with_features(
+        &t,
+        &air_tok,
+        "mac-air",
+        &["git:cloneable"],
+        &[repo_b],
+        2,
+        clone_features,
+    )
+    .await;
 
     // Populate a realistic historical workload: heavy tasks (4u) + light tasks (1u) across both boards.
     for i in 0..4 {
@@ -2281,5 +2327,99 @@ async fn starvation_fires_for_reserve_exempt_board_under_pace_hold_but_skips_usa
         s2.filed.len(),
         1,
         "reserve_exempt board under pace hold must not be skipped by starvation: {s2:?}"
+    );
+}
+
+#[tokio::test]
+async fn unschedulable_checks_on_demand_clone_feature_and_spawn_fail_ignores_cancelled_runs() {
+    let t = T::new();
+    let tok = create_device(&t, "mac-pro").await;
+    t.register(WORKER, Some(REPO), None).await;
+
+    let warm_repo = "github.com/example/warm";
+    let cold_repo = "github.com/example/cold-missing";
+    autopilot_board(&t, "cold", &[cold_repo], 1).await;
+    let cold_task = t.task(WORKER, "cold", "Task on cold repo").await;
+
+    // Online device advertises `git:cloneable` WITHOUT `git-clone-on-demand-v1` and lacks
+    // `cold_repo` in `repos` -> `detect_unschedulable` must see zero matching devices!
+    heartbeat_device(&t, &tok, "mac-pro", &["git:cloneable"], &[warm_repo], 8).await;
+    let s0 = t.sweep_pathologies();
+    assert!(
+        s0.filed.is_empty(),
+        "should only record first_seen_at on initial sweep: {s0:?}"
+    );
+    t.advance(TimeDelta::minutes(65));
+    heartbeat_device(&t, &tok, "mac-pro", &["git:cloneable"], &[warm_repo], 8).await;
+    let s1 = t.sweep_pathologies();
+    assert_eq!(s1.filed.len(), 1, "expected unschedulable signal: {s1:?}");
+    let unsched_sig = format!("signal:scheduler:unschedulable:{cold_task}");
+    let fb_items = t
+        .ok("GET", "/v1/tasks?board=board-feedback", None, None)
+        .await;
+    assert!(
+        fb_items
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["feedback"]["signature"] == unsched_sig),
+        "expected {unsched_sig} for cold repo without git-clone-on-demand-v1: {fb_items}"
+    );
+
+    // 4 fast `Cancelled` runs (such as daemon missing-local-project cancellations) must NEVER
+    // trip `signal:runner:spawn_fail` for `acp`.
+    for i in 0..4 {
+        let (s, created) = send_as(
+            &t,
+            &tok,
+            "POST",
+            "/v1/runs",
+            None,
+            Some(json!({
+                "device": "mac-pro",
+                "board": "cold",
+                "task_id": cold_task,
+                "kind": "verdict",
+                "origin": "managed",
+                "runner": "acp",
+                "cost_units": 1,
+                "title": format!("cold verdict {i}"),
+            })),
+        )
+        .await;
+        assert_eq!(s, 200, "{created}");
+        let rid = created["id"].as_str().unwrap();
+        let (s, patched) = send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{rid}"),
+            None,
+            Some(json!({
+                "state": "cancelled",
+                "reason": "no T3 project for github.com/example/cold-missing on this device",
+            })),
+        )
+        .await;
+        assert_eq!(s, 200, "{patched}");
+        t.advance(TimeDelta::seconds(5));
+    }
+
+    let s2 = t.sweep_pathologies();
+    assert!(
+        s2.filed.is_empty(),
+        "cancelled missing-project runs must never trip signal:runner:spawn_fail: {s2:?}"
+    );
+    let fb_after = t
+        .ok("GET", "/v1/tasks?board=board-feedback", None, None)
+        .await;
+    assert!(
+        !fb_after.as_array().unwrap().iter().any(|item| {
+            item["feedback"]["signature"]
+                .as_str()
+                .unwrap_or("")
+                .contains("spawn_fail")
+        }),
+        "cancelled missing-project runs must never file signal:runner:spawn_fail: {fb_after}"
     );
 }

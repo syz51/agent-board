@@ -9,10 +9,11 @@ use board_proto::{
     AgentId, Board, BoardKind, BoardSlug, BoardStatus, ClaimedRun, ConflictKeySpec,
     DISPATCH_MAX_CLAIMS_DEFAULT, DISPATCH_MAX_CLAIMS_LIMIT, DeviceEntry, DeviceName, DeviceRole,
     DispatchClaimRequest, DispatchClaimResponse, DispatchHoldReason, DispatchHoldSummary,
-    EventType, HousekeepingAction, JudgeKind, LEGACY_USAGE_ACCOUNT, LEGACY_USAGE_PROVIDER, Note,
-    Priority, ResourceWeight, Run, RunId, RunKind, RunOrigin, RunState, SchedulerPolicy,
-    SchedulerWeights, ScoreBreakdown, Taint, TaintEffect, TaintToleration, Task, TaskAffinity,
-    TaskId, TaskOrigin, TaskSize, Timestamp, Usage, W_AGE_MAX,
+    EventType, GIT_CLONE_CAPABILITY, GIT_CLONE_ON_DEMAND_FEATURE, HousekeepingAction, JudgeKind,
+    LEGACY_USAGE_ACCOUNT, LEGACY_USAGE_PROVIDER, Note, Priority, ResourceWeight, Run, RunId,
+    RunKind, RunOrigin, RunState, SchedulerPolicy, SchedulerWeights, ScoreBreakdown, Taint,
+    TaintEffect, TaintToleration, Task, TaskAffinity, TaskId, TaskOrigin, TaskSize, Timestamp,
+    Usage, W_AGE_MAX,
 };
 use chrono::DateTime;
 use rusqlite::{OptionalExtension, named_params, params};
@@ -528,21 +529,27 @@ pub(crate) fn claim(
             }
 
             // Stage 3: Filter (K8s predicates: taints, requires, runner, repo).
-            let chosen_runner =
-                match filter_candidate(cand, &eff_taints, eff_caps, eff_runners, eff_repos) {
-                    Ok(r) => r,
-                    Err((reason, detail)) => {
-                        round_holds.push(HoldRecord {
-                            key: cand.key.clone(),
-                            board: cand.board.clone(),
-                            task_id: cand.task_id.clone(),
-                            reason,
-                            detail,
-                            conflict_key: None,
-                        });
-                        continue;
-                    }
-                };
+            let chosen_runner = match filter_candidate(
+                cand,
+                &eff_taints,
+                eff_caps,
+                eff_runners,
+                eff_repos,
+                &device.protocol_features,
+            ) {
+                Ok(r) => r,
+                Err((reason, detail)) => {
+                    round_holds.push(HoldRecord {
+                        key: cand.key.clone(),
+                        board: cand.board.clone(),
+                        task_id: cand.task_id.clone(),
+                        reason,
+                        detail,
+                        conflict_key: None,
+                    });
+                    continue;
+                }
+            };
 
             // Stage 3b: Per-(device, runner, kind, subject) fast spawn-failure backoff for
             // pull-dispatched LLM runs so deterministic local spawn errors cannot tight-loop,
@@ -3746,6 +3753,19 @@ pub(crate) fn is_tolerated(taint: &Taint, tolerations: &[TaintToleration]) -> bo
     tolerations.iter().any(|tol| toleration_matches(tol, taint))
 }
 
+/// Whether a device can run a `needs_local_repo` candidate without already having its repo
+/// warm in `repos`: requires BOTH the opt-in `"git:cloneable"` capability AND the explicit
+/// `"git-clone-on-demand-v1"` protocol feature proving the daemon implements on-demand cloning.
+pub(crate) fn supports_on_demand_clone(
+    capabilities: &[String],
+    protocol_features: &[String],
+) -> bool {
+    capabilities.iter().any(|c| c == GIT_CLONE_CAPABILITY)
+        && protocol_features
+            .iter()
+            .any(|f| f == GIT_CLONE_ON_DEMAND_FEATURE)
+}
+
 /// Stage 3 — Kubernetes-style predicates (taints, capabilities, runner, repo).
 /// Returns the selected runner name on match.
 fn filter_candidate(
@@ -3754,6 +3774,7 @@ fn filter_candidate(
     capabilities: &[String],
     runners: &[String],
     repos: &[String],
+    protocol_features: &[String],
 ) -> std::result::Result<String, (DispatchHoldReason, String)> {
     // 1. Hard `NoSchedule` taints.
     for taint in taints {
@@ -3835,12 +3856,16 @@ fn filter_candidate(
         && let Some(ref repo) = cand.repo
     {
         let has_warm = repos.iter().any(|r| r == repo);
-        let cloneable = capabilities.iter().any(|c| c == "git:cloneable");
-        if !has_warm && !cloneable {
-            return Err((
-                DispatchHoldReason::Repo,
-                format!("device lacks repo {repo:?} and capability \"git:cloneable\""),
-            ));
+        let can_clone = supports_on_demand_clone(capabilities, protocol_features);
+        if !has_warm && !can_clone {
+            let detail = if capabilities.iter().any(|c| c == GIT_CLONE_CAPABILITY) {
+                format!(
+                    "device lacks repo {repo:?} (advertises {GIT_CLONE_CAPABILITY:?} without protocol feature {GIT_CLONE_ON_DEMAND_FEATURE:?})"
+                )
+            } else {
+                format!("device lacks repo {repo:?} and on-demand clone support")
+            };
+            return Err((DispatchHoldReason::Repo, detail));
         }
     }
 

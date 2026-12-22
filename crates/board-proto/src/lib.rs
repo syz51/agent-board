@@ -46,6 +46,14 @@ pub const FEATURES_HEADER: &str = "x-board-features";
 /// Protocol/capability feature tokens advertised by this build of the board server.
 pub const SERVER_FEATURES: &str = "v1-json,sse-v1,device-caps-v1,usage-buckets-v1,runs-v1,dispatch-claim-v1,scheduler-telemetry-v1,run-events-v1,scheduler-autotune-v1,device-rpc-v1,health-schedules-v1";
 
+/// Device capability tag opting a runner into on-demand git cloning. Only honored by pull
+/// dispatch when paired with [`GIT_CLONE_ON_DEMAND_FEATURE`] in `device.protocol_features`.
+pub const GIT_CLONE_CAPABILITY: &str = "git:cloneable";
+
+/// Device protocol feature proving the daemon implements on-demand repository cloning for
+/// repositories absent from `device.repos`.
+pub const GIT_CLONE_ON_DEMAND_FEATURE: &str = "git-clone-on-demand-v1";
+
 /// Legacy `/v1/usage`, `/v1/usage/reserve` and `/v1/usage/approved` alias this provider in `usage_buckets`.
 pub const LEGACY_USAGE_PROVIDER: &str = "anthropic";
 

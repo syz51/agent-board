@@ -969,13 +969,33 @@ async fn multifactor_scoring_kind_priority_rank_age_fair_share_locality_and_back
     );
 
     // 4. Warm-repo locality: create two equal boards/tasks (gamma warm vs delta cold with
-    //    git:cloneable) -> device with gamma warm prefers gamma and gets locality > 0!
+    //    git:cloneable + git-clone-on-demand-v1) -> device with gamma warm prefers gamma and
+    //    gets locality > 0!
     let repo_g = "github.com/example/gamma";
     let repo_d = "github.com/example/delta";
     autopilot_board(&t, "gamma", &[repo_g], 2).await;
     autopilot_board(&t, "delta", &[repo_d], 2).await;
     let delta_t = t.task(WORKER, "delta", "Delta cold").await;
     let gamma_t = t.task(WORKER, "gamma", "Gamma warm").await;
+    let (s, v) = send_as(
+        &t,
+        &tok,
+        "PUT",
+        "/v1/devices/mac-pro/heartbeat",
+        None,
+        Some(json!({
+            "os": "macos",
+            "arch": "arm64",
+            "capacity": { "weight_units": 8, "mem_gib": 32, "cpu_cores": 10 },
+            "free_units": 8,
+            "capabilities": ["git:cloneable"],
+            "runners": ["acp", "deterministic"],
+            "repos": [repo_g],
+            "protocol_features": ["v1-json", "git-clone-on-demand-v1"],
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
     // Drop beta's remaining task so only gamma and delta compete.
     let (s, resp) = claim_as(
         &t,
@@ -9687,4 +9707,184 @@ async fn reserve_exempt_bypasses_weekly_pace_and_hard_reserve_while_keeping_usag
         resp["claimed"].as_array().unwrap().is_empty(),
         "usage_stop_at=99 must still hold exempt-d ({ex3}): {resp}"
     );
+}
+
+#[tokio::test]
+async fn git_cloneable_without_on_demand_feature_does_not_bypass_warm_repo_check() {
+    let t = T::new();
+    let tok = create_device(&t, "mac-pro").await;
+    t.register(WORKER, Some(REPO), None).await;
+
+    let warm_repo = "github.com/syz51/agent-board";
+    let cold_verdict_repo = "github.com/syz51/kb-rag";
+    let cold_worker_repo = "github.com/syz51/other-repo";
+
+    // Off-autopilot board with a pending p1 proposal -> produces a `RunKind::Verdict`
+    // candidate with `needs_local_repo = true`.
+    let (s, v) = t
+        .as_user(
+            "POST",
+            "/v1/boards",
+            Some(json!({
+                "slug": "kb-rag",
+                "title": "KB RAG",
+                "repos": [cold_verdict_repo],
+                "autopilot": false,
+                "verdict_judges": true,
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    let _proposal = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "kb-rag",
+                "title": "Fix retrieval",
+                "body": "Proposal: fix retrieval",
+                "priority": "p1",
+                "auto": false,
+            }),
+        )
+        .await;
+
+    // Autopilot board with a ready worker task on another cold repo.
+    autopilot_board(&t, "other", &[cold_worker_repo], 1).await;
+    let _cold_worker = t.task(WORKER, "other", "Cold worker task").await;
+
+    // 1. Device advertises `git:cloneable` WITHOUT `git-clone-on-demand-v1` in
+    //    `protocol_features` (matching legacy configs on Macs without on-demand cloning).
+    let (s, v) = send_as(
+        &t,
+        &tok,
+        "PUT",
+        "/v1/devices/mac-pro/heartbeat",
+        None,
+        Some(json!({
+            "os": "macos",
+            "arch": "arm64",
+            "capacity": { "weight_units": 8, "mem_gib": 32, "cpu_cores": 10 },
+            "free_units": 8,
+            "capabilities": ["os:macos", "git:cloneable"],
+            "runners": ["acp", "deterministic"],
+            "repos": [warm_repo],
+            "protocol_features": ["v1-json", "sse-v1", "run-events-v1", "device-rpc-v1"],
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+
+    let (s, resp) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-pro",
+            "free_units": 8,
+            "runners": ["acp", "deterministic"],
+            "capabilities": ["os:macos", "git:cloneable"],
+            "repos": [warm_repo],
+            "supported_kinds": ["verdict", "worker"],
+            "max_claims": 2,
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{resp}");
+    assert!(
+        resp["claimed"].as_array().unwrap().is_empty(),
+        "device advertising git:cloneable without git-clone-on-demand-v1 must not claim cold-repo runs: {resp}"
+    );
+    let holds = resp["holds_summary"].as_array().unwrap();
+    assert!(
+        holds.iter().any(|h| {
+            h["reason"] == "repo"
+                && h["detail"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains(board_proto::GIT_CLONE_ON_DEMAND_FEATURE)
+        }),
+        "expected repo hold naming git-clone-on-demand-v1: {resp}"
+    );
+
+    // 2. Advertising `git-clone-on-demand-v1` WITHOUT `git:cloneable` also refuses cold repos.
+    let (s, v) = send_as(
+        &t,
+        &tok,
+        "PUT",
+        "/v1/devices/mac-pro/heartbeat",
+        None,
+        Some(json!({
+            "os": "macos",
+            "arch": "arm64",
+            "capacity": { "weight_units": 8, "mem_gib": 32, "cpu_cores": 10 },
+            "free_units": 8,
+            "capabilities": ["os:macos"],
+            "runners": ["acp", "deterministic"],
+            "repos": [warm_repo],
+            "protocol_features": ["v1-json", board_proto::GIT_CLONE_ON_DEMAND_FEATURE],
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+
+    let (s, resp) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-pro",
+            "free_units": 8,
+            "runners": ["acp", "deterministic"],
+            "capabilities": ["os:macos"],
+            "repos": [warm_repo],
+            "supported_kinds": ["verdict", "worker"],
+            "max_claims": 2,
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{resp}");
+    assert!(
+        resp["claimed"].as_array().unwrap().is_empty(),
+        "git-clone-on-demand-v1 without git:cloneable capability must not bypass warm-repo check: {resp}"
+    );
+
+    // 3. Warm repos still match normally without on-demand clone support.
+    autopilot_board(&t, "warm", &[warm_repo], 1).await;
+    let warm_task = t.task(WORKER, "warm", "Warm repo task").await;
+    let (s, resp) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-pro",
+            "free_units": 8,
+            "runners": ["acp", "deterministic"],
+            "capabilities": ["os:macos"],
+            "repos": [warm_repo],
+            "supported_kinds": ["verdict", "worker"],
+            "max_claims": 2,
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{resp}");
+    assert_eq!(resp["claimed"].as_array().unwrap().len(), 1);
+    assert_eq!(resp["claimed"][0]["task_id"], warm_task);
+
+    // 4. Only when BOTH `git:cloneable` AND `git-clone-on-demand-v1` are advertised can cold
+    //    repos be assigned.
+    let (s, resp) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-pro",
+            "free_units": 8,
+            "runners": ["acp", "deterministic"],
+            "capabilities": ["os:macos", "git:cloneable"],
+            "repos": [warm_repo],
+            "supported_kinds": ["verdict"],
+            "max_claims": 1,
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{resp}");
+    assert_eq!(resp["claimed"].as_array().unwrap().len(), 1);
+    assert_eq!(resp["claimed"][0]["board"], "kb-rag");
+    assert_eq!(resp["claimed"][0]["run"]["kind"], "verdict");
 }
