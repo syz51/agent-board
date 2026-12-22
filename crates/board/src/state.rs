@@ -102,6 +102,11 @@ pub struct AgentLocal {
     /// board pause and usage-reserve holds.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub scheduled_thread: bool,
+    /// Whether hooks have registered this agent with the server, so non-`SessionStart`
+    /// hooks register proactively before posting state, fetching a snapshot, or reporting
+    /// file touches instead of triggering a server-logged `404 not_found`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub registered: bool,
 }
 
 /// An overlap alert the hooks showed: a peer's lease or edit of a path in a repo, as of `at`.
@@ -1011,10 +1016,15 @@ mod tests {
         let state = AgentLocal {
             seq: Some(4),
             offline_notified: true,
+            registered: true,
             ..AgentLocal::default()
         };
         save_agent(&home, &agent, &state).unwrap();
         assert_eq!(load_agent(&home, &agent), state);
+        // Legacy state files without `registered` default to false.
+        let legacy: AgentLocal =
+            serde_json::from_str(r#"{"seq":4,"offline_notified":false}"#).unwrap();
+        assert!(!legacy.registered);
     }
 
     #[test]
