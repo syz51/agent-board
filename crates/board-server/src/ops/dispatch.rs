@@ -11,8 +11,8 @@ use board_proto::{
     DISPATCH_MAX_CLAIMS_LIMIT, DeviceEntry, DeviceName, DeviceRole, DeviceStatus,
     DispatchClaimRequest, DispatchClaimResponse, DispatchHoldReason, DispatchHoldSummary,
     EventType, GIT_CLONE_CAPABILITY, GIT_CLONE_ON_DEMAND_FEATURE, HousekeepingAction, JudgeKind,
-    LEGACY_USAGE_ACCOUNT, LEGACY_USAGE_PROVIDER, Note, Priority, ResourceWeight, Run, RunId,
-    RunKind, RunOrigin, RunState, SchedulerPolicy, SchedulerWeights, ScoreBreakdown, Taint,
+    LEGACY_USAGE_ACCOUNT, LEGACY_USAGE_PROVIDER, Note, NoteKind, Priority, ResourceWeight, Run,
+    RunId, RunKind, RunOrigin, RunState, SchedulerPolicy, SchedulerWeights, ScoreBreakdown, Taint,
     TaintEffect, TaintToleration, Task, TaskAffinity, TaskId, TaskOrigin, TaskSize, Timestamp,
     Usage, W_AGE_MAX,
 };
@@ -271,6 +271,7 @@ struct PreparedCandidate {
 
 struct PreparedReady {
     candidates: Vec<PreparedCandidate>,
+    verdict_holds: Vec<VerdictHold>,
     recent_board_units: HashMap<BoardSlug, u64>,
     total_recent_units: u64,
     read_req_active_managed_units: u32,
@@ -448,6 +449,7 @@ pub(crate) fn prepare_claim(cx: &Ctx<'_>, req: ValidatedClaim) -> Result<Prepare
     )?;
     let mut read_review_tasks: HashMap<TaskId, (BoardSlug, i64, bool)> =
         HashMap::with_capacity(review_tasks.len());
+    let mut verdict_holds: Vec<VerdictHold> = Vec::new();
 
     // Stage 1: Candidate Enumeration across all active boards (read-only).
     let raw_candidates = enumerate_candidates(
@@ -461,6 +463,7 @@ pub(crate) fn prepare_claim(cx: &Ctx<'_>, req: ValidatedClaim) -> Result<Prepare
         &review_tasks,
         &blocked_by_in_progress,
         &mut read_review_tasks,
+        &mut verdict_holds,
     )?;
 
     let checked_peers: HashSet<DeviceName> =
@@ -521,6 +524,7 @@ pub(crate) fn prepare_claim(cx: &Ctx<'_>, req: ValidatedClaim) -> Result<Prepare
         req,
         plan: PreparedPlan::Ready(Box::new(PreparedReady {
             candidates,
+            verdict_holds,
             recent_board_units,
             total_recent_units,
             read_req_active_managed_units,
@@ -1070,6 +1074,35 @@ pub(crate) fn commit_claim(
                  WHERE name = ?1 AND revoked_at IS NULL",
                 params![req.device.as_str(), updated_free, now_ms],
             )?;
+        }
+    }
+
+    if req.supported_kinds.contains(&RunKind::Verdict) && !ready.verdict_holds.is_empty() {
+        let events_changed = write_max_event_seq != ready.read_max_event_seq;
+        let still_pending_sql = events_changed.then(|| {
+            format!(
+                "SELECT EXISTS (SELECT 1 FROM tasks t \
+                 WHERE t.id = ?1 AND {} AND t.cooled_at IS NULL)",
+                proposal_sql("t")
+            )
+        });
+        for hold in &ready.verdict_holds {
+            if let Some(ref sql) = still_pending_sql
+                && !hold.judge_left_note
+            {
+                let still_pending: bool = cx
+                    .db
+                    .prepare_cached(sql)?
+                    .query_row([hold.task_id.as_str()], |r| r.get(0))?;
+                let task_mutated = cx.exists(
+                    "SELECT 1 FROM events WHERE task = ?1 AND seq > ?2",
+                    params![hold.task_id.as_str(), ready.read_max_event_seq],
+                )?;
+                if !still_pending || task_mutated {
+                    continue;
+                }
+            }
+            ensure_verdict_hold_note(cx, &device.name, hold)?;
         }
     }
 
@@ -2168,6 +2201,17 @@ fn revalidate_candidate_db(
             Ok(true)
         }
         RunKind::Verdict => {
+            if fresh.write_max_event_seq != fresh.read_max_event_seq
+                && cx.exists(
+                    "SELECT 1 FROM events \
+                     WHERE board = ?1 AND seq > ?2 \
+                       AND type IN ('run_created', 'run_updated') \
+                       AND json_extract(payload, '$.kind') = 'verdict'",
+                    params![cand.board.as_str(), fresh.read_max_event_seq],
+                )?
+            {
+                return Ok(false);
+            }
             let sql = format!(
                 "SELECT 1 FROM tasks t \
                  WHERE t.id = :id AND t.board = :board \
@@ -2744,6 +2788,7 @@ fn enumerate_candidates(
     review_tasks: &[Task],
     blocked_by_in_progress: &HashSet<TaskId>,
     read_review_tasks: &mut HashMap<TaskId, (BoardSlug, i64, bool)>,
+    verdict_holds: &mut Vec<VerdictHold>,
 ) -> Result<Vec<Candidate>> {
     let mut out: Vec<Candidate> = Vec::new();
 
@@ -3437,7 +3482,7 @@ fn enumerate_candidates(
         proposal_sql("t")
     );
     let proposals = load_tasks(cx, &proposal_filter, &Vec::new())?;
-    let mut by_board_parent: BTreeMap<(BoardSlug, Option<TaskId>), Vec<Task>> = BTreeMap::new();
+    let mut candidate_proposals: Vec<Task> = Vec::with_capacity(proposals.len());
     for p in proposals {
         let Some(board) = boards_map.get(&p.board) else {
             continue;
@@ -3448,6 +3493,17 @@ fn enumerate_candidates(
             || p.origin == Some(TaskOrigin::User)
             || p.report_count >= VERDICT_FAST_LANE_REPORTS;
         if lazy_curate_board && !fast_lane {
+            continue;
+        }
+        candidate_proposals.push(p);
+    }
+    let latest_verdict_runs = load_latest_succeeded_verdict_runs(cx, &candidate_proposals)?;
+    let mut by_board_parent: BTreeMap<(BoardSlug, Option<TaskId>), Vec<Task>> = BTreeMap::new();
+    for p in candidate_proposals {
+        if let Some(latest) = latest_verdict_runs.get(&p.id)
+            && let Some(hold) = check_verdict_hold(cx, &p, latest)?
+        {
+            verdict_holds.push(hold);
             continue;
         }
         boards_with_proposals.insert(p.board.clone());
@@ -4522,6 +4578,487 @@ pub(crate) fn count_review_and_deploy_backlogs(
         }
     }
     Ok((pre_merge, post_merge_deploy))
+}
+
+/// Pending proposal held from `RunKind::Verdict` dispatch because a succeeded verdict run
+/// already left it pending and unchanged.
+struct VerdictHold {
+    board: BoardSlug,
+    task_id: TaskId,
+    run_id: String,
+    ended_at_ms: i64,
+    judge_left_note: bool,
+}
+
+/// Latest succeeded managed `RunKind::Verdict` run covering a pending proposal.
+struct LatestVerdictRun {
+    id: String,
+    agent_id: Option<AgentId>,
+    created_at_ms: i64,
+    ended_at_ms: i64,
+    start_seq: Option<i64>,
+    end_seq: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VerdictStance {
+    Accept,
+    Decline,
+}
+
+/// Prefix for the one-time Trail Rule note written when a succeeded verdict run leaves a
+/// proposal pending without writing any judge note of its own.
+const VERDICT_HOLD_NOTE_PREFIX: &str = "note: holding verdict judges for ";
+
+/// Classifies a substantive `verdict:` decision note into an accept/decline vote (ignoring
+/// non-decisive notes such as `"No verdict yet; it stays pending"` or `"verdict: pending"`).
+fn verdict_vote_stance(kind: NoteKind, text: &str) -> Option<VerdictStance> {
+    if kind != NoteKind::Decision {
+        return None;
+    }
+    let mut s = text.trim_start();
+    if let Some(rest) = s.strip_prefix("decision:") {
+        s = rest.trim_start();
+    }
+    let lower = s.to_ascii_lowercase();
+    let rest = lower.strip_prefix("verdict:")?.trim_start();
+    if rest.starts_with("accept") {
+        Some(VerdictStance::Accept)
+    } else if rest.starts_with("tentative decline")
+        || rest.starts_with("tentative cut")
+        || rest.starts_with("decline")
+        || rest.starts_with("merge")
+    {
+        Some(VerdictStance::Decline)
+    } else {
+        None
+    }
+}
+
+/// Loads the newest succeeded `RunKind::Verdict` run covering each task in `proposals`
+/// (matching both `runs.task_id` and batched `run_created` `payload.tasks` entries).
+fn load_latest_succeeded_verdict_runs(
+    cx: &Ctx<'_>,
+    proposals: &[Task],
+) -> Result<HashMap<TaskId, LatestVerdictRun>> {
+    if proposals.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut by_board: HashMap<BoardSlug, (HashSet<TaskId>, i64)> = HashMap::new();
+    for p in proposals {
+        let created_ms = p.created_at.timestamp_millis();
+        let entry = by_board
+            .entry(p.board.clone())
+            .or_insert_with(|| (HashSet::new(), created_ms));
+        entry.0.insert(p.id.clone());
+        entry.1 = entry.1.min(created_ms);
+    }
+    let mut out: HashMap<TaskId, LatestVerdictRun> = HashMap::new();
+    let mut stmt = cx.db.prepare_cached(
+        "SELECT r.id, r.task_id, r.agent_id, r.created_at, COALESCE(r.ended_at, r.updated_at), \
+                (SELECT json_extract(e.payload, '$.tasks') \
+                 FROM events e \
+                 WHERE json_extract(e.payload, '$.run_id') = r.id \
+                   AND e.type = 'run_created' \
+                 ORDER BY e.seq DESC LIMIT 1) \
+         FROM runs r \
+         WHERE r.board = ?1 AND r.kind = 'verdict' AND r.state = 'succeeded' \
+           AND r.ended_at >= ?2 \
+         ORDER BY r.ended_at DESC, r.rowid DESC",
+    )?;
+    let mut seq_stmt = cx.db.prepare_cached(
+        "SELECT MIN(e.seq), \
+                COALESCE( \
+                    MAX(CASE \
+                        WHEN e.type = 'run_updated' \
+                             AND json_extract(e.payload, '$.to') = 'succeeded' THEN e.seq \
+                        WHEN e.type = 'run_created' \
+                             AND json_extract(e.payload, '$.state') = 'succeeded' THEN e.seq \
+                    END), \
+                    MAX(e.seq) \
+                ) \
+         FROM events e \
+         WHERE json_extract(e.payload, '$.run_id') = ?1 \
+           AND e.type IN ('run_created', 'run_updated')",
+    )?;
+    for (board, (mut remaining, min_created_ms)) in by_board {
+        let mut rows = stmt.query(params![board.as_str(), min_created_ms])?;
+        while let Some(r) = rows.next()? {
+            let run_id: String = r.get(0)?;
+            let primary_task: Option<TaskId> = r
+                .get::<_, Option<String>>(1)?
+                .as_deref()
+                .map(parse_id)
+                .transpose()?;
+            let agent_id: Option<AgentId> = r
+                .get::<_, Option<String>>(2)?
+                .as_deref()
+                .map(parse_id)
+                .transpose()?;
+            let created_at_ms: i64 = r.get(3)?;
+            let ended_at_ms: i64 = r.get(4)?;
+            let tasks_json: Option<String> = r.get(5)?;
+
+            let mut covered: Vec<TaskId> = Vec::new();
+            if let Some(tid) = primary_task {
+                covered.push(tid);
+            }
+            if let Some(raw) = tasks_json
+                && let Ok(batch) = serde_json::from_str::<Vec<TaskId>>(&raw)
+            {
+                for tid in batch {
+                    if !covered.contains(&tid) {
+                        covered.push(tid);
+                    }
+                }
+            }
+            let matched: Vec<TaskId> = covered
+                .into_iter()
+                .filter(|tid| remaining.remove(tid))
+                .collect();
+            if !matched.is_empty() {
+                let (start_seq, end_seq): (Option<i64>, Option<i64>) =
+                    seq_stmt.query_row([run_id.as_str()], |sr| Ok((sr.get(0)?, sr.get(1)?)))?;
+                for tid in matched {
+                    out.insert(
+                        tid,
+                        LatestVerdictRun {
+                            id: run_id.clone(),
+                            agent_id: agent_id.clone(),
+                            created_at_ms,
+                            ended_at_ms,
+                            start_seq,
+                            end_seq,
+                        },
+                    );
+                }
+            }
+            if remaining.is_empty() {
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Whether `task` or any of its blockers changed after `latest_run` ended.
+fn has_waking_change_after_verdict(
+    cx: &Ctx<'_>,
+    task: &Task,
+    latest_run: &LatestVerdictRun,
+) -> Result<bool> {
+    if latest_run.end_seq.is_none() && task.updated_at.timestamp_millis() > latest_run.ended_at_ms {
+        return Ok(true);
+    }
+    let task_changed: bool = cx
+        .db
+        .prepare_cached(
+            "SELECT EXISTS ( \
+                 SELECT 1 FROM events \
+                 WHERE task = ?1 \
+                   AND ( \
+                       (?2 IS NOT NULL AND seq > ?2) \
+                       OR (?2 IS NULL AND at > ?3) \
+                   ) \
+                   AND ( \
+                       (type = 'note_added' \
+                        AND json_extract(payload, '$.verdict_hold_run') IS NULL) \
+                       OR ( \
+                           type = 'task_updated' \
+                           AND NOT ( \
+                               actor = 'server' \
+                               AND COALESCE(json_array_length(json_extract(payload, '$.fields')), 0) = 0 \
+                           ) \
+                           AND COALESCE(json_extract(payload, '$.fields'), '') != '[\"rank\"]' \
+                       ) \
+                   ) \
+             )",
+        )?
+        .query_row(
+            params![
+                task.id.as_str(),
+                latest_run.end_seq,
+                latest_run.ended_at_ms
+            ],
+            |r| r.get(0),
+        )?;
+    if task_changed {
+        return Ok(true);
+    }
+    if !task.blockers.is_empty() {
+        let mut blocker_stmt = cx.db.prepare_cached(
+            "SELECT EXISTS ( \
+                 SELECT 1 FROM events \
+                 WHERE task = ?1 \
+                   AND ( \
+                       (?2 IS NOT NULL AND seq > ?2) \
+                       OR (?2 IS NULL AND at > ?3) \
+                   ) \
+                   AND ( \
+                       type = 'task_done' \
+                       OR (type = 'task_updated' AND json_extract(payload, '$.to') = 'dropped') \
+                   ) \
+             )",
+        )?;
+        for blocker in &task.blockers {
+            let changed: bool = blocker_stmt.query_row(
+                params![blocker.as_str(), latest_run.end_seq, latest_run.ended_at_ms],
+                |r| r.get(0),
+            )?;
+            if changed {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Latest waking non-note change (`task_updated` or blocker `task_done`/`dropped`) strictly
+/// before `latest_run` started, separating earlier verdict cycles from the current one.
+fn latest_verdict_cycle_floor(
+    cx: &Ctx<'_>,
+    task: &Task,
+    latest_run: &LatestVerdictRun,
+) -> Result<(Option<i64>, Option<i64>)> {
+    let mut floor_seq: Option<i64> = None;
+    let mut floor_at: Option<i64> = None;
+    let task_floor: Option<(i64, i64)> = cx
+        .db
+        .prepare_cached(
+            "SELECT seq, at FROM events \
+             WHERE task = ?1 \
+               AND ( \
+                   (?2 IS NOT NULL AND seq < ?2) \
+                   OR (?2 IS NULL AND at < ?3) \
+               ) \
+               AND type = 'task_updated' \
+               AND NOT ( \
+                   actor = 'server' \
+                   AND COALESCE(json_array_length(json_extract(payload, '$.fields')), 0) = 0 \
+               ) \
+               AND COALESCE(json_extract(payload, '$.fields'), '') != '[\"rank\"]' \
+             ORDER BY seq DESC LIMIT 1",
+        )?
+        .query_row(
+            params![
+                task.id.as_str(),
+                latest_run.start_seq,
+                latest_run.created_at_ms
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((s, a)) = task_floor {
+        floor_seq = Some(s);
+        floor_at = Some(a);
+    }
+    if !task.blockers.is_empty() {
+        let mut stmt = cx.db.prepare_cached(
+            "SELECT seq, at FROM events \
+             WHERE task = ?1 \
+               AND ( \
+                   (?2 IS NOT NULL AND seq < ?2) \
+                   OR (?2 IS NULL AND at < ?3) \
+               ) \
+               AND ( \
+                   type = 'task_done' \
+                   OR (type = 'task_updated' AND json_extract(payload, '$.to') = 'dropped') \
+               ) \
+             ORDER BY seq DESC LIMIT 1",
+        )?;
+        for blocker in &task.blockers {
+            if let Some((s, a)) = stmt
+                .query_row(
+                    params![
+                        blocker.as_str(),
+                        latest_run.start_seq,
+                        latest_run.created_at_ms
+                    ],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?
+                && floor_seq.is_none_or(|cur| s > cur)
+            {
+                floor_seq = Some(s);
+                floor_at = Some(a);
+            }
+        }
+    }
+    Ok((floor_seq, floor_at))
+}
+
+/// Checks whether a pending proposal should be held from `RunKind::Verdict` dispatch after
+/// `latest_run` succeeded and left it pending.
+///
+/// Returns `Ok(None)` when the proposal is eligible again (it or a blocker changed after
+/// `latest_run` ended, or `latest_run` recorded a new independent judge's substantive vote
+/// awaiting a 2nd judge or 3rd tie-breaking judge). Otherwise returns `Ok(Some(VerdictHold))`.
+fn check_verdict_hold(
+    cx: &Ctx<'_>,
+    task: &Task,
+    latest_run: &LatestVerdictRun,
+) -> Result<Option<VerdictHold>> {
+    if has_waking_change_after_verdict(cx, task, latest_run)? {
+        return Ok(None);
+    }
+
+    // Load `note_added` events for this task so we know each note's global event seq and
+    // whether it is a dispatcher hold note.
+    let mut note_events: HashMap<i64, (i64, bool)> = HashMap::new();
+    {
+        let mut stmt = cx.db.prepare_cached(
+            "SELECT json_extract(payload, '$.note'), seq, \
+                    json_extract(payload, '$.verdict_hold_run') IS NOT NULL \
+             FROM events \
+             WHERE task = ?1 AND type = 'note_added'",
+        )?;
+        let mut rows = stmt.query([task.id.as_str()])?;
+        while let Some(r) = rows.next()? {
+            if let Some(note_id) = r.get::<_, Option<i64>>(0)? {
+                note_events.insert(note_id, (r.get(1)?, r.get(2)?));
+            }
+        }
+    }
+
+    let (floor_seq, floor_at) = latest_verdict_cycle_floor(cx, task, latest_run)?;
+    let mut judge_left_note = false;
+    let mut votes_before_run: HashMap<AgentId, VerdictStance> = HashMap::new();
+    let mut votes_during_run: HashMap<AgentId, VerdictStance> = HashMap::new();
+
+    {
+        let mut stmt = cx.db.prepare_cached(
+            "SELECT id, agent, kind, text, at FROM notes WHERE task = ?1 ORDER BY id ASC",
+        )?;
+        let mut rows = stmt.query([task.id.as_str()])?;
+        while let Some(r) = rows.next()? {
+            let note_id: i64 = r.get(0)?;
+            if let Some(&(_, true)) = note_events.get(&note_id) {
+                continue;
+            }
+            let note_seq = note_events.get(&note_id).map(|&(s, _)| s);
+            let agent: AgentId = parse_id(&r.get::<_, String>(1)?)?;
+            let kind: NoteKind = parse_enum(&r.get::<_, String>(2)?)?;
+            let text: String = r.get(3)?;
+            let at_ms: i64 = r.get(4)?;
+
+            let in_run_window = match (latest_run.start_seq, latest_run.end_seq, note_seq) {
+                (Some(s), Some(e), Some(ns)) => ns >= s && ns <= e,
+                _ => at_ms >= latest_run.created_at_ms && at_ms <= latest_run.ended_at_ms,
+            };
+            let by_run_agent = latest_run
+                .agent_id
+                .as_ref()
+                .is_none_or(|run_agent| *run_agent == agent);
+            let during_run = in_run_window && by_run_agent;
+            if during_run {
+                judge_left_note = true;
+            }
+
+            let in_cycle = match (floor_seq, note_seq) {
+                (Some(fs), Some(ns)) => ns > fs,
+                _ => floor_at.is_none_or(|fa| at_ms > fa),
+            };
+            if !in_cycle {
+                continue;
+            }
+            if let Some(stance) = verdict_vote_stance(kind, &text) {
+                if during_run {
+                    votes_during_run.insert(agent, stance);
+                } else {
+                    let before_end = match (latest_run.end_seq, note_seq) {
+                        (Some(e), Some(ns)) => ns <= e,
+                        _ => at_ms <= latest_run.ended_at_ms,
+                    };
+                    if before_end {
+                        votes_before_run.insert(agent, stance);
+                    }
+                }
+            }
+        }
+    }
+
+    // Allow a 2nd independent judge (1 voter) or 3rd tie-breaking judge (1 accept vs 1
+    // decline across 2 distinct voters) ONLY when `latest_run` itself added a new voter's
+    // substantive verdict vote.
+    let added_new_voter = votes_during_run
+        .keys()
+        .any(|agent| !votes_before_run.contains_key(agent));
+    if added_new_voter {
+        let mut combined = votes_before_run;
+        combined.extend(votes_during_run);
+        let total = combined.len();
+        let accepts = combined
+            .values()
+            .filter(|&&s| s == VerdictStance::Accept)
+            .count();
+        let declines = combined
+            .values()
+            .filter(|&&s| s == VerdictStance::Decline)
+            .count();
+        if total == 1 || (total == 2 && accepts == 1 && declines == 1) {
+            return Ok(None);
+        }
+    }
+
+    Ok(Some(VerdictHold {
+        board: task.board.clone(),
+        task_id: task.id.clone(),
+        run_id: latest_run.id.clone(),
+        ended_at_ms: latest_run.ended_at_ms,
+        judge_left_note,
+    }))
+}
+
+/// Writes one Trail Rule note on a held pending proposal when its succeeded verdict run
+/// left no note of its own, so the task always carries a board record of why no further
+/// verdict judge runs.
+fn ensure_verdict_hold_note(
+    cx: &mut Ctx<'_>,
+    device: &DeviceName,
+    hold: &VerdictHold,
+) -> Result<()> {
+    if hold.judge_left_note {
+        return Ok(());
+    }
+    let already: bool = cx
+        .db
+        .prepare_cached(
+            "SELECT EXISTS ( \
+                 SELECT 1 FROM events \
+                 WHERE task = ?1 AND type = 'note_added' \
+                   AND json_extract(payload, '$.verdict_hold_run') = ?2 \
+             )",
+        )?
+        .query_row(params![hold.task_id.as_str(), hold.run_id.as_str()], |r| {
+            r.get(0)
+        })?;
+    if already {
+        return Ok(());
+    }
+    let dispatch_agent = format!("dispatch:{device}");
+    let ended = ts(hold.ended_at_ms).format("%Y-%m-%d %H:%MZ");
+    let text = format!(
+        "{VERDICT_HOLD_NOTE_PREFIX}{}: verdict run {} ended at {} leaving this proposal \
+         pending with no judge note; waiting for a change to the proposal or a blocker",
+        hold.task_id, hold.run_id, ended
+    );
+    cx.db.execute(
+        "INSERT INTO notes (task, agent, kind, text, at) VALUES (?1, ?2, 'note', ?3, ?4)",
+        params![hold.task_id.as_str(), &dispatch_agent, &text, cx.now_ms()],
+    )?;
+    let note_id = cx.db.last_insert_rowid();
+    cx.emit(
+        Some(&hold.board),
+        &dispatch_agent,
+        EventType::NoteAdded,
+        Some(&hold.task_id),
+        serde_json::json!({
+            "note": note_id,
+            "kind": NoteKind::Note,
+            "verdict_hold_run": hold.run_id,
+        }),
+    )?;
+    Ok(())
 }
 
 struct LatestMergeRun {

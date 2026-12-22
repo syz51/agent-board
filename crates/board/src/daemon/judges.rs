@@ -18,6 +18,8 @@
 //! the task is finished with the judge's summary once the pull request is merged (or the
 //! task has none) and its worker no longer runs.
 
+use std::collections::{HashMap, HashSet};
+
 use board_proto::{
     AskKind, CreateAsk, DoneTask, EvidenceKind, Judge, JudgeKind, NewEvidence, Note, RegisterJudge,
     RunFilter, RunOrigin, SUMMARY_CHARS_MAX, TaskDetail, UpdateTask,
@@ -129,13 +131,43 @@ impl JudgeRun {
 }
 
 /// A task (or, for a goal review, a board) whose judge ended: no judge of that kind starts
-/// for it before `until`, unless the task changed since.
+/// for it before `until`, unless the task changed since. For a pending proposal whose
+/// verdict judge ended without advancing a verdict (`hold_until_changed = true`), the hold
+/// persists past `until` until the proposal or one of its blockers changes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JudgeRetry {
     pub until: Timestamp,
     /// The task's last update when the judge ended; `None` when it could not be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<Timestamp>,
+    /// When `true`, hold past `until` until the proposal changes (`updated_at`, notes, or
+    /// blockers) or one of its undone blockers becomes `done` or `dropped`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hold_until_changed: bool,
+    /// Latest note id on the proposal when the verdict judge ended (notes do not bump
+    /// `task.updated_at`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_note_id: Option<i64>,
+    /// Blocker ids on the proposal when the verdict judge ended.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blockers: Vec<TaskId>,
+    /// Blocker ids that were not `done` when the verdict judge ended.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub undone_blockers: Vec<TaskId>,
+}
+
+impl JudgeRetry {
+    /// A timed retry entry that expires at `until` unless the task's `updated_at` changes.
+    pub fn timed(until: Timestamp, updated_at: Option<Timestamp>) -> Self {
+        Self {
+            until,
+            updated_at,
+            hold_until_changed: false,
+            last_note_id: None,
+            blockers: Vec::new(),
+            undone_blockers: Vec::new(),
+        }
+    }
 }
 
 /// Why a passed pull request has been held from merging on one head commit.
@@ -637,6 +669,63 @@ fn text_mentions_head_sha(text: &str, head_oid: &str) -> bool {
     text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
         .filter_map(normalize_hex_sha)
         .any(|tok| same_head_sha(tok, target))
+}
+
+/// Classifies a substantive `verdict:` decision note into an accept (`true`) or decline
+/// (`false`) vote, ignoring non-decisive notes such as `"No verdict yet"` or
+/// `"verdict: pending"`.
+fn legacy_verdict_vote(note: &Note) -> Option<bool> {
+    if note.kind != NoteKind::Decision {
+        return None;
+    }
+    let mut s = note.text.trim_start();
+    if let Some(rest) = s.strip_prefix("decision:") {
+        s = rest.trim_start();
+    }
+    let lower = s.to_ascii_lowercase();
+    let rest = lower.strip_prefix("verdict:")?.trim_start();
+    if rest.starts_with("accept") {
+        Some(true)
+    } else if rest.starts_with("tentative decline")
+        || rest.starts_with("tentative cut")
+        || rest.starts_with("decline")
+        || rest.starts_with("merge")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Whether the ended verdict judge left `detail` awaiting a 2nd independent judge or a 3rd
+/// tie-breaking judge (so it must not be held indefinitely).
+fn legacy_verdict_needs_another_judge(
+    detail: &TaskDetail,
+    started_at: Timestamp,
+    run_agent: Option<&AgentId>,
+) -> bool {
+    let mut before: HashMap<&AgentId, bool> = HashMap::new();
+    let mut during: HashMap<&AgentId, bool> = HashMap::new();
+    for note in &detail.notes {
+        let Some(accept) = legacy_verdict_vote(note) else {
+            continue;
+        };
+        let in_run = note.at >= started_at && run_agent.is_none_or(|a| *a == note.agent);
+        if in_run {
+            during.insert(&note.agent, accept);
+        } else {
+            before.insert(&note.agent, accept);
+        }
+    }
+    if !during.keys().any(|a| !before.contains_key(a)) {
+        return false;
+    }
+    let mut combined = before;
+    combined.extend(during);
+    let total = combined.len();
+    let accepts = combined.values().filter(|&&a| a).count();
+    let declines = combined.values().filter(|&&a| !a).count();
+    total == 1 || (total == 2 && accepts == 1 && declines == 1)
 }
 
 /// Whether `note` is a verdict, triage, or goal-review decision note rather than work or
@@ -1599,7 +1688,9 @@ impl<T: T3 + 'static> Daemon<T> {
         if !all && listed.iter().any(|j| j.registered_by != *agent) {
             return self.save();
         }
-        self.state.judge_retry.retain(|_, retry| retry.until > now);
+        self.state
+            .judge_retry
+            .retain(|_, retry| retry.hold_until_changed || retry.until > now);
         let at_work = AtWork::of(&listed, &self.state.judges, slug);
         let mut wants = Vec::new();
 
@@ -1771,6 +1862,7 @@ impl<T: T3 + 'static> Daemon<T> {
         let (proposals, ready) = tokio::join!(client.tasks(&proposals), ready);
         let proposals = proposals.context("listing the pending proposals")?;
         let ready = ready.context("listing the ready tasks")?;
+        self.refresh_verdict_holds(slug, &proposals, &client).await;
         let mut by_parent: BTreeMap<Option<TaskId>, Vec<&Task>> = BTreeMap::new();
         for proposal in proposals.iter().filter(|t| is_proposal(t)) {
             by_parent
@@ -2043,12 +2135,86 @@ impl<T: T3 + 'static> Daemon<T> {
     }
 
     /// Whether `task` still waits out the retry of `key`: its judge ended less than
-    /// [`JUDGE_RETRY`] ago and the task has not changed since.
+    /// [`JUDGE_RETRY`] ago and the task has not changed since (or, for a held verdict
+    /// proposal, until the proposal or a blocker changes).
     fn judge_waits(&self, key: &str, task: &Task) -> bool {
-        self.state
-            .judge_retry
-            .get(key)
-            .is_some_and(|retry| retry.updated_at.is_none_or(|at| at == task.updated_at))
+        self.state.judge_retry.get(key).is_some_and(|retry| {
+            retry.updated_at.is_none_or(|at| at == task.updated_at)
+                && (!retry.hold_until_changed || retry.blockers == task.blockers)
+        })
+    }
+
+    /// Re-evaluates persistent verdict holds on `slug` against the current pending proposal
+    /// list, releasing any proposal that changed (body/fields, blockers, new note, or an
+    /// undone blocker becoming done/dropped) and pruning holds for proposals no longer pending.
+    async fn refresh_verdict_holds(
+        &mut self,
+        slug: &BoardSlug,
+        proposals: &[Task],
+        client: &Client,
+    ) {
+        let pending_ids: HashSet<&TaskId> = proposals
+            .iter()
+            .filter(|t| is_proposal(t))
+            .map(|t| &t.id)
+            .collect();
+        self.state.judge_retry.retain(|key, retry| {
+            if !retry.hold_until_changed {
+                return true;
+            }
+            let Some(raw) = key.strip_prefix("verdict:") else {
+                return true;
+            };
+            let Ok(tid) = raw.parse::<TaskId>() else {
+                return true;
+            };
+            if tid.board() != *slug {
+                return true;
+            }
+            pending_ids.contains(&tid)
+        });
+
+        let mut to_clear: Vec<String> = Vec::new();
+        for proposal in proposals.iter().filter(|t| is_proposal(t)) {
+            let key = retry_key(JudgeKind::Verdict, &proposal.id);
+            let Some(retry) = self.state.judge_retry.get(&key).cloned() else {
+                continue;
+            };
+            if !retry.hold_until_changed {
+                continue;
+            }
+            if retry.updated_at.is_some_and(|at| at != proposal.updated_at)
+                || retry.blockers != proposal.blockers
+            {
+                to_clear.push(key);
+                continue;
+            }
+            if let Ok(detail) = client.task(&proposal.id).await {
+                let newest_note = detail.notes.iter().map(|n| n.id).max();
+                if newest_note > retry.last_note_id
+                    || retry
+                        .updated_at
+                        .is_some_and(|at| at != detail.task.updated_at)
+                    || retry.blockers != detail.task.blockers
+                {
+                    to_clear.push(key);
+                    continue;
+                }
+            }
+            if !retry.undone_blockers.is_empty() {
+                let reads = join_all(retry.undone_blockers.iter().map(|b| client.task(b))).await;
+                if reads.into_iter().any(|res| {
+                    res.is_ok_and(|bd| {
+                        matches!(bd.task.status, TaskStatus::Done | TaskStatus::Dropped)
+                    })
+                }) {
+                    to_clear.push(key);
+                }
+            }
+        }
+        for key in to_clear {
+            self.state.judge_retry.remove(&key);
+        }
     }
 
     fn put_run(&mut self, run: &JudgeRun) {
@@ -2059,7 +2225,10 @@ impl<T: T3 + 'static> Daemon<T> {
     }
 
     /// Forgets `run`, cleans up its daemon-managed worktree when any, and keeps its tasks
-    /// from another judge of its kind for `wait` unless they change.
+    /// from another judge of its kind for `wait` unless they change. For a verdict judge
+    /// that leaves a proposal pending without advancing a two-judge verdict, holds past
+    /// `wait` until the proposal or a blocker changes (recording a dispatcher note when the
+    /// judge left none, per the Trail Rule).
     async fn end_run(&mut self, run: &JudgeRun, client: &Client, now: Timestamp, wait: TimeDelta) {
         self.state.judges.retain(|r| !r.same(run));
         if let Some(run_id) = run.run_id.as_deref() {
@@ -2088,26 +2257,105 @@ impl<T: T3 + 'static> Daemon<T> {
         }
         let until = now + wait;
         if run.kind == JudgeKind::Goal || run.tasks.is_empty() {
-            let retry = JudgeRetry {
-                until,
-                updated_at: None,
-            };
+            let retry = JudgeRetry::timed(until, None);
             self.state.judge_retry.insert(goal_key(&run.board), retry);
             return;
         }
+        let run_agent = run.agent_id.clone().or_else(|| {
+            let runner_kind = run.runner.as_deref().unwrap_or("t3");
+            run.thread
+                .as_deref()
+                .and_then(|t| RunHandle::new(runner_kind, t).resolve_agent_id().ok())
+        });
         // At most [`JUDGE_TASKS_AT_ONCE`] tasks, each read apart from the others.
         let reads = futures_util::future::join_all(run.tasks.iter().map(|t| client.task(t))).await;
         for (task, read) in run.tasks.iter().zip(reads) {
-            let updated_at = match read {
-                Ok(detail) => Some(detail.task.updated_at),
+            let retry = match read {
+                Ok(detail) => {
+                    if run.kind == JudgeKind::Verdict
+                        && is_proposal(&detail.task)
+                        && !legacy_verdict_needs_another_judge(
+                            &detail,
+                            run.started_at,
+                            run_agent.as_ref(),
+                        )
+                    {
+                        let judge_left_note = detail.notes.iter().any(|n| {
+                            n.at >= run.started_at
+                                && run_agent.as_ref().is_none_or(|a| *a == n.agent)
+                        });
+                        let mut last_note_id = detail.notes.iter().map(|n| n.id).max();
+                        let mut hold = true;
+                        if !judge_left_note {
+                            if let Some(agent) = client.agent() {
+                                let text = format!(
+                                    "note: holding verdict judges for {task}: verdict judge ended \
+                                     at {} leaving this proposal pending with no judge note; \
+                                     waiting for a change to the proposal or a blocker",
+                                    now.format("%Y-%m-%d %H:%MZ")
+                                );
+                                match client
+                                    .add_note(
+                                        task,
+                                        &board_proto::AddNote {
+                                            agent: agent.clone(),
+                                            kind: NoteKind::Note,
+                                            text,
+                                        },
+                                    )
+                                    .await
+                                {
+                                    Ok(note) => {
+                                        last_note_id = Some(note.id);
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            "noting verdict hold on {task}: {err:#}; falling back to timed retry"
+                                        );
+                                        hold = false;
+                                    }
+                                }
+                            } else {
+                                hold = false;
+                            }
+                        }
+                        if hold {
+                            let blocker_reads =
+                                join_all(detail.task.blockers.iter().map(|b| client.task(b))).await;
+                            let mut undone_blockers = Vec::new();
+                            for (blocker_id, b_read) in
+                                detail.task.blockers.iter().zip(blocker_reads)
+                            {
+                                let is_terminal = b_read.is_ok_and(|bd| {
+                                    matches!(bd.task.status, TaskStatus::Done | TaskStatus::Dropped)
+                                });
+                                if !is_terminal {
+                                    undone_blockers.push(blocker_id.clone());
+                                }
+                            }
+                            JudgeRetry {
+                                until,
+                                updated_at: Some(detail.task.updated_at),
+                                hold_until_changed: true,
+                                last_note_id,
+                                blockers: detail.task.blockers.clone(),
+                                undone_blockers,
+                            }
+                        } else {
+                            JudgeRetry::timed(until, Some(detail.task.updated_at))
+                        }
+                    } else {
+                        JudgeRetry::timed(until, Some(detail.task.updated_at))
+                    }
+                }
                 Err(err) => {
                     tracing::debug!("reading {task} after its judge: {err:#}");
-                    None
+                    JudgeRetry::timed(until, None)
                 }
             };
             self.state
                 .judge_retry
-                .insert(run.run_retry_key(task), JudgeRetry { until, updated_at });
+                .insert(run.run_retry_key(task), retry);
         }
     }
 
