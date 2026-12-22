@@ -5208,6 +5208,13 @@ async fn lazy_proposal_admission_quarantines_p2_p3_and_fast_lanes_p1_user_and_hi
             200
         );
     }
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{p1_prop}/notes"),
+        Some(REVIEWER),
+        Some(json!({ "agent": REVIEWER, "kind": "decision", "text": "verdict: accept" })),
+    )
+    .await;
     assert_eq!(
         t.patch(REVIEWER, &p1_prop, json!({ "auto": true })).await.0,
         200
@@ -5247,6 +5254,13 @@ async fn lazy_proposal_admission_quarantines_p2_p3_and_fast_lanes_p1_user_and_hi
             200
         );
     }
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{user_prop}/notes"),
+        Some(REVIEWER),
+        Some(json!({ "agent": REVIEWER, "kind": "decision", "text": "verdict: accept" })),
+    )
+    .await;
     assert_eq!(
         t.patch(REVIEWER, &user_prop, json!({ "auto": true }))
             .await
@@ -5366,6 +5380,15 @@ async fn curate_run_kind_enumerates_on_cadence_and_frontier_refill_and_grants_co
         .0,
         200
     );
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{prop}/notes"),
+        Some(curate_agent),
+        Some(
+            json!({ "agent": curate_agent, "kind": "decision", "text": "verdict: accept, size S" }),
+        ),
+    )
+    .await;
     let (s, accepted) = t
         .patch(
             curate_agent,
