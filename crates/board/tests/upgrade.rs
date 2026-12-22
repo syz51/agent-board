@@ -509,6 +509,7 @@ impl Env {
         let mut names: Vec<String> = fs::read_dir(self.root.join("data"))
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with("pre-upgrade-"))
             .collect();
         names.sort();
         names
@@ -998,6 +999,55 @@ fn a_failed_backup_puts_the_clone_and_the_tag_back() {
         assert_eq!(env.read("running").trim(), o, "{args:?}");
         assert_eq!(env.read("cargo-local").trim(), old, "{args:?}");
     }
+}
+
+#[test]
+fn server_upgrade_serializes_backup_with_flock_and_undoes_on_timeout() {
+    let flock_stub = r#"#!/bin/sh
+echo "$*" >> "$STATE/flock-calls"
+[ -z "${STUB_FLOCK_BUSY:-}" ] || exit 1
+exit 0
+"#;
+
+    // 1. Timeout waiting on the host backup lock rolls back clone and image tag cleanly.
+    let env = Env::new();
+    common::script::write_script(&env.root.join("bin/flock"), flock_stub);
+    let (old, new) = (&env.main[0], &env.main[1]);
+    let o = &old[..12];
+    let err = fails(env.run(
+        &["--yes", new],
+        &[("STUB_FLOCK_BUSY", "1"), ("BOARD_BACKUP_LOCK_WAIT", "1")],
+    ));
+    assert!(
+        err.contains("timed out after 1s waiting for the backup lock"),
+        "{err}"
+    );
+    assert!(err.contains("board.db.host-backup.lock"), "{err}");
+    assert!(err.contains("no device was changed"), "{err}");
+    assert_eq!(&env.server_head(), old);
+    assert_eq!(env.read("image").trim(), format!("built-{o}"));
+    assert_eq!(env.read("running").trim(), o);
+    assert!(env.backups().is_empty());
+    assert!(!env.lock().exists(), "the upgrade lock was not released");
+    assert_eq!(env.read("flock-calls").trim(), "-w 1 9");
+
+    // 2. When flock succeeds, the backup runs under the lock and the upgrade completes.
+    let env = Env::new();
+    common::script::write_script(&env.root.join("bin/flock"), flock_stub);
+    let new = &env.main[1];
+    succeeds(env.run(&["--yes", new], &[]));
+    assert_eq!(env.read("flock-calls").trim(), "-w 300 9");
+    assert_eq!(env.backups().len(), 1);
+    assert!(env.root.join("data/board.db.host-backup.lock").exists());
+
+    // 3. A backup command failure under flock still reports the backup error (not timeout).
+    let env = Env::new();
+    common::script::write_script(&env.root.join("bin/flock"), flock_stub);
+    let (old, new) = (&env.main[0], &env.main[1]);
+    let err = fails(env.run(&["--yes", new], &[("STUB_FAIL_BACKUP", "1")]));
+    assert!(err.contains("the backup to"), "{err}");
+    assert!(!err.contains("timed out"), "{err}");
+    assert_eq!(&env.server_head(), old);
 }
 
 #[test]

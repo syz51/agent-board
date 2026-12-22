@@ -10,12 +10,13 @@ use board_proto::{
     ApprovedAskAnswer, ApprovedBoardChange, ApprovedProposalAccept, ApprovedTaskTake,
     ApprovedUsageReserve, AskKind, Board, BoardChange, BoardKind, BoardSlug, BoardStatus,
     CancelRunRequest, CreateAsk, CreateBoard, CreateFeedback, CreateLeases, CreateTask,
-    DeviceEntry, DeviceName, DoneTask, ErrorCode, EvidenceKind, Lease, NewEvidence, NoteKind,
-    Priority, PutHandoff, QuotaBucketRef, RUN_CANCEL_REASON_CHARS_MAX, RUN_STEER_MESSAGE_CHARS_MAX,
-    RegisterAgent, ReplayComparison, ResolveFeedback, RunEventKind, RunEventRecord, RunFilter,
-    RunId, RunState, Runtime, SchedulerStats, SnapshotFormat, SnapshotKind, SteerRunRequest,
-    TASKS_LIMIT_DEFAULT, TASKS_LIMIT_MAX, Task, TaskDetail, TaskId, TaskOrigin, TaskSize,
-    TaskStatus, Timestamp, UpdateBoard, UpdateTask, UsageReserve, check_usage_bucket_key,
+    DeviceEntry, DeviceName, DoneTask, ErrorCode, EventType, EvidenceKind, Lease, NewEvidence,
+    NoteKind, Priority, PutHandoff, QuotaBucketRef, RUN_CANCEL_REASON_CHARS_MAX,
+    RUN_STEER_MESSAGE_CHARS_MAX, RegisterAgent, ReplayComparison, ResolveFeedback, RunEventKind,
+    RunEventRecord, RunFilter, RunId, RunState, Runtime, SchedulerStats, SnapshotFormat,
+    SnapshotKind, SteerRunRequest, TASKS_LIMIT_DEFAULT, TASKS_LIMIT_MAX, Task, TaskDetail, TaskId,
+    TaskOrigin, TaskSize, TaskStatus, Timestamp, UpdateBoard, UpdateTask, UsageReserve,
+    check_usage_bucket_key,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -2375,9 +2376,18 @@ pub async fn log(
     ctx: &Ctx,
     since: Option<i64>,
     board: Option<&BoardSlug>,
+    types: &[EventType],
     limit: Option<u32>,
 ) -> Result<Output> {
-    let page = ctx.client.events(since, board, limit).await?;
+    let mut page = ctx
+        .client
+        .events_filtered(since, board, types, limit)
+        .await?;
+    // Older servers ignore the `type` query parameter; filter client-side as well so
+    // `board log --type` always returns only the requested event types.
+    if !types.is_empty() {
+        page.events.retain(|e| types.contains(&e.event_type));
+    }
     Ok(Output::new(render::event_list(&page.events), &page))
 }
 

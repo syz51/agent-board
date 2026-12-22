@@ -11,14 +11,14 @@ use board_proto::{
     ClaimCoordinator, ClientError, CreateAsk, CreateBoard, CreateFeedback, CreateLeases, CreateRun,
     CreateTask, CreatedAsk, DEVICE_RPC_TIMEOUT_SECS_DEFAULT, DeviceEntry, DeviceHeartbeat,
     DeviceName, DeviceRpcCall, DeviceRpcReply, DeviceRpcRequest, DeviceRpcResponse,
-    DispatchClaimRequest, DispatchClaimResponse, DoneTask, ErrorCode, ErrorLog, EventsPage,
-    FeedbackResult, Handoff, JoinBoard, Judge, LeaseResult, MarkSeen, Note, PushRunEvents,
-    PutHandoff, PutSchedulerPolicy, PutUsageBucket, PutUsageBucketReserve, RegisterAgent,
-    RegisterJudge, ReportUsage, ResolveFeedback, Run, RunEventRecord, RunFilter, RunId,
-    SchedulerPolicy, SchedulerPolicyResponse, SchedulerStats, SeenCursor, Snapshot, SnapshotFormat,
-    SnapshotKind, Stats, SteerRunRequest, SteerRunResponse, StickyWake, Task, TaskAction,
-    TaskDetail, TaskId, TaskStatus, Timestamp, TouchResult, Touches, UpdateBoard, UpdateRun,
-    UpdateTask, Updates, Usage, UsageBucket, UsageReserve,
+    DispatchClaimRequest, DispatchClaimResponse, DoneTask, ErrorCode, ErrorLog, EventType,
+    EventsPage, FeedbackResult, Handoff, JoinBoard, Judge, LeaseResult, MarkSeen, Note,
+    PushRunEvents, PutHandoff, PutSchedulerPolicy, PutUsageBucket, PutUsageBucketReserve,
+    RegisterAgent, RegisterJudge, ReportUsage, ResolveFeedback, Run, RunEventRecord, RunFilter,
+    RunId, SchedulerPolicy, SchedulerPolicyResponse, SchedulerStats, SeenCursor, Snapshot,
+    SnapshotFormat, SnapshotKind, Stats, SteerRunRequest, SteerRunResponse, StickyWake, Task,
+    TaskAction, TaskDetail, TaskId, TaskStatus, Timestamp, TouchResult, Touches, UpdateBoard,
+    UpdateRun, UpdateTask, Updates, Usage, UsageBucket, UsageReserve,
 };
 use reqwest::{Method, RequestBuilder, StatusCode};
 use serde::Serialize;
@@ -1458,12 +1458,38 @@ impl Client {
         board: Option<&BoardSlug>,
         limit: Option<u32>,
     ) -> Result<EventsPage> {
+        self.events_filtered(since, board, &[], limit).await
+    }
+
+    pub async fn events_filtered(
+        &self,
+        since: Option<i64>,
+        board: Option<&BoardSlug>,
+        types: &[EventType],
+        limit: Option<u32>,
+    ) -> Result<EventsPage> {
         let mut q: Vec<(&str, String)> = Vec::new();
         if let Some(since) = since {
             q.push(("since", since.to_string()));
         }
         if let Some(board) = board {
             q.push(("board", board.to_string()));
+        }
+        if !types.is_empty() {
+            let mut seen = Vec::new();
+            let mut names = Vec::new();
+            for event_type in types {
+                if seen.contains(event_type) {
+                    continue;
+                }
+                seen.push(*event_type);
+                let name = serde_json::to_value(event_type)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .expect("EventType serializes as a string");
+                names.push(name);
+            }
+            q.push(("type", names.join(",")));
         }
         if let Some(limit) = limit {
             q.push(("limit", limit.to_string()));
