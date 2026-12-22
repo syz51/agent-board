@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use board_proto::{
     AgentId, Board, BoardSlug, BoardStatus, DeviceEntry, DeviceName, DeviceStatus,
-    FEEDBACK_SIGNATURE_MAX, RunKind, TaintEffect, Task, TaskId,
+    DeviceStatusSource, FEEDBACK_SIGNATURE_MAX, RunKind, TaintEffect, Task, TaskId,
 };
 use rusqlite::{OptionalExtension, params};
 use sha2::{Digest, Sha256};
@@ -208,7 +208,11 @@ fn detect_unschedulable(cx: &mut Ctx<'_>, out: &mut PathologySweepSummary) -> Re
 
     let online_devices: Vec<DeviceEntry> = list_device_entries(cx)?
         .into_iter()
-        .filter(|d| d.status == DeviceStatus::Online && !d.drain)
+        .filter(|d| {
+            d.status == DeviceStatus::Online
+                && d.status_source == DeviceStatusSource::Heartbeat
+                && !d.drain
+        })
         .collect();
 
     let filter = format!(
@@ -362,7 +366,11 @@ fn detect_starvation(cx: &mut Ctx<'_>, out: &mut PathologySweepSummary) -> Resul
 
     let online_devices: Vec<DeviceEntry> = list_device_entries(cx)?
         .into_iter()
-        .filter(|d| d.status == DeviceStatus::Online && !d.drain)
+        .filter(|d| {
+            d.status == DeviceStatus::Online
+                && d.status_source == DeviceStatusSource::Heartbeat
+                && !d.drain
+        })
         .collect();
 
     // Load fresh usage readings so boards intentionally held by quota (`usage_stop_at` or

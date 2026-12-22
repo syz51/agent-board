@@ -99,6 +99,14 @@ fn all_open_enums_decode_unknown_and_pin_wire_spellings() {
     );
     assert_open_enum(
         &[
+            (DeviceStatusSource::Heartbeat, "heartbeat"),
+            (DeviceStatusSource::Telemetry, "telemetry"),
+            (DeviceStatusSource::TokenOnly, "token_only"),
+        ],
+        DeviceStatusSource::Unknown,
+    );
+    assert_open_enum(
+        &[
             (ResourceWeight::Light, "light"),
             (ResourceWeight::Standard, "standard"),
             (ResourceWeight::Heavy, "heavy"),
@@ -516,6 +524,42 @@ fn wire_prefix_and_header_names_stay_stable() {
     assert_eq!(FEATURES_HEADER, "x-board-features");
 }
 
+#[test]
+fn device_entry_status_source_and_telemetry_at_are_v1_additive() {
+    // Older server omitting `status_source` and `telemetry_at` decodes cleanly with defaults.
+    let legacy = json!({
+        "name": "sai",
+        "role": "control",
+        "status": "offline"
+    });
+    let decoded: DeviceEntry = serde_json::from_value(legacy).unwrap();
+    assert_eq!(decoded.status, DeviceStatus::Offline);
+    assert_eq!(decoded.status_source, DeviceStatusSource::Heartbeat);
+    assert_eq!(decoded.telemetry_at, None);
+
+    // Newer server sending telemetry / token_only / future status_source decodes cleanly.
+    let telemetry: DeviceEntry = serde_json::from_value(json!({
+        "name": "sai",
+        "role": "control",
+        "status": "online",
+        "status_source": "telemetry",
+        "telemetry_at": "2026-12-22T20:00:00Z"
+    }))
+    .unwrap();
+    assert_eq!(telemetry.status, DeviceStatus::Online);
+    assert_eq!(telemetry.status_source, DeviceStatusSource::Telemetry);
+    assert!(telemetry.telemetry_at.is_some());
+
+    let future: DeviceEntry = serde_json::from_value(json!({
+        "name": "future-host",
+        "role": "control",
+        "status": "online",
+        "status_source": "future_probe"
+    }))
+    .unwrap();
+    assert_eq!(future.status_source, DeviceStatusSource::Unknown);
+}
+
 /// Mechanized from recurring ablation defect (A1, A2 creating a closed enum without
 /// `#[serde(other)] Unknown`): every `pub enum` declared in `crates/board-proto/src/` must be
 /// explicitly classified here as open (with `#[serde(other)]`) or closed (or non-wire).
@@ -532,6 +576,7 @@ fn every_public_enum_in_board_proto_is_classified_open_or_closed() {
         "TaskSize",
         "DeviceRole",
         "DeviceStatus",
+        "DeviceStatusSource",
         "ResourceWeight",
         "TaintEffect",
         "RunKind",

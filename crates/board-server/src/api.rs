@@ -2023,7 +2023,10 @@ async fn refresh_health(
         .read(|cx| {
             Ok(devices::list_entries(cx)?
                 .into_iter()
-                .filter(|d| d.status == board_proto::DeviceStatus::Online)
+                .filter(|d| {
+                    d.status == board_proto::DeviceStatus::Online
+                        && d.status_source == board_proto::DeviceStatusSource::Heartbeat
+                })
                 .map(|d| d.name)
                 .collect())
         })
