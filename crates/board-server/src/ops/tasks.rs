@@ -1779,11 +1779,189 @@ fn holding_blockers(
     Ok(waiting)
 }
 
+/// Validates and formats the `verdict` text for `POST /v1/tasks/{id}/claim` with
+/// `accept = true`, guaranteeing the stored `decision` note satisfies
+/// [`is_verdict_accept_note`] and fits `note_limit`.
+fn format_accept_verdict(raw: Option<&str>, id: &TaskId, note_limit: usize) -> Result<String> {
+    let trimmed = raw.map(str::trim).unwrap_or("");
+    if trimmed.is_empty() {
+        return Err(invalid(
+            "accept=true requires a non-empty verdict",
+            format!(
+                "pass verdict text explaining why {id} is accepted (CLI: board claim {id} \
+                 --accept --verdict \"<reason>\"; MCP: task_claim {id} accept=true \
+                 verdict=\"<reason>\")"
+            ),
+        ));
+    }
+    let note = if is_verdict_accept_note(trimmed) {
+        trimmed.to_owned()
+    } else if trimmed
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("verdict:"))
+    {
+        return Err(invalid(
+            "accept=true verdict must be an accept verdict, not another verdict kind",
+            format!(
+                "omit the `verdict:` prefix or start with `verdict: accept` when accepting {id} \
+                 on claim"
+            ),
+        ));
+    } else {
+        format!("verdict: accept — {trimmed}")
+    };
+    check_text("verdict", &note, note_limit)?;
+    Ok(note)
+}
+
 /// Claims an open task: one conditional update, so concurrent claims have one winner. A
-/// parked task (review or blocked) that is the caller's or nobody's resumes instead.
-pub(crate) fn claim(cx: &mut Ctx<'_>, id: &TaskId, agent: &AgentId) -> Result<Task> {
+/// parked task (review or blocked) that is the caller's or nobody's resumes instead. When
+/// `accept` is true, atomically writes a `verdict: accept` decision note, sets `auto = true`,
+/// and claims a pending proposal for a non-proposer in one transaction.
+pub(crate) fn claim(
+    cx: &mut Ctx<'_>,
+    id: &TaskId,
+    agent: &AgentId,
+    accept: bool,
+    verdict: Option<&str>,
+) -> Result<Task> {
+    if !accept && verdict.is_some() {
+        return Err(invalid(
+            "verdict requires accept=true",
+            format!(
+                "pass accept=true (CLI: board claim {id} --accept --verdict \"<reason>\") to \
+                 accept and claim a pending proposal, or omit verdict for an ordinary claim"
+            ),
+        ));
+    }
     touch_agent(cx, agent)?;
     let task = get_task(cx, id)?;
+    if accept {
+        if !task.proposal {
+            if task.status.is_closed() {
+                return Err(bad_transition(
+                    format!(
+                        "{id} is {}, not a pending proposal",
+                        status_str(task.status)
+                    ),
+                    format!("reopen it first (task_update {id} status=open) if it needs more work"),
+                ));
+            }
+            if board_proto::is_proposal_body(&task.body) && task.feedback.is_none() && task.auto {
+                return Err(bad_transition(
+                    format!("{id} is already accepted (auto=true), not a pending proposal"),
+                    format!("claim it without accept (task_claim {id}; CLI: board claim {id})"),
+                ));
+            }
+            if task.status != TaskStatus::Open {
+                return Err(bad_transition(
+                    format!(
+                        "{id} is {}, not an open pending proposal",
+                        status_str(task.status)
+                    ),
+                    format!(
+                        "move it to open first (task_update {id} status=open) if it is an \
+                         unaccepted proposal, or claim it without accept"
+                    ),
+                ));
+            }
+            return Err(bad_transition(
+                format!("{id} is not a pending proposal"),
+                format!("claim it without accept (task_claim {id}; CLI: board claim {id})"),
+            ));
+        }
+        if agent == &task.created_by {
+            return Err(forbidden(
+                format!("the proposer ({agent}) cannot accept their own proposal {id}"),
+                format!(
+                    "wait for a verdict judge or another agent to accept {id}; if the user \
+                     explicitly approved it in chat, run `board approved accept {id} --said \
+                     \"<their words>\" --claim` (or file it as a normal task and drop {id} as \
+                     superseded)"
+                ),
+            ));
+        }
+        let verdict_note = format_accept_verdict(verdict, id, cx.s.note_chars)?;
+        if let Some(owner) = task.owner.as_ref().filter(|o| *o != agent)
+            && !task.owner_stale
+        {
+            return Err(refused(
+                format!("claim refused: {} owns {id}", owner_desc(cx, owner)?),
+                if left_unrun(cx, &task, owner, agent)? {
+                    format!(
+                        "pick another task from ready (task_list ready=true); {}",
+                        left_owner_hint(id)
+                    )
+                } else {
+                    "pick another task from ready (task_list ready=true)".to_owned()
+                },
+            ));
+        }
+        if let Some(ask) = open_ask(cx, id)? {
+            return Err(bad_transition(
+                format!("{id} waits on ask #{ask}, so claiming does not accept or start it"),
+                format!(
+                    "wait for the user's answer to ask #{ask}, or {}; then accept and claim it \
+                     again",
+                    withdraw_hint(ask)
+                ),
+            ));
+        }
+        check_blockers_done(cx, &task, agent)?;
+        check_not_before(cx, &task)?;
+        check_doing_limit(cx, agent, id)?;
+        let now = cx.now_ms();
+        let previous = task.owner.clone();
+        let updated = cx.db.execute(
+            "UPDATE tasks SET auto = 1, status = 'doing', owner = ?2, doing_since = ?3, \
+             cooled_at = NULL, ready_at = NULL, version = version + 1, updated_at = ?3 \
+             WHERE id = ?1 AND status = 'open' AND auto = 0 AND version = ?4",
+            params![id.as_str(), agent.as_str(), now, task.version],
+        )?;
+        if updated != 1 {
+            return Err(refused(
+                format!("claim refused: {id} changed while claiming"),
+                "re-read it and pick another task from ready",
+            ));
+        }
+        let note = insert_note(cx, &task.board, id, agent, NoteKind::Decision, verdict_note)?;
+        if let Some(prev) = previous.as_ref().filter(|o| *o != agent) {
+            crate::ops::leases::release_for_task_owner(cx, id, &task.board, prev, agent.as_str())?;
+        }
+        join_board(cx, &task.board, agent)?;
+        let mut fields = vec!["auto"];
+        if task.cooled_at.is_some() {
+            fields.push("cooled_at");
+        }
+        cx.emit(
+            Some(&task.board),
+            agent.as_str(),
+            EventType::TaskUpdated,
+            Some(id),
+            serde_json::json!({
+                "fields": fields,
+                "auto": true,
+                "claimed": true,
+                "verdict_note": note.id,
+            }),
+        )?;
+        cx.emit(
+            Some(&task.board),
+            agent.as_str(),
+            EventType::TaskClaimed,
+            Some(id),
+            serde_json::json!({
+                "previous_owner": previous,
+                "accepted": true,
+                "verdict_note": note.id,
+            }),
+        )?;
+        crate::ops::runs::sync_agent_doing_task(cx, agent)?;
+        if let Some(prev) = previous.as_ref().filter(|o| *o != agent) {
+            crate::ops::runs::sync_agent_doing_task(cx, prev)?;
+        }
+        return get_task(cx, id);
+    }
     let owned_by_me = task.owner.as_ref() == Some(agent);
     if owned_by_me && task.status == TaskStatus::Doing {
         return Ok(task);
@@ -2038,7 +2216,7 @@ pub(crate) fn take(cx: &mut Ctx<'_>, id: &TaskId, agent: &AgentId) -> Result<Tas
     touch_agent(cx, agent)?;
     let task = get_task(cx, id)?;
     let Some(owner) = task.owner.clone() else {
-        return claim(cx, id, agent);
+        return claim(cx, id, agent, false, None);
     };
     if owner == *agent {
         return Ok(task);
@@ -2955,15 +3133,17 @@ fn check_handover(
 }
 
 /// The refusal of an unaccepted proposal moving to doing. The hint keeps the proposer
-/// from accepting it itself while naming the exact accept call for a reviewer.
+/// from accepting it itself while naming the exact accept calls for a reviewer or user.
 pub(crate) fn unaccepted_proposal(id: &TaskId) -> Error {
     bad_transition(
         format!(
             "{id} is a proposal not yet accepted: it becomes work only once another agent accepts it"
         ),
         format!(
-            "pick other ready work (task_list ready=true); an agent that did not file it \
-             reviews it with a `verdict:` decision note, then accepts with \
+            "pick other ready work (task_list ready=true); an agent that did not file it may \
+             accept and claim a single-judge proposal in one call with `board claim {id} \
+             --accept --verdict \"<reason>\"` (MCP: task_claim {id} accept=true \
+             verdict=\"<reason>\"), or review it with a `verdict:` decision note and accept with \
              task_update {id} auto=true (or board update {id} --auto true) before claiming; \
              if the user explicitly approved it in chat, run \
              `board approved accept {id} --said \"<their words>\" --claim`"

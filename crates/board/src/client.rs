@@ -8,12 +8,12 @@ use board_proto::{
     AGENT_HEADER, AddNote, AdminUpdateDevice, Agent, AgentId, AgentStateUpdate, AnswerAsk,
     ApiError, ApprovedAskAnswer, ApprovedBoardChange, ApprovedProposalAccept, ApprovedTaskTake,
     ApprovedUsageReserve, Ask, Board, BoardSlug, CancelRunRequest, CancelRunResponse,
-    ClaimCoordinator, ClientError, CreateAsk, CreateBoard, CreateFeedback, CreateLeases, CreateRun,
-    CreateTask, CreatedAsk, DEVICE_RPC_TIMEOUT_SECS_DEFAULT, DeviceEntry, DeviceHeartbeat,
-    DeviceName, DeviceRpcCall, DeviceRpcReply, DeviceRpcRequest, DeviceRpcResponse,
-    DispatchClaimRequest, DispatchClaimResponse, DoneTask, ErrorCode, ErrorLog, EventType,
-    EventsPage, FeedbackResult, Handoff, JoinBoard, Judge, Lease, LeaseResult, MarkSeen, Note,
-    PushRunEvents, PutHandoff, PutSchedulerPolicy, PutUsageBucket, PutUsageBucketReserve,
+    ClaimCoordinator, ClaimTask, ClientError, CreateAsk, CreateBoard, CreateFeedback, CreateLeases,
+    CreateRun, CreateTask, CreatedAsk, DEVICE_RPC_TIMEOUT_SECS_DEFAULT, DeviceEntry,
+    DeviceHeartbeat, DeviceName, DeviceRpcCall, DeviceRpcReply, DeviceRpcRequest,
+    DeviceRpcResponse, DispatchClaimRequest, DispatchClaimResponse, DoneTask, ErrorCode, ErrorLog,
+    EventType, EventsPage, FeedbackResult, Handoff, JoinBoard, Judge, Lease, LeaseResult, MarkSeen,
+    Note, PushRunEvents, PutHandoff, PutSchedulerPolicy, PutUsageBucket, PutUsageBucketReserve,
     RegisterAgent, RegisterJudge, ReportUsage, ResolveFeedback, Run, RunEventRecord, RunFilter,
     RunId, SchedulerPolicy, SchedulerPolicyResponse, SchedulerStats, SeenCursor, Snapshot,
     SnapshotFormat, SnapshotKind, Stats, SteerRunRequest, SteerRunResponse, StickyWake, Task,
@@ -1450,6 +1450,22 @@ impl Client {
         body: &board_proto::RankTasks,
     ) -> Result<board_proto::RankedTasks> {
         self.with_body(Method::POST, &format!("/v1/boards/{board}/rank"), body)
+            .await
+    }
+
+    /// `POST /v1/tasks/{id}/claim`, optionally accepting a pending proposal atomically.
+    pub async fn claim_task(
+        &self,
+        id: &TaskId,
+        accept: bool,
+        verdict: Option<String>,
+    ) -> Result<Task> {
+        let body = ClaimTask {
+            agent: self.require_agent()?.clone(),
+            accept,
+            verdict,
+        };
+        self.with_body(Method::POST, &format!("/v1/tasks/{id}/claim"), &body)
             .await
     }
 
