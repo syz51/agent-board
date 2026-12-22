@@ -12316,6 +12316,397 @@ async fn load_spread_blocks_shared_conflict_key_cross_board_without_blocking_ind
 }
 
 #[tokio::test]
+async fn load_spread_persists_yielded_scopes_across_multi_round_shrinking_capacity() {
+    let t = T::new();
+    let tok_a = create_device(&t, "runner-a").await;
+    let tok_b = create_device(&t, "runner-b").await;
+    let repo_only_a = "github.com/example/isolated-shrink-a";
+    t.register(WORKER, Some(REPO), None).await;
+    // parallel_tasks = 2 on `alpha`: 1 active slot + 1 free slot.
+    autopilot_board(&t, "alpha", &[REPO], 2).await;
+    autopilot_board(&t, "isolated", &[repo_only_a], 2).await;
+    autopilot_board(&t, "bg-load", &[repo_only_a], 2).await;
+
+    let hb = |units: u32, free: u32, repos: &[&str]| {
+        json!({
+            "os": "macos",
+            "arch": "arm64",
+            "capacity": { "weight_units": units, "mem_gib": 32, "cpu_cores": 10 },
+            "free_units": free,
+            "capabilities": [],
+            "runners": ["acp", "deterministic", "t3"],
+            "repos": repos,
+            "protocol_features": ["v1-json", "runs-v1", "dispatch-claim-v1"]
+        })
+    };
+
+    // Occupy 1 of 2 parallel_tasks slots on `alpha` with an active run on runner-a
+    // (2u of 12u active; runner-a reports 4/12 = 33.3% free, runner-b is idle 8/8 = 100% free).
+    let active_alpha = t
+        .task_with(
+            WORKER,
+            json!({ "board": "alpha", "title": "Active slot on alpha", "priority": "p2" }),
+        )
+        .await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_a,
+            "POST",
+            "/v1/runs",
+            None,
+            Some(json!({
+                "task_id": active_alpha,
+                "board": "alpha",
+                "kind": "worker",
+                "device": "runner-a",
+                "runner": "acp",
+                "cost_units": 2,
+                "state": "running",
+                "conflict_keys": [{ "key": format!("repo:{REPO}:write"), "max": 2 }]
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_a,
+            "PUT",
+            "/v1/devices/runner-a/heartbeat",
+            None,
+            Some(hb(12, 4, &[REPO, repo_only_a])),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_b,
+            "PUT",
+            "/v1/devices/runner-b/heartbeat",
+            None,
+            Some(hb(8, 8, &[REPO])),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // 1. Seed a stale-grace `load_spread` hold on a light (1u) p3 worker on `alpha`.
+    let p3_light_stale = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "alpha",
+                "title": "Light p3 stale grace",
+                "priority": "p3",
+                "resource_units": 1
+            }),
+        )
+        .await;
+    let (s, c_seed) = claim_as(
+        &t,
+        &tok_a,
+        default_claim_body("runner-a", 4, &[REPO, repo_only_a]),
+    )
+    .await;
+    assert_eq!(s, 200, "{c_seed}");
+    assert!(c_seed["claimed"].as_array().unwrap().is_empty(), "{c_seed}");
+    assert_eq!(
+        t.count(&format!(
+            "SELECT COUNT(*) FROM scheduler_holds WHERE task_id = '{p3_light_stale}' AND reason = 'load_spread'"
+        )),
+        1
+    );
+
+    // Advance 90s (> PEER_YIELD_GRACE_MS = 75s) so `p3_light_stale` has elapsed grace.
+    t.advance(TimeDelta::seconds(90));
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_a,
+            "PUT",
+            "/v1/devices/runner-a/heartbeat",
+            None,
+            Some(hb(12, 4, &[REPO, repo_only_a])),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_b,
+            "PUT",
+            "/v1/devices/runner-b/heartbeat",
+            None,
+            Some(hb(8, 8, &[REPO])),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // 2. Add a heavy (4u) p2 task and a fresh light (1u) p3 task on `alpha`, plus a 2u
+    //    independent task on `isolated` (exclusive to runner-a).
+    let p2_heavy = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "alpha",
+                "title": "Heavy p2 task",
+                "priority": "p2",
+                "resource_units": 4
+            }),
+        )
+        .await;
+    let p3_light_fresh = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "alpha",
+                "title": "Light p3 fresh",
+                "priority": "p3",
+                "resource_units": 1
+            }),
+        )
+        .await;
+    let isolated_worker = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "isolated",
+                "title": "Isolated 2u task",
+                "priority": "p3",
+                "resource_units": 2
+            }),
+        )
+        .await;
+
+    // 3. Multi-round claim with free_units=4 and max_claims=4:
+    //    - Round 0: yields `p2_heavy` (4u) to runner-b, blocks `p3_light_stale` & `p3_light_fresh`,
+    //      claims `isolated_worker` (2u), leaving remaining_units=2.
+    //    - Round 1: `p2_heavy` (4u > 2u) fails capacity, but `YieldedScopes` from Round 0 MUST
+    //      persist so `p3_light_stale` cannot steal alpha's slot and `p3_light_fresh` does not
+    //      record a premature `load_spread` hold.
+    let mut req = default_claim_body("runner-a", 4, &[REPO, repo_only_a]);
+    req["max_claims"] = json!(4);
+    let (s, c_worker) = claim_as(&t, &tok_a, req).await;
+    assert_eq!(s, 200, "{c_worker}");
+    let claimed = c_worker["claimed"].as_array().unwrap();
+    assert_eq!(
+        claimed.len(),
+        1,
+        "runner-a must claim only isolated_worker and not fall through to p3_light_stale in round 1: {c_worker}"
+    );
+    assert_eq!(claimed[0]["task_id"], isolated_worker, "{c_worker}");
+    assert_eq!(
+        t.count(&format!(
+            "SELECT COUNT(*) FROM scheduler_holds WHERE task_id = '{p2_heavy}' AND reason = 'load_spread'"
+        )),
+        1,
+        "p2_heavy must record its load_spread hold"
+    );
+    assert_eq!(
+        t.count(&format!(
+            "SELECT COUNT(*) FROM scheduler_holds WHERE task_id = '{p3_light_fresh}' AND reason = 'load_spread'"
+        )),
+        0,
+        "shadowed p3_light_fresh must not record a premature load_spread hold in round 1"
+    );
+    assert_eq!(
+        t.count(&format!(
+            "SELECT COUNT(*) FROM scheduler_holds WHERE task_id = '{p3_light_stale}' AND reason = 'load_spread'"
+        )),
+        1,
+        "shadowed p3_light_stale must keep only its original seeded load_spread hold"
+    );
+
+    // runner-b claims `p2_heavy` cleanly in alpha's preserved 2nd parallel_tasks slot.
+    let (s, c_peer) = claim_as(&t, &tok_b, default_claim_body("runner-b", 8, &[REPO])).await;
+    assert_eq!(s, 200, "{c_peer}");
+    assert_eq!(
+        c_peer["claimed"][0]["task_id"], p2_heavy,
+        "runner-b must receive yielded p2_heavy: {c_peer}"
+    );
+
+    // 4. Judge pool variant: Review (2u) yields in round 0, an isolated 2u worker shrinks
+    //    remaining_units from 3 -> 1, and Verdict (1u, stale grace) on the same board MUST
+    //    remain blocked in round 1 instead of stealing alpha's judge slot.
+    let verdict_stale = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "alpha",
+                "title": "Proposal: Pending verdict with stale grace",
+                "priority": "p3",
+                "auto": false
+            }),
+        )
+        .await;
+    let verdict_fresh = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "alpha",
+                "title": "Proposal: Pending verdict fresh",
+                "priority": "p3",
+                "auto": false
+            }),
+        )
+        .await;
+    // Refresh heartbeats so runner-a (3/12 free, active runs > 0) yields to runner-b (4/8 free).
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_a,
+            "PUT",
+            "/v1/devices/runner-a/heartbeat",
+            None,
+            Some(hb(12, 3, &[REPO, repo_only_a])),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_b,
+            "PUT",
+            "/v1/devices/runner-b/heartbeat",
+            None,
+            Some(hb(8, 4, &[REPO])),
+        )
+        .await
+        .0,
+        200
+    );
+    // Seed a stale `load_spread` hold directly on `verdict_stale` (same board `alpha`, 90s ago).
+    let stale_at = (t.state.now() - TimeDelta::seconds(90)).timestamp_millis();
+    t.exec(&format!(
+        "INSERT INTO scheduler_holds (at, device, board, task_id, reason, detail, policy_version) \
+         VALUES ({stale_at}, 'runner-a', 'alpha', '{verdict_stale}', 'load_spread', 'seeded stale verdict yield', 'test')"
+    ));
+
+    // Create a review-ready task on `alpha` (generates a 2u `Review` candidate) and a 2u
+    // isolated worker on `isolated`.
+    let review_task = t
+        .task_with(
+            WORKER,
+            json!({ "board": "alpha", "title": "Ready for review", "priority": "p2" }),
+        )
+        .await;
+    assert_eq!(t.claim(WORKER, &review_task).await.0, 200);
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{review_task}/notes"),
+        Some(WORKER),
+        Some(json!({
+            "agent": WORKER,
+            "kind": "note",
+            "text": "PR: https://github.com/example/repo/pull/943"
+        })),
+    )
+    .await;
+    assert_eq!(
+        t.patch(WORKER, &review_task, json!({ "status": "review" }))
+            .await
+            .0,
+        200
+    );
+    let isolated_worker_2 = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "isolated",
+                "title": "Second isolated 2u task",
+                "priority": "p3",
+                "resource_units": 2
+            }),
+        )
+        .await;
+
+    // Mark WORKER ended AFTER creating all tasks so `touch_agent` does not revive WORKER
+    // back to `running` and `is_review_ready` immediately admits Review for `review_task`.
+    t.ok(
+        "POST",
+        &format!("/v1/agents/{WORKER}/state"),
+        Some(WORKER),
+        Some(json!({ "state": "ended" })),
+    )
+    .await;
+
+    let (s, c_judge) = claim_as(
+        &t,
+        &tok_a,
+        json!({
+            "device": "runner-a",
+            "free_units": 3,
+            "runners": ["acp", "deterministic", "t3"],
+            "capabilities": [],
+            "repos": [REPO, repo_only_a],
+            "supported_kinds": ["worker", "review", "verdict"],
+            "max_claims": 4
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{c_judge}");
+    let judge_claimed = c_judge["claimed"].as_array().unwrap();
+    assert_eq!(
+        judge_claimed.len(),
+        1,
+        "runner-a must claim only isolated_worker_2 and not fall through to verdict_stale in round 1: {c_judge}"
+    );
+    assert_eq!(judge_claimed[0]["task_id"], isolated_worker_2, "{c_judge}");
+    assert_eq!(
+        t.count(&format!(
+            "SELECT COUNT(*) FROM scheduler_holds WHERE task_id = '{review_task}' AND reason = 'load_spread'"
+        )),
+        1,
+        "review_task must record its load_spread hold"
+    );
+    assert_eq!(
+        t.count(&format!(
+            "SELECT COUNT(*) FROM scheduler_holds WHERE task_id = '{verdict_fresh}' AND reason = 'load_spread'"
+        )),
+        0,
+        "shadowed verdict_fresh must not record a premature load_spread hold in round 1"
+    );
+
+    // runner-b claims the yielded `Review` on `alpha` cleanly.
+    let (s, c_peer_rev) = claim_as(
+        &t,
+        &tok_b,
+        json!({
+            "device": "runner-b",
+            "free_units": 4,
+            "runners": ["acp", "deterministic", "t3"],
+            "capabilities": [],
+            "repos": [REPO],
+            "supported_kinds": ["review", "verdict"],
+            "max_claims": 1
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{c_peer_rev}");
+    assert_eq!(
+        c_peer_rev["claimed"][0]["run"]["kind"], "review",
+        "{c_peer_rev}"
+    );
+    assert_eq!(
+        c_peer_rev["claimed"][0]["task_id"], review_task,
+        "runner-b must claim yielded Review on alpha: {c_peer_rev}"
+    );
+}
+
+#[tokio::test]
 async fn verdict_hold_skips_unchanged_pending_proposal_until_change_or_blocker_done() {
     let t = T::new();
     let tok = create_device(&t, "mac-pro").await;

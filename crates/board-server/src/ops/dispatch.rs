@@ -790,6 +790,11 @@ pub(crate) fn commit_claim(
     let mut stale_keys: HashSet<String> = HashSet::new();
     let mut claimed: Vec<ClaimedRun> = Vec::new();
     let mut first_pass_holds: Vec<HoldRecord> = Vec::new();
+    let soft_throttled = state
+        .usage
+        .as_ref()
+        .is_some_and(|u| u.soft_throttled(cx.now));
+    let mut yielded_scopes = YieldedScopes::default();
 
     for claim_round in 0..req.max_claims {
         let (req_eff_free, req_cap, req_free_ratio) =
@@ -940,14 +945,10 @@ pub(crate) fn commit_claim(
 
         // Stage 4b + Stage 5: Cross-device load spreading and DB revalidation in descending
         // score order. Once a higher-ranked candidate yields via `load_spread`, lower-ranked
-        // candidates sharing its board concurrency pool or any `conflict_key` are skipped so
-        // they cannot steal the reserved slot (e.g. via a stale grace hold) or accumulate
+        // candidates sharing its board concurrency pool or any `conflict_key` are skipped for
+        // the rest of this claim call so they cannot steal the reserved slot (e.g. via a stale
+        // grace hold or on a later round after `remaining_units` shrinks) or accumulate
         // premature `load_spread` holds while shadowed.
-        let soft_throttled = state
-            .usage
-            .as_ref()
-            .is_some_and(|u| u.soft_throttled(cx.now));
-        let mut yielded_scopes = YieldedScopes::default();
         let mut granted_winner: Option<(&Candidate, ClaimedRun)> = None;
         for (pc, chosen_runner, breakdown) in capacity_fitting {
             let cand = &pc.cand;
@@ -1438,8 +1439,10 @@ fn should_yield_to_peer(
 }
 
 /// Concurrency scopes for which a higher-ranked candidate already yielded via `load_spread`
-/// during the current claim round. Lower-ranked candidates sharing any of these scopes must
-/// neither claim the reserved slot nor accumulate premature `load_spread` holds/grace.
+/// during the current claim call. Lower-ranked candidates sharing any of these scopes must
+/// neither claim the reserved slot nor accumulate premature `load_spread` holds/grace,
+/// including across follow-up `claim_round`s when `remaining_units` shrinks below the
+/// yielded candidate's `cost_units`.
 #[derive(Default)]
 struct YieldedScopes<'a> {
     worker_boards: HashSet<&'a BoardSlug>,
