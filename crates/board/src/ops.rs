@@ -7,15 +7,15 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use board_proto::{
     AddNote, AdminUpdateDevice, Agent, AgentId, AgentRole, AgentSource, AgentState,
-    ApprovedAskAnswer, ApprovedBoardChange, ApprovedTaskTake, ApprovedUsageReserve, AskKind, Board,
-    BoardChange, BoardKind, BoardSlug, BoardStatus, CancelRunRequest, CreateAsk, CreateBoard,
-    CreateFeedback, CreateLeases, CreateTask, DeviceEntry, DeviceName, DoneTask, ErrorCode,
-    EvidenceKind, Lease, NewEvidence, NoteKind, Priority, PutHandoff, QuotaBucketRef,
-    RUN_CANCEL_REASON_CHARS_MAX, RUN_STEER_MESSAGE_CHARS_MAX, RegisterAgent, ReplayComparison,
-    ResolveFeedback, RunEventKind, RunEventRecord, RunFilter, RunId, RunState, Runtime,
-    SchedulerStats, SnapshotFormat, SnapshotKind, SteerRunRequest, TASKS_LIMIT_DEFAULT,
-    TASKS_LIMIT_MAX, Task, TaskDetail, TaskId, TaskOrigin, TaskSize, TaskStatus, Timestamp,
-    UpdateBoard, UpdateTask, UsageReserve, check_usage_bucket_key,
+    ApprovedAskAnswer, ApprovedBoardChange, ApprovedProposalAccept, ApprovedTaskTake,
+    ApprovedUsageReserve, AskKind, Board, BoardChange, BoardKind, BoardSlug, BoardStatus,
+    CancelRunRequest, CreateAsk, CreateBoard, CreateFeedback, CreateLeases, CreateTask,
+    DeviceEntry, DeviceName, DoneTask, ErrorCode, EvidenceKind, Lease, NewEvidence, NoteKind,
+    Priority, PutHandoff, QuotaBucketRef, RUN_CANCEL_REASON_CHARS_MAX, RUN_STEER_MESSAGE_CHARS_MAX,
+    RegisterAgent, ReplayComparison, ResolveFeedback, RunEventKind, RunEventRecord, RunFilter,
+    RunId, RunState, Runtime, SchedulerStats, SnapshotFormat, SnapshotKind, SteerRunRequest,
+    TASKS_LIMIT_DEFAULT, TASKS_LIMIT_MAX, Task, TaskDetail, TaskId, TaskOrigin, TaskSize,
+    TaskStatus, Timestamp, UpdateBoard, UpdateTask, UsageReserve, check_usage_bucket_key,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -2299,6 +2299,39 @@ pub async fn task_approved_take(ctx: &Ctx, id: &TaskId, said: String) -> Result<
     Ok(Output::new(
         format!(
             "took {} into doing as the user approved; the event log records you and their words",
+            task.id
+        ),
+        &task,
+    ))
+}
+
+/// Accepts/promotes a pending proposal as the user approved in their own words
+/// (`board approved accept`), with the user's login; `ctx` comes from [`Ctx::load_user_login`].
+pub async fn task_approved_accept(
+    ctx: &Ctx,
+    id: &TaskId,
+    priority: Option<Priority>,
+    rank_top: bool,
+    claim: bool,
+    said: String,
+) -> Result<Output> {
+    // The event names who used the user's login; the server refuses a request without one.
+    ctx.agent()?;
+    let body = ApprovedProposalAccept {
+        said,
+        priority,
+        rank_top,
+        claim,
+    };
+    let task = ctx.client.approved_accept_task(id, &body).await?;
+    let action = if claim {
+        "accepted and claimed"
+    } else {
+        "accepted"
+    };
+    Ok(Output::new(
+        format!(
+            "{action} proposal {} as the user approved; the event log records you and their words",
             task.id
         ),
         &task,

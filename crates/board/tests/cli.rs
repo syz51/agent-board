@@ -4623,6 +4623,93 @@ fn approved_answer_and_take_use_user_login_and_quote_words() {
     );
     assert_eq!(sent.auth.as_deref(), Some("Bearer user-token"));
     assert_eq!(sent.agent.as_deref(), Some(ME));
+
+    // `board approved accept` uses the user login (ignoring BOARD_TOKEN) and passes
+    // optional `--priority`, `--rank-top`, and `--claim`.
+    let mut accepted = task_fixture("factory-2", "Proposal: add accept route");
+    accepted.auto = true;
+    accepted.priority = board_proto::Priority::P1;
+    accepted.rank = Some(1);
+    accepted.status = board_proto::TaskStatus::Doing;
+    accepted.owner = Some(ME.parse().unwrap());
+    e.stub
+        .on("POST /v1/tasks/factory-2/approved-accept", &accepted);
+
+    let out = board(
+        &e.home,
+        &e.cwd,
+        &[
+            ("T3CODE_THREAD_ID", "thread-1"),
+            ("BOARD_USER_HOME", home.to_str().unwrap()),
+            ("BOARD_TOKEN", "session-device-token-must-be-ignored"),
+        ],
+        &[
+            "approved",
+            "accept",
+            "factory-2",
+            "--said",
+            "promote to p1 and fix it now",
+            "--priority",
+            "p1",
+            "--rank-top",
+            "--claim",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("accepted and claimed proposal factory-2 as the user approved"),
+        "{}",
+        stdout(&out)
+    );
+    let sent = &e
+        .stub
+        .requests_to("POST /v1/tasks/factory-2/approved-accept")[0];
+    assert_eq!(
+        sent.body,
+        json!({
+            "said": "promote to p1 and fix it now",
+            "priority": "p1",
+            "rank_top": true,
+            "claim": true,
+        })
+    );
+    assert_eq!(sent.auth.as_deref(), Some("Bearer user-token"));
+    assert_eq!(sent.agent.as_deref(), Some(ME));
+
+    // Minimal `board approved accept` without optional flags omits them from the JSON body.
+    let mut accepted_only = task_fixture("factory-3", "Proposal: queue for later");
+    accepted_only.auto = true;
+    e.stub
+        .on("POST /v1/tasks/factory-3/approved-accept", &accepted_only);
+    let out = board(
+        &e.home,
+        &e.cwd,
+        &[
+            ("T3CODE_THREAD_ID", "thread-1"),
+            ("BOARD_USER_HOME", home.to_str().unwrap()),
+        ],
+        &[
+            "approved",
+            "accept",
+            "factory-3",
+            "--said",
+            "yes accept that proposal",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("accepted proposal factory-3 as the user approved"),
+        "{}",
+        stdout(&out)
+    );
+    let sent = &e
+        .stub
+        .requests_to("POST /v1/tasks/factory-3/approved-accept")[0];
+    assert_eq!(sent.body, json!({ "said": "yes accept that proposal" }));
+    assert_eq!(sent.auth.as_deref(), Some("Bearer user-token"));
+    assert_eq!(sent.agent.as_deref(), Some(ME));
 }
 
 #[test]
