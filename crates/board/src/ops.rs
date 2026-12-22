@@ -910,10 +910,12 @@ pub fn show_since(value: &str, now: Timestamp) -> Result<render::Since> {
 /// Most tasks one `task_show` reads.
 pub const TASK_SHOW_MAX: usize = 20;
 
-/// One task, or several in one call. Several come in a compact form: each task's state,
-/// evidence, text, findings and decisions. They are read at the same time; one that cannot
-/// be read is named with the reason and does not fail the others. An id named twice is
-/// read once, so the same id alone is the full form.
+/// One task, or several in one call. Several come in a compact form: each task's header
+/// (with resolution time when closed), evidence, body, acceptance, and latest decision,
+/// with counts of findings, older decisions, and plain notes, and a per-task peer-text cap.
+/// They are read at the same time; one that cannot be read is named with the reason and
+/// does not fail the others. An id named twice is read once, so the same id alone is the
+/// full form.
 ///
 /// `since` shows one task's changes after that point instead ([`render::task_changes`]).
 pub async fn tasks_show(
