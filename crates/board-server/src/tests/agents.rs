@@ -1261,4 +1261,33 @@ async fn stop_record_adds_note_to_each_doing_task_with_time_cause_link_and_closi
         json!(["factory"])
     );
     assert_eq!(stop_events[1]["payload"]["stop"]["closing_step_ran"], false);
+
+    // Recording a stop with `state: "ended"` (e.g. a cancelled ACP managed run) must
+    // write the stop note WITHOUT reviving the agent back to `running`.
+    t.advance(TimeDelta::minutes(2));
+    let ended_time = t.state.now();
+    let ended = t
+        .ok(
+            "POST",
+            &state_path,
+            Some(a),
+            Some(json!({
+                "state": "ended",
+                "stop": {
+                    "cause": "board factory paused on mac",
+                    "closing_step_ran": false,
+                    "at": ended_time.to_rfc3339(),
+                    "boards": ["factory"]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(
+        ended["state"], "ended",
+        "stop note must not revive ended agent: {ended}"
+    );
+    let detail = t
+        .ok("GET", &format!("/v1/tasks/{doing_1}"), None, None)
+        .await;
+    assert_eq!(detail["notes"].as_array().unwrap().len(), 3);
 }

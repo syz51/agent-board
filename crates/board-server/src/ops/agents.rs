@@ -1,5 +1,5 @@
 use board_proto::{
-    AddNote, Agent, AgentId, AgentRole, AgentSource, AgentState, AgentStateUpdate, AgentStopRecord,
+    Agent, AgentId, AgentRole, AgentSource, AgentState, AgentStateUpdate, AgentStopRecord,
     BoardSlug, DeviceName, EventType, Handoff, NoteKind, PutHandoff, RegisterAgent, TaskId,
 };
 use rusqlite::{OptionalExtension, params};
@@ -400,16 +400,27 @@ fn record_stop_notes(
     }
     for (task_id, board) in doing {
         if !boards.contains(&board) {
-            boards.push(board);
+            boards.push(board.clone());
         }
-        crate::ops::tasks::add_note(
-            cx,
-            &task_id,
-            AddNote {
-                agent: id.clone(),
-                kind: NoteKind::Note,
-                text: text.clone(),
-            },
+        // Insert directly instead of `tasks::add_note`, which calls `touch_agent` and
+        // would revive an `ended` agent (e.g. a cancelled ACP managed run) back to `running`.
+        cx.db.execute(
+            "INSERT INTO notes (task, agent, kind, text, at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                task_id.as_str(),
+                id.as_str(),
+                enum_str(&NoteKind::Note),
+                text.as_str(),
+                cx.now_ms()
+            ],
+        )?;
+        let note_id = cx.db.last_insert_rowid();
+        cx.emit(
+            Some(&board),
+            id.as_str(),
+            EventType::NoteAdded,
+            Some(&task_id),
+            serde_json::json!({ "note": note_id, "kind": NoteKind::Note }),
         )?;
     }
     Ok(serde_json::json!({

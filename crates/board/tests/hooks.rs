@@ -9627,3 +9627,185 @@ fn antigravity_closing_step_allows_board_writes_refuses_others_and_records_stop(
     assert_eq!(stop_posts[0]["stop"]["thread_link"], link);
     assert_eq!(stop_posts[0]["stop"]["boards"], json!(["factory"]));
 }
+
+#[test]
+fn antigravity_closing_step_offline_halt_preserves_stop_record_for_stop_retry() {
+    let e = env();
+    e.stub.on(
+        "POST /v1/agents",
+        agent_fixture(AGY_AGENT, DEVICE, AgentState::Running),
+    );
+    e.stub.on(
+        &agy_state_path(),
+        agent_fixture(AGY_AGENT, DEVICE, AgentState::Running),
+    );
+    let link = "https://app.t3.codes/threads/env1/agy-offline-retry";
+    board::state::save_session(
+        &board::config::Home::at(e.home.clone()),
+        board_proto::Runtime::Antigravity,
+        AGY_SESSION,
+        &board::state::SessionLocal {
+            t3_link: Some(link.to_owned()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Start turn active, then pause mid-turn so PreInvocation opens the closing step.
+    serve_hold_at(&e, "2030-01-01T10:00:00Z", None);
+    e.hook(
+        "user-prompt-submit",
+        "antigravity",
+        agy_base(
+            &e,
+            "PreInvocation",
+            json!({"initialNumSteps": 2, "lastUserInput": "work"}),
+        ),
+    );
+    serve_hold_at(&e, "2030-01-01T10:02:00Z", Some("2030-01-01T10:01:00Z"));
+    let (reply, _) = e.hook(
+        "user-prompt-submit",
+        "antigravity",
+        agy_base(
+            &e,
+            "PreInvocation",
+            json!({"initialNumSteps": 5, "invocationNum": 1, "lastUserInput": "work"}),
+        ),
+    );
+    assert!(agy_system_message(&reply).contains("closing step"));
+
+    // Next mid-turn PreInvocation fails to reach the server on `set_state_update` (502 -> offline()).
+    // It must still terminate the turn, WITHOUT marking `stop_recorded=true` or dropping `closing_step`.
+    e.stub.clear();
+    e.stub.on_status(&agy_state_path(), 502, "bad gateway");
+    let (reply, _) = e.hook(
+        "user-prompt-submit",
+        "antigravity",
+        agy_base(
+            &e,
+            "PreInvocation",
+            json!({"initialNumSteps": 10, "invocationNum": 2, "lastUserInput": "work"}),
+        ),
+    );
+    assert_eq!(
+        reply
+            .as_ref()
+            .and_then(|v| v["terminationBehavior"].as_str()),
+        Some("terminate"),
+        "offline fallback must still halt the turn: {reply:?}"
+    );
+
+    // Server recovers before `Stop` runs: `Stop` must retry and deliver the stop record.
+    let _ = std::fs::remove_file(e.home.join("state/offline.json"));
+    e.stub.clear();
+    e.stub.on(
+        &agy_state_path(),
+        agent_fixture(AGY_AGENT, DEVICE, AgentState::Idle),
+    );
+    let (reply, _) = e.hook("stop", "antigravity", agy_base(&e, "Stop", json!({})));
+    assert_eq!(reply, Some(json!({"decision": "allow"})));
+
+    let stop_posts: Vec<Value> = e
+        .stub
+        .requests_to(&agy_state_path())
+        .into_iter()
+        .filter(|r| !r.body["stop"].is_null())
+        .map(|r| r.body)
+        .collect();
+    assert_eq!(
+        stop_posts.len(),
+        1,
+        "Stop must retry recording the stop after offline PreInvocation halt: {stop_posts:?}"
+    );
+    assert_eq!(stop_posts[0]["state"], "idle");
+    assert_eq!(stop_posts[0]["stop"]["cause"], "factory paused");
+    assert_eq!(stop_posts[0]["stop"]["closing_step_ran"], true);
+    assert_eq!(stop_posts[0]["stop"]["thread_link"], link);
+    assert_eq!(stop_posts[0]["stop"]["boards"], json!(["factory"]));
+}
+
+#[test]
+fn claude_closing_step_failed_post_tool_use_preserves_stop_record_for_stop_retry() {
+    // 1. Non-closing tool branch in `post_tool_use`: transient failure on `set_state_update`
+    //    must leave `stop_recorded=false` so `Stop` retries recording the stop.
+    {
+        let e = env();
+        nothing_doing(&e);
+        serve_hold_at(&e, "2030-01-01T10:00:00Z", None);
+        prompt(&e, "work on task");
+
+        serve_hold_at(&e, "2030-01-01T10:02:00Z", Some("2030-01-01T10:01:00Z"));
+        heartbeat_due_again(&e);
+        let (reply, _) = read_tool(&e);
+        assert!(not_halted(&reply));
+
+        e.stub.clear();
+        e.stub
+            .once_error(&state_path(), 503, "internal", "transient state failure");
+        let _ = read_tool(&e);
+
+        e.stub.clear();
+        assert_eq!(stop(&e), None);
+        let stop_posts: Vec<Value> = e
+            .stub
+            .requests_to(&state_path())
+            .into_iter()
+            .filter(|r| !r.body["stop"].is_null())
+            .map(|r| r.body)
+            .collect();
+        assert_eq!(
+            stop_posts.len(),
+            1,
+            "Stop must retry recording stop after non-closing PostToolUse state failure: {stop_posts:?}"
+        );
+        assert_eq!(stop_posts[0]["stop"]["closing_step_ran"], true);
+    }
+
+    // 2. Heartbeat branch in `post_tool_use` (with an allowed closing-step tool): transient
+    //    failure on `set_state_update` must likewise leave `stop_recorded=false` for `Stop`.
+    {
+        let e = env();
+        nothing_doing(&e);
+        serve_hold_at(&e, "2030-01-01T10:00:00Z", None);
+        prompt(&e, "work on task");
+
+        serve_hold_at(&e, "2030-01-01T10:02:00Z", Some("2030-01-01T10:01:00Z"));
+        heartbeat_due_again(&e);
+        let (reply, _) = read_tool(&e);
+        assert!(not_halted(&reply));
+
+        heartbeat_due_again(&e);
+        e.stub.clear();
+        // `beat_and_fetch` succeeds first (heartbeat POST), then the halt `set_state_update` fails.
+        e.stub.once(
+            &state_path(),
+            agent_fixture(CLAUDE_AGENT, DEVICE, AgentState::Running),
+        );
+        e.stub
+            .once_error(&state_path(), 503, "internal", "transient halt failure");
+        let _ = e.hook(
+            "post-tool-use",
+            "claude",
+            e.with(
+                "PostToolUse",
+                json!({"tool_name": "mcp__board__task_note", "tool_input": {}}),
+            ),
+        );
+
+        e.stub.clear();
+        assert_eq!(stop(&e), None);
+        let stop_posts: Vec<Value> = e
+            .stub
+            .requests_to(&state_path())
+            .into_iter()
+            .filter(|r| !r.body["stop"].is_null())
+            .map(|r| r.body)
+            .collect();
+        assert_eq!(
+            stop_posts.len(),
+            1,
+            "Stop must retry recording stop after heartbeat PostToolUse state failure: {stop_posts:?}"
+        );
+        assert_eq!(stop_posts[0]["stop"]["closing_step_ran"], true);
+    }
+}

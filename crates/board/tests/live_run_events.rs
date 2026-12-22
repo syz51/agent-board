@@ -2283,3 +2283,630 @@ async fn daemon_interrupt_and_hook_halt_write_stop_notes_and_board_resume_wakes_
         sent[0].1
     );
 }
+
+#[tokio::test]
+async fn cancelled_acp_managed_run_keeps_ended_state_while_doing_task_gets_stop_note() {
+    use board_proto::{AgentState, BoardStatus, UpdateBoard};
+
+    let srv = TestServer::start().await;
+    let board = srv.create_autopilot_board("acp-pause").await;
+    let task = srv.create_ready_task(&board, "ACP paused work").await;
+
+    let token = srv.create_device("mac-pro");
+    let home_dir = tempfile::tempdir().unwrap();
+    let project_dir = tempfile::tempdir().unwrap();
+    let home = Home::at(home_dir.path().to_path_buf());
+    std::fs::create_dir_all(home.root()).unwrap();
+    let device: DeviceName = "mac-pro".parse().unwrap();
+    let mut config = Config {
+        server: Some(srv.url.clone()),
+        device: Some(device.clone()),
+        dispatch_mode: DispatchMode::Pull,
+        weight_units: Some(12),
+        runners: vec!["acp".to_owned()],
+        ..Config::default()
+    };
+    config
+        .projects
+        .insert(REPO.to_owned(), project_dir.path().to_path_buf());
+    config.save(&home).unwrap();
+    let client = Client::new(&srv.url, token, None, None).unwrap();
+    let ctx = Ctx {
+        home: home.clone(),
+        config,
+        device: device.clone(),
+        client,
+        repo: RepoInfo::default(),
+        known: None,
+    };
+    let t3 = Arc::new(FakeT3::default());
+    let clock_ref = srv.clock.clone();
+    let clock_fn: Arc<dyn Fn() -> Timestamp + Send + Sync> = Arc::new(move || clock_ref.now());
+    let runner = FakeRunner::new("acp")
+        .with_home(home.clone())
+        .with_clock(clock_fn.clone());
+    let registry = RunnerRegistry::new().with_runner(Arc::new(runner));
+    let mut daemon = Daemon::new(ctx, t3)
+        .with_runner_registry(registry)
+        .with_clock(clock_fn)
+        .with_default_run_limit(6);
+
+    daemon.send_heartbeat(srv.now()).await.unwrap();
+    daemon.reconcile(srv.now()).await.unwrap();
+
+    let user = srv.user_client();
+    let runs = user
+        .list_runs(&board_proto::RunFilter {
+            origin: Some(RunOrigin::Managed),
+            ..board_proto::RunFilter::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(runs.len(), 1, "expected one ACP managed run");
+    let run = &runs[0];
+    let agent_id = run.agent_id.clone().expect("managed run agent_id");
+    let agent_client = Client::new(
+        &srv.url,
+        srv.user_token.clone(),
+        Some(agent_id.clone()),
+        None,
+    )
+    .unwrap();
+    agent_client
+        .register(&RegisterAgent {
+            id: agent_id.clone(),
+            runtime: Runtime::Antigravity,
+            device: device.clone(),
+            role: AgentRole::Worker,
+            title: Some("ACP worker".into()),
+            repo: Some(REPO.into()),
+            branch: None,
+            cwd: None,
+            native_ids: BTreeMap::new(),
+            forked_from: None,
+        })
+        .await
+        .unwrap();
+    agent_client.claim_task(&task, false, None).await.unwrap();
+
+    srv.clock.advance(TimeDelta::seconds(30));
+    let pause_at = srv.now();
+    user.update_board(
+        &board,
+        &UpdateBoard {
+            status: Some(BoardStatus::Paused),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    daemon.reconcile(pause_at).await.unwrap();
+
+    let updated_run = user.get_run(&run.id).await.unwrap();
+    assert_eq!(updated_run.state, RunState::Cancelled);
+
+    let agent = user.agent_info(&agent_id).await.unwrap();
+    assert_eq!(
+        agent.state,
+        AgentState::Ended,
+        "cancelled ACP managed run must stay ended, not flip back to idle"
+    );
+
+    let detail = user.task(&task).await.unwrap();
+    let stop_notes: Vec<_> = detail
+        .notes
+        .iter()
+        .filter(|n| n.text.starts_with("Turn stopped at "))
+        .collect();
+    assert_eq!(stop_notes.len(), 1, "{:?}", detail.notes);
+    let text = &stop_notes[0].text;
+    assert!(text.contains(&pause_at.to_rfc3339()), "{text}");
+    assert!(text.contains("paused"), "{text}");
+    assert!(text.contains("closing step ran: no"), "{text}");
+}
+
+#[tokio::test]
+async fn failed_t3_interrupt_does_not_queue_resume_wakeup() {
+    use board::state::{AgentLocal, save_agent};
+    use board_proto::{AgentRole, BoardStatus, RegisterAgent, UpdateBoard};
+    use std::sync::Mutex;
+
+    #[derive(Clone, Default)]
+    struct FailingInterruptT3 {
+        threads: Arc<Mutex<BTreeMap<String, ThreadInfo>>>,
+        interrupted: Arc<Mutex<Vec<String>>>,
+        sent: Arc<Mutex<Vec<(String, String)>>>,
+    }
+
+    impl T3 for FailingInterruptT3 {
+        async fn start_thread(
+            &self,
+            _: &Path,
+            _: &str,
+            _: &str,
+            _: Option<&NewWorktree>,
+            _: Option<&board::config::ThreadModel>,
+        ) -> Result<String> {
+            anyhow::bail!("unexpected start_thread")
+        }
+
+        async fn send(&self, thread: &str, message: &str) -> Result<()> {
+            self.sent
+                .lock()
+                .unwrap()
+                .push((thread.to_owned(), message.to_owned()));
+            Ok(())
+        }
+
+        async fn interrupt(&self, thread: &str) -> Result<()> {
+            self.interrupted.lock().unwrap().push(thread.to_owned());
+            anyhow::bail!("t3 interrupt failed")
+        }
+
+        async fn thread_info(&self, thread: &str) -> Result<Option<ThreadInfo>> {
+            Ok(self.threads.lock().unwrap().get(thread).cloned())
+        }
+
+        async fn recent_messages(&self, _: &str) -> Result<Option<RecentMessages>> {
+            Ok(Some(RecentMessages::default()))
+        }
+
+        async fn thread_link(&self, _: &str) -> Result<Option<String>> {
+            Ok(None)
+        }
+
+        async fn threads_titled(&self, _: &Path, _: &str) -> Result<Vec<ListedThread>> {
+            Ok(Vec::new())
+        }
+
+        async fn running_threads(&self, _: &Path) -> Result<Vec<String>> {
+            Ok(self
+                .threads
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, i)| i.busy && !i.archived)
+                .map(|(id, _)| id.clone())
+                .collect())
+        }
+    }
+
+    let srv = TestServer::start().await;
+    let board = srv.create_autopilot_board("fail-int").await;
+    let token = srv.create_device("mac-pro");
+    let home_dir = tempfile::tempdir().unwrap();
+    let project_dir = tempfile::tempdir().unwrap();
+    let home = Home::at(home_dir.path().to_path_buf());
+    std::fs::create_dir_all(home.root()).unwrap();
+    let device: DeviceName = "mac-pro".parse().unwrap();
+    let mut config = Config {
+        server: Some(srv.url.clone()),
+        device: Some(device.clone()),
+        dispatch_mode: DispatchMode::Pull,
+        weight_units: Some(12),
+        runners: vec!["acp".to_owned()],
+        ..Config::default()
+    };
+    config
+        .projects
+        .insert(REPO.to_owned(), project_dir.path().to_path_buf());
+    config.save(&home).unwrap();
+    let client = Client::new(&srv.url, token, None, None).unwrap();
+    let ctx = Ctx {
+        home: home.clone(),
+        config,
+        device: device.clone(),
+        client,
+        repo: RepoInfo::default(),
+        known: None,
+    };
+    let t3 = Arc::new(FailingInterruptT3::default());
+    t3.threads.lock().unwrap().insert(
+        "fail-worker".to_owned(),
+        ThreadInfo {
+            archived: false,
+            runtime: Runtime::Antigravity,
+            worktree: None,
+            runs: Some(1),
+            busy: true,
+        },
+    );
+    let clock_ref = srv.clock.clone();
+    let clock_fn: Arc<dyn Fn() -> Timestamp + Send + Sync> = Arc::new(move || clock_ref.now());
+    let runner = FakeRunner::new("acp")
+        .with_home(home.clone())
+        .with_clock(clock_fn.clone());
+    let registry = RunnerRegistry::new().with_runner(Arc::new(runner));
+    let mut daemon = Daemon::new(ctx, Arc::clone(&t3))
+        .with_runner_registry(registry)
+        .with_clock(clock_fn)
+        .with_default_run_limit(6);
+
+    let agent_id: board_proto::AgentId = "t3:fail-worker".parse().unwrap();
+    let agent_client = Client::new(
+        &srv.url,
+        srv.user_token.clone(),
+        Some(agent_id.clone()),
+        None,
+    )
+    .unwrap();
+    agent_client
+        .register(&RegisterAgent {
+            id: agent_id.clone(),
+            runtime: Runtime::Antigravity,
+            device: device.clone(),
+            role: AgentRole::Worker,
+            title: Some("fail-worker".into()),
+            repo: Some(REPO.into()),
+            branch: None,
+            cwd: None,
+            native_ids: BTreeMap::from([("t3_thread".into(), "fail-worker".into())]),
+            forked_from: None,
+        })
+        .await
+        .unwrap();
+    let task = agent_client
+        .create_task(&CreateTask {
+            board: board.clone(),
+            agent: agent_id.clone(),
+            title: "Task whose interrupt fails".into(),
+            body: "work".into(),
+            acceptance: "done".into(),
+            priority: Priority::P2,
+            parent: None,
+            repo: Some(REPO.into()),
+            blockers: Vec::new(),
+            auto: Some(false),
+            claim: true,
+            not_before: None,
+            weight: None,
+            resource_units: None,
+            requires: Vec::new(),
+            tolerations: Vec::new(),
+            affinity: None,
+            conflict_keys: Vec::new(),
+            preferred_runner: None,
+            rank: None,
+            rank_top: false,
+            before: None,
+            after: None,
+            origin: None,
+            size: None,
+            expedited: None,
+        })
+        .await
+        .unwrap();
+    save_agent(
+        &home,
+        &agent_id,
+        &AgentLocal {
+            turn_seen_at: Some(srv.now()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let user = srv.user_client();
+    srv.clock.advance(TimeDelta::seconds(30));
+    let pause_at = srv.now();
+    user.update_board(
+        &board,
+        &UpdateBoard {
+            status: Some(BoardStatus::Paused),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    daemon.reconcile(pause_at).await.unwrap();
+    assert_eq!(
+        *t3.interrupted.lock().unwrap(),
+        vec!["fail-worker".to_owned()]
+    );
+    assert!(
+        user.task(&task.id).await.unwrap().notes.is_empty(),
+        "failed interrupt must not write a stop note"
+    );
+
+    // Suppose the thread later finishes its turn normally (no longer busy, state=idle) and
+    // the board resumes: because `T3::interrupt` failed, it must not receive a false wake-up.
+    t3.threads
+        .lock()
+        .unwrap()
+        .get_mut("fail-worker")
+        .unwrap()
+        .busy = false;
+    agent_client
+        .set_state(
+            &agent_id,
+            &board_proto::AgentStateUpdate {
+                state: board_proto::AgentState::Idle,
+                paused_until: None,
+                said: None,
+                token_usage: None,
+                stop: None,
+            },
+        )
+        .await
+        .unwrap();
+    srv.clock.advance(TimeDelta::seconds(30));
+    let resume_at = srv.now();
+    user.update_board(
+        &board,
+        &UpdateBoard {
+            status: Some(BoardStatus::Active),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    daemon.reconcile(resume_at).await.unwrap();
+    daemon.flush(resume_at).await;
+
+    assert!(
+        t3.sent.lock().unwrap().is_empty(),
+        "failed T3::interrupt must not queue a resume wake-up: {:?}",
+        *t3.sent.lock().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn acp_only_daemon_read_messages_routes_t3_threads_for_timed_out_resume_wakes() {
+    use board::state::{AgentLocal, save_agent};
+    use board_proto::{AgentRole, BoardStatus, RegisterAgent, UpdateBoard};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone, Default)]
+    struct TimeoutThenDeliverT3 {
+        threads: Arc<Mutex<BTreeMap<String, ThreadInfo>>>,
+        send_attempts: Arc<AtomicUsize>,
+        recent_checks: Arc<AtomicUsize>,
+        delivered: Arc<Mutex<Vec<(String, String)>>>,
+    }
+
+    impl T3 for TimeoutThenDeliverT3 {
+        async fn start_thread(
+            &self,
+            _: &Path,
+            _: &str,
+            _: &str,
+            _: Option<&NewWorktree>,
+            _: Option<&board::config::ThreadModel>,
+        ) -> Result<String> {
+            anyhow::bail!("unexpected start_thread")
+        }
+
+        async fn send(&self, thread: &str, message: &str) -> Result<()> {
+            let n = self.send_attempts.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                return Err(board::t3::TimedOut(format!("t3 send {thread}")).into());
+            }
+            self.delivered
+                .lock()
+                .unwrap()
+                .push((thread.to_owned(), message.to_owned()));
+            Ok(())
+        }
+
+        async fn interrupt(&self, thread: &str) -> Result<()> {
+            if let Some(info) = self.threads.lock().unwrap().get_mut(thread) {
+                info.busy = false;
+            }
+            Ok(())
+        }
+
+        async fn thread_info(&self, thread: &str) -> Result<Option<ThreadInfo>> {
+            Ok(self.threads.lock().unwrap().get(thread).cloned())
+        }
+
+        async fn recent_messages(&self, _: &str) -> Result<Option<RecentMessages>> {
+            self.recent_checks.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(RecentMessages {
+                busy: false,
+                user: Vec::new(),
+            }))
+        }
+
+        async fn thread_link(&self, _: &str) -> Result<Option<String>> {
+            Ok(None)
+        }
+
+        async fn threads_titled(&self, _: &Path, _: &str) -> Result<Vec<ListedThread>> {
+            Ok(Vec::new())
+        }
+
+        async fn running_threads(&self, _: &Path) -> Result<Vec<String>> {
+            Ok(self
+                .threads
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, i)| i.busy && !i.archived)
+                .map(|(id, _)| id.clone())
+                .collect())
+        }
+    }
+
+    let srv = TestServer::start().await;
+    let board = srv.create_autopilot_board("acp-read-msg").await;
+    let token = srv.create_device("mac-pro");
+    let home_dir = tempfile::tempdir().unwrap();
+    let project_dir = tempfile::tempdir().unwrap();
+    let home = Home::at(home_dir.path().to_path_buf());
+    std::fs::create_dir_all(home.root()).unwrap();
+    let device: DeviceName = "mac-pro".parse().unwrap();
+    let mut config = Config {
+        server: Some(srv.url.clone()),
+        device: Some(device.clone()),
+        dispatch_mode: DispatchMode::Pull,
+        weight_units: Some(12),
+        runners: vec!["acp".to_owned()],
+        ..Config::default()
+    };
+    config
+        .projects
+        .insert(REPO.to_owned(), project_dir.path().to_path_buf());
+    config.save(&home).unwrap();
+    let client = Client::new(&srv.url, token, None, None).unwrap();
+    let ctx = Ctx {
+        home: home.clone(),
+        config,
+        device: device.clone(),
+        client,
+        repo: RepoInfo::default(),
+        known: None,
+    };
+    let t3 = Arc::new(TimeoutThenDeliverT3::default());
+    t3.threads.lock().unwrap().insert(
+        "t3-worker".to_owned(),
+        ThreadInfo {
+            archived: false,
+            runtime: Runtime::Antigravity,
+            worktree: None,
+            runs: Some(1),
+            busy: true,
+        },
+    );
+    let clock_ref = srv.clock.clone();
+    let clock_fn: Arc<dyn Fn() -> Timestamp + Send + Sync> = Arc::new(move || clock_ref.now());
+    let runner = FakeRunner::new("acp")
+        .with_home(home.clone())
+        .with_clock(clock_fn.clone());
+    let registry = RunnerRegistry::new().with_runner(Arc::new(runner));
+    let mut daemon = Daemon::new(ctx, Arc::clone(&t3))
+        .with_runner_registry(registry)
+        .with_clock(clock_fn)
+        .with_default_run_limit(6);
+
+    let agent_id: board_proto::AgentId = "t3:t3-worker".parse().unwrap();
+    let agent_client = Client::new(
+        &srv.url,
+        srv.user_token.clone(),
+        Some(agent_id.clone()),
+        None,
+    )
+    .unwrap();
+    agent_client
+        .register(&RegisterAgent {
+            id: agent_id.clone(),
+            runtime: Runtime::Antigravity,
+            device: device.clone(),
+            role: AgentRole::Worker,
+            title: Some("t3-worker".into()),
+            repo: Some(REPO.into()),
+            branch: None,
+            cwd: None,
+            native_ids: BTreeMap::from([("t3_thread".into(), "t3-worker".into())]),
+            forked_from: None,
+        })
+        .await
+        .unwrap();
+    agent_client
+        .create_task(&CreateTask {
+            board: board.clone(),
+            agent: agent_id.clone(),
+            title: "T3 task on ACP-only daemon".into(),
+            body: "work".into(),
+            acceptance: "done".into(),
+            priority: Priority::P2,
+            parent: None,
+            repo: Some(REPO.into()),
+            blockers: Vec::new(),
+            auto: Some(false),
+            claim: true,
+            not_before: None,
+            weight: None,
+            resource_units: None,
+            requires: Vec::new(),
+            tolerations: Vec::new(),
+            affinity: None,
+            conflict_keys: Vec::new(),
+            preferred_runner: None,
+            rank: None,
+            rank_top: false,
+            before: None,
+            after: None,
+            origin: None,
+            size: None,
+            expedited: None,
+        })
+        .await
+        .unwrap();
+    save_agent(
+        &home,
+        &agent_id,
+        &AgentLocal {
+            turn_seen_at: Some(srv.now()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Pause -> daemon interrupts `t3:t3-worker`.
+    let user = srv.user_client();
+    srv.clock.advance(TimeDelta::seconds(30));
+    let pause_at = srv.now();
+    user.update_board(
+        &board,
+        &UpdateBoard {
+            status: Some(BoardStatus::Paused),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    daemon.reconcile(pause_at).await.unwrap();
+
+    // Resume -> first wake send times out, queueing an unsure wake check.
+    srv.clock.advance(TimeDelta::seconds(30));
+    let resume_at = srv.now();
+    user.update_board(
+        &board,
+        &UpdateBoard {
+            status: Some(BoardStatus::Active),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let events = user.events(None, Some(&board), Some(200)).await.unwrap();
+    let resume_ev = events
+        .events
+        .iter()
+        .rev()
+        .find(|e| {
+            e.event_type == board_proto::EventType::BoardUpdated && e.payload["status"] == "active"
+        })
+        .expect("board_updated active event")
+        .clone();
+    daemon.on_event(&resume_ev, resume_at).await.unwrap();
+    daemon.flush(resume_at).await;
+    assert_eq!(t3.send_attempts.load(Ordering::SeqCst), 1);
+    assert!(t3.delivered.lock().unwrap().is_empty());
+
+    // After `SEND_CHECK_AFTER`, `read_messages` must route `t3:t3-worker` to `self.t3`
+    // (not the ACP runner), observe the message did not arrive, and resend the wake-up.
+    srv.clock
+        .advance(board::daemon::SEND_CHECK_AFTER + TimeDelta::seconds(5));
+    let check_at = srv.now();
+    daemon.flush(check_at).await;
+
+    assert_eq!(
+        t3.recent_checks.load(Ordering::SeqCst),
+        1,
+        "ACP-only daemon must call self.t3.recent_messages for t3: agents"
+    );
+    let delivered = t3.delivered.lock().unwrap().clone();
+    assert_eq!(
+        delivered.len(),
+        1,
+        "timed-out resume wake must be resent after self.t3.recent_messages shows it missing: {delivered:?}"
+    );
+    assert_eq!(delivered[0].0, "t3-worker");
+    assert!(
+        delivered[0].1.contains(&format!("board {board} resumed")),
+        "{}",
+        delivered[0].1
+    );
+}

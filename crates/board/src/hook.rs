@@ -3442,7 +3442,10 @@ impl Hook<'_> {
                         }
                         self.local.pending_context.clear();
                         return Reply::Context(closing_step_hold_message(&step.cause));
-                    } else if let Some(step) = self.local.closing_step.take() {
+                    } else {
+                        // Keep `closing_step` intact (with `stop_recorded = false` if the
+                        // server never received it) so `Stop` can still retry recording it.
+                        self.local.pending_halt = None;
                         self.local.pending_context.clear();
                         return Reply::Halt(step.halt_reason);
                     }
@@ -4097,9 +4100,6 @@ impl Hook<'_> {
             } else {
                 let reason = step.halt_reason.clone();
                 let stop = (!step.stop_recorded).then(|| self.build_stop_record(&step, true));
-                if let Some(cs) = self.local.closing_step.as_mut() {
-                    cs.stop_recorded = true;
-                }
                 // Record `pending_halt` before `set_state_update(Idle)` so a timeout/failure
                 // still halts via `offline()` or the next hook.
                 self.local.pending_halt = Some(reason.clone());
@@ -4112,6 +4112,9 @@ impl Hook<'_> {
                     stop,
                 })
                 .await?;
+                if let Some(cs) = self.local.closing_step.as_mut() {
+                    cs.stop_recorded = true;
+                }
                 self.local.pending_halt = None;
                 return Ok(Reply::Halt(reason));
             }
@@ -4293,9 +4296,6 @@ impl Hook<'_> {
         {
             let reason = step.halt_reason.clone();
             let stop = (!step.stop_recorded).then(|| self.build_stop_record(&step, true));
-            if let Some(cs) = self.local.closing_step.as_mut() {
-                cs.stop_recorded = true;
-            }
             self.local.overlaps_shown = shown;
             if self.runtime == Runtime::Antigravity {
                 self.local.pending_halt = Some(reason.clone());
@@ -4309,6 +4309,9 @@ impl Hook<'_> {
                 stop,
             })
             .await?;
+            if let Some(cs) = self.local.closing_step.as_mut() {
+                cs.stop_recorded = true;
+            }
             return Ok(Reply::Halt(reason));
         }
         // A subagent's heartbeat runs on a clock of its own, so a subagent the hold lets
@@ -4380,9 +4383,6 @@ impl Hook<'_> {
                         let halt_reason = step.halt_reason.clone();
                         let stop =
                             (!step.stop_recorded).then(|| self.build_stop_record(&step, true));
-                        if let Some(cs) = self.local.closing_step.as_mut() {
-                            cs.stop_recorded = true;
-                        }
                         if self.runtime == Runtime::Antigravity {
                             self.local.pending_halt = Some(halt_reason.clone());
                             self.local.pending_context.clear();
@@ -4395,6 +4395,9 @@ impl Hook<'_> {
                             stop,
                         })
                         .await?;
+                        if let Some(cs) = self.local.closing_step.as_mut() {
+                            cs.stop_recorded = true;
+                        }
                         return Ok(Reply::Halt(halt_reason));
                     }
                 }

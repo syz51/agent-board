@@ -8882,12 +8882,14 @@ impl<T: T3 + 'static> Daemon<T> {
         true
     }
 
-    /// Sends a best-effort stop record to `POST /v1/agents/{id}/state` so the server marks
-    /// the interrupted agent `idle` and adds a durable stop note (time, cause, thread link,
+    /// Sends a best-effort stop record to `POST /v1/agents/{id}/state` so the server updates
+    /// the interrupted agent to `state` (`ended` for cancelled ACP managed runs, `idle` for
+    /// T3 runs and threads) and adds a durable stop note (time, cause, thread link,
     /// `closing step ran: no`) to every task the agent owns in `doing` (`agent-board-619`).
     async fn record_agent_stop_on_server(
         &self,
         agent_id: &AgentId,
+        state: AgentState,
         board: &BoardSlug,
         cause: &str,
         thread_link: Option<String>,
@@ -8899,7 +8901,7 @@ impl<T: T3 + 'static> Daemon<T> {
                 && !link.chars().any(char::is_whitespace)
         });
         let update = board_proto::AgentStateUpdate {
-            state: AgentState::Idle,
+            state,
             paused_until: None,
             said: None,
             token_usage: None,
@@ -9231,7 +9233,12 @@ impl<T: T3 + 'static> Daemon<T> {
             }
             let _ = self.db.remove_resource(&format!("run:{run_id}"));
             if let Some(ref agent_id) = run.agent_id {
-                self.record_agent_stop_on_server(agent_id, board, &reason, None, now)
+                let target_state = if run.runner == "acp" {
+                    AgentState::Ended
+                } else {
+                    AgentState::Idle
+                };
+                self.record_agent_stop_on_server(agent_id, target_state, board, &reason, None, now)
                     .await;
             }
             self.state.managed_runs.remove(&run_id);
@@ -9402,14 +9409,6 @@ impl<T: T3 + 'static> Daemon<T> {
                 }
                 if let Some(entry) = self.state.pause_interrupts.get_mut(board) {
                     entry.threads.insert(thread_id.clone());
-                    entry.stopped_threads.insert(
-                        agent_id.clone(),
-                        StoppedThread {
-                            stopped_at: now,
-                            cause: reason.clone(),
-                            closing_step_ran: false,
-                        },
-                    );
                     pause_state_dirty = true;
                 }
                 let mut handle = RunHandle::t3(&thread_id).with_agent_id(agent_id.clone());
@@ -9471,6 +9470,17 @@ impl<T: T3 + 'static> Daemon<T> {
                     }
                 };
                 if interrupted_ok {
+                    if let Some(entry) = self.state.pause_interrupts.get_mut(board) {
+                        entry.stopped_threads.insert(
+                            agent_id.clone(),
+                            StoppedThread {
+                                stopped_at: now,
+                                cause: reason.clone(),
+                                closing_step_ran: false,
+                            },
+                        );
+                        pause_state_dirty = true;
+                    }
                     let link = tokio::time::timeout(
                         self.timing.thread_check,
                         self.t3.thread_link(&thread_id),
@@ -9479,8 +9489,15 @@ impl<T: T3 + 'static> Daemon<T> {
                     .ok()
                     .and_then(std::result::Result::ok)
                     .flatten();
-                    self.record_agent_stop_on_server(&agent_id, board, &reason, link, now)
-                        .await;
+                    self.record_agent_stop_on_server(
+                        &agent_id,
+                        AgentState::Idle,
+                        board,
+                        &reason,
+                        link,
+                        now,
+                    )
+                    .await;
                 }
                 self.t3.invalidate_running_cache();
             }
@@ -10702,7 +10719,7 @@ impl<T: T3 + 'static> Daemon<T> {
     /// [`Timing::thread_check`]; `None` when the runner no longer knows the run/thread.
     async fn read_messages(&self, agent: &AgentId) -> Result<Option<crate::t3::RecentMessages>> {
         let (runner, handle) = self.resolve_runner_for_agent(agent);
-        if runner.kind() == "t3" {
+        if runner.kind() == "t3" || agent.source() == AgentSource::T3 {
             return tokio::time::timeout(
                 self.timing.thread_check,
                 self.t3.recent_messages(&handle.native_id),
