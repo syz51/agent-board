@@ -25,7 +25,7 @@ use crate::worktree::{WORKTREES_STATE_NAME, WorktreeRecord, WorktreeStatus, Work
 pub const DAEMON_DB_NAME: &str = "daemon.db";
 
 /// Current `PRAGMA user_version` of `daemon.db`.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 const LEGACY_WATCH_NAME: &str = "watch";
 const KV_MIGRATED_WATCH: &str = "migrated_watch_json";
@@ -1283,7 +1283,8 @@ impl WorktreeStore for SqliteWorktreeStore {
         let conn = self.db.lock();
         let mut stmt = conn.prepare(
             "SELECT id, repo_slug, repo_root, path, branch, base, status, \
-                    created_at, last_used_at, cleanup_note \
+                    created_at, last_used_at, cleanup_note, \
+                    cleanup_attempts, next_cleanup_retry_at, last_cleanup_error \
                FROM worktrees ORDER BY id ASC",
         )?;
         let rows = stmt.query_map([], worktree_from_row)?;
@@ -1295,7 +1296,8 @@ impl WorktreeStore for SqliteWorktreeStore {
         let conn = self.db.lock();
         conn.query_row(
             "SELECT id, repo_slug, repo_root, path, branch, base, status, \
-                    created_at, last_used_at, cleanup_note \
+                    created_at, last_used_at, cleanup_note, \
+                    cleanup_attempts, next_cleanup_retry_at, last_cleanup_error \
                FROM worktrees WHERE id = ?1",
             [id],
             worktree_from_row,
@@ -1351,6 +1353,9 @@ fn configure_and_init(conn: &Connection, disk: bool) -> Result<()> {
     if version < 2 {
         migrate_v1_to_v2(conn).context("migrating daemon.db schema v1 -> v2")?;
     }
+    if version < 3 {
+        migrate_v2_to_v3(conn).context("migrating daemon.db schema v2 -> v3")?;
+    }
     if version < SCHEMA_VERSION {
         conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
     }
@@ -1365,6 +1370,26 @@ fn migrate_v1_to_v2(conn: &Connection) -> Result<()> {
         .any(|name| name == "process_identity_json");
     if !has_col {
         conn.execute_batch("ALTER TABLE local_runs ADD COLUMN process_identity_json TEXT;")?;
+    }
+    Ok(())
+}
+
+fn migrate_v2_to_v3(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(worktrees)")?;
+    let cols: std::collections::BTreeSet<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(std::result::Result::ok)
+        .collect();
+    if !cols.contains("cleanup_attempts") {
+        conn.execute_batch(
+            "ALTER TABLE worktrees ADD COLUMN cleanup_attempts INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    if !cols.contains("next_cleanup_retry_at") {
+        conn.execute_batch("ALTER TABLE worktrees ADD COLUMN next_cleanup_retry_at INTEGER;")?;
+    }
+    if !cols.contains("last_cleanup_error") {
+        conn.execute_batch("ALTER TABLE worktrees ADD COLUMN last_cleanup_error TEXT;")?;
     }
     Ok(())
 }
@@ -1720,8 +1745,9 @@ fn upsert_worktree_tx(tx: &rusqlite::Transaction<'_>, record: &WorktreeRecord) -
     tx.execute(
         "INSERT INTO worktrees (
             id, repo_slug, repo_root, path, branch, base, status,
-            created_at, last_used_at, cleanup_note
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            created_at, last_used_at, cleanup_note,
+            cleanup_attempts, next_cleanup_retry_at, last_cleanup_error
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
          ON CONFLICT(id) DO UPDATE SET
             repo_slug = excluded.repo_slug,
             repo_root = excluded.repo_root,
@@ -1731,7 +1757,10 @@ fn upsert_worktree_tx(tx: &rusqlite::Transaction<'_>, record: &WorktreeRecord) -
             status = excluded.status,
             created_at = excluded.created_at,
             last_used_at = excluded.last_used_at,
-            cleanup_note = excluded.cleanup_note",
+            cleanup_note = excluded.cleanup_note,
+            cleanup_attempts = excluded.cleanup_attempts,
+            next_cleanup_retry_at = excluded.next_cleanup_retry_at,
+            last_cleanup_error = excluded.last_cleanup_error",
         params![
             record.id,
             record.repo_slug,
@@ -1743,12 +1772,17 @@ fn upsert_worktree_tx(tx: &rusqlite::Transaction<'_>, record: &WorktreeRecord) -
             ts_ms(record.created_at),
             ts_ms(record.last_used_at),
             record.cleanup_note,
+            i64::from(record.cleanup_attempts),
+            record.next_cleanup_retry_at.map(ts_ms),
+            record.last_cleanup_error,
         ],
     )?;
     Ok(())
 }
 
 fn worktree_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorktreeRecord> {
+    let attempts_raw: i64 = r.get(10)?;
+    let next_retry_raw: Option<i64> = r.get(11)?;
     Ok(WorktreeRecord {
         id: r.get(0)?,
         repo_slug: r.get(1)?,
@@ -1760,6 +1794,9 @@ fn worktree_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorktreeRecord> 
         created_at: ms_ts(r.get(7)?),
         last_used_at: ms_ts(r.get(8)?),
         cleanup_note: r.get(9)?,
+        cleanup_attempts: u32::try_from(attempts_raw.max(0)).unwrap_or(u32::MAX),
+        next_cleanup_retry_at: next_retry_raw.map(ms_ts),
+        last_cleanup_error: r.get(12)?,
     })
 }
 
@@ -1769,6 +1806,7 @@ fn worktree_status_str(status: WorktreeStatus) -> &'static str {
         WorktreeStatus::Released => "released",
         WorktreeStatus::DirtySkipped => "dirty_skipped",
         WorktreeStatus::CleanupError => "cleanup_error",
+        WorktreeStatus::CleanupParked => "cleanup_parked",
         WorktreeStatus::Unknown => "unknown",
     }
 }
@@ -1779,6 +1817,7 @@ fn parse_worktree_status(raw: &str) -> WorktreeStatus {
         "released" => WorktreeStatus::Released,
         "dirty_skipped" => WorktreeStatus::DirtySkipped,
         "cleanup_error" => WorktreeStatus::CleanupError,
+        "cleanup_parked" => WorktreeStatus::CleanupParked,
         _ => WorktreeStatus::Unknown,
     }
 }
@@ -2005,6 +2044,9 @@ mod tests {
             created_at: at(5),
             last_used_at: at(5),
             cleanup_note: None,
+            cleanup_attempts: 0,
+            next_cleanup_retry_at: None,
+            last_cleanup_error: None,
         };
         crate::state::save_named(
             &home,
@@ -2527,5 +2569,68 @@ mod tests {
         let synced = db.get_local_run("legacy-run-1").unwrap().unwrap();
         assert_eq!(synced.pid, None);
         assert_eq!(synced.process_identity, None);
+    }
+
+    #[test]
+    fn migrates_v2_daemon_db_to_v3_and_persists_worktree_cleanup_retry_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("daemon.db");
+
+        // Build a legacy schema v2 database without the v3 cleanup retry columns.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            migrate_v1_to_v2(&conn).unwrap();
+            conn.execute_batch("PRAGMA user_version = 2;").unwrap();
+            conn.execute(
+                "INSERT INTO worktrees (
+                    id, repo_slug, repo_root, path, branch, base, status,
+                    created_at, last_used_at, cleanup_note
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    "org-repo/run-legacy",
+                    "org-repo",
+                    "/src/repo",
+                    "/tmp/wt/run-legacy",
+                    "review/agent-board-872",
+                    "origin/main",
+                    "cleanup_error",
+                    ts_ms(at(10)),
+                    ts_ms(at(20)),
+                    Some("legacy failure"),
+                ],
+            )
+            .unwrap();
+        }
+
+        // Opening through LocalDb migrates v2 -> v3 and defaults retry columns cleanly.
+        let db = LocalDb::open_path(&db_path).unwrap();
+        let (_, version) = db.pragmas().unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+
+        let store = SqliteWorktreeStore::new(db);
+        let legacy = store
+            .get("org-repo/run-legacy")
+            .unwrap()
+            .expect("legacy worktree row preserved");
+        assert_eq!(legacy.status, WorktreeStatus::CleanupError);
+        assert_eq!(legacy.cleanup_attempts, 0);
+        assert_eq!(legacy.next_cleanup_retry_at, None);
+        assert_eq!(legacy.last_cleanup_error, None);
+
+        // Round-trip transient backoff metadata and terminal CleanupParked status.
+        let mut retrying = legacy.clone();
+        retrying.cleanup_attempts = 2;
+        retrying.next_cleanup_retry_at = Some(at(120));
+        retrying.last_cleanup_error = Some("index.lock busy".to_owned());
+        store.upsert(retrying.clone()).unwrap();
+        assert_eq!(store.get(&retrying.id).unwrap(), Some(retrying.clone()));
+
+        let mut parked = retrying;
+        parked.status = WorktreeStatus::CleanupParked;
+        parked.cleanup_attempts = 5;
+        parked.next_cleanup_retry_at = None;
+        store.upsert(parked.clone()).unwrap();
+        assert_eq!(store.get(&parked.id).unwrap(), Some(parked));
     }
 }

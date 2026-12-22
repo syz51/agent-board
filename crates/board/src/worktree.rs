@@ -20,6 +20,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use board_proto::{TaskId, Timestamp};
+use chrono::TimeDelta;
 use serde::{Deserialize, Serialize};
 
 use crate::config::Home;
@@ -90,6 +91,23 @@ pub const WORKTREES_STATE_NAME: &str = "worktrees";
 /// Maximum number of dirty `git status --porcelain` lines recorded per Trail Rule entry.
 const DIRTY_ENTRIES_MAX: usize = 50;
 
+/// Maximum consecutive transient cleanup failures before a worktree record is parked as
+/// [`WorktreeStatus::CleanupParked`] and excluded from further automatic
+/// [`WorktreeManager::cleanup_ended`] retries.
+pub const CLEANUP_ERROR_MAX_ATTEMPTS: u32 = 5;
+
+/// Initial backoff after the first transient cleanup failure; doubles on each subsequent
+/// failure up to [`CLEANUP_ERROR_BACKOFF_MAX`] (30s -> 60s -> 120s -> 240s, then parked on
+/// attempt [`CLEANUP_ERROR_MAX_ATTEMPTS`]).
+pub const CLEANUP_ERROR_BACKOFF_FIRST: TimeDelta = TimeDelta::seconds(30);
+
+/// Maximum backoff between transient cleanup retries.
+pub const CLEANUP_ERROR_BACKOFF_MAX: TimeDelta = TimeDelta::minutes(10);
+
+fn is_zero(v: &u32) -> bool {
+    *v == 0
+}
+
 /// Handle to an isolated git worktree created and owned by [`WorktreeManager`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorktreeHandle {
@@ -116,8 +134,14 @@ pub enum WorktreeStatus {
     /// Worktree had uncommitted or untracked changes and was intentionally left untouched.
     DirtySkipped,
     /// A transient error (such as lock contention or timeout) prevented cleanup; eligible for
-    /// retry on later [`WorktreeManager::cleanup_ended`] passes.
+    /// bounded exponential-backoff retry on later [`WorktreeManager::cleanup_ended`] passes
+    /// until [`CLEANUP_ERROR_MAX_ATTEMPTS`] is reached.
     CleanupError,
+    /// A permanent cleanup error (such as a broken `.git` gitfile / missing gitdir) or a
+    /// transient error that exceeded [`CLEANUP_ERROR_MAX_ATTEMPTS`] parked this record;
+    /// left intact on disk and excluded from further automatic
+    /// [`WorktreeManager::cleanup_ended`] retries.
+    CleanupParked,
     #[serde(other)]
     Unknown,
 }
@@ -137,6 +161,17 @@ pub struct WorktreeRecord {
     pub last_used_at: Timestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cleanup_note: Option<String>,
+    /// Number of consecutive failed cleanup attempts for this worktree.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cleanup_attempts: u32,
+    /// Earliest timestamp at which [`WorktreeManager::cleanup_ended`] may retry a
+    /// [`WorktreeStatus::CleanupError`] record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cleanup_retry_at: Option<Timestamp>,
+    /// Last cleanup error message recorded in `worktree-events.jsonl`, used to deduplicate
+    /// identical repeated error trail records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_cleanup_error: Option<String>,
 }
 
 /// Result of [`WorktreeManager::prepare_review`]: a created worktree plus how its base ref
@@ -175,13 +210,26 @@ pub enum CleanupOutcome {
         dirty_entries: Vec<String>,
         trail_path: PathBuf,
     },
-    /// Checking or removing the worktree failed: left untouched on disk and recorded in
-    /// `trail_path` (Trail Rule).
+    /// Checking or removing the worktree failed transiently: left untouched on disk,
+    /// scheduled for bounded backoff retry, and recorded on first occurrence (or cause
+    /// change) in `trail_path` (Trail Rule).
     SkippedError {
         id: String,
         path: PathBuf,
         branch: String,
         error: String,
+        trail_path: PathBuf,
+    },
+    /// Checking or removing the worktree failed permanently (e.g. broken `.git` gitfile) or
+    /// exceeded [`CLEANUP_ERROR_MAX_ATTEMPTS`]: left untouched on disk, parked as
+    /// [`WorktreeStatus::CleanupParked`], and recorded in `trail_path` (Trail Rule).
+    ParkedError {
+        id: String,
+        path: PathBuf,
+        branch: String,
+        error: String,
+        permanent: bool,
+        attempts: u32,
         trail_path: PathBuf,
     },
 }
@@ -424,6 +472,9 @@ impl WorktreeManager {
             created_at: now,
             last_used_at: now,
             cleanup_note: None,
+            cleanup_attempts: 0,
+            next_cleanup_retry_at: None,
+            last_cleanup_error: None,
         };
         // Write-before-act: record intent before git creates files on disk.
         self.store.upsert(record)?;
@@ -595,6 +646,9 @@ impl WorktreeManager {
                         "dirty worktree left intact ({dirty_count} entries); see {}",
                         trail_path.display()
                     ));
+                    record.cleanup_attempts = 0;
+                    record.next_cleanup_retry_at = None;
+                    record.last_cleanup_error = None;
                     self.store.upsert(record.clone())?;
                     tracing::warn!(
                         "worktree {} ({}) has {dirty_count} uncommitted/untracked entries; \
@@ -614,11 +668,16 @@ impl WorktreeManager {
             }
             Ok(out) => {
                 let error = format!("git status failed: {}", out.stderr.trim());
-                return self.record_cleanup_error(record, error, now).map(Some);
+                let permanent = is_permanent_cleanup_error(&error, &record.path);
+                return self
+                    .record_cleanup_error(record, error, permanent, now)
+                    .map(Some);
             }
             Err(err) => {
                 let error = format!("git status failed: {err:#}");
-                return self.record_cleanup_error(record, error, now).map(Some);
+                return self
+                    .record_cleanup_error(record, error, false, now)
+                    .map(Some);
             }
         }
 
@@ -655,11 +714,14 @@ impl WorktreeManager {
             }
             Ok(out) => {
                 let error = format!("git worktree remove failed: {}", out.stderr.trim());
-                self.record_cleanup_error(record, error, now).map(Some)
+                let permanent = is_permanent_cleanup_error(&error, &record.path);
+                self.record_cleanup_error(record, error, permanent, now)
+                    .map(Some)
             }
             Err(err) => {
                 let error = format!("git worktree remove failed: {err:#}");
-                self.record_cleanup_error(record, error, now).map(Some)
+                self.record_cleanup_error(record, error, false, now)
+                    .map(Some)
             }
         }
     }
@@ -733,32 +795,138 @@ impl WorktreeManager {
         &self,
         mut record: WorktreeRecord,
         error: String,
+        permanent: bool,
         now: Timestamp,
     ) -> Result<CleanupOutcome> {
-        let trail_path = state::append_worktree_event(
-            &self.home,
-            &serde_json::json!({
-                "at": now,
-                "action": "cleanup_skipped_error",
-                "id": record.id,
-                "repo_slug": record.repo_slug,
-                "repo_root": record.repo_root,
-                "path": record.path,
-                "branch": record.branch,
-                "base": record.base,
-                "error": error,
-            }),
-        )?;
+        let attempts = record.cleanup_attempts.saturating_add(1);
+        let should_park = permanent || attempts >= CLEANUP_ERROR_MAX_ATTEMPTS;
+        let same_error = record.last_cleanup_error.as_deref() == Some(error.as_str());
+
+        if should_park {
+            let reason = if permanent {
+                "permanent worktree cleanup error; parked without further automatic retries"
+                    .to_owned()
+            } else {
+                format!(
+                    "transient worktree cleanup error exceeded {CLEANUP_ERROR_MAX_ATTEMPTS} \
+                     attempts; parked without further automatic retries"
+                )
+            };
+            let already_parked_same_error =
+                record.status == WorktreeStatus::CleanupParked && same_error;
+            let trail_path = if already_parked_same_error {
+                tracing::debug!(
+                    "worktree {} ({}) cleanup remains parked with unchanged error ({error}); \
+                     skipping duplicate trail record",
+                    record.id,
+                    record.path.display(),
+                );
+                self.home.state_dir().join("worktree-events.jsonl")
+            } else {
+                let trail_path = state::append_worktree_event(
+                    &self.home,
+                    &serde_json::json!({
+                        "at": now,
+                        "action": "cleanup_parked_error",
+                        "id": record.id,
+                        "repo_slug": record.repo_slug,
+                        "repo_root": record.repo_root,
+                        "path": record.path,
+                        "branch": record.branch,
+                        "base": record.base,
+                        "error": error,
+                        "attempts": attempts,
+                        "max_attempts": CLEANUP_ERROR_MAX_ATTEMPTS,
+                        "permanent": permanent,
+                        "reason": reason,
+                    }),
+                )?;
+                tracing::warn!(
+                    "worktree {} ({}) cleanup parked ({reason}: {error}); left intact on disk \
+                     (trail: {})",
+                    record.id,
+                    record.path.display(),
+                    trail_path.display()
+                );
+                trail_path
+            };
+            record.status = WorktreeStatus::CleanupParked;
+            record.last_used_at = now;
+            record.cleanup_attempts = attempts;
+            record.next_cleanup_retry_at = None;
+            record.last_cleanup_error = Some(error.clone());
+            record.cleanup_note = Some(format!(
+                "cleanup parked ({}): {error}; see {}",
+                if permanent {
+                    "permanent error"
+                } else {
+                    "max retries reached"
+                },
+                trail_path.display()
+            ));
+            self.store.upsert(record.clone())?;
+            return Ok(CleanupOutcome::ParkedError {
+                id: record.id,
+                path: record.path,
+                branch: record.branch,
+                error,
+                permanent,
+                attempts,
+                trail_path,
+            });
+        }
+
+        let delay = cleanup_retry_delay(attempts);
+        let next_retry_at = now + delay;
+        let duplicate_error = record.status == WorktreeStatus::CleanupError && same_error;
+        let trail_path = if duplicate_error {
+            tracing::debug!(
+                "worktree {} ({}) cleanup retry {attempts}/{CLEANUP_ERROR_MAX_ATTEMPTS} failed \
+                 with unchanged error ({error}); next retry at {next_retry_at}",
+                record.id,
+                record.path.display(),
+            );
+            self.home.state_dir().join("worktree-events.jsonl")
+        } else {
+            let trail_path = state::append_worktree_event(
+                &self.home,
+                &serde_json::json!({
+                    "at": now,
+                    "action": "cleanup_skipped_error",
+                    "id": record.id,
+                    "repo_slug": record.repo_slug,
+                    "repo_root": record.repo_root,
+                    "path": record.path,
+                    "branch": record.branch,
+                    "base": record.base,
+                    "error": error,
+                    "attempt": attempts,
+                    "max_attempts": CLEANUP_ERROR_MAX_ATTEMPTS,
+                    "next_retry_at": next_retry_at,
+                    "permanent": false,
+                }),
+            )?;
+            tracing::warn!(
+                "worktree {} ({}) could not be removed (attempt \
+                 {attempts}/{CLEANUP_ERROR_MAX_ATTEMPTS}, next retry at {next_retry_at}: \
+                 {error}); left intact on disk (trail: {})",
+                record.id,
+                record.path.display(),
+                trail_path.display()
+            );
+            trail_path
+        };
         record.status = WorktreeStatus::CleanupError;
         record.last_used_at = now;
-        record.cleanup_note = Some(format!("{error}; see {}", trail_path.display()));
-        self.store.upsert(record.clone())?;
-        tracing::warn!(
-            "worktree {} ({}) could not be removed ({error}); left intact on disk (trail: {})",
-            record.id,
-            record.path.display(),
+        record.cleanup_attempts = attempts;
+        record.next_cleanup_retry_at = Some(next_retry_at);
+        record.last_cleanup_error = Some(error.clone());
+        record.cleanup_note = Some(format!(
+            "{error} (attempt {attempts}/{CLEANUP_ERROR_MAX_ATTEMPTS}, next retry at \
+             {next_retry_at}); see {}",
             trail_path.display()
-        );
+        ));
+        self.store.upsert(record.clone())?;
         Ok(CleanupOutcome::SkippedError {
             id: record.id,
             path: record.path,
@@ -769,8 +937,10 @@ impl WorktreeManager {
     }
 
     /// Cleans up all tracked worktrees whose `id` is not in `active_ids` and that have not
-    /// been marked [`WorktreeStatus::DirtySkipped`] (transient [`WorktreeStatus::CleanupError`]
-    /// records are retried automatically).
+    /// been parked in [`WorktreeStatus::DirtySkipped`] or [`WorktreeStatus::CleanupParked`].
+    /// Transient [`WorktreeStatus::CleanupError`] records are retried automatically once
+    /// their exponential backoff (`next_cleanup_retry_at`) has elapsed, up to
+    /// [`CLEANUP_ERROR_MAX_ATTEMPTS`] attempts before parking.
     pub async fn cleanup_ended(
         &self,
         active_ids: &BTreeSet<String>,
@@ -778,7 +948,19 @@ impl WorktreeManager {
     ) -> Result<Vec<CleanupOutcome>> {
         let mut outcomes = Vec::new();
         for record in self.store.list()? {
-            if active_ids.contains(&record.id) || record.status == WorktreeStatus::DirtySkipped {
+            if active_ids.contains(&record.id)
+                || matches!(
+                    record.status,
+                    WorktreeStatus::DirtySkipped | WorktreeStatus::CleanupParked
+                )
+            {
+                continue;
+            }
+            if record.status == WorktreeStatus::CleanupError
+                && record
+                    .next_cleanup_retry_at
+                    .is_some_and(|retry_at| now < retry_at)
+            {
                 continue;
             }
             if let Some(outcome) = self.cleanup(&record.id, now).await? {
@@ -787,6 +969,66 @@ impl WorktreeManager {
         }
         Ok(outcomes)
     }
+}
+
+/// Computes exponential backoff for transient cleanup attempt `attempts` (1-indexed),
+/// starting at [`CLEANUP_ERROR_BACKOFF_FIRST`] and capped at [`CLEANUP_ERROR_BACKOFF_MAX`].
+fn cleanup_retry_delay(attempts: u32) -> TimeDelta {
+    let shift = attempts.saturating_sub(1).min(16);
+    let secs = CLEANUP_ERROR_BACKOFF_FIRST
+        .num_seconds()
+        .saturating_mul(1i64 << shift)
+        .min(CLEANUP_ERROR_BACKOFF_MAX.num_seconds());
+    TimeDelta::seconds(secs)
+}
+
+/// Classifies a non-zero `git` cleanup failure as permanent (a structural/metadata defect
+/// such as a broken `.git` gitfile, missing gitdir, or unregistered worktree directory that
+/// retrying `git status` / `git worktree remove` cannot heal on its own).
+fn is_permanent_cleanup_error(error: &str, worktree_path: &Path) -> bool {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("gitfile does not point to a valid repository")
+        || lower.contains("invalid gitfile format")
+        || lower.contains("not a git repository")
+        || lower.contains("is not a working tree")
+        || lower.contains("is not a valid git worktree")
+        || lower.contains("does not point to a valid repository")
+    {
+        return true;
+    }
+    has_broken_gitfile(worktree_path)
+}
+
+/// Returns `true` when `<worktree_path>/.git` is a regular gitfile that is malformed or
+/// points to a `gitdir:` target that does not exist (`NotFound` only, so permission errors
+/// such as macOS TCC denials are never misclassified as permanent).
+fn has_broken_gitfile(worktree_path: &Path) -> bool {
+    let dot_git = worktree_path.join(".git");
+    let Ok(meta) = std::fs::symlink_metadata(&dot_git) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let Ok(raw) = std::fs::read_to_string(&dot_git) else {
+        return false;
+    };
+    let Some(target) = raw.trim().strip_prefix("gitdir:").map(str::trim) else {
+        return true;
+    };
+    if target.is_empty() {
+        return true;
+    }
+    let target_path = Path::new(target);
+    let resolved = if target_path.is_absolute() {
+        target_path.to_path_buf()
+    } else {
+        worktree_path.join(target_path)
+    };
+    matches!(
+        std::fs::symlink_metadata(&resolved),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound
+    )
 }
 
 /// Whether `branch` is a daemon-created ephemeral review branch (`review/<task>...`) that
@@ -2733,6 +2975,9 @@ mod tests {
             created_at: at(),
             last_used_at: at(),
             cleanup_note: None,
+            cleanup_attempts: 0,
+            next_cleanup_retry_at: None,
+            last_cleanup_error: None,
         };
         manager.store().upsert(bad_record.clone()).unwrap();
         let bad_outcome = manager
@@ -2864,5 +3109,434 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(normalized, "review/agent-board-818-20261127-120130");
+    }
+
+    #[test]
+    fn permanent_cleanup_error_classification_detects_broken_gitfiles_and_ignores_transient() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Missing gitdir target (absolute path).
+        let broken_abs = dir.path().join("broken-abs");
+        std::fs::create_dir(&broken_abs).unwrap();
+        std::fs::write(
+            broken_abs.join(".git"),
+            format!(
+                "gitdir: {}\n",
+                dir.path().join("nonexistent-gitdir").display()
+            ),
+        )
+        .unwrap();
+        assert!(has_broken_gitfile(&broken_abs));
+        assert!(is_permanent_cleanup_error("generic failure", &broken_abs));
+
+        // Missing gitdir target (relative path).
+        let broken_rel = dir.path().join("broken-rel");
+        std::fs::create_dir(&broken_rel).unwrap();
+        std::fs::write(broken_rel.join(".git"), "gitdir: ../does-not-exist\n").unwrap();
+        assert!(has_broken_gitfile(&broken_rel));
+
+        // Malformed .git gitfile (no `gitdir:` prefix).
+        let malformed = dir.path().join("malformed");
+        std::fs::create_dir(&malformed).unwrap();
+        std::fs::write(malformed.join(".git"), "garbage\n").unwrap();
+        assert!(has_broken_gitfile(&malformed));
+
+        // Valid gitfile pointing to an existing directory.
+        let target = dir.path().join("existing-gitdir");
+        std::fs::create_dir(&target).unwrap();
+        let healthy = dir.path().join("healthy");
+        std::fs::create_dir(&healthy).unwrap();
+        std::fs::write(
+            healthy.join(".git"),
+            format!("gitdir: {}\n", target.display()),
+        )
+        .unwrap();
+        assert!(!has_broken_gitfile(&healthy));
+
+        // Permanent git stderr patterns are classified regardless of filesystem state.
+        for msg in [
+            "git status failed: fatal: gitfile does not point to a valid repository: /tmp/x",
+            "git status failed: fatal: invalid gitfile format: /tmp/x/.git",
+            "git status failed: fatal: not a git repository: (null)",
+            "git status failed: fatal: not a git repository (or any of the parent directories): .git",
+            "git worktree remove failed: fatal: '/tmp/wt' is not a working tree",
+            "git worktree remove failed: fatal: '/tmp/wt' is not a valid git worktree",
+        ] {
+            assert!(
+                is_permanent_cleanup_error(msg, &healthy),
+                "expected permanent classification for: {msg}"
+            );
+        }
+
+        // Transient errors must NOT be classified as permanent.
+        for msg in [
+            "git status failed: fatal: Unable to create '/tmp/repo/.git/index.lock': File exists.",
+            "git worktree remove failed: fatal: cannot change to '/tmp/missing': No such file or directory",
+            "git status failed: git status timed out in /tmp/wt",
+            "git status failed: fatal: cannot change to '/Users/u/Documents/x': Operation not permitted",
+        ] {
+            assert!(
+                !is_permanent_cleanup_error(msg, &healthy),
+                "expected transient classification for: {msg}"
+            );
+        }
+
+        // Regular `.git` directory is never flagged as a broken gitfile.
+        let standalone = dir.path().join("standalone");
+        std::fs::create_dir_all(standalone.join(".git")).unwrap();
+        assert!(!has_broken_gitfile(&standalone));
+
+        // Exponential backoff schedule: 30s -> 60s -> 120s -> 240s -> 480s -> capped at 600s.
+        assert_eq!(cleanup_retry_delay(1), TimeDelta::seconds(30));
+        assert_eq!(cleanup_retry_delay(2), TimeDelta::seconds(60));
+        assert_eq!(cleanup_retry_delay(3), TimeDelta::seconds(120));
+        assert_eq!(cleanup_retry_delay(4), TimeDelta::seconds(240));
+        assert_eq!(cleanup_retry_delay(5), TimeDelta::seconds(480));
+        assert_eq!(cleanup_retry_delay(6), CLEANUP_ERROR_BACKOFF_MAX);
+        assert_eq!(cleanup_retry_delay(50), CLEANUP_ERROR_BACKOFF_MAX);
+    }
+
+    #[tokio::test]
+    async fn broken_gitfile_worktree_parks_immediately_with_single_trail_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let repo = clone(dir.path(), "main");
+        let manager = WorktreeManager::for_home(home.clone());
+        let task: TaskId = "agent-board-872".parse().unwrap();
+        let t0 = at();
+
+        let prepared = manager
+            .prepare_review(
+                &repo,
+                Some("github.com/syz51/agent-board"),
+                &task,
+                "run-broken-gitfile",
+                ReviewTarget::None,
+                t0,
+            )
+            .await
+            .unwrap()
+            .expect("review worktree created");
+
+        // Delete the worktree's `.git/worktrees/<name>` gitdir so `<wt>/.git` becomes a broken
+        // gitfile pointing to a missing gitdir (reproducing the live sunmacbook-air incident).
+        let gitfile = std::fs::read_to_string(prepared.handle.path.join(".git")).unwrap();
+        let gitdir = PathBuf::from(
+            gitfile
+                .trim()
+                .strip_prefix("gitdir:")
+                .expect("worktree .git is a gitfile")
+                .trim(),
+        );
+        assert!(gitdir.exists());
+        std::fs::remove_dir_all(&gitdir).unwrap();
+        assert!(!gitdir.exists());
+
+        // First `cleanup_ended` tick classifies the error as permanent and parks it immediately.
+        let outcomes = manager.cleanup_ended(&BTreeSet::new(), t0).await.unwrap();
+        assert_eq!(outcomes.len(), 1);
+        match &outcomes[0] {
+            CleanupOutcome::ParkedError {
+                id,
+                permanent,
+                attempts,
+                trail_path,
+                ..
+            } => {
+                assert_eq!(id, &prepared.handle.id);
+                assert!(*permanent);
+                assert_eq!(*attempts, 1);
+                assert!(trail_path.exists());
+            }
+            other => panic!("expected ParkedError, got {other:?}"),
+        }
+
+        // Worktree directory stays intact on disk (never silently deleted when status is unknown).
+        assert!(prepared.handle.path.exists());
+
+        // Persisted record is parked with no scheduled retry.
+        let rec = manager.store().get(&prepared.handle.id).unwrap().unwrap();
+        assert_eq!(rec.status, WorktreeStatus::CleanupParked);
+        assert_eq!(rec.cleanup_attempts, 1);
+        assert_eq!(rec.next_cleanup_retry_at, None);
+        assert!(rec.last_cleanup_error.is_some());
+
+        // Exactly 1 Trail Rule entry recorded in `worktree-events.jsonl`.
+        let trail_path = home.state_dir().join("worktree-events.jsonl");
+        let lines: Vec<String> = std::fs::read_to_string(&trail_path)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(lines.len(), 1, "expected 1 trail line, got: {lines:?}");
+        assert!(
+            lines[0].contains("\"action\":\"cleanup_parked_error\"")
+                && lines[0].contains("\"permanent\":true")
+                && lines[0].contains("\"attempts\":1"),
+            "{}",
+            lines[0]
+        );
+
+        // Subsequent `cleanup_ended` ticks never retry and never spam `worktree-events.jsonl`.
+        for offset_secs in [10, 60, 600, 3600, 86_400] {
+            let later = t0 + TimeDelta::seconds(offset_secs);
+            let again = manager
+                .cleanup_ended(&BTreeSet::new(), later)
+                .await
+                .unwrap();
+            assert!(
+                again.is_empty(),
+                "parked worktree must not retry at +{offset_secs}s: {again:?}"
+            );
+        }
+        let lines_after: Vec<String> = std::fs::read_to_string(&trail_path)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(lines_after.len(), 1, "no duplicate trail entries allowed");
+
+        // Even a direct `cleanup()` call on the already-parked record deduplicates the trail entry.
+        let direct = manager
+            .cleanup(&prepared.handle.id, t0 + TimeDelta::seconds(90_000))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            direct,
+            CleanupOutcome::ParkedError {
+                permanent: true,
+                attempts: 2,
+                ..
+            }
+        ));
+        let lines_after_direct: Vec<String> = std::fs::read_to_string(&trail_path)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            lines_after_direct.len(),
+            1,
+            "direct cleanup on unchanged parked error must deduplicate trail entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn transient_cleanup_error_uses_backoff_deduplicates_trail_and_parks_after_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let repo = clone(dir.path(), "main");
+        let manager = WorktreeManager::for_home(home.clone());
+        let task: TaskId = "agent-board-938".parse().unwrap();
+        let t0 = at();
+
+        let h = manager
+            .prepare_worker(
+                &repo,
+                Some("github.com/syz51/agent-board"),
+                &task,
+                "run-transient",
+                t0,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Point `repo_root` at a missing directory so `git status` succeeds (clean worktree)
+        // while `git worktree remove` fails with a non-permanent `cannot change to` error.
+        let missing_a = dir.path().join("temporarily-missing-a");
+        let mut rec = manager.store().get(&h.id).unwrap().unwrap();
+        rec.repo_root = missing_a.clone();
+        manager.store().upsert(rec).unwrap();
+
+        let trail_path = home.state_dir().join("worktree-events.jsonl");
+        let read_lines = || -> Vec<String> {
+            std::fs::read_to_string(&trail_path)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        };
+
+        // Attempt 1 at t0: records first `cleanup_skipped_error` and schedules +30s backoff.
+        let out1 = manager.cleanup_ended(&BTreeSet::new(), t0).await.unwrap();
+        assert_eq!(out1.len(), 1);
+        assert!(matches!(out1[0], CleanupOutcome::SkippedError { .. }));
+        let rec1 = manager.store().get(&h.id).unwrap().unwrap();
+        assert_eq!(rec1.status, WorktreeStatus::CleanupError);
+        assert_eq!(rec1.cleanup_attempts, 1);
+        assert_eq!(
+            rec1.next_cleanup_retry_at,
+            Some(t0 + TimeDelta::seconds(30))
+        );
+        let lines = read_lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("\"action\":\"cleanup_skipped_error\""));
+
+        // Ticks before backoff elapses do not retry or append trail records.
+        for delta in [1, 10, 29] {
+            let skipped = manager
+                .cleanup_ended(&BTreeSet::new(), t0 + TimeDelta::seconds(delta))
+                .await
+                .unwrap();
+            assert!(
+                skipped.is_empty(),
+                "must respect backoff at +{delta}s: {skipped:?}"
+            );
+        }
+        assert_eq!(
+            manager
+                .store()
+                .get(&h.id)
+                .unwrap()
+                .unwrap()
+                .cleanup_attempts,
+            1
+        );
+        assert_eq!(read_lines().len(), 1);
+
+        // Attempt 2 at t1 = t0 + 30s with the SAME error: backs off +60s and deduplicates trail.
+        let t1 = t0 + TimeDelta::seconds(30);
+        let out2 = manager.cleanup_ended(&BTreeSet::new(), t1).await.unwrap();
+        assert_eq!(out2.len(), 1);
+        assert!(matches!(out2[0], CleanupOutcome::SkippedError { .. }));
+        let rec2 = manager.store().get(&h.id).unwrap().unwrap();
+        assert_eq!(rec2.status, WorktreeStatus::CleanupError);
+        assert_eq!(rec2.cleanup_attempts, 2);
+        assert_eq!(
+            rec2.next_cleanup_retry_at,
+            Some(t1 + TimeDelta::seconds(60))
+        );
+        assert_eq!(
+            read_lines().len(),
+            1,
+            "identical repeated error must not duplicate cleanup_skipped_error"
+        );
+
+        // Attempt 3 at t2 = t1 + 60s with a DIFFERENT error cause: records new cause once.
+        let missing_b = dir.path().join("temporarily-missing-b");
+        let mut rec_change = manager.store().get(&h.id).unwrap().unwrap();
+        rec_change.repo_root = missing_b;
+        manager.store().upsert(rec_change).unwrap();
+
+        let t2 = t1 + TimeDelta::seconds(60);
+        let out3 = manager.cleanup_ended(&BTreeSet::new(), t2).await.unwrap();
+        assert_eq!(out3.len(), 1);
+        assert!(matches!(out3[0], CleanupOutcome::SkippedError { .. }));
+        let rec3 = manager.store().get(&h.id).unwrap().unwrap();
+        assert_eq!(rec3.cleanup_attempts, 3);
+        assert_eq!(
+            rec3.next_cleanup_retry_at,
+            Some(t2 + TimeDelta::seconds(120))
+        );
+        assert_eq!(
+            read_lines().len(),
+            2,
+            "changed error cause must write a new Trail Rule entry"
+        );
+
+        // Attempt 4 at t3 = t2 + 120s with same error as attempt 3: deduplicated, backs off +240s.
+        let t3 = t2 + TimeDelta::seconds(120);
+        let out4 = manager.cleanup_ended(&BTreeSet::new(), t3).await.unwrap();
+        assert_eq!(out4.len(), 1);
+        assert!(matches!(out4[0], CleanupOutcome::SkippedError { .. }));
+        let rec4 = manager.store().get(&h.id).unwrap().unwrap();
+        assert_eq!(rec4.cleanup_attempts, 4);
+        assert_eq!(
+            rec4.next_cleanup_retry_at,
+            Some(t3 + TimeDelta::seconds(240))
+        );
+        assert_eq!(read_lines().len(), 2);
+
+        // Attempt 5 at t4 = t3 + 240s hits CLEANUP_ERROR_MAX_ATTEMPTS: parks and records terminal event.
+        let t4 = t3 + TimeDelta::seconds(240);
+        let out5 = manager.cleanup_ended(&BTreeSet::new(), t4).await.unwrap();
+        assert_eq!(out5.len(), 1);
+        assert!(matches!(
+            out5[0],
+            CleanupOutcome::ParkedError {
+                permanent: false,
+                attempts: CLEANUP_ERROR_MAX_ATTEMPTS,
+                ..
+            }
+        ));
+        let rec5 = manager.store().get(&h.id).unwrap().unwrap();
+        assert_eq!(rec5.status, WorktreeStatus::CleanupParked);
+        assert_eq!(rec5.cleanup_attempts, CLEANUP_ERROR_MAX_ATTEMPTS);
+        assert_eq!(rec5.next_cleanup_retry_at, None);
+
+        let final_lines = read_lines();
+        assert_eq!(final_lines.len(), 3, "{final_lines:?}");
+        assert!(
+            final_lines[2].contains("\"action\":\"cleanup_parked_error\"")
+                && final_lines[2].contains("\"permanent\":false")
+                && final_lines[2].contains("\"attempts\":5"),
+            "{}",
+            final_lines[2]
+        );
+
+        // Subsequent ticks never retry or grow `worktree-events.jsonl`.
+        for extra_secs in [30, 600, 86_400] {
+            let none = manager
+                .cleanup_ended(&BTreeSet::new(), t4 + TimeDelta::seconds(extra_secs))
+                .await
+                .unwrap();
+            assert!(none.is_empty());
+        }
+        assert_eq!(read_lines().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn transient_cleanup_error_recovers_once_backoff_elapses() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let repo = clone(dir.path(), "main");
+        let manager = WorktreeManager::for_home(home);
+        let task: TaskId = "agent-board-939".parse().unwrap();
+        let t0 = at();
+
+        let h = manager
+            .prepare_worker(
+                &repo,
+                Some("github.com/syz51/agent-board"),
+                &task,
+                "run-recover",
+                t0,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Trigger one transient failure.
+        let mut rec = manager.store().get(&h.id).unwrap().unwrap();
+        rec.repo_root = dir.path().join("temporarily-missing");
+        manager.store().upsert(rec).unwrap();
+        let first = manager.cleanup_ended(&BTreeSet::new(), t0).await.unwrap();
+        assert!(matches!(first[0], CleanupOutcome::SkippedError { .. }));
+
+        // Heal the transient failure before the backoff expires.
+        let mut healed = manager.store().get(&h.id).unwrap().unwrap();
+        healed.repo_root = repo;
+        manager.store().upsert(healed).unwrap();
+
+        // Still inside backoff window -> skipped.
+        assert!(
+            manager
+                .cleanup_ended(&BTreeSet::new(), t0 + TimeDelta::seconds(15))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Once backoff elapses -> retries and removes the worktree cleanly.
+        let recovered = manager
+            .cleanup_ended(&BTreeSet::new(), t0 + TimeDelta::seconds(30))
+            .await
+            .unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert!(matches!(recovered[0], CleanupOutcome::Removed { .. }));
+        assert!(!h.path.exists());
+        assert_eq!(manager.store().get(&h.id).unwrap(), None);
     }
 }
