@@ -63,6 +63,10 @@ else
     echo "$host raw" >> "$STATE/log"
 fi
 # Real OpenSSH joins remote arguments with spaces and runs them through the remote shell.
+if [ -z "${CARGO_HOME:-}" ] && [ -z "${CARGO_INSTALL_ROOT:-}" ]; then
+    CARGO_HOME="$STATE/cargo-home-$host"
+    export CARGO_HOME
+fi
 STUB_HOST=$host exec sh -c "$*"
 "#,
     ),
@@ -181,9 +185,27 @@ case "$*" in
     printf 'board v0.1.0 (https://github.com/syz51/agent-board?rev=%s#%.8s):\n    board\n' "$sha" "$sha"
     ;;
 install*)
-    while [ "$1" != "--rev" ]; do shift; done
-    echo "$2" > "$f"
-    echo "${STUB_HOST:-local} install $2 commit=$BOARD_COMMIT" >> "$STATE/log"
+    root=""
+    rev=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+        --root) root=$2; shift 2 ;;
+        --rev) rev=$2; shift 2 ;;
+        *) shift ;;
+        esac
+    done
+    if [ -n "$root" ]; then
+        mkdir -p "$root/bin"
+        printf '#!/bin/sh\n# sig=adhoc\necho "board 0.1.0 (%s)"\n' "$BOARD_COMMIT" > "$root/bin/board"
+        chmod 0755 "$root/bin/board"
+        live="${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin/board"
+        if [ -f "$live" ]; then
+            live_ver=$("$live" --version 2>/dev/null || echo missing)
+            echo "${STUB_HOST:-local} live-during-install $live_ver" >> "$STATE/log"
+        fi
+    fi
+    echo "$rev" > "$f"
+    echo "${STUB_HOST:-local} install $rev commit=$BOARD_COMMIT" >> "$STATE/log"
     ;;
 *) echo "unexpected cargo $*" >&2; exit 9 ;;
 esac
@@ -191,7 +213,33 @@ esac
     ),
     (
         "launchctl",
-        "#!/bin/sh\n[ -z \"${STUB_FAIL_RESTART:-}\" ] || exit 1\necho \"${STUB_HOST:-local} restart\" >> \"$STATE/log\"\n",
+        r#"#!/bin/sh
+host="${STUB_HOST:-local}"
+loaded="$STATE/launchd-loaded-$host"
+plist_file="$STATE/launchd-plist-$host"
+case "$1" in
+print)
+    [ -f "$loaded" ] || exit 113
+    if [ -s "$plist_file" ]; then
+        printf '\tpath = %s\n' "$(cat "$plist_file")"
+    fi
+    ;;
+bootout)
+    rm -f "$loaded"
+    echo "$host bootout $2" >> "$STATE/log"
+    ;;
+bootstrap)
+    [ -z "${STUB_FAIL_RESTART:-}" ] || exit 1
+    : > "$loaded"
+    echo "$host bootstrap $2 $3" >> "$STATE/log"
+    ;;
+kickstart)
+    [ -z "${STUB_FAIL_RESTART:-}" ] || exit 1
+    echo "$host restart" >> "$STATE/log"
+    ;;
+*) echo "unexpected launchctl $*" >&2; exit 9 ;;
+esac
+"#,
     ),
     (
         "systemctl",
@@ -235,15 +283,30 @@ esac
 "#,
     ),
     // Logs `<host> sign <identity> <identifier> <path>`; `-d` shows the requirement of a
-    // signed binary.
+    // signed binary and `--verify` checks whether the staged/installed file carries a leaf sig.
     (
         "codesign",
         r#"#!/bin/sh
 case "$1" in
--d) echo 'designated => identifier "dev.agent-board.board" and certificate leaf = H"00"' ;;
+-d)
+    target=$3
+    if grep -q '^# sig=leaf$' "$target" 2>/dev/null; then
+        echo 'designated => identifier "dev.agent-board.board" and certificate leaf = H"00"'
+    else
+        echo 'designated => cdhash H"deadbeef"'
+    fi
+    ;;
+--verify)
+    [ -z "${STUB_FAIL_VERIFY:-}" ] || { echo "codesign: invalid signature" >&2; exit 1; }
+    for last; do :; done
+    grep -q '^# sig=leaf$' "$last" 2>/dev/null
+    ;;
 *)
     [ -z "${STUB_FAIL_SIGN:-}" ] || { echo "codesign: no identity found" >&2; exit 1; }
-    echo "${STUB_HOST:-local} sign $5 $7 $8" >> "$STATE/log"
+    target=$8
+    [ -f "$target" ] || { echo "codesign: $target: No such file or directory" >&2; exit 1; }
+    printf '\n# sig=leaf\n' >> "$target"
+    echo "${STUB_HOST:-local} sign $5 $7 $target" >> "$STATE/log"
     ;;
 esac
 "#,
@@ -411,6 +474,7 @@ impl Env {
             "STUB_UNREACHABLE",
             "STUB_OS",
             "STUB_FAIL_SIGN",
+            "STUB_FAIL_VERIFY",
             "STUB_FAIL_UNLOCK",
             "STUB_FAIL_FIND",
             "CARGO_HOME",
@@ -960,40 +1024,88 @@ fn a_device_whose_daemon_did_not_restart_is_restarted_on_the_rerun() {
 
 #[test]
 fn on_macos_each_device_signs_board_with_one_lasting_identity_before_the_restart() {
+    use std::os::unix::fs::MetadataExt as _;
+
     let env = Env::new();
+    let old = &env.main[0];
     let new = &env.main[1];
+    let bin = env.root.join("home/.cargo/bin/board");
+    let bin_dir = bin.parent().unwrap();
+    fs::create_dir_all(bin_dir).unwrap();
+    common::script::write_script(
+        &bin,
+        &format!(
+            "#!/bin/sh\n# sig=leaf\necho \"board 0.1.0 ({})\"\n",
+            &old[..12]
+        ),
+    );
+    let old_ino = fs::metadata(&bin).unwrap().ino();
+
     let stdout = succeeds(env.run(&["--yes", new], &[("STUB_OS", "Darwin")]));
 
     let log = env.read("log");
     let device: Vec<&str> = log
         .lines()
-        .skip_while(|l| !l.starts_with("local install"))
+        .skip_while(|l| !l.starts_with("local live-during-install"))
         .take_while(|l| !l.contains("server-unlock"))
         .collect();
-    // CARGO_HOME is unset, so board is in ~/.cargo/bin.
-    let sign = format!(
-        "sign 0123ABCD dev.agent-board.board {}",
-        env.root.join("home/.cargo/bin/board").display()
+    // Live $bin kept the previous signed revision during `cargo install` (no ad-hoc race window).
+    assert!(
+        device
+            .contains(&format!("local live-during-install board 0.1.0 ({})", &old[..12]).as_str()),
+        "live $bin must remain at old revision during staged cargo install:\n{device:#?}"
     );
-    assert_eq!(
-        device,
-        [
-            format!("local install {new} commit={}", &new[..12]),
-            "local delete-keychain".into(),
-            // Made beside its place and moved there, then unlocked at its place.
-            "local partition-list making.keychain-db".into(),
-            "local unlock signing.keychain-db".into(),
-            format!("local {sign}"),
-            "local lock".into(),
-            "local restart".into(),
-            "laptop device-upgrade".into(),
-            format!("laptop install {new} commit={}", &new[..12]),
-            "laptop unlock signing.keychain-db".into(),
-            format!("laptop {sign}"),
-            "laptop lock".into(),
-            "laptop restart".into(),
-        ]
+    // Codesign ran on a fresh sibling temp path in ~/.cargo/bin/, never in place on live $bin.
+    let expected_prefix = format!(
+        "local sign 0123ABCD dev.agent-board.board {}/.board.new.",
+        bin_dir.display()
     );
+    let local_signs: Vec<&&str> = device
+        .iter()
+        .filter(|l| l.starts_with("local sign "))
+        .collect();
+    assert_eq!(local_signs.len(), 1, "{device:#?}");
+    assert!(
+        local_signs[0].starts_with(&expected_prefix),
+        "expected staged sibling temp path, got: {}",
+        local_signs[0]
+    );
+    assert!(
+        !log.lines()
+            .any(|l| l.ends_with(&format!(" {}", bin.display()))),
+        "codesign must never run in place on live $bin:\n{log}"
+    );
+    // Ordering on local: install -> make keychain -> unlock -> sign temp -> lock -> restart.
+    let idx = |needle: &str| {
+        device
+            .iter()
+            .position(|l| l.contains(needle))
+            .unwrap_or_else(|| panic!("missing `{needle}` in:\n{device:#?}"))
+    };
+    assert!(idx("local install") < idx("local delete-keychain"));
+    assert!(idx("local delete-keychain") < idx("local partition-list making.keychain-db"));
+    assert!(
+        idx("local partition-list making.keychain-db") < idx("local unlock signing.keychain-db")
+    );
+    assert!(idx("local unlock signing.keychain-db") < idx("local sign 0123ABCD"));
+    assert!(idx("local sign 0123ABCD") < idx("local lock"));
+    assert!(idx("local lock") < idx("local restart"));
+
+    // Live $bin was atomically replaced with a new inode carrying the new revision + leaf sig.
+    let new_ino = fs::metadata(&bin).unwrap().ino();
+    assert_ne!(old_ino, new_ino, "atomic mv -f must produce a fresh inode");
+    let contents = fs::read_to_string(&bin).unwrap();
+    assert!(contents.contains(&new[..12]), "{contents}");
+    assert!(contents.contains("# sig=leaf"), "{contents}");
+
+    // No stray temp files remain in ~/.cargo/bin/.
+    let leftover: Vec<String> = fs::read_dir(bin_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.starts_with(".board.new."))
+        .collect();
+    assert!(leftover.is_empty(), "leftover temp files: {leftover:?}");
+
     // The first device made the identity; its message stays out of the revision summary.
     let dir = env
         .root
@@ -1009,13 +1121,117 @@ fn on_macos_each_device_signs_board_with_one_lasting_identity_before_the_restart
         "{stdout}"
     );
 
-    // A device already at the revision signs again, with the same identity.
+    // A rerun when $bin is already at `new` and validly leaf-signed skips redundant
+    // re-signing so its inode and cdhash remain unchanged.
     env.clear_log();
     succeeds(env.run(&["--yes", new], &[("STUB_OS", "Darwin")]));
     let log = env.read("log");
-    assert!(log.contains(&format!("local {sign}")), "{log}");
+    assert!(!log.contains("local install"), "{log}");
+    assert!(!log.contains("local sign "), "{log}");
+    assert!(!log.contains("delete-keychain"), "{log}");
+    assert_eq!(fs::metadata(&bin).unwrap().ino(), new_ino);
+
+    // When $bin is already at `new` but has an ad-hoc signature (e.g. manual `cargo install`),
+    // a rerun stages it onto a fresh temp inode, signs the temp inode, and atomically replaces $bin.
+    common::script::write_script(
+        &bin,
+        &format!(
+            "#!/bin/sh\n# sig=adhoc\necho \"board 0.1.0 ({})\"\n",
+            &new[..12]
+        ),
+    );
+    let adhoc_ino = fs::metadata(&bin).unwrap().ino();
+    env.clear_log();
+    succeeds(env.run(&["--yes", new], &[("STUB_OS", "Darwin")]));
+    let log = env.read("log");
     assert!(!log.contains("local install"), "{log}");
     assert!(!log.contains("delete-keychain"), "{log}");
+    assert!(log.contains(&expected_prefix), "{log}");
+    assert!(
+        !log.lines()
+            .any(|l| l.ends_with(&format!(" {}", bin.display()))),
+        "re-signing ad-hoc binary must not sign live $bin in place:\n{log}"
+    );
+    assert_ne!(
+        fs::metadata(&bin).unwrap().ino(),
+        adhoc_ino,
+        "re-signing ad-hoc binary must replace $bin on a fresh inode"
+    );
+    assert!(fs::read_to_string(&bin).unwrap().contains("# sig=leaf"));
+}
+
+#[test]
+fn on_macos_launchd_restart_reloads_plist_with_bootout_and_bootstrap_to_clear_stale_lwcr() {
+    let env = Env::new();
+    let new = &env.main[1];
+
+    // Create ~/Library/LaunchAgents/dev.agent-board.watch.plist and mark the service loaded.
+    let launch_agents = env.root.join("home/Library/LaunchAgents");
+    fs::create_dir_all(&launch_agents).unwrap();
+    let plist = launch_agents.join("dev.agent-board.watch.plist");
+    fs::write(&plist, "<plist/>").unwrap();
+    fs::write(env.state("launchd-loaded-local"), "").unwrap();
+    fs::write(env.state("launchd-loaded-laptop"), "").unwrap();
+
+    succeeds(env.run(&["--yes", new], &[("STUB_OS", "Darwin")]));
+    let log = env.read("log");
+    assert!(
+        log.contains("local bootout gui/"),
+        "expected bootout to clear stale BTM LWCR:\n{log}"
+    );
+    assert!(
+        log.contains("local bootstrap gui/") && log.contains(&plist.display().to_string()),
+        "expected bootstrap of LaunchAgent plist:\n{log}"
+    );
+    assert!(
+        !log.contains("local restart"),
+        "must not use plain kickstart -k when LaunchAgent plist exists:\n{log}"
+    );
+    // Bootout happens before bootstrap, and both happen after signing.
+    let sign_pos = log.find("local sign 0123ABCD").unwrap();
+    let bootout_pos = log.find("local bootout ").unwrap();
+    let bootstrap_pos = log.find("local bootstrap ").unwrap();
+    assert!(
+        sign_pos < bootout_pos && bootout_pos < bootstrap_pos,
+        "{log}"
+    );
+}
+
+#[test]
+fn on_macos_failed_resign_of_adhoc_binary_leaves_live_bin_untouched_and_cleans_temp() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let env = Env::new();
+    let new = &env.main[1];
+    env.at(new);
+    let bin = env.root.join("home/.cargo/bin/board");
+    let bin_dir = bin.parent().unwrap();
+    fs::create_dir_all(bin_dir).unwrap();
+    common::script::write_script(
+        &bin,
+        &format!(
+            "#!/bin/sh\n# sig=adhoc\necho \"board 0.1.0 ({})\"\n",
+            &new[..12]
+        ),
+    );
+    let old_ino = fs::metadata(&bin).unwrap().ino();
+
+    let out = env.run(
+        &["--yes", new],
+        &[("STUB_OS", "Darwin"), ("STUB_FAIL_VERIFY", "1")],
+    );
+    let (_, err) = text(&out);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("verifying"), "{err}");
+    assert!(err.contains("could not sign board"), "{err}");
+    // Live $bin was not replaced when re-signing failed, and no temp file leaked.
+    assert_eq!(fs::metadata(&bin).unwrap().ino(), old_ino);
+    let leftover: Vec<String> = fs::read_dir(bin_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.starts_with(".board.new."))
+        .collect();
+    assert!(leftover.is_empty(), "leftover temp files: {leftover:?}");
 }
 
 /// Writes a signing folder as an earlier run left it: this password and keychain content.
@@ -1262,10 +1478,16 @@ fn board_is_signed_where_cargo_install_root_puts_it() {
     let log = env.read("log");
     assert!(
         log.contains(&format!(
-            "local sign 0123ABCD dev.agent-board.board {}",
-            root.join("bin/board").display()
+            "local sign 0123ABCD dev.agent-board.board {}/.board.new.",
+            root.join("bin").display()
         )),
         "{log}"
+    );
+    assert!(root.join("bin/board").exists());
+    assert!(
+        fs::read_to_string(root.join("bin/board"))
+            .unwrap()
+            .contains("# sig=leaf")
     );
 }
 
