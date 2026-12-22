@@ -33,7 +33,10 @@ yet) in the project folder without editing files. Skip ones you proposed or alre
   (merge also notes evidence on the target).
 - **Escalate**: ask the user once for the batch (only for Shared-rules reasons) with a
   recommendation and set `blocked`; record the answer as a `verdict:` note citing the ask.
-- If routed from feedback, note your verdict on that feedback item too.
+- If routed from feedback, note your verdict on that feedback item too. On a merge, also
+  re-route each feedback item routed to the dropped proposal onto the merge target in one
+  call (`feedback_resolve <item> kind=routed task=<target>` / `board resolve <item> --routed <target>`)
+  without reopening it, so repeat reports continue counting on the target.
 
 **Two judges**: routine accepts/declines take one judge; these take two independent judges:
 - **Two accepts**: size L, security boundary, destructive/irreversible, or cross-repo shared
