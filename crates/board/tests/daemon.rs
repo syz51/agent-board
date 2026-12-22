@@ -10458,3 +10458,562 @@ async fn follow_fast_syncs_interrupted_local_t3_thread_before_reconcile_every() 
         "genuinely busy local T3 thread must remain untouched"
     );
 }
+
+/// Sets up a real git repo (`origin` with `trunk` plus optional `fork` and extra branches
+/// carrying marker files) and a push-mode daemon-dispatch board with one open ready task.
+fn git_worker_push_env(
+    task: &board_proto::Task,
+    notes: Vec<Note>,
+    base_branch: Option<&str>,
+    branch_files: &[(&str, &str, &str)],
+) -> (tempfile::TempDir, Env, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let origin = dir.path().join("origin");
+    std::fs::create_dir(&origin).unwrap();
+    git(&origin, &["init", "--quiet", "--initial-branch=trunk"]);
+    std::fs::write(origin.join("base.txt"), "trunk\n").unwrap();
+    git(&origin, &["add", "base.txt"]);
+    git(&origin, &["commit", "--quiet", "-m", "trunk commit"]);
+    for (branch, file, contents) in branch_files {
+        git(&origin, &["checkout", "--quiet", "-b", branch, "trunk"]);
+        std::fs::write(origin.join(file), contents).unwrap();
+        git(&origin, &["add", file]);
+        git(
+            &origin,
+            &["commit", "--quiet", "-m", &format!("commit on {branch}")],
+        );
+    }
+    git(&origin, &["checkout", "--quiet", "trunk"]);
+    git(dir.path(), &["clone", "--quiet", "origin", "repo"]);
+    let repo = dir.path().join("repo");
+
+    let stub = Stub::start();
+    let t3 = FakeT3::default();
+    let mut config = Config {
+        server: Some(stub.url.clone()),
+        device: Some(DEVICE.parse().unwrap()),
+        projects: [(REPO.to_owned(), repo.clone())].into(),
+        ..Config::default()
+    };
+    if let Some(base) = base_branch {
+        config
+            .project_base_branches
+            .insert(REPO.to_owned(), base.to_owned());
+    }
+    let daemon = daemon_configured(dir.path(), &stub, &t3, None, config);
+    let e = Env {
+        _dir: tempfile::tempdir().unwrap(),
+        stub,
+        t3,
+        daemon,
+    };
+    e.stub.on("GET /v1/boards", [daemon_board(None)]);
+    e.stub.on(
+        "POST /v1/boards/factory/coordinator",
+        daemon_board(Some(DISPATCH)),
+    );
+    e.stub.on(
+        "POST /v1/agents",
+        agent_fixture(DISPATCH, DEVICE, AgentState::Running),
+    );
+    e.stub.on("GET /v1/tasks", std::slice::from_ref(task));
+    review_detail(&e, task, notes);
+    e.stub
+        .on(&format!("POST /v1/tasks/{}/notes", task.id), note(&task.id));
+    judges_at_work(&e, &[]);
+    (dir, e, repo)
+}
+
+/// Runs one pull-loop `RunKind::Worker` dispatch with a real git repo and daemon-managed ACP
+/// worktree, returning the spawned worktree path and captured warnings.
+async fn run_pull_worker_dispatch(
+    task: &board_proto::Task,
+    notes: Vec<Note>,
+    pr: Option<PullRequest>,
+    base_branch: Option<&str>,
+    branch_files: &[(&str, &str, &str)],
+    pre_create_local_branch: Option<&str>,
+) -> (tempfile::TempDir, PathBuf, PathBuf) {
+    use board::config::DispatchMode;
+    use board::runner::FakeRunner;
+    use board_proto::{
+        ClaimedRun, DispatchClaimResponse, Run, RunId, RunKind, RunOrigin, RunState, ScoreBreakdown,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let origin = dir.path().join("origin");
+    std::fs::create_dir(&origin).unwrap();
+    git(&origin, &["init", "--quiet", "--initial-branch=trunk"]);
+    std::fs::write(origin.join("base.txt"), "trunk\n").unwrap();
+    git(&origin, &["add", "base.txt"]);
+    git(&origin, &["commit", "--quiet", "-m", "trunk commit"]);
+    for (branch, file, contents) in branch_files {
+        git(&origin, &["checkout", "--quiet", "-b", branch, "trunk"]);
+        std::fs::write(origin.join(file), contents).unwrap();
+        git(&origin, &["add", file]);
+        git(
+            &origin,
+            &["commit", "--quiet", "-m", &format!("commit on {branch}")],
+        );
+    }
+    git(&origin, &["checkout", "--quiet", "trunk"]);
+    git(dir.path(), &["clone", "--quiet", "origin", "repo"]);
+    let repo = dir.path().join("repo");
+    if let Some(local_branch) = pre_create_local_branch {
+        git(&repo, &["branch", local_branch, "origin/trunk"]);
+    }
+
+    let stub = Stub::start();
+    let t3 = FakeT3::default();
+    if let Some(pr) = pr {
+        t3.gh.put(pr);
+    }
+    let home = Home::at(dir.path().join("home"));
+    let mut config = Config {
+        server: Some(stub.url.clone()),
+        device: Some(DEVICE.parse().unwrap()),
+        projects: [(REPO.to_owned(), repo.clone())].into(),
+        dispatch_mode: DispatchMode::Pull,
+        ..Config::default()
+    };
+    if let Some(base) = base_branch {
+        config
+            .project_base_branches
+            .insert(REPO.to_owned(), base.to_owned());
+    }
+    let fake = FakeRunner::new("acp")
+        .with_home(home)
+        .with_clock(std::sync::Arc::new(at));
+    let mut daemon =
+        daemon_configured(dir.path(), &stub, &t3, None, config).with_runner(fake.clone());
+    daemon.set_dispatch_claim_supported(true);
+
+    let board = daemon_board(None);
+    stub.on("GET /v1/boards", [&board]);
+    stub.on(&format!("GET /v1/devices/{DEVICE}/wakes"), json!([]));
+    stub.on(&format!("POST /v1/tasks/{}/notes", task.id), note(&task.id));
+
+    let run_id: RunId = format!("run-worker-{}", task.id).parse().unwrap();
+    let leased_run = Run {
+        id: run_id.clone(),
+        board: Some(factory()),
+        task_id: Some(task.id.clone()),
+        origin: RunOrigin::Managed,
+        kind: RunKind::Worker,
+        state: RunState::Leased,
+        device: DEVICE.parse().unwrap(),
+        runner: "acp".to_owned(),
+        agent_id: None,
+        worktree_branch: None,
+        cwd: None,
+        title: Some(format!("{} {}", task.id, task.title)),
+        attach_hint: None,
+        cost_units: 2,
+        outcome: None,
+        transcript_uri: None,
+        transcript_sha256: None,
+        conflict_locks: vec![],
+        policy_version: None,
+        lease_expires_at: Some(at() + chrono::Duration::minutes(3)),
+        created_at: at(),
+        started_at: None,
+        updated_at: at(),
+        ended_at: None,
+    };
+    let claimed = ClaimedRun {
+        run: leased_run.clone(),
+        board: factory(),
+        task_id: Some(task.id.clone()),
+        tasks: vec![task.id.clone()],
+        score: 1.0,
+        score_breakdown: ScoreBreakdown::default(),
+        conflict_keys: vec![],
+        housekeeping_action: None,
+    };
+    stub.once(
+        "POST /v1/dispatch/claim",
+        DispatchClaimResponse {
+            claimed: vec![claimed],
+            holds_summary: vec![],
+        },
+    );
+    stub.on(
+        "POST /v1/dispatch/claim",
+        DispatchClaimResponse {
+            claimed: vec![],
+            holds_summary: vec![],
+        },
+    );
+    let mut d = detail(task.id.as_str(), false, &[]);
+    d.task = task.clone();
+    d.notes = notes;
+    stub.on(&format!("GET /v1/tasks/{}", task.id), d);
+    let mut running_run = leased_run.clone();
+    running_run.state = RunState::Running;
+    stub.on(&format!("PATCH /v1/runs/{run_id}"), running_run);
+
+    daemon.reconcile(at()).await.unwrap();
+    let spawns = fake.spawns();
+    assert_eq!(spawns.len(), 1, "expected exactly one ACP worker spawn");
+    (dir, repo, spawns[0].workdir.clone())
+}
+
+#[tokio::test]
+async fn reopened_worker_starts_from_open_pr_branch_in_push_and_pull_dispatch() {
+    use board_proto::Priority::P1;
+
+    let task = ready_task("factory-4", P1, 0);
+    let pr_url = PR;
+    let notes = vec![
+        task_note(
+            1,
+            &task,
+            DISPATCH,
+            "note",
+            "note: the dispatcher started a worker for this task on branch task/factory-4: https://t3.example.test/threads/w1",
+        ),
+        task_note(
+            2,
+            &task,
+            "t3:worker",
+            "note",
+            &format!("Opened draft PR {pr_url}"),
+        ),
+        task_note(
+            3,
+            &task,
+            JUDGE,
+            "decision",
+            "review: fail. Address edge case on existing PR.",
+        ),
+    ];
+    let mut pr = open_pr(MergeState::Clean, Checks::Passed);
+    pr.base_ref = "fork".to_owned();
+    pr.head_ref = "task/factory-4".to_owned();
+
+    // 1. Push-mode `start_worker`: even with configured `base_branch = "fork"` and an
+    // existing local `task/factory-4` branch, fetches `origin/task/factory-4`, bases the
+    // new worktree on it, and chooses a fresh timestamp-suffixed local branch name.
+    let (_dir, mut e, repo) = git_worker_push_env(
+        &task,
+        notes.clone(),
+        Some("fork"),
+        &[
+            ("fork", "fork.txt", "fork-base\n"),
+            ("task/factory-4", "pr-work.txt", "prior-pr-commits\n"),
+        ],
+    );
+    git(&repo, &["branch", "task/factory-4", "origin/trunk"]);
+    e.t3.gh.put(pr.clone());
+
+    e.daemon.reconcile(at()).await.unwrap();
+    let starts = started_reviews(&e.t3);
+    assert_eq!(starts.len(), 1);
+    assert_eq!(
+        starts[0].0,
+        Some(NewWorktree {
+            base: "origin/task/factory-4".into(),
+            branch: "task/factory-4-20261106-120000".into(),
+        })
+    );
+    assert_eq!(
+        git_output(&repo, &["show", "origin/task/factory-4:pr-work.txt"]),
+        "prior-pr-commits\n"
+    );
+
+    // 2. Pull-loop `RunKind::Worker` (daemon-managed worktree): created worktree is checked
+    // out at `origin/task/factory-4` with the existing PR commits intact.
+    let (_pull_dir, pull_repo, wt_path) = run_pull_worker_dispatch(
+        &task,
+        notes,
+        Some(pr),
+        Some("fork"),
+        &[
+            ("fork", "fork.txt", "fork-base\n"),
+            ("task/factory-4", "pr-work.txt", "prior-pr-commits\n"),
+        ],
+        Some("task/factory-4"),
+    )
+    .await;
+    assert_eq!(
+        std::fs::read_to_string(wt_path.join("pr-work.txt")).unwrap(),
+        "prior-pr-commits\n",
+        "pull-loop reopened worker worktree must include existing PR commits"
+    );
+    assert_eq!(
+        git_output(&wt_path, &["branch", "--show-current"]).trim(),
+        "task/factory-4-20261106-120000"
+    );
+    assert_eq!(
+        git_output(&wt_path, &["rev-parse", "HEAD"]).trim(),
+        git_output(&pull_repo, &["rev-parse", "origin/task/factory-4"]).trim()
+    );
+}
+
+#[tokio::test]
+async fn reopened_worker_ignores_merged_closed_cross_repo_and_invalid_prs() {
+    use board_proto::Priority::P1;
+
+    let task = ready_task("factory-4", P1, 0);
+    let notes = vec![
+        task_note(1, &task, "t3:worker", "note", &format!("PR {PR}")),
+        task_note(2, &task, JUDGE, "decision", "review: fail. Reopened."),
+    ];
+
+    let mut merged = open_pr(MergeState::Clean, Checks::Passed);
+    merged.state = PrState::Merged;
+    merged.head_ref = "task/factory-4".to_owned();
+
+    let mut closed = open_pr(MergeState::Clean, Checks::Passed);
+    closed.state = PrState::Closed;
+    closed.head_ref = "task/factory-4".to_owned();
+
+    let mut cross_repo = open_pr(MergeState::Clean, Checks::Passed);
+    cross_repo.cross_repository = true;
+    cross_repo.head_ref = "task/factory-4".to_owned();
+
+    let mut invalid_ref = open_pr(MergeState::Clean, Checks::Passed);
+    invalid_ref.head_ref = "--upload-pack=evil".to_owned();
+
+    for (label, pr) in [
+        ("merged", merged.clone()),
+        ("closed", closed),
+        ("cross_repository", cross_repo),
+        ("invalid_head_ref", invalid_ref),
+    ] {
+        // Even though `origin/task/factory-4` still exists on origin, ignored PRs must fall
+        // back to the board's configured base branch (`origin/fork`).
+        let (_dir, mut e, _repo) = git_worker_push_env(
+            &task,
+            notes.clone(),
+            Some("fork"),
+            &[
+                ("fork", "fork.txt", "fork-base\n"),
+                ("task/factory-4", "stale.txt", "stale-pr\n"),
+            ],
+        );
+        e.t3.gh.put(pr);
+        e.daemon.reconcile(at()).await.unwrap();
+        let starts = started_reviews(&e.t3);
+        assert_eq!(starts.len(), 1, "{label}");
+        assert_eq!(
+            starts[0].0,
+            Some(NewWorktree {
+                base: "origin/fork".into(),
+                branch: "task/factory-4".into(),
+            }),
+            "{label} PR must fall back to configured base branch"
+        );
+    }
+
+    // Also verify merged PR fallback in pull-loop `RunKind::Worker` path.
+    let (_pull_dir, _pull_repo, wt_path) = run_pull_worker_dispatch(
+        &task,
+        notes,
+        Some(merged),
+        Some("fork"),
+        &[
+            ("fork", "fork.txt", "fork-base\n"),
+            ("task/factory-4", "stale.txt", "stale-pr\n"),
+        ],
+        None,
+    )
+    .await;
+    assert!(
+        wt_path.join("fork.txt").exists(),
+        "merged PR in pull-loop must fall back to configured fork base"
+    );
+    assert!(
+        !wt_path.join("stale.txt").exists(),
+        "merged PR in pull-loop must not inherit stale remote task branch commits"
+    );
+}
+
+#[tokio::test]
+async fn reopened_worker_without_pr_uses_remote_task_branch_and_respects_pr_none() {
+    use board_proto::Priority::P1;
+
+    // 1. Push mode: no PR recorded yet, previously noted suffixed worker branch exists on origin.
+    let task_noted = ready_task("factory-4", P1, 0);
+    let noted_branch = "task/factory-4-20261108-120000";
+    let notes_noted = vec![task_note(
+        1,
+        &task_noted,
+        DISPATCH,
+        "note",
+        &format!(
+            "note: the dispatcher started a worker for this task on branch {noted_branch}: https://t3.example.test/threads/w1"
+        ),
+    )];
+    let (_dir, mut e, _repo) = git_worker_push_env(
+        &task_noted,
+        notes_noted,
+        Some("fork"),
+        &[
+            ("fork", "fork.txt", "fork-base\n"),
+            (noted_branch, "wip.txt", "noted-wip\n"),
+            ("task/factory-4", "canonical.txt", "canonical-wip\n"),
+        ],
+    );
+    e.daemon.reconcile(at()).await.unwrap();
+    let starts = started_reviews(&e.t3);
+    assert_eq!(starts.len(), 1);
+    assert_eq!(
+        starts[0].0,
+        Some(NewWorktree {
+            base: format!("origin/{noted_branch}"),
+            branch: "task/factory-4".into(),
+        })
+    );
+
+    // 2. Pull-loop `RunKind::Worker`: no PR recorded and no dispatcher note, canonical
+    // `origin/task/<id>` exists on origin -> fetches and bases worktree on it.
+    let task_canonical = ready_task("factory-5", P1, 0);
+    let (_pull_dir, _pull_repo, wt_path) = run_pull_worker_dispatch(
+        &task_canonical,
+        vec![],
+        None,
+        Some("fork"),
+        &[
+            ("fork", "fork.txt", "fork-base\n"),
+            ("task/factory-5", "wip.txt", "canonical-wip\n"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        std::fs::read_to_string(wt_path.join("wip.txt")).unwrap(),
+        "canonical-wip\n",
+        "pull-loop worker without PR must inherit existing origin/task/<id> commits"
+    );
+
+    // 3. When notes declare `pr: none`, remote task branch is ignored and default base is used.
+    let task_no_code = ready_task("factory-6", P1, 0);
+    let notes_no_code = vec![task_note(
+        1,
+        &task_no_code,
+        "t3:worker",
+        "note",
+        "Ops check only.\npr: none",
+    )];
+    let (_dir3, mut e3, _repo3) = git_worker_push_env(
+        &task_no_code,
+        notes_no_code,
+        None,
+        &[("task/factory-6", "wip.txt", "ignored\n")],
+    );
+    e3.daemon.reconcile(at()).await.unwrap();
+    let starts3 = started_reviews(&e3.t3);
+    assert_eq!(starts3.len(), 1);
+    assert_eq!(
+        starts3[0].0,
+        Some(NewWorktree {
+            base: "origin/trunk".into(),
+            branch: "task/factory-6".into(),
+        })
+    );
+}
+
+#[tokio::test]
+async fn reopened_worker_fetch_failure_warns_and_falls_back_and_fresh_task_uses_default_base() {
+    use board_proto::Priority::P1;
+
+    let task = ready_task("factory-4", P1, 0);
+    let notes = vec![
+        task_note(1, &task, "t3:worker", "note", &format!("Opened PR {PR}")),
+        task_note(2, &task, JUDGE, "decision", "review: fail. Fix tests."),
+    ];
+    let mut pr = open_pr(MergeState::Clean, Checks::Passed);
+    pr.head_ref = "feat/pr-62".to_owned();
+
+    // 1. Fetch failure with an existing local `origin/<head>` tracking ref: logs a warning and
+    // reuses local `origin/feat/pr-62` rather than discarding prior work.
+    let (dir, mut e, repo) = git_worker_push_env(
+        &task,
+        notes.clone(),
+        None,
+        &[("feat/pr-62", "pr.txt", "local-cached-pr\n")],
+    );
+    git(&repo, &["fetch", "--quiet", "origin", "feat/pr-62"]);
+    git(
+        &repo,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            &dir.path().join("broken-origin").to_string_lossy(),
+        ],
+    );
+    e.t3.gh.put(pr);
+    let (logs, guard) = capture_warns();
+    e.daemon.reconcile(at()).await.unwrap();
+    drop(guard);
+    let warn_text = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+    assert!(
+        warn_text.contains("origin/feat/pr-62"),
+        "expected tracing::warn! on PR branch fetch failure, got: {warn_text:?}"
+    );
+    let starts = started_reviews(&e.t3);
+    assert_eq!(starts.len(), 1);
+    assert_eq!(
+        starts[0].0,
+        Some(NewWorktree {
+            base: "origin/feat/pr-62".into(),
+            branch: "task/factory-4".into(),
+        })
+    );
+
+    // 2. Fetch failure without a local `origin/<head>` tracking ref: logs a warning and falls
+    // back cleanly to `default_base` (`origin/trunk`).
+    let mut missing_pr = open_pr(MergeState::Clean, Checks::Passed);
+    missing_pr.head_ref = "feat/never-fetched".to_owned();
+    let (dir2, mut e2, repo2) = git_worker_push_env(&task, notes, None, &[]);
+    git(
+        &repo2,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            &dir2.path().join("broken-origin").to_string_lossy(),
+        ],
+    );
+    e2.t3.gh.put(missing_pr);
+    let (logs2, guard2) = capture_warns();
+    e2.daemon.reconcile(at()).await.unwrap();
+    drop(guard2);
+    let warn_text2 = String::from_utf8(logs2.lock().unwrap().clone()).unwrap();
+    assert!(
+        warn_text2.contains("origin/feat/never-fetched"),
+        "expected tracing::warn! on missing PR branch fetch failure, got: {warn_text2:?}"
+    );
+    let starts2 = started_reviews(&e2.t3);
+    assert_eq!(starts2.len(), 1);
+    assert_eq!(
+        starts2[0].0,
+        Some(NewWorktree {
+            base: "origin/trunk".into(),
+            branch: "task/factory-4".into(),
+        })
+    );
+
+    // 3. Fresh task with no PR and no remote task branch: falls back to default base with no warn.
+    let fresh_task = ready_task("factory-9", P1, 0);
+    let (_dir3, mut e3, _repo3) = git_worker_push_env(&fresh_task, vec![], None, &[]);
+    let (logs3, guard3) = capture_warns();
+    e3.daemon.reconcile(at()).await.unwrap();
+    drop(guard3);
+    let warn_text3 = String::from_utf8(logs3.lock().unwrap().clone()).unwrap();
+    assert!(
+        warn_text3.is_empty(),
+        "fresh task must not log warnings when no remote task branch exists: {warn_text3:?}"
+    );
+    let starts3 = started_reviews(&e3.t3);
+    assert_eq!(starts3.len(), 1);
+    assert_eq!(
+        starts3[0].0,
+        Some(NewWorktree {
+            base: "origin/trunk".into(),
+            branch: "task/factory-9".into(),
+        })
+    );
+}
