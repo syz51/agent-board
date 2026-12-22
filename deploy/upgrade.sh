@@ -37,7 +37,7 @@
 set -euo pipefail
 
 usage() {
-    sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//' >&2
+    sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//' >&2
     exit 2
 }
 
@@ -173,6 +173,9 @@ verify_image() {
     printf '%s\n' "$digest"
 }
 
+verified_ci_sha=""
+verified_ci_digest=""
+
 # ensure_ci_image: with --ci, reuse an existing attested image for $sha or dispatch
 # ci.yml on main and wait for that run to publish an attested image (before locking the
 # server). Advances $sha/$short/$main_tip when workflow_dispatch builds a newer main HEAD
@@ -185,6 +188,8 @@ ensure_ci_image() {
         --source-digest "$sha" --deny-self-hosted-runners --format json \
         --jq '[.[].verificationResult.statement.subject[].digest.sha256] | unique | .[]' 2>/dev/null) &&
         [[ $existing_digest =~ ^[0-9a-f]{64}$ ]]; then
+        verified_ci_sha=$sha
+        verified_ci_digest=$existing_digest
         echo "ci: attested image already exists for $short; skipping workflow dispatch"
         return 0
     fi
@@ -227,7 +232,7 @@ ensure_ci_image() {
     polls=0
     while true; do
         run_info=$(gh api "repos/$image_repo/actions/runs/$run_id" \
-            --jq '"\(.status) \(.conclusion // "") \(.head_sha)"') ||
+            --jq '"\(.status) \(.conclusion // "none") \(.head_sha)"') ||
             die "could not read status of workflow run $run_id; nothing was changed"
         read -r status conclusion run_sha <<<"$run_info"
         if [ "$status" = completed ]; then
@@ -467,9 +472,23 @@ if [ $yes = 1 ] && [ $ci = 1 ]; then
     if older_than "$pre_server_prev" && [ $at_least = 0 ]; then
         die "$short is older than the revision on: server. A newer build would be lost; pass --rollback to go back on purpose"
     fi
-    if [ "$pre_server_prev" = "$sha" ] && [ "$pre_server_running" = "$short" ]; then
+    has_remote_pull_required=0
+    i=0
+    while [ $i -lt ${#devices[@]} ]; do
+        if [ "${device_install[$i]}" = image ] &&
+            [ "${devices[$i]}" != "$server" ] &&
+            [ "${device_pull[$i]}" = yes ]; then
+            has_remote_pull_required=1
+            break
+        fi
+        i=$((i + 1))
+    done
+    if [ "$pre_server_prev" = "$sha" ] && [ "$pre_server_running" = "$short" ] && [ $has_remote_pull_required = 0 ]; then
         echo "ci: server already runs $short; skipping workflow dispatch"
-    elif [ $at_least = 1 ] && on_main_at_least "$pre_server_prev" && [ "$pre_server_prev" != "$sha" ]; then
+    elif [ $at_least = 1 ] && [ $has_remote_pull_required = 0 ] &&
+        on_main_at_least "$pre_server_prev" &&
+        [ "$pre_server_prev" != "$sha" ] &&
+        [ "$pre_server_running" = "${pre_server_prev:0:12}" ]; then
         echo "ci: server already ahead of $short on main (${pre_server_prev:0:12}); skipping workflow dispatch"
     else
         ensure_ci_image
@@ -715,15 +734,24 @@ while [ $i -lt ${#devices[@]} ]; do
 done
 
 # Verify image provenance when upgrading the server, or when a remote install=image
-# device can pull directly by digest (unless --build is set).
+# device can pull directly by digest (unless --build is set). Reuse the digest already
+# verified in ensure_ci_image() when $sha matches.
 image_ref=build
 if [ $build = 0 ]; then
     if [ $server_skip = 0 ] || [ $need_pull_required = 1 ]; then
-        digest=$(verify_image) || exit 1
+        if [ "$verified_ci_sha" = "$sha" ] && [ -n "$verified_ci_digest" ]; then
+            digest=$verified_ci_digest
+        else
+            digest=$(verify_image) || exit 1
+        fi
         image_ref="$image@sha256:$digest"
         echo "image: provenance verified for $image_ref"
     elif [ $need_pull_auto = 1 ]; then
-        if digest=$(verify_image 2>/dev/null); then
+        if [ "$verified_ci_sha" = "$sha" ] && [ -n "$verified_ci_digest" ]; then
+            digest=$verified_ci_digest
+            image_ref="$image@sha256:$digest"
+            echo "image: provenance verified for $image_ref"
+        elif digest=$(verify_image 2>/dev/null); then
             image_ref="$image@sha256:$digest"
             echo "image: provenance verified for $image_ref"
         else

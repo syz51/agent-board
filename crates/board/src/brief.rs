@@ -868,10 +868,10 @@ mod tests {
         );
         assert!(
             after_merge.contains("deploy train")
-                && after_merge.contains("--ci")
+                && after_merge.contains("--ci --at-least")
                 && after_merge.contains("pulls GHCR")
                 && after_merge.contains("--no-restart-local"),
-            "after-merge prompt must cover deploy trains, --ci GHCR dispatch, and --no-restart-local: {after_merge}"
+            "after-merge prompt must cover deploy trains, --ci --at-least GHCR dispatch, and --no-restart-local: {after_merge}"
         );
         let worker = flat(&worker_brief(&board(), &task(1000), ""));
         assert!(
