@@ -21,8 +21,8 @@ use board::runner::{FakeRunner, Runner, RunnerRegistry, RunnerState, RunnerStatu
 use board::t3::{ListedThread, NewWorktree, RecentMessages, T3, ThreadInfo};
 use board_proto::{
     AgentId, AgentRole, AgentState, AgentStateUpdate, BoardSlug, CreateBoard, CreateTask,
-    DeviceName, Priority, RegisterAgent, Runtime, TaskId, TaskStatus, Timestamp, UpdateBoard,
-    UpdateTask,
+    DeviceName, DoneTask, EvidenceKind, NewEvidence, Priority, RegisterAgent, Runtime, TaskId,
+    TaskStatus, Timestamp, UpdateBoard, UpdateTask,
 };
 use board_server::{AppState, Clock, Db, ManualClock, ServerConfig};
 use chrono::TimeDelta;
@@ -1172,4 +1172,189 @@ async fn pending_empty_worktree_survives_daemon_restart_via_local_db() {
     assert!(!wt1_path.exists());
     assert!(!has_local_branch(&h.repo, &branch));
     assert!(daemon2.state.pending_empty_worktrees.is_empty());
+}
+
+#[tokio::test]
+async fn pull_dispatch_acp_only_host_cleans_up_empty_worktree_when_t3_unavailable() {
+    let h = TestHarness::start().await;
+    let task = h.create_task("Pull ACP-only host empty worker").await;
+
+    // Simulate an ACP-only / headless host where T3 is unavailable (`running_threads` fails)
+    // and no T3 runner is configured in the daemon's runner registry.
+    let t3 = WorktreeFakeT3::new(h._dir.path().join("t3-wt"));
+    t3.fail_running.store(true, Ordering::SeqCst);
+    let fake_acp = Arc::new(FakeRunner::new("acp"));
+    let mut daemon = h.make_pull_daemon(t3, Arc::clone(&fake_acp) as Arc<dyn Runner>, "acp");
+
+    daemon.reconcile(h.clock.now()).await.unwrap();
+    let spawn = fake_acp.spawns().pop().expect("ACP worker spawn");
+    let branch = format!("task/{task}");
+    assert!(spawn.workdir.exists());
+    assert!(has_local_branch(&h.repo, &branch));
+
+    // Worker finishes without claiming/committing, leaving the task `open`.
+    fake_acp.set_status(
+        &spawn.handle.native_id,
+        RunnerStatus {
+            state: RunnerState::Succeeded,
+            runnable: false,
+            busy: false,
+            runtime: Some(Runtime::Antigravity),
+            workdir: Some(spawn.workdir.clone()),
+            runs: Some(1),
+        },
+    );
+
+    h.clock.advance(TimeDelta::seconds(5));
+    daemon.renew_runs(h.clock.now()).await.unwrap();
+
+    assert!(
+        !spawn.workdir.exists(),
+        "clean empty ACP worktree on ACP-only host must be removed even when T3 is unavailable"
+    );
+    assert!(
+        !has_local_branch(&h.repo, &branch),
+        "unused branch {branch} on ACP-only host must be deleted"
+    );
+    let detail = h.user_client().task(&task).await.unwrap();
+    assert!(
+        detail
+            .notes
+            .iter()
+            .any(|n| n.text.contains("removed empty worker worktree") && n.text.contains(&branch)),
+        "expected removal note on ACP-only host task: {:?}",
+        detail.notes
+    );
+    assert!(
+        !detail
+            .notes
+            .iter()
+            .any(|n| n.text.contains("could not list live T3 threads")),
+        "ACP-only host must not fail closed on T3 thread listing: {:?}",
+        detail.notes
+    );
+}
+
+#[tokio::test]
+async fn pull_dispatch_done_or_dropped_task_with_failed_or_cancelled_run_skips_empty_worktree_cleanup()
+ {
+    let h = TestHarness::start().await;
+    let task_done = h.create_task("Pull ACP done task with failed exit").await;
+    let task_dropped = h
+        .create_task("Pull ACP dropped task with cancelled run")
+        .await;
+
+    let t3 = WorktreeFakeT3::new(h._dir.path().join("t3-wt"));
+    let fake_acp = Arc::new(FakeRunner::new("acp"));
+    let mut daemon = h.make_pull_daemon(t3, Arc::clone(&fake_acp) as Arc<dyn Runner>, "acp");
+
+    daemon.reconcile(h.clock.now()).await.unwrap();
+    let spawns = fake_acp.spawns();
+    assert_eq!(spawns.len(), 2, "expected 2 pull-dispatched ACP workers");
+    let spawn_done = spawns
+        .iter()
+        .find(|s| s.spec.metadata.get("task").map(String::as_str) == Some(task_done.as_str()))
+        .expect("done task spawn")
+        .clone();
+    let spawn_dropped = spawns
+        .iter()
+        .find(|s| s.spec.metadata.get("task").map(String::as_str) == Some(task_dropped.as_str()))
+        .expect("dropped task spawn")
+        .clone();
+
+    let branch_done = format!("task/{task_done}");
+    let branch_dropped = format!("task/{task_dropped}");
+
+    // `task_done`: worker pushes a commit to origin, another agent (`t3:admin`, e.g. a review
+    // judge or admin) closes the task as `Done` (`owner != run.agent_id`), and the worker's
+    // run ends with a failed runner state (e.g., non-zero process exit).
+    std::fs::write(spawn_done.workdir.join("done.txt"), "pushed work\n").unwrap();
+    git_ok(&spawn_done.workdir, &["add", "done.txt"]);
+    git_ok(&spawn_done.workdir, &["commit", "-m", "completed work"]);
+    git_ok(&spawn_done.workdir, &["push", "-u", "origin", &branch_done]);
+
+    let claimed_done = h
+        .user_client()
+        .task_action(&task_done, "claim")
+        .await
+        .unwrap();
+    h.user_client()
+        .done(
+            &task_done,
+            &DoneTask {
+                agent: "t3:admin".parse().unwrap(),
+                version: claimed_done.version,
+                evidence: vec![NewEvidence {
+                    kind: EvidenceKind::Check,
+                    value: "cargo test".to_owned(),
+                    exit_code: Some(0),
+                }],
+                summary: Some("completed".to_owned()),
+                take: false,
+            },
+        )
+        .await
+        .unwrap();
+
+    // `task_dropped`: admin drops the task while the worker run ends Cancelled.
+    let dropped_cur = h.user_client().task(&task_dropped).await.unwrap().task;
+    let mut drop_upd = update_task_base("t3:admin".parse().unwrap(), dropped_cur.version);
+    drop_upd.status = Some(TaskStatus::Dropped);
+    drop_upd.reason = Some("superseded".to_owned());
+    h.user_client()
+        .update_task(&task_dropped, &drop_upd)
+        .await
+        .unwrap();
+
+    fake_acp.set_status(
+        &spawn_done.handle.native_id,
+        RunnerStatus {
+            state: RunnerState::Failed,
+            runnable: false,
+            busy: false,
+            runtime: Some(Runtime::Antigravity),
+            workdir: Some(spawn_done.workdir.clone()),
+            runs: Some(1),
+        },
+    );
+    fake_acp.set_status(
+        &spawn_dropped.handle.native_id,
+        RunnerStatus {
+            state: RunnerState::Cancelled,
+            runnable: false,
+            busy: false,
+            runtime: Some(Runtime::Antigravity),
+            workdir: Some(spawn_dropped.workdir.clone()),
+            runs: Some(1),
+        },
+    );
+
+    h.clock.advance(TimeDelta::seconds(5));
+    daemon.renew_runs(h.clock.now()).await.unwrap();
+
+    for (task_id, spawn, branch, label) in [
+        (&task_done, &spawn_done, &branch_done, "done"),
+        (&task_dropped, &spawn_dropped, &branch_dropped, "dropped"),
+    ] {
+        // Standard daemon-managed worktree cleanup removes the clean checkout directory,
+        // without triggering empty-worker branch deletion or posting a false note.
+        assert!(
+            !spawn.workdir.exists(),
+            "standard cleanup should still remove clean daemon-managed worktree for {label} task"
+        );
+        assert!(
+            has_local_branch(&h.repo, branch),
+            "empty-worker cleanup must not delete local branch {branch} for {label} task"
+        );
+        let detail = h.user_client().task(task_id).await.unwrap();
+        assert!(
+            !detail.notes.iter().any(|n| {
+                n.text.contains("worker stopped without commits")
+                    || n.text.contains("removed empty worker worktree")
+                    || n.text.contains("deleted unused local branch")
+            }),
+            "must not post false empty-worker note on {label} task: {:?}",
+            detail.notes
+        );
+    }
 }

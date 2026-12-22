@@ -15,15 +15,31 @@ use crate::state::AppState;
 /// Header `tailscale serve` sets to the logged-in user's login name.
 pub(crate) const IDENTITY_HEADER: &str = "tailscale-user-login";
 
+/// Privilege scope of a device bearer token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceTokenKind {
+    /// Standard device token: acts for its own device and agents on normal routes.
+    Device,
+    /// Full user token (`--user`): acts as the user on every route.
+    User,
+    /// Scoped approver token (`--approver`): accepted solely on the approved-change
+    /// endpoints (`board approved ...`) and refused on every other `/v1` route.
+    Approver,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum Role {
-    /// A device token; `user` tokens act as the user too.
-    Device { name: DeviceName, user: bool },
+    /// A device token; `kind` separates regular, full `--user`, and scoped `--approver` tokens.
+    Device {
+        name: DeviceName,
+        kind: DeviceTokenKind,
+    },
     /// The browser user, identified by `tailscale serve`.
     User,
 }
 
-/// An authenticated caller.
+/// An authenticated caller for normal `/v1` routes. Rejects [`DeviceTokenKind::Approver`]
+/// tokens so approver tokens can never reach any non-approved endpoint.
 #[derive(Debug, Clone)]
 pub(crate) struct Caller {
     pub role: Role,
@@ -31,9 +47,34 @@ pub(crate) struct Caller {
     pub agent: Option<AgentId>,
 }
 
+/// An authenticated caller for the approved-change endpoints (`*/approved*`). Accepts
+/// [`DeviceTokenKind::Approver`] tokens in addition to normal and `--user` callers.
+#[derive(Debug, Clone)]
+pub(crate) struct ApprovedCaller(pub Caller);
+
 impl Caller {
     pub fn is_user(&self) -> bool {
-        matches!(self.role, Role::User | Role::Device { user: true, .. })
+        matches!(
+            self.role,
+            Role::User
+                | Role::Device {
+                    kind: DeviceTokenKind::User,
+                    ..
+                }
+        )
+    }
+
+    /// Whether this caller may apply a user-approved change (`*/approved*` routes):
+    /// Tailscale browser user, full `--user` device token, or scoped `--approver` token.
+    pub fn can_approve(&self) -> bool {
+        matches!(
+            self.role,
+            Role::User
+                | Role::Device {
+                    kind: DeviceTokenKind::User | DeviceTokenKind::Approver,
+                    ..
+                }
+        )
     }
 
     pub fn require_user(&self) -> Result<()> {
@@ -207,120 +248,155 @@ pub(crate) fn cross_device_agent_forbidden(
     )
 }
 
+/// Authenticates a request's headers against the server's device table or Tailscale
+/// identity header. When `allow_approver` is `false`, a [`DeviceTokenKind::Approver`]
+/// token is refused with `403 forbidden`.
+pub(crate) async fn authenticate_parts(
+    parts: &mut Parts,
+    state: &AppState,
+    allow_approver: bool,
+) -> Result<Caller> {
+    let agent = header(&parts.headers, AGENT_HEADER)?
+        .map(|v| {
+            v.parse::<AgentId>().map_err(|e| {
+                invalid(
+                    format!("X-Board-Agent: {e}"),
+                    "send your agent id, such as t3:<thread id> or claude:<session id>",
+                )
+            })
+        })
+        .transpose()?;
+    let bearer = header(&parts.headers, "authorization")?
+        .map(|v| {
+            v.strip_prefix("Bearer ")
+                .or_else(|| v.strip_prefix("bearer "))
+                .map(str::trim)
+                .ok_or_else(|| {
+                    unauthorized(
+                        "Authorization must be a bearer token",
+                        "send Authorization: Bearer <device token>",
+                    )
+                })
+        })
+        .transpose()?;
+    if let Some(token) = bearer {
+        let hash = hash_token(token);
+        let agent_id = agent.clone();
+        let (device, agent_device) = state
+            .read(move |cx| {
+                let device = cx
+                    .db
+                    .query_row(
+                        "SELECT name, user, approver FROM devices WHERE token_hash = ?1 \
+                         AND revoked_at IS NULL",
+                        [&hash],
+                        |r| {
+                            let name = parse_id::<DeviceName>(&r.get::<_, String>(0)?)?;
+                            let user: bool = r.get(1)?;
+                            let approver: bool = r.get(2)?;
+                            // Fail closed: an approver row never grants full user rights.
+                            let kind = if approver {
+                                DeviceTokenKind::Approver
+                            } else if user {
+                                DeviceTokenKind::User
+                            } else {
+                                DeviceTokenKind::Device
+                            };
+                            Ok((name, kind))
+                        },
+                    )
+                    .optional()?;
+                let agent_device = match (&device, agent_id.as_ref()) {
+                    (Some((name, DeviceTokenKind::Device)), Some(id))
+                        if id.dispatch_device().is_none_or(|owner| owner == *name) =>
+                    {
+                        cx.db
+                            .query_row(
+                                "SELECT device FROM agents WHERE id = ?1",
+                                [id.as_str()],
+                                |r| parse_id::<DeviceName>(&r.get::<_, String>(0)?),
+                            )
+                            .optional()?
+                    }
+                    _ => None,
+                };
+                Ok((device, agent_device))
+            })
+            .await?;
+        let Some((name, kind)) = device else {
+            return Err(unauthorized(
+                "the device token is unknown or revoked",
+                "log in again with `board login` and a new token from the user",
+            ));
+        };
+        if kind == DeviceTokenKind::Approver && !allow_approver {
+            return Err(forbidden(
+                "approver tokens may only call approved-change endpoints",
+                "use a regular device token or --user token for this route, or run `board approved ...`",
+            ));
+        }
+        // A dispatch agent holds a board's coordinator rights, so only its own
+        // device's daemon (or the user) speaks for it.
+        if let Some(owner) = agent.as_ref().and_then(AgentId::dispatch_device)
+            && owner != name
+            && kind != DeviceTokenKind::User
+        {
+            return Err(forbidden(
+                format!(
+                    "X-Board-Agent is device {owner}'s dispatch agent, but this token is device {name}'s"
+                ),
+                format!(
+                    "act as your own agent; only device {owner}'s daemon acts as dispatch:{owner}"
+                ),
+            ));
+        }
+        // A non-user device token may not speak for (or re-register) an agent
+        // registered on another device; `--user` tokens are exempt, and `--approver`
+        // tokens (which are separate device identities stored in the user home) are
+        // exempt on approved-change routes where `get_agent` requires a registered agent.
+        if let (Some(agent_id), Some(owner_device)) = (agent.as_ref(), agent_device.as_ref())
+            && owner_device != &name
+            && kind == DeviceTokenKind::Device
+        {
+            return Err(cross_device_agent_forbidden(agent_id, owner_device, &name));
+        }
+        return Ok(Caller {
+            role: Role::Device { name, kind },
+            agent,
+        });
+    }
+    if state.trusts_identity_header()
+        && let Some(login) = header(&parts.headers, IDENTITY_HEADER)?
+    {
+        if state.is_user_login(login) {
+            return Ok(Caller {
+                role: Role::User,
+                agent,
+            });
+        }
+        return Err(forbidden(
+            format!("Tailscale login {login:?} is not one of the server's users"),
+            "add the login to `users` in the server config",
+        ));
+    }
+    Err(unauthorized(
+        "no credentials",
+        "send Authorization: Bearer <device token> (run `board login`)",
+    ))
+}
+
 impl FromRequestParts<AppState> for Caller {
     type Rejection = Error;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self> {
-        let agent = header(&parts.headers, AGENT_HEADER)?
-            .map(|v| {
-                v.parse::<AgentId>().map_err(|e| {
-                    invalid(
-                        format!("X-Board-Agent: {e}"),
-                        "send your agent id, such as t3:<thread id> or claude:<session id>",
-                    )
-                })
-            })
-            .transpose()?;
-        let bearer = header(&parts.headers, "authorization")?
-            .map(|v| {
-                v.strip_prefix("Bearer ")
-                    .or_else(|| v.strip_prefix("bearer "))
-                    .map(str::trim)
-                    .ok_or_else(|| {
-                        unauthorized(
-                            "Authorization must be a bearer token",
-                            "send Authorization: Bearer <device token>",
-                        )
-                    })
-            })
-            .transpose()?;
-        if let Some(token) = bearer {
-            let hash = hash_token(token);
-            let agent_id = agent.clone();
-            let (device, agent_device) = state
-                .read(move |cx| {
-                    let device = cx
-                        .db
-                        .query_row(
-                            "SELECT name, user FROM devices WHERE token_hash = ?1 \
-                             AND revoked_at IS NULL",
-                            [&hash],
-                            |r| {
-                                Ok((
-                                    parse_id::<DeviceName>(&r.get::<_, String>(0)?)?,
-                                    r.get::<_, bool>(1)?,
-                                ))
-                            },
-                        )
-                        .optional()?;
-                    let agent_device = match (&device, agent_id.as_ref()) {
-                        (Some((name, false)), Some(id))
-                            if id.dispatch_device().is_none_or(|owner| owner == *name) =>
-                        {
-                            cx.db
-                                .query_row(
-                                    "SELECT device FROM agents WHERE id = ?1",
-                                    [id.as_str()],
-                                    |r| parse_id::<DeviceName>(&r.get::<_, String>(0)?),
-                                )
-                                .optional()?
-                        }
-                        _ => None,
-                    };
-                    Ok((device, agent_device))
-                })
-                .await?;
-            let Some((name, user)) = device else {
-                return Err(unauthorized(
-                    "the device token is unknown or revoked",
-                    "log in again with `board login` and a new token from the user",
-                ));
-            };
-            // A dispatch agent holds a board's coordinator rights, so only its own
-            // device's daemon (or the user) speaks for it.
-            if let Some(owner) = agent.as_ref().and_then(AgentId::dispatch_device)
-                && owner != name
-                && !user
-            {
-                return Err(forbidden(
-                    format!(
-                        "X-Board-Agent is device {owner}'s dispatch agent, but this token is device {name}'s"
-                    ),
-                    format!(
-                        "act as your own agent; only device {owner}'s daemon acts as dispatch:{owner}"
-                    ),
-                ));
-            }
-            // A non-user device token may not speak for (or re-register) an agent
-            // registered on another device; `--user` tokens are exempt.
-            if let (Some(agent_id), Some(owner_device)) = (agent.as_ref(), agent_device.as_ref())
-                && owner_device != &name
-                && !user
-            {
-                return Err(cross_device_agent_forbidden(agent_id, owner_device, &name));
-            }
-            return Ok(Caller {
-                role: Role::Device { name, user },
-                agent,
-            });
-        }
-        if state.trusts_identity_header()
-            && let Some(login) = header(&parts.headers, IDENTITY_HEADER)?
-        {
-            if state.is_user_login(login) {
-                return Ok(Caller {
-                    role: Role::User,
-                    agent,
-                });
-            }
-            return Err(forbidden(
-                format!("Tailscale login {login:?} is not one of the server's users"),
-                "add the login to `users` in the server config",
-            ));
-        }
-        Err(unauthorized(
-            "no credentials",
-            "send Authorization: Bearer <device token> (run `board login`)",
-        ))
+        authenticate_parts(parts, state, false).await
+    }
+}
+
+impl FromRequestParts<AppState> for ApprovedCaller {
+    type Rejection = Error;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self> {
+        authenticate_parts(parts, state, true).await.map(Self)
     }
 }

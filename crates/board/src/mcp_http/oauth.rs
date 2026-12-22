@@ -45,6 +45,18 @@ const MAX_LOGIN_FAILURES_PER_WINDOW: usize = 10;
 const MAX_GLOBAL_LOGIN_FAILURES_PER_WINDOW: usize = 20;
 const MAX_TRACKED_FAILURE_IPS: usize = 1024;
 const LOGIN_FAILURE_WINDOW_SECS: i64 = 600;
+/// Sliding window duration for `POST /oauth/register` rate limiting (10 minutes).
+pub const DCR_RATE_LIMIT_WINDOW_SECS: i64 = 600;
+/// Maximum `POST /oauth/register` attempts per client IP per sliding window.
+pub const MAX_DCR_PER_IP_PER_WINDOW: usize = 20;
+/// Maximum global `POST /oauth/register` attempts across all IPs per sliding window.
+pub const MAX_GLOBAL_DCR_PER_WINDOW: usize = 60;
+/// Maximum distinct IP entries retained in the in-memory DCR rate-limit tracker.
+pub const MAX_TRACKED_DCR_IPS: usize = 1024;
+/// Age after which a DCR client with no active tokens or in-flight auth is pruned (1 hour).
+pub const STALE_DCR_CLIENT_TTL_SECS: i64 = 3600;
+/// Hard cap on stored rows in `oauth_clients` to bound shared volume growth.
+pub const MAX_OAUTH_CLIENTS: usize = 256;
 
 /// Injectable clock for deterministic expiry and rate-limit tests.
 pub type Clock = Arc<dyn Fn() -> Timestamp + Send + Sync>;
@@ -224,10 +236,114 @@ impl OAuthError {
     }
 }
 
-#[derive(Default)]
-struct LoginFailureTracker {
+#[derive(Debug, Clone)]
+pub enum RegisterClientError {
+    Invalid(OAuthError),
+    RateLimited(OAuthError),
+    CapacityExceeded(OAuthError),
+    ServerError(OAuthError),
+}
+
+impl RegisterClientError {
+    pub fn oauth_error(&self) -> &OAuthError {
+        match self {
+            Self::Invalid(err)
+            | Self::RateLimited(err)
+            | Self::CapacityExceeded(err)
+            | Self::ServerError(err) => err,
+        }
+    }
+
+    pub fn into_oauth_error(self) -> OAuthError {
+        match self {
+            Self::Invalid(err)
+            | Self::RateLimited(err)
+            | Self::CapacityExceeded(err)
+            | Self::ServerError(err) => err,
+        }
+    }
+}
+
+struct SlidingWindowRateLimiter {
+    window: TimeDelta,
+    max_per_ip: usize,
+    max_global: usize,
+    max_tracked_ips: usize,
     global: VecDeque<Timestamp>,
     per_ip: HashMap<String, VecDeque<Timestamp>>,
+}
+
+impl SlidingWindowRateLimiter {
+    fn new(window_secs: i64, max_per_ip: usize, max_global: usize, max_tracked_ips: usize) -> Self {
+        Self {
+            window: TimeDelta::seconds(window_secs),
+            max_per_ip,
+            max_global,
+            max_tracked_ips,
+            global: VecDeque::new(),
+            per_ip: HashMap::new(),
+        }
+    }
+
+    fn is_limited(&mut self, client_ip: &str, now: Timestamp) -> bool {
+        let cutoff = now - self.window;
+        while self.global.front().is_some_and(|t| *t <= cutoff) {
+            self.global.pop_front();
+        }
+        if self.global.len() >= self.max_global {
+            return true;
+        }
+        if let Some(entry) = self.per_ip.get_mut(client_ip) {
+            while entry.front().is_some_and(|t| *t <= cutoff) {
+                entry.pop_front();
+            }
+            if entry.is_empty() {
+                self.per_ip.remove(client_ip);
+                return false;
+            }
+            return entry.len() >= self.max_per_ip;
+        }
+        false
+    }
+
+    fn record(&mut self, client_ip: &str, now: Timestamp) {
+        let cutoff = now - self.window;
+        while self.global.front().is_some_and(|t| *t <= cutoff) {
+            self.global.pop_front();
+        }
+        self.global.push_back(now);
+
+        self.per_ip.retain(|_, q| {
+            while q.front().is_some_and(|t| *t <= cutoff) {
+                q.pop_front();
+            }
+            !q.is_empty()
+        });
+        if !self.per_ip.contains_key(client_ip)
+            && self.per_ip.len() >= self.max_tracked_ips
+            && let Some(oldest_key) = self
+                .per_ip
+                .iter()
+                .min_by_key(|(_, q)| q.back().copied())
+                .map(|(k, _)| k.clone())
+        {
+            self.per_ip.remove(&oldest_key);
+        }
+        if self.max_tracked_ips > 0 {
+            self.per_ip
+                .entry(client_ip.to_owned())
+                .or_default()
+                .push_back(now);
+        }
+    }
+
+    fn check_and_record(&mut self, client_ip: &str, now: Timestamp) -> bool {
+        if self.is_limited(client_ip, now) {
+            return false;
+        }
+        self.record(client_ip, now);
+        true
+    }
 }
 
 #[derive(Clone)]
@@ -235,7 +351,8 @@ pub struct OAuthStore {
     db: Arc<Mutex<Connection>>,
     settings: OAuthSettings,
     clock: Clock,
-    login_failures: Arc<Mutex<LoginFailureTracker>>,
+    login_failures: Arc<Mutex<SlidingWindowRateLimiter>>,
+    dcr_registrations: Arc<Mutex<SlidingWindowRateLimiter>>,
 }
 
 impl OAuthStore {
@@ -297,7 +414,17 @@ impl OAuthStore {
                  scope TEXT NOT NULL,
                  expires_at INTEGER NOT NULL,
                  revoked_at INTEGER
-             );",
+             );
+             CREATE INDEX IF NOT EXISTS idx_oauth_clients_created_at
+                 ON oauth_clients(created_at);
+             CREATE INDEX IF NOT EXISTS idx_oauth_access_tokens_client_id
+                 ON oauth_access_tokens(client_id);
+             CREATE INDEX IF NOT EXISTS idx_oauth_refresh_tokens_client_id
+                 ON oauth_refresh_tokens(client_id);
+             CREATE INDEX IF NOT EXISTS idx_oauth_auth_requests_client_id
+                 ON oauth_auth_requests(client_id);
+             CREATE INDEX IF NOT EXISTS idx_oauth_auth_codes_client_id
+                 ON oauth_auth_codes(client_id);",
         )
         .context("initializing oauth schema")?;
 
@@ -305,7 +432,18 @@ impl OAuthStore {
             db: Arc::new(Mutex::new(conn)),
             settings,
             clock,
-            login_failures: Arc::new(Mutex::new(LoginFailureTracker::default())),
+            login_failures: Arc::new(Mutex::new(SlidingWindowRateLimiter::new(
+                LOGIN_FAILURE_WINDOW_SECS,
+                MAX_LOGIN_FAILURES_PER_WINDOW,
+                MAX_GLOBAL_LOGIN_FAILURES_PER_WINDOW,
+                MAX_TRACKED_FAILURE_IPS,
+            ))),
+            dcr_registrations: Arc::new(Mutex::new(SlidingWindowRateLimiter::new(
+                DCR_RATE_LIMIT_WINDOW_SECS,
+                MAX_DCR_PER_IP_PER_WINDOW,
+                MAX_GLOBAL_DCR_PER_WINDOW,
+                MAX_TRACKED_DCR_IPS,
+            ))),
         })
     }
 
@@ -353,17 +491,28 @@ impl OAuthStore {
     pub fn register_client(
         &self,
         req: RegisterClientRequest,
-    ) -> std::result::Result<RegisterClientResponse, OAuthError> {
+        client_ip: &str,
+    ) -> std::result::Result<RegisterClientResponse, RegisterClientError> {
+        let now_ts = (self.clock)();
+        let now = now_ts.timestamp();
+        if !self.check_and_record_dcr_attempt(client_ip, now_ts) {
+            return Err(RegisterClientError::RateLimited(OAuthError::new(
+                "temporarily_unavailable",
+                "too many client registration requests; try again later",
+            )));
+        }
+
         if req.redirect_uris.is_empty() || req.redirect_uris.len() > MAX_REDIRECT_URIS_PER_CLIENT {
-            return Err(OAuthError::new(
+            return Err(RegisterClientError::Invalid(OAuthError::new(
                 "invalid_redirect_uri",
                 format!(
                     "redirect_uris must contain between 1 and {MAX_REDIRECT_URIS_PER_CLIENT} URIs"
                 ),
-            ));
+            )));
         }
         for uri in &req.redirect_uris {
-            self.validate_redirect_uri(uri)?;
+            self.validate_redirect_uri(uri)
+                .map_err(RegisterClientError::Invalid)?;
         }
         let auth_method = req
             .token_endpoint_auth_method
@@ -372,28 +521,28 @@ impl OAuthStore {
             auth_method.as_str(),
             "none" | "client_secret_post" | "client_secret_basic"
         ) {
-            return Err(OAuthError::new(
+            return Err(RegisterClientError::Invalid(OAuthError::new(
                 "invalid_client_metadata",
                 format!("unsupported token_endpoint_auth_method: {auth_method}"),
-            ));
+            )));
         }
         if let Some(ref grants) = req.grant_types
             && grants
                 .iter()
                 .any(|g| !matches!(g.as_str(), "authorization_code" | "refresh_token"))
         {
-            return Err(OAuthError::new(
+            return Err(RegisterClientError::Invalid(OAuthError::new(
                 "invalid_client_metadata",
                 "only authorization_code and refresh_token grant types are supported",
-            ));
+            )));
         }
         if let Some(ref resp) = req.response_types
             && resp.iter().any(|r| r != "code")
         {
-            return Err(OAuthError::new(
+            return Err(RegisterClientError::Invalid(OAuthError::new(
                 "invalid_client_metadata",
                 "only response_type=code is supported",
-            ));
+            )));
         }
         let client_name = req.client_name.map(|n| {
             n.trim()
@@ -410,15 +559,59 @@ impl OAuthStore {
             let hash = sha256_hex(&secret);
             (Some(secret), Some(hash), Some(0))
         };
-        let now = (self.clock)().timestamp();
-        let redirect_uris_json = serde_json::to_string(&req.redirect_uris)
-            .map_err(|e| OAuthError::new("server_error", format!("serializing URIs: {e}")))?;
+        let redirect_uris_json = serde_json::to_string(&req.redirect_uris).map_err(|e| {
+            RegisterClientError::ServerError(OAuthError::new(
+                "server_error",
+                format!("serializing URIs: {e}"),
+            ))
+        })?;
 
-        let db = self
+        let static_client_id = self
+            .settings
+            .static_client
+            .as_ref()
+            .map(|c| c.client_id.as_str());
+
+        let mut db = self
             .db
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        db.execute(
+        let tx = db.transaction().map_err(|e| {
+            RegisterClientError::ServerError(OAuthError::new(
+                "server_error",
+                format!("starting client registration tx: {e}"),
+            ))
+        })?;
+
+        let pruned = prune_stale_clients(&tx, now, static_client_id).map_err(|e| {
+            RegisterClientError::ServerError(OAuthError::new(
+                "server_error",
+                format!("pruning stale clients: {e}"),
+            ))
+        })?;
+        if pruned > 0 {
+            tracing::debug!(pruned, "pruned stale unused OAuth DCR clients");
+        }
+
+        let current_clients: i64 = tx
+            .query_row("SELECT COUNT(*) FROM oauth_clients", [], |r| r.get(0))
+            .map_err(|e| {
+                RegisterClientError::ServerError(OAuthError::new(
+                    "server_error",
+                    format!("counting clients: {e}"),
+                ))
+            })?;
+        if current_clients >= MAX_OAUTH_CLIENTS as i64 {
+            let _ = tx.commit();
+            return Err(RegisterClientError::CapacityExceeded(OAuthError::new(
+                "temporarily_unavailable",
+                format!(
+                    "maximum number of registered OAuth clients ({MAX_OAUTH_CLIENTS}) reached; try again later"
+                ),
+            )));
+        }
+
+        tx.execute(
             "INSERT INTO oauth_clients \
              (client_id, client_secret_hash, auth_method, client_name, redirect_uris_json, created_at) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -431,7 +624,18 @@ impl OAuthStore {
                 now
             ],
         )
-        .map_err(|e| OAuthError::new("server_error", format!("saving client: {e}")))?;
+        .map_err(|e| {
+            RegisterClientError::ServerError(OAuthError::new(
+                "server_error",
+                format!("saving client: {e}"),
+            ))
+        })?;
+        tx.commit().map_err(|e| {
+            RegisterClientError::ServerError(OAuthError::new(
+                "server_error",
+                format!("committing client registration: {e}"),
+            ))
+        })?;
 
         Ok(RegisterClientResponse {
             client_id,
@@ -999,24 +1203,7 @@ impl OAuthStore {
             .login_failures
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let cutoff = now - TimeDelta::seconds(LOGIN_FAILURE_WINDOW_SECS);
-        while tracker.global.front().is_some_and(|t| *t < cutoff) {
-            tracker.global.pop_front();
-        }
-        if tracker.global.len() >= MAX_GLOBAL_LOGIN_FAILURES_PER_WINDOW {
-            return true;
-        }
-        if let Some(entry) = tracker.per_ip.get_mut(client_ip) {
-            while entry.front().is_some_and(|t| *t < cutoff) {
-                entry.pop_front();
-            }
-            if entry.is_empty() {
-                tracker.per_ip.remove(client_ip);
-                return false;
-            }
-            return entry.len() >= MAX_LOGIN_FAILURES_PER_WINDOW;
-        }
-        false
+        tracker.is_limited(client_ip, now)
     }
 
     fn record_login_failure(&self, client_ip: &str, now: Timestamp) {
@@ -1024,34 +1211,53 @@ impl OAuthStore {
             .login_failures
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let cutoff = now - TimeDelta::seconds(LOGIN_FAILURE_WINDOW_SECS);
-        while tracker.global.front().is_some_and(|t| *t < cutoff) {
-            tracker.global.pop_front();
-        }
-        tracker.global.push_back(now);
-
-        tracker.per_ip.retain(|_, q| {
-            while q.front().is_some_and(|t| *t < cutoff) {
-                q.pop_front();
-            }
-            !q.is_empty()
-        });
-        if !tracker.per_ip.contains_key(client_ip)
-            && tracker.per_ip.len() >= MAX_TRACKED_FAILURE_IPS
-            && let Some(oldest_key) = tracker
-                .per_ip
-                .iter()
-                .min_by_key(|(_, q)| q.back().copied())
-                .map(|(k, _)| k.clone())
-        {
-            tracker.per_ip.remove(&oldest_key);
-        }
-        tracker
-            .per_ip
-            .entry(client_ip.to_owned())
-            .or_default()
-            .push_back(now);
+        tracker.record(client_ip, now);
     }
+
+    fn check_and_record_dcr_attempt(&self, client_ip: &str, now: Timestamp) -> bool {
+        let mut tracker = self
+            .dcr_registrations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tracker.check_and_record(client_ip, now)
+    }
+}
+
+fn prune_stale_clients(
+    tx: &rusqlite::Transaction<'_>,
+    now: i64,
+    static_client_id: Option<&str>,
+) -> rusqlite::Result<usize> {
+    let stale_cutoff = now.saturating_sub(STALE_DCR_CLIENT_TTL_SECS);
+    tx.execute(
+        "DELETE FROM oauth_clients \
+         WHERE created_at <= ?1 \
+           AND (?3 IS NULL OR client_id != ?3) \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM oauth_access_tokens t \
+               WHERE t.client_id = oauth_clients.client_id \
+                 AND t.revoked_at IS NULL \
+                 AND t.expires_at > ?2 \
+           ) \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM oauth_refresh_tokens t \
+               WHERE t.client_id = oauth_clients.client_id \
+                 AND t.revoked_at IS NULL \
+                 AND t.expires_at > ?2 \
+           ) \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM oauth_auth_requests r \
+               WHERE r.client_id = oauth_clients.client_id \
+                 AND r.expires_at > ?2 \
+           ) \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM oauth_auth_codes c \
+               WHERE c.client_id = oauth_clients.client_id \
+                 AND c.used_at IS NULL \
+                 AND c.expires_at > ?2 \
+           )",
+        params![stale_cutoff, now, static_client_id],
+    )
 }
 
 #[derive(Debug)]
@@ -1310,9 +1516,12 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     use super::{
-        AUTH_REQUEST_TTL_SECS, AuthorizeFormError, AuthorizeQuery, Clock,
-        MAX_GLOBAL_LOGIN_FAILURES_PER_WINDOW, OAuthSettings, OAuthStore, PassphraseHash,
-        StaticClient, constant_time_str_eq,
+        ACCESS_TOKEN_TTL_SECS, AUTH_REQUEST_TTL_SECS, AuthorizeFormError, AuthorizeQuery, Clock,
+        DCR_RATE_LIMIT_WINDOW_SECS, MAX_DCR_PER_IP_PER_WINDOW, MAX_GLOBAL_DCR_PER_WINDOW,
+        MAX_GLOBAL_LOGIN_FAILURES_PER_WINDOW, MAX_OAUTH_CLIENTS, MAX_TRACKED_DCR_IPS,
+        OAuthSettings, OAuthStore, PassphraseHash, REFRESH_TOKEN_TTL_SECS, RegisterClientError,
+        RegisterClientRequest, STALE_DCR_CLIENT_TTL_SECS, SlidingWindowRateLimiter, StaticClient,
+        TokenRequest, constant_time_str_eq,
     };
 
     const TEST_PASSPHRASE: &str = "correct-horse-battery-staple-99";
@@ -1473,5 +1682,388 @@ mod tests {
             .expect("valid request_id must not be locked out by prior bogus request_ids");
         assert!(redirect.contains("code="), "{redirect}");
         assert!(redirect.contains("state=test-state"), "{redirect}");
+    }
+
+    fn dcr_request(name: &str) -> RegisterClientRequest {
+        RegisterClientRequest {
+            redirect_uris: vec![TEST_REDIRECT_URI.to_owned()],
+            client_name: Some(name.to_owned()),
+            token_endpoint_auth_method: Some("none".to_owned()),
+            grant_types: None,
+            response_types: None,
+        }
+    }
+
+    fn authorize_and_exchange_client(
+        store: &OAuthStore,
+        client_id: &str,
+        client_secret: Option<&str>,
+    ) -> super::TokenResponse {
+        let verifier = "oauth_unit_test_pkce_verifier_0123456789_abcdefghijklmnop";
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let pending = store
+            .begin_authorize(&AuthorizeQuery {
+                response_type: "code".to_owned(),
+                client_id: client_id.to_owned(),
+                redirect_uri: TEST_REDIRECT_URI.to_owned(),
+                code_challenge: challenge,
+                code_challenge_method: "S256".to_owned(),
+                state: None,
+                scope: None,
+            })
+            .unwrap();
+        let redirect = store
+            .complete_authorize(&pending.request_id, TEST_PASSPHRASE, true, "127.0.0.1")
+            .unwrap();
+        let code = url::Url::parse(&redirect)
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .unwrap()
+            .1
+            .into_owned();
+        store
+            .exchange_token(
+                &TokenRequest {
+                    grant_type: "authorization_code".to_owned(),
+                    code: Some(code),
+                    redirect_uri: Some(TEST_REDIRECT_URI.to_owned()),
+                    client_id: Some(client_id.to_owned()),
+                    client_secret: client_secret.map(str::to_owned),
+                    code_verifier: Some(verifier.to_owned()),
+                    refresh_token: None,
+                },
+                None,
+            )
+            .unwrap()
+    }
+
+    fn oauth_client_exists(store: &OAuthStore, client_id: &str) -> bool {
+        let db = store.db.lock().unwrap();
+        db.query_row(
+            "SELECT 1 FROM oauth_clients WHERE client_id = ?1",
+            [client_id],
+            |_| Ok(()),
+        )
+        .is_ok()
+    }
+
+    fn oauth_client_count(store: &OAuthStore) -> usize {
+        let db = store.db.lock().unwrap();
+        let count: i64 = db
+            .query_row("SELECT COUNT(*) FROM oauth_clients", [], |r| r.get(0))
+            .unwrap();
+        usize::try_from(count).unwrap()
+    }
+
+    #[test]
+    fn sliding_window_rate_limiter_bounds_tracked_ips_and_expires_window() {
+        let mut limiter = SlidingWindowRateLimiter::new(60, 2, 100, 3);
+        let t0 = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+
+        assert!(limiter.check_and_record("ip-1", t0));
+        assert!(limiter.check_and_record("ip-2", t0 + TimeDelta::seconds(1)));
+        assert!(limiter.check_and_record("ip-3", t0 + TimeDelta::seconds(2)));
+        assert_eq!(limiter.per_ip.len(), 3);
+
+        // Recording a 4th IP evicts the least-recently-active IP (ip-1).
+        assert!(limiter.check_and_record("ip-4", t0 + TimeDelta::seconds(3)));
+        assert_eq!(limiter.per_ip.len(), 3);
+        assert!(!limiter.per_ip.contains_key("ip-1"));
+        assert!(limiter.per_ip.contains_key("ip-4"));
+
+        // Touching ip-2 refreshes its recency so ip-3 becomes oldest and gets evicted next.
+        assert!(limiter.check_and_record("ip-2", t0 + TimeDelta::seconds(4)));
+        assert!(!limiter.check_and_record("ip-2", t0 + TimeDelta::seconds(4)));
+        assert!(limiter.check_and_record("ip-5", t0 + TimeDelta::seconds(5)));
+        assert_eq!(limiter.per_ip.len(), 3);
+        assert!(!limiter.per_ip.contains_key("ip-3"));
+        assert!(limiter.per_ip.contains_key("ip-2"));
+
+        // Advancing past the window expires all prior entries.
+        assert!(limiter.check_and_record("ip-2", t0 + TimeDelta::seconds(65)));
+        assert_eq!(limiter.per_ip.len(), 1);
+        assert_eq!(limiter.global.len(), 1);
+    }
+
+    #[test]
+    fn dcr_rate_limiting_enforces_per_ip_global_and_window_recovery() {
+        let (store, now, _dir) = test_store();
+
+        // Single IP can register up to MAX_DCR_PER_IP_PER_WINDOW times.
+        for i in 0..MAX_DCR_PER_IP_PER_WINDOW {
+            store
+                .register_client(dcr_request(&format!("ip-a-{i}")), "203.0.113.1")
+                .unwrap();
+        }
+        // Further attempts from the same IP are rejected with RateLimited without consuming global quota.
+        for _ in 0..5 {
+            let err = store
+                .register_client(dcr_request("ip-a-extra"), "203.0.113.1")
+                .unwrap_err();
+            assert!(
+                matches!(err, RegisterClientError::RateLimited(ref e) if e.error == "temporarily_unavailable"),
+                "expected RateLimited, got {err:?}"
+            );
+        }
+
+        // Other IPs can still consume the remaining global quota.
+        let remaining_global = MAX_GLOBAL_DCR_PER_WINDOW - MAX_DCR_PER_IP_PER_WINDOW;
+        for i in 0..remaining_global {
+            let ip = format!("203.0.113.{}", 10 + (i / MAX_DCR_PER_IP_PER_WINDOW));
+            store
+                .register_client(dcr_request(&format!("other-{i}")), &ip)
+                .unwrap();
+        }
+
+        // Once global quota is full, a brand-new IP is rejected and not inserted into per_ip.
+        let err = store
+            .register_client(dcr_request("global-blocked"), "198.51.100.99")
+            .unwrap_err();
+        assert!(
+            matches!(err, RegisterClientError::RateLimited(ref e) if e.error == "temporarily_unavailable"),
+            "expected global RateLimited, got {err:?}"
+        );
+        {
+            let tracker = store.dcr_registrations.lock().unwrap();
+            assert!(!tracker.per_ip.contains_key("198.51.100.99"));
+            assert!(tracker.per_ip.len() <= MAX_TRACKED_DCR_IPS);
+        }
+
+        // Still rate-limited 1 second before the window expires.
+        *now.lock().unwrap() += TimeDelta::seconds(DCR_RATE_LIMIT_WINDOW_SECS - 1);
+        assert!(matches!(
+            store.register_client(dcr_request("still-limited"), "198.51.100.99"),
+            Err(RegisterClientError::RateLimited(_))
+        ));
+
+        // Advancing the final second expires the sliding window and allows registrations again.
+        *now.lock().unwrap() += TimeDelta::seconds(1);
+        store
+            .register_client(dcr_request("recovered-ip-a"), "203.0.113.1")
+            .unwrap();
+        store
+            .register_client(dcr_request("recovered-ip-d"), "198.51.100.99")
+            .unwrap();
+    }
+
+    #[test]
+    fn dcr_prunes_stale_unused_clients_and_preserves_active_token_and_static_clients() {
+        let (store, now, _dir) = test_store();
+
+        let unused = store
+            .register_client(dcr_request("unused"), "203.0.113.1")
+            .unwrap();
+        let active_refresh = store
+            .register_client(dcr_request("active-refresh"), "203.0.113.1")
+            .unwrap();
+        let active_access_only = store
+            .register_client(dcr_request("active-access-only"), "203.0.113.1")
+            .unwrap();
+        let revoked_both = store
+            .register_client(dcr_request("revoked-both"), "203.0.113.1")
+            .unwrap();
+        let inflight_auth = store
+            .register_client(dcr_request("inflight-auth"), "203.0.113.1")
+            .unwrap();
+
+        // Issue active tokens for active_refresh (at t=0) and revoked_both (at t=0).
+        let active_refresh_tok =
+            authorize_and_exchange_client(&store, &active_refresh.client_id, None);
+        let _revoked_tok = authorize_and_exchange_client(&store, &revoked_both.client_id, None);
+
+        // Advance slightly (100s) and issue tokens for active_access_only so its access token
+        // remains valid at t=STALE_DCR_CLIENT_TTL_SECS even after its refresh token is revoked.
+        *now.lock().unwrap() += TimeDelta::seconds(100);
+        let active_access_tok =
+            authorize_and_exchange_client(&store, &active_access_only.client_id, None);
+        {
+            let ts = now.lock().unwrap().timestamp();
+            let db = store.db.lock().unwrap();
+            db.execute(
+                "UPDATE oauth_refresh_tokens SET revoked_at = ?1 WHERE client_id = ?2",
+                rusqlite::params![ts, &active_access_only.client_id],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE oauth_access_tokens SET revoked_at = ?1 WHERE client_id = ?2",
+                rusqlite::params![ts, &revoked_both.client_id],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE oauth_refresh_tokens SET revoked_at = ?1 WHERE client_id = ?2",
+                rusqlite::params![ts, &revoked_both.client_id],
+            )
+            .unwrap();
+        }
+
+        // Just before STALE_DCR_CLIENT_TTL_SECS, unused clients are not yet stale.
+        *now.lock().unwrap() += TimeDelta::seconds(STALE_DCR_CLIENT_TTL_SECS - 101);
+        let _ = store
+            .register_client(dcr_request("pre-ttl"), "203.0.113.2")
+            .unwrap();
+        assert!(oauth_client_exists(&store, &unused.client_id));
+        assert!(oauth_client_exists(&store, &revoked_both.client_id));
+
+        // Start an in-flight authorize request on inflight_auth right before the stale TTL hits.
+        let verifier = "inflight_verifier_0123456789_abcdefghijklmnopqrstuvwxyz_12";
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        store
+            .begin_authorize(&AuthorizeQuery {
+                response_type: "code".to_owned(),
+                client_id: inflight_auth.client_id.clone(),
+                redirect_uri: TEST_REDIRECT_URI.to_owned(),
+                code_challenge: challenge,
+                code_challenge_method: "S256".to_owned(),
+                state: None,
+                scope: None,
+            })
+            .unwrap();
+
+        // Reaching STALE_DCR_CLIENT_TTL_SECS prunes unused & revoked-token clients while keeping
+        // clients with an active refresh token, an active access token, or an in-flight auth request.
+        *now.lock().unwrap() += TimeDelta::seconds(1);
+        let _ = store
+            .register_client(dcr_request("trigger-prune"), "203.0.113.2")
+            .unwrap();
+        assert!(!oauth_client_exists(&store, &unused.client_id));
+        assert!(!oauth_client_exists(&store, &revoked_both.client_id));
+        assert!(oauth_client_exists(&store, &active_refresh.client_id));
+        assert!(oauth_client_exists(&store, &active_access_only.client_id));
+        assert!(oauth_client_exists(&store, &inflight_auth.client_id));
+        assert!(store.verify_access_token(&active_access_tok.access_token));
+
+        // active_refresh can still rotate its refresh token (even after its 1h access token expired).
+        let rotated = store
+            .exchange_token(
+                &TokenRequest {
+                    grant_type: "refresh_token".to_owned(),
+                    code: None,
+                    redirect_uri: None,
+                    client_id: Some(active_refresh.client_id.clone()),
+                    client_secret: None,
+                    code_verifier: None,
+                    refresh_token: Some(active_refresh_tok.refresh_token),
+                },
+                None,
+            )
+            .unwrap();
+        assert!(store.verify_access_token(&rotated.access_token));
+
+        // Once active_access_only's access token and inflight_auth's auth request expire, they are pruned.
+        *now.lock().unwrap() +=
+            TimeDelta::seconds(AUTH_REQUEST_TTL_SECS.max(ACCESS_TOKEN_TTL_SECS) + 200);
+        let _ = store
+            .register_client(dcr_request("trigger-prune-2"), "203.0.113.3")
+            .unwrap();
+        assert!(!oauth_client_exists(&store, &active_access_only.client_id));
+        assert!(!oauth_client_exists(&store, &inflight_auth.client_id));
+        assert!(oauth_client_exists(&store, &active_refresh.client_id));
+
+        // Once active_refresh's 90-day refresh token also expires, it becomes eligible for pruning.
+        *now.lock().unwrap() += TimeDelta::seconds(REFRESH_TOKEN_TTL_SECS + 1);
+        let _ = store
+            .register_client(dcr_request("trigger-prune-3"), "203.0.113.4")
+            .unwrap();
+        assert!(!oauth_client_exists(&store, &active_refresh.client_id));
+
+        // Configured static_client remains unaffected throughout.
+        let static_tok =
+            authorize_and_exchange_client(&store, "static-client", Some("static-secret"));
+        assert!(store.verify_access_token(&static_tok.access_token));
+    }
+
+    #[test]
+    fn dcr_enforces_hard_row_cap_without_evicting_active_clients_or_static_client() {
+        let (store, now, _dir) = test_store();
+
+        // Fill oauth_clients to MAX_OAUTH_CLIENTS across rate-limit windows while staying
+        // younger than STALE_DCR_CLIENT_TTL_SECS so nothing ages out yet.
+        let mut active_ids = Vec::new();
+        for i in 0..MAX_OAUTH_CLIENTS {
+            if i > 0 && i % MAX_GLOBAL_DCR_PER_WINDOW == 0 {
+                *now.lock().unwrap() += TimeDelta::seconds(DCR_RATE_LIMIT_WINDOW_SECS);
+            }
+            let ip = format!("203.0.113.{}", (i / MAX_DCR_PER_IP_PER_WINDOW) % 250);
+            let reg = store
+                .register_client(dcr_request(&format!("cap-{i}")), &ip)
+                .unwrap();
+            if i < 3 {
+                let _ = authorize_and_exchange_client(&store, &reg.client_id, None);
+                active_ids.push(reg.client_id);
+            }
+        }
+        assert_eq!(oauth_client_count(&store), MAX_OAUTH_CLIENTS);
+
+        // Next registration must fail cleanly with CapacityExceeded instead of growing oauth_clients.
+        let err = store
+            .register_client(dcr_request("over-cap"), "198.51.100.1")
+            .unwrap_err();
+        assert!(
+            matches!(err, RegisterClientError::CapacityExceeded(ref e) if e.error == "temporarily_unavailable"),
+            "expected CapacityExceeded, got {err:?}"
+        );
+        assert_eq!(oauth_client_count(&store), MAX_OAUTH_CLIENTS);
+
+        // Configured static_client continues working even when oauth_clients is at capacity.
+        let static_tok =
+            authorize_and_exchange_client(&store, "static-client", Some("static-secret"));
+        assert!(store.verify_access_token(&static_tok.access_token));
+
+        // Advancing past STALE_DCR_CLIENT_TTL_SECS prunes stale unused rows while preserving
+        // all active-token clients, freeing room for new registrations.
+        *now.lock().unwrap() += TimeDelta::seconds(STALE_DCR_CLIENT_TTL_SECS);
+        let recovered = store
+            .register_client(dcr_request("post-prune"), "198.51.100.2")
+            .unwrap();
+        assert!(oauth_client_exists(&store, &recovered.client_id));
+        for active_id in &active_ids {
+            assert!(
+                oauth_client_exists(&store, active_id),
+                "active-token client {active_id} must not be pruned or evicted"
+            );
+        }
+        assert_eq!(oauth_client_count(&store), active_ids.len() + 1);
+    }
+
+    #[test]
+    fn dcr_cap_never_evicts_active_token_clients_even_past_stale_ttl() {
+        let (store, now, _dir) = test_store();
+
+        // Populate MAX_OAUTH_CLIENTS active-token rows (created at t=0, refresh expires in 90d).
+        let t0 = now.lock().unwrap().timestamp();
+        {
+            let db = store.db.lock().unwrap();
+            for i in 0..MAX_OAUTH_CLIENTS {
+                let cid = format!("dcr_active_{i}");
+                let uris = serde_json::to_string(&[TEST_REDIRECT_URI]).unwrap();
+                db.execute(
+                    "INSERT INTO oauth_clients \
+                     (client_id, client_secret_hash, auth_method, client_name, redirect_uris_json, created_at) \
+                     VALUES (?1, NULL, 'none', ?2, ?3, ?4)",
+                    rusqlite::params![&cid, &cid, &uris, t0],
+                )
+                .unwrap();
+                db.execute(
+                    "INSERT INTO oauth_refresh_tokens (token_hash, client_id, scope, expires_at) \
+                     VALUES (?1, ?2, 'board:admin', ?3)",
+                    rusqlite::params![format!("rt_hash_{i}"), &cid, t0 + REFRESH_TOKEN_TTL_SECS],
+                )
+                .unwrap();
+            }
+        }
+        assert_eq!(oauth_client_count(&store), MAX_OAUTH_CLIENTS);
+
+        // Even well past STALE_DCR_CLIENT_TTL_SECS, none of the active-token clients are evicted
+        // and new DCR registrations are rejected cleanly with CapacityExceeded.
+        *now.lock().unwrap() += TimeDelta::seconds(STALE_DCR_CLIENT_TTL_SECS * 2);
+        let err = store
+            .register_client(dcr_request("cannot-evict-active"), "198.51.100.10")
+            .unwrap_err();
+        assert!(
+            matches!(err, RegisterClientError::CapacityExceeded(ref e) if e.error == "temporarily_unavailable"),
+            "expected CapacityExceeded, got {err:?}"
+        );
+        assert_eq!(oauth_client_count(&store), MAX_OAUTH_CLIENTS);
     }
 }

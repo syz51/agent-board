@@ -28,9 +28,9 @@ use crate::ops::devices::{
 use crate::ops::expires;
 use crate::ops::judges::LIVE as LIVE_JUDGE;
 use crate::ops::runs::{
-    RUN_COLUMNS, acquire_conflict_locks, after_merge_ready_at, get as get_run,
+    RUN_COLUMNS, ReviewVerdict, acquire_conflict_locks, after_merge_ready_at, get as get_run,
     has_after_merge_checks, has_det_after_merge_fallback_note, is_standard_upgrade_deploy_pass,
-    new_run_id, run_row, standing_review_pass_for_task,
+    new_run_id, review_verdict, run_row, standing_review_pass_for_task,
 };
 use crate::ops::tasks::{ENTERED_DOING, LAST_RUN, delegate_at_work};
 use crate::ops::usage::{get_bucket, validate_bucket_key};
@@ -91,6 +91,13 @@ const VERDICT_FAST_LANE_REPORTS: u32 = 3;
 /// Required device capability for deterministic `deploy/upgrade.sh --yes` after-merge runs
 /// (auto-advertised by `board watch` whenever `~/.config/agent-board/upgrade.conf` exists).
 const DEPLOY_UPGRADE_CONF_CAPABILITY: &str = "deploy:upgrade-conf";
+/// Bounded scoring boost applied to open `Worker` candidates that need rework on an existing
+/// draft PR / prior review bounce (`review: fail`, dispatcher `review: void`, or prior worker
+/// run + PR URL/evidence). Strictly inside the 5,000-point worker priority band (`2_450.0` >
+/// max rank `2_400.0`, and `2_450.0 + 2_500.0 = 4_950.0 < 5_000.0`) so unfinished draft PRs
+/// land ahead of fresh tasks of the same priority without ever inverting priority (`P1 > P2 >
+/// P3`) or expedited bands.
+pub(crate) const WORKER_REWORK_BOOST: f64 = 2_450.0;
 
 /// Preferred runner for headless single-shot judges (`Review`, `Verdict`, `Triage`, `Goal`,
 /// `Curate`): honors an explicit task-level `preferred_runner` when set, otherwise prefers
@@ -224,6 +231,7 @@ struct Candidate {
     key: String,
     kind: RunKind,
     expedited: bool,
+    rework: bool,
     board: BoardSlug,
     task_id: Option<TaskId>,
     tasks: Vec<TaskId>,
@@ -2463,22 +2471,157 @@ fn load_blocker_fanout(cx: &Ctx<'_>, tasks: &[Task]) -> Result<HashMap<TaskId, u
     Ok(map)
 }
 
-/// Batch-loads note texts for `tasks` (for pre-dispatch file-path extraction).
-fn load_task_notes_text(cx: &Ctx<'_>, tasks: &[Task]) -> Result<HashMap<TaskId, Vec<String>>> {
+struct WorkerNotesAndRework {
+    notes: HashMap<TaskId, Vec<String>>,
+    rework: HashSet<TaskId>,
+}
+
+/// Batch-loads note texts (for pre-dispatch file-path extraction) and identifies open worker
+/// tasks eligible for the bounded draft-PR rework boost:
+/// 1. Any `decision` note carrying `review: fail` (including deterministic
+///    `review: fail (conflict rework)` bounces) or a dispatcher-authored (`dispatch:*`)
+///    `review: void` reopen note; OR
+/// 2. A prior started/succeeded `worker` run (or `task_claimed` event) paired with either
+///    `pr` evidence or a PR URL note recorded at or after that work started.
+fn load_worker_notes_and_rework(cx: &Ctx<'_>, tasks: &[Task]) -> Result<WorkerNotesAndRework> {
     if tasks.is_empty() {
-        return Ok(HashMap::new());
+        return Ok(WorkerNotesAndRework {
+            notes: HashMap::new(),
+            rework: HashSet::new(),
+        });
     }
     let json_ids = crate::store::json_ids(tasks.iter().map(|t| t.id.as_str()));
-    let mut stmt = cx.db.prepare_cached(
-        "SELECT task, text FROM notes WHERE task IN (SELECT value FROM json_each(?1))",
-    )?;
-    let mut map: HashMap<TaskId, Vec<String>> = HashMap::new();
-    let mut rows = stmt.query([&json_ids])?;
-    while let Some(r) = rows.next()? {
-        let tid: TaskId = parse_id(&r.get::<_, String>(0)?)?;
-        map.entry(tid).or_default().push(r.get(1)?);
+    let mut notes_map: HashMap<TaskId, Vec<String>> = HashMap::new();
+    let mut rework: HashSet<TaskId> = HashSet::new();
+    let mut pr_note_latest_at: HashMap<TaskId, i64> = HashMap::new();
+
+    {
+        let mut stmt = cx.db.prepare_cached(
+            "SELECT task, agent, kind, text, at FROM notes \
+             WHERE task IN (SELECT value FROM json_each(?1))",
+        )?;
+        let mut rows = stmt.query([&json_ids])?;
+        while let Some(r) = rows.next()? {
+            let tid: TaskId = parse_id(&r.get::<_, String>(0)?)?;
+            let agent_raw: String = r.get(1)?;
+            let kind_raw: String = r.get(2)?;
+            let text: String = r.get(3)?;
+            let at_ms: i64 = r.get(4)?;
+
+            if kind_raw == "decision" {
+                match review_verdict(&text) {
+                    Some(ReviewVerdict::Fail) => {
+                        rework.insert(tid.clone());
+                    }
+                    Some(ReviewVerdict::Void)
+                        if agent_raw
+                            .parse::<AgentId>()
+                            .is_ok_and(|a| a.source() == board_proto::AgentSource::Dispatch) =>
+                    {
+                        rework.insert(tid.clone());
+                    }
+                    _ => {}
+                }
+            }
+            if note_has_pr_url(&text) {
+                pr_note_latest_at
+                    .entry(tid.clone())
+                    .and_modify(|cur| *cur = (*cur).max(at_ms))
+                    .or_insert(at_ms);
+            }
+            notes_map.entry(tid).or_default().push(text);
+        }
     }
-    Ok(map)
+
+    let unchecked: Vec<&TaskId> = tasks
+        .iter()
+        .map(|t| &t.id)
+        .filter(|tid| !rework.contains(*tid))
+        .collect();
+    if unchecked.is_empty() {
+        return Ok(WorkerNotesAndRework {
+            notes: notes_map,
+            rework,
+        });
+    }
+
+    let unchecked_json = crate::store::json_ids(unchecked.iter().map(|id| id.as_str()));
+    let mut pr_evidence_tasks: HashSet<TaskId> = HashSet::new();
+    {
+        let mut stmt = cx.db.prepare_cached(
+            "SELECT DISTINCT task FROM evidence \
+             WHERE task IN (SELECT value FROM json_each(?1)) \
+               AND kind = 'pr'",
+        )?;
+        let mut rows = stmt.query([&unchecked_json])?;
+        while let Some(r) = rows.next()? {
+            pr_evidence_tasks.insert(parse_id(&r.get::<_, String>(0)?)?);
+        }
+    }
+
+    let pr_candidates: Vec<&TaskId> = unchecked
+        .into_iter()
+        .filter(|tid| pr_evidence_tasks.contains(*tid) || pr_note_latest_at.contains_key(*tid))
+        .collect();
+    if pr_candidates.is_empty() {
+        return Ok(WorkerNotesAndRework {
+            notes: notes_map,
+            rework,
+        });
+    }
+
+    let pr_json = crate::store::json_ids(pr_candidates.iter().map(|id| id.as_str()));
+    let mut first_work_at: HashMap<TaskId, i64> = HashMap::new();
+    {
+        let mut stmt = cx.db.prepare_cached(
+            "SELECT task_id, MIN(COALESCE(started_at, created_at)) \
+             FROM runs \
+             WHERE task_id IN (SELECT value FROM json_each(?1)) \
+               AND kind = 'worker' \
+               AND (started_at IS NOT NULL OR state = 'succeeded') \
+             GROUP BY task_id",
+        )?;
+        let mut rows = stmt.query([&pr_json])?;
+        while let Some(r) = rows.next()? {
+            let tid: TaskId = parse_id(&r.get::<_, String>(0)?)?;
+            let at_ms: i64 = r.get(1)?;
+            first_work_at
+                .entry(tid)
+                .and_modify(|cur| *cur = (*cur).min(at_ms))
+                .or_insert(at_ms);
+        }
+    }
+    {
+        let mut stmt = cx.db.prepare_cached(
+            "SELECT task, MIN(at) \
+             FROM events \
+             WHERE task IN (SELECT value FROM json_each(?1)) \
+               AND type = 'task_claimed' \
+             GROUP BY task",
+        )?;
+        let mut rows = stmt.query([&pr_json])?;
+        while let Some(r) = rows.next()? {
+            let tid: TaskId = parse_id(&r.get::<_, String>(0)?)?;
+            let at_ms: i64 = r.get(1)?;
+            first_work_at
+                .entry(tid)
+                .and_modify(|cur| *cur = (*cur).min(at_ms))
+                .or_insert(at_ms);
+        }
+    }
+
+    for (tid, work_at) in first_work_at {
+        if pr_evidence_tasks.contains(&tid)
+            || pr_note_latest_at.get(&tid).is_some_and(|&at| at >= work_at)
+        {
+            rework.insert(tid);
+        }
+    }
+
+    Ok(WorkerNotesAndRework {
+        notes: notes_map,
+        rework,
+    })
 }
 
 /// Batch-loads prior `lease_created` globs recorded for `tasks` (for retry overlap avoidance).
@@ -2633,11 +2776,8 @@ fn collect_likely_paths(
     out
 }
 
-fn note_has_pr_or_none(text: &str) -> bool {
+fn note_has_pr_url(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    if lower.contains("pr: none") || lower.contains("pr:none") {
-        return true;
-    }
     for tok in lower.split_whitespace() {
         let url = tok
             .find("https://")
@@ -2657,6 +2797,14 @@ fn note_has_pr_or_none(text: &str) -> bool {
         }
     }
     false
+}
+
+fn note_has_pr_or_none(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("pr: none") || lower.contains("pr:none") {
+        return true;
+    }
+    note_has_pr_url(&lower)
 }
 
 /// Server-side pre-merge `Review` readiness gate: requires (a) no active managed worker run and
@@ -2854,7 +3002,10 @@ fn enumerate_candidates(
     );
     let ready_auto = load_tasks(cx, &ready_filter, &Vec::new())?;
     let blocker_fanout_map = load_blocker_fanout(cx, &ready_auto)?;
-    let notes_text_map = load_task_notes_text(cx, &ready_auto)?;
+    let WorkerNotesAndRework {
+        notes: notes_text_map,
+        rework: rework_tasks,
+    } = load_worker_notes_and_rework(cx, &ready_auto)?;
     let prior_globs_map = load_prior_lease_globs(cx, &ready_auto)?;
     for task in ready_auto {
         boards_with_ready_auto.insert(task.board.clone());
@@ -2883,10 +3034,12 @@ fn enumerate_candidates(
         let ready_at = task.ready_at.unwrap_or(task.created_at);
         let blocker_fanout = blocker_fanout_map.get(&task.id).copied().unwrap_or(0);
         let task_version = task.version;
+        let rework = rework_tasks.contains(&task.id);
         out.push(Candidate {
             key: format!("worker:{}", task.id),
             kind: RunKind::Worker,
             expedited: task.expedited,
+            rework,
             board: task.board.clone(),
             task_id: Some(task.id.clone()),
             tasks: vec![task.id.clone()],
@@ -3060,6 +3213,7 @@ fn enumerate_candidates(
                 key: format!("review:{}", task.id),
                 kind: RunKind::Review,
                 expedited: task.expedited,
+                rework: false,
                 board: task.board.clone(),
                 task_id: Some(task.id.clone()),
                 tasks: vec![task.id.clone()],
@@ -3189,6 +3343,7 @@ fn enumerate_candidates(
             key: format!("merge:{}", task.id),
             kind: RunKind::Merge,
             expedited: task.expedited,
+            rework: false,
             board: task.board.clone(),
             task_id: Some(task.id.clone()),
             tasks: vec![task.id.clone()],
@@ -3316,6 +3471,7 @@ fn enumerate_candidates(
             key: format!("merge:{}", first.task.id),
             kind: RunKind::Merge,
             expedited: train_expedited,
+            rework: false,
             board: board_slug,
             task_id: Some(first.task.id.clone()),
             tasks: entries.iter().map(|e| e.task.id.clone()).collect(),
@@ -3417,6 +3573,7 @@ fn enumerate_candidates(
             key: format!("review:{}", first.task.id),
             kind: RunKind::Review,
             expedited: train_expedited,
+            rework: false,
             board: board_slug,
             task_id: Some(first.task.id.clone()),
             tasks: entries.iter().map(|e| e.task.id.clone()).collect(),
@@ -3598,6 +3755,7 @@ fn enumerate_candidates(
                 key,
                 kind: RunKind::Verdict,
                 expedited: is_expedited,
+                rework: false,
                 board: board_slug.clone(),
                 task_id: Some(first.id.clone()),
                 tasks: batch.iter().map(|t| t.id.clone()).collect(),
@@ -3684,6 +3842,7 @@ fn enumerate_candidates(
                 key: lock_key.clone(),
                 kind: RunKind::Triage,
                 expedited: true,
+                rework: false,
                 board: fb_board.slug.clone(),
                 task_id: Some(item.id.clone()),
                 tasks: vec![item.id.clone()],
@@ -3759,6 +3918,7 @@ fn enumerate_candidates(
                 key: format!("triage:{}", first.id),
                 kind: RunKind::Triage,
                 expedited: false,
+                rework: false,
                 board: fb_board.slug.clone(),
                 task_id: Some(first.id.clone()),
                 tasks: chunk.iter().map(|t| t.id.clone()).collect(),
@@ -3848,6 +4008,7 @@ fn enumerate_candidates(
             key: lock_key.clone(),
             kind: RunKind::Goal,
             expedited: false,
+            rework: false,
             board: slug.clone(),
             task_id: last_done_task.clone(),
             tasks: last_done_task.into_iter().collect(),
@@ -3943,6 +4104,7 @@ fn enumerate_candidates(
             key: lock_key.clone(),
             kind: RunKind::Curate,
             expedited: false,
+            rework: false,
             board: slug.clone(),
             task_id: None,
             tasks: Vec::new(),
@@ -4047,6 +4209,7 @@ fn enumerate_candidates(
             key: format!("command:{}", run.id),
             kind: RunKind::Command,
             expedited,
+            rework: false,
             board: board_slug.clone(),
             task_id: run.task_id.clone(),
             tasks: run.task_id.iter().cloned().collect(),
@@ -4189,6 +4352,7 @@ fn enumerate_housekeeping(
             key: lock_key.clone(),
             kind: RunKind::Housekeeping,
             expedited,
+            rework: false,
             board,
             task_id: Some(task_id.clone()),
             tasks: vec![task_id.clone()],
@@ -4332,6 +4496,7 @@ fn enumerate_housekeeping(
             key: lock_key.clone(),
             kind: RunKind::Housekeeping,
             expedited: task.expedited,
+            rework: false,
             board: task.board.clone(),
             task_id: Some(task.id.clone()),
             tasks: vec![task.id.clone()],
@@ -6252,12 +6417,24 @@ pub(crate) fn score_candidate_base(
     let kind = w.w_kind * 5_000.0 * kind_factor(input.kind);
 
     // 2. Strict non-overlapping priority band (`expedited P1..P3 > P1 > P2 > P3`, never inverted
-    //    by age/fair-share and strictly inside the 25_000-point inter-kind band gap).
+    //    by age/fair-share and strictly inside the inter-kind band gap). `Worker` uses uniform
+    //    5_000-point priority bands across both normal and expedited levels (still strictly
+    //    inside the 75_000-point `Worker -> Command` gap, 37_500 even at `w_kind = 50`) so
+    //    `rank` (`0..=2_500`) + `WORKER_REWORK_BOOST` (`2_450`) can never invert any priority
+    //    or expedited band.
     let priority = if input.expedited {
-        match input.priority {
-            Priority::P1 => 20_000.0,
-            Priority::P2 => 17_000.0,
-            Priority::P3 => 14_000.0,
+        if input.kind == RunKind::Worker {
+            match input.priority {
+                Priority::P1 => 25_000.0,
+                Priority::P2 => 20_000.0,
+                Priority::P3 => 15_000.0,
+            }
+        } else {
+            match input.priority {
+                Priority::P1 => 20_000.0,
+                Priority::P2 => 17_000.0,
+                Priority::P3 => 14_000.0,
+            }
         }
     } else {
         match input.priority {
@@ -6385,7 +6562,7 @@ fn compute_base_score(
         .get(&cand.board)
         .copied()
         .unwrap_or(0);
-    score_candidate_base(
+    let mut breakdown = score_candidate_base(
         &ScoreInputs {
             now_ms: cx.now_ms(),
             kind: cand.kind,
@@ -6409,7 +6586,11 @@ fn compute_base_score(
             device_repos: repos,
         },
         w,
-    )
+    );
+    if cand.kind == RunKind::Worker && cand.rework {
+        breakdown.rank += WORKER_REWORK_BOOST;
+    }
+    breakdown
 }
 
 /// Stage 5 — Atomic Grant: inserts or updates the `Run` in `leased` state, acquires all
@@ -6542,6 +6723,9 @@ fn grant_candidate(
     }
     if cand.expedited {
         payload["expedited"] = serde_json::json!(true);
+    }
+    if cand.rework {
+        payload["rework"] = serde_json::json!(true);
     }
     if let Some(ref action) = cand.housekeeping_action {
         payload["housekeeping_action"] = serde_json::json!(action);

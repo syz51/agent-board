@@ -1497,8 +1497,11 @@ pub enum AdminCommand {
     Device {
         name: DeviceName,
         /// The token acts as the user (answers asks, administers devices).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "approver")]
         user: bool,
+        /// The token may only call the approved-change endpoints (`board approved ...`).
+        #[arg(long, conflicts_with = "user")]
+        approver: bool,
         /// The server's database file.
         #[arg(long, env = "BOARD_DB")]
         db: std::path::PathBuf,
@@ -1606,13 +1609,34 @@ async fn serve(path: &std::path::Path) -> anyhow::Result<()> {
 #[allow(clippy::disallowed_methods)] // CLI wall-clock boundary
 fn admin(cmd: AdminCommand, json: bool) -> anyhow::Result<()> {
     match cmd {
-        AdminCommand::Device { name, user, db } => {
-            let token = board_server::create_device(&db, &name, user)?;
+        AdminCommand::Device {
+            name,
+            user,
+            approver,
+            db,
+        } => {
+            let kind = if approver {
+                board_server::DeviceTokenKind::Approver
+            } else if user {
+                board_server::DeviceTokenKind::User
+            } else {
+                board_server::DeviceTokenKind::Device
+            };
+            let token = board_server::create_device_with_kind(&db, &name, kind)?;
             println!("{token}");
-            eprintln!(
-                "board: device {name} created; this token is shown once. On the device run \
-                 `board login --server <url> --device {name}` and paste it."
-            );
+            if approver {
+                eprintln!(
+                    "board: approver device {name} created; this token is shown once and is \
+                     accepted only on `board approved` routes. In the device's user home run \
+                     `BOARD_HOME=<user-home> board login --server <url> --device {name}` and \
+                     paste it."
+                );
+            } else {
+                eprintln!(
+                    "board: device {name} created; this token is shown once. On the device run \
+                     `board login --server <url> --device {name}` and paste it."
+                );
+            }
         }
         AdminCommand::TelegramPair { replace, db } => {
             let code = board_server::telegram_pair(&db, replace)?;
@@ -2361,11 +2385,14 @@ async fn dispatch(cli: Cli) -> Result<()> {
             until_reset,
             said,
         })) => {
-            // The user's login, not the session's device token; the agent is recorded.
-            let ctx = Ctx::load_user_login(agent()?)?;
-            let bucket = ops::active_quota_bucket(&home, &ctx)?;
+            // The user home's approver/user login, not the session's device token; the agent is recorded.
+            let user_ctx = Ctx::load_user_login(agent()?)?;
+            let bucket = ops::active_quota_bucket(&home, &user_ctx)?;
+            // Resolving `--until-reset` reads usage buckets, which an approver-only token is
+            // refused on; use the device's regular login when available.
+            let read_ctx = if until_reset { ctx().ok() } else { None };
             let until = ops::resolve_until_for_bucket(
-                &ctx,
+                read_ctx.as_ref().unwrap_or(&user_ctx),
                 &bucket,
                 false,
                 until.as_deref(),
@@ -2380,7 +2407,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 reserve_exempt,
                 until,
             };
-            ops::board_approved(&ctx, &slug, change, said).await?
+            ops::board_approved(&user_ctx, &slug, change, said).await?
         }
         Command::Approved(ApprovedCommand::Usage {
             reserve,
@@ -2390,17 +2417,20 @@ async fn dispatch(cli: Cli) -> Result<()> {
             until_reset,
             said,
         }) => {
-            // The user's login, not the session's device token; the agent is recorded.
-            let ctx = Ctx::load_user_login(agent()?)?;
+            // The user home's approver/user login, not the session's device token; the agent is recorded.
+            let user_ctx = Ctx::load_user_login(agent()?)?;
             let bucket = ops::resolve_usage_bucket(
-                ops::active_quota_bucket(&home, &ctx)?,
+                ops::active_quota_bucket(&home, &user_ctx)?,
                 provider,
                 account,
             )?;
             let is_legacy = bucket.provider == board_proto::LEGACY_USAGE_PROVIDER
                 && bucket.account == board_proto::LEGACY_USAGE_ACCOUNT;
+            // Resolving `--until-reset` reads usage buckets, which an approver-only token is
+            // refused on; use the device's regular login when available.
+            let read_ctx = if until_reset { ctx().ok() } else { None };
             let until = ops::resolve_until_for_bucket(
-                &ctx,
+                read_ctx.as_ref().unwrap_or(&user_ctx),
                 &bucket,
                 !is_legacy,
                 until.as_deref(),
@@ -2408,7 +2438,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 chrono::Utc::now(),
             )
             .await?;
-            ops::usage_approved(&ctx, &bucket, reserve.0, until, said).await?
+            ops::usage_approved(&user_ctx, &bucket, reserve.0, until, said).await?
         }
         Command::Approved(ApprovedCommand::Answer { id, answer, said }) => {
             // The user's login, not the session's device token; the agent is recorded.

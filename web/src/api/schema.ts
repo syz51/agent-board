@@ -322,6 +322,7 @@ export const RUN_EVENT_KINDS = [
 
 export const DEVICE_ROLES = ["control", "runner", "service_host"] as const;
 export const DEVICE_STATUSES = ["online", "stale", "offline"] as const;
+export const DEVICE_STATUS_SOURCES = ["heartbeat", "telemetry", "token_only"] as const;
 export const TAINT_EFFECTS = ["no_schedule", "prefer_no_schedule"] as const;
 export const AUTOTUNE_MODES = ["off", "propose", "apply"] as const;
 export const AUTOTUNE_DECISIONS = [
@@ -404,6 +405,7 @@ export const deviceEntry = object({
   name: string,
   role: withDefault(oneOfOrUnknown(...DEVICE_ROLES), "runner"),
   status: oneOfOrUnknown(...DEVICE_STATUSES),
+  status_source: withDefault(oneOfOrUnknown(...DEVICE_STATUS_SOURCES), "heartbeat"),
   drain: withDefault(boolean, false),
   sleepable: withDefault(boolean, false),
   os: nullable(string),
@@ -417,6 +419,7 @@ export const deviceEntry = object({
   preference: withDefault(integer, 0),
   protocol_features: withDefault(array(string), []),
   heartbeat_at: nullable(timestamp),
+  telemetry_at: nullable(timestamp),
 });
 
 export const usageWindow = object({
@@ -1029,6 +1032,7 @@ export type DeviceCapacity = Decoded<typeof deviceCapacity>;
 export type DeviceEntry = Decoded<typeof deviceEntry>;
 export type DeviceRole = DeviceEntry["role"];
 export type DeviceStatus = DeviceEntry["status"];
+export type DeviceStatusSource = DeviceEntry["status_source"];
 export type UsageWindow = Decoded<typeof usageWindow>;
 export type UsagePace = Decoded<typeof usagePace>;
 export type UsageBucket = Decoded<typeof usageBucket>;

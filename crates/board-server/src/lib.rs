@@ -33,6 +33,7 @@ use board_proto::{BoardSlug, DeviceName};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
+pub use auth::DeviceTokenKind;
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use config::{
     AutotuneConfig, SchedulerConfig, ServerConfig, Settings, TELEGRAM_TOKEN_ENV, TelegramConfig,
@@ -194,6 +195,7 @@ pub fn spawn_sweeper(state: AppState) -> JoinHandle<()> {
                             ops::runs::prune_run_events(cx)?;
                             ops::health::prune_samples(cx)?;
                             ops::feedback::prune_signals(cx)?;
+                            ops::stats::prune_operational_tables(cx)?;
                             Ok(())
                         })
                         .await;
@@ -320,8 +322,23 @@ pub(crate) async fn sweep_temporary(state: &AppState) -> TemporarySweep {
 /// Creates a device (a user device when `user`) in the database at `db_path` and returns
 /// its token, shown once. For `board admin` on the host.
 pub fn create_device(db_path: &Path, name: &DeviceName, user: bool) -> Result<String, Error> {
+    let kind = if user {
+        DeviceTokenKind::User
+    } else {
+        DeviceTokenKind::Device
+    };
+    create_device_with_kind(db_path, name, kind)
+}
+
+/// Creates a device with an explicit [`DeviceTokenKind`] in the database at `db_path` and
+/// returns its token, shown once. For `board admin` on the host.
+pub fn create_device_with_kind(
+    db_path: &Path,
+    name: &DeviceName,
+    kind: DeviceTokenKind,
+) -> Result<String, Error> {
     let db = Db::open(db_path)?;
-    db.create_device(name, user, SystemClock.now())
+    db.create_device_with_kind(name, kind, SystemClock.now())
 }
 
 /// Creates a one-time Telegram pairing code in the database at `db_path` and returns it,

@@ -99,6 +99,14 @@ fn all_open_enums_decode_unknown_and_pin_wire_spellings() {
     );
     assert_open_enum(
         &[
+            (DeviceStatusSource::Heartbeat, "heartbeat"),
+            (DeviceStatusSource::Telemetry, "telemetry"),
+            (DeviceStatusSource::TokenOnly, "token_only"),
+        ],
+        DeviceStatusSource::Unknown,
+    );
+    assert_open_enum(
+        &[
             (ResourceWeight::Light, "light"),
             (ResourceWeight::Standard, "standard"),
             (ResourceWeight::Heavy, "heavy"),
@@ -504,6 +512,39 @@ fn legacy_minimal_v1_payloads_deserialize_without_new_additive_fields() {
     .expect("legacy ApiError JSON must deserialize");
     assert_eq!(err.code, ErrorCode::Invalid);
     assert_eq!(err.next, None);
+
+    // Minimal v1 DeviceInfo (predates `approver`)
+    let info: DeviceInfo = serde_json::from_value(json!({
+        "name": "mac",
+        "user": false,
+        "created_at": ts,
+        "revoked_at": null
+    }))
+    .expect("legacy DeviceInfo JSON must deserialize");
+    assert!(!info.user);
+    assert!(!info.approver);
+
+    // CreateDevice `approver` is strictly additive: omitted when false, explicit when true.
+    let legacy_create: CreateDevice = serde_json::from_value(json!({ "name": "mac" }))
+        .expect("legacy CreateDevice JSON must deserialize");
+    assert!(!legacy_create.approver);
+    assert_eq!(
+        serde_json::to_value(&legacy_create).unwrap(),
+        json!({ "name": "mac" })
+    );
+    let approver_create = CreateDevice {
+        name: "mac-approver".parse().unwrap(),
+        approver: true,
+    };
+    let encoded_approver = serde_json::to_value(&approver_create).unwrap();
+    assert_eq!(
+        encoded_approver,
+        json!({ "name": "mac-approver", "approver": true })
+    );
+    assert_eq!(
+        serde_json::from_value::<CreateDevice>(encoded_approver).unwrap(),
+        approver_create
+    );
 }
 
 #[test]
@@ -514,6 +555,42 @@ fn wire_prefix_and_header_names_stay_stable() {
     assert_eq!(COMMIT_HEADER, "x-board-commit");
     assert_eq!(BUILT_HEADER, "x-board-built");
     assert_eq!(FEATURES_HEADER, "x-board-features");
+}
+
+#[test]
+fn device_entry_status_source_and_telemetry_at_are_v1_additive() {
+    // Older server omitting `status_source` and `telemetry_at` decodes cleanly with defaults.
+    let legacy = json!({
+        "name": "sai",
+        "role": "control",
+        "status": "offline"
+    });
+    let decoded: DeviceEntry = serde_json::from_value(legacy).unwrap();
+    assert_eq!(decoded.status, DeviceStatus::Offline);
+    assert_eq!(decoded.status_source, DeviceStatusSource::Heartbeat);
+    assert_eq!(decoded.telemetry_at, None);
+
+    // Newer server sending telemetry / token_only / future status_source decodes cleanly.
+    let telemetry: DeviceEntry = serde_json::from_value(json!({
+        "name": "sai",
+        "role": "control",
+        "status": "online",
+        "status_source": "telemetry",
+        "telemetry_at": "2026-12-22T20:00:00Z"
+    }))
+    .unwrap();
+    assert_eq!(telemetry.status, DeviceStatus::Online);
+    assert_eq!(telemetry.status_source, DeviceStatusSource::Telemetry);
+    assert!(telemetry.telemetry_at.is_some());
+
+    let future: DeviceEntry = serde_json::from_value(json!({
+        "name": "future-host",
+        "role": "control",
+        "status": "online",
+        "status_source": "future_probe"
+    }))
+    .unwrap();
+    assert_eq!(future.status_source, DeviceStatusSource::Unknown);
 }
 
 /// Mechanized from recurring ablation defect (A1, A2 creating a closed enum without
@@ -532,6 +609,7 @@ fn every_public_enum_in_board_proto_is_classified_open_or_closed() {
         "TaskSize",
         "DeviceRole",
         "DeviceStatus",
+        "DeviceStatusSource",
         "ResourceWeight",
         "TaintEffect",
         "RunKind",

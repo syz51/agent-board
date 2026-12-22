@@ -210,7 +210,7 @@ async fn history_past_the_stats_window_is_pruned_in_batches_keeping_the_newest_e
     // A backlog of old events, more than two batches, and a refused claim. The first is
     // dated 30 days ahead (a clock that ran fast), so the first batch comes back short.
     t.state
-        .write(|cx| {
+        .write(move |cx| {
             cx.db.execute(
                 "INSERT INTO events (at, board, actor, type, task, payload) \
                  VALUES (?1, NULL, 'user', 'board_created', NULL, '{}')",
@@ -404,4 +404,170 @@ async fn event_pages_and_stream_filter_by_type() {
     assert_eq!(live[0].1["type"], "board_updated");
     assert_eq!(live[0].1["payload"]["status"], "active");
     t.state.shutdown();
+}
+
+#[tokio::test]
+async fn prune_operational_tables_bounds_runs_outcomes_wakes_evaluations_and_ended_agents() {
+    use chrono::TimeDelta;
+
+    use crate::ops::stats::{
+        ENDED_AGENTS_RETENTION_DAYS, MAX_DAYS, PrunedOperational, STICKY_WAKES_RETENTION_DAYS,
+    };
+
+    let t = T::new();
+    t.board("factory", &[]).await;
+    t.register("t3:old-ended", None, None).await;
+    t.register("t3:old-owner", None, None).await;
+    t.register("t3:active", None, None).await;
+    t.register("dispatch:mac", None, None).await;
+
+    // `t3:old-owner` owns a task so it must NOT be pruned even after ending.
+    let owned_task = t.task("t3:old-owner", "factory", "Owned task").await;
+    assert!(t.claim("t3:old-owner", &owned_task).await.0.is_success());
+
+    let t0 = t.state.now().timestamp_millis();
+    // Mark old agents as ended (keep `t3:active` running) and insert FK-dependent rows,
+    // runs, run_outcomes, sticky_wakes, and scheduler_evaluations at t0.
+    t.state
+        .write(move |cx| {
+            for agent in ["t3:old-ended", "t3:old-owner", "dispatch:mac"] {
+                cx.db.execute(
+                    "UPDATE agents SET state = 'ended', last_seen = ?1 WHERE id = ?2",
+                    rusqlite::params![t0, agent],
+                )?;
+                cx.db.execute(
+                    "UPDATE runs SET state = 'succeeded', ended_at = ?1, updated_at = ?1 WHERE agent_id = ?2",
+                    rusqlite::params![t0, agent],
+                )?;
+            }
+            cx.db.execute(
+                "INSERT INTO board_members (board, agent, joined_at) VALUES ('factory', 't3:old-ended', ?1)",
+                [t0],
+            )?;
+            cx.db.execute(
+                "INSERT INTO handoffs (agent, now, next, blockers, version, updated_at) VALUES ('t3:old-ended', 'done', 'nothing', '', 1, ?1)",
+                [t0],
+            )?;
+            cx.db.execute(
+                "INSERT INTO touches (agent, repo, path, at) VALUES ('t3:old-ended', 'repo', 'a.rs', ?1)",
+                [t0],
+            )?;
+            // Terminal run + outcome (will age past MAX_DAYS).
+            cx.db.execute(
+                "INSERT INTO runs (id, board, kind, origin, device, runner, state, created_at, ended_at, updated_at) \
+                 VALUES ('run-old-term', 'factory', 'worker', 'managed', 'mac', 'acp', 'succeeded', ?1, ?1, ?1)",
+                [t0],
+            )?;
+            cx.db.execute(
+                "INSERT INTO run_outcomes (run_id, board, kind, terminal_state, recorded_at) \
+                 VALUES ('run-old-term', 'factory', 'worker', 'succeeded', ?1)",
+                [t0],
+            )?;
+            // Active run (must never be pruned regardless of age).
+            cx.db.execute(
+                "INSERT INTO runs (id, board, kind, origin, device, runner, state, created_at, updated_at) \
+                 VALUES ('run-active', 'factory', 'worker', 'managed', 'mac', 'acp', 'running', ?1, ?1)",
+                [t0],
+            )?;
+            // Delivered sticky wake, expired sticky wake, and pending sticky wake.
+            cx.db.execute(
+                "INSERT INTO sticky_wakes (run_id, agent_id, device, kind, payload_json, created_at, delivered_at) \
+                 VALUES ('run-active', 't3:active', 'mac', 'steer', '{}', ?1, ?1)",
+                [t0],
+            )?;
+            cx.db.execute(
+                "INSERT INTO sticky_wakes (run_id, agent_id, device, kind, payload_json, created_at, expires_at) \
+                 VALUES ('run-active', 't3:active', 'mac', 'steer', '{}', ?1, ?1)",
+                [t0],
+            )?;
+            cx.db.execute(
+                "INSERT INTO sticky_wakes (run_id, agent_id, device, kind, payload_json, created_at) \
+                 VALUES ('run-active', 't3:active', 'mac', 'steer', '{}', ?1)",
+                [t0],
+            )?;
+            // Two old scheduler evaluations: newest must always survive.
+            for idx in 0..2 {
+                cx.db.execute(
+                    "INSERT INTO scheduler_evaluations (evaluated_at, mode, decision, baseline_policy_version, window_days, sample_runs, sample_tasks, reason) \
+                     VALUES (?1, 'shadow', 'keep', 'v1', 7, 10, 5, 'test')",
+                    [t0 + idx],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // After STICKY_WAKES_RETENTION_DAYS + 1: only delivered/expired sticky wakes are pruned.
+    t.advance(TimeDelta::days(STICKY_WAKES_RETENTION_DAYS + 1));
+    let p1 = t
+        .state
+        .write(|cx| crate::ops::stats::prune_operational_tables(cx))
+        .await
+        .unwrap();
+    assert_eq!(
+        p1,
+        PrunedOperational {
+            sticky_wakes: 2,
+            run_outcomes: 0,
+            runs: 0,
+            scheduler_evaluations: 0,
+            agents: 0,
+        }
+    );
+    assert_eq!(t.count("SELECT COUNT(*) FROM sticky_wakes"), 1);
+
+    // After ENDED_AGENTS_RETENTION_DAYS + 1: only `t3:old-ended` is pruned (owner, active, dispatch survive).
+    t.advance(TimeDelta::days(
+        ENDED_AGENTS_RETENTION_DAYS - STICKY_WAKES_RETENTION_DAYS,
+    ));
+    let p2 = t
+        .state
+        .write(|cx| crate::ops::stats::prune_operational_tables(cx))
+        .await
+        .unwrap();
+    assert_eq!(p2.agents, 1);
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM agents WHERE id = 't3:old-ended'"),
+        0
+    );
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM agents WHERE id = 't3:old-owner'"),
+        1
+    );
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM agents WHERE id = 't3:active'"),
+        1
+    );
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM agents WHERE id = 'dispatch:mac'"),
+        1
+    );
+
+    // After MAX_DAYS + 1: old terminal runs, outcome, and older evaluation are pruned;
+    // active runs and newest scheduler evaluation stay.
+    t.advance(TimeDelta::days(i64::from(MAX_DAYS)));
+    let p3 = t
+        .state
+        .write(|cx| crate::ops::stats::prune_operational_tables(cx))
+        .await
+        .unwrap();
+    assert_eq!(p3.sticky_wakes, 0);
+    assert_eq!(p3.run_outcomes, 1);
+    assert!(
+        p3.runs >= 1,
+        "expected old terminal runs pruned, got {p3:?}"
+    );
+    assert_eq!(p3.scheduler_evaluations, 1);
+    assert_eq!(p3.agents, 0);
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM runs WHERE id = 'run-old-term'"),
+        0
+    );
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM runs WHERE id = 'run-active'"),
+        1
+    );
+    assert_eq!(t.count("SELECT COUNT(*) FROM run_outcomes"), 0);
+    assert_eq!(t.count("SELECT COUNT(*) FROM scheduler_evaluations"), 1);
 }

@@ -3997,8 +3997,9 @@ pub(crate) fn validate_rank(req: &RankTasks) -> Result<()> {
 
 /// Orders tasks of `board` inside their priority levels: the listed tasks get the ranks
 /// 1, 2, 3 and so on in the order sent, counted per level. With `clear_others`, every other
-/// task of the board loses its rank. A rank places a task and changes nothing of it, so its
-/// version and `updated_at` stay. A closed task takes no rank.
+/// open task of the board loses its rank while active (`doing`, `review`, `blocked`) tasks keep
+/// theirs so bounced work retains its queue slot. A rank places a task and changes nothing of
+/// it, so its version and `updated_at` stay. A closed task takes no rank.
 pub(crate) fn rank(
     cx: &mut Ctx<'_>,
     board: &BoardSlug,
@@ -4047,9 +4048,9 @@ pub(crate) fn rank(
     }
     if req.clear_others {
         let listed: HashSet<&TaskId> = req.tasks.iter().collect();
-        let mut stmt = cx
-            .db
-            .prepare_cached("SELECT id FROM tasks WHERE board = ?1 AND rank IS NOT NULL")?;
+        let mut stmt = cx.db.prepare_cached(
+            "SELECT id FROM tasks WHERE board = ?1 AND status = 'open' AND rank IS NOT NULL",
+        )?;
         let ranked = stmt
             .query_map([board.as_str()], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;

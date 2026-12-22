@@ -9514,6 +9514,7 @@ async fn weighted_resource_ledger_enforces_heavy_standard_light_and_interactive_
             name: DEVICE.parse().unwrap(),
             role: board_proto::DeviceRole::Runner,
             status: board_proto::DeviceStatus::Online,
+            status_source: board_proto::DeviceStatusSource::Heartbeat,
             drain: false,
             sleepable: false,
             os: None,
@@ -9527,6 +9528,7 @@ async fn weighted_resource_ledger_enforces_heavy_standard_light_and_interactive_
             preference: 0,
             protocol_features: Vec::new(),
             heartbeat_at: Some(at()),
+            telemetry_at: None,
         },
     );
     daemon.state.workers.clear();
@@ -9579,6 +9581,7 @@ async fn periodic_device_heartbeat_reports_capacity_free_units_and_degrades_on_4
             name: DEVICE.parse().unwrap(),
             role: DeviceRole::Runner,
             status: DeviceStatus::Online,
+            status_source: board_proto::DeviceStatusSource::Heartbeat,
             drain: false,
             sleepable: false,
             os: Some(board::daemon::device::host_os().into()),
@@ -9592,6 +9595,7 @@ async fn periodic_device_heartbeat_reports_capacity_free_units_and_degrades_on_4
             preference: 0,
             protocol_features: Vec::new(),
             heartbeat_at: Some(at()),
+            telemetry_at: None,
         },
     );
 

@@ -85,6 +85,11 @@ while IFS= read -r line; do
     case "$line" in
         *'"method":"initialize"'*)
             id=$(extract_id "$line")
+            if [ "${FAKE_ACP_HANG_RESUME_INIT:-0}" = "1" ] && [ "$spawns" -ge 2 ]; then
+                printf '%s\n' "$$" > "$STATE_DIR/hung_init.pid"
+                sleep 30
+                exit 0
+            fi
             if [ "${FAKE_ACP_HANDSHAKE_CLIENT_REQ:-0}" = "1" ]; then
                 printf '{"jsonrpc":"2.0","id":999,"method":"client/ping","params":{}}\n'
                 IFS= read -r client_resp
@@ -1882,4 +1887,101 @@ async fn recovered_acp_slots_verify_identity_across_recover_cancel_and_close() {
             && e["pgid"] == unrelated_pid
             && e["reason"] == "missing_process_identity"
     }));
+}
+
+#[tokio::test]
+async fn cancel_does_not_block_behind_hung_send_resume_handshake() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    let workdir = dir.path().join("workdir");
+    let fake_state = dir.path().join("fake-state");
+    std::fs::create_dir_all(&workdir).unwrap();
+    let bin = write_fake_acp_server(dir.path());
+    let db = LocalDb::open_for_home(&home).unwrap();
+
+    let mut env = BTreeMap::new();
+    env.insert(
+        "FAKE_ACP_DIR".to_owned(),
+        fake_state.to_string_lossy().into_owned(),
+    );
+    env.insert("FAKE_ACP_EXIT_AFTER_TURN".to_owned(), "1".to_owned());
+    env.insert("FAKE_ACP_HANG_RESUME_INIT".to_owned(), "1".to_owned());
+
+    let runner = AcpRunner::new(
+        AcpRunnerConfig {
+            bin: Some(bin),
+            env,
+            turn_timeout_secs: 20,
+            cancel_grace_secs: 1,
+            ..AcpRunnerConfig::default()
+        },
+        home.clone(),
+        db.clone(),
+    )
+    .with_handshake_timeout(Duration::from_secs(20))
+    .with_clock(fixed_clock("2026-12-22T20:00:00Z"));
+
+    let spec = RunSpec {
+        run_id: "run-cancel-hs".to_owned(),
+        title: "Cancel during handshake".to_owned(),
+        prompt: "Turn 1".to_owned(),
+        model: None,
+        worktree: None,
+        metadata: BTreeMap::from([("board".to_owned(), "agent-board".to_owned())]),
+    };
+    let handle = runner.spawn(&spec, &workdir).await.unwrap();
+
+    // Wait for turn 1 to finish cleanly and the child to exit idle.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let st = runner.status(&handle).await.unwrap();
+        if st.state == RunnerState::Idle && !st.busy {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "st={st:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Start a follow-up `send()` that respawns and hangs on `initialize` for 20s.
+    let runner_for_send = runner.clone();
+    let handle_for_send = handle.clone();
+    let send_task = tokio::spawn(async move {
+        runner_for_send
+            .send(&handle_for_send, &SteerMessage::new("Turn 2"))
+            .await
+    });
+
+    // Wait until spawn #2 enters the hung `initialize` handler.
+    let hung_pid_file = fake_state.join("hung_init.pid");
+    let pid_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !hung_pid_file.exists() {
+        assert!(
+            tokio::time::Instant::now() < pid_deadline,
+            "resume child never reached hung initialize"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // `cancel()` must complete immediately (well under the 20s handshake timeout) and
+    // abort the in-flight `send()` cleanly.
+    let cancel_res = tokio::time::timeout(
+        Duration::from_secs(3),
+        runner.cancel(&handle, "operator cancel during resume"),
+    )
+    .await
+    .expect("cancel() must not block behind send() respawn handshake");
+    cancel_res.unwrap();
+
+    let send_res = tokio::time::timeout(Duration::from_secs(3), send_task)
+        .await
+        .expect("in-flight send() must abort promptly on cancel")
+        .unwrap();
+    assert!(
+        send_res.is_err(),
+        "expected cancelled send() to return Err, got {send_res:?}"
+    );
+    assert_eq!(
+        runner.status(&handle).await.unwrap().state,
+        RunnerState::Cancelled
+    );
 }

@@ -30,8 +30,8 @@ use serde_json::json;
 use crate::client::Client;
 use oauth::{
     AuthorizeFormError, AuthorizeQuery, Clock, MAX_REDIRECT_URIS_PER_CLIENT, OAuthError,
-    OAuthSettings, OAuthStore, PassphraseHash, RegisterClientRequest, StaticClient, TokenRequest,
-    render_authorize_html, system_clock, validate_public_url,
+    OAuthSettings, OAuthStore, PassphraseHash, RegisterClientError, RegisterClientRequest,
+    StaticClient, TokenRequest, render_authorize_html, system_clock, validate_public_url,
 };
 use tools::FleetMcp;
 
@@ -300,8 +300,12 @@ async fn authorization_server_metadata(State(state): State<GatewayState>) -> imp
 
 async fn register_client(
     State(state): State<GatewayState>,
+    headers: HeaderMap,
+    extensions: Extensions,
     Json(req): Json<RegisterClientRequest>,
 ) -> Response {
+    let connect = extensions.get::<ConnectInfo<SocketAddr>>().copied();
+    let client_ip = extract_client_ip(&headers, connect);
     let uri_count = req.redirect_uris.len();
     let uri_origins: Vec<String> = req
         .redirect_uris
@@ -309,7 +313,7 @@ async fn register_client(
         .take(MAX_REDIRECT_URIS_PER_CLIENT)
         .map(|u| sanitize_url_for_log(u))
         .collect();
-    match state.oauth.register_client(req) {
+    match state.oauth.register_client(req, &client_ip) {
         Ok(resp) => {
             tracing::info!(
                 client_id = %resp.client_id,
@@ -320,14 +324,22 @@ async fn register_client(
             (StatusCode::CREATED, Json(resp)).into_response()
         }
         Err(err) => {
+            let status = match &err {
+                RegisterClientError::Invalid(_) => StatusCode::BAD_REQUEST,
+                RegisterClientError::RateLimited(_) => StatusCode::TOO_MANY_REQUESTS,
+                RegisterClientError::CapacityExceeded(_) => StatusCode::SERVICE_UNAVAILABLE,
+                RegisterClientError::ServerError(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            let oauth_err = err.into_oauth_error();
             tracing::warn!(
-                error = err.error,
-                description = %err.error_description,
+                status = status.as_u16(),
+                error = oauth_err.error,
+                description = %oauth_err.error_description,
                 redirect_uri_count = uri_count,
                 redirect_uris = ?uri_origins,
                 "rejected OAuth DCR client registration"
             );
-            (StatusCode::BAD_REQUEST, Json(err)).into_response()
+            (status, Json(oauth_err)).into_response()
         }
     }
 }
@@ -674,9 +686,28 @@ mod tests {
 
     use super::{
         DEFAULT_REDIRECT_PREFIXES, MAX_TOKEN_BODY_BYTES, McpHttpConfig, build_router,
-        sanitize_url_for_log,
+        extract_client_ip, sanitize_url_for_log,
     };
     use crate::mcp_http::oauth::{AuthorizeQuery, system_clock};
+    use axum::extract::ConnectInfo;
+    use axum::http::{HeaderMap, HeaderValue};
+
+    #[test]
+    fn extract_client_ip_honors_cf_header_only_from_loopback() {
+        let mut headers = HeaderMap::new();
+        headers.insert("cf-connecting-ip", HeaderValue::from_static("203.0.113.9"));
+
+        let loopback_v4 = Some(ConnectInfo("127.0.0.1:43210".parse().unwrap()));
+        assert_eq!(extract_client_ip(&headers, loopback_v4), "203.0.113.9");
+
+        let loopback_v6 = Some(ConnectInfo("[::1]:43210".parse().unwrap()));
+        assert_eq!(extract_client_ip(&headers, loopback_v6), "203.0.113.9");
+
+        let non_loopback = Some(ConnectInfo("198.51.100.7:43210".parse().unwrap()));
+        assert_eq!(extract_client_ip(&headers, non_loopback), "198.51.100.7");
+
+        assert_eq!(extract_client_ip(&headers, None), "unknown");
+    }
 
     #[test]
     fn sanitize_url_for_log_strips_secrets_opaque_and_long_paths() {

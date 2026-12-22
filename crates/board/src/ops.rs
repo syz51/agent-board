@@ -10,13 +10,13 @@ use board_proto::{
     ApprovedAskAnswer, ApprovedBoardChange, ApprovedProposalAccept, ApprovedTaskTake,
     ApprovedUsageReserve, AskKind, Board, BoardChange, BoardKind, BoardSlug, BoardStatus,
     CancelRunRequest, CreateAsk, CreateBoard, CreateFeedback, CreateLeases, CreateTask,
-    DeviceEntry, DeviceName, DoneTask, ErrorCode, EventType, EvidenceKind, Lease, NewEvidence,
-    NoteKind, Priority, PutHandoff, QuotaBucketRef, RUN_CANCEL_REASON_CHARS_MAX,
-    RUN_STEER_MESSAGE_CHARS_MAX, RegisterAgent, ReplayComparison, ResolveFeedback, RunEventKind,
-    RunEventRecord, RunFilter, RunId, RunState, Runtime, SchedulerStats, SnapshotFormat,
-    SnapshotKind, SteerRunRequest, TASKS_LIMIT_DEFAULT, TASKS_LIMIT_MAX, Task, TaskDetail, TaskId,
-    TaskOrigin, TaskSize, TaskStatus, Timestamp, UpdateBoard, UpdateTask, UsageReserve,
-    check_usage_bucket_key,
+    DeviceEntry, DeviceName, DeviceStatusSource, DoneTask, ErrorCode, EventType, EvidenceKind,
+    Lease, NewEvidence, NoteKind, Priority, PutHandoff, QuotaBucketRef,
+    RUN_CANCEL_REASON_CHARS_MAX, RUN_STEER_MESSAGE_CHARS_MAX, RegisterAgent, ReplayComparison,
+    ResolveFeedback, RunEventKind, RunEventRecord, RunFilter, RunId, RunState, Runtime,
+    SchedulerStats, SnapshotFormat, SnapshotKind, SteerRunRequest, TASKS_LIMIT_DEFAULT,
+    TASKS_LIMIT_MAX, Task, TaskDetail, TaskId, TaskOrigin, TaskSize, TaskStatus, Timestamp,
+    UpdateBoard, UpdateTask, UsageReserve, check_usage_bucket_key,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -111,10 +111,10 @@ impl Ctx {
         else {
             bail!(
                 "no user login on this device: {} holds no login. The user sets it up once \
-                 with a token created with --user (BOARD_HOME={} board login --server <url> \
-                 --device <name>; BOARD_USER_HOME names another home). Without it, ask the \
-                 user with the change attached (ask_user with change; CLI: board ask \
-                 --set-...), which the server applies when they approve",
+                 with a token created with --approver (or --user) (BOARD_HOME={} board login \
+                 --server <url> --device <name>; BOARD_USER_HOME names another home). Without \
+                 it, ask the user with the change attached (ask_user with change; CLI: board \
+                 ask --set-...), which the server applies when they approve",
                 home.root().display(),
                 home.root().display(),
             );
@@ -3358,10 +3358,22 @@ pub async fn resolve(ctx: &Ctx, id: &TaskId, req: ResolveFeedback) -> Result<Out
     Ok(Output::new(out, &task))
 }
 
+fn device_status_label(device: &DeviceEntry) -> String {
+    match device.status_source {
+        DeviceStatusSource::TokenOnly => "token-only".to_owned(),
+        DeviceStatusSource::Telemetry => {
+            format!("{} (telemetry)", render::enum_str(&device.status))
+        }
+        DeviceStatusSource::Heartbeat | DeviceStatusSource::Unknown => {
+            render::enum_str(&device.status)
+        }
+    }
+}
+
 fn device_line(device: &DeviceEntry) -> String {
     let role = render::enum_str(&device.role);
-    let status = render::enum_str(&device.status);
-    let mut parts = vec![device.name.to_string(), role.to_owned(), status.to_owned()];
+    let status = device_status_label(device);
+    let mut parts = vec![device.name.to_string(), role, status];
     if device.drain {
         parts.push("draining".to_owned());
     }
@@ -4113,5 +4125,86 @@ mod tests {
                 "expected {h} to be kept"
             );
         }
+    }
+
+    #[test]
+    fn device_line_distinguishes_telemetry_and_token_only_from_offline() {
+        use board_proto::{DeviceRole, DeviceStatus, Taint, TaintEffect};
+
+        let base = |name: &str,
+                    role: DeviceRole,
+                    status: DeviceStatus,
+                    status_source: DeviceStatusSource| DeviceEntry {
+            name: name.parse().unwrap(),
+            role,
+            status,
+            status_source,
+            drain: false,
+            sleepable: false,
+            os: None,
+            arch: None,
+            capacity: None,
+            free_units: None,
+            capabilities: Vec::new(),
+            runners: Vec::new(),
+            repos: Vec::new(),
+            taints: vec![Taint {
+                key: "role".to_owned(),
+                value: Some("control".to_owned()),
+                effect: TaintEffect::NoSchedule,
+            }],
+            preference: 0,
+            protocol_features: Vec::new(),
+            heartbeat_at: None,
+            telemetry_at: None,
+        };
+
+        let sai_online = device_line(&base(
+            "sai",
+            DeviceRole::Control,
+            DeviceStatus::Online,
+            DeviceStatusSource::Telemetry,
+        ));
+        assert_eq!(
+            sai_online,
+            "sai · control · online (telemetry) · taints role=control:no_schedule"
+        );
+
+        let sai_stale = device_line(&base(
+            "sai",
+            DeviceRole::Control,
+            DeviceStatus::Stale,
+            DeviceStatusSource::Telemetry,
+        ));
+        assert!(sai_stale.contains("stale (telemetry)"), "{sai_stale}");
+
+        let sai_offline = device_line(&base(
+            "sai",
+            DeviceRole::Control,
+            DeviceStatus::Offline,
+            DeviceStatusSource::Telemetry,
+        ));
+        assert!(sai_offline.contains("offline (telemetry)"), "{sai_offline}");
+
+        let token = device_line(&base(
+            "mcp-http",
+            DeviceRole::Control,
+            DeviceStatus::Offline,
+            DeviceStatusSource::TokenOnly,
+        ));
+        assert_eq!(
+            token,
+            "mcp-http · control · token-only · taints role=control:no_schedule"
+        );
+        assert!(!token.contains("offline"), "{token}");
+
+        let mut runner = base(
+            "linux-runner",
+            DeviceRole::Runner,
+            DeviceStatus::Offline,
+            DeviceStatusSource::Heartbeat,
+        );
+        runner.taints.clear();
+        assert_eq!(device_line(&runner), "linux-runner · runner · offline");
     }
 }

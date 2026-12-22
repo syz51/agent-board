@@ -21,7 +21,23 @@ pub(crate) const MAX_DAYS: u32 = 365;
 /// never holds the write lock for long.
 pub(crate) const PRUNE_BATCH: usize = 1_000;
 
+/// Delivered or expired `sticky_wakes` stay this long before pruning.
+pub(crate) const STICKY_WAKES_RETENTION_DAYS: i64 = 7;
+
+/// Ended, unreferenced `agents` stay this long before pruning.
+pub(crate) const ENDED_AGENTS_RETENTION_DAYS: i64 = 30;
+
 const DAY_MS: i64 = 86_400_000;
+
+/// Counts of stale rows removed in one [`prune_operational_tables`] transaction.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PrunedOperational {
+    pub sticky_wakes: usize,
+    pub run_outcomes: usize,
+    pub runs: usize,
+    pub scheduler_evaluations: usize,
+    pub agents: usize,
+}
 
 /// Deletes up to [`PRUNE_BATCH`] events and as many refused claims older than
 /// [`MAX_DAYS`], oldest first. The newest event always stays, so the feed's position
@@ -41,6 +57,128 @@ pub(crate) fn prune_history(cx: &Ctx<'_>) -> Result<(usize, usize)> {
         params![before, PRUNE_BATCH as i64],
     )?;
     Ok((events, refusals))
+}
+
+/// Deletes up to [`PRUNE_BATCH`] stale rows from each operational table so long-running
+/// servers stay bounded:
+/// - delivered/expired `sticky_wakes` older than [`STICKY_WAKES_RETENTION_DAYS`];
+/// - `run_outcomes`, terminal `runs`, and `scheduler_evaluations` older than [`MAX_DAYS`]
+///   (always keeping the newest `scheduler_evaluations` row and any evaluation linked to
+///   an open feedback task);
+/// - ended, unreferenced non-dispatch `agents` older than [`ENDED_AGENTS_RETENTION_DAYS`]
+///   (cleaning up their dependent `board_members`, `handoffs`, and `touches` rows first).
+pub(crate) fn prune_operational_tables(cx: &Ctx<'_>) -> Result<PrunedOperational> {
+    let now = cx.now_ms();
+    let batch = PRUNE_BATCH as i64;
+    let wakes_before = now.saturating_sub(STICKY_WAKES_RETENTION_DAYS * DAY_MS);
+    let history_before = now.saturating_sub(i64::from(MAX_DAYS) * DAY_MS);
+    let agents_before = now.saturating_sub(ENDED_AGENTS_RETENTION_DAYS * DAY_MS);
+
+    let sticky_wakes = cx.db.execute(
+        "DELETE FROM sticky_wakes \
+         WHERE id IN ( \
+             SELECT id FROM sticky_wakes \
+              WHERE (delivered_at IS NOT NULL OR expires_at IS NOT NULL) \
+                AND COALESCE(delivered_at, expires_at, created_at) < ?1 \
+              ORDER BY id ASC \
+              LIMIT ?2 \
+         )",
+        params![wakes_before, batch],
+    )?;
+
+    let run_outcomes = cx.db.execute(
+        "DELETE FROM run_outcomes \
+         WHERE run_id IN ( \
+             SELECT run_id FROM run_outcomes \
+              WHERE recorded_at < ?1 \
+              ORDER BY recorded_at ASC, run_id ASC \
+              LIMIT ?2 \
+         )",
+        params![history_before, batch],
+    )?;
+
+    let runs = cx.db.execute(
+        "DELETE FROM runs \
+         WHERE id IN ( \
+             SELECT id FROM runs \
+              WHERE state IN ('succeeded', 'failed', 'preempted', 'orphaned', 'cancelled') \
+                AND COALESCE(ended_at, updated_at, created_at) < ?1 \
+                AND NOT EXISTS ( \
+                    SELECT 1 FROM run_outcomes ro \
+                     WHERE ro.run_id = runs.id AND ro.recorded_at >= ?1 \
+                ) \
+              ORDER BY created_at ASC, id ASC \
+              LIMIT ?2 \
+         )",
+        params![history_before, batch],
+    )?;
+
+    let scheduler_evaluations = cx.db.execute(
+        "DELETE FROM scheduler_evaluations \
+         WHERE id IN ( \
+             SELECT id FROM scheduler_evaluations \
+              WHERE evaluated_at < ?1 \
+                AND id < (SELECT MAX(id) FROM scheduler_evaluations) \
+                AND (feedback_task_id IS NULL OR NOT EXISTS ( \
+                    SELECT 1 FROM tasks t \
+                     WHERE t.id = scheduler_evaluations.feedback_task_id \
+                       AND t.status IN ('open', 'doing', 'review', 'blocked') \
+                )) \
+              ORDER BY evaluated_at ASC, id ASC \
+              LIMIT ?2 \
+         )",
+        params![history_before, batch],
+    )?;
+
+    let stale_agents: Vec<String> = {
+        let mut stmt = cx.db.prepare_cached(
+            "SELECT a.id FROM agents a \
+              WHERE a.state = 'ended' \
+                AND a.last_seen < ?1 \
+                AND a.id NOT LIKE 'dispatch:%' \
+                AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.owner = a.id) \
+                AND NOT EXISTS (SELECT 1 FROM boards b WHERE b.coordinator = a.id) \
+                AND NOT EXISTS (SELECT 1 FROM judges j WHERE j.agent = a.id) \
+                AND NOT EXISTS ( \
+                    SELECT 1 FROM runs r \
+                     WHERE r.agent_id = a.id \
+                       AND r.state NOT IN ('succeeded', 'failed', 'preempted', 'orphaned', 'cancelled') \
+                ) \
+                AND NOT EXISTS (SELECT 1 FROM leases l WHERE l.agent = a.id) \
+              ORDER BY a.last_seen ASC, a.id ASC \
+              LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![agents_before, batch], |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+
+    let mut agents = 0usize;
+    if !stale_agents.is_empty() {
+        let mut del_members = cx
+            .db
+            .prepare_cached("DELETE FROM board_members WHERE agent = ?1")?;
+        let mut del_handoffs = cx
+            .db
+            .prepare_cached("DELETE FROM handoffs WHERE agent = ?1")?;
+        let mut del_touches = cx
+            .db
+            .prepare_cached("DELETE FROM touches WHERE agent = ?1")?;
+        let mut del_agent = cx.db.prepare_cached("DELETE FROM agents WHERE id = ?1")?;
+        for id in &stale_agents {
+            del_members.execute([id])?;
+            del_handoffs.execute([id])?;
+            del_touches.execute([id])?;
+            agents += del_agent.execute([id])?;
+        }
+    }
+
+    Ok(PrunedOperational {
+        sticky_wakes,
+        run_outcomes,
+        runs,
+        scheduler_evaluations,
+        agents,
+    })
 }
 
 pub(crate) fn validate_days(days: Option<u32>) -> Result<u32> {

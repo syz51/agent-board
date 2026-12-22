@@ -5806,6 +5806,109 @@ async fn ranked_tasks_list_first_in_rank_order_inside_their_priority_level() {
 }
 
 #[tokio::test]
+async fn rank_clear_others_preserves_rank_on_doing_review_and_blocked_tasks() {
+    let t = setup().await;
+    let open_keep = t.task(A, "factory", "Open keep").await;
+    let open_clear = t.task(A, "factory", "Open clear").await;
+    let doing_task = t.task(A, "factory", "Active doing").await;
+    let review_task = t.task(A, "factory", "Active review").await;
+    let blocked_task = t.task(A, "factory", "Active blocked").await;
+
+    // Assign initial ranks 1..=5 across all five P2 tasks.
+    rank(
+        &t,
+        &[
+            &open_keep,
+            &open_clear,
+            &doing_task,
+            &review_task,
+            &blocked_task,
+        ],
+        false,
+    )
+    .await;
+    assert_eq!(t.get_task(&doing_task).await["rank"], 3);
+    assert_eq!(t.get_task(&review_task).await["rank"], 4);
+    assert_eq!(t.get_task(&blocked_task).await["rank"], 5);
+
+    // Move three tasks into review, blocked, and doing (one active doing task per agent).
+    assert!(t.claim(B, &review_task).await.0.is_success());
+    assert_eq!(
+        t.patch(B, &review_task, json!({ "status": "review" }))
+            .await
+            .0
+            .as_u16(),
+        200
+    );
+    assert!(t.claim(B, &blocked_task).await.0.is_success());
+    assert_eq!(
+        t.patch(
+            B,
+            &blocked_task,
+            json!({ "status": "blocked", "blocked_reason": "waiting on review" }),
+        )
+        .await
+        .0
+        .as_u16(),
+        200
+    );
+    assert!(t.claim(B, &doing_task).await.0.is_success());
+
+    // Curate ranks only the open queue with `clear_others: true`.
+    rank(&t, &[&open_keep], true).await;
+
+    // Listed open task is ranked 1; unlisted open task is cleared.
+    assert_eq!(t.get_task(&open_keep).await["rank"], 1);
+    assert!(
+        t.get_task(&open_clear).await.get("rank").is_none(),
+        "unlisted open task must have rank cleared"
+    );
+    // Active doing/review/blocked tasks preserve their ranks.
+    assert_eq!(
+        t.get_task(&doing_task).await["rank"],
+        3,
+        "doing task must keep its rank across clear_others"
+    );
+    assert_eq!(
+        t.get_task(&review_task).await["rank"],
+        4,
+        "review task must keep its rank across clear_others"
+    );
+    assert_eq!(
+        t.get_task(&blocked_task).await["rank"],
+        5,
+        "blocked task must keep its rank across clear_others"
+    );
+
+    // When the review task is bounced back to open (e.g. conflict rework or review: fail),
+    // it retains its original rank instead of landing unranked at the back of the queue.
+    assert_eq!(
+        t.patch(B, &review_task, json!({ "status": "open" }))
+            .await
+            .0
+            .as_u16(),
+        200
+    );
+    let reopened = t.get_task(&review_task).await;
+    assert_eq!(reopened["status"], "open");
+    assert_eq!(reopened["rank"], 4);
+
+    // Explicitly listing an active task in a rank call still updates its rank.
+    rank(&t, &[&doing_task, &open_keep], true).await;
+    assert_eq!(t.get_task(&doing_task).await["rank"], 1);
+    assert_eq!(t.get_task(&open_keep).await["rank"], 2);
+    assert!(
+        t.get_task(&review_task).await.get("rank").is_none(),
+        "now-open unlisted task is cleared by a subsequent clear_others call"
+    );
+    assert_eq!(
+        t.get_task(&blocked_task).await["rank"],
+        5,
+        "blocked task still preserves its rank"
+    );
+}
+
+#[tokio::test]
 async fn an_update_sets_and_clears_a_rank_and_a_new_priority_drops_it() {
     let t = setup().await;
     let ids = levels(&t).await;

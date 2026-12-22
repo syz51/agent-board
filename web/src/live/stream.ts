@@ -53,6 +53,7 @@ export class EventStream {
   private lastSeq: number | null = null;
   private attempt = 0;
   private stopped = true;
+  private connectEpoch = 0;
   private state: ConnectionState = { kind: "connecting" };
 
   constructor(
@@ -72,6 +73,7 @@ export class EventStream {
 
   stop(): void {
     this.stopped = true;
+    this.connectEpoch += 1;
     this.clearRetry();
     this.closeSource();
   }
@@ -79,6 +81,7 @@ export class EventStream {
   /** The browser went offline: drop the connection and wait for `online()`. */
   offline(): void {
     if (this.stopped) return;
+    this.connectEpoch += 1;
     this.clearRetry();
     this.closeSource();
     // Coming back is a reconnect: resync what was shown.
@@ -95,6 +98,7 @@ export class EventStream {
 
   private async connect(): Promise<void> {
     if (this.stopped) return;
+    const epoch = ++this.connectEpoch;
     if (!this.deps.isOnline()) {
       this.setState({ kind: "offline" });
       return;
@@ -105,16 +109,20 @@ export class EventStream {
     }
 
     if (this.lastSeq === null) {
+      let seq: number;
       try {
-        this.lastSeq = await this.deps.initialSeq();
+        seq = await this.deps.initialSeq();
       } catch {
+        if (this.stopped || epoch !== this.connectEpoch) return;
         // The server is unreachable; the reconnect state says so and retries.
         this.scheduleRetry();
         return;
       }
-      if (this.stopped) return;
+      if (this.stopped || epoch !== this.connectEpoch) return;
+      this.lastSeq = seq;
     }
 
+    this.closeSource();
     const source = this.deps.openSource(`/v1/events?since=${this.lastSeq}`, {
       open: () => {
         if (this.source !== source) return;

@@ -1278,6 +1278,10 @@ pub struct EventsPage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CreateDevice {
     pub name: DeviceName,
+    /// When true, creates a scoped approver token accepted only on the approved-change
+    /// endpoints (`board approved ...`) and refused on every other `/v1` route.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub approver: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1292,6 +1296,9 @@ pub struct DeviceInfo {
     pub name: DeviceName,
     /// The token acts as the user.
     pub user: bool,
+    /// The token may only call the approved-change endpoints (`board approved ...`).
+    #[serde(default)]
+    pub approver: bool,
     pub created_at: Timestamp,
     pub revoked_at: Option<Timestamp>,
 }

@@ -479,6 +479,15 @@ const ARCHIVE_CMD_TIMEOUT: Duration = Duration::from_secs(20);
 const ARCHIVE_MAX_PER_TICK: u32 = 4;
 /// Maximum validated length of a `transcript_uri` recorded via `PATCH /v1/runs/{id}`.
 const TRANSCRIPT_URI_MAX_CHARS: usize = 1_000;
+/// Bounded concurrency for `Daemon::renew_runs` status probes + lease renewal PATCHes so one
+/// stalled runner/T3 check never starves other managed runs' 180s leases.
+const RENEW_RUNS_CONCURRENCY: usize = 8;
+/// How often periodic local SQLite + transcript pruning runs.
+const LOCAL_PRUNE_INTERVAL: TimeDelta = TimeDelta::hours(1);
+/// Local retention grace after a transcript has already been archived remotely.
+const ARCHIVED_TRANSCRIPT_LOCAL_GRACE: TimeDelta = TimeDelta::hours(1);
+/// Local retention window for unarchived transcripts (e.g. when `[archive]` is disabled).
+const UNARCHIVED_TRANSCRIPT_LOCAL_RETENTION: TimeDelta = TimeDelta::days(14);
 
 /// Durable outbox payload for uploading a terminal run's transcript and recording
 /// `transcript_uri` + `transcript_sha256` on the server.
@@ -1741,6 +1750,8 @@ pub struct Daemon<T: T3 + 'static> {
     token_backfill_checked: BTreeSet<String>,
     /// Last timestamp when periodic `backfill_missing_run_tokens` ran.
     last_token_backfill: Option<Timestamp>,
+    /// Last timestamp when periodic local `daemon.db` + transcript pruning ran.
+    last_local_prune: Option<Timestamp>,
     /// Per-task fallback merge backoff when talking to an older server that lacks
     /// server-side per-task merge cooldowns. Only populated when the same deferred/unclear/
     /// failed merge task is re-offered within a single reconcile tick.
@@ -1922,6 +1933,7 @@ impl<T: T3 + 'static> Daemon<T> {
             t3_state_db_path: crate::runner::default_t3_state_db_path(),
             token_backfill_checked: BTreeSet::new(),
             last_token_backfill: None,
+            last_local_prune: None,
             merge_backoffs: MergeBackoff::default(),
             review_waits: ReviewWaitBackoff::default(),
             llm_spawn_backoffs: LlmSpawnBackoff::default(),
@@ -6872,11 +6884,35 @@ impl<T: T3 + 'static> Daemon<T> {
             }
         }
 
-        let run_ids: Vec<RunId> = self.state.managed_runs.keys().cloned().collect();
-        for run_id in run_ids {
-            let Some(mut run) = self.state.managed_runs.get(&run_id).cloned() else {
-                continue;
-            };
+        enum RenewOutcome {
+            Skipped,
+            Renewed {
+                run_id: RunId,
+                updated: board_proto::Run,
+            },
+            RenewError {
+                run_id: RunId,
+                err: anyhow::Error,
+            },
+            ServerTerminal {
+                run_id: RunId,
+                run: ManagedRun,
+                runner: Arc<dyn Runner>,
+                handle: RunHandle,
+                workdir: Option<PathBuf>,
+                err: anyhow::Error,
+            },
+            Ended {
+                run_id: RunId,
+                run: ManagedRun,
+                runner: Arc<dyn Runner>,
+                handle: RunHandle,
+                status: crate::runner::RunnerStatus,
+            },
+        }
+
+        let mut probe_jobs = Vec::with_capacity(self.state.managed_runs.len());
+        for (run_id, run) in &self.state.managed_runs {
             let Some(native_id) = run.native_id.clone() else {
                 continue;
             };
@@ -6894,319 +6930,379 @@ impl<T: T3 + 'static> Daemon<T> {
             if let Some(aid) = &run.agent_id {
                 handle = handle.with_agent_id(aid.clone());
             }
-            let status = match tokio::time::timeout(
-                self.timing.thread_check,
-                runner.status(&handle),
-            )
-            .await
-            {
-                Ok(Ok(status)) => status,
-                Ok(Err(err)) => {
-                    tracing::warn!("checking status of managed run {run_id}: {err:#}");
-                    continue;
-                }
-                Err(_) => {
-                    tracing::warn!(
-                        "checking status of managed run {run_id} timed out after {}s",
-                        self.timing.thread_check.as_secs()
-                    );
-                    continue;
-                }
-            };
+            probe_jobs.push((run_id.clone(), run.clone(), runner, handle));
+        }
 
-            let (keep_live, next_server_state) = match status.state {
-                RunnerState::Starting | RunnerState::Running if status.runnable => {
-                    let state_update = if run.waiting_external {
-                        Some(RunState::Running)
-                    } else {
-                        None
-                    };
-                    (true, state_update)
-                }
-                RunnerState::WaitingExternal if status.runnable => {
-                    let state_update = if !run.waiting_external {
-                        Some(RunState::WaitingExternal)
-                    } else {
-                        None
-                    };
-                    (true, state_update)
-                }
-                RunnerState::Idle if status.runnable => {
-                    if status.busy {
-                        let state_update = if run.waiting_external {
-                            Some(RunState::Running)
-                        } else {
-                            None
+        let client = self.client().clone();
+        let thread_check = self.timing.thread_check;
+        let mut renew_stream = futures_util::stream::iter(probe_jobs)
+            .map(move |(run_id, run, runner, handle)| {
+                let client = client.clone();
+                async move {
+                    let status =
+                        match tokio::time::timeout(thread_check, runner.status(&handle)).await {
+                            Ok(Ok(status)) => status,
+                            Ok(Err(err)) => {
+                                tracing::warn!("checking status of managed run {run_id}: {err:#}");
+                                return RenewOutcome::Skipped;
+                            }
+                            Err(_) => {
+                                tracing::warn!(
+                                    "checking status of managed run {run_id} timed out after {}s",
+                                    thread_check.as_secs()
+                                );
+                                return RenewOutcome::Skipped;
+                            }
                         };
-                        (true, state_update)
-                    } else if run.kind == RunKind::Worker
-                        && let Some(tid) = run.task_id.as_ref()
-                        && let Some(aid) = run.agent_id.as_ref()
-                        && self.is_task_blocked_for_agent(tid, aid).await
-                    {
-                        let state_update = if !run.waiting_external {
-                            Some(RunState::WaitingExternal)
-                        } else {
-                            None
-                        };
-                        (true, state_update)
-                    } else if status.runs.unwrap_or(0) == 0
-                        && now - run.started_at < RUN_START_GRACE
-                    {
-                        (true, None)
-                    } else {
-                        (false, None)
-                    }
-                }
-                _ => (false, None),
-            };
-            if keep_live {
-                match self
-                    .client()
-                    .update_run(
-                        &run_id,
-                        &UpdateRun {
-                            state: next_server_state,
-                            lease_ttl_secs: Some(RUN_LEASE_TTL_SECS_DEFAULT),
-                            ..UpdateRun::default()
-                        },
-                    )
-                    .await
-                {
-                    Ok(updated) => {
-                        run.waiting_external = updated.state == RunState::WaitingExternal;
-                        run.last_renewed_at = Some(now);
-                        run.lease_expires_at = updated.lease_expires_at;
-                        let _ = self.db.update_local_run_lease(
-                            run_id.as_str(),
-                            updated.lease_expires_at,
-                            now,
-                        );
-                        self.state.managed_runs.insert(run_id, run);
-                    }
-                    Err(err)
-                        if matches!(
-                            error_code(&err),
-                            Some(ErrorCode::InvalidTransition | ErrorCode::NotFound)
-                        ) =>
-                    {
-                        tracing::info!(
-                            "managed run {run_id} is already terminal on server ({err:#}); cleaning up locally"
-                        );
-                        self.record_drop(
-                            "managed_run_server_terminal",
-                            Some(&run.board),
-                            run.task_id.as_ref(),
-                            run.agent_id.as_ref(),
-                            &format!("server already closed run {run_id}: {err:#}"),
-                            serde_json::to_value(&run).unwrap_or_default(),
-                            now,
-                        );
-                        if error_code(&err) == Some(ErrorCode::InvalidTransition) {
-                            let collected = match runner
-                                .collect_token_usage(&handle)
-                                .await
-                                .filter(RunTokenUsage::is_non_zero)
-                            {
-                                Some(u) => Some(u),
-                                None => {
-                                    self.collect_local_run_tokens(
-                                        &run_id,
-                                        &run.runner,
-                                        run.native_id.as_deref(),
-                                        run.agent_id.as_ref(),
-                                        Some(run.started_at),
-                                        Some(now),
-                                    )
-                                    .await
-                                }
+
+                    let (keep_live, next_server_state) = match status.state {
+                        RunnerState::Starting | RunnerState::Running if status.runnable => {
+                            let state_update = if run.waiting_external {
+                                Some(RunState::Running)
+                            } else {
+                                None
                             };
-                            if let Some(usage) = collected {
-                                self.patch_missing_run_tokens(&run_id, None, usage).await;
+                            (true, state_update)
+                        }
+                        RunnerState::WaitingExternal if status.runnable => {
+                            let state_update = if !run.waiting_external {
+                                Some(RunState::WaitingExternal)
+                            } else {
+                                None
+                            };
+                            (true, state_update)
+                        }
+                        RunnerState::Idle if status.runnable => {
+                            if status.busy {
+                                let state_update = if run.waiting_external {
+                                    Some(RunState::Running)
+                                } else {
+                                    None
+                                };
+                                (true, state_update)
+                            } else if run.kind == RunKind::Worker
+                                && let Some(tid) = run.task_id.as_ref()
+                                && let Some(aid) = run.agent_id.as_ref()
+                                && is_task_blocked_for_agent_with(&client, tid, aid).await
+                            {
+                                let state_update = if !run.waiting_external {
+                                    Some(RunState::WaitingExternal)
+                                } else {
+                                    None
+                                };
+                                (true, state_update)
+                            } else if status.runs.unwrap_or(0) == 0
+                                && now - run.started_at < RUN_START_GRACE
+                            {
+                                (true, None)
+                            } else {
+                                (false, None)
                             }
                         }
-                        runner.close(&handle).await;
-                        let _ = self.db.update_local_run_runtime(
-                            run_id.as_str(),
-                            LocalRunState::Cancelled,
-                            None,
-                            None,
-                            None,
-                            true,
-                            now,
-                        );
-                        let _ = self.db.remove_resource(&format!("run:{run_id}"));
-                        self.state.managed_runs.remove(&run_id);
-                        if run.kind == RunKind::Review {
-                            self.self_restart_needed = true;
+                        _ => (false, None),
+                    };
+
+                    if keep_live {
+                        match client
+                            .update_run(
+                                &run_id,
+                                &UpdateRun {
+                                    state: next_server_state,
+                                    lease_ttl_secs: Some(RUN_LEASE_TTL_SECS_DEFAULT),
+                                    ..UpdateRun::default()
+                                },
+                            )
+                            .await
+                        {
+                            Ok(updated) => RenewOutcome::Renewed { run_id, updated },
+                            Err(err)
+                                if matches!(
+                                    error_code(&err),
+                                    Some(ErrorCode::InvalidTransition | ErrorCode::NotFound)
+                                ) =>
+                            {
+                                RenewOutcome::ServerTerminal {
+                                    run_id,
+                                    run,
+                                    runner,
+                                    handle,
+                                    workdir: status.workdir,
+                                    err,
+                                }
+                            }
+                            Err(err) => RenewOutcome::RenewError { run_id, err },
                         }
-                        let _ =
-                            self.enqueue_transcript_archive(&run_id, Some(run.board.clone()), now);
-                        self.finalize_ended_managed_run_worktree(
-                            &run,
-                            status.workdir.as_deref(),
-                            Some(RunState::Cancelled),
-                            now,
-                        )
-                        .await;
-                    }
-                    Err(err) => {
-                        tracing::warn!("renewing lease for managed run {run_id}: {err:#}");
+                    } else {
+                        RenewOutcome::Ended {
+                            run_id,
+                            run,
+                            runner,
+                            handle,
+                            status,
+                        }
                     }
                 }
-            } else {
-                // Flush any trailing live events before closing the run.
-                let _ = self.flush_run_events_for(&run_id, now).await;
-                let (desired_server_state, local_state, reason) = match status.state {
-                    RunnerState::Succeeded => (RunState::Succeeded, LocalRunState::Finished, None),
-                    RunnerState::Failed => (
-                        RunState::Failed,
-                        LocalRunState::Failed,
-                        Some("runner reported failed state".to_owned()),
-                    ),
-                    RunnerState::Cancelled => (
-                        RunState::Cancelled,
-                        LocalRunState::Cancelled,
-                        Some("runner reported cancelled state".to_owned()),
-                    ),
-                    RunnerState::Gone
-                    | RunnerState::Starting
-                    | RunnerState::Running
-                    | RunnerState::WaitingExternal
-                    | RunnerState::Idle
-                    | RunnerState::Unknown => {
-                        if status.runs.unwrap_or(0) > 0 {
-                            (RunState::Succeeded, LocalRunState::Finished, None)
-                        } else if run.runner == "acp" {
-                            (
-                                RunState::Orphaned,
-                                LocalRunState::Orphaned,
-                                Some(format!(
-                                    "ACP run {run_id} interrupted before turn completed (runner state={:?}, runs={:?})",
-                                    status.state, status.runs
-                                )),
-                            )
-                        } else {
-                            (
-                                RunState::Failed,
-                                LocalRunState::Failed,
-                                Some("runner session ended before running".to_owned()),
-                            )
-                        }
+            })
+            .buffer_unordered(RENEW_RUNS_CONCURRENCY);
+
+        let mut to_finalize = Vec::new();
+        while let Some(outcome) = renew_stream.next().await {
+            match outcome {
+                RenewOutcome::Skipped => {}
+                RenewOutcome::Renewed { run_id, updated } => {
+                    if let Some(entry) = self.state.managed_runs.get_mut(&run_id) {
+                        entry.waiting_external = updated.state == RunState::WaitingExternal;
+                        entry.last_renewed_at = Some(now);
+                        entry.lease_expires_at = updated.lease_expires_at;
                     }
-                };
-                let expected_from = if run.waiting_external {
-                    RunState::WaitingExternal
-                } else {
-                    RunState::Running
-                };
-                let server_state = choose_valid_terminal(expected_from, desired_server_state)
-                    .unwrap_or(desired_server_state);
-                let collected_usage = match runner
-                    .collect_token_usage(&handle)
-                    .await
-                    .filter(RunTokenUsage::is_non_zero)
-                {
-                    Some(usage) => Some(usage),
-                    None => {
-                        self.collect_local_run_tokens(
-                            &run_id,
-                            &run.runner,
-                            run.native_id.as_deref(),
-                            run.agent_id.as_ref(),
-                            Some(run.started_at),
-                            Some(now),
-                        )
-                        .await
-                    }
-                };
-                let outcome_val = collected_usage.map(|usage| usage.to_outcome_json());
-                if server_state == RunState::Orphaned {
-                    // Trail Rule: record interruption before closing the runner or mutating state.
-                    self.record_drop(
-                        "managed_run_interrupted",
-                        Some(&run.board),
-                        run.task_id.as_ref(),
-                        run.agent_id.as_ref(),
-                        reason
-                            .as_deref()
-                            .unwrap_or("interrupted managed run finalized as orphaned"),
-                        serde_json::json!({
-                            "run_id": run_id,
-                            "kind": run.kind,
-                            "runner": run.runner,
-                            "native_id": run.native_id,
-                            "runner_state": status.state,
-                            "runs": status.runs,
-                            "target_state": server_state,
-                            "outcome": outcome_val,
-                        }),
+                    let _ = self.db.update_local_run_lease(
+                        run_id.as_str(),
+                        updated.lease_expires_at,
                         now,
                     );
                 }
-                runner.close(&handle).await;
-                let mut settled = true;
-                let mut final_server_state: Option<RunState> = None;
-                match self
-                    .patch_run_terminal(
-                        &run_id,
-                        expected_from,
-                        desired_server_state,
-                        reason.clone(),
-                        collected_usage,
-                    )
-                    .await
-                {
-                    Ok(state) => {
-                        final_server_state = Some(state);
-                    }
-                    Err(err) => {
-                        settled = false;
-                        tracing::warn!(
-                            "updating ended managed run {run_id} to {server_state:?}: {err:#}; keeping local_runs row active for retry"
-                        );
-                        self.defer_local_run_terminal_sync(
-                            &run_id,
-                            &PendingTerminalSync {
-                                server_state,
-                                local_state,
-                                reason,
-                                outcome: outcome_val,
-                            },
-                            true,
-                            Some(local_run_from_managed(&run, now)),
-                            now,
-                        );
-                    }
+                RenewOutcome::RenewError { run_id, err } => {
+                    tracing::warn!("renewing lease for managed run {run_id}: {err:#}");
                 }
-                if final_server_state == Some(RunState::Succeeded) {
-                    self.llm_spawn_backoffs.clear_runner(&run.runner);
-                    self.clear_runner_auth_backoff(&run.runner);
+                terminal @ (RenewOutcome::ServerTerminal { .. } | RenewOutcome::Ended { .. }) => {
+                    to_finalize.push(terminal);
                 }
-                if settled {
+            }
+        }
+        drop(renew_stream);
+
+        for outcome in to_finalize {
+            match outcome {
+                RenewOutcome::ServerTerminal {
+                    run_id,
+                    run,
+                    runner,
+                    handle,
+                    workdir,
+                    err,
+                } => {
+                    tracing::info!(
+                        "managed run {run_id} is already terminal on server ({err:#}); cleaning up locally"
+                    );
+                    self.record_drop(
+                        "managed_run_server_terminal",
+                        Some(&run.board),
+                        run.task_id.as_ref(),
+                        run.agent_id.as_ref(),
+                        &format!("server already closed run {run_id}: {err:#}"),
+                        serde_json::to_value(&run).unwrap_or_default(),
+                        now,
+                    );
+                    if error_code(&err) == Some(ErrorCode::InvalidTransition) {
+                        let collected = match runner
+                            .collect_token_usage(&handle)
+                            .await
+                            .filter(RunTokenUsage::is_non_zero)
+                        {
+                            Some(u) => Some(u),
+                            None => {
+                                self.collect_local_run_tokens(
+                                    &run_id,
+                                    &run.runner,
+                                    run.native_id.as_deref(),
+                                    run.agent_id.as_ref(),
+                                    Some(run.started_at),
+                                    Some(now),
+                                )
+                                .await
+                            }
+                        };
+                        if let Some(usage) = collected {
+                            self.patch_missing_run_tokens(&run_id, None, usage).await;
+                        }
+                    }
+                    runner.close(&handle).await;
                     let _ = self.db.update_local_run_runtime(
                         run_id.as_str(),
-                        local_state,
+                        LocalRunState::Cancelled,
                         None,
                         None,
                         None,
                         true,
                         now,
                     );
+                    let _ = self.db.remove_resource(&format!("run:{run_id}"));
+                    self.state.managed_runs.remove(&run_id);
+                    if run.kind == RunKind::Review {
+                        self.self_restart_needed = true;
+                    }
+                    let _ = self.enqueue_transcript_archive(&run_id, Some(run.board.clone()), now);
+                    self.finalize_ended_managed_run_worktree(
+                        &run,
+                        workdir.as_deref(),
+                        Some(RunState::Cancelled),
+                        now,
+                    )
+                    .await;
                 }
-                let _ = self.db.remove_resource(&format!("run:{run_id}"));
-                self.state.managed_runs.remove(&run_id);
-                if run.kind == RunKind::Review {
-                    self.self_restart_needed = true;
+                RenewOutcome::Ended {
+                    run_id,
+                    run,
+                    runner,
+                    handle,
+                    status,
+                } => {
+                    // Flush any trailing live events before closing the run.
+                    let _ = self.flush_run_events_for(&run_id, now).await;
+                    let (desired_server_state, local_state, reason) = match status.state {
+                        RunnerState::Succeeded => {
+                            (RunState::Succeeded, LocalRunState::Finished, None)
+                        }
+                        RunnerState::Failed => (
+                            RunState::Failed,
+                            LocalRunState::Failed,
+                            Some("runner reported failed state".to_owned()),
+                        ),
+                        RunnerState::Cancelled => (
+                            RunState::Cancelled,
+                            LocalRunState::Cancelled,
+                            Some("runner reported cancelled state".to_owned()),
+                        ),
+                        RunnerState::Gone
+                        | RunnerState::Starting
+                        | RunnerState::Running
+                        | RunnerState::WaitingExternal
+                        | RunnerState::Idle
+                        | RunnerState::Unknown => {
+                            if status.runs.unwrap_or(0) > 0 {
+                                (RunState::Succeeded, LocalRunState::Finished, None)
+                            } else if run.runner == "acp" {
+                                (
+                                    RunState::Orphaned,
+                                    LocalRunState::Orphaned,
+                                    Some(format!(
+                                        "ACP run {run_id} interrupted before turn completed (runner state={:?}, runs={:?})",
+                                        status.state, status.runs
+                                    )),
+                                )
+                            } else {
+                                (
+                                    RunState::Failed,
+                                    LocalRunState::Failed,
+                                    Some("runner session ended before running".to_owned()),
+                                )
+                            }
+                        }
+                    };
+                    let expected_from = if run.waiting_external {
+                        RunState::WaitingExternal
+                    } else {
+                        RunState::Running
+                    };
+                    let server_state = choose_valid_terminal(expected_from, desired_server_state)
+                        .unwrap_or(desired_server_state);
+                    let collected_usage = match runner
+                        .collect_token_usage(&handle)
+                        .await
+                        .filter(RunTokenUsage::is_non_zero)
+                    {
+                        Some(usage) => Some(usage),
+                        None => {
+                            self.collect_local_run_tokens(
+                                &run_id,
+                                &run.runner,
+                                run.native_id.as_deref(),
+                                run.agent_id.as_ref(),
+                                Some(run.started_at),
+                                Some(now),
+                            )
+                            .await
+                        }
+                    };
+                    let outcome_val = collected_usage.map(|usage| usage.to_outcome_json());
+                    if server_state == RunState::Orphaned {
+                        // Trail Rule: record interruption before closing the runner or mutating state.
+                        self.record_drop(
+                            "managed_run_interrupted",
+                            Some(&run.board),
+                            run.task_id.as_ref(),
+                            run.agent_id.as_ref(),
+                            reason
+                                .as_deref()
+                                .unwrap_or("interrupted managed run finalized as orphaned"),
+                            serde_json::json!({
+                                "run_id": run_id,
+                                "kind": run.kind,
+                                "runner": run.runner,
+                                "native_id": run.native_id,
+                                "runner_state": status.state,
+                                "runs": status.runs,
+                                "target_state": server_state,
+                                "outcome": outcome_val,
+                            }),
+                            now,
+                        );
+                    }
+                    runner.close(&handle).await;
+                    let mut settled = true;
+                    let mut final_server_state: Option<RunState> = None;
+                    match self
+                        .patch_run_terminal(
+                            &run_id,
+                            expected_from,
+                            desired_server_state,
+                            reason.clone(),
+                            collected_usage,
+                        )
+                        .await
+                    {
+                        Ok(state) => {
+                            final_server_state = Some(state);
+                        }
+                        Err(err) => {
+                            settled = false;
+                            tracing::warn!(
+                                "updating ended managed run {run_id} to {server_state:?}: {err:#}; keeping local_runs row active for retry"
+                            );
+                            self.defer_local_run_terminal_sync(
+                                &run_id,
+                                &PendingTerminalSync {
+                                    server_state,
+                                    local_state,
+                                    reason,
+                                    outcome: outcome_val,
+                                },
+                                true,
+                                Some(local_run_from_managed(&run, now)),
+                                now,
+                            );
+                        }
+                    }
+                    if final_server_state == Some(RunState::Succeeded) {
+                        self.llm_spawn_backoffs.clear_runner(&run.runner);
+                        self.clear_runner_auth_backoff(&run.runner);
+                    }
+                    if settled {
+                        let _ = self.db.update_local_run_runtime(
+                            run_id.as_str(),
+                            local_state,
+                            None,
+                            None,
+                            None,
+                            true,
+                            now,
+                        );
+                    }
+                    let _ = self.db.remove_resource(&format!("run:{run_id}"));
+                    self.state.managed_runs.remove(&run_id);
+                    if run.kind == RunKind::Review {
+                        self.self_restart_needed = true;
+                    }
+                    let _ = self.enqueue_transcript_archive(&run_id, Some(run.board.clone()), now);
+                    self.finalize_ended_managed_run_worktree(
+                        &run,
+                        status.workdir.as_deref(),
+                        final_server_state.or(Some(server_state)),
+                        now,
+                    )
+                    .await;
                 }
-                let _ = self.enqueue_transcript_archive(&run_id, Some(run.board.clone()), now);
-                self.finalize_ended_managed_run_worktree(
-                    &run,
-                    status.workdir.as_deref(),
-                    final_server_state.or(Some(server_state)),
-                    now,
-                )
-                .await;
+                _ => {}
             }
         }
         self.maybe_trigger_self_restart(now).await;
@@ -7214,8 +7310,95 @@ impl<T: T3 + 'static> Daemon<T> {
         self.sync_resource_ledger(now);
         self.cleanup_ended_worktrees(now).await;
         let _ = self.flush_telemetry_outbox(now).await;
+        self.maybe_prune_local_state(now);
         let _ = self.save_at(now);
         Ok(())
+    }
+
+    /// Periodically prunes expired terminal `local_runs` rows in `daemon.db` and old local
+    /// `$BOARD_HOME/state/transcripts/*.jsonl` files so long-running daemons stay bounded.
+    fn maybe_prune_local_state(&mut self, now: Timestamp) {
+        if self
+            .last_local_prune
+            .is_some_and(|last| now - last < LOCAL_PRUNE_INTERVAL)
+        {
+            return;
+        }
+        self.last_local_prune = Some(now);
+        match self
+            .db
+            .prune_local_runs(crate::local_db::LOCAL_RUNS_RETENTION_DAYS, now)
+        {
+            Ok(n) if n > 0 => tracing::debug!("pruned {n} expired local_runs row(s)"),
+            Ok(_) => {}
+            Err(err) => tracing::warn!("pruning expired local_runs rows: {err:#}"),
+        }
+        let pruned_transcripts = self.prune_local_transcripts(now);
+        if pruned_transcripts > 0 {
+            tracing::debug!("pruned {pruned_transcripts} expired local transcript file(s)");
+        }
+    }
+
+    /// Removes expired local `$BOARD_HOME/state/transcripts/*.jsonl` files while preserving
+    /// any file belonging to an active run or a pending `transcript_archive` outbox job.
+    pub fn prune_local_transcripts(&mut self, now: Timestamp) -> usize {
+        let dir = self.ctx.home.state_dir().join("transcripts");
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return 0;
+        };
+        let mut protected: BTreeSet<String> = self
+            .state
+            .managed_runs
+            .keys()
+            .chain(self.bg_merges.keys())
+            .map(|id| id.as_str().to_owned())
+            .collect();
+        if let Ok(active) = self.db.list_active_local_runs() {
+            for rec in active {
+                protected.insert(rec.run_id);
+            }
+        }
+        if let Ok(pending) = self
+            .db
+            .list_telemetry_by_kind(TELEMETRY_KIND_TRANSCRIPT_ARCHIVE)
+        {
+            for item in pending {
+                if let Ok(job) = serde_json::from_str::<TranscriptArchiveJob>(&item.payload_json) {
+                    protected.insert(job.run_id.as_str().to_owned());
+                }
+            }
+        }
+
+        let mut removed = 0usize;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") || !path.is_file() {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if protected.contains(stem) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let Ok(modified) = meta.modified() else {
+                continue;
+            };
+            let mtime: Timestamp = chrono::DateTime::<chrono::Utc>::from(modified);
+            let max_age = if self.archived_transcripts.contains(stem) {
+                ARCHIVED_TRANSCRIPT_LOCAL_GRACE
+            } else {
+                UNARCHIVED_TRANSCRIPT_LOCAL_RETENTION
+            };
+            if now - mtime >= max_age && std::fs::remove_file(&path).is_ok() {
+                self.archived_transcripts.remove(stem);
+                removed += 1;
+            }
+        }
+        removed
     }
 
     /// Reconciles non-terminal rows in `daemon.db`'s `local_runs` table (`intent`, `starting`,
@@ -8257,17 +8440,20 @@ impl<T: T3 + 'static> Daemon<T> {
             };
             // Write-before-send: durably record digest in daemon.db's `unsure_sends` BEFORE
             // calling `Runner::send` so a crash mid-send leaves a durable trail.
-            self.state
-                .unsure_wakes
-                .entry(agent_id.clone())
-                .or_default()
-                .messages
-                .push(UnsureMessage {
-                    digest: digest.clone(),
-                    wakes: vec![wake_record],
-                    since: now,
-                });
-            if let Err(err) = self.save_at(now) {
+            let unsure_msg = UnsureMessage {
+                digest: digest.clone(),
+                wakes: vec![wake_record],
+                since: now,
+            };
+            let (read_after, failed_delay_secs) = {
+                let entry = self.state.unsure_wakes.entry(agent_id.clone()).or_default();
+                entry.messages.push(unsure_msg.clone());
+                (entry.read_after, entry.failed_delay_secs)
+            };
+            if let Err(err) =
+                self.db
+                    .upsert_unsure_send(&agent_id, &unsure_msg, read_after, failed_delay_secs)
+            {
                 self.remove_unsure_digest(&agent_id, &digest);
                 tracing::warn!(
                     "sticky wake #{}: persisting unsure_sends before send failed: {err:#}",
@@ -8284,7 +8470,7 @@ impl<T: T3 + 'static> Daemon<T> {
                     self.t3.invalidate_running_cache();
                     self.remove_unsure_digest(&agent_id, &digest);
                     self.sticky_resent.remove(&wake.id);
-                    let _ = self.save_at(now);
+                    let _ = self.db.delete_unsure_send(&agent_id, &digest);
                     if let Err(err) = self.client().ack_wake(wake.id).await {
                         tracing::warn!("acking delivered sticky wake #{}: {err:#}", wake.id);
                     } else {
@@ -8312,7 +8498,7 @@ impl<T: T3 + 'static> Daemon<T> {
                 }
                 Ok(Err(err)) => {
                     self.remove_unsure_digest(&agent_id, &digest);
-                    let _ = self.save_at(now);
+                    let _ = self.db.delete_unsure_send(&agent_id, &digest);
                     self.record_drop(
                         "sticky_wake_send_failed",
                         None,
@@ -8330,13 +8516,7 @@ impl<T: T3 + 'static> Daemon<T> {
     }
 
     async fn is_task_blocked_for_agent(&self, task_id: &TaskId, agent_id: &AgentId) -> bool {
-        match self.client().task(task_id).await {
-            Ok(detail) => {
-                detail.task.status == TaskStatus::Blocked
-                    && detail.task.owner.as_ref() == Some(agent_id)
-            }
-            Err(_) => false,
-        }
+        is_task_blocked_for_agent_with(self.client(), task_id, agent_id).await
     }
 
     fn is_sticky_wake_unsure(&self, wake_id: i64) -> bool {
@@ -8451,7 +8631,10 @@ impl<T: T3 + 'static> Daemon<T> {
                             now,
                         );
                     }
-                    let _ = self.save_at(now);
+                    let _ = self.db.replace_unsure_sends_for_agent(
+                        &agent,
+                        self.state.unsure_wakes.get(&agent),
+                    );
                 }
                 Err(err) => {
                     if let Some(unsure) = self.state.unsure_wakes.get_mut(&agent) {
@@ -8645,7 +8828,9 @@ impl<T: T3 + 'static> Daemon<T> {
             if let Some(wt_id) = managed.as_ref().and_then(|r| r.worktree_id.as_deref()) {
                 self.cleanup_worktree(wt_id, now).await;
             }
-            let _ = self.save_at(now);
+            let _ = self
+                .db
+                .save_kv_json("managed_runs", &self.state.managed_runs, now);
         }
         if let Err(err) = self.client().ack_wake(wake.id).await {
             tracing::warn!("acking executed cancel wake #{}: {err:#}", wake.id);
@@ -8754,6 +8939,7 @@ impl<T: T3 + 'static> Daemon<T> {
             return Ok(0);
         }
         let mut pushed = 0usize;
+        let mut persisted_seq = run.last_event_seq;
         for chunk in new_events.chunks(RUN_EVENTS_BATCH_MAX) {
             let batch_max = chunk
                 .iter()
@@ -8774,8 +8960,11 @@ impl<T: T3 + 'static> Daemon<T> {
                     pushed += chunk.len();
                     if let Some(entry) = self.state.managed_runs.get_mut(run_id) {
                         entry.last_event_seq = entry.last_event_seq.max(batch_max);
+                        persisted_seq = entry.last_event_seq;
                     }
-                    let _ = self.save_at(now);
+                    let _ = self
+                        .db
+                        .save_kv_json("managed_runs", &self.state.managed_runs, now);
                 }
                 Err(err) if error_code(&err) == Some(ErrorCode::NotFound) => {
                     // Structured 404 `not_found` means this specific run does not exist on
@@ -8803,8 +8992,11 @@ impl<T: T3 + 'static> Daemon<T> {
                     );
                     if let Some(entry) = self.state.managed_runs.get_mut(run_id) {
                         entry.last_event_seq = entry.last_event_seq.max(batch_max);
+                        persisted_seq = entry.last_event_seq;
                     }
-                    let _ = self.save_at(now);
+                    let _ = self
+                        .db
+                        .save_kv_json("managed_runs", &self.state.managed_runs, now);
                 }
                 Err(err) if error_code(&err).is_none() && is_heartbeat_unsupported(&err) => {
                     self.run_events_unsupported = true;
@@ -8816,10 +9008,14 @@ impl<T: T3 + 'static> Daemon<T> {
                 Err(err) => return Err(err),
             }
         }
-        if let Some(entry) = self.state.managed_runs.get_mut(run_id) {
-            entry.last_event_seq = entry.last_event_seq.max(max_seq);
+        if max_seq > persisted_seq {
+            if let Some(entry) = self.state.managed_runs.get_mut(run_id) {
+                entry.last_event_seq = entry.last_event_seq.max(max_seq);
+            }
+            let _ = self
+                .db
+                .save_kv_json("managed_runs", &self.state.managed_runs, now);
         }
-        let _ = self.save_at(now);
         Ok(pushed)
     }
 
@@ -9423,7 +9619,7 @@ impl<T: T3 + 'static> Daemon<T> {
                         final_server_state,
                         Some(RunState::Failed | RunState::Cancelled | RunState::Orphaned)
                     ) && detail.task.owner.as_ref() != run.agent_id.as_ref()
-                        && !matches!(detail.task.status, TaskStatus::Review | TaskStatus::Blocked);
+                        && matches!(detail.task.status, TaskStatus::Open | TaskStatus::Doing);
                     if (left_open || ended_unclaimed)
                         && let Some(project) = self
                             .resolve_project_for_empty_worker(
@@ -9675,121 +9871,125 @@ impl<T: T3 + 'static> Daemon<T> {
         }
         entry.worktree_path = resolved_wt_path.clone();
 
-        // Check all live T3 threads in `entry.project`.
+        // Check all live T3 threads in `entry.project` when this worker ran on T3 or a T3
+        // runner is configured on this device (skip on ACP-only / headless hosts where T3 is
+        // absent so `running_threads` does not fail closed).
+        let check_t3_threads =
+            is_t3_worker || self.runner.kind() == "t3" || self.runners.get("t3").is_some();
         let mut live_other_thread: Option<String> = None;
-        match tokio::time::timeout(
-            self.timing.thread_check,
-            self.t3.running_threads(&entry.project),
-        )
-        .await
-        {
-            Ok(Ok(running_ids)) => {
-                for running_id in running_ids {
-                    if is_t3_worker && entry.thread.as_deref() == Some(running_id.as_str()) {
-                        own_thread_running = true;
-                        continue;
-                    }
-                    if let Some(wt_path) = resolved_wt_path.as_deref() {
-                        match tokio::time::timeout(
-                            self.timing.thread_check,
-                            self.t3.thread_info(&running_id),
-                        )
-                        .await
-                        {
-                            Ok(Ok(Some(info))) => {
-                                if info
-                                    .worktree
-                                    .as_deref()
-                                    .is_some_and(|p| crate::worktree::same_path_paths(p, wt_path))
-                                {
-                                    live_other_thread = Some(running_id);
-                                    break;
+        if check_t3_threads {
+            match tokio::time::timeout(
+                self.timing.thread_check,
+                self.t3.running_threads(&entry.project),
+            )
+            .await
+            {
+                Ok(Ok(running_ids)) => {
+                    for running_id in running_ids {
+                        if is_t3_worker && entry.thread.as_deref() == Some(running_id.as_str()) {
+                            own_thread_running = true;
+                            continue;
+                        }
+                        if let Some(wt_path) = resolved_wt_path.as_deref() {
+                            match tokio::time::timeout(
+                                self.timing.thread_check,
+                                self.t3.thread_info(&running_id),
+                            )
+                            .await
+                            {
+                                Ok(Ok(Some(info))) => {
+                                    if info.worktree.as_deref().is_some_and(|p| {
+                                        crate::worktree::same_path_paths(p, wt_path)
+                                    }) {
+                                        live_other_thread = Some(running_id);
+                                        break;
+                                    }
                                 }
-                            }
-                            Ok(Ok(None)) => {}
-                            Ok(Err(err)) => {
-                                let reason = format!(
-                                    "kept worker worktree and branch {}: could not inspect live T3 thread {running_id}: {err:#}",
-                                    entry.branch
-                                );
-                                self.record_kept_empty_worktree_event(
-                                    &entry,
-                                    Some(wt_path),
-                                    "empty_worker_cleanup_failed",
-                                    &reason,
-                                    now,
-                                );
-                                if !entry.kept_noted {
-                                    self.record_empty_worktree_note(
-                                        &entry.task,
-                                        note_agent,
-                                        reason,
-                                    )
-                                    .await;
+                                Ok(Ok(None)) => {}
+                                Ok(Err(err)) => {
+                                    let reason = format!(
+                                        "kept worker worktree and branch {}: could not inspect live T3 thread {running_id}: {err:#}",
+                                        entry.branch
+                                    );
+                                    self.record_kept_empty_worktree_event(
+                                        &entry,
+                                        Some(wt_path),
+                                        "empty_worker_cleanup_failed",
+                                        &reason,
+                                        now,
+                                    );
+                                    if !entry.kept_noted {
+                                        self.record_empty_worktree_note(
+                                            &entry.task,
+                                            note_agent,
+                                            reason,
+                                        )
+                                        .await;
+                                    }
+                                    return;
                                 }
-                                return;
-                            }
-                            Err(_) => {
-                                let reason = format!(
-                                    "kept worker worktree and branch {}: timed out inspecting live T3 thread {running_id}",
-                                    entry.branch
-                                );
-                                self.record_kept_empty_worktree_event(
-                                    &entry,
-                                    Some(wt_path),
-                                    "empty_worker_cleanup_failed",
-                                    &reason,
-                                    now,
-                                );
-                                if !entry.kept_noted {
-                                    self.record_empty_worktree_note(
-                                        &entry.task,
-                                        note_agent,
-                                        reason,
-                                    )
-                                    .await;
+                                Err(_) => {
+                                    let reason = format!(
+                                        "kept worker worktree and branch {}: timed out inspecting live T3 thread {running_id}",
+                                        entry.branch
+                                    );
+                                    self.record_kept_empty_worktree_event(
+                                        &entry,
+                                        Some(wt_path),
+                                        "empty_worker_cleanup_failed",
+                                        &reason,
+                                        now,
+                                    );
+                                    if !entry.kept_noted {
+                                        self.record_empty_worktree_note(
+                                            &entry.task,
+                                            note_agent,
+                                            reason,
+                                        )
+                                        .await;
+                                    }
+                                    return;
                                 }
-                                return;
                             }
                         }
                     }
                 }
-            }
-            Ok(Err(err)) => {
-                let reason = format!(
-                    "kept worker worktree and branch {}: could not list live T3 threads: {err:#}",
-                    entry.branch
-                );
-                self.record_kept_empty_worktree_event(
-                    &entry,
-                    resolved_wt_path.as_deref(),
-                    "empty_worker_cleanup_failed",
-                    &reason,
-                    now,
-                );
-                if !entry.kept_noted {
-                    self.record_empty_worktree_note(&entry.task, note_agent, reason)
-                        .await;
+                Ok(Err(err)) => {
+                    let reason = format!(
+                        "kept worker worktree and branch {}: could not list live T3 threads: {err:#}",
+                        entry.branch
+                    );
+                    self.record_kept_empty_worktree_event(
+                        &entry,
+                        resolved_wt_path.as_deref(),
+                        "empty_worker_cleanup_failed",
+                        &reason,
+                        now,
+                    );
+                    if !entry.kept_noted {
+                        self.record_empty_worktree_note(&entry.task, note_agent, reason)
+                            .await;
+                    }
+                    return;
                 }
-                return;
-            }
-            Err(_) => {
-                let reason = format!(
-                    "kept worker worktree and branch {}: timed out listing live T3 threads",
-                    entry.branch
-                );
-                self.record_kept_empty_worktree_event(
-                    &entry,
-                    resolved_wt_path.as_deref(),
-                    "empty_worker_cleanup_failed",
-                    &reason,
-                    now,
-                );
-                if !entry.kept_noted {
-                    self.record_empty_worktree_note(&entry.task, note_agent, reason)
-                        .await;
+                Err(_) => {
+                    let reason = format!(
+                        "kept worker worktree and branch {}: timed out listing live T3 threads",
+                        entry.branch
+                    );
+                    self.record_kept_empty_worktree_event(
+                        &entry,
+                        resolved_wt_path.as_deref(),
+                        "empty_worker_cleanup_failed",
+                        &reason,
+                        now,
+                    );
+                    if !entry.kept_noted {
+                        self.record_empty_worktree_note(&entry.task, note_agent, reason)
+                            .await;
+                    }
+                    return;
                 }
-                return;
             }
         }
 
@@ -11694,7 +11894,7 @@ impl<T: T3 + 'static> Daemon<T> {
         };
         self.db.upsert_local_run(&local_run)?;
         self.state.workers.insert(task.id.clone(), worker.clone());
-        if let Err(err) = self.save_at(now) {
+        if let Err(err) = self.db.save_kv_json("workers", &self.state.workers, now) {
             self.state.workers.remove(&task.id);
             let _ = self
                 .db
@@ -11724,7 +11924,7 @@ impl<T: T3 + 'static> Daemon<T> {
                     let persisted = self
                         .db
                         .upsert_local_run(&local_run)
-                        .and_then(|()| self.save_at(now));
+                        .and_then(|()| self.db.save_kv_json("workers", &self.state.workers, now));
                     if let Err(err) = persisted {
                         self.state.workers.remove(&task.id);
                         let _ = self.db.update_local_run_state(
@@ -11747,7 +11947,7 @@ impl<T: T3 + 'static> Daemon<T> {
                         self.db
                             .update_local_run_state(&run_id, LocalRunState::Failed, None, now);
                     self.sync_resource_ledger(now);
-                    let _ = self.save_at(now);
+                    let _ = self.db.save_kv_json("workers", &self.state.workers, now);
                     if let Some(refusal) = crate::worktree::privacy_refusal(&err) {
                         self.record_tcc_repo_backoff(
                             &board.slug,
@@ -11833,12 +12033,12 @@ impl<T: T3 + 'static> Daemon<T> {
         self.db.upsert_local_run(&local_run)?;
         self.state.workers.insert(task.id.clone(), worker.clone());
         self.sync_resource_ledger(now);
-        self.save_at(now)?;
+        self.db.save_kv_json("workers", &self.state.workers, now)?;
         match self.note_worker(&task.id, &thread, &worker, agent).await {
             Ok(()) => {
                 worker.noted = true;
                 self.state.workers.insert(task.id.clone(), worker);
-                let _ = self.save_at(now);
+                let _ = self.db.save_kv_json("workers", &self.state.workers, now);
             }
             // Noted on a later reconcile.
             Err(err) => tracing::warn!("noting worker thread {thread} on {}: {err:#}", task.id),
@@ -12207,7 +12407,7 @@ impl<T: T3 + 'static> Daemon<T> {
             } else {
                 self.state.owed.remove(at);
             }
-            let _ = self.save_at(now);
+            let _ = self.db.save_kv_json("owed", &self.state.owed, now);
         }
         opened
     }
@@ -12217,7 +12417,7 @@ impl<T: T3 + 'static> Daemon<T> {
     fn persist_owed_step(&mut self, step: &Owed, now: Timestamp) {
         if let Some(at) = self.state.owed.iter().position(|o| o.same(step)) {
             self.state.owed[at] = step.clone();
-            if let Err(err) = self.save_at(now) {
+            if let Err(err) = self.db.save_kv_json("owed", &self.state.owed, now) {
                 tracing::warn!("persisting owed step before release: {err:#}");
             }
         }
@@ -16512,6 +16712,20 @@ fn map_runner_event_kind(kind: RunEventKind) -> ProtoRunEventKind {
         RunEventKind::Cancelled => ProtoRunEventKind::Cancelled,
         RunEventKind::Done => ProtoRunEventKind::Done,
         RunEventKind::Unknown => ProtoRunEventKind::Note,
+    }
+}
+
+async fn is_task_blocked_for_agent_with(
+    client: &Client,
+    task_id: &TaskId,
+    agent_id: &AgentId,
+) -> bool {
+    match client.task(task_id).await {
+        Ok(detail) => {
+            detail.task.status == TaskStatus::Blocked
+                && detail.task.owner.as_ref() == Some(agent_id)
+        }
+        Err(_) => false,
     }
 }
 
@@ -23973,5 +24187,267 @@ done
             b"pull-review1-v2",
             "Re-review #2 worktree must reuse Review #1's build output"
         );
+    }
+
+    #[tokio::test]
+    async fn renew_runs_renews_healthy_runs_in_parallel_when_one_run_stalls() {
+        use tokio::sync::Notify;
+
+        struct StallingStatusRunner {
+            stalled_native: String,
+            stall_entered: Arc<Notify>,
+            release_stall: Arc<Notify>,
+        }
+
+        impl Runner for StallingStatusRunner {
+            fn kind(&self) -> &'static str {
+                "acp"
+            }
+            fn spawn<'a>(
+                &'a self,
+                _spec: &'a RunSpec,
+                _workdir: &'a Path,
+            ) -> BoxFuture<'a, Result<RunHandle>> {
+                Box::pin(async { anyhow::bail!("unused") })
+            }
+            fn send<'a>(
+                &'a self,
+                _handle: &'a RunHandle,
+                _msg: &'a SteerMessage,
+            ) -> BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn status<'a>(&'a self, handle: &'a RunHandle) -> BoxFuture<'a, Result<RunnerStatus>> {
+                let stalled = handle.native_id == self.stalled_native;
+                let entered = Arc::clone(&self.stall_entered);
+                let release = Arc::clone(&self.release_stall);
+                Box::pin(async move {
+                    if stalled {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                    Ok(RunnerStatus {
+                        state: RunnerState::Running,
+                        runnable: true,
+                        busy: true,
+                        runtime: Some(Runtime::Antigravity),
+                        workdir: None,
+                        runs: Some(1),
+                    })
+                })
+            }
+            fn cancel<'a>(
+                &'a self,
+                _handle: &'a RunHandle,
+                _reason: &'a str,
+            ) -> BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn poll_events<'a>(
+                &'a self,
+                _handle: &'a RunHandle,
+                _after_seq: u64,
+            ) -> BoxFuture<'a, Result<Vec<crate::runner::RunEvent>>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn close<'a>(&'a self, _handle: &'a RunHandle) -> BoxFuture<'a, ()> {
+                Box::pin(async {})
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let srv = UsageStubServer::start().await;
+        let t0: Timestamp = "2026-12-22T20:00:00Z".parse().unwrap();
+        let t1 = t0 + TimeDelta::seconds(30);
+        let run_a: RunId = "run-par-a-stalled".parse().unwrap();
+        let run_b: RunId = "run-par-b-fast".parse().unwrap();
+        let board_slug: BoardSlug = "agent-board".parse().unwrap();
+
+        for rid in [&run_a, &run_b] {
+            srv.responses.lock().unwrap().insert(
+                ("PATCH".to_owned(), format!("/v1/runs/{rid}")),
+                (
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "id": rid,
+                        "board": board_slug,
+                        "task_id": null,
+                        "kind": "worker",
+                        "origin": "managed",
+                        "device": "test-mac",
+                        "runner": "acp",
+                        "agent_id": null,
+                        "state": "running",
+                        "lease_expires_at": (t1 + TimeDelta::seconds(180)).to_rfc3339(),
+                        "cost_units": 2,
+                        "created_at": t0.to_rfc3339(),
+                        "updated_at": t1.to_rfc3339(),
+                        "transcript_uri": null,
+                        "transcript_sha256": null,
+                    }),
+                ),
+            );
+        }
+
+        let stall_entered = Arc::new(Notify::new());
+        let release_stall = Arc::new(Notify::new());
+        let runner = Arc::new(StallingStatusRunner {
+            stalled_native: "sess-a".to_owned(),
+            stall_entered: Arc::clone(&stall_entered),
+            release_stall: Arc::clone(&release_stall),
+        });
+
+        let home = Home::at(dir.path().join("home"));
+        let mut daemon = srv
+            .make_daemon(&home, Config::default(), UsageSource::Server)
+            .with_clock(Arc::new(move || t1));
+        daemon.runners = RunnerRegistry::new().with_runner(runner as Arc<dyn Runner>);
+        daemon.timing.thread_check = Duration::from_secs(5);
+
+        for (rid, native) in [(&run_a, "sess-a"), (&run_b, "sess-b")] {
+            daemon.state.managed_runs.insert(
+                rid.clone(),
+                ManagedRun {
+                    run_id: rid.clone(),
+                    board: board_slug.clone(),
+                    kind: RunKind::Worker,
+                    task_id: None,
+                    tasks: Vec::new(),
+                    runner: "acp".to_owned(),
+                    native_id: Some(native.to_owned()),
+                    agent_id: None,
+                    worktree_id: None,
+                    worktree_path: None,
+                    branch: None,
+                    cost_units: 2,
+                    title: rid.to_string(),
+                    started_at: t0,
+                    last_renewed_at: None,
+                    lease_expires_at: None,
+                    noted: false,
+                    waiting_external: false,
+                    last_event_seq: 0,
+                },
+            );
+        }
+
+        let srv_requests = Arc::clone(&srv.requests);
+        let release_clone = Arc::clone(&release_stall);
+        let fast_path = format!("/v1/runs/{run_b}");
+        let unblocker = tokio::spawn(async move {
+            // Wait until the stalled run enters `status()`, then verify the fast run ALREADY
+            // renewed its lease on the server while `run_a` is still stalled!
+            stall_entered.notified().await;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                let renewed_b = srv_requests
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(m, p)| m == "PATCH" && p == &fast_path);
+                if renewed_b {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "fast run must renew concurrently while stalled run is still blocked"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            release_clone.notify_one();
+        });
+
+        daemon.renew_runs(t1).await.unwrap();
+        unblocker.await.unwrap();
+        assert_eq!(daemon.state.managed_runs[&run_a].last_renewed_at, Some(t1));
+        assert_eq!(daemon.state.managed_runs[&run_b].last_renewed_at, Some(t1));
+    }
+
+    #[tokio::test]
+    async fn prune_local_transcripts_respects_active_pending_archived_and_retention() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let srv = UsageStubServer::start().await;
+        let mut daemon = srv.make_daemon(&home, Config::default(), UsageSource::Server);
+
+        let transcript_dir = home.state_dir().join("transcripts");
+        std::fs::create_dir_all(&transcript_dir).unwrap();
+        for name in [
+            "run-active",
+            "run-pending-upload",
+            "run-archived",
+            "run-unarchived",
+        ] {
+            std::fs::write(transcript_dir.join(format!("{name}.jsonl")), "{}\n").unwrap();
+        }
+
+        // Active run in managed_runs.
+        let active_id: RunId = "run-active".parse().unwrap();
+        let now_disk = chrono::DateTime::<chrono::Utc>::from(
+            std::fs::metadata(transcript_dir.join("run-active.jsonl"))
+                .unwrap()
+                .modified()
+                .unwrap(),
+        );
+        daemon.state.managed_runs.insert(
+            active_id.clone(),
+            ManagedRun {
+                run_id: active_id,
+                board: "agent-board".parse().unwrap(),
+                kind: RunKind::Worker,
+                task_id: None,
+                tasks: Vec::new(),
+                runner: "acp".to_owned(),
+                native_id: Some("sess-active".to_owned()),
+                agent_id: None,
+                worktree_id: None,
+                worktree_path: None,
+                branch: None,
+                cost_units: 2,
+                title: "active".to_owned(),
+                started_at: now_disk,
+                last_renewed_at: None,
+                lease_expires_at: None,
+                noted: false,
+                waiting_external: false,
+                last_event_seq: 0,
+            },
+        );
+        // Pending upload in telemetry_outbox.
+        let pending_job = TranscriptArchiveJob {
+            run_id: "run-pending-upload".parse().unwrap(),
+            board: Some("agent-board".parse().unwrap()),
+            file: transcript_dir.join("run-pending-upload.jsonl"),
+            sha256: "deadbeef".to_owned(),
+            uploaded_uri: None,
+        };
+        daemon
+            .db
+            .enqueue_telemetry(
+                TELEMETRY_KIND_TRANSCRIPT_ARCHIVE,
+                &serde_json::to_string(&pending_job).unwrap(),
+                now_disk,
+            )
+            .unwrap();
+        // Already archived run.
+        daemon
+            .archived_transcripts
+            .insert("run-archived".to_owned());
+
+        // 2 hours later: archived transcript is pruned past 1h grace; others survive.
+        let pruned_2h = daemon.prune_local_transcripts(now_disk + TimeDelta::hours(2));
+        assert_eq!(pruned_2h, 1);
+        assert!(!transcript_dir.join("run-archived.jsonl").exists());
+        assert!(!daemon.archived_transcripts.contains("run-archived"));
+        assert!(transcript_dir.join("run-unarchived.jsonl").exists());
+        assert!(transcript_dir.join("run-active.jsonl").exists());
+        assert!(transcript_dir.join("run-pending-upload.jsonl").exists());
+
+        // 15 days later: unarchived transcript is pruned; active & pending upload stay protected.
+        let pruned_15d = daemon.prune_local_transcripts(now_disk + TimeDelta::days(15));
+        assert_eq!(pruned_15d, 1);
+        assert!(!transcript_dir.join("run-unarchived.jsonl").exists());
+        assert!(transcript_dir.join("run-active.jsonl").exists());
+        assert!(transcript_dir.join("run-pending-upload.jsonl").exists());
     }
 }
