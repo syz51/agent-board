@@ -21,8 +21,8 @@ use serde_json::{Value, json};
 
 use crate::client::{Client, error_code};
 use crate::daemon::judges::{
-    AFTER_MERGE_READY_NOTE, AdvanceOutcome, DispatchAskOutcome, JUDGE_NOTE, Merge, PR_HOLD_WAIT,
-    PassedPr, ReviewVerdict, advance_pr, after_merge_checks, after_merge_loop_detected,
+    AFTER_MERGE_READY_NOTE, AdvanceOutcome, DispatchAskOutcome, JUDGE_NOTE, Merge, PassedPr,
+    ReviewVerdict, advance_pr, after_merge_checks, after_merge_loop_detected,
     after_merge_ready_info, check_shared_pr_merge_gate, collect_pass_checks,
     format_after_merge_ready_note, handle_dispatch_ask_answer, has_after_merge_ready_note_after,
     invalidates_review_pass, parked_in_review_at, passed_pr, passed_summary, reopen_passed_task,
@@ -56,6 +56,12 @@ const SKIPPED_SUMMARY_PREFIX: &str = "left out because ssh could not connect:";
 
 /// Maximum wall-clock timeout for a deterministic `deploy/upgrade.sh --yes <sha>` execution.
 const DEPLOY_UPGRADE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// How long deterministic after-merge deploy waits for a green `main` CI `image` check
+/// before falling back to an LLM `AfterMerge` judge. `main` CI runs on a 30-minute
+/// schedule (plus ~15 min build time and GitHub cron jitter), so 90 minutes covers two
+/// scheduled cycles without falsely triggering an LLM fallback while waiting.
+pub const DEPLOY_IMAGE_WAIT: chrono::TimeDelta = chrono::TimeDelta::minutes(90);
 
 /// Grace period after sending `SIGTERM` to `deploy/upgrade.sh`'s process group on timeout so
 /// its `EXIT`/`TERM` trap can release the server upgrade lock before falling back to `SIGKILL`.
@@ -629,6 +635,112 @@ async fn git_is_ancestor(project: &Path, ancestor: &str, descendant: &str) -> bo
         .is_ok_and(|s| s.success())
 }
 
+async fn git_rev_parse_ref(project: &Path, reference: &str) -> Option<String> {
+    let out = tokio::process::Command::new("git")
+        .args(["rev-parse", "--verify", "--quiet", reference])
+        .current_dir(project)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .to_ascii_lowercase();
+    is_full_hex_sha(&sha).then_some(sha)
+}
+
+fn is_only_cancelled_or_skipped(names: &[String]) -> bool {
+    !names.is_empty()
+        && names.iter().all(|n| {
+            let lower = n.to_ascii_lowercase();
+            lower.ends_with("(cancelled)") || lower.ends_with("(skipped)")
+        })
+}
+
+enum ImageCheckOutcome {
+    /// A verified green `image` check exists on the returned commit SHA (either `target_sha`
+    /// itself or a strict descendant on `origin/main`).
+    Ready(String),
+    /// Waiting for `main` CI `image` on `target_sha` or a newer scheduled `origin/main` build.
+    Pending,
+    /// `main` CI `image` failed on `target_sha` with no green descendant on `origin/main`.
+    Failed(Vec<String>),
+    /// Reading `image` status from GitHub failed.
+    Error(anyhow::Error),
+}
+
+/// Checks whether `target_sha` (or, when `is_git_repo`, a newer strict descendant on
+/// `origin/main` from scheduled/dispatched `ci.yml` runs) already has a passing `image` check.
+///
+/// When `target_sha` itself was superseded on `origin/main` and its check runs were only
+/// `cancelled`/`skipped`, treats it as [`ImageCheckOutcome::Pending`] so the deploy train
+/// waits for the newer `origin/main` scheduled image instead of falsely falling back to an
+/// LLM judge.
+async fn resolve_deployable_image_sha(
+    gh: &dyn Gh,
+    project: &Path,
+    pr_url: Option<&str>,
+    target_sha: &str,
+    is_git_repo: bool,
+) -> ImageCheckOutcome {
+    let direct = gh
+        .commit_check_status(project, pr_url, target_sha, "image")
+        .await;
+    if matches!(direct, Ok(Checks::Passed)) {
+        return ImageCheckOutcome::Ready(target_sha.to_owned());
+    }
+
+    let mut origin_main: Option<String> = None;
+    if is_git_repo {
+        let mut candidates = gh
+            .recent_successful_workflow_shas(project, pr_url, "ci.yml", "main")
+            .await
+            .unwrap_or_default();
+        origin_main = git_rev_parse_ref(project, "origin/main").await;
+        if let Some(ref head) = origin_main
+            && !candidates.iter().any(|s| s == head)
+        {
+            candidates.push(head.clone());
+        }
+        for candidate in candidates {
+            if candidate == target_sha || !is_full_hex_sha(&candidate) {
+                continue;
+            }
+            if !git_is_ancestor(project, target_sha, &candidate).await {
+                continue;
+            }
+            if matches!(
+                gh.commit_check_status(project, pr_url, &candidate, "image")
+                    .await,
+                Ok(Checks::Passed)
+            ) {
+                return ImageCheckOutcome::Ready(candidate);
+            }
+        }
+    }
+
+    match direct {
+        Ok(Checks::Passed) => unreachable!("returned above"),
+        Ok(Checks::Pending) => ImageCheckOutcome::Pending,
+        Ok(Checks::Failed(names)) => {
+            if is_only_cancelled_or_skipped(&names)
+                && let Some(ref head) = origin_main
+                && head != target_sha
+                && git_is_ancestor(project, target_sha, head).await
+            {
+                return ImageCheckOutcome::Pending;
+            }
+            ImageCheckOutcome::Failed(names)
+        }
+        Err(err) => ImageCheckOutcome::Error(err),
+    }
+}
+
 /// Picks the index of the newest descendant commit in `shas` (ordered oldest-to-newest by
 /// `ready_at`). When multiple entries share the tip SHA, keeps the highest-index (newest)
 /// entry so its `pr_url` is preserved.
@@ -828,7 +940,26 @@ impl MergeOutcome {
             .and_then(|v| v.get("first_deferred_at"))
             .and_then(Value::as_str);
 
-        if let Self::Deferred { pr_head_sha, .. } = self {
+        if let Self::Deferred {
+            reason,
+            pr_head_sha,
+        } = self
+        {
+            let prev_branch_updated = prev_outcome
+                .and_then(|v| v.get("branch_updated"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || prev_outcome
+                    .and_then(|v| v.get("reason"))
+                    .and_then(Value::as_str)
+                    == Some("updated PR branch from base; waiting for checks");
+            let branch_updated = reason == "updated PR branch from base; waiting for checks"
+                || (prev_branch_updated
+                    && matches!(
+                        reason.as_str(),
+                        "checks still pending"
+                            | "merge submitted; waiting for GitHub to report merged state"
+                    ));
             let sha_changed = match (prev_sha, pr_head_sha.as_deref()) {
                 (Some(old), Some(new)) => old != new,
                 _ => false,
@@ -849,6 +980,9 @@ impl MergeOutcome {
             out["poll_count"] = json!(poll_count);
             out["first_deferred_at"] = json!(first_deferred_at);
             out["last_polled_at"] = json!(now_rfc3339);
+            if branch_updated {
+                out["branch_updated"] = json!(true);
+            }
             if sha_changed && let Some(old) = prev_sha {
                 out["prev_pr_head_sha"] = json!(old);
             }
@@ -1292,22 +1426,31 @@ impl DeterministicRunner {
         };
         let oldest_ready_at = covered.iter().map(|m| m.ready_at).min().unwrap_or(now);
 
-        // Wait for `main` CI `image` job on `tip_sha` before deploying. Measure `tip_sha`'s
-        // pending timeout from `tip_sha`'s own `ready_at` (not `oldest_ready_at`, which would
-        // falsely time out a freshly merged tip when an older train member waited >30m). If an
-        // older train member has waited past `PR_HOLD_WAIT` while `tip_sha` is still legitimately
-        // building, deploy the newest earlier commit in the train whose `image` check is already
-        // green so older tasks never starve behind continuous merges (`agent-board-904`).
-        match gh
-            .commit_check_status(&proj, tip_pr_url.as_deref(), &tip_sha, "image")
+        // Wait for `main` CI `image` job on `tip_sha` (or a newer strict descendant on
+        // `origin/main` published by the scheduled `main` CI) before deploying. Measure
+        // `tip_sha`'s pending timeout from `tip_sha`'s own `ready_at` (not `oldest_ready_at`,
+        // which would falsely time out a freshly merged tip when an older train member waited
+        // past `DEPLOY_IMAGE_WAIT`). If an older train member has waited past `DEPLOY_IMAGE_WAIT`
+        // while `tip_sha` is still waiting for the next scheduled build, deploy the newest
+        // earlier commit (or its green descendant on `origin/main`) whose `image` check is
+        // already green so older tasks never starve behind continuous merges (`agent-board-904`).
+        match resolve_deployable_image_sha(gh, &proj, tip_pr_url.as_deref(), &tip_sha, is_git_repo)
             .await
         {
-            Ok(Checks::Passed) => {}
-            Ok(Checks::Pending) => {
-                if now - tip_ready_at >= PR_HOLD_WAIT {
+            ImageCheckOutcome::Ready(deploy_sha) => {
+                if deploy_sha != tip_sha {
+                    tracing::info!(
+                        "deploy train tip {tip_sha} has no green image yet; deploying green main descendant {deploy_sha} covering {} task(s)",
+                        covered.len()
+                    );
+                    tip_sha = deploy_sha;
+                }
+            }
+            ImageCheckOutcome::Pending => {
+                if now - tip_ready_at >= DEPLOY_IMAGE_WAIT {
                     let reason = format!(
                         "main CI `image` check on {tip_sha} stayed pending past {}m",
-                        PR_HOLD_WAIT.num_minutes()
+                        DEPLOY_IMAGE_WAIT.num_minutes()
                     );
                     let text = clip_note(format!(
                         "{DET_AFTER_MERGE_FALLBACK_PREFIX} ({reason}). Falling back to LLM after-merge review judge."
@@ -1325,24 +1468,24 @@ impl DeterministicRunner {
                     return Ok(MergeOutcome::FallbackToAfterMergeJudge { reason });
                 }
                 let mut green_candidates: Vec<(String, Option<String>)> = Vec::new();
-                if now - oldest_ready_at >= PR_HOLD_WAIT {
+                if now - oldest_ready_at >= DEPLOY_IMAGE_WAIT {
                     let mut checked_shas: BTreeSet<String> = BTreeSet::new();
                     checked_shas.insert(tip_sha.clone());
                     for member in covered.iter().rev() {
                         if !checked_shas.insert(member.sha.clone()) {
                             continue;
                         }
-                        if matches!(
-                            gh.commit_check_status(
-                                &proj,
-                                member.pr_url.as_deref(),
-                                &member.sha,
-                                "image",
-                            )
-                            .await,
-                            Ok(Checks::Passed)
-                        ) {
-                            green_candidates.push((member.sha.clone(), member.pr_url.clone()));
+                        if let ImageCheckOutcome::Ready(green_sha) = resolve_deployable_image_sha(
+                            gh,
+                            &proj,
+                            member.pr_url.as_deref(),
+                            &member.sha,
+                            is_git_repo,
+                        )
+                        .await
+                            && !green_candidates.iter().any(|(s, _)| s == &green_sha)
+                        {
+                            green_candidates.push((green_sha, member.pr_url.clone()));
                         }
                     }
                 }
@@ -1379,7 +1522,7 @@ impl DeterministicRunner {
                     if !narrowed.is_empty() {
                         tracing::info!(
                             "deploy train tip {tip_sha} CI still pending while older tasks waited past {}m; deploying newest green commit {green_sha} covering {} task(s)",
-                            PR_HOLD_WAIT.num_minutes(),
+                            DEPLOY_IMAGE_WAIT.num_minutes(),
                             narrowed.len()
                         );
                         tip_sha = green_sha;
@@ -1393,10 +1536,10 @@ impl DeterministicRunner {
                             pr_head_sha: Some(tip_sha),
                         });
                     }
-                } else if now - oldest_ready_at >= PR_HOLD_WAIT * 2 {
+                } else if now - oldest_ready_at >= DEPLOY_IMAGE_WAIT * 2 {
                     let reason = format!(
                         "deploy train waited past {}m without any green main CI `image` check (tip {tip_sha} still pending)",
-                        (PR_HOLD_WAIT * 2).num_minutes()
+                        (DEPLOY_IMAGE_WAIT * 2).num_minutes()
                     );
                     let text = clip_note(format!(
                         "{DET_AFTER_MERGE_FALLBACK_PREFIX} ({reason}). Falling back to LLM after-merge review judge."
@@ -1421,7 +1564,7 @@ impl DeterministicRunner {
                     });
                 }
             }
-            Ok(Checks::Failed(names)) => {
+            ImageCheckOutcome::Failed(names) => {
                 let reason = format!(
                     "main CI `image` check failed on {tip_sha} ({})",
                     names.join(", ")
@@ -1441,7 +1584,7 @@ impl DeterministicRunner {
                 .await?;
                 return Ok(MergeOutcome::FallbackToAfterMergeJudge { reason });
             }
-            Err(err) => {
+            ImageCheckOutcome::Error(err) => {
                 let reason =
                     format!("reading main CI `image` status for {tip_sha} failed: {err:#}");
                 let text = clip_note(format!(
@@ -1619,8 +1762,8 @@ impl DeterministicRunner {
                     out.output_tail
                 };
                 if is_upgrade_lock_contention(&tail)
-                    && (now - tip_ready_at < PR_HOLD_WAIT
-                        || now - oldest_ready_at < PR_HOLD_WAIT * 2)
+                    && (now - tip_ready_at < DEPLOY_IMAGE_WAIT
+                        || now - oldest_ready_at < DEPLOY_IMAGE_WAIT * 2)
                 {
                     return Ok(MergeOutcome::Deferred {
                         reason: format!("server upgrade lock is busy; retrying later ({tail})"),
@@ -2165,13 +2308,41 @@ impl DeterministicRunner {
             return Ok(MergeOutcome::FallbackToAfterMergeJudge { reason });
         };
 
-        // Wait for `main` CI `image` job on `sha` before invoking `deploy/upgrade.sh --yes`.
-        match gh
-            .commit_check_status(project, pr_url.as_deref(), &sha, "image")
-            .await
+        // Best-effort fetch so descendant discovery sees newly merged `origin/main` commits.
+        let is_git_repo = project.join(".git").exists();
+        if is_git_repo {
+            let _ = tokio::process::Command::new("git")
+                .args(["fetch", "--quiet", "origin"])
+                .current_dir(project)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
+
+        // Wait for `main` CI `image` job on `sha` (or a newer strict descendant on
+        // `origin/main` published by the scheduled `main` CI) before invoking
+        // `deploy/upgrade.sh --yes`.
+        let deploy_sha = match resolve_deployable_image_sha(
+            gh,
+            project,
+            pr_url.as_deref(),
+            &sha,
+            is_git_repo,
+        )
+        .await
         {
-            Ok(Checks::Passed) => {}
-            Ok(Checks::Pending) => {
+            ImageCheckOutcome::Ready(resolved) => {
+                if resolved != sha {
+                    tracing::info!(
+                        "{}: commit {sha} has no green image yet; deploying green main descendant {resolved}",
+                        task.id
+                    );
+                }
+                resolved
+            }
+            ImageCheckOutcome::Pending => {
                 let ready_at = detail
                     .notes
                     .iter()
@@ -2183,10 +2354,10 @@ impl DeterministicRunner {
                     })
                     .map(|n| n.at)
                     .unwrap_or(pass.at);
-                if now - ready_at >= PR_HOLD_WAIT {
+                if now - ready_at >= DEPLOY_IMAGE_WAIT {
                     let reason = format!(
                         "main CI `image` check on {sha} stayed pending past {}m",
-                        PR_HOLD_WAIT.num_minutes()
+                        DEPLOY_IMAGE_WAIT.num_minutes()
                     );
                     let text = clip_note(format!(
                         "{DET_AFTER_MERGE_FALLBACK_PREFIX} ({reason}). Falling back to LLM after-merge review judge."
@@ -2199,7 +2370,7 @@ impl DeterministicRunner {
                     pr_head_sha: Some(sha),
                 });
             }
-            Ok(Checks::Failed(names)) => {
+            ImageCheckOutcome::Failed(names) => {
                 let reason = format!(
                     "main CI `image` check failed on {sha} ({})",
                     names.join(", ")
@@ -2210,7 +2381,7 @@ impl DeterministicRunner {
                 add_note(client, &task.id, agent, NoteKind::Finding, text).await?;
                 return Ok(MergeOutcome::FallbackToAfterMergeJudge { reason });
             }
-            Err(err) => {
+            ImageCheckOutcome::Error(err) => {
                 let reason = format!("reading main CI `image` status for {sha} failed: {err:#}");
                 let text = clip_note(format!(
                     "{DET_AFTER_MERGE_FALLBACK_PREFIX} ({reason}). Falling back to LLM after-merge review judge."
@@ -2218,22 +2389,23 @@ impl DeterministicRunner {
                 add_note(client, &task.id, agent, NoteKind::Finding, text).await?;
                 return Ok(MergeOutcome::FallbackToAfterMergeJudge { reason });
             }
-        }
+        };
 
-        // Execute `deploy/upgrade.sh --yes --skip-unreachable --no-restart-local --at-least <sha>`.
-        let check_cmd = format!("deploy/upgrade.sh --yes --skip-unreachable {sha}");
-        match deployer.run_upgrade(project, &sha).await {
+        // Execute `deploy/upgrade.sh --yes --skip-unreachable --no-restart-local --at-least <deploy_sha>`.
+        let check_cmd = format!("deploy/upgrade.sh --yes --skip-unreachable {deploy_sha}");
+        match deployer.run_upgrade(project, &deploy_sha).await {
             Ok(out) if out.exit_code == 0 || out.exit_code == 3 => {
                 let exit_code = out.exit_code;
-                let skipped =
-                    (exit_code == 3).then(|| parse_skipped_upgrade_output(&out.output_tail, &sha));
+                let skipped = (exit_code == 3)
+                    .then(|| parse_skipped_upgrade_output(&out.output_tail, &deploy_sha));
                 if let Some(ref info) = skipped {
                     // Trail Rule: record skipped host(s) and catch-up command BEFORE closing.
-                    let trail_text = format_skipped_deploy_trail_note(now, agent, &sha, None, info);
+                    let trail_text =
+                        format_skipped_deploy_trail_note(now, agent, &deploy_sha, None, info);
                     add_note(client, &task.id, agent, NoteKind::Note, trail_text).await?;
                 }
                 let (mut extra, pass_text) = build_upgrade_success_records(
-                    &sha,
+                    &deploy_sha,
                     &sha,
                     pr_url.as_deref(),
                     None,
@@ -2272,19 +2444,19 @@ impl DeterministicRunner {
                 merges.remove(&task.id);
                 if let Some(ref info) = skipped {
                     tracing::info!(
-                        "{}: deployed {sha} and finished via deterministic after-merge runner (exit 3; skipped unreachable SSH device(s): {})",
+                        "{}: deployed {deploy_sha} and finished via deterministic after-merge runner (exit 3; skipped unreachable SSH device(s): {})",
                         task.id,
                         format_skipped_hosts(&info.skipped_hosts)
                     );
                 } else {
                     tracing::info!(
-                        "{}: deployed {sha} and finished via deterministic after-merge runner",
+                        "{}: deployed {deploy_sha} and finished via deterministic after-merge runner",
                         task.id
                     );
                 }
                 Ok(MergeOutcome::MergedAndDone {
                     pr_url,
-                    merge_commit: Some(sha),
+                    merge_commit: Some(deploy_sha),
                     skipped_hosts: skipped
                         .as_ref()
                         .map(|i| i.skipped_hosts.clone())
@@ -2309,10 +2481,10 @@ impl DeterministicRunner {
                     })
                     .map(|n| n.at)
                     .unwrap_or(pass.at);
-                if is_upgrade_lock_contention(&tail) && now - ready_at < PR_HOLD_WAIT {
+                if is_upgrade_lock_contention(&tail) && now - ready_at < DEPLOY_IMAGE_WAIT {
                     return Ok(MergeOutcome::Deferred {
                         reason: format!("server upgrade lock is busy; retrying later ({tail})"),
-                        pr_head_sha: Some(sha),
+                        pr_head_sha: Some(deploy_sha),
                     });
                 }
                 let reason = format!("{check_cmd} exited {}: {tail}", out.exit_code);
@@ -4004,10 +4176,11 @@ mod tests {
             "post-failure unlock errors must NOT be misclassified as lock contention"
         );
 
-        // 2. Deploy train with an older member (>30m) and a freshly merged tip (<30m, CI pending):
-        //    must NOT falsely report tip_sha CI timed out; deploys the newest green commit instead.
+        // 2. Deploy train with an older member (>DEPLOY_IMAGE_WAIT) and a freshly merged tip
+        //    (<DEPLOY_IMAGE_WAIT, CI pending): must NOT falsely report tip_sha CI timed out;
+        //    deploys the newest green commit instead.
         let t_old = setup_merged_task("Old train member", PR_OLD, SHA_OLD).await;
-        clock.advance(PR_HOLD_WAIT + chrono::TimeDelta::minutes(5));
+        clock.advance(DEPLOY_IMAGE_WAIT + chrono::TimeDelta::minutes(5));
         let t_new = setup_merged_task("Fresh train tip", PR_TIP, SHA_TIP).await;
         let now_after = clock.now();
 
@@ -4065,6 +4238,532 @@ mod tests {
             client.task(&t_new).await.unwrap().task.status,
             TaskStatus::Review,
             "newer pending task must remain in review for the next deploy train"
+        );
+
+        state.shutdown();
+        server_handle.abort();
+    }
+
+    #[test]
+    fn merge_outcome_poll_preserves_branch_updated_across_pending_and_clears_on_failure() {
+        let t0 = chrono::DateTime::parse_from_rfc3339("2026-12-22T15:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let t1 = t0 + chrono::TimeDelta::seconds(60);
+        let t2 = t1 + chrono::TimeDelta::seconds(60);
+        let t3 = t2 + chrono::TimeDelta::seconds(60);
+
+        let o1 = MergeOutcome::Deferred {
+            reason: "updated PR branch from base; waiting for checks".to_owned(),
+            pr_head_sha: Some("aaa111".to_owned()),
+        }
+        .to_outcome_json_with_poll(None, t0);
+        assert_eq!(o1["branch_updated"], json!(true));
+        assert_eq!(o1["poll_count"], json!(1));
+
+        // GitHub advances PR head to the new merge commit; checks are still pending ->
+        // `branch_updated` stays true so the server keeps serializing sibling PRs.
+        let o2 = MergeOutcome::Deferred {
+            reason: "checks still pending".to_owned(),
+            pr_head_sha: Some("bbb222".to_owned()),
+        }
+        .to_outcome_json_with_poll(Some(&o1), t1);
+        assert_eq!(o2["branch_updated"], json!(true));
+        assert_eq!(o2["poll_count"], json!(1));
+        assert_eq!(o2["prev_pr_head_sha"], json!("aaa111"));
+
+        let o3 = MergeOutcome::Deferred {
+            reason: "checks still pending".to_owned(),
+            pr_head_sha: Some("bbb222".to_owned()),
+        }
+        .to_outcome_json_with_poll(Some(&o2), t2);
+        assert_eq!(o3["branch_updated"], json!(true));
+        assert_eq!(o3["poll_count"], json!(2));
+
+        // Once checks fail, `branch_updated` is cleared so sibling PRs can advance immediately.
+        let o4 = MergeOutcome::Deferred {
+            reason: "checks failed on bbb222: rust".to_owned(),
+            pr_head_sha: Some("bbb222".to_owned()),
+        }
+        .to_outcome_json_with_poll(Some(&o3), t3);
+        assert!(
+            o4.get("branch_updated").is_none(),
+            "checks failed must clear branch_updated: {o4}"
+        );
+    }
+
+    #[tokio::test]
+    async fn deterministic_deploy_resolves_green_main_descendant_and_tolerates_cancelled_and_90m_wait()
+     {
+        use std::process::Command;
+        use std::sync::{Arc, Mutex};
+
+        use board_proto::{
+            AddNote, AgentRole, BoardSlug, CreateBoard, CreateRun, CreateTask, DeviceName,
+            Priority, RegisterAgent, Runtime, UpdateRun,
+        };
+        use board_server::{AppState, Clock as _, Db, ManualClock, ServerConfig};
+
+        // Build a real local git repository with `origin/main` having C1 -> C2 -> C3 so
+        // `git merge-base --is-ancestor` and `git rev-parse origin/main` run for real.
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("origin.git");
+        let work = tmp.path().join("repo");
+        assert!(
+            Command::new("git")
+                .args(["init", "--bare", "--initial-branch=main"])
+                .arg(&bare)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["clone"])
+                .arg(&bare)
+                .arg(&work)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let git = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .current_dir(&work)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let commit_file = |name: &str, body: &str| -> String {
+            std::fs::write(work.join(name), body).unwrap();
+            git(&["add", name]);
+            git(&["commit", "-m", name]);
+            git(&["push", "origin", "HEAD:main"]);
+            git(&["rev-parse", "HEAD"])
+        };
+        let sha1 = commit_file("c1.txt", "one\n");
+        let sha2 = commit_file("c2.txt", "two\n");
+        let sha3 = commit_file("c3.txt", "three\n");
+
+        let db_path = tmp.path().join("board.db");
+        let db = Db::open(&db_path).unwrap();
+        let now: Timestamp = "2026-12-22T12:00:00Z".parse().unwrap();
+        let clock = Arc::new(ManualClock::new(now));
+        let state = AppState::new(db, &ServerConfig::new(db_path), clock.clone());
+        let dev: DeviceName = "mac-pro".parse().unwrap();
+        let token = state.create_device(&dev, true).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_state = state.clone();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, board_server::app(srv_state)).await;
+        });
+
+        let base = format!("http://{addr}");
+        let dispatch_id: AgentId = "dispatch:mac-pro".parse().unwrap();
+        let worker_id: AgentId = "t3:desc-worker".parse().unwrap();
+        let reviewer_id: AgentId = "t3:desc-reviewer".parse().unwrap();
+        let board_slug: BoardSlug = "schedci".parse().unwrap();
+        let repo = "github.com/o/r";
+
+        let client = Client::new(&base, token.clone(), Some(dispatch_id.clone()), None).unwrap();
+        let worker_client =
+            Client::new(&base, token.clone(), Some(worker_id.clone()), None).unwrap();
+        let reviewer_client = Client::new(&base, token, Some(reviewer_id.clone()), None).unwrap();
+
+        for (c, aid, role) in [
+            (&client, &dispatch_id, AgentRole::Coordinator),
+            (&worker_client, &worker_id, AgentRole::Worker),
+            (&reviewer_client, &reviewer_id, AgentRole::Worker),
+        ] {
+            c.register(&RegisterAgent {
+                id: aid.clone(),
+                runtime: Runtime::Antigravity,
+                device: dev.clone(),
+                role,
+                title: None,
+                repo: Some(repo.into()),
+                branch: Some("main".into()),
+                cwd: None,
+                native_ids: BTreeMap::new(),
+                forked_from: None,
+            })
+            .await
+            .unwrap();
+        }
+        let board = client
+            .create_board(&CreateBoard {
+                slug: board_slug.clone(),
+                title: "Scheduled CI Deploy".into(),
+                goal: "Ship".into(),
+                repos: vec![repo.into()],
+                autopilot: true,
+                temporary: false,
+                home_devices: vec![dev.clone()],
+            })
+            .await
+            .unwrap();
+
+        let setup_merged_task = |title: &str, pr_url: &str, sha: &str| {
+            let worker_client = worker_client.clone();
+            let reviewer_client = reviewer_client.clone();
+            let client = client.clone();
+            let board_slug = board_slug.clone();
+            let worker_id = worker_id.clone();
+            let reviewer_id = reviewer_id.clone();
+            let dispatch_id = dispatch_id.clone();
+            let dev = dev.clone();
+            let title = title.to_owned();
+            let pr_url = pr_url.to_owned();
+            let sha = sha.to_owned();
+            async move {
+                let task = worker_client
+                    .create_task(&CreateTask {
+                        board: board_slug.clone(),
+                        title,
+                        body: "Deploy".into(),
+                        acceptance: "deploy/upgrade.sh --yes".into(),
+                        priority: Priority::P2,
+                        parent: None,
+                        blockers: vec![],
+                        auto: Some(true),
+                        not_before: None,
+                        rank: None,
+                        rank_top: false,
+                        claim: true,
+                        agent: worker_id.clone(),
+                        repo: Some(repo.into()),
+                        weight: None,
+                        resource_units: None,
+                        requires: vec![],
+                        tolerations: vec![],
+                        conflict_keys: vec![],
+                        affinity: None,
+                        preferred_runner: None,
+                        origin: None,
+                        size: None,
+                        before: None,
+                        after: None,
+                        expedited: None,
+                    })
+                    .await
+                    .unwrap();
+                worker_client
+                    .update_task(
+                        &task.id,
+                        &UpdateTask {
+                            agent: Some(worker_id.clone().into()),
+                            version: task.version,
+                            status: Some(TaskStatus::Review),
+                            title: None,
+                            body: None,
+                            acceptance: None,
+                            priority: None,
+                            blockers: None,
+                            blocked_reason: None,
+                            auto: None,
+                            not_before: None,
+                            rank: None,
+                            owner: None,
+                            reason: None,
+                            repo: None,
+                            weight: None,
+                            resource_units: None,
+                            requires: None,
+                            tolerations: None,
+                            conflict_keys: None,
+                            affinity: None,
+                            preferred_runner: None,
+                            size: None,
+                            cooled: None,
+                            before: None,
+                            after: None,
+                            expedited: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let run = client
+                    .create_run(&CreateRun {
+                        task_id: Some(task.id.clone()),
+                        board: Some(board_slug.clone()),
+                        kind: RunKind::Review,
+                        origin: RunOrigin::Managed,
+                        device: dev,
+                        runner: "acp".into(),
+                        agent_id: Some(reviewer_id.clone()),
+                        state: Some(RunState::Running),
+                        lease_ttl_secs: Some(180),
+                        lease_expires_at: None,
+                        worktree_branch: None,
+                        cwd: None,
+                        title: Some("review".into()),
+                        attach_hint: None,
+                        cost_units: 2,
+                        policy_version: None,
+                        conflict_keys: vec![],
+                    })
+                    .await
+                    .unwrap();
+                let pass = reviewer_client
+                    .add_note(
+                        &task.id,
+                        &AddNote {
+                            agent: reviewer_id.clone(),
+                            kind: NoteKind::Decision,
+                            text: format!(
+                                "review: pass. Clean.\npr: {pr_url}\nafter merge: deploy/upgrade.sh --yes"
+                            ),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                client
+                    .update_run(
+                        &run.id,
+                        &UpdateRun {
+                            state: Some(RunState::Succeeded),
+                            ..UpdateRun::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+                client
+                    .add_note(
+                        &task.id,
+                        &AddNote {
+                            agent: dispatch_id,
+                            kind: NoteKind::Note,
+                            text: format!(
+                                "{AFTER_MERGE_READY_NOTE} (pass #{}):\npr: {pr_url}\ncommit: {sha}\nbase: main\nleft: deploy/upgrade.sh --yes",
+                                pass.id
+                            ),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                task.id
+            }
+        };
+
+        struct DescGh {
+            checks: BTreeMap<String, Checks>,
+            successful_shas: Vec<String>,
+        }
+        impl Gh for DescGh {
+            fn view<'a>(&'a self, _: &'a Path, _: &'a str) -> BoxFuture<'a, Result<PullRequest>> {
+                Box::pin(async { bail!("unexpected view") })
+            }
+            fn ready<'a>(&'a self, _: &'a Path, _: &'a str) -> BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn update_branch<'a>(
+                &'a self,
+                _: &'a Path,
+                _: &'a str,
+            ) -> BoxFuture<'a, Result<crate::gh::Updated>> {
+                Box::pin(async { Ok(crate::gh::Updated::Done) })
+            }
+            fn merge<'a>(
+                &'a self,
+                _: &'a Path,
+                _: &'a str,
+                _: &'a str,
+            ) -> BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn commit_check_status<'a>(
+                &'a self,
+                _: &'a Path,
+                _: Option<&'a str>,
+                sha: &'a str,
+                _: &'a str,
+            ) -> BoxFuture<'a, Result<Checks>> {
+                let res = self.checks.get(sha).cloned().unwrap_or(Checks::Pending);
+                Box::pin(async move { Ok(res) })
+            }
+            fn recent_successful_workflow_shas<'a>(
+                &'a self,
+                _: &'a Path,
+                _: Option<&'a str>,
+                _: &'a str,
+                _: &'a str,
+            ) -> BoxFuture<'a, Result<Vec<String>>> {
+                let shas = self.successful_shas.clone();
+                Box::pin(async move { Ok(shas) })
+            }
+        }
+        struct RecordingDeployer {
+            calls: Mutex<Vec<String>>,
+        }
+        impl UpgradeDeployer for RecordingDeployer {
+            fn run_upgrade<'a>(
+                &'a self,
+                _: &'a Path,
+                sha: &'a str,
+            ) -> BoxFuture<'a, Result<UpgradeRunOutput>> {
+                self.calls.lock().unwrap().push(sha.to_owned());
+                Box::pin(async {
+                    Ok(UpgradeRunOutput {
+                        exit_code: 0,
+                        output_tail: "ok".into(),
+                    })
+                })
+            }
+        }
+
+        let runner = DeterministicRunner::new();
+        let mut merges = BTreeMap::new();
+
+        // 1. Single-task deploy: C1 has no image (scheduled CI didn't run on intermediate commit),
+        //    but strict descendant C3 on origin/main has a green `image` -> deploys C3 & closes!
+        let t_single = setup_merged_task(
+            "Single intermediate",
+            "https://github.com/o/r/pull/1",
+            &sha1,
+        )
+        .await;
+        let gh_c3_green = DescGh {
+            checks: BTreeMap::from([
+                (sha1.clone(), Checks::Pending),
+                (sha3.clone(), Checks::Passed),
+            ]),
+            successful_shas: vec![sha3.clone()],
+        };
+        let dep1 = RecordingDeployer {
+            calls: Mutex::new(Vec::new()),
+        };
+        let out1 = runner
+            .execute_deploy_train_with_deployer(
+                &board,
+                std::slice::from_ref(&t_single),
+                &dispatch_id,
+                &client,
+                &gh_c3_green,
+                &dep1,
+                |_| work.clone(),
+                &mut merges,
+                clock.now(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(out1, MergeOutcome::MergedAndDone { merge_commit: Some(ref c), .. } if c == &sha3),
+            "single intermediate task must deploy green descendant C3: {out1:?}"
+        );
+        assert_eq!(*dep1.calls.lock().unwrap(), vec![sha3.clone()]);
+        assert_eq!(
+            client.task(&t_single).await.unwrap().task.status,
+            TaskStatus::Done
+        );
+
+        // 2. Multi-task train [C1, C2]: C2 was superseded & cancelled behind origin/main (C3),
+        //    and C3 is still Pending. Even at +45m (> old 30m PR_HOLD_WAIT, < 90m DEPLOY_IMAGE_WAIT),
+        //    must defer cleanly instead of falsely falling back to LLM judge!
+        let t_a = setup_merged_task("Train A", "https://github.com/o/r/pull/2", &sha1).await;
+        let t_b = setup_merged_task("Train B", "https://github.com/o/r/pull/3", &sha2).await;
+        clock.advance(chrono::TimeDelta::minutes(45));
+        let gh_superseded = DescGh {
+            checks: BTreeMap::from([
+                (sha1.clone(), Checks::Pending),
+                (
+                    sha2.clone(),
+                    Checks::Failed(vec!["rust (cancelled)".to_owned()]),
+                ),
+                (sha3.clone(), Checks::Pending),
+            ]),
+            successful_shas: Vec::new(),
+        };
+        let dep2 = RecordingDeployer {
+            calls: Mutex::new(Vec::new()),
+        };
+        let out2 = runner
+            .execute_deploy_train_with_deployer(
+                &board,
+                &[t_a.clone(), t_b.clone()],
+                &dispatch_id,
+                &client,
+                &gh_superseded,
+                &dep2,
+                |_| work.clone(),
+                &mut merges,
+                clock.now(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(out2, MergeOutcome::Deferred { .. }),
+            "superseded cancelled tip behind pending origin/main must defer within 90m wait: {out2:?}"
+        );
+        assert!(dep2.calls.lock().unwrap().is_empty());
+
+        // 3. Once C3 turns green on scheduled CI, the same train [C1, C2] deploys C3 ONCE and
+        //    closes BOTH tasks!
+        let out3 = runner
+            .execute_deploy_train_with_deployer(
+                &board,
+                &[t_a.clone(), t_b.clone()],
+                &dispatch_id,
+                &client,
+                &gh_c3_green,
+                &dep2,
+                |_| work.clone(),
+                &mut merges,
+                clock.now(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(out3, MergeOutcome::MergedAndDone { merge_commit: Some(ref c), .. } if c == &sha3),
+            "train [C1, C2] must deploy green descendant C3: {out3:?}"
+        );
+        assert_eq!(*dep2.calls.lock().unwrap(), vec![sha3.clone()]);
+        assert_eq!(
+            client.task(&t_a).await.unwrap().task.status,
+            TaskStatus::Done
+        );
+        assert_eq!(
+            client.task(&t_b).await.unwrap().task.status,
+            TaskStatus::Done
+        );
+
+        // 4. A real failure (non-cancelled) with no green descendant still falls back immediately.
+        let t_fail = setup_merged_task("Real fail", "https://github.com/o/r/pull/4", &sha3).await;
+        let gh_real_fail = DescGh {
+            checks: BTreeMap::from([(
+                sha3.clone(),
+                Checks::Failed(vec!["image (failure)".to_owned()]),
+            )]),
+            successful_shas: Vec::new(),
+        };
+        let out4 = runner
+            .execute_deploy_train_with_deployer(
+                &board,
+                std::slice::from_ref(&t_fail),
+                &dispatch_id,
+                &client,
+                &gh_real_fail,
+                &dep2,
+                |_| work.clone(),
+                &mut merges,
+                clock.now(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(out4, MergeOutcome::FallbackToAfterMergeJudge { .. }),
+            "real image failure with no green descendant must fall back to LLM judge: {out4:?}"
         );
 
         state.shutdown();

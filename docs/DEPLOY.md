@@ -289,13 +289,14 @@ commit SHA on `main`, or a `v*` release tag whose commit is on `main`. Both are 
 against the repository the hosts install from (`BOARD_GIT_URL`, default this one on
 GitHub), not against the clone's own remotes.
 
-The server runs the image CI publishes for each push to `main`, once every other check
-passes: `ghcr.io/syz51/agent-board:sha-<commit>` (built on a GitHub-hosted runner, smoke
-tested, with build provenance). When a run with `--yes` upgrades the server, the script
-checks that provenance on the device it runs on with `gh attestation verify`: the image
-must come from this repository's `ci.yml`, from that commit on `main`, on a GitHub-hosted
-runner. The server then pulls the image by the verified digest, so it runs exactly what
-was checked. The device needs `gh`, logged in (`gh auth login`); the server needs to reach
+The server runs the image CI publishes on `main` (on its 30-minute schedule whenever `main`
+has moved, or on a manual `workflow_dispatch` run), once every other check passes:
+`ghcr.io/syz51/agent-board:sha-<commit>` (built on a GitHub-hosted runner, smoke tested,
+with build provenance). When a run with `--yes` upgrades the server, the script checks
+that provenance on the device it runs on with `gh attestation verify`: the image must come
+from this repository's `ci.yml`, from that commit on `main`, on a GitHub-hosted runner.
+The server then pulls the image by the verified digest, so it runs exactly what was
+checked. The device needs `gh`, logged in (`gh auth login`); the server needs to reach
 `ghcr.io`. A plan without `--yes`, and a rerun that only finishes the devices, do not call
 `gh`. `BOARD_IMAGE` (default `ghcr.io/syz51/agent-board`) names another image for a fork.
 
@@ -303,10 +304,12 @@ was checked. The device needs `gh`, logged in (`gh auth login`); the server need
 small host). Pass it when there is no image to pull:
 
 - The server is not linux/amd64. CI publishes that platform only.
-- The commit's CI run was cancelled or has not finished: wait for the `image` job, upgrade
-  to a later commit, or build.
-- The commit was never the head of a push to `main`: a commit in the middle of a pushed
-  range, a `v*` tag on such a commit, or a commit from before CI published images.
+- The commit's scheduled or dispatched CI run has not finished (or was cancelled): wait
+  for the `image` job, upgrade to a commit on `main` that already published an image, or
+  build.
+- The commit was merged between scheduled `main` CI runs (or is a `v*` tag on such a
+  commit, or predates CI image publishing): upgrade to the newer `main` commit built by
+  the next scheduled run, or build.
 
 The rollback command the script prints passes `--build`, so it works for any earlier
 commit.

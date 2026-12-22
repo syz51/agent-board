@@ -125,6 +125,20 @@ pub trait Gh: Send + Sync {
     ) -> BoxFuture<'a, Result<Checks>> {
         Box::pin(async { Ok(Checks::Passed) })
     }
+
+    /// Lists distinct 40-char commit SHAs (newest first) on `branch` whose latest
+    /// `workflow_file` run succeeded (for example `ci.yml` on `main`). Used by deterministic
+    /// after-merge deploys to discover a newer green `main` descendant commit when an
+    /// intermediate merge commit's own CI run was skipped (scheduled `main` CI) or cancelled.
+    fn recent_successful_workflow_shas<'a>(
+        &'a self,
+        _project: &'a Path,
+        _pr_url: Option<&'a str>,
+        _workflow_file: &'a str,
+        _branch: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<String>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 }
 
 /// The fields [`parse_pull_request`] reads.
@@ -379,6 +393,61 @@ impl Gh for GhCli {
             Ok(parse_commit_check_runs(&value, check_name))
         })
     }
+
+    fn recent_successful_workflow_shas<'a>(
+        &'a self,
+        project: &'a Path,
+        pr_url: Option<&'a str>,
+        workflow_file: &'a str,
+        branch: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<String>>> {
+        Box::pin(async move {
+            let (host, owner_repo) = match pr_url.and_then(repo_parts) {
+                Some((host, owner, name)) => (Some(host.to_owned()), format!("{owner}/{name}")),
+                None => (None, "{owner}/{repo}".to_owned()),
+            };
+            let endpoint = format!(
+                "repos/{owner_repo}/actions/workflows/{workflow_file}/runs?branch={branch}&status=success&per_page=10"
+            );
+            let mut args: Vec<&str> = vec!["api"];
+            if let Some(ref h) = host {
+                args.push("--hostname");
+                args.push(h);
+            }
+            args.push(&endpoint);
+            let (ok, stdout, stderr) = self.run(project, &args).await?;
+            if !ok {
+                bail!("gh api {endpoint} failed: {}", stderr.trim());
+            }
+            let value: Value =
+                serde_json::from_str(&stdout).context("gh api workflow runs JSON")?;
+            Ok(parse_workflow_run_shas(&value))
+        })
+    }
+}
+
+/// Parses GitHub REST `GET /repos/{owner}/{repo}/actions/workflows/{file}/runs` JSON into
+/// distinct lowercase 40-char `head_sha` values, newest first.
+pub fn parse_workflow_run_shas(value: &Value) -> Vec<String> {
+    let Some(runs) = value["workflow_runs"].as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for run in runs {
+        let Some(sha) = run["head_sha"].as_str() else {
+            continue;
+        };
+        let lower = sha.to_ascii_lowercase();
+        if lower.len() == 40
+            && lower
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            && !out.contains(&lower)
+        {
+            out.push(lower);
+        }
+    }
+    out
 }
 
 /// Parses GitHub REST `GET /repos/{owner}/{repo}/commits/{sha}/check-runs` JSON for the
@@ -2055,5 +2124,22 @@ mod tests {
                 "rust (failure)".to_owned()
             ])
         );
+    }
+
+    #[test]
+    fn parse_workflow_run_shas_extracts_distinct_valid_shas_newest_first() {
+        let sha1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let sha2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let parsed = parse_workflow_run_shas(&json!({
+            "workflow_runs": [
+                {"head_sha": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},
+                {"head_sha": "not-a-sha"},
+                {"head_sha": sha1},
+                {"head_sha": sha2},
+                {"head_sha": "1234567"}
+            ]
+        }));
+        assert_eq!(parsed, vec![sha1.to_owned(), sha2.to_owned()]);
+        assert!(parse_workflow_run_shas(&json!({})).is_empty());
     }
 }

@@ -138,7 +138,7 @@ verify_image() {
         --signer-workflow "$image_repo/.github/workflows/ci.yml" --source-ref refs/heads/main \
         --source-digest "$sha" --deny-self-hosted-runners --format json \
         --jq '[.[].verificationResult.statement.subject[].digest.sha256] | unique | .[]') ||
-        die "gh found no image with verified provenance at $image:sha-$sha; nothing was changed. Read gh's output above. CI publishes an image only for a commit that was the head of a push to main (its 'image' job), so a recent commit may have none yet and an older commit or a v* tag on another commit has none: wait for the job, upgrade to a later commit on main, or pass --build to build on the server. The verification itself can fail too (gh too old for these flags, or no network): fix that and run again"
+        die "gh found no image with verified provenance at $image:sha-$sha; nothing was changed. Read gh's output above. CI publishes an image on its main schedule (every 30 minutes) and manual workflow_dispatch runs (its 'image' job), so an intermediate or recent commit on main may have none: wait for the next scheduled run, upgrade to a commit on main that published an image, or pass --build to build on the server. The verification itself can fail too (gh too old for these flags, or no network): fix that and run again"
     [[ $digest =~ ^[0-9a-f]{64}$ ]] ||
         die "the provenance of $image:sha-$sha names '$digest', not one sha256 digest; nothing was changed: pass --build to build on the server"
     printf '%s\n' "$digest"
