@@ -78,7 +78,15 @@ const JSON_SHAPES: &[(&str, &str)] = &[
         "handoff",
         "the handoff object {agent, now, next, blockers, version, ...}, or null when there is none",
     ),
-    ("lease", "{leases: [...], conflicts: [...], warning?}"),
+    (
+        "lease",
+        "{leases: [...], conflicts: [...], warning?}, or {released: [...]} with --release",
+    ),
+    (
+        "leases",
+        "a JSON array of active lease objects [{id, agent, task, repo, glob, expires_at, created_at?}]",
+    ),
+    ("unlease", "{released: [...]}"),
     (
         "ask",
         "the ask object {id, status, question, ..., warning?}",
@@ -349,19 +357,56 @@ pub enum Command {
         #[arg(long, conflicts_with = "now")]
         of: Option<board_proto::AgentId>,
     },
-    /// Lease files (globs relative to the repo root) to warn peers.
+    /// Lease files (globs relative to the repo root) to warn peers, or release your own
+    /// leases with `--release`.
     #[command(visible_alias = "lease-paths")]
     Lease {
-        #[arg(required = true)]
+        #[arg(required_unless_present = "release")]
         globs: Vec<String>,
         /// The task the work is for; the leases end when it moves to done, dropped or open.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "release")]
         task: Option<TaskId>,
-        /// Directory in the git checkout to lease in; defaults to the current checkout.
+        /// Directory in the git checkout to lease in (or disambiguate a glob on `--release`);
+        /// defaults to the current checkout.
         #[arg(long)]
         dir: Option<std::path::PathBuf>,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "release")]
         ttl_secs: Option<u32>,
+        /// Release your own active lease(s) by id (e.g. 42 or #42) or glob.
+        #[arg(
+            long,
+            num_args = 1..,
+            value_name = "ID_OR_GLOB",
+            conflicts_with_all = ["globs", "task", "ttl_secs", "force"]
+        )]
+        release: Vec<String>,
+        /// Allow leasing a glob that looks like a subcommand word (e.g. `list`, `release`)
+        /// even when no matching path exists in the checkout.
+        #[arg(long)]
+        force: bool,
+    },
+    /// List active file leases, with holder, task, glob and expiry.
+    Leases {
+        /// Filter to leases on this board (by its repos or tasks).
+        #[arg(long)]
+        board: Option<BoardSlug>,
+        /// Only leases held by you.
+        #[arg(long)]
+        mine: bool,
+        /// Filter to leases naming this task.
+        #[arg(long)]
+        task: Option<TaskId>,
+        /// Filter to leases in this repository (URL or key such as github.com/owner/name).
+        #[arg(long)]
+        repo: Option<String>,
+    },
+    /// Release one or more of your own active leases by id (e.g. 42 or #42) or glob.
+    Unlease {
+        #[arg(required = true, value_name = "ID_OR_GLOB")]
+        targets: Vec<String>,
+        /// Checkout directory to disambiguate a glob held in multiple repos; defaults to cwd.
+        #[arg(long)]
+        dir: Option<std::path::PathBuf>,
     },
     /// Ask the user for a decision or an action.
     Ask {
@@ -1829,6 +1874,8 @@ impl Command {
                 | Self::Note { .. }
                 | Self::Handoff { .. }
                 | Self::Lease { .. }
+                | Self::Leases { mine: true, .. }
+                | Self::Unlease { .. }
                 | Self::Ask { .. }
                 | Self::Join { .. }
                 | Self::Snapshot { .. }
@@ -2186,7 +2233,32 @@ async fn dispatch(cli: Cli) -> Result<()> {
             task,
             dir,
             ttl_secs,
-        } => ops::lease_paths(&ctx()?, globs, task, dir, ttl_secs).await?,
+            release,
+            force,
+        } => {
+            if !release.is_empty() {
+                let targets = release
+                    .iter()
+                    .map(|raw| ops::LeaseReleaseTarget::parse_cli(raw))
+                    .collect();
+                ops::release_leases(&ctx()?, targets, dir).await?
+            } else {
+                ops::lease_paths(&ctx()?, globs, task, dir, ttl_secs, force).await?
+            }
+        }
+        Command::Leases {
+            board,
+            mine,
+            task,
+            repo,
+        } => ops::leases(&ctx()?, board, mine, task, repo).await?,
+        Command::Unlease { targets, dir } => {
+            let targets = targets
+                .iter()
+                .map(|raw| ops::LeaseReleaseTarget::parse_cli(raw))
+                .collect();
+            ops::release_leases(&ctx()?, targets, dir).await?
+        }
         Command::Ask {
             question,
             board,
@@ -3123,6 +3195,68 @@ mod tests {
     }
 
     #[test]
+    fn cli_parses_leases_unlease_and_lease_release_and_force_flags() {
+        let cli = Cli::try_parse_from([
+            "board",
+            "leases",
+            "--board",
+            "agent-board",
+            "--mine",
+            "--task",
+            "agent-board-366",
+            "--repo",
+            "github.com/syz51/agent-board",
+        ])
+        .unwrap();
+        let Command::Leases {
+            board,
+            mine,
+            task,
+            repo,
+        } = cli.command
+        else {
+            panic!("expected leases");
+        };
+        assert_eq!(board.unwrap().as_str(), "agent-board");
+        assert!(mine);
+        assert_eq!(task.unwrap().as_str(), "agent-board-366");
+        assert_eq!(repo.as_deref(), Some("github.com/syz51/agent-board"));
+
+        let cli = Cli::try_parse_from(["board", "unlease", "42", "main-merge"]).unwrap();
+        let Command::Unlease { targets, dir } = cli.command else {
+            panic!("expected unlease");
+        };
+        assert_eq!(targets, vec!["42", "main-merge"]);
+        assert!(dir.is_none());
+
+        let cli =
+            Cli::try_parse_from(["board", "lease", "--release", "#42", "main-merge"]).unwrap();
+        let Command::Lease {
+            globs,
+            release,
+            force,
+            ..
+        } = cli.command
+        else {
+            panic!("expected lease");
+        };
+        assert!(globs.is_empty());
+        assert_eq!(release, vec!["#42", "main-merge"]);
+        assert!(!force);
+
+        let cli = Cli::try_parse_from(["board", "lease", "--force", "list"]).unwrap();
+        let Command::Lease { globs, force, .. } = cli.command else {
+            panic!("expected lease");
+        };
+        assert_eq!(globs, vec!["list"]);
+        assert!(force);
+
+        assert!(Cli::try_parse_from(["board", "lease"]).is_err());
+        assert!(Cli::try_parse_from(["board", "lease", "src/**", "--release", "42"]).is_err());
+        assert!(Cli::try_parse_from(["board", "lease", "--release", "42", "--force"]).is_err());
+    }
+
+    #[test]
     fn cli_parses_expedite_flag_on_update_and_add() {
         let cli =
             Cli::try_parse_from(["board", "update", "factory-12", "--expedite", "true"]).unwrap();
@@ -3236,7 +3370,10 @@ mod tests {
                 "list",
                 "a JSON array of task objects [{id, board, title, status, priority, owner, ready, ...}]",
             ),
-            ("lease-paths", "{leases: [...], conflicts: [...], warning?}"),
+            (
+                "lease-paths",
+                "{leases: [...], conflicts: [...], warning?}, or {released: [...]} with --release",
+            ),
         ] {
             let err = cmd
                 .try_get_matches_from_mut(["board", alias, "--help"])

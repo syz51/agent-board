@@ -12,7 +12,7 @@ use board_proto::{
     CreateTask, CreatedAsk, DEVICE_RPC_TIMEOUT_SECS_DEFAULT, DeviceEntry, DeviceHeartbeat,
     DeviceName, DeviceRpcCall, DeviceRpcReply, DeviceRpcRequest, DeviceRpcResponse,
     DispatchClaimRequest, DispatchClaimResponse, DoneTask, ErrorCode, ErrorLog, EventType,
-    EventsPage, FeedbackResult, Handoff, JoinBoard, Judge, LeaseResult, MarkSeen, Note,
+    EventsPage, FeedbackResult, Handoff, JoinBoard, Judge, Lease, LeaseResult, MarkSeen, Note,
     PushRunEvents, PutHandoff, PutSchedulerPolicy, PutUsageBucket, PutUsageBucketReserve,
     RegisterAgent, RegisterJudge, ReportUsage, ResolveFeedback, Run, RunEventRecord, RunFilter,
     RunId, SchedulerPolicy, SchedulerPolicyResponse, SchedulerStats, SeenCursor, Snapshot,
@@ -389,6 +389,21 @@ pub fn is_unreachable(err: &anyhow::Error) -> bool {
             .downcast_ref::<reqwest::Error>()
             .is_some_and(|e| e.is_connect() || e.is_timeout() || e.is_request())
     })
+}
+
+/// Query filters for `GET /v1/leases`.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct LeaseQuery {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub board: Option<BoardSlug>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mine: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task: Option<TaskId>,
 }
 
 /// Query filters for `GET /v1/tasks`.
@@ -1307,8 +1322,24 @@ impl Client {
 
     // Leases and touches
 
+    pub async fn leases(&self, q: &LeaseQuery) -> Result<Vec<Lease>> {
+        if q.mine == Some(true) {
+            self.require_agent()?;
+        }
+        self.get_query("/v1/leases", q).await
+    }
+
     pub async fn lease(&self, body: &CreateLeases) -> Result<LeaseResult> {
         self.with_body(Method::POST, "/v1/leases", body).await
+    }
+
+    pub async fn release_lease(&self, id: i64) -> Result<()> {
+        self.require_agent()?;
+        self.send(
+            self.request(Method::DELETE, &format!("/v1/leases/{id}")),
+            Retry::Never,
+        )
+        .await
     }
 
     pub async fn touches(&self, body: &Touches) -> Result<TouchResult> {

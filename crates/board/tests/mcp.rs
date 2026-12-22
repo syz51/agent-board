@@ -202,6 +202,8 @@ fn tools_are_listed_and_called_with_framed_peer_text() {
             "task_note",
             "handoff_set",
             "lease_paths",
+            "lease_list",
+            "lease_release",
             "ask_user",
             "ask_withdraw",
             "feedback",
@@ -964,7 +966,7 @@ fn an_unknown_argument_is_refused_before_anything_is_sent() {
 
     let listed = mcp.request(2, "tools/list", json!({}));
     let tools = listed["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 17);
+    assert_eq!(tools.len(), 19);
     for (n, tool) in (3..).zip(tools) {
         let name = tool["name"].as_str().unwrap();
         assert_eq!(tool["inputSchema"]["additionalProperties"], false, "{name}");
@@ -2379,4 +2381,72 @@ fn task_show_displays_answered_asks_and_handles_missing_asks_field() {
     let legacy = mcp.call(3, "task_show", json!({"id": "factory-78"}));
     assert_ne!(legacy["isError"], true, "{legacy}");
     assert!(text(&legacy).contains("factory-78"), "{legacy}");
+}
+
+#[test]
+fn lease_list_and_lease_release_work_over_mcp() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start();
+    let home = home_for(dir.path(), &stub.url);
+    let repo = git_repo(dir.path(), "git@github.com:acme/web.git");
+
+    stub.on(
+        &format!("GET /v1/agents/{}", enc("t3:thread-1")),
+        agent_fixture("t3:thread-1", DEVICE, board_proto::AgentState::Running),
+    );
+    let lease = board_proto::Lease {
+        id: 77,
+        agent: "t3:thread-1".parse().unwrap(),
+        task: None,
+        repo: "github.com/acme/web".into(),
+        glob: "main-merge".into(),
+        expires_at: at() + chrono::TimeDelta::minutes(30),
+        created_at: Some(at()),
+    };
+    stub.on("GET /v1/leases", vec![lease]);
+    stub.on_status("DELETE /v1/leases/77", 204, "");
+
+    let mut mcp = Mcp::start(&home, &repo);
+    mcp.request(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}),
+    );
+    mcp.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    // lease_list forwards board/mine filters and formats the active leases.
+    let listed = mcp.call(2, "lease_list", json!({"board": "acme", "mine": true}));
+    assert_ne!(listed["isError"], true, "{listed}");
+    let out = text(&listed);
+    assert!(
+        out.contains("lease #77 github.com/acme/web \"main-merge\""),
+        "{out}"
+    );
+    let q = stub.requests_to("GET /v1/leases")[0].query_pairs();
+    assert_eq!(q["board"], "acme");
+    assert_eq!(q["mine"], "true");
+
+    // lease_release by id deletes directly.
+    stub.clear();
+    let rel_id = mcp.call(3, "lease_release", json!({"id": 77}));
+    assert_ne!(rel_id["isError"], true, "{rel_id}");
+    assert_eq!(text(&rel_id).trim(), "released lease #77");
+    assert_eq!(stub.requests_to("DELETE /v1/leases/77").len(), 1);
+    assert!(stub.requests_to("GET /v1/leases").is_empty());
+
+    // lease_release by glob resolves caller's lease and deletes it.
+    stub.clear();
+    let rel_glob = mcp.call(4, "lease_release", json!({"glob": "main-merge"}));
+    assert_ne!(rel_glob["isError"], true, "{rel_glob}");
+    assert!(
+        text(&rel_glob).contains("released lease #77 github.com/acme/web \"main-merge\""),
+        "{rel_glob}"
+    );
+    assert_eq!(stub.requests_to("DELETE /v1/leases/77").len(), 1);
+
+    // Passing neither or both id and glob returns an error.
+    let neither = mcp.call(5, "lease_release", json!({}));
+    assert_eq!(neither["isError"], true, "{neither}");
+    let both = mcp.call(6, "lease_release", json!({"id": 77, "glob": "main-merge"}));
+    assert_eq!(both["isError"], true, "{both}");
 }

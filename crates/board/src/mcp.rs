@@ -689,6 +689,41 @@ const TOOLS: &[ToolSpec] = &[
         },
     },
     ToolSpec {
+        name: "lease_list",
+        description: ToolDescription::Static(
+            "List active file leases with holder, task, glob and expiry.",
+        ),
+        params: || {
+            vec![
+                ("board", board_arg("Board slug."), false),
+                ("mine", b("Only your leases."), false),
+                ("task", task_arg("Only leases for this task."), false),
+                ("repo", s("Repo URL or key.", PATH_CHARS_MAX), false),
+            ]
+        },
+    },
+    ToolSpec {
+        name: "lease_release",
+        description: ToolDescription::Static(
+            "Release one of your own active leases by id or glob.",
+        ),
+        params: || {
+            vec![
+                (
+                    "id",
+                    json!({"type": "integer", "minimum": 1, "description": "Lease id."}),
+                    false,
+                ),
+                ("glob", s("Leased glob to release.", PATH_CHARS_MAX), false),
+                (
+                    "dir",
+                    s("Checkout dir to disambiguate glob. Default: cwd.", DIR_MAX),
+                    false,
+                ),
+            ]
+        },
+    },
+    ToolSpec {
         name: "ask_user",
         description: ToolDescription::Static(
             "Notify the user only for a design, cost, irreversible, outside, only-me, security or intent reason, named as `Reason: <name>`; do every other step yourself, even one a hook blocked. Question: at most 1500 characters. Then continue with other ready work: the answer wakes you.",
@@ -1215,7 +1250,31 @@ impl BoardMcp {
             }
             "lease_paths" => {
                 let a: LeaseArgs = parse(name, args)?;
-                ops::lease_paths(&ctx, a.globs, a.task, a.dir, a.ttl_secs).await?
+                ops::lease_paths(&ctx, a.globs, a.task, a.dir, a.ttl_secs, false).await?
+            }
+            "lease_list" => {
+                let a: LeaseListArgs = parse(name, args)?;
+                ops::leases(&ctx, a.board, a.mine, a.task, a.repo).await?
+            }
+            "lease_release" => {
+                let a: LeaseReleaseArgs = parse(name, args)?;
+                let target = match (a.id, a.glob) {
+                    (Some(id), None) => {
+                        if id <= 0 {
+                            anyhow::bail!("lease id must be a positive integer");
+                        }
+                        ops::LeaseReleaseTarget::Id(id)
+                    }
+                    (None, Some(glob)) => {
+                        if glob.trim().is_empty() {
+                            anyhow::bail!("glob must not be empty");
+                        }
+                        ops::LeaseReleaseTarget::Glob(glob)
+                    }
+                    (Some(_), Some(_)) => anyhow::bail!("pass either id or glob, not both"),
+                    (None, None) => anyhow::bail!("pass id or glob to release a lease"),
+                };
+                ops::release_leases(&ctx, vec![target], a.dir).await?
             }
             "ask_user" => {
                 let a: AskArgs = parse(name, args)?;
@@ -1564,6 +1623,24 @@ struct LeaseArgs {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct LeaseListArgs {
+    board: Option<BoardSlug>,
+    #[serde(default)]
+    mine: bool,
+    task: Option<TaskId>,
+    repo: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LeaseReleaseArgs {
+    id: Option<i64>,
+    glob: Option<String>,
+    dir: Option<std::path::PathBuf>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AskArgs {
     question: String,
     kind: Option<AskKind>,
@@ -1660,6 +1737,8 @@ mod tests {
                 "task_note",
                 "handoff_set",
                 "lease_paths",
+                "lease_list",
+                "lease_release",
                 "ask_user",
                 "ask_withdraw",
                 "feedback",
@@ -1735,7 +1814,7 @@ mod tests {
         let instructions = INSTRUCTIONS.chars().count();
         assert!(instructions < 1_580, "instructions: {instructions}");
         let schemas = serde_json::to_string(&tools).unwrap().chars().count();
-        assert!(schemas < 18_000, "tool list: {schemas}");
+        assert!(schemas < 19_200, "tool list: {schemas}");
         // `kind` is a parameter, which every reader shows: no text asks to repeat it.
         for tool in &tools {
             let text = tool.description.as_deref().unwrap_or_default();
@@ -1932,6 +2011,8 @@ mod tests {
             "task_note" => parse::<NoteArgs>(tool, args).map(drop),
             "handoff_set" => parse::<HandoffArgs>(tool, args).map(drop),
             "lease_paths" => parse::<LeaseArgs>(tool, args).map(drop),
+            "lease_list" => parse::<LeaseListArgs>(tool, args).map(drop),
+            "lease_release" => parse::<LeaseReleaseArgs>(tool, args).map(drop),
             "ask_user" => parse::<AskArgs>(tool, args).map(drop),
             "ask_withdraw" => parse::<AskIdArgs>(tool, args).map(drop),
             "feedback" => parse::<FeedbackArgs>(tool, args).map(drop),

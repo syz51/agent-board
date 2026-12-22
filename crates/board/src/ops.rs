@@ -23,7 +23,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::client::{
-    Client, ErrorsQuery, SnapshotQuery, TaskQuery, error_code, is_endpoint_unsupported,
+    Client, ErrorsQuery, LeaseQuery, SnapshotQuery, TaskQuery, error_code, is_endpoint_unsupported,
     is_route_unsupported,
 };
 use crate::config::{Config, Home, load_stored_token, load_token};
@@ -1448,19 +1448,97 @@ pub async fn handoff_show(ctx: &Ctx, of: Option<AgentId>) -> Result<Output> {
     }
 }
 
+/// Words agents mistype as a subcommand of `board lease` (e.g. `board lease list <board>`).
+const LEASE_SUBCOMMAND_WORDS: &[&str] = &[
+    "list", "ls", "release", "unlease", "show", "rm", "remove", "delete", "del", "drop", "clear",
+    "status",
+];
+
+fn check_subcommand_like_glob(
+    globs: &[String],
+    checkout_root: Option<&std::path::Path>,
+) -> Result<()> {
+    let Some(first) = globs.first() else {
+        return Ok(());
+    };
+    let lower = first.to_ascii_lowercase();
+    if !LEASE_SUBCOMMAND_WORDS.contains(&lower.as_str()) {
+        return Ok(());
+    }
+    if checkout_root.is_some_and(|root| root.join(first).exists()) {
+        return Ok(());
+    }
+    bail!(
+        "glob {first:?} looks like a subcommand and matches no path in this checkout: \
+         to list active leases run `board leases` (MCP: `lease_list`), \
+         to release a lease run `board unlease <id|glob>` or `board lease --release <id|glob>` \
+         (MCP: `lease_release`). If you really want to lease a path named {first:?}, pass --force"
+    )
+}
+
+/// One target for releasing a lease: either a numeric lease id or a leased glob.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeaseReleaseTarget {
+    Id(i64),
+    Glob(String),
+}
+
+impl LeaseReleaseTarget {
+    /// Parses a CLI argument: a positive integer (optionally prefixed with `#`) is a lease id;
+    /// anything else is treated as a leased glob.
+    pub fn parse_cli(raw: &str) -> Self {
+        let digits = raw.strip_prefix('#').unwrap_or(raw);
+        if !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(id) = digits.parse::<i64>()
+            && id > 0
+        {
+            return Self::Id(id);
+        }
+        Self::Glob(raw.to_owned())
+    }
+}
+
+pub async fn leases(
+    ctx: &Ctx,
+    board: Option<BoardSlug>,
+    mine: bool,
+    task: Option<TaskId>,
+    repo: Option<String>,
+) -> Result<Output> {
+    let query = LeaseQuery {
+        board,
+        repo,
+        mine: mine.then_some(true),
+        agent: None,
+        task,
+    };
+    let leases = ctx.client.leases(&query).await?;
+    let holders = lease_holders(&ctx.client, &leases).await;
+    Ok(Output::new(render::lease_list(&leases, &holders), &leases))
+}
+
 pub async fn lease_paths(
     ctx: &Ctx,
     globs: Vec<String>,
     task: Option<TaskId>,
     dir: Option<std::path::PathBuf>,
     ttl_secs: Option<u32>,
+    force: bool,
 ) -> Result<Output> {
-    let repo = resolve_lease_repo(ctx, task.as_ref(), dir).await?;
+    let has_dir = dir.is_some();
+    if !force && !has_dir {
+        check_subcommand_like_glob(&globs, ctx.repo.root.as_deref())?;
+    }
+    let target = resolve_lease_target(ctx, task.as_ref(), dir).await?;
+    if !force && has_dir {
+        check_subcommand_like_glob(&globs, target.checkout_root.as_deref())?;
+    }
     let result = ctx
         .client
         .lease(&CreateLeases {
             agent: ctx.agent()?.clone(),
-            repo,
+            repo: target.repo,
             globs,
             task,
             ttl_secs,
@@ -1473,14 +1551,122 @@ pub async fn lease_paths(
     ))
 }
 
-/// Resolves the repo key to lease in: an explicit `dir`'s git origin, else the current
-/// checkout's origin, else (when `dir` was omitted and `task` was given) `task.repo` or
-/// the task's board's sole repo.
-async fn resolve_lease_repo(
+pub async fn release_leases(
+    ctx: &Ctx,
+    targets: Vec<LeaseReleaseTarget>,
+    dir: Option<std::path::PathBuf>,
+) -> Result<Output> {
+    if targets.is_empty() {
+        bail!("name at least one lease id or glob to release");
+    }
+    let needs_lookup = targets
+        .iter()
+        .any(|t| matches!(t, LeaseReleaseTarget::Glob(_)));
+    let explicit_repo = if needs_lookup {
+        if let Some(dir) = dir {
+            Some(resolve_lease_target(ctx, None, Some(dir)).await?.repo)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let my_leases = if needs_lookup {
+        ctx.client
+            .leases(&LeaseQuery {
+                mine: Some(true),
+                repo: explicit_repo,
+                ..Default::default()
+            })
+            .await?
+    } else {
+        Vec::new()
+    };
+
+    let mut plan: Vec<(i64, Option<String>, Option<String>)> = Vec::with_capacity(targets.len());
+    let mut seen = BTreeSet::new();
+    for target in &targets {
+        match target {
+            LeaseReleaseTarget::Id(id) => {
+                if *id <= 0 {
+                    bail!("lease id must be a positive integer");
+                }
+                if seen.insert(*id) {
+                    plan.push((*id, None, None));
+                }
+            }
+            LeaseReleaseTarget::Glob(glob) => {
+                let mut matches: Vec<&Lease> =
+                    my_leases.iter().filter(|l| l.glob == *glob).collect();
+                if matches.len() > 1
+                    && let Some(current_repo) = ctx.repo.key.as_deref()
+                {
+                    let in_repo: Vec<&Lease> = matches
+                        .iter()
+                        .copied()
+                        .filter(|l| l.repo == current_repo)
+                        .collect();
+                    if !in_repo.is_empty() {
+                        matches = in_repo;
+                    }
+                }
+                match matches.as_slice() {
+                    [] => bail!(
+                        "you hold no active lease matching {glob:?} (run `board leases --mine` \
+                         to see your active leases)"
+                    ),
+                    [only] => {
+                        if seen.insert(only.id) {
+                            plan.push((only.id, Some(only.repo.clone()), Some(only.glob.clone())));
+                        }
+                    }
+                    many => {
+                        let choices = many
+                            .iter()
+                            .map(|l| format!("#{} ({})", l.id, l.repo))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        bail!(
+                            "multiple active leases match {glob:?}: {choices}; pass --dir \
+                             <checkout> or release by lease id"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let mut lines = Vec::with_capacity(plan.len());
+    let mut released_ids = Vec::with_capacity(plan.len());
+    for (id, repo, glob) in plan {
+        ctx.client.release_lease(id).await?;
+        released_ids.push(id);
+        match (repo, glob) {
+            (Some(repo), Some(glob)) => {
+                lines.push(format!("released lease #{id} {repo} {:?}", glob));
+            }
+            _ => lines.push(format!("released lease #{id}")),
+        }
+    }
+    Ok(Output::new(
+        lines.join("\n"),
+        &json!({ "released": released_ids }),
+    ))
+}
+
+struct LeaseTarget {
+    repo: String,
+    checkout_root: Option<std::path::PathBuf>,
+}
+
+/// Resolves the repo key (and checkout root when local) to lease in: an explicit `dir`'s git
+/// origin, else the current checkout's origin, else (when `dir` was omitted and `task` was
+/// given) `task.repo` or the task's board's sole repo.
+async fn resolve_lease_target(
     ctx: &Ctx,
     task: Option<&TaskId>,
     dir: Option<std::path::PathBuf>,
-) -> Result<String> {
+) -> Result<LeaseTarget> {
     if let Some(dir) = dir {
         if dir.as_os_str().is_empty() {
             bail!(
@@ -1517,34 +1703,47 @@ async fn resolve_lease_repo(
             );
         }
         let detected = tokio::task::spawn_blocking(move || RepoInfo::detect(&path)).await?;
-        if detected.root.is_none() {
+        let Some(root) = detected.root else {
             bail!(
                 "{} is not in a git repo: pass a directory inside a git checkout with an origin \
                  remote in dir (CLI: --dir)",
                 dir.display()
             );
-        }
-        return detected.key.with_context(|| {
+        };
+        let repo = detected.key.with_context(|| {
             format!(
                 "git repo at {} has no origin remote: add an origin remote, pass another \
                  checkout with an origin remote in dir (CLI: --dir), or omit dir with task to \
                  use the task's board repo",
                 dir.display()
             )
+        })?;
+        return Ok(LeaseTarget {
+            repo,
+            checkout_root: Some(root),
         });
     }
     if let Some(key) = ctx.repo.key.clone() {
-        return Ok(key);
+        return Ok(LeaseTarget {
+            repo: key,
+            checkout_root: ctx.repo.root.clone(),
+        });
     }
     if let Some(task_id) = task {
         let slug = task_id.board();
         let (task_res, board_res) = tokio::join!(ctx.client.task(task_id), ctx.client.board(&slug));
         if let Some(repo) = task_res?.task.repo {
-            return Ok(repo);
+            return Ok(LeaseTarget {
+                repo,
+                checkout_root: None,
+            });
         }
         let board = board_res?;
         return match board.repos.as_slice() {
-            [only] => Ok(only.clone()),
+            [only] => Ok(LeaseTarget {
+                repo: only.clone(),
+                checkout_root: None,
+            }),
             [] => bail!(
                 "not in a git repo with an origin remote, and board {} lists no repo: pass dir \
                  (CLI: --dir) naming a checkout with an origin remote",

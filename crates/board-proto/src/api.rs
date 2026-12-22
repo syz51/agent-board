@@ -457,6 +457,7 @@ pub const CLIENT_ERROR_ROUTES: &[&str] = &[
     "POST /v1/tasks/{id}/approved-accept",
     "POST /v1/tasks/{id}/done",
     "POST /v1/tasks/{id}/notes",
+    "GET /v1/leases",
     "POST /v1/leases",
     "DELETE /v1/leases/{id}",
     "POST /v1/touches",

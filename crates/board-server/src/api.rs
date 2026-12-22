@@ -21,8 +21,8 @@ use board_proto::{
     DeviceInfo, DeviceName, DeviceRpcCall, DeviceRpcReply, DeviceRpcRequest, DeviceRpcResponse,
     DeviceToken, DispatchClaimRequest, DispatchClaimResponse, DoneTask, ErrorCode, ErrorLog,
     EventType, FeedbackResult, Handoff, HealthOverview, HealthRefreshFailure,
-    HealthRefreshResponse, HostHealthAck, HostHealthReport, HostSchedulesAck, Judge, LeaseResult,
-    MarkSeen, Note, PostHostSchedules, PushRunEvents, PutHandoff, PutSchedulerPolicy,
+    HealthRefreshResponse, HostHealthAck, HostHealthReport, HostSchedulesAck, Judge, Lease,
+    LeaseResult, MarkSeen, Note, PostHostSchedules, PushRunEvents, PutHandoff, PutSchedulerPolicy,
     PutUsageBucket, PutUsageBucketReserve, RUN_EVENTS_LIMIT_DEFAULT, RUN_EVENTS_LIMIT_MAX,
     RankTasks, RankedTasks, RegisterAgent, RegisterJudge, ReportUsage, ResolveFeedback, Run,
     RunEventRecord, RunFilter, RunId, Said, ScheduleCategory, ScheduleHistoryResponse,
@@ -149,7 +149,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/tasks/{id}/approved-accept", post(approved_accept_task))
         .route("/tasks/{id}/done", post(done_task))
         .route("/tasks/{id}/notes", post(add_note))
-        .route("/leases", post(create_leases))
+        .route("/leases", get(list_leases).post(create_leases))
         .route("/leases/{id}", delete(release_lease))
         .route("/touches", post(touches))
         .route("/feedback", post(create_feedback))
@@ -1194,6 +1194,46 @@ async fn add_note(
 
 // ---------------------------------------------------------------------------------------
 // Leases and touches
+
+#[derive(Deserialize)]
+struct LeasesQuery {
+    board: Option<BoardSlug>,
+    repo: Option<String>,
+    mine: Option<bool>,
+    agent: Option<AgentId>,
+    task: Option<TaskId>,
+}
+
+async fn list_leases(
+    State(state): State<AppState>,
+    caller: Caller,
+    Q(q): Q<LeasesQuery>,
+) -> Result<Json<Vec<Lease>>> {
+    let agent = if q.mine == Some(true) {
+        let me = caller.agent()?.clone();
+        if q.agent.as_ref().is_some_and(|a| *a != me) {
+            return Err(invalid(
+                "mine=true and agent name different agents",
+                "send either mine=true or agent=<agent id>",
+            ));
+        }
+        Some(me)
+    } else {
+        q.agent
+    };
+    let repo = q
+        .repo
+        .as_deref()
+        .map(crate::text::normalize_repo)
+        .transpose()?;
+    let filter = leases::LeaseFilter {
+        board: q.board,
+        repo,
+        agent,
+        task: q.task,
+    };
+    Ok(Json(state.read(move |cx| leases::list(cx, &filter)).await?))
+}
 
 async fn create_leases(
     State(state): State<AppState>,

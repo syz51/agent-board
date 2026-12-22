@@ -11,7 +11,10 @@ use rusqlite::{OptionalExtension, params};
 use crate::db::{Ctx, parse_id, parse_json, ts};
 use crate::error::{Result, forbidden, invalid, not_found};
 use crate::ops::{expires, touch_agent};
-use crate::store::{LEASE_COLUMNS, handle_of, is_live, lease_row, live_leases};
+use crate::store::{
+    LEASE_COLUMNS, NamedParams, agent_by_id_or_handle, get_board_uncounted, handle_of, is_live,
+    lease_row, live_leases,
+};
 use crate::text::{check_path, normalize_repo};
 
 /// Longest lease a request may ask for.
@@ -345,6 +348,69 @@ pub(crate) fn create(cx: &mut Ctx<'_>, valid: ValidLeases) -> Result<LeaseResult
         later_conflicts,
         warning: (!warnings.is_empty()).then(|| warnings.join("; ")),
     })
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct LeaseFilter {
+    pub board: Option<BoardSlug>,
+    pub repo: Option<String>,
+    pub agent: Option<AgentId>,
+    pub task: Option<TaskId>,
+}
+
+/// Lists active (unexpired) leases matching `filter`, earliest first (`created_at, id`).
+pub(crate) fn list(cx: &Ctx<'_>, filter: &LeaseFilter) -> Result<Vec<Lease>> {
+    let now = cx.now_ms();
+    let mut clauses: Vec<&str> = vec!["l.expires_at > :now"];
+    let mut params: NamedParams<'_> = vec![(":now", &now)];
+
+    let board = if let Some(board) = &filter.board {
+        get_board_uncounted(cx, board)?;
+        Some(board.as_str().to_owned())
+    } else {
+        None
+    };
+    if let Some(board) = &board {
+        clauses.push(
+            "(EXISTS (SELECT 1 FROM json_each((SELECT repos FROM boards WHERE slug = :board)) \
+              WHERE value = l.repo) \
+              OR l.task IN (SELECT id FROM tasks WHERE board = :board))",
+        );
+        params.push((":board", board));
+    }
+    if let Some(repo) = &filter.repo {
+        clauses.push("l.repo = :repo");
+        params.push((":repo", repo));
+    }
+    let agent = filter
+        .agent
+        .as_ref()
+        .map(|a| agent_by_id_or_handle(cx, a))
+        .transpose()?
+        .map(|a| a.as_str().to_owned());
+    if let Some(agent) = &agent {
+        clauses.push("l.agent = :agent");
+        params.push((":agent", agent));
+    }
+    let task = filter.task.as_ref().map(|t| t.as_str().to_owned());
+    if let Some(task) = &task {
+        clauses.push("l.task = :task");
+        params.push((":task", task));
+    }
+    let cols = LEASE_COLUMNS
+        .split(", ")
+        .map(|c| format!("l.{c}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT {cols} FROM leases l WHERE {} ORDER BY l.created_at, l.id",
+        clauses.join(" AND ")
+    );
+    let mut stmt = cx.db.prepare(&sql)?;
+    let leases = stmt
+        .query_map(params.as_slice(), lease_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(leases)
 }
 
 pub(crate) fn release(cx: &mut Ctx<'_>, id: i64, agent: &AgentId) -> Result<()> {
