@@ -452,14 +452,15 @@ pub(crate) fn claim(
     }
 
     // Review tasks across active autopilot boards (for Review/Merge candidates and
-    // worker review-backlog / post-merge deploy-backlog backpressure).
+    // worker review-backlog / post-merge deploy-backlog backpressure, classified in one pass
+    // inside `enumerate_candidates` to avoid duplicate SQLite lookups).
     let review_tasks = load_tasks(
         cx,
         "t.status = 'review' AND EXISTS (SELECT 1 FROM boards b WHERE b.slug = t.board AND b.status = 'active' AND b.autopilot = 1)",
         &Vec::new(),
     )?;
-    let (review_count_by_board, deploy_backlog_by_board) =
-        count_review_and_deploy_backlogs(cx, &review_tasks)?;
+    let mut review_count_by_board: HashMap<BoardSlug, usize> = HashMap::new();
+    let mut deploy_backlog_by_board: HashMap<BoardSlug, usize> = HashMap::new();
 
     // Stage 1: Candidate Enumeration across all active boards.
     let candidates = enumerate_candidates(
@@ -472,6 +473,8 @@ pub(crate) fn claim(
         &doing_tasks,
         &review_tasks,
         &blocked_by_in_progress,
+        &mut review_count_by_board,
+        &mut deploy_backlog_by_board,
     )?;
 
     let mut state = SchedulerState {
@@ -1318,6 +1321,8 @@ fn enumerate_candidates(
     doing_tasks: &[Task],
     review_tasks: &[Task],
     blocked_by_in_progress: &HashSet<TaskId>,
+    review_count_by_board: &mut HashMap<BoardSlug, usize>,
+    deploy_backlog_by_board: &mut HashMap<BoardSlug, usize>,
 ) -> Result<Vec<Candidate>> {
     let mut out: Vec<Candidate> = Vec::new();
 
@@ -1477,6 +1482,9 @@ fn enumerate_candidates(
                 None
             };
             if let Some(ready_at_ms) = ready_at_ms {
+                *deploy_backlog_by_board
+                    .entry(task.board.clone())
+                    .or_insert(0) += 1;
                 // Standard mechanical `deploy/upgrade.sh --yes` after-merge checks run
                 // deterministically inside `DeterministicRunner` at 0 LLM tokens, falling
                 // back to the LLM `AfterMerge` review judge if custom checks exist or if
@@ -1528,6 +1536,7 @@ fn enumerate_candidates(
                         });
                 }
             } else {
+                *review_count_by_board.entry(task.board.clone()).or_insert(0) += 1;
                 boards_with_inflight_pre_merge.insert(task.board.clone());
                 // Merge candidate (zero-LLM, deterministic, cost 1, repo:<repo>:merge max 1).
                 if active_task_kinds.contains(&(task.id.clone(), RunKind::Merge)) {
@@ -1583,6 +1592,7 @@ fn enumerate_candidates(
                 });
             }
         } else {
+            *review_count_by_board.entry(task.board.clone()).or_insert(0) += 1;
             boards_with_inflight_pre_merge.insert(task.board.clone());
             // Pre-merge Review candidate (LLM, standard cost 2), gated on owner/PR readiness.
             if active_task_kinds.contains(&(task.id.clone(), RunKind::Review))

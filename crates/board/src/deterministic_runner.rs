@@ -62,10 +62,14 @@ const DEPLOY_UPGRADE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const DEPLOY_UPGRADE_TERM_GRACE: Duration = Duration::from_secs(15);
 
 /// Returns `true` when `deploy/upgrade.sh` output indicates transient server upgrade lock
-/// contention rather than a permanent deploy error.
+/// acquisition contention rather than a permanent deploy or unlock error.
 fn is_upgrade_lock_contention(output: &str) -> bool {
     let lower = output.to_ascii_lowercase();
-    lower.contains("agent-board-upgrade.lock") || lower.contains("could not take the upgrade lock")
+    if lower.contains("could not release the lock") {
+        return false;
+    }
+    lower.contains("could not take the upgrade lock")
+        || (lower.contains(" holds ") && lower.contains("agent-board-upgrade.lock"))
 }
 
 /// Single source of truth for matching standard mechanical `deploy/upgrade.sh --yes`
@@ -266,6 +270,29 @@ impl RealUpgradeDeployer {
         let mut child = cmd
             .spawn()
             .with_context(|| format!("spawning {} {joined}", script.display()))?;
+        #[cfg(unix)]
+        struct ProcessGroupGuard {
+            pgid: Option<rustix::process::Pid>,
+            armed: bool,
+        }
+        #[cfg(unix)]
+        impl Drop for ProcessGroupGuard {
+            fn drop(&mut self) {
+                if self.armed
+                    && let Some(pgid) = self.pgid
+                {
+                    let _ =
+                        rustix::process::kill_process_group(pgid, rustix::process::Signal::TERM);
+                }
+            }
+        }
+        #[cfg(unix)]
+        let pgid = child
+            .id()
+            .and_then(|raw| i32::try_from(raw).ok())
+            .and_then(rustix::process::Pid::from_raw);
+        #[cfg(unix)]
+        let mut pg_guard = ProcessGroupGuard { pgid, armed: true };
         let mut stdout_pipe = child.stdout.take();
         let mut stderr_pipe = child.stderr.take();
         let stdout_task = tokio::spawn(async move {
@@ -284,16 +311,17 @@ impl RealUpgradeDeployer {
         });
 
         let status = match tokio::time::timeout(timeout, child.wait()).await {
-            Ok(res) => res.context("waiting for deploy/upgrade.sh")?,
+            Ok(res) => {
+                #[cfg(unix)]
+                {
+                    pg_guard.armed = false;
+                }
+                res.context("waiting for deploy/upgrade.sh")?
+            }
             Err(_) => {
                 // Gracefully signal the entire process group with SIGTERM first so
                 // `deploy/upgrade.sh`'s trap releases the server lock and cleans up child SSH
                 // processes instead of leaking `/opt/agent-board/.git/agent-board-upgrade.lock`.
-                #[cfg(unix)]
-                let pgid = child
-                    .id()
-                    .and_then(|raw| i32::try_from(raw).ok())
-                    .and_then(rustix::process::Pid::from_raw);
                 #[cfg(unix)]
                 if let Some(pgid) = pgid {
                     let _ =
@@ -317,6 +345,10 @@ impl RealUpgradeDeployer {
                     }
                     let _ = child.kill().await;
                     let _ = child.wait().await;
+                }
+                #[cfg(unix)]
+                {
+                    pg_guard.armed = false;
                 }
                 stdout_task.abort();
                 stderr_task.abort();
@@ -1292,7 +1324,7 @@ impl DeterministicRunner {
                     .await?;
                     return Ok(MergeOutcome::FallbackToAfterMergeJudge { reason });
                 }
-                let mut green_fallback: Option<(String, Option<String>)> = None;
+                let mut green_candidates: Vec<(String, Option<String>)> = Vec::new();
                 if now - oldest_ready_at >= PR_HOLD_WAIT {
                     let mut checked_shas: BTreeSet<String> = BTreeSet::new();
                     checked_shas.insert(tip_sha.clone());
@@ -1310,11 +1342,20 @@ impl DeterministicRunner {
                             .await,
                             Ok(Checks::Passed)
                         ) {
-                            green_fallback = Some((member.sha.clone(), member.pr_url.clone()));
-                            break;
+                            green_candidates.push((member.sha.clone(), member.pr_url.clone()));
                         }
                     }
                 }
+                let green_fallback = if green_candidates.is_empty() {
+                    None
+                } else if is_git_repo && green_candidates.len() > 1 {
+                    let shas: Vec<&str> =
+                        green_candidates.iter().map(|(s, _)| s.as_str()).collect();
+                    let best_idx = select_deploy_train_tip(&proj, &shas).await;
+                    Some(green_candidates.swap_remove(best_idx))
+                } else {
+                    Some(green_candidates.remove(0))
+                };
                 if let Some((green_sha, green_pr_url)) = green_fallback {
                     let green_idx_cutoff = covered
                         .iter()
@@ -1577,7 +1618,10 @@ impl DeterministicRunner {
                 } else {
                     out.output_tail
                 };
-                if is_upgrade_lock_contention(&tail) && now - oldest_ready_at < PR_HOLD_WAIT {
+                if is_upgrade_lock_contention(&tail)
+                    && (now - tip_ready_at < PR_HOLD_WAIT
+                        || now - oldest_ready_at < PR_HOLD_WAIT * 2)
+                {
                     return Ok(MergeOutcome::Deferred {
                         reason: format!("server upgrade lock is busy; retrying later ({tail})"),
                         pr_head_sha: Some(tip_sha),
@@ -3952,6 +3996,12 @@ mod tests {
                 .iter()
                 .any(|n| n.text.starts_with(DET_AFTER_MERGE_FALLBACK_PREFIX)),
             "deferred lock contention must not post fallback finding note"
+        );
+        assert!(
+            !is_upgrade_lock_contention(
+                "upgrade: could not release the lock: remove /opt/agent-board/.git/agent-board-upgrade.lock on sai"
+            ),
+            "post-failure unlock errors must NOT be misclassified as lock contention"
         );
 
         // 2. Deploy train with an older member (>30m) and a freshly merged tip (<30m, CI pending):

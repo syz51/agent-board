@@ -291,14 +291,16 @@ run_docker() {
 }
 run_docker_pull() {
     pull_secs=$1 pull_target=$2
-    if [ -n "$pull_secs" ] && [ "$pull_secs" -gt 0 ] 2>/dev/null && command -v timeout >/dev/null 2>&1; then
-        if [ "${use_sudo_docker:-no}" = yes ]; then
-            timeout "$pull_secs" sudo -n docker pull --quiet "$pull_target" >/dev/null
+    if [ "${use_sudo_docker:-no}" = yes ]; then
+        if [ -n "$pull_secs" ] && [ "$pull_secs" -gt 0 ] 2>/dev/null && command -v timeout >/dev/null 2>&1; then
+            sudo -n timeout "$pull_secs" docker pull --quiet "$pull_target" >/dev/null
         else
-            timeout "$pull_secs" docker pull --quiet "$pull_target" >/dev/null
+            sudo -n docker pull --quiet "$pull_target" >/dev/null
         fi
+    elif [ -n "$pull_secs" ] && [ "$pull_secs" -gt 0 ] 2>/dev/null && command -v timeout >/dev/null 2>&1; then
+        timeout "$pull_secs" docker pull --quiet "$pull_target" >/dev/null
     else
-        run_docker pull --quiet "$pull_target" >/dev/null
+        docker pull --quiet "$pull_target" >/dev/null
     fi
 }
 # Atomically installs a staged board binary at $2, verifies its --version matches $3, and
@@ -402,8 +404,19 @@ server-upgrade)
     clone=$1 port=$2 db=$3 url=$4 sha=$5 token=$6 image=$7
     cd "$clone"
     git_dir=$(git rev-parse --git-dir)
-    [ "$(cat "$git_dir/agent-board-upgrade.lock/owner" 2>/dev/null)" = "$token" ] ||
+    lock="$git_dir/agent-board-upgrade.lock"
+    [ "$(cat "$lock/owner" 2>/dev/null)" = "$token" ] ||
         fail "this run no longer holds the upgrade lock in $clone: run again"
+    # Keep the lock mtime fresh during long --build or image pull steps so the 30-minute
+    # idle-lock reaper never replaces a legitimately running server upgrade.
+    (
+        while [ "$(cat "$lock/owner" 2>/dev/null)" = "$token" ]; do
+            touch "$lock" 2>/dev/null || true
+            sleep 60
+        done
+    ) &
+    lock_hb_pid=$!
+    trap 'kill "$lock_hb_pid" >/dev/null 2>&1 || true' EXIT
     data=$(dirname "$db")
     if [ ! -r "$data" ] || [ ! -w "$data" ]; then
         fail "$(id -un) cannot read and write $data, where the backup goes: run the server steps as root"

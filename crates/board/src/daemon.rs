@@ -5887,7 +5887,7 @@ impl<T: T3 + 'static> Daemon<T> {
         waited_secs: i64,
         remaining_acp_runs: &[RunId],
         now: Timestamp,
-    ) {
+    ) -> bool {
         let entry = serde_json::json!({
             "at": now.to_rfc3339(),
             "device": self.ctx.device,
@@ -5898,19 +5898,27 @@ impl<T: T3 + 'static> Daemon<T> {
             "remaining_acp_runs": remaining_acp_runs,
         });
         let path = self.ctx.home.state_dir().join("self-restart-drains.jsonl");
-        if let Ok(line) = serde_json::to_string(&entry) {
+        let write_res = (|| -> std::io::Result<()> {
+            let line = serde_json::to_string(&entry)
+                .map_err(|err| std::io::Error::other(err.to_string()))?;
             if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
+                std::fs::create_dir_all(parent)?;
             }
-            if let Ok(mut file) = std::fs::OpenOptions::new()
+            let mut file = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(&path)
-            {
-                use std::io::Write as _;
-                let _ = writeln!(file, "{line}");
-            }
+                .open(&path)?;
+            use std::io::Write as _;
+            writeln!(file, "{line}")
+        })();
+        if let Err(err) = write_res {
+            tracing::warn!(
+                "writing Trail Rule self-restart drain record to {}: {err:#}",
+                path.display()
+            );
+            return false;
         }
+        true
     }
 
     /// When a deterministic after-merge deploy or LLM review/after-merge run finishes, probes
@@ -5947,6 +5955,21 @@ impl<T: T3 + 'static> Daemon<T> {
             let drain_started = match self.self_restart_drain_started_at {
                 Some(started) => started,
                 None => {
+                    // Trail Rule ("Record before you act"): persist the drain hold before
+                    // pausing pull claims.
+                    if !self.record_self_restart_drain(
+                        "started",
+                        &running,
+                        &installed,
+                        0,
+                        &active_acp,
+                        now,
+                    ) {
+                        tracing::warn!(
+                            "skipping pre-restart ACP drain hold because Trail Rule record could not be written"
+                        );
+                        return;
+                    }
                     self.self_restart_drain_started_at = Some(now);
                     tracing::info!(
                         "installed board commit {installed} differs from running {running}; pausing new claims to drain {} active ACP run(s) (limit {SELF_RESTART_ACP_DRAIN_SECS}s)",
@@ -5963,7 +5986,7 @@ impl<T: T3 + 'static> Daemon<T> {
                 "pre-restart ACP drain timed out after {waited_secs}s with {} active ACP run(s) still running; proceeding with self-restart to {installed}",
                 active_acp.len()
             );
-            self.record_self_restart_drain(
+            let _ = self.record_self_restart_drain(
                 "timeout",
                 &running,
                 &installed,
@@ -5976,7 +5999,14 @@ impl<T: T3 + 'static> Daemon<T> {
             tracing::info!(
                 "pre-restart ACP drain completed in {waited_secs}s; proceeding with self-restart to {installed}"
             );
-            self.record_self_restart_drain("drained", &running, &installed, waited_secs, &[], now);
+            let _ = self.record_self_restart_drain(
+                "drained",
+                &running,
+                &installed,
+                waited_secs,
+                &[],
+                now,
+            );
         }
         self.self_restart_needed = false;
         self.self_restart_drain_started_at = None;
@@ -6037,7 +6067,6 @@ impl<T: T3 + 'static> Daemon<T> {
                 }
             }
         }
-        self.maybe_trigger_self_restart(now).await;
 
         let run_ids: Vec<RunId> = self.state.managed_runs.keys().cloned().collect();
         for run_id in run_ids {
@@ -6203,6 +6232,9 @@ impl<T: T3 + 'static> Daemon<T> {
                         );
                         let _ = self.db.remove_resource(&format!("run:{run_id}"));
                         self.state.managed_runs.remove(&run_id);
+                        if run.kind == RunKind::Review {
+                            self.self_restart_needed = true;
+                        }
                         let _ =
                             self.enqueue_transcript_archive(&run_id, Some(run.board.clone()), now);
                         if let Some(wt_id) = run.worktree_id.as_deref() {
@@ -16501,6 +16533,14 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
         assert!(
             triggers.lock().unwrap().is_empty(),
             "must NOT trigger self-restart while ACP run is active"
+        );
+        let started_trail =
+            std::fs::read_to_string(home.state_dir().join("self-restart-drains.jsonl"))
+                .expect("Trail Rule started record must be written before entering drain");
+        assert!(
+            started_trail.contains("\"outcome\":\"started\"")
+                && started_trail.contains("run-acp-drain-test"),
+            "{started_trail}"
         );
 
         // Once the ACP run finishes, self-restart triggers immediately and writes a Trail record.
