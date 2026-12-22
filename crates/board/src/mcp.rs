@@ -32,8 +32,8 @@ use crate::client::TaskQuery;
 use crate::config::Home;
 use crate::identity::agent_from_env;
 use crate::ops::{
-    self, Ctx, HANDOFF_FIELD_AIM_CHARS, HANDOFF_NOW_AIM_CHARS, NOTE_AIM_CHARS, Output,
-    SUMMARY_AIM_CHARS, TITLE_AIM_CHARS, limits,
+    self, BODY_AIM_CHARS, Ctx, HANDOFF_FIELD_AIM_CHARS, HANDOFF_NOW_AIM_CHARS, NOTE_AIM_CHARS,
+    Output, SUMMARY_AIM_CHARS, TITLE_AIM_CHARS, limits,
 };
 
 const INSTRUCTIONS: &str = "Shared work board for agent threads. Call board_snapshot when your \
@@ -260,7 +260,7 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "task_add",
-        description: "Add a task. Title: imperative, aim for ~60, at most 120 characters. Body stands alone. Acceptance: one observable check per line. Pass rank_top=true for user-asked work.",
+        description: "Add a task. Title: imperative, aim for ~60, at most 120 characters. Body: standalone markdown, aim for ~3000, at most 6000 characters. Acceptance: one observable check per line. Pass rank_top=true for user-asked work.",
         params: || {
             vec![
                 (
@@ -286,7 +286,13 @@ const TOOLS: &[ToolSpec] = &[
                 ),
                 (
                     "body",
-                    s("Standalone markdown.", limits().body_chars),
+                    s(
+                        &format!(
+                            "Standalone markdown, at most {} characters; aim for ~{BODY_AIM_CHARS}.",
+                            limits().body_chars
+                        ),
+                        limits().body_chars,
+                    ),
                     false,
                 ),
                 (
@@ -353,7 +359,7 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "task_update",
-        description: "Change a task: status (blocked, review, open, dropped...), title (aim for ~60, at most 120 characters), body, acceptance, priority, blockers (full list), blocked_reason, auto, not_before, owner. Done uses task_done. Before a release (status open), note the steps done and file what is not in the task: a follow-up task a check requires, found work, the user's part.",
+        description: "Change a task: status, title (aim for ~60, at most 120 characters), body (aim for ~3000, at most 6000 characters), acceptance, priority, blockers (full list), blocked_reason, auto, not_before, owner. Done uses task_done. Before a release (status open), note the steps done and file what is not in the task: a follow-up task a check requires, found work, the user's part.",
         params: || {
             vec![
                 ("id", task_arg("Task id."), true),
@@ -369,7 +375,17 @@ const TOOLS: &[ToolSpec] = &[
                     ),
                     false,
                 ),
-                ("body", s("New body.", limits().body_chars), false),
+                (
+                    "body",
+                    s(
+                        &format!(
+                            "New body, at most {} characters; aim for ~{BODY_AIM_CHARS}.",
+                            limits().body_chars
+                        ),
+                        limits().body_chars,
+                    ),
+                    false,
+                ),
                 (
                     "acceptance",
                     s("New acceptance checks.", limits().body_chars),
@@ -1604,7 +1620,7 @@ mod tests {
         let instructions = INSTRUCTIONS.chars().count();
         assert!(instructions < 1_580, "instructions: {instructions}");
         let schemas = serde_json::to_string(&tools).unwrap().chars().count();
-        assert!(schemas < 17_500, "tool list: {schemas}");
+        assert!(schemas < 17_700, "tool list: {schemas}");
         // `kind` is a parameter, which every reader shows: no text asks to repeat it.
         for tool in &tools {
             let text = tool.description.as_deref().unwrap_or_default();
@@ -1941,7 +1957,7 @@ mod tests {
         let by_name = |name: &str| tools().into_iter().find(|t| t.name == name).unwrap();
         let add = by_name("task_add");
         assert_eq!(add.input_schema["properties"]["title"]["maxLength"], 120);
-        assert_eq!(add.input_schema["properties"]["body"]["maxLength"], 4000);
+        assert_eq!(add.input_schema["properties"]["body"]["maxLength"], 6000);
         let note = by_name("task_note");
         assert_eq!(note.input_schema["properties"]["text"]["maxLength"], 1500);
         assert!(
@@ -2000,7 +2016,9 @@ mod tests {
         let l = limits();
         let cases = [
             ("task_add", "title", l.title_chars),
+            ("task_add", "body", l.body_chars),
             ("task_update", "title", l.title_chars),
+            ("task_update", "body", l.body_chars),
             ("task_note", "text", l.note_chars),
             ("ask_user", "question", l.question_chars),
             ("handoff_set", "now", l.handoff_now_max()),
@@ -2028,7 +2046,9 @@ mod tests {
         let l = limits();
         let cases = [
             ("task_add", "title", TITLE_AIM_CHARS, l.title_chars),
+            ("task_add", "body", BODY_AIM_CHARS, l.body_chars),
             ("task_update", "title", TITLE_AIM_CHARS, l.title_chars),
+            ("task_update", "body", BODY_AIM_CHARS, l.body_chars),
             ("task_note", "text", NOTE_AIM_CHARS, l.note_chars),
             (
                 "handoff_set",

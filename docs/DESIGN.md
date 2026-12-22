@@ -457,10 +457,11 @@ task, which the title comparison then filters.
 
 Every string parameter declares a `maxLength` equal to the server's default limit (title
 120, note 1,500, handoff `now` 800, handoff `next` and `blockers` 600, question 1,500, done
-summary 1,500, body 4,000 characters, and so on). The tools that take a title, note,
+summary 1,500, body 6,000 characters, and so on). The tools that take a title, body, note,
 question, handoff or done summary also state that limit (and a shorter soft "aim for" target:
-~60 title, ~800 note, ~400 handoff `now`, ~300 handoff `next`/`blockers`, ~800 done summary)
-in their description, so an agent does not guess one tool's limit from another's. A runtime can refuse an oversized argument before the call; a server configured
+~60 title, ~3,000 body, ~800 note, ~400 handoff `now`, ~300 handoff `next`/`blockers`, ~800
+done summary) in their description, so an agent does not guess one tool's limit from
+another's. A runtime can refuse an oversized argument before the call; a server configured
 with other limits still checks its own. Every input schema sets `additionalProperties: false`, and
 `board mcp` refuses a call with an argument its tool does not declare, before anything is
 sent: the error names the unknown arguments, lists the accepted ones and says to call
@@ -1690,9 +1691,10 @@ Notes and bodies: task_show <id>.
 ```
 
 Writing conventions, enforced where possible: titles are imperative, aim for about 60
-characters (at most 120), without status or ids; bodies stand alone; acceptance is one
-observable check per line; notes cite evidence, and their kind is a parameter, not a prefix
-of the text; handoff `next` is the first concrete action.
+characters (at most 120), without status or ids; bodies stand alone, aim for about 3,000
+characters (at most 6,000); acceptance is one observable check per line; notes cite evidence,
+and their kind is a parameter, not a prefix of the text; handoff `next` is the first concrete
+action.
 
 The format is a starting point: the `json` and `yaml` renderings exist so the formats can be
 benchmarked against each other on real tasks.
