@@ -2261,20 +2261,14 @@ fn revalidate_candidate_db(
             }
             Ok(true)
         }
-        RunKind::Curate => {
-            if fresh.write_max_event_seq != fresh.read_max_event_seq
-                && cx.exists(
-                    "SELECT 1 FROM events \
-                     WHERE board = ?1 AND seq > ?2 \
-                       AND type IN ('run_created', 'run_updated') \
-                       AND json_extract(payload, '$.kind') = 'curate'",
-                    params![cand.board.as_str(), fresh.read_max_event_seq],
-                )?
-            {
-                return Ok(false);
-            }
-            Ok(true)
-        }
+        RunKind::Curate => Ok(fresh.write_max_event_seq == fresh.read_max_event_seq
+            || !cx.exists(
+                "SELECT 1 FROM events \
+                 WHERE board = ?1 AND seq > ?2 \
+                   AND type IN ('run_created', 'run_updated') \
+                   AND json_extract(payload, '$.kind') = 'curate'",
+                params![cand.board.as_str(), fresh.read_max_event_seq],
+            )?),
         RunKind::Housekeeping => match &cand.housekeeping_action {
             Some(HousekeepingAction::AnswerGoneAsker {
                 ask_id,
