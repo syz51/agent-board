@@ -3458,11 +3458,25 @@ impl Hook<'_> {
     }
 
     async fn set_state_update(&mut self, update: AgentStateUpdate) -> Result<()> {
+        if !self.local.registered {
+            self.register_once().await?;
+        }
         match self.client.set_state(&self.agent, &update).await {
             Ok(_) => Ok(()),
-            Err(err) if is_not_found(&err) && self.register_once().await? => {
-                self.client.set_state(&self.agent, &update).await?;
-                Ok(())
+            Err(err) if is_not_found(&err) => {
+                self.local.registered = false;
+                if !self.register_once().await? {
+                    return Err(err);
+                }
+                match self.client.set_state(&self.agent, &update).await {
+                    Ok(_) => Ok(()),
+                    Err(err) => {
+                        if is_not_found(&err) {
+                            self.local.registered = false;
+                        }
+                        Err(err)
+                    }
+                }
             }
             Err(err) => Err(err),
         }
@@ -3571,10 +3585,25 @@ impl Hook<'_> {
     }
 
     async fn fetch(&mut self, kind: SnapshotKind) -> Result<Snapshot> {
+        if !self.local.registered {
+            self.register_once().await?;
+        }
         let snap = match self.fetch_once(kind).await {
             Ok(snap) => snap,
-            Err(err) if is_not_found(&err) && self.register_once().await? => {
-                self.fetch_once(kind).await?
+            Err(err) if is_not_found(&err) => {
+                self.local.registered = false;
+                if !self.register_once().await? {
+                    return Err(err);
+                }
+                match self.fetch_once(kind).await {
+                    Ok(snap) => snap,
+                    Err(err) => {
+                        if is_not_found(&err) {
+                            self.local.registered = false;
+                        }
+                        return Err(err);
+                    }
+                }
             }
             Err(err) => return Err(err),
         };
@@ -3589,6 +3618,9 @@ impl Hook<'_> {
         if !self.relayed {
             self.set_state(AgentState::Running, None).await?;
             return self.fetch(kind).await;
+        }
+        if !self.local.registered {
+            self.register_once().await?;
         }
         let running = AgentStateUpdate {
             state: AgentState::Running,
@@ -3614,6 +3646,7 @@ impl Hook<'_> {
             let snap = snap_ok.expect("checked above");
             return Ok(self.apply_scheduled_hold_exemption(snap));
         }
+        self.local.registered = false;
         if !self.register_once().await? {
             return Err(beat_nf.or(snap_nf).expect("checked above"));
         }
@@ -3634,8 +3667,21 @@ impl Hook<'_> {
             }
         };
         let (beat, snap) = tokio::join!(beat_retry, snap_retry);
-        beat?;
-        let snap = snap?;
+        if let Err(err) = beat {
+            if is_not_found(&err) {
+                self.local.registered = false;
+            }
+            return Err(err);
+        }
+        let snap = match snap {
+            Ok(s) => s,
+            Err(err) => {
+                if is_not_found(&err) {
+                    self.local.registered = false;
+                }
+                return Err(err);
+            }
+        };
         Ok(self.apply_scheduled_hold_exemption(snap))
     }
 
@@ -3734,9 +3780,10 @@ impl Hook<'_> {
         }
     }
 
-    /// Registers the agent once when a state post, snapshot fetch or touch call finds it
-    /// unregistered (`not_found`), using the same identity as `SessionStart`. Returns `false`
-    /// if this hook already registered, so callers retry at most once.
+    /// Registers the agent once before posting state, fetching a snapshot, or sending touches
+    /// when `!self.local.registered`, or on a `not_found` fallback if server state reset,
+    /// using the same identity as `SessionStart`. Returns `false` if this hook already
+    /// registered, so callers retry at most once.
     async fn register_once(&mut self) -> Result<bool> {
         if self.registered {
             return Ok(false);
@@ -3818,6 +3865,7 @@ impl Hook<'_> {
             })
             .await?;
         self.registered = true;
+        self.local.registered = true;
         if self.event != HookEvent::SessionEnd
             && self.subagent.is_none()
             && let Some(session) = session
@@ -4039,10 +4087,25 @@ impl Hook<'_> {
         let mut lines = Vec::new();
         let batches = std::mem::take(&mut self.touches);
         for touches in &batches {
+            if !self.local.registered {
+                self.register_once().await?;
+            }
             let mut result = match self.client.touches(touches).await {
                 Ok(result) => result,
-                Err(err) if is_not_found(&err) && self.register_once().await? => {
-                    self.client.touches(touches).await?
+                Err(err) if is_not_found(&err) => {
+                    self.local.registered = false;
+                    if !self.register_once().await? {
+                        return Err(err);
+                    }
+                    match self.client.touches(touches).await {
+                        Ok(result) => result,
+                        Err(err) => {
+                            if is_not_found(&err) {
+                                self.local.registered = false;
+                            }
+                            return Err(err);
+                        }
+                    }
                 }
                 Err(err) => return Err(err),
             };

@@ -7092,6 +7092,10 @@ async fn a_wake_up_prompt_carries_the_board_change_without_a_snapshot_call() {
     let repo = git_repo(&dir, "git@github.com:syz51/agent-board.git");
     let delta = "<board>\nalerts: factory-4 is ready\ncounts: ready 1\n</board>";
     e.stub.on(
+        "POST /v1/agents",
+        agent_fixture(&format!("claude:{SESSION}"), DEVICE, AgentState::Running),
+    );
+    e.stub.on(
         &format!(
             "POST /v1/agents/{}/state",
             enc(&format!("claude:{SESSION}"))
