@@ -623,6 +623,7 @@ fn detail(id: &str, ready: bool, blocks: &[&str]) -> TaskDetail {
         blocks: blocks.iter().map(|b| b.parse().unwrap()).collect(),
         children: vec![],
         child_tasks: vec![],
+        asks: vec![],
         history: vec![],
         handles: Default::default(),
     }
@@ -9660,6 +9661,7 @@ fn task_detail_for(task: board_proto::Task) -> TaskDetail {
         blocks: vec![],
         children: vec![],
         child_tasks: vec![],
+        asks: vec![],
         history: vec![],
         handles: Default::default(),
     }

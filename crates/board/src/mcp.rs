@@ -251,7 +251,7 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "task_show",
         description: ToolDescription::Static(
-            "Show task(s): acceptance, findings, decisions, notes, evidence, links. Takes id, ids alone, or both.",
+            "Show task(s): acceptance, findings, decisions, notes, evidence, asks, links. Takes id, ids alone, or both.",
         ),
         params: || {
             vec![

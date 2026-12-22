@@ -262,6 +262,48 @@ fn evidence_line(ev: &Evidence, handles: &BTreeMap<String, String>) -> String {
     line
 }
 
+/// One ask on a task (metadata only; question, options and answer go into [`peer_block`]).
+fn task_ask_line(ask: &Ask, handles: &BTreeMap<String, String>) -> String {
+    let mut line = format!(
+        "ask #{} {} {} by {} {}",
+        ask.id,
+        enum_str(&ask.kind),
+        enum_str(&ask.status),
+        short(handles, ask.agent.as_str()),
+        ago(ask.created_at)
+    );
+    if let Some(at) = ask.answered_at {
+        let _ = write!(line, " · answered {}", ago(at));
+        if let Some(via) = &ask.answered_via {
+            let _ = write!(line, " via {via}");
+        }
+    }
+    line
+}
+
+/// One ask's question, options and answer as a peer-text JSON line.
+fn task_ask_peer_line(task: &TaskId, ask: &Ask, handles: &BTreeMap<String, String>) -> Value {
+    let mut v = json!({
+        "task": task,
+        "field": "ask",
+        "ask": ask.id,
+        "status": ask.status,
+        "by": short(handles, ask.agent.as_str()),
+        "at": ask.created_at,
+        "question": ask.question,
+    });
+    if !ask.options.is_empty() {
+        v["options"] = json!(ask.options);
+    }
+    if let Some(answer) = &ask.answer {
+        v["answer"] = json!(answer);
+    }
+    if let Some(at) = ask.answered_at {
+        v["answered_at"] = json!(at);
+    }
+    v
+}
+
 /// Which notes a task's text shows; every finding and decision is always shown.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Notes {
@@ -322,6 +364,9 @@ fn detail_parts(detail: &TaskDetail, show: Notes) -> (String, Vec<Value>, usize)
     for ev in &detail.evidence {
         let _ = write!(out, "\n{}", evidence_line(ev, handles));
     }
+    for ask in &detail.asks {
+        let _ = write!(out, "\n{}", task_ask_line(ask, handles));
+    }
     // Every finding and decision, so the agent doing the task misses none; plain notes
     // only the latest few unless detailed.
     let plain = detail.notes.iter().filter(|n| is_plain(n.kind)).count();
@@ -346,6 +391,9 @@ fn detail_parts(detail: &TaskDetail, show: Notes) -> (String, Vec<Value>, usize)
         }
     }
     let mut peer = field_lines(detail);
+    for ask in &detail.asks {
+        peer.push(task_ask_peer_line(&task.id, ask, handles));
+    }
     for note in notes {
         peer.push(note_line(note, handles));
     }
@@ -483,6 +531,16 @@ pub fn task_changes(detail: &TaskDetail, since: Since) -> String {
         .filter(|e| e.event_type == EventType::NoteAdded)
         .filter_map(|e| e.payload["note"].as_i64())
         .collect();
+    let asked: Vec<i64> = events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.event_type,
+                EventType::AskCreated | EventType::AskAnswered | EventType::AskWithdrawn
+            )
+        })
+        .filter_map(|e| e.payload["id"].as_i64())
+        .collect();
     let mut out = format!("{line}\nsince {point}:");
     let mut changed: Vec<&str> = Vec::new();
     for event in &events {
@@ -508,6 +566,9 @@ pub fn task_changes(detail: &TaskDetail, since: Since) -> String {
     for ev in detail.evidence.iter().filter(|ev| ev.at >= from) {
         let _ = write!(out, "\n{}", evidence_line(ev, handles));
     }
+    for ask in detail.asks.iter().filter(|a| asked.contains(&a.id)) {
+        let _ = write!(out, "\n{}", task_ask_line(ask, handles));
+    }
     let mut peer: Vec<Value> = field_lines(detail)
         .into_iter()
         .filter(|l| {
@@ -520,6 +581,13 @@ pub fn task_changes(detail: &TaskDetail, since: Since) -> String {
         events
             .iter()
             .filter_map(|e| drop_reason_line(&detail.task.id, e, handles)),
+    );
+    peer.extend(
+        detail
+            .asks
+            .iter()
+            .filter(|a| asked.contains(&a.id))
+            .map(|a| task_ask_peer_line(&detail.task.id, a, handles)),
     );
     peer.extend(
         detail
@@ -2497,5 +2565,87 @@ mod tests {
         let expedited = make(true);
         assert!(task_line(&expedited.task).ends_with(" auto expedited"));
         assert!(task_detail(&expedited, false).contains(" auto expedited"));
+    }
+
+    #[test]
+    fn task_show_and_changes_render_asks_and_answers() {
+        let at = |m: u32| format!("2026-11-28T10:{m:02}:00Z");
+        let detail: TaskDetail = serde_json::from_value(json!({
+            "task": {
+                "id": "factory-12", "board": "factory", "parent": null, "title": "Ship release",
+                "body": "Body", "acceptance": "", "status": "blocked", "priority": "p2",
+                "blocked_reason": "Waiting on choice", "owner": "t3:long-owner-id", "owner_stale": false,
+                "blockers": [], "ready": false, "not_before": null, "auto": true,
+                "created_by": "t3:long-owner-id", "version": 3, "summary": null,
+                "created_at": at(0), "updated_at": at(5),
+            },
+            "notes": [],
+            "evidence": [],
+            "blocks": [],
+            "children": [],
+            "asks": [
+                {
+                    "id": 10, "board": "factory", "task": "factory-12", "agent": "t3:long-owner-id",
+                    "kind": "decision", "question": "Old question?", "options": ["A", "B"],
+                    "status": "answered", "answer": "Use A", "answered_via": "web",
+                    "created_at": at(1), "answered_at": at(2),
+                },
+                {
+                    "id": 11, "board": "factory", "task": "factory-12", "agent": "t3:long-owner-id",
+                    "kind": "action", "question": "Approve <prod>?", "options": [],
+                    "status": "answered", "answer": "Approved <now>", "answered_via": "telegram",
+                    "created_at": at(4), "answered_at": at(5),
+                },
+            ],
+            "history": [
+                {
+                    "seq": 1, "at": at(0), "board": "factory", "actor": "t3:long-owner-id",
+                    "type": "task_created", "task": "factory-12", "payload": {},
+                },
+                {
+                    "seq": 2, "at": at(2), "board": "factory", "actor": "user",
+                    "type": "ask_answered", "task": "factory-12", "payload": {"id": 10},
+                },
+                {
+                    "seq": 3, "at": at(5), "board": "factory", "actor": "user",
+                    "type": "ask_answered", "task": "factory-12", "payload": {"id": 11},
+                },
+            ],
+            "handles": { "t3:long-owner-id": "t3:abcd" },
+        }))
+        .unwrap();
+
+        let shown = task_detail(&detail, false);
+        assert!(
+            shown.contains("ask #10 decision answered by t3:abcd"),
+            "{shown}"
+        );
+        assert!(shown.contains("via web"), "{shown}");
+        assert!(
+            shown.contains("ask #11 action answered by t3:abcd"),
+            "{shown}"
+        );
+        assert!(shown.contains("via telegram"), "{shown}");
+        assert!(shown.contains(PEER_HEADER), "{shown}");
+        assert!(shown.contains("\"answer\":\"Use A\""), "{shown}");
+        assert!(
+            shown.contains("\"question\":\"Approve \\u003cprod\\u003e?\""),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("\"answer\":\"Approved \\u003cnow\\u003e\""),
+            "{shown}"
+        );
+        assert!(
+            !shown.contains("<prod>") && !shown.contains("<now>"),
+            "{shown}"
+        );
+
+        // Incremental `task_show since=2` shows ask #11 and its answer, not ask #10.
+        let delta = task_changes(&detail, Since::Seq(2));
+        assert!(delta.contains("ask #11 action answered"), "{delta}");
+        assert!(delta.contains("Approved \\u003cnow\\u003e"), "{delta}");
+        assert!(!delta.contains("ask #10"), "{delta}");
+        assert!(!delta.contains("\"Use A\""), "{delta}");
     }
 }

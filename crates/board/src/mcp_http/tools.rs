@@ -205,7 +205,7 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "task_show",
         title: "Show Task",
-        description: "Show full details of a task: metadata, body, acceptance checks, evidence, notes, verdicts, blockers, and children.",
+        description: "Show full details of a task: metadata, body, acceptance checks, evidence, asks, notes, verdicts, blockers, and children.",
         safety: ToolSafety::ReadOnly,
         params: || {
             vec![

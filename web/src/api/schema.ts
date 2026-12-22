@@ -204,6 +204,21 @@ export const evidence = object({
   at: timestamp,
 });
 
+export const ask = object({
+  id: integer,
+  board: string,
+  task: nullable(string),
+  agent: string,
+  kind: oneOf("decision", "action"),
+  question: string,
+  options: array(string),
+  status: oneOf("open", "answered", "withdrawn"),
+  answer: nullable(string),
+  answered_via: nullable(string),
+  created_at: timestamp,
+  answered_at: nullable(timestamp),
+});
+
 export const taskDetail = object({
   task,
   notes: array(note),
@@ -212,6 +227,8 @@ export const taskDetail = object({
   children: array(string),
   /** The children with their titles and statuses; empty from servers that predate it. */
   child_tasks: withDefault(array(childTask), []),
+  /** Asks attached to the task, oldest first; empty from servers that predate it. */
+  asks: withDefault(array(ask), []),
   history: array(event),
 });
 
@@ -241,21 +258,6 @@ export const handoff = object({
   blockers: string,
   version: integer,
   updated_at: timestamp,
-});
-
-export const ask = object({
-  id: integer,
-  board: string,
-  task: nullable(string),
-  agent: string,
-  kind: oneOf("decision", "action"),
-  question: string,
-  options: array(string),
-  status: oneOf("open", "answered", "withdrawn"),
-  answer: nullable(string),
-  answered_via: nullable(string),
-  created_at: timestamp,
-  answered_at: nullable(timestamp),
 });
 
 /** The last message of one of a coordinator's turns, kept for the user; `text` is untrusted. */

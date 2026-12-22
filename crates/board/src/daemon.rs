@@ -1539,6 +1539,14 @@ struct BgMergeResult {
     pending_sync: Option<PendingTerminalSync>,
 }
 
+/// One active background deterministic `after-merge-deploy` run tracked in memory until
+/// [`Daemon::renew_runs`] reaps its finished handle.
+struct BgMergeEntry {
+    task_id: TaskId,
+    cost_units: u32,
+    handle: tokio::task::JoinHandle<BgMergeResult>,
+}
+
 /// Deferred terminal `PATCH /v1/runs/{id}` stored inside `local_runs.meta_json`
 /// (`"pending_terminal_sync"`) when a server PATCH fails transiently (e.g. 502) so the next
 /// [`Daemon::reconcile_stale_local_runs`] pass finishes the server transition once the server
@@ -1630,7 +1638,7 @@ pub struct Daemon<T: T3 + 'static> {
     /// Long-running deterministic `after-merge-deploy` tasks spawned off the reconcile loop so
     /// multi-minute `deploy/upgrade.sh --yes --no-restart-local <sha>` runs never exceed
     /// `reconcile_budget` (90s) or stall heartbeats and lease renewals.
-    bg_merges: BTreeMap<RunId, (TaskId, tokio::task::JoinHandle<BgMergeResult>)>,
+    bg_merges: BTreeMap<RunId, BgMergeEntry>,
     /// Set once a deterministic after-merge deploy or LLM review/after-merge run finishes so
     /// the daemon checks whether the installed binary commit changed and triggers a detached
     /// graceful self-restart once background deploys and active ACP runs drain.
@@ -2909,9 +2917,9 @@ impl<T: T3 + 'static> Daemon<T> {
             .collect()
     }
 
-    /// Synchronizes live managed runs (workers + judges) and detected interactive turns into
-    /// `daemon.db`'s `resource_ledger` table so `free_units` stays accurate for weighted
-    /// capacity enforcement and device heartbeats.
+    /// Synchronizes live managed runs (workers, judges, `managed_runs`, and active
+    /// `bg_merges`) and detected interactive turns into `daemon.db`'s `resource_ledger` table
+    /// so `free_units` stays accurate for weighted capacity enforcement and device heartbeats.
     pub(super) fn sync_resource_ledger(&self, now: Timestamp) {
         let mut managed = Vec::new();
         for (task, worker) in &self.state.workers {
@@ -2976,6 +2984,19 @@ impl<T: T3 + 'static> Daemon<T> {
                 agent_id: run.agent_id.as_ref().map(ToString::to_string),
                 run_id: Some(run.run_id.to_string()),
                 cost_units: run.cost_units,
+                updated_at: now,
+            });
+        }
+        for (run_id, bg) in &self.bg_merges {
+            if self.state.managed_runs.contains_key(run_id) {
+                continue;
+            }
+            managed.push(ResourceEntry {
+                entry_id: format!("run:{run_id}"),
+                origin: ResourceOrigin::Managed,
+                agent_id: None,
+                run_id: Some(run_id.to_string()),
+                cost_units: bg.cost_units,
                 updated_at: now,
             });
         }
@@ -4208,8 +4229,14 @@ impl<T: T3 + 'static> Daemon<T> {
                     }
                 }
             });
-            self.bg_merges
-                .insert(run_id.clone(), (task_id.clone(), handle));
+            self.bg_merges.insert(
+                run_id.clone(),
+                BgMergeEntry {
+                    task_id: task_id.clone(),
+                    cost_units: claimed.run.cost_units,
+                    handle,
+                },
+            );
             return ClaimedExecution::default();
         }
 
@@ -6239,11 +6266,14 @@ impl<T: T3 + 'static> Daemon<T> {
         let finished_bg: Vec<RunId> = self
             .bg_merges
             .iter()
-            .filter(|(_, (_, handle))| handle.is_finished())
+            .filter(|(_, bg)| bg.handle.is_finished())
             .map(|(id, _)| id.clone())
             .collect();
         for run_id in finished_bg {
-            if let Some((task_id, handle)) = self.bg_merges.remove(&run_id) {
+            if let Some(BgMergeEntry {
+                task_id, handle, ..
+            }) = self.bg_merges.remove(&run_id)
+            {
                 let bg = handle.await.unwrap_or(BgMergeResult {
                     local_state: LocalRunState::Failed,
                     check_self_restart: false,
@@ -16635,16 +16665,35 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
         );
         let run_id_1 = daemon_1.bg_merges.keys().next().unwrap().clone();
         *expected_run_1.lock().unwrap() = Some(run_id_1.clone());
+        // reconcile_pull calls sync_resource_ledger right after spawning bg_merges;
+        // verify run:{run_id} stays in resource_ledger while the deploy is tracked.
+        let ledger_during_bg = daemon_1.db().list_resources().unwrap();
+        assert!(
+            ledger_during_bg.iter().any(|e| {
+                e.entry_id == format!("run:{run_id_1}")
+                    && e.origin == ResourceOrigin::Managed
+                    && e.run_id.as_deref() == Some(run_id_1.as_str())
+                    && e.cost_units == 1
+            }),
+            "sync_resource_ledger must preserve active bg_merges entry: {ledger_during_bg:?}"
+        );
 
         // Wait for the background deploy task to finish `upgrade.sh` + `task_done` + `update_run`.
         for _ in 0..100 {
-            if daemon_1.bg_merges.values().all(|(_, h)| h.is_finished()) {
+            if daemon_1
+                .bg_merges
+                .values()
+                .all(|bg| bg.handle.is_finished())
+            {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(
-            daemon_1.bg_merges.values().all(|(_, h)| h.is_finished()),
+            daemon_1
+                .bg_merges
+                .values()
+                .all(|bg| bg.handle.is_finished()),
             "bg deploy task did not complete in time"
         );
         // Before `renew_runs` reaps it, self-restart has not triggered yet.
@@ -16656,6 +16705,15 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
             .renew_runs(t0 + TimeDelta::seconds(5))
             .await
             .unwrap();
+        assert!(
+            daemon_1
+                .db()
+                .list_resources()
+                .unwrap()
+                .iter()
+                .all(|e| e.entry_id != format!("run:{run_id_1}")),
+            "renew_runs must remove reaped bg_merges entry from resource_ledger"
+        );
         assert_eq!(
             *events_1.lock().unwrap(),
             vec![
@@ -16714,7 +16772,11 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
         let run_id_2 = daemon_2.bg_merges.keys().next().unwrap().clone();
         *expected_run_2.lock().unwrap() = Some(run_id_2.clone());
         for _ in 0..100 {
-            if daemon_2.bg_merges.values().all(|(_, h)| h.is_finished()) {
+            if daemon_2
+                .bg_merges
+                .values()
+                .all(|bg| bg.handle.is_finished())
+            {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -19717,5 +19779,162 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
         assert_eq!(daemon.free_units_for_claim(), 2);
         assert_eq!(daemon.build_heartbeat_at(now).free_units, Some(2));
         assert!(!daemon.weighted_full(2));
+    }
+
+    #[tokio::test]
+    async fn sync_resource_ledger_preserves_bg_merges_capacity_until_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let now: Timestamp = "2026-12-22T15:00:00Z".parse().unwrap();
+        let cfg = Config {
+            server: Some("http://127.0.0.1:1".to_owned()),
+            device: Some("test-mac".parse().unwrap()),
+            weight_units: Some(8),
+            reserve_runs: Some(1),
+            ..Config::default()
+        };
+        let client = Client::new(
+            cfg.server.as_deref().unwrap(),
+            "test-token".to_owned(),
+            None,
+            None,
+        )
+        .unwrap();
+        let ctx = Ctx {
+            home,
+            config: cfg,
+            device: "test-mac".parse().unwrap(),
+            repo: crate::identity::RepoInfo::default(),
+            known: None,
+            client,
+        };
+        let mut daemon = Daemon::new(ctx, T3Cli::locate(None));
+        daemon.running = Some(device::Running::default());
+
+        // Baseline: 8 total - 0 managed - 2 reserved = 6 free.
+        daemon.sync_resource_ledger(now);
+        assert_eq!(daemon.free_units_for_claim(), 6);
+
+        // Add two in-flight background merges (cost_units = 1 and cost_units = 3).
+        let run_1: RunId = "run-bg-deploy-1".parse().unwrap();
+        let task_1: TaskId = "agent-board-101".parse().unwrap();
+        let (tx_1, rx_1) = tokio::sync::oneshot::channel::<()>();
+        let handle_1 = tokio::spawn(async move {
+            let _ = rx_1.await;
+            BgMergeResult {
+                local_state: LocalRunState::Finished,
+                check_self_restart: false,
+                pending_sync: None,
+            }
+        });
+        daemon.bg_merges.insert(
+            run_1.clone(),
+            BgMergeEntry {
+                task_id: task_1,
+                cost_units: 1,
+                handle: handle_1,
+            },
+        );
+
+        let run_2: RunId = "run-bg-deploy-2".parse().unwrap();
+        let task_2: TaskId = "agent-board-102".parse().unwrap();
+        let (tx_2, rx_2) = tokio::sync::oneshot::channel::<()>();
+        let handle_2 = tokio::spawn(async move {
+            let _ = rx_2.await;
+            BgMergeResult {
+                local_state: LocalRunState::Finished,
+                check_self_restart: false,
+                pending_sync: None,
+            }
+        });
+        daemon.bg_merges.insert(
+            run_2.clone(),
+            BgMergeEntry {
+                task_id: task_2,
+                cost_units: 3,
+                handle: handle_2,
+            },
+        );
+
+        // sync_resource_ledger must emit ResourceOrigin::Managed entries for both bg_merges
+        // with their recorded cost_units and preserve them across repeated syncs.
+        for tick in 0..2 {
+            daemon.sync_resource_ledger(now + TimeDelta::seconds(tick));
+            let entries = daemon.db().list_resources().unwrap();
+            assert_eq!(
+                entries.len(),
+                2,
+                "expected 2 bg_merges entries: {entries:?}"
+            );
+            assert!(
+                entries.iter().any(|e| {
+                    e.entry_id == format!("run:{run_1}")
+                        && e.origin == ResourceOrigin::Managed
+                        && e.agent_id.is_none()
+                        && e.run_id.as_deref() == Some(run_1.as_str())
+                        && e.cost_units == 1
+                }),
+                "missing or mismatched run_1 entry: {entries:?}"
+            );
+            assert!(
+                entries.iter().any(|e| {
+                    e.entry_id == format!("run:{run_2}")
+                        && e.origin == ResourceOrigin::Managed
+                        && e.agent_id.is_none()
+                        && e.run_id.as_deref() == Some(run_2.as_str())
+                        && e.cost_units == 3
+                }),
+                "missing or mismatched run_2 entry: {entries:?}"
+            );
+            // 8 total - (1 + 3) managed - 2 reserved = 2 free.
+            assert_eq!(daemon.free_units_for_claim(), 2);
+            assert_eq!(daemon.build_heartbeat_at(now).free_units, Some(2));
+        }
+
+        // Complete run_1 while run_2 stays in flight; renew_runs frees only run_1.
+        let _ = tx_1.send(());
+        for _ in 0..100 {
+            if daemon
+                .bg_merges
+                .get(&run_1)
+                .is_some_and(|bg| bg.handle.is_finished())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        daemon
+            .renew_runs(now + TimeDelta::seconds(5))
+            .await
+            .unwrap();
+        assert!(!daemon.bg_merges.contains_key(&run_1));
+        assert!(daemon.bg_merges.contains_key(&run_2));
+        let entries_after_1 = daemon.db().list_resources().unwrap();
+        assert_eq!(entries_after_1.len(), 1);
+        assert_eq!(entries_after_1[0].entry_id, format!("run:{run_2}"));
+        assert_eq!(entries_after_1[0].cost_units, 3);
+        // 8 total - 3 managed - 2 reserved = 3 free.
+        assert_eq!(daemon.free_units_for_claim(), 3);
+
+        // Complete run_2; renew_runs frees all capacity back to 6 free.
+        let _ = tx_2.send(());
+        for _ in 0..100 {
+            if daemon
+                .bg_merges
+                .get(&run_2)
+                .is_some_and(|bg| bg.handle.is_finished())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        daemon
+            .renew_runs(now + TimeDelta::seconds(10))
+            .await
+            .unwrap();
+        assert!(daemon.bg_merges.is_empty());
+        assert!(daemon.db().list_resources().unwrap().is_empty());
+        assert_eq!(daemon.free_units_for_claim(), 6);
+        assert_eq!(daemon.build_heartbeat_at(now).free_units, Some(6));
     }
 }
