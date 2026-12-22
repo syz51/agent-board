@@ -866,10 +866,20 @@ approval for another board is not one. An agent that has no such approval asks (
   unaccepted proposals, tasks with open asks, and non-blocked tasks whose non-stale owner
   is actively working.
 - `POST /v1/tasks/{id}/done` `[DoneTask]` → `[Task]`. Owner, or an agent standing in for
-  the owner (see "Standing in for an owner" below), only (403 `forbidden` otherwise, also
-  for a task nobody owns; for the board's coordinator, once the owner's session has ended,
-  `next` names the handover to itself first), from
-  `doing`, `review` or `blocked`, else 400 `invalid_transition`. The owner closes its
+  the owner (see "Standing in for an owner" below), only (403 `forbidden` otherwise; for
+  the board's coordinator, once the owner's session has ended, `next` names the handover to
+  itself first), from `doing`, `review` or `blocked`, else 400 `invalid_transition`. When
+  nobody owns the task, the caller may close it in one step whenever `POST
+  /v1/tasks/{id}/claim` would succeed for that caller (an `open`, `review` or `blocked`
+  task that is not an unaccepted proposal, whose blockers do not hold it, whose
+  `not_before` has passed, and — for a parked `review` or `blocked` task — with no
+  `blocked_reason` and no open ask; a `blocked` task also keeps its own no-undone-blocker
+  guard): the server claims the task for
+  the caller and closes it in the same transaction, recording `task_claimed`
+  (`previous_owner: null`) and `task_done` as two events, without applying the caller's
+  `doing` limit since the task leaves `doing` at once (400 `invalid_transition` when a
+  claim guard or closed status refuses it; servers before this change answered 403
+  `forbidden` for any unowned task). The owner closes its
   `blocked` task directly, also while it has another task in `doing`, since a wait often
   ends off the board; this clears
   `blocked_reason`. A `blocked` task with an open ask or a blocker that is not done is
@@ -898,7 +908,8 @@ approval for another board is not one. An agent that has no such approval asks (
   `review` task qualifies after managed work as above.
   A stale owner's task in another status than `review` is refused with 400
   `invalid_transition`, since `/take` starts such work and keeps the limit. `take`
-  changes nothing for the task's owner or an agent standing in for it. Servers that
+  changes nothing for the task's owner, an agent standing in for it, or an unowned task
+  (which claims and closes as above). Servers that
   predate it ignore it. (Servers before the left-owner drop closed a left owner's task
   only in `review`, and judged it left after twice `doing_idle_secs`.)
 - `POST /v1/tasks/{id}/notes` `[AddNote]` → `[Note]`. Kind `feedback` is still accepted;
@@ -1003,8 +1014,8 @@ pending proposal is never `ready` and cannot be claimed. No other path takes an
 unaccepted proposal (not `auto`, with the prefix, whatever its status) into `doing`:
 `PATCH` to `doing`, from `blocked` say, is refused with 400 `invalid_transition` unless
 the same request sets `auto`. `review` and `done` follow `doing` (an unowned `blocked`
-task cannot move to `review`, and only the owner marks a task done), so a proposal is
-not finished without a verdict. The snapshot lists pending proposals under `proposals`,
+task cannot move to `review`, and `done` refuses unaccepted proposals even when unowned),
+so a proposal is not finished without a verdict. The snapshot lists pending proposals under `proposals`,
 apart from ready work, with who filed each (an agent does not review its own); one held by
 a `not_before` still ahead is listed under `waiting` instead. A proposal becomes work when
 another agent records a `verdict:` note and an accept sets `auto` (`DESIGN.md`,
