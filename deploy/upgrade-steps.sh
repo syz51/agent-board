@@ -21,6 +21,25 @@ installed_bin() {
     [ -x "$1" ] || return 0
     "$1" --version 2>/dev/null | sed -n 's/^board [^ ]* (\([0-9a-f]\{7,40\}\)).*$/\1/p' | head -n 1
 }
+# Where `cargo install` puts board, unless cargo's own install.root setting moves it.
+cargo_bin() {
+    printf '%s/bin/board\n' "${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}"
+}
+# The installed commit for a cargo-managed device: on macOS, prefer the binary's own
+# `--version` commit (since macOS stages `cargo install --root` in a temp dir so live
+# `$bin` is never replaced with an ad-hoc-signed binary), falling back to `cargo install --list`.
+installed_device() {
+    if [ "$(uname -s)" = Darwin ]; then
+        command -v cargo >/dev/null ||
+            fail "cargo is not on PATH or in ~/.cargo/bin: install Rust with rustup first"
+        rev=$(installed_bin "$(cargo_bin)")
+        if [ -n "$rev" ]; then
+            printf '%s\n' "$rev"
+            return 0
+        fi
+    fi
+    installed
+}
 # The 12-char commit the running `board watch` daemon reports on its hook relay socket,
 # or nothing when the daemon is not running or does not answer.
 watch_running_commit() {
@@ -37,21 +56,38 @@ health() {
 compose() {
     docker compose -f deploy/compose.yaml "$@"
 }
-# Signs board in cargo's bin folder with this Mac's own code-signing identity, made on first
-# use, so macOS privacy grants survive upgrades. `cargo install` leaves an ad-hoc signature
-# that macOS knows only by its hash, so every build lost the grant (such as Documents access,
-# which board watch needs for repositories there) and git waited on a new prompt. The key
-# is in its own keychain, unlocked with a random password in a 0600 file beside it, and
-# locked again however signing ends: a subshell, so its trap does that. Each failure says
-# what failed. A new keychain and its password are made under the `making` names and moved
-# into place only when complete, so a run cut short leaves no keychain that cannot sign.
+# Signs a staged board binary on a fresh temp inode with this Mac's own code-signing
+# identity, made on first use, so macOS privacy grants survive upgrades and live `$bin`
+# is never modified in place (modifying a signed Mach-O in place on Apple Silicon
+# invalidates the kernel AMFI/CS vnode cache, and signing after installing leaves an
+# ad-hoc race window). The key is in its own keychain, unlocked with a random password in
+# a 0600 file beside it, and locked again however signing ends: a subshell, so its trap
+# does that. Each failure says what failed. A new keychain and its password are made under
+# the `making` names and moved into place only when complete, so a run cut short leaves no
+# keychain that cannot sign.
 dir="$HOME/Library/Application Support/agent-board/signing"
 keychain="$dir/signing.keychain-db"
 making="$dir/making.keychain-db"
 name="agent-board code signing"
-sign_board() (
-    # Where `cargo install` puts board, unless cargo's own install.root setting moves it.
-    bin="${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin/board"
+# True when $1 is already validly signed with this Mac's lasting leaf identity
+# (not an ad-hoc signature). Avoids unnecessary re-signing on no-op reruns, which
+# would change Signed Time and cdhash.
+board_has_leaf_signature() {
+    [ -x "$1" ] || return 1
+    req=$(codesign -d -r- "$1" 2>&1) || return 1
+    case "$req" in
+    *'identifier "dev.agent-board.board"'*'certificate leaf'*)
+        codesign --verify --strict "$1" >/dev/null 2>&1
+        ;;
+    *) return 1 ;;
+    esac
+}
+sign_binary() (
+    target=$1
+    [ -f "$target" ] || {
+        echo "upgrade: staged binary $target is missing"
+        return 1
+    }
     (umask 077 && mkdir -p "$dir") || return 1
     trap '[ ! -f "$keychain" ] || security lock-keychain "$keychain" ||
         echo "upgrade: could not lock $keychain again"' EXIT
@@ -100,15 +136,82 @@ sign_board() (
     signed=no
     if ! id=$(signing_id); then
         echo "upgrade: $keychain holds the certificate \"$name\" but no identity codesign can use"
-    elif ! codesign --force --keychain "$keychain" -s "$id" --identifier dev.agent-board.board "$bin"; then
-        echo "upgrade: codesign could not sign $bin"
-    elif ! codesign -d -r- "$bin" 2>&1 | grep -q 'certificate leaf'; then
-        echo "upgrade: codesign ran, but the signature of $bin names no certificate"
+    elif ! codesign --force --keychain "$keychain" -s "$id" --identifier dev.agent-board.board "$target"; then
+        echo "upgrade: codesign could not sign $target"
+    elif ! codesign -d -r- "$target" 2>&1 | grep -q 'certificate leaf'; then
+        echo "upgrade: codesign ran, but the signature of $target names no certificate"
+    elif ! codesign --verify --strict "$target" >/dev/null 2>&1; then
+        echo "upgrade: codesign ran, but verifying $target failed"
     else
         signed=yes
     fi
     [ "$signed" = yes ]
 )
+# Stages $1 onto a fresh sibling temp inode beside $2, signs and verifies it on macOS
+# before anything can execute it, and atomically replaces $2 via `mv -f`. When $4 is
+# `no` (re-signing an already-installed binary), a signing failure leaves $2 untouched.
+stage_and_install_darwin() (
+    src=$1 dst=$2 expected_short=$3 must_replace=$4
+    dst_dir=$(dirname "$dst")
+    dst_base=$(basename "$dst")
+    mkdir -p "$dst_dir" || fail "could not create $dst_dir"
+    tmp_dst=""
+    trap '[ -z "$tmp_dst" ] || rm -f "$tmp_dst"' EXIT
+    trap 'exit 1' HUP INT TERM
+    tmp_dst=$(mktemp "$dst_dir/.${dst_base}.new.XXXXXX") ||
+        fail "could not create temp file in $dst_dir for $dst"
+    if ! cp "$src" "$tmp_dst" || ! chmod 0755 "$tmp_dst"; then
+        fail "could not stage $dst in $dst_dir"
+    fi
+    if ! sign_binary "$tmp_dst" >&2; then
+        echo "upgrade: could not sign board with a lasting identity (see above), so macOS may ask again for folder access" >&2
+        if [ "$must_replace" != yes ]; then
+            return 0
+        fi
+    fi
+    got=$(installed_bin "$tmp_dst")
+    if [ "$got" != "$expected_short" ]; then
+        fail "staged binary reported '${got:-nothing}', not '$expected_short'"
+    fi
+    mv -f "$tmp_dst" "$dst" || fail "could not replace $dst"
+    tmp_dst=""
+)
+# Reloads the LaunchAgent on macOS so launchd drops any BTM-managed LWCR pinning the
+# previous binary's cdhash (plain `launchctl kickstart -k` reuses the stale LWCR and
+# causes AMFI to SIGKILL the newly signed board with CODESIGNING code=4,
+# "Launch Constraint Violation"). Falls back to `kickstart -k` if no plist is found.
+restart_watch_darwin() {
+    uid=$(id -u)
+    domain="gui/$uid"
+    service="$domain/dev.agent-board.watch"
+    plist="$HOME/Library/LaunchAgents/dev.agent-board.watch.plist"
+    if [ ! -f "$plist" ]; then
+        printed_plist=$(launchctl print "$service" 2>/dev/null |
+            sed -n 's/^[[:space:]]*path = \(.*\.plist\)$/\1/p' | head -n 1 || true)
+        [ -z "$printed_plist" ] || plist="$printed_plist"
+    fi
+    if [ -f "$plist" ]; then
+        launchctl bootout "$service" >/dev/null 2>&1 || true
+        w=0
+        while [ $w -lt 25 ]; do
+            if ! launchctl print "$service" >/dev/null 2>&1; then
+                break
+            fi
+            sleep 0.2
+            w=$((w + 1))
+        done
+        b=0
+        while [ $b -lt 5 ]; do
+            if launchctl bootstrap "$domain" "$plist"; then
+                return 0
+            fi
+            b=$((b + 1))
+            [ $b -lt 5 ] && sleep 0.5
+        done
+        return 1
+    fi
+    launchctl kickstart -k "$service"
+}
 # Prints the hash of the unlocked keychain's identity; fails without one.
 signing_id() {
     # Listed as untrusted, which codesign accepts: macOS needs only the same key each time.
@@ -337,7 +440,7 @@ server-extract-bin)
     cat "$tmp"
     ;;
 device-status)
-    rev=$(installed)
+    rev=$(installed_device)
     running=$(watch_running_commit)
     echo "${rev:-unknown} ${running:-none}"
     ;;
@@ -361,14 +464,18 @@ device-install-bin)
     [ -s "$staged" ] || fail "staged board binary $staged is missing or empty"
     dir=$(dirname "$bin")
     base=$(basename "$bin")
-    # Stage into the target directory and verify --version there before moving into place,
-    # so hosts with a `noexec` /tmp mount still verify and replace atomically.
+    # Stage into the target directory, sign on macOS, and verify --version there before
+    # moving into place, so hosts with a `noexec` /tmp mount still verify and replace
+    # atomically on a fresh signed inode.
     if [ -d "$dir" ] && [ -w "$dir" ]; then
         tmp_dst=$(mktemp "$dir/.${base}.new.XXXXXX") ||
             fail "could not create temp file in $dir for $bin"
         if ! cp "$staged" "$tmp_dst" || ! chmod 0755 "$tmp_dst"; then
             rm -f "$tmp_dst"
             fail "could not stage $bin in $dir"
+        fi
+        if [ "$(uname -s)" = Darwin ] && ! sign_binary "$tmp_dst" >&2; then
+            echo "upgrade: could not sign board with a lasting identity (see above), so macOS may ask again for folder access" >&2
         fi
         got=$(installed_bin "$tmp_dst")
         if [ "$got" != "$short" ]; then
@@ -397,7 +504,7 @@ device-install-bin)
     fi
     if [ "$watch" = yes ] && [ "$(watch_running_commit)" != "$short" ]; then
         case "$(uname -s)" in
-        Darwin) launchctl kickstart -k "gui/$(id -u)/dev.agent-board.watch" ;;
+        Darwin) restart_watch_darwin ;;
         *) systemctl --user restart agent-board-watch.service ;;
         esac || fail "board $short is installed at $bin but board watch did not restart: set watch=no for a host that runs no board watch"
     fi
@@ -409,7 +516,7 @@ device-restart-watch)
     bin=$1 short=$2
     if [ "$(watch_running_commit)" != "$short" ]; then
         case "$(uname -s)" in
-        Darwin) launchctl kickstart -k "gui/$(id -u)/dev.agent-board.watch" ;;
+        Darwin) restart_watch_darwin ;;
         *) systemctl --user restart agent-board-watch.service ;;
         esac || fail "board $short is at $bin but board watch did not restart: set watch=no for a host that runs no board watch"
     fi
@@ -420,27 +527,48 @@ device-restart-watch)
 device-upgrade)
     url=$1 sha=$2 watch=$3
     short=$(printf '%.12s' "$sha")
-    if [ "$(installed)" != "$sha" ]; then
-        BOARD_COMMIT=$short cargo install --quiet --git "$url" --rev "$sha" --locked --force board ||
-            fail "cargo install of $sha failed: read the output above; the previous board stays installed"
-    fi
-    # Signed again even when the install was already there: a run that failed here earlier
-    # may have left the ad-hoc signature. A failure costs only a new privacy prompt. Its
-    # output goes to stderr: upgrade.sh reads this step's stdout as the revision.
-    if [ "$(uname -s)" = Darwin ] && ! sign_board >&2; then
-        echo "upgrade: could not sign board with a lasting identity (see above), so macOS may ask again for folder access" >&2
+    if [ "$(uname -s)" = Darwin ]; then
+        bin=$(cargo_bin)
+        cur_bin=$(installed_bin "$bin")
+        if [ "$cur_bin" != "$short" ]; then
+            stage_root=$(mktemp -d "${TMPDIR:-/tmp}/agent-board-cargo-stage.XXXXXX") ||
+                fail "mktemp failed while staging cargo install of $sha"
+            trap 'rm -rf "$stage_root"' EXIT
+            BOARD_COMMIT=$short cargo install --quiet --root "$stage_root" --git "$url" --rev "$sha" --locked board ||
+                fail "cargo install of $sha failed: read the output above; the previous board stays installed"
+            [ -f "$stage_root/bin/board" ] ||
+                fail "cargo install of $sha produced no bin/board in $stage_root"
+            stage_and_install_darwin "$stage_root/bin/board" "$bin" "$short" yes
+            rm -rf "$stage_root"
+            trap - EXIT
+        elif ! board_has_leaf_signature "$bin"; then
+            # Installed already at $short (e.g. manual `cargo install` or earlier signing
+            # failure): stage onto a fresh temp inode, sign, and atomically replace $bin.
+            stage_and_install_darwin "$bin" "$bin" "$short" no
+        fi
+    else
+        if [ "$(installed)" != "$sha" ]; then
+            BOARD_COMMIT=$short cargo install --quiet --git "$url" --rev "$sha" --locked --force board ||
+                fail "cargo install of $sha failed: read the output above; the previous board stays installed"
+        fi
     fi
     # Restart when watch=yes unless board watch is already running $short (avoiding no-op restarts).
     # watch=no in upgrade.conf (or --no-restart-local on local): skip the restart.
     if [ "$watch" = yes ] && [ "$(watch_running_commit)" != "$short" ]; then
         case "$(uname -s)" in
-        Darwin) launchctl kickstart -k "gui/$(id -u)/dev.agent-board.watch" ;;
+        Darwin) restart_watch_darwin ;;
         *) systemctl --user restart agent-board-watch.service ;;
         esac || fail "board $sha is installed but board watch did not restart: run 'board install launchd' (or systemd) and load it, then run again, or set watch=no for a device that runs no board watch"
     fi
-    rev=$(installed)
-    [ "$rev" = "$sha" ] || fail "cargo install --list shows ${rev:-no board from git}, not $sha"
-    echo "$rev"
+    if [ "$(uname -s)" = Darwin ]; then
+        got=$(installed_bin "$(cargo_bin)")
+        [ "$got" = "$short" ] || fail "$(cargo_bin) reports ${got:-nothing}, not $short"
+        echo "$sha"
+    else
+        rev=$(installed)
+        [ "$rev" = "$sha" ] || fail "cargo install --list shows ${rev:-no board from git}, not $sha"
+        echo "$rev"
+    fi
     ;;
 *) fail "unknown step $action" ;;
 esac
