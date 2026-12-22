@@ -1085,3 +1085,133 @@ async fn lease_created_at_and_touch_overlaps_identify_the_earlier_lease() {
     );
     assert_eq!(b_overlaps[1]["your_lease_earlier"], true);
 }
+
+#[tokio::test]
+async fn list_leases_filters_by_board_repo_mine_agent_task_and_skips_expired() {
+    const OTHER_REPO: &str = "github.com/acme/ops";
+    let t = T::new();
+    t.board("app", &[REPO]).await;
+    t.board("ops", &[OTHER_REPO]).await;
+    t.board("loose", &[]).await;
+    t.register(A, Some(REPO), None).await;
+    t.register(B, Some(OTHER_REPO), None).await;
+    let a_handle = t.ok("GET", &format!("/v1/agents/{A}"), None, None).await["handle"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let app_task = t.task(A, "app", "App task").await;
+    let loose_task = t.task(B, "loose", "Loose board task").await;
+
+    // 1) Sentinel lease in app's repo with no task.
+    let sentinel = lease(&t, A, &["main-merge"]).await["leases"][0]["id"]
+        .as_i64()
+        .unwrap();
+    t.advance(TimeDelta::seconds(5));
+    // 2) Task lease in app's repo.
+    let app_lease = lease_for(&t, A, &app_task, &["src/lib.rs"]).await["leases"][0]["id"]
+        .as_i64()
+        .unwrap();
+    t.advance(TimeDelta::seconds(5));
+    // 3) Lease in OTHER_REPO for a task on the repo-less `loose` board.
+    let loose_lease = t
+        .ok(
+            "POST",
+            "/v1/leases",
+            Some(B),
+            Some(json!({
+                "agent": B,
+                "repo": OTHER_REPO,
+                "globs": ["deploy/**"],
+                "task": loose_task,
+            })),
+        )
+        .await["leases"][0]["id"]
+        .as_i64()
+        .unwrap();
+    t.advance(TimeDelta::seconds(5));
+    // 4) Short-lived lease that expires before our queries.
+    t.ok(
+        "POST",
+        "/v1/leases",
+        Some(B),
+        Some(json!({
+            "agent": B,
+            "repo": REPO,
+            "globs": ["docs/**"],
+            "ttl_secs": 10,
+        })),
+    )
+    .await;
+    t.advance(TimeDelta::seconds(11));
+
+    let ids = |v: &Value| -> Vec<i64> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["id"].as_i64().unwrap())
+            .collect()
+    };
+
+    // Unfiltered: all active leases in seniority order (created_at, id); expired excluded.
+    let all = t.ok("GET", "/v1/leases", None, None).await;
+    assert_eq!(ids(&all), [sentinel, app_lease, loose_lease]);
+
+    // By board: includes both repo-matched sentinel lease and task-matched lease.
+    let app = t.ok("GET", "/v1/leases?board=app", None, None).await;
+    assert_eq!(ids(&app), [sentinel, app_lease]);
+
+    // Board with no repos still matches leases naming tasks on that board.
+    let loose = t.ok("GET", "/v1/leases?board=loose", None, None).await;
+    assert_eq!(ids(&loose), [loose_lease]);
+
+    // Board matching OTHER_REPO includes leases in that repo even when their task is on another board.
+    let ops = t.ok("GET", "/v1/leases?board=ops", None, None).await;
+    assert_eq!(ids(&ops), [loose_lease]);
+
+    // Unknown board returns 404.
+    let (status, code, _) = t.fail("GET", "/v1/leases?board=missing", None, None).await;
+    assert_eq!((status, code.as_str()), (404, "not_found"));
+
+    // mine=true returns only the caller's leases; requires X-Board-Agent; rejects conflicting agent.
+    let mine_a = t.ok("GET", "/v1/leases?mine=true", Some(A), None).await;
+    assert_eq!(ids(&mine_a), [sentinel, app_lease]);
+    let (status, _, _) = t.fail("GET", "/v1/leases?mine=true", None, None).await;
+    assert_eq!(status, 400);
+    let (status, code, _) = t
+        .fail(
+            "GET",
+            &format!("/v1/leases?mine=true&agent={B}"),
+            Some(A),
+            None,
+        )
+        .await;
+    assert_eq!((status, code.as_str()), (400, "invalid"));
+
+    // By agent handle, task, and normalized repo URL.
+    let by_handle = t
+        .ok("GET", &format!("/v1/leases?agent={a_handle}"), None, None)
+        .await;
+    assert_eq!(ids(&by_handle), [sentinel, app_lease]);
+    let by_task = t
+        .ok("GET", &format!("/v1/leases?task={app_task}"), None, None)
+        .await;
+    assert_eq!(ids(&by_task), [app_lease]);
+    let by_repo = t
+        .ok(
+            "GET",
+            "/v1/leases?repo=https%3A%2F%2Fgithub.com%2Facme%2Fops.git",
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(ids(&by_repo), [loose_lease]);
+
+    // Deleting a lease removes it immediately from GET /v1/leases.
+    let (s, _) = t
+        .call("DELETE", &format!("/v1/leases/{sentinel}"), Some(A), None)
+        .await;
+    assert_eq!(s.as_u16(), 204);
+    let after = t.ok("GET", "/v1/leases?board=app", None, None).await;
+    assert_eq!(ids(&after), [app_lease]);
+}

@@ -1375,6 +1375,19 @@ pub fn lease_result(result: &LeaseResult, holders: &LeaseHolders) -> String {
     lines.join("\n")
 }
 
+/// Active leases listed by `board leases` / `lease_list`, each with its holder, task
+/// (and task status when known), glob and expiry.
+pub fn lease_list(leases: &[Lease], holders: &LeaseHolders) -> String {
+    if leases.is_empty() {
+        return "no leases".into();
+    }
+    leases
+        .iter()
+        .map(|lease| overlap_line(lease, holders))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Most target task ids shown inline per signature in `board errors` text output.
 const RENDER_ERROR_TASKS_MAX: usize = 5;
 
@@ -2149,6 +2162,54 @@ mod tests {
                 "-> earlier lease holds (t3:peer on acme-2): stop or narrow your globs (unless the overlap is only append-only/generated paths or their diff touches only disjoint hunks)"
             ),
             "{legacy_text}"
+        );
+    }
+
+    #[test]
+    fn lease_list_renders_empty_and_active_leases() {
+        assert_eq!(lease_list(&[], &LeaseHolders::default()), "no leases");
+        let now = Utc::now();
+        let leases = vec![
+            Lease {
+                id: 10,
+                agent: "t3:alpha".parse().unwrap(),
+                task: Some("acme-1".parse().unwrap()),
+                repo: "github.com/acme/web".into(),
+                glob: "src/**".into(),
+                expires_at: now + TimeDelta::minutes(20),
+                created_at: Some(now),
+            },
+            Lease {
+                id: 11,
+                agent: "t3:beta".parse().unwrap(),
+                task: None,
+                repo: "github.com/acme/web".into(),
+                glob: "main-merge".into(),
+                expires_at: now + TimeDelta::minutes(10),
+                created_at: Some(now),
+            },
+        ];
+        let mut holders = LeaseHolders::default();
+        holders
+            .statuses
+            .insert("acme-1".parse().unwrap(), TaskStatus::Doing);
+        holders.handles.insert("t3:alpha".into(), "t3:aa11".into());
+        let out = lease_list(&leases, &holders);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 2, "{out}");
+        assert!(
+            lines[0].starts_with(
+                "lease #10 github.com/acme/web \"src/**\" for acme-1 (doing) by t3:aa11 expires in "
+            ),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[1].starts_with(
+                "lease #11 github.com/acme/web \"main-merge\" for no task by t3:beta expires in "
+            ),
+            "{}",
+            lines[1]
         );
     }
 
