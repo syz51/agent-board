@@ -251,15 +251,15 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "task_show",
         description: ToolDescription::Static(
-            "Show task: acceptance, findings, decisions, notes, evidence, links.",
+            "Show task(s): acceptance, findings, decisions, notes, evidence, links. Takes id, ids alone, or both.",
         ),
         params: || {
             vec![
-                ("id", task_arg("Task id."), true),
+                ("id", task_arg("Task id (optional with ids)."), false),
                 (
                     "ids",
                     strings(
-                        "More ids (<=20 total, compact; not with detailed or since).",
+                        "Task ids, alone or with id (<=20, compact; not with detailed or since).",
                         TASK_ID_MAX,
                     ),
                     false,
@@ -793,7 +793,7 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "feedback_resolve",
         description: ToolDescription::Static(
-            "Resolve a feedback item you own or nobody owns: routed to the task doing the work, duplicate of an earlier item that still takes reports (never a closed one), forwarded elsewhere, declined, or fixed by you directly, with a reason for the last three. It moves to done.",
+            "Resolve a feedback item (yours or unowned): routed to a task, duplicate of a live item, forwarded, declined, or fixed by you (reason for last three). Moves to done; its resolver, a coordinator/judge, or the user can re-resolve a done routed/duplicate/declined item in one call.",
         ),
         params: || {
             vec![
@@ -1119,12 +1119,11 @@ impl BoardMcp {
             }
             "task_show" => {
                 let a: ShowArgs = parse(name, args)?;
-                let ids: Vec<TaskId> = std::iter::once(a.id).chain(a.ids).collect();
-                let since = a
-                    .since
+                let (ids, detailed, since) = a.resolve_ids()?;
+                let since = since
                     .map(|s| ops::show_since(&s, chrono::Utc::now()))
                     .transpose()?;
-                ops::tasks_show(&ctx, &ids, a.detailed, since).await?
+                ops::tasks_show(&ctx, &ids, detailed, since).await?
             }
             "task_add" => {
                 let a: AddArgs = parse(name, args)?;
@@ -1404,12 +1403,24 @@ struct ListArgs {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ShowArgs {
-    id: TaskId,
+    id: Option<TaskId>,
     #[serde(default)]
     ids: Vec<TaskId>,
     #[serde(default)]
     detailed: bool,
     since: Option<String>,
+}
+
+impl ShowArgs {
+    fn resolve_ids(self) -> Result<(Vec<TaskId>, bool, Option<String>)> {
+        let ids: Vec<TaskId> = self.id.into_iter().chain(self.ids).collect();
+        if ids.is_empty() {
+            anyhow::bail!(
+                "task_show needs at least one task: pass id, a non-empty ids list, or both."
+            );
+        }
+        Ok((ids, self.detailed, self.since))
+    }
 }
 
 #[derive(Deserialize)]
@@ -1703,6 +1714,16 @@ mod tests {
                 .unwrap()
                 .contains("only when every acceptance check passes.")
         );
+        let resolve = tools.iter().find(|t| t.name == "feedback_resolve").unwrap();
+        assert!(
+            resolve
+                .description
+                .as_deref()
+                .unwrap()
+                .contains("re-resolve a done"),
+            "{:?}",
+            resolve.description
+        );
     }
 
     /// What every session is given at its start stays small, and each rule is said once:
@@ -1790,19 +1811,37 @@ mod tests {
             "task_done",
             "task_note",
         ];
-        let mut required = by_id.map(|name| (name, "id")).to_vec();
-        required.extend([
+        for name in by_id {
+            let properties = &tool(name).input_schema["properties"];
+            assert!(
+                properties["id"].is_object() && properties["task"].is_null(),
+                "{name} takes the task as id"
+            );
+        }
+        let required = [
+            ("task_claim", "id"),
+            ("task_update", "id"),
+            ("task_done", "id"),
+            ("task_note", "id"),
             ("lease_paths", "globs"),
             ("handoff_set", "now"),
             ("handoff_set", "next"),
             ("feedback_resolve", "id"),
             ("feedback_resolve", "kind"),
             ("ask_withdraw", "id"),
-        ]);
+        ];
         for (name, arg) in required {
             let required = tool(name).input_schema["required"].as_array().unwrap();
             assert!(required.iter().any(|r| r == arg), "{name} requires {arg}");
         }
+        assert!(
+            !tool("task_show").input_schema["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r == "id"),
+            "task_show id is optional when ids is given"
+        );
         for name in ["lease_paths", "ask_user"] {
             let properties = &tool(name).input_schema["properties"];
             assert!(
@@ -2241,6 +2280,42 @@ mod tests {
         assert!(
             since_desc.contains("one id only") && since_desc.contains("not with ids or detailed"),
             "since description must state one-id limit and ids/detailed exclusion: {since_desc}"
+        );
+    }
+
+    /// `task_show` accepts `ids` alone (without `id`) as well as `id` + `ids`, and its
+    /// schema marks `id` optional while saying so in the tool, `id`, and `ids` descriptions.
+    #[test]
+    fn task_show_schema_marks_id_optional_and_documents_ids_alone() {
+        let tools = tools();
+        let show = tools.iter().find(|t| t.name == "task_show").unwrap();
+        let required = show.input_schema["required"].as_array().unwrap();
+        assert!(
+            !required.iter().any(|r| r == "id"),
+            "task_show must mark id optional: {required:?}"
+        );
+        assert!(
+            !required.iter().any(|r| r == "ids"),
+            "task_show must mark ids optional: {required:?}"
+        );
+
+        let tool_desc = show.description.as_deref().unwrap().to_lowercase();
+        assert!(
+            tool_desc.contains("ids alone") && tool_desc.contains("id"),
+            "task_show description must say ids alone works alongside id: {tool_desc}"
+        );
+
+        let props = &show.input_schema["properties"];
+        let id_desc = props["id"]["description"].as_str().unwrap().to_lowercase();
+        assert!(
+            id_desc.contains("optional") && id_desc.contains("ids"),
+            "task_show.id description must say id is optional when ids is given: {id_desc}"
+        );
+
+        let ids_desc = props["ids"]["description"].as_str().unwrap().to_lowercase();
+        assert!(
+            ids_desc.contains("alone") && ids_desc.contains("with id"),
+            "task_show.ids description must say ids alone and id+ids are accepted: {ids_desc}"
         );
     }
 
