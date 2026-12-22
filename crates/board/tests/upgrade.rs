@@ -90,6 +90,9 @@ docker_available() {
     *) return 1 ;;
     esac
 }
+if [ "${1:-}" = "compose" ]; then
+    echo "$*" >> "$STATE/docker-compose-args"
+fi
 case "$*" in
 info)
     docker_available || { echo "Cannot connect to the Docker daemon" >&2; exit 1; }
@@ -526,6 +529,7 @@ impl Env {
             .env("HOME", self.root.join("home"))
             .env("STATE", self.root.join("state"))
             .env("BOARD_GIT_URL", self.root.join("origin.git"))
+            .env("BOARD_COMPOSE_OVERRIDE_DIR", self.root.join("etc"))
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1");
         for var in [
@@ -2707,5 +2711,146 @@ fn install_image_mirror_pulls_verified_digest_and_falls_back_cleanly() {
     assert!(
         err.contains("mirror= is only valid with install=image"),
         "{err}"
+    );
+}
+
+#[test]
+fn server_upgrade_includes_host_compose_overrides_when_present() {
+    let env = Env::new();
+    let (old, new) = (&env.main[0], &env.main[1]);
+    let etc = env.root.join("etc");
+
+    // 1. When the override directory does not exist, docker compose uses only deploy/compose.yaml.
+    fs::write(env.state("mcp-running"), &old[..12]).unwrap();
+    succeeds(env.run(&["--yes", new], &[]));
+    let args = env.read("docker-compose-args");
+    assert!(
+        !args.is_empty()
+            && args
+                .lines()
+                .all(|l| l.starts_with("compose -f deploy/compose.yaml ") && !l.contains("etc/")),
+        "expected only deploy/compose.yaml when override dir is missing:\n{args}"
+    );
+    assert!(
+        args.lines()
+            .any(|l| l == "compose -f deploy/compose.yaml up -d --no-build board")
+            && args.lines().any(|l| {
+                l == "compose -f deploy/compose.yaml --profile mcp-http up -d --no-build board-mcp"
+            }),
+        "expected board and board-mcp up calls:\n{args}"
+    );
+
+    // 2. Non-matching files and directories in the override dir are ignored.
+    fs::create_dir_all(&etc).unwrap();
+    fs::write(etc.join("compose.yaml"), "services: {}\n").unwrap();
+    fs::write(etc.join("compose.host.yaml.bak"), "services: {}\n").unwrap();
+    fs::create_dir_all(etc.join("compose.dir.yaml")).unwrap();
+    env.at(old);
+    fs::write(env.state("mcp-running"), &old[..12]).unwrap();
+    fs::write(env.state("docker-compose-args"), "").unwrap();
+    succeeds(env.run(&["--yes", new], &[]));
+    let args = env.read("docker-compose-args");
+    assert!(
+        !args.is_empty()
+            && args
+                .lines()
+                .all(|l| l.starts_with("compose -f deploy/compose.yaml ") && !l.contains("etc/")),
+        "expected non-matching files and dirs to be ignored:\n{args}"
+    );
+
+    // 3. With a single host override (compose.host.yaml) present, every compose call (including
+    //    --build, backup, board, and board-mcp) passes -f <etc>/compose.host.yaml.
+    let host_override = etc.join("compose.host.yaml");
+    fs::write(
+        &host_override,
+        "services:\n  board:\n    cgroup_parent: board.slice\n",
+    )
+    .unwrap();
+    env.at(old);
+    fs::write(env.state("mcp-running"), &old[..12]).unwrap();
+    fs::write(env.state("docker-compose-args"), "").unwrap();
+    succeeds(env.run(&["--build", "--yes", new], &[]));
+    let args = env.read("docker-compose-args");
+    let expected_prefix = format!(
+        "compose -f deploy/compose.yaml -f {} ",
+        host_override.display()
+    );
+    assert!(
+        !args.is_empty() && args.lines().all(|l| l.starts_with(&expected_prefix)),
+        "expected compose.host.yaml on every compose call:\n{args}"
+    );
+    assert!(
+        args.lines()
+            .any(|l| l == format!("{expected_prefix}build board"))
+            && args
+                .lines()
+                .any(|l| l == format!("{expected_prefix}up -d --no-build board"))
+            && args.lines().any(|l| {
+                l == format!("{expected_prefix}--profile mcp-http up -d --no-build board-mcp")
+            }),
+        "expected build, board up, and board-mcp up with compose.host.yaml:\n{args}"
+    );
+
+    // 4. With compose.override.yaml and multiple compose.*.yaml files present,
+    //    compose.override.yaml comes first (before lexicographically earlier names like
+    //    compose.alpha.yaml), followed by remaining compose.*.yaml files in sorted order
+    //    without duplicating compose.override.yaml. A trailing slash on
+    //    BOARD_COMPOSE_OVERRIDE_DIR is also normalized cleanly.
+    let generic_override = etc.join("compose.override.yaml");
+    let alpha_override = etc.join("compose.alpha.yaml");
+    let zeta_override = etc.join("compose.zeta.yaml");
+    fs::write(
+        &generic_override,
+        "services:\n  board:\n    mem_limit: 512m\n",
+    )
+    .unwrap();
+    fs::write(
+        &alpha_override,
+        "services:\n  board:\n    pids_limit: 256\n",
+    )
+    .unwrap();
+    fs::write(&zeta_override, "services:\n  board:\n    mem_limit: 384m\n").unwrap();
+    env.at(old);
+    fs::write(env.state("mcp-running"), &old[..12]).unwrap();
+    fs::write(env.state("docker-compose-args"), "").unwrap();
+    let etc_with_slash = format!("{}/", etc.display());
+    succeeds(env.run(
+        &["--yes", new],
+        &[("BOARD_COMPOSE_OVERRIDE_DIR", etc_with_slash.as_str())],
+    ));
+    let args = env.read("docker-compose-args");
+    let ordered_prefix = format!(
+        "compose -f deploy/compose.yaml -f {} -f {} -f {} -f {} ",
+        generic_override.display(),
+        alpha_override.display(),
+        host_override.display(),
+        zeta_override.display(),
+    );
+    assert!(
+        !args.is_empty()
+            && args.lines().all(|l| l.starts_with(&ordered_prefix)
+                && l.matches("compose.override.yaml").count() == 1),
+        "expected compose.override.yaml then sorted compose.*.yaml without duplicates:\n{args}"
+    );
+
+    // 5. With only compose.override.yaml present, only that override is passed.
+    fs::remove_file(&alpha_override).unwrap();
+    fs::remove_file(&host_override).unwrap();
+    fs::remove_file(&zeta_override).unwrap();
+    env.at(old);
+    fs::write(env.state("mcp-running"), &old[..12]).unwrap();
+    fs::write(env.state("docker-compose-args"), "").unwrap();
+    succeeds(env.run(&["--yes", new], &[]));
+    let args = env.read("docker-compose-args");
+    let generic_prefix = format!(
+        "compose -f deploy/compose.yaml -f {} ",
+        generic_override.display()
+    );
+    assert!(
+        !args.is_empty()
+            && args
+                .lines()
+                .all(|l| l.starts_with(&generic_prefix) && !l.contains("compose.host.yaml")),
+        "expected only compose.override.yaml:\n{args}"
     );
 }
