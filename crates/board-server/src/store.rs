@@ -23,7 +23,8 @@ pub(crate) struct Seen {
     pub last_seen: i64,
 }
 
-/// Whether `agent` is live: seen within the stale period, or paused until a time ahead.
+/// Whether `agent` is live: seen within the stale period, or paused/ended while waiting for
+/// a usage-limit reset still ahead.
 pub(crate) fn seen(cx: &Ctx<'_>, agent: &str) -> Result<Option<Seen>> {
     let row = cx
         .db
@@ -46,9 +47,9 @@ pub(crate) fn seen(cx: &Ctx<'_>, agent: &str) -> Result<Option<Seen>> {
 }
 
 /// Whether an agent with these columns is live (see [`seen`]).
-fn live(cx: &Ctx<'_>, last_seen: i64, state: &str, paused_until: Option<i64>) -> bool {
+pub(crate) fn live(cx: &Ctx<'_>, last_seen: i64, state: &str, paused_until: Option<i64>) -> bool {
     last_seen > cx.stale_cutoff()
-        || (state == "paused" && paused_until.is_some_and(|p| p > cx.now_ms()))
+        || (matches!(state, "paused" | "ended") && paused_until.is_some_and(|p| p > cx.now_ms()))
 }
 
 pub(crate) fn is_live(cx: &Ctx<'_>, agent: &str) -> Result<bool> {
