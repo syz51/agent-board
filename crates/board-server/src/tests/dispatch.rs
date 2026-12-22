@@ -11869,6 +11869,453 @@ async fn load_spread_does_not_double_subtract_post_heartbeat_claims() {
 }
 
 #[tokio::test]
+async fn load_spread_does_not_fall_through_to_lower_priority_stale_hold_or_record_shadowed_holds() {
+    let t = T::new();
+    let tok_a = create_device(&t, "runner-a").await;
+    let tok_b = create_device(&t, "runner-b").await;
+    t.register(WORKER, Some(REPO), None).await;
+    // parallel_tasks = 3 matching production incident: 2 active slots, 1 free slot.
+    autopilot_board(&t, "alpha", &[REPO], 3).await;
+
+    let hb = |units: u32, free: u32| {
+        json!({
+            "os": "macos",
+            "arch": "arm64",
+            "capacity": { "weight_units": units, "mem_gib": 32, "cpu_cores": 10 },
+            "free_units": free,
+            "capabilities": [],
+            "runners": ["acp", "deterministic", "t3"],
+            "repos": [REPO],
+            "protocol_features": ["v1-json", "runs-v1", "dispatch-claim-v1"]
+        })
+    };
+
+    // Fill 2 of 3 parallel_tasks slots on `alpha` with active managed worker runs on runner-a
+    // (taking 4u of 12u; runner-a reports 2/12 = 16.7% free due to interactive load, while
+    // runner-b is idle at 8/8 = 100% free).
+    let mut active_run_ids = Vec::new();
+    for i in 1..=2 {
+        let tid = t
+            .task_with(
+                WORKER,
+                json!({ "board": "alpha", "title": format!("Active slot {i}"), "priority": "p2" }),
+            )
+            .await;
+        let (s, run) = send_as(
+            &t,
+            &tok_a,
+            "POST",
+            "/v1/runs",
+            None,
+            Some(json!({
+                "task_id": tid,
+                "board": "alpha",
+                "kind": "worker",
+                "device": "runner-a",
+                "runner": "acp",
+                "cost_units": 2,
+                "state": "running",
+                "conflict_keys": [{ "key": format!("repo:{REPO}:write"), "max": 3 }]
+            })),
+        )
+        .await;
+        assert_eq!(s, 200, "{run}");
+        active_run_ids.push(run["id"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_a,
+            "PUT",
+            "/v1/devices/runner-a/heartbeat",
+            None,
+            Some(hb(12, 2)),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_b,
+            "PUT",
+            "/v1/devices/runner-b/heartbeat",
+            None,
+            Some(hb(8, 8)),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // 1. Seed a genuine `load_spread` hold on a p3 task while it is the only ready candidate.
+    let p3 = t
+        .task_with(
+            WORKER,
+            json!({ "board": "alpha", "title": "Low priority p3", "priority": "p3" }),
+        )
+        .await;
+    let (s, c_seed) = claim_as(&t, &tok_a, default_claim_body("runner-a", 2, &[REPO])).await;
+    assert_eq!(s, 200, "{c_seed}");
+    assert!(
+        c_seed["claimed"].as_array().unwrap().is_empty(),
+        "initial poll must yield p3 to idle runner-b: {c_seed}"
+    );
+    assert_eq!(
+        t.count(&format!(
+            "SELECT COUNT(*) FROM scheduler_holds WHERE task_id = '{p3}' AND reason = 'load_spread'"
+        )),
+        1,
+        "p3 should have exactly 1 seeded load_spread hold"
+    );
+
+    // 2. Advance 90s (> PEER_YIELD_GRACE_MS = 75s, < PEER_YIELD_WINDOW_MS = 600s) so p3's
+    //    earlier load_spread hold has elapsed grace, while keeping both peers online.
+    t.advance(TimeDelta::seconds(90));
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_a,
+            "PUT",
+            "/v1/devices/runner-a/heartbeat",
+            None,
+            Some(hb(12, 2)),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_b,
+            "PUT",
+            "/v1/devices/runner-b/heartbeat",
+            None,
+            Some(hb(8, 8)),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // 3. Two fresh p2 tasks (rank 1 and rank 2) become eligible on the same board.
+    let p2_r1 = t
+        .task_with(
+            WORKER,
+            json!({ "board": "alpha", "title": "Top p2 rank 1", "priority": "p2" }),
+        )
+        .await;
+    let p2_r2 = t
+        .task_with(
+            WORKER,
+            json!({ "board": "alpha", "title": "Next p2 rank 2", "priority": "p2" }),
+        )
+        .await;
+    t.ok(
+        "POST",
+        "/v1/boards/alpha/rank",
+        Some(WORKER),
+        Some(json!({ "agent": WORKER, "tasks": [p2_r1, p2_r2, p3] })),
+    )
+    .await;
+
+    // 4. Busier runner-a polls: it MUST yield p2_r1 and MUST NOT fall through to p3 (whose
+    //    stale grace elapsed) and steal alpha's 3rd parallel_tasks slot. Nor may it record
+    //    premature load_spread holds for shadowed lower-ranked candidates (p2_r2 or p3).
+    let (s, c_yield) = claim_as(&t, &tok_a, default_claim_body("runner-a", 2, &[REPO])).await;
+    assert_eq!(s, 200, "{c_yield}");
+    assert!(
+        c_yield["claimed"].as_array().unwrap().is_empty(),
+        "runner-a must not fall through to stale-grace p3 after yielding p2_r1: {c_yield}"
+    );
+    let ls_hold = c_yield["holds_summary"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["reason"] == "load_spread")
+        .unwrap_or_else(|| panic!("expected load_spread hold summary for p2_r1: {c_yield}"));
+    assert_eq!(
+        ls_hold["count"], 1,
+        "only top yielded p2_r1 should be held: {c_yield}"
+    );
+    assert!(
+        ls_hold["detail"].as_str().unwrap().contains(&p2_r1),
+        "load_spread detail should name top yielded p2_r1: {ls_hold}"
+    );
+    assert_eq!(
+        t.count(&format!(
+            "SELECT COUNT(*) FROM scheduler_holds WHERE task_id = '{p2_r1}' AND reason = 'load_spread'"
+        )),
+        1,
+        "p2_r1 must record its load_spread hold"
+    );
+    assert_eq!(
+        t.count(&format!(
+            "SELECT COUNT(*) FROM scheduler_holds WHERE task_id = '{p2_r2}' AND reason = 'load_spread'"
+        )),
+        0,
+        "shadowed p2_r2 must not accumulate a premature load_spread hold behind p2_r1"
+    );
+    assert_eq!(
+        t.count(&format!(
+            "SELECT COUNT(*) FROM scheduler_holds WHERE task_id = '{p3}' AND reason = 'load_spread'"
+        )),
+        1,
+        "shadowed p3 must not record an additional load_spread hold behind p2_r1"
+    );
+
+    // 5. Less-loaded runner-b polls and claims p2_r1 in the preserved 3rd parallel_tasks slot.
+    let (s, c_peer) = claim_as(&t, &tok_b, default_claim_body("runner-b", 8, &[REPO])).await;
+    assert_eq!(s, 200, "{c_peer}");
+    assert_eq!(
+        c_peer["claimed"].as_array().unwrap().len(),
+        1,
+        "runner-b should claim the yielded p2_r1 slot: {c_peer}"
+    );
+    assert_eq!(
+        c_peer["claimed"][0]["task_id"], p2_r1,
+        "runner-b must receive p2_r1: {c_peer}"
+    );
+
+    // 6. Free one of runner-a's initial active slots so 1 slot is open again, with p2_r2 (never
+    //    held yet!) and stale-grace p3 ready. runner-a (now 4/12 = 33.3% vs runner-b 6/8 = 75%)
+    //    must yield p2_r2 first (NOT steal with p3), and once p2_r2's own 75s grace elapses,
+    //    anti-stranding must rescue p2_r2 (NOT p3).
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_a,
+            "PATCH",
+            &format!("/v1/runs/{}", active_run_ids[0]),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await
+        .0,
+        200
+    );
+    let (s, c_yield2) = claim_as(&t, &tok_a, default_claim_body("runner-a", 4, &[REPO])).await;
+    assert_eq!(s, 200, "{c_yield2}");
+    assert!(
+        c_yield2["claimed"].as_array().unwrap().is_empty(),
+        "runner-a must yield newly-top p2_r2 instead of claiming stale-grace p3: {c_yield2}"
+    );
+    assert_eq!(
+        t.count(&format!(
+            "SELECT COUNT(*) FROM scheduler_holds WHERE task_id = '{p2_r2}' AND reason = 'load_spread'"
+        )),
+        1,
+        "p2_r2 must start its fresh load_spread grace once it becomes top candidate"
+    );
+
+    t.advance(TimeDelta::seconds(76));
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_a,
+            "PUT",
+            "/v1/devices/runner-a/heartbeat",
+            None,
+            Some(hb(12, 4)),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_b,
+            "PUT",
+            "/v1/devices/runner-b/heartbeat",
+            None,
+            Some(hb(8, 6)),
+        )
+        .await
+        .0,
+        200
+    );
+    let (s, c_rescue) = claim_as(&t, &tok_a, default_claim_body("runner-a", 4, &[REPO])).await;
+    assert_eq!(s, 200, "{c_rescue}");
+    assert_eq!(
+        c_rescue["claimed"][0]["task_id"], p2_r2,
+        "after p2_r2's grace elapses, anti-stranding must rescue p2_r2 ahead of p3: {c_rescue}"
+    );
+}
+
+#[tokio::test]
+async fn load_spread_blocks_shared_conflict_key_cross_board_without_blocking_independent_boards() {
+    let t = T::new();
+    let tok_a = create_device(&t, "runner-a").await;
+    let tok_b = create_device(&t, "runner-b").await;
+    let repo_only_a = "github.com/example/isolated-a";
+    t.register(WORKER, Some(REPO), None).await;
+    autopilot_board(&t, "shared-1", &[REPO], 2).await;
+    autopilot_board(&t, "shared-2", &[REPO], 2).await;
+    autopilot_board(&t, "isolated", &[repo_only_a], 2).await;
+    autopilot_board(&t, "bg-load", &[repo_only_a], 2).await;
+
+    let hb = |units: u32, free: u32, repos: &[&str]| {
+        json!({
+            "os": "macos",
+            "arch": "arm64",
+            "capacity": { "weight_units": units, "mem_gib": 32, "cpu_cores": 10 },
+            "free_units": free,
+            "capabilities": [],
+            "runners": ["acp", "deterministic", "t3"],
+            "repos": repos,
+            "protocol_features": ["v1-json", "runs-v1", "dispatch-claim-v1"]
+        })
+    };
+
+    // Give runner-a 1 active managed run on bg-load (10/12 = 83.3% vs idle runner-b 8/8 = 100%).
+    let bg_task = t.task(WORKER, "bg-load", "Background run on A").await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_a,
+            "POST",
+            "/v1/runs",
+            None,
+            Some(json!({
+                "task_id": bg_task,
+                "board": "bg-load",
+                "kind": "worker",
+                "device": "runner-a",
+                "runner": "acp",
+                "cost_units": 2,
+                "state": "running"
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_a,
+            "PUT",
+            "/v1/devices/runner-a/heartbeat",
+            None,
+            Some(hb(12, 10, &[REPO, repo_only_a])),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_b,
+            "PUT",
+            "/v1/devices/runner-b/heartbeat",
+            None,
+            Some(hb(8, 8, &[REPO])),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // Seed stale-grace load_spread hold on `shared-2`'s p3 task (which shares `repo:<REPO>:write`).
+    let shared2_p3 = t
+        .task_with(
+            WORKER,
+            json!({ "board": "shared-2", "title": "Shared repo p3", "priority": "p3" }),
+        )
+        .await;
+    let (s, c_seed) = claim_as(
+        &t,
+        &tok_a,
+        default_claim_body("runner-a", 10, &[REPO, repo_only_a]),
+    )
+    .await;
+    assert_eq!(s, 200, "{c_seed}");
+    assert!(c_seed["claimed"].as_array().unwrap().is_empty(), "{c_seed}");
+
+    t.advance(TimeDelta::seconds(90));
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_a,
+            "PUT",
+            "/v1/devices/runner-a/heartbeat",
+            None,
+            Some(hb(12, 10, &[REPO, repo_only_a])),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_b,
+            "PUT",
+            "/v1/devices/runner-b/heartbeat",
+            None,
+            Some(hb(8, 8, &[REPO])),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // Add a p2 task on `shared-1` (same REPO -> shares `repo:<REPO>:write`) AND a p3 task on
+    // `isolated` (different board + repo exclusive to runner-a).
+    let shared1_p2 = t
+        .task_with(
+            WORKER,
+            json!({ "board": "shared-1", "title": "Shared repo p2", "priority": "p2" }),
+        )
+        .await;
+    let isolated_p3 = t
+        .task_with(
+            WORKER,
+            json!({ "board": "isolated", "title": "Isolated repo p3", "priority": "p3" }),
+        )
+        .await;
+
+    let mut req = default_claim_body("runner-a", 10, &[REPO, repo_only_a]);
+    req["max_claims"] = json!(4);
+    let (s, c_multi) = claim_as(&t, &tok_a, req).await;
+    assert_eq!(s, 200, "{c_multi}");
+    let claimed = c_multi["claimed"].as_array().unwrap();
+    assert_eq!(
+        claimed.len(),
+        1,
+        "runner-a must claim only isolated_p3 and not steal shared repo slot via shared2_p3: {c_multi}"
+    );
+    assert_eq!(claimed[0]["task_id"], isolated_p3, "{c_multi}");
+    assert_ne!(
+        claimed[0]["task_id"], shared2_p3,
+        "shared2_p3 shares repo:<REPO>:write with yielded shared1_p2"
+    );
+    let ls_hold = c_multi["holds_summary"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["reason"] == "load_spread")
+        .unwrap_or_else(|| panic!("expected load_spread summary for shared1_p2: {c_multi}"));
+    assert_eq!(
+        ls_hold["count"], 1,
+        "load_spread summary must not double-count across rounds: {c_multi}"
+    );
+    assert!(
+        ls_hold["detail"].as_str().unwrap().contains(&shared1_p2),
+        "load_spread summary must name shared1_p2: {ls_hold}"
+    );
+
+    // runner-b claims shared1_p2 cleanly.
+    let (s, c_peer) = claim_as(&t, &tok_b, default_claim_body("runner-b", 8, &[REPO])).await;
+    assert_eq!(s, 200, "{c_peer}");
+    assert_eq!(c_peer["claimed"][0]["task_id"], shared1_p2, "{c_peer}");
+}
+
+#[tokio::test]
 async fn verdict_hold_skips_unchanged_pending_proposal_until_change_or_blocker_done() {
     let t = T::new();
     let tok = create_device(&t, "mac-pro").await;
