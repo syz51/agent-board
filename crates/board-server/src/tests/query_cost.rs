@@ -676,3 +676,93 @@ async fn stats_scan_lease_events_once_for_every_board() {
     );
     assert!(!p.contains("SCAN events"), "{p}");
 }
+
+/// `latest_board_goal_review_times`, `task_has_goal_review_note_since`, and
+/// `prune_run_events` use targeted partial/composite/PK indexes instead of scanning
+/// `events_type`, `notes_kind_at`, or the full `runs` table.
+#[tokio::test]
+async fn goal_review_times_and_prune_run_events_use_targeted_indexes() {
+    use crate::ops::dispatch::{
+        GOAL_REVIEW_EVENT_TIME_SQL, GOAL_REVIEW_NOTE_TIME_SQL, GOAL_REVIEW_RUN_TIMES_SQL,
+        TASK_HAS_GOAL_REVIEW_NOTE_SINCE_SQL,
+    };
+    use crate::ops::runs::PRUNE_RUN_EVENTS_SQL;
+
+    let t = T::new();
+    big_board(&t, 60, 200).await;
+    let now = t.state.now().timestamp_millis();
+
+    // Populate non-goal and goal `board_updated` events, decision notes, and runs so the
+    // query planner sees realistic table statistics and we can also verify exact results.
+    t.exec(&format!(
+        "INSERT INTO events (at, board, actor, type, payload) VALUES \
+         ({now} - 5000, 'app', '{ME}', 'board_updated', '{{\"fields\":[\"goal\"]}}'), \
+         ({now} - 4000, 'app', '{ME}', 'board_updated', '{{\"kind\":\"goal\"}}'), \
+         ({now} - 2000, 'app', '{ME}', 'board_updated', '{{\"kind\":\"goal\"}}'), \
+         ({now} - 1000, 'other', '{ME}', 'board_updated', '{{\"kind\":\"goal\"}}'); \
+         INSERT INTO notes (task, agent, kind, text, at) VALUES \
+         ('app-1', '{ME}', 'decision', 'review: pass', {now} - 100), \
+         ('app-2', '{ME}', 'decision', '  Goal Review: all done', {now} - 3000), \
+         ('app-3', '{ME}', 'decision', 'goal review: newer', {now} - 1500), \
+         ('other-1', '{ME}', 'decision', 'goal review: other board', {now} - 500);"
+    ));
+
+    let p = plan(&t, GOAL_REVIEW_EVENT_TIME_SQL);
+    assert!(
+        p.contains("USING COVERING INDEX events_board_goal_updated"),
+        "expected covering partial index for goal board_updated events:\n{p}"
+    );
+    assert!(!p.contains("events_type"), "{p}");
+    assert!(!p.contains("SCAN events"), "{p}");
+
+    let p = plan(&t, GOAL_REVIEW_NOTE_TIME_SQL);
+    assert!(
+        p.contains("USING COVERING INDEX notes_goal_review_kind_at"),
+        "expected covering partial index for goal review decision notes:\n{p}"
+    );
+    assert!(!p.contains("notes_kind_at"), "{p}");
+
+    let p = plan(&t, TASK_HAS_GOAL_REVIEW_NOTE_SINCE_SQL);
+    assert!(
+        p.contains("USING COVERING INDEX notes_goal_review_kind_at"),
+        "expected covering partial index for task_has_goal_review_note_since:\n{p}"
+    );
+
+    let p = plan(&t, GOAL_REVIEW_RUN_TIMES_SQL);
+    assert!(
+        p.contains("USING INDEX runs_board_kind_state_ended"),
+        "expected composite index for goal runs:\n{p}"
+    );
+    assert!(!p.contains("SCAN runs"), "{p}");
+
+    let p = plan(&t, PRUNE_RUN_EVENTS_SQL);
+    assert!(
+        p.contains("SEARCH r USING INDEX sqlite_autoindex_runs_1 (id=?)"),
+        "expected prune_run_events to probe runs by PK instead of scanning runs:\n{p}"
+    );
+    assert!(!p.contains("SCAN runs"), "{p}");
+    assert!(!p.contains("SCAN r "), "{p}");
+
+    // Verify the indexed queries return the exact expected timestamps.
+    let (event_at, note_at, has_note): (Option<i64>, Option<i64>, bool) = t
+        .state
+        .read(move |cx| {
+            let ev = cx
+                .db
+                .query_row(GOAL_REVIEW_EVENT_TIME_SQL, ["app"], |r| r.get(0))?;
+            let note = cx
+                .db
+                .query_row(GOAL_REVIEW_NOTE_TIME_SQL, ["app"], |r| r.get(0))?;
+            let has = cx.db.query_row(
+                TASK_HAS_GOAL_REVIEW_NOTE_SINCE_SQL,
+                rusqlite::params!["app-2", now - 3500],
+                |r| r.get(0),
+            )?;
+            Ok((ev, note, has))
+        })
+        .await
+        .unwrap();
+    assert_eq!(event_at, Some(now - 2000));
+    assert_eq!(note_at, Some(now - 1500));
+    assert!(has_note);
+}

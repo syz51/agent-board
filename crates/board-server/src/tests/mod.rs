@@ -26,6 +26,7 @@ mod telegram;
 mod temporary;
 mod updates;
 mod usage;
+mod writes;
 
 use std::sync::Arc;
 
@@ -100,12 +101,18 @@ impl T {
     }
 
     pub fn with(configure: impl FnOnce(&mut ServerConfig)) -> Self {
+        let config = Self::config(configure);
         // A fresh database file, kept until the server is dropped.
         let dir = tempfile::tempdir().unwrap();
-        let db = Db::open(&dir.path().join("board.db")).unwrap();
+        let db = Db::open_with_cache(
+            &dir.path().join("board.db"),
+            config.defaults.sqlite_writer_cache_kib,
+            config.defaults.sqlite_reader_cache_kib,
+        )
+        .unwrap();
         Self {
             _dir: Some(Arc::new(dir)),
-            ..Self::over(db, configure)
+            ..Self::over_config(db, config)
         }
     }
 
@@ -118,7 +125,10 @@ impl T {
 
     /// A server over `db`, which must be new.
     pub fn over(db: Db, configure: impl FnOnce(&mut ServerConfig)) -> Self {
-        let config = Self::config(configure);
+        Self::over_config(db, Self::config(configure))
+    }
+
+    fn over_config(db: Db, config: ServerConfig) -> Self {
         let clock = ManualClock::new(start());
         let state = AppState::new(db, &config, Arc::new(clock.clone()));
         let token = state.create_device(&"mac".parse().unwrap(), false).unwrap();
@@ -149,14 +159,14 @@ impl T {
         }
     }
 
-    /// Sends a request with exactly these headers.
-    pub async fn send(
+    /// Sends a request with exactly these headers, returning status, response headers, and body.
+    pub async fn send_raw(
         &self,
         method: &str,
         path: &str,
         headers: &[(&str, &str)],
         body: Option<Value>,
-    ) -> (StatusCode, Value) {
+    ) -> (StatusCode, axum::http::HeaderMap, Value) {
         let mut req = Request::builder().method(method).uri(path);
         for (name, value) in headers {
             req = req.header(*name, *value);
@@ -170,6 +180,7 @@ impl T {
         .unwrap();
         let response = self.app.clone().oneshot(req).await.unwrap();
         let status = response.status();
+        let resp_headers = response.headers().clone();
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
@@ -179,6 +190,18 @@ impl T {
             serde_json::from_slice(&bytes)
                 .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()))
         };
+        (status, resp_headers, value)
+    }
+
+    /// Sends a request with exactly these headers.
+    pub async fn send(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let (status, _, value) = self.send_raw(method, path, headers, body).await;
         (status, value)
     }
 

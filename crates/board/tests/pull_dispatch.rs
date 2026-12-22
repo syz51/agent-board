@@ -182,7 +182,8 @@ impl TestServer {
         let db_path = dir.path().join("board.db");
         let db = Db::open(&db_path).unwrap();
         let clock = ManualClock::new(t0());
-        let config = ServerConfig::new(db_path);
+        let mut config = ServerConfig::new(db_path);
+        config.defaults.sweeper_initial_delay_secs = 0;
         let state = AppState::new(db, &config, Arc::new(clock.clone()));
         let user_dev: DeviceName = "admin-user".parse().unwrap();
         let user_token = state.create_device(&user_dev, true).unwrap();
