@@ -679,9 +679,12 @@ approval for another board is not one. An agent that has no such approval asks (
   as parent, by id number, and `child_tasks` the same tasks in the same order as
   `{id, title, status, ready, owner, owner_stale}`, so a parent's view needs no request
   per child.
-  `child_tasks` is absent when there are none, and from servers that predate it. `history`
+  `child_tasks` is absent when there are none, and from servers that predate it. `asks`
+  lists the `[Ask]` items attached to the task (open, answered and withdrawn), oldest
+  first, so `task_show` displays ask questions and user answers; it is absent when there
+  are none, and from servers that predate it. `history`
   is the task's newest 200 events, oldest first; when it was cut, it does not start with the `task_created` event. `handles` maps
-  each registered agent the detail names (owner, creator, note and evidence authors,
+  each registered agent the detail names (owner, creator, note, evidence and ask authors,
   history actors, feedback resolver) to its short handle when that differs from its id;
   it is absent when none does, and `task_show` names agents by these handles.
 - `PATCH /v1/tasks/{id}` `[UpdateTask]` → `[Task]`. `not_before` absent leaves it as it
@@ -1209,8 +1212,13 @@ knows two things for it:
   ones when more than one is over its limit.
 - `GET /v1/asks/{id}` → `[Ask]` in any status (the web view's `/asks/<id>` link).
 - `POST /v1/asks/{id}/answer` `[AnswerAsk]` → `[Ask]`. User only; `answered_via` records
-  `cli`, `web` or `telegram`. The `ask_answered` event's payload names the ask (`id`) and
-  the asking `agent`, and the asker's next alerts include the answer.
+  `cli`, `web` or `telegram`. Answering an ask never changes the task's status (the answer
+  may tell the agent to drop or stop work). The `ask_answered` event's payload names the
+  ask (`id`) and the asking `agent`, and the asker's next snapshot alert carries a trimmed
+  JSON-quoted preview of the answer, points to `task_show <id>` (or `board asks --board
+  <board> --status answered` when the ask has no task), and when the task is still
+  `blocked`, names `task_update <id> status=doing` for its owner (`status=open` otherwise,
+  or while `not_before` is ahead).
   An ask that carries a `change` applies it when the answer is its first option (see
   "Approved board changes").
 - `POST /v1/asks/{id}/approved` `[ApprovedAskAnswer]` `{said, answer}` → `[Ask]`. Applies a

@@ -138,6 +138,7 @@ fn tools_are_listed_and_called_with_framed_peer_text() {
         blocks: vec![],
         children: vec![],
         child_tasks: vec![],
+        asks: vec![],
         history: vec![],
         handles: Default::default(),
     };
@@ -768,6 +769,7 @@ fn a_server_on_another_build_adds_one_warning_to_a_tool_result() {
         blocks: vec![],
         children: vec![],
         child_tasks: vec![],
+        asks: vec![],
         history: vec![],
         handles: Default::default(),
     };
@@ -1752,6 +1754,7 @@ fn mcp_task_add_show_and_update_roundtrip_requires() {
         blocks: vec![],
         children: vec![],
         child_tasks: vec![],
+        asks: vec![],
         history: vec![],
         handles: Default::default(),
     };
@@ -1865,6 +1868,7 @@ fn mcp_task_add_show_and_update_roundtrip_requires() {
         blocks: vec![],
         children: vec![],
         child_tasks: vec![],
+        asks: vec![],
         history: vec![],
         handles: Default::default(),
     };
@@ -2302,4 +2306,77 @@ fn handoff_set_ignores_optional_task_id_aliases_while_rejecting_unknown_fields()
         );
     }
     assert_eq!(stub.requests_to(&put_route).len(), puts_before_errors);
+}
+
+#[test]
+fn task_show_displays_answered_asks_and_handles_missing_asks_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start();
+    stub.on(
+        &format!("GET /v1/agents/{}", enc("t3:thread-1")),
+        agent_fixture("t3:thread-1", DEVICE, board_proto::AgentState::Running),
+    );
+    let mut detail = TaskDetail {
+        task: task_fixture("factory-77", "Check answered ask"),
+        notes: vec![],
+        evidence: vec![],
+        blocks: vec![],
+        children: vec![],
+        child_tasks: vec![],
+        asks: vec![board_proto::Ask {
+            id: 42,
+            board: "factory".parse().unwrap(),
+            task: Some("factory-77".parse().unwrap()),
+            agent: "t3:thread-1".parse().unwrap(),
+            kind: board_proto::AskKind::Decision,
+            question: "Which branch?".into(),
+            options: vec!["main".into(), "release".into()],
+            status: board_proto::AskStatus::Answered,
+            answer: Some("Use main".into()),
+            answered_via: Some("telegram".into()),
+            created_at: at(),
+            answered_at: Some(at()),
+            change: None,
+        }],
+        history: vec![],
+        handles: Default::default(),
+    };
+    detail.task.status = board_proto::TaskStatus::Blocked;
+    stub.on("GET /v1/tasks/factory-77", &detail);
+
+    // Older server response without an `asks` field still decodes and renders.
+    stub.on(
+        "GET /v1/tasks/factory-78",
+        json!({
+            "task": task_fixture("factory-78", "Legacy server task"),
+            "notes": [],
+            "evidence": [],
+            "blocks": [],
+            "children": [],
+            "history": [],
+        }),
+    );
+
+    let home = home_for(dir.path(), &stub.url);
+    let cwd = dir.path().join("repo");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let mut mcp = Mcp::start(&home, &cwd);
+    mcp.request(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}),
+    );
+    mcp.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    let res = mcp.call(2, "task_show", json!({"id": "factory-77"}));
+    assert_ne!(res["isError"], true, "{res}");
+    let out = text(&res);
+    assert!(out.contains("ask #42 decision answered"), "{out}");
+    assert!(out.contains("via telegram"), "{out}");
+    assert!(out.contains("\"question\":\"Which branch?\""), "{out}");
+    assert!(out.contains("\"answer\":\"Use main\""), "{out}");
+
+    let legacy = mcp.call(3, "task_show", json!({"id": "factory-78"}));
+    assert_ne!(legacy["isError"], true, "{legacy}");
+    assert!(text(&legacy).contains("factory-78"), "{legacy}");
 }

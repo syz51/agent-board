@@ -336,6 +336,7 @@ fn done_reads_the_version_and_sends_paired_evidence() {
         blocks: vec![],
         children: vec![],
         child_tasks: vec![],
+        asks: vec![],
         history: vec![],
         handles: Default::default(),
     };
@@ -416,6 +417,7 @@ fn show_frames_peer_text_and_escapes_tags() {
         blocks: vec![],
         children: vec![],
         child_tasks: vec![],
+        asks: vec![],
         history: vec![],
         handles: Default::default(),
     };
@@ -438,6 +440,7 @@ fn show_reads_resolution_kinds_from_newer_servers() {
         blocks: vec![],
         children: vec![],
         child_tasks: vec![],
+        asks: vec![],
         history: vec![],
         handles: Default::default(),
     };
@@ -1437,6 +1440,7 @@ fn update_says_when_nothing_changed_and_when_the_task_is_closed() {
         blocks: vec![],
         children: vec![],
         child_tasks: vec![],
+        asks: vec![],
         history: vec![],
         handles: Default::default(),
     };
@@ -1511,6 +1515,7 @@ fn update_owner_hands_the_task_over_and_catches_an_old_server() {
             blocks: vec![],
             children: vec![],
             child_tasks: vec![],
+            asks: vec![],
             history: vec![],
             handles: Default::default(),
         },
@@ -1537,6 +1542,7 @@ fn update_owner_hands_the_task_over_and_catches_an_old_server() {
             blocks: vec![],
             children: vec![],
             child_tasks: vec![],
+            asks: vec![],
             history: vec![],
             handles: [(full.to_owned(), "t3:01ab".to_owned())].into(),
         },
@@ -1616,6 +1622,7 @@ fn not_before_takes_a_date_or_a_time_and_none_clears_it() {
             blocks: vec![],
             children: vec![],
             child_tasks: vec![],
+            asks: vec![],
             history: vec![],
             handles: Default::default(),
         },
@@ -5030,6 +5037,7 @@ fn v2_cli_flags_send_rank_size_icebox_and_board_kind_cadences() {
         blocks: vec![],
         children: vec![],
         child_tasks: vec![],
+        asks: vec![],
         history: vec![],
         handles: Default::default(),
     };
@@ -5144,6 +5152,7 @@ fn add_show_and_update_set_display_and_clear_task_requires() {
         blocks: vec![],
         children: vec![],
         child_tasks: vec![],
+        asks: vec![],
         history: vec![],
         handles: Default::default(),
     };
@@ -5225,6 +5234,7 @@ fn add_show_and_update_set_display_and_clear_task_requires() {
         blocks: vec![],
         children: vec![],
         child_tasks: vec![],
+        asks: vec![],
         history: vec![],
         handles: Default::default(),
     };
@@ -5435,6 +5445,7 @@ fn cli_aliases_list_lease_paths_acceptance_and_numeric_priority_work() {
             blocks: vec![],
             children: vec![],
             child_tasks: vec![],
+            asks: vec![],
             history: vec![],
             handles: Default::default(),
         },
@@ -5719,6 +5730,7 @@ fn done_accepts_positional_summary_and_note_alias_and_rejects_duplicates() {
         blocks: vec![],
         children: vec![],
         child_tasks: vec![],
+        asks: vec![],
         history: vec![],
         handles: Default::default(),
     };

@@ -2809,6 +2809,7 @@ fn mark_done(e: &Env, id: &str, agent: Option<&str>) -> String {
         blocks: vec![],
         children: vec![],
         child_tasks: vec![],
+        asks: vec![],
         history: vec![],
         handles: Default::default(),
     };
@@ -2945,6 +2946,7 @@ fn change_task(
         blocks: vec![],
         children: vec![],
         child_tasks: vec![],
+        asks: vec![],
         history: vec![],
         handles: Default::default(),
     };

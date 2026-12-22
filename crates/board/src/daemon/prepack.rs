@@ -2080,6 +2080,7 @@ mod tests {
             blocks: Vec::new(),
             children: children.iter().map(|c| c.id.clone()).collect(),
             child_tasks: children,
+            asks: Vec::new(),
             history: Vec::new(),
             handles: BTreeMap::from([("t3:creator".to_owned(), "t3:crea".to_owned())]),
         }
@@ -2551,6 +2552,7 @@ channel = "board"
             history: Vec::new(),
             children: Vec::new(),
             child_tasks: Vec::new(),
+            asks: Vec::new(),
             handles: BTreeMap::new(),
         };
         let text = format_goal_context(
@@ -3255,6 +3257,7 @@ channel = "board"
             history: Vec::new(),
             children: Vec::new(),
             child_tasks: Vec::new(),
+            asks: Vec::new(),
             handles: BTreeMap::new(),
         };
         let bounded = format_goal_context_with_dropped(
