@@ -375,7 +375,7 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "task_claim",
         description: ToolDescription::Static(
-            "Claim a task into doing owned by you (result counts notes to read). Hold no more than your doing limit (snapshot you: line, usually 1): finish or park (review, blocked) current work first, and claim one at a time, never in a parallel batch. Resumes your own or unowned review/blocked task unless an open ask or another's blocked reason holds it. Refused if another live agent owns it. Pending proposals (snapshot \"proposals to review\") cannot be claimed directly: a non-proposer may pass accept=true with verdict (one accept only; never for two-judge proposals), or write a verdict: note + task_update auto=true. take=true takes from a stale owner, ended owner (if you created it), or idle/ended owner (if you delegated it). Release via task_update status=open.",
+            "Claim a task into doing owned by you (result counts notes to read). Hold no more than your doing limit (snapshot you: line, usually 1): finish or park (review, blocked) current work first, and claim one at a time, never in a parallel batch. Resumes your own or unowned review/blocked task, clearing a blocked_reason you set, unless an open ask or another's holds it. Refused if another live agent owns it. Pending proposals (snapshot \"proposals to review\") cannot be claimed directly: a non-proposer may pass accept=true with verdict (one accept only; never for two-judge proposals), or write a verdict: note + task_update auto=true. take=true takes from a stale owner, ended owner (if you created it), or idle/ended owner (if you delegated it). Release via task_update status=open.",
         ),
         params: || {
             vec![
@@ -1811,8 +1811,8 @@ mod tests {
             "Hold no more than your doing limit (snapshot you: line, usually 1)",
             "finish or park (review, blocked) current work first",
             "claim one at a time, never in a parallel batch",
-            "Resumes your own or unowned review/blocked task unless an open ask or another's \
-             blocked reason holds it",
+            "Resumes your own or unowned review/blocked task, clearing a blocked_reason you set, \
+             unless an open ask or another's holds it",
             "Refused if another live agent owns it",
             "Pending proposals (snapshot \"proposals to review\") cannot be claimed directly: a \
              non-proposer may pass accept=true with verdict (one accept only; never for two-judge \

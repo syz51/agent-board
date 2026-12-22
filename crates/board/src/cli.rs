@@ -287,12 +287,12 @@ pub enum Command {
     /// Claim a task: it moves to doing with you as owner. Hold at most your doing limit
     /// (default 1 task in doing at a time): finish, resolve, or park (`review`, `blocked`)
     /// the current doing task before claiming another, and claim one at a time (never batch
-    /// or chain claims). Also resumes your own, or nobody's, task in review or blocked,
-    /// unless an open ask, or a blocked reason someone else set, holds it. Pending proposals
-    /// (the snapshot's "proposals to review") are not work and cannot be claimed directly: a
-    /// reviewer (not the proposer) can accept and claim a single-judge proposal in one call
-    /// with `--accept --verdict "<reason>"` (records one accept; proposals needing two judges
-    /// must not use it), or write a `verdict:` decision note and set `--auto true`
+    /// or chain claims). Also resumes your own or nobody's task in review or blocked,
+    /// clearing a blocked_reason you set, unless an open ask or another's holds it. Pending
+    /// proposals (the snapshot's "proposals to review") are not work and cannot be claimed
+    /// directly: a reviewer (not the proposer) can accept and claim a single-judge proposal in
+    /// one call with `--accept --verdict "<reason>"` (records one accept; proposals needing
+    /// two judges must not use it), or write a `verdict:` decision note and set `--auto true`
     /// (`board update <id> --auto true`) first. If the user explicitly approved a proposal in
     /// chat, run `board approved accept <id> --said "<their words>" --claim`.
     Claim {

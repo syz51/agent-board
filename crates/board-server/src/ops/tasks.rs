@@ -2116,15 +2116,15 @@ fn withdraw_hint(ask: i64) -> String {
 /// `claim`: a claim's checks, then `update` with `status: doing`, so the change and its
 /// event are the same as `task_update status=doing` and stats do not count it as a claim
 /// from ready. An open ask on the task refuses it: it waits on the user. So does a
-/// `blocked_reason` that someone else set, which may name such a wait. The reason the
-/// caller set on its own task is its own to judge, so its claim clears it, as
-/// `status: doing` does.
+/// `blocked_reason` that someone else set, which may name such a wait. A `blocked_reason`
+/// the caller itself set (on its own task or on nobody's task) is its own to judge, so
+/// its claim clears it, as `status: doing` does.
 fn resume(cx: &mut Ctx<'_>, task: &Task, agent: &AgentId) -> Result<Task> {
     let id = &task.id;
     let owned = task.owner.as_ref() == Some(agent);
     // Stored only on blocked tasks and only when not blank.
     if let Some(reason) = &task.blocked_reason
-        && !(owned && reason_set_by(cx, id)?.as_deref() == Some(agent.as_str()))
+        && reason_set_by(cx, id)?.as_deref() != Some(agent.as_str())
     {
         return Err(bad_transition(
             format!("{id} is blocked for \"{reason}\", so claiming does not resume it"),
