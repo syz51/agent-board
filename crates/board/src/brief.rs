@@ -1102,4 +1102,15 @@ mod tests {
             "unexpected base branch line when unset or empty after prefix strip: {without_base}"
         );
     }
+
+    #[test]
+    fn verdict_brief_requires_command_for_measurements_and_forbids_unverified_checks() {
+        let verdict = flat(&judge_brief(JudgeKind::Verdict, &board(), &[task(7)]));
+        for rule in [
+            "For any measured number you quote (baseline, count, rate), name the command you ran and the commit or data it ran on",
+            "if you cannot run the measurement, mark the number unverified and never build an exact acceptance check from it",
+        ] {
+            assert!(verdict.contains(rule), "missing {rule:?} in {verdict}");
+        }
+    }
 }
