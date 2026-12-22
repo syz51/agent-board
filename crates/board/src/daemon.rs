@@ -1400,6 +1400,11 @@ struct StartFailure {
 /// a service manager and no `SIGTERM` arrives in this window, normal dispatch resumes.
 const SELF_RESTART_DRAIN_SECS: i64 = 15;
 
+/// Maximum time `board watch` waits for in-flight ACP runs to finish (while pausing new
+/// pull claims) before triggering a detached self-restart after a binary upgrade
+/// (`agent-board-844`).
+const SELF_RESTART_ACP_DRAIN_SECS: i64 = 300;
+
 /// Returns `true` when the installed `board` binary commit on disk is a known commit that
 /// differs from this running daemon's build commit (so a graceful self-restart is needed).
 pub(crate) fn should_self_restart(running_commit: &str, installed_commit: Option<&str>) -> bool {
@@ -1621,10 +1626,13 @@ pub struct Daemon<T: T3 + 'static> {
     /// multi-minute `deploy/upgrade.sh --yes --no-restart-local <sha>` runs never exceed
     /// `reconcile_budget` (90s) or stall heartbeats and lease renewals.
     bg_merges: BTreeMap<RunId, (TaskId, tokio::task::JoinHandle<BgMergeResult>)>,
-    /// Set once a deterministic after-merge deploy finishes so the daemon checks whether the
-    /// installed binary commit changed and triggers a detached graceful self-restart once no
-    /// background deploys remain.
+    /// Set once a deterministic after-merge deploy or LLM review/after-merge run finishes so
+    /// the daemon checks whether the installed binary commit changed and triggers a detached
+    /// graceful self-restart once background deploys and active ACP runs drain.
     self_restart_needed: bool,
+    /// When pre-restart ACP drain started (`agent-board-844`); pauses new pull claims until
+    /// in-flight ACP runs complete or [`SELF_RESTART_ACP_DRAIN_SECS`] elapses.
+    self_restart_drain_started_at: Option<Timestamp>,
     /// When a detached self-restart was triggered; pauses new pull claims briefly while
     /// waiting for launchd/systemd to send `SIGTERM`.
     self_restart_triggered_at: Option<Timestamp>,
@@ -1811,6 +1819,7 @@ impl<T: T3 + 'static> Daemon<T> {
             self_restarter: Arc::new(RealSelfRestarter),
             bg_merges: BTreeMap::new(),
             self_restart_needed: false,
+            self_restart_drain_started_at: None,
             self_restart_triggered_at: None,
             clock: system_clock(),
             dispatch_claim_supported: None,
@@ -5840,11 +5849,14 @@ impl<T: T3 + 'static> Daemon<T> {
         }
     }
 
-    /// Returns `true` while the daemon is inside the brief post-restart drain window waiting
-    /// for launchd/systemd to send `SIGTERM`. If no signal arrives within
-    /// [`SELF_RESTART_DRAIN_SECS`] (e.g., when run manually outside a service manager), clears
-    /// the drain window and resumes normal dispatch.
+    /// Returns `true` while the daemon is draining in-flight ACP runs before a self-restart
+    /// or inside the brief post-restart drain window waiting for launchd/systemd to send
+    /// `SIGTERM`. If no signal arrives within [`SELF_RESTART_DRAIN_SECS`] (e.g., when run
+    /// manually outside a service manager), clears the drain window and resumes normal dispatch.
     fn self_restart_draining(&mut self, now: Timestamp) -> bool {
+        if self.self_restart_drain_started_at.is_some() {
+            return true;
+        }
         let Some(triggered_at) = self.self_restart_triggered_at else {
             return false;
         };
@@ -5858,33 +5870,151 @@ impl<T: T3 + 'static> Daemon<T> {
         false
     }
 
-    /// When a deterministic after-merge deploy has finished closing tasks and updating its
-    /// server run, probes the installed `board` binary on disk and triggers a detached
-    /// graceful self-restart ONLY if the installed binary commit changed from this running
-    /// process's build commit and no other background deploys remain in flight.
+    fn active_acp_run_ids(&self) -> Vec<RunId> {
+        self.state
+            .managed_runs
+            .iter()
+            .filter(|(_, r)| r.runner == "acp")
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    fn record_self_restart_drain(
+        &self,
+        outcome: &str,
+        running: &str,
+        installed: &str,
+        waited_secs: i64,
+        remaining_acp_runs: &[RunId],
+        now: Timestamp,
+    ) -> bool {
+        let entry = serde_json::json!({
+            "at": now.to_rfc3339(),
+            "device": self.ctx.device,
+            "outcome": outcome,
+            "running_commit": running,
+            "installed_commit": installed,
+            "waited_secs": waited_secs,
+            "remaining_acp_runs": remaining_acp_runs,
+        });
+        let path = self.ctx.home.state_dir().join("self-restart-drains.jsonl");
+        let write_res = (|| -> std::io::Result<()> {
+            let line = serde_json::to_string(&entry)
+                .map_err(|err| std::io::Error::other(err.to_string()))?;
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)?;
+            use std::io::Write as _;
+            writeln!(file, "{line}")
+        })();
+        if let Err(err) = write_res {
+            tracing::warn!(
+                "writing Trail Rule self-restart drain record to {}: {err:#}",
+                path.display()
+            );
+            return false;
+        }
+        true
+    }
+
+    /// When a deterministic after-merge deploy or LLM review/after-merge run finishes, probes
+    /// the installed `board` binary on disk and triggers a detached graceful self-restart ONLY
+    /// if the installed binary commit changed from this running process's build commit, no
+    /// background deploys remain in flight, and active ACP runs have drained (or hit the
+    /// bounded [`SELF_RESTART_ACP_DRAIN_SECS`] timeout, with a Trail Rule record).
     async fn maybe_trigger_self_restart(&mut self, now: Timestamp) {
-        if !self.self_restart_needed || !self.bg_merges.is_empty() {
+        if (!self.self_restart_needed && self.self_restart_drain_started_at.is_none())
+            || !self.bg_merges.is_empty()
+        {
             return;
         }
-        if self.self_restart_draining(now) {
-            return;
+        if let Some(triggered_at) = self.self_restart_triggered_at {
+            if now - triggered_at < TimeDelta::seconds(SELF_RESTART_DRAIN_SECS) {
+                return;
+            }
+            self.self_restart_triggered_at = None;
         }
-        self.self_restart_needed = false;
         let running = self.self_restarter.running_commit().to_owned();
         let installed = self.self_restarter.installed_commit().await;
         if !should_self_restart(&running, installed.as_deref()) {
+            self.self_restart_needed = false;
+            self.self_restart_drain_started_at = None;
             tracing::debug!(
-                "after-merge-deploy finished without binary change (running={running}, installed={}); skipping self-restart",
+                "self-restart check found no binary change (running={running}, installed={}); skipping self-restart",
                 installed.as_deref().unwrap_or("unknown")
             );
             return;
         }
         let installed = installed.unwrap_or_default();
+        let active_acp = self.active_acp_run_ids();
+        if !active_acp.is_empty() {
+            let drain_started = match self.self_restart_drain_started_at {
+                Some(started) => started,
+                None => {
+                    // Trail Rule ("Record before you act"): persist the drain hold before
+                    // pausing pull claims.
+                    if !self.record_self_restart_drain(
+                        "started",
+                        &running,
+                        &installed,
+                        0,
+                        &active_acp,
+                        now,
+                    ) {
+                        tracing::warn!(
+                            "skipping pre-restart ACP drain hold because Trail Rule record could not be written"
+                        );
+                        return;
+                    }
+                    self.self_restart_drain_started_at = Some(now);
+                    tracing::info!(
+                        "installed board commit {installed} differs from running {running}; pausing new claims to drain {} active ACP run(s) (limit {SELF_RESTART_ACP_DRAIN_SECS}s)",
+                        active_acp.len()
+                    );
+                    return;
+                }
+            };
+            let waited_secs = (now - drain_started).num_seconds().max(0);
+            if waited_secs < SELF_RESTART_ACP_DRAIN_SECS {
+                return;
+            }
+            tracing::warn!(
+                "pre-restart ACP drain timed out after {waited_secs}s with {} active ACP run(s) still running; proceeding with self-restart to {installed}",
+                active_acp.len()
+            );
+            let _ = self.record_self_restart_drain(
+                "timeout",
+                &running,
+                &installed,
+                waited_secs,
+                &active_acp,
+                now,
+            );
+        } else if let Some(drain_started) = self.self_restart_drain_started_at {
+            let waited_secs = (now - drain_started).num_seconds().max(0);
+            tracing::info!(
+                "pre-restart ACP drain completed in {waited_secs}s; proceeding with self-restart to {installed}"
+            );
+            let _ = self.record_self_restart_drain(
+                "drained",
+                &running,
+                &installed,
+                waited_secs,
+                &[],
+                now,
+            );
+        }
+        self.self_restart_needed = false;
+        self.self_restart_drain_started_at = None;
         if let Err(err) = self.save() {
             tracing::warn!("saving daemon state before self-restart: {err:#}");
         }
         tracing::info!(
-            "installed board commit {installed} differs from running {running} after deterministic deploy; triggering detached graceful self-restart"
+            "installed board commit {installed} differs from running {running} after deploy; triggering detached graceful self-restart"
         );
         match self.self_restarter.trigger_restart(&running, &installed) {
             Ok(()) => {
@@ -5937,7 +6067,6 @@ impl<T: T3 + 'static> Daemon<T> {
                 }
             }
         }
-        self.maybe_trigger_self_restart(now).await;
 
         let run_ids: Vec<RunId> = self.state.managed_runs.keys().cloned().collect();
         for run_id in run_ids {
@@ -6103,6 +6232,9 @@ impl<T: T3 + 'static> Daemon<T> {
                         );
                         let _ = self.db.remove_resource(&format!("run:{run_id}"));
                         self.state.managed_runs.remove(&run_id);
+                        if run.kind == RunKind::Review {
+                            self.self_restart_needed = true;
+                        }
                         let _ =
                             self.enqueue_transcript_archive(&run_id, Some(run.board.clone()), now);
                         if let Some(wt_id) = run.worktree_id.as_deref() {
@@ -6204,12 +6336,16 @@ impl<T: T3 + 'static> Daemon<T> {
                 }
                 let _ = self.db.remove_resource(&format!("run:{run_id}"));
                 self.state.managed_runs.remove(&run_id);
+                if run.kind == RunKind::Review {
+                    self.self_restart_needed = true;
+                }
                 let _ = self.enqueue_transcript_archive(&run_id, Some(run.board.clone()), now);
                 if let Some(wt_id) = run.worktree_id.as_deref() {
                     self.cleanup_worktree(wt_id, now).await;
                 }
             }
         }
+        self.maybe_trigger_self_restart(now).await;
         self.sync_resource_ledger(now);
         self.cleanup_ended_worktrees(now).await;
         let _ = self.flush_telemetry_outbox(now).await;
@@ -16308,6 +16444,161 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
 
         state.shutdown();
         server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn self_restart_drains_active_acp_runs_and_records_trail_on_drain_and_timeout() {
+        use std::sync::Mutex;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().to_path_buf());
+        let dev: DeviceName = "test-mac".parse().unwrap();
+        let config = Config {
+            server: Some("http://127.0.0.1:1".into()),
+            device: Some(dev.clone()),
+            ..Config::default()
+        };
+        let ctx = Ctx {
+            home: home.clone(),
+            config,
+            client: Client::new("http://127.0.0.1:1", "tok".into(), None, None).unwrap(),
+            device: dev,
+            repo: crate::identity::RepoInfo::default(),
+            known: None,
+        };
+
+        struct CountingRestarter {
+            running: String,
+            installed: String,
+            triggers: Arc<Mutex<Vec<(String, String)>>>,
+        }
+        impl SelfRestarter for CountingRestarter {
+            fn running_commit(&self) -> &str {
+                &self.running
+            }
+            fn installed_commit(&self) -> BoxFuture<'_, Option<String>> {
+                let installed = self.installed.clone();
+                Box::pin(async move { Some(installed) })
+            }
+            fn trigger_restart(&self, running: &str, installed: &str) -> Result<()> {
+                self.triggers
+                    .lock()
+                    .unwrap()
+                    .push((running.to_owned(), installed.to_owned()));
+                Ok(())
+            }
+        }
+
+        let triggers = Arc::new(Mutex::new(Vec::new()));
+        let mut daemon =
+            Daemon::new(ctx, T3Cli::locate(None)).with_self_restarter(CountingRestarter {
+                running: "111111111111".into(),
+                installed: "222222222222".into(),
+                triggers: Arc::clone(&triggers),
+            });
+        let t0 = chrono::Utc::now();
+
+        // 1. Active ACP run holds self-restart in drain mode (blocking new claims) until done.
+        let acp_run_id: RunId = "run-acp-drain-test".parse().unwrap();
+        daemon.state.managed_runs.insert(
+            acp_run_id.clone(),
+            ManagedRun {
+                run_id: acp_run_id.clone(),
+                board: "agent-board".parse().unwrap(),
+                task_id: None,
+                tasks: vec![],
+                kind: RunKind::Review,
+                runner: "acp".into(),
+                native_id: Some("sess-1".into()),
+                agent_id: None,
+                worktree_id: None,
+                worktree_path: None,
+                branch: None,
+                cost_units: 2,
+                title: "review test".into(),
+                started_at: t0,
+                last_renewed_at: None,
+                lease_expires_at: None,
+                noted: false,
+                waiting_external: false,
+                last_event_seq: 0,
+            },
+        );
+        daemon.self_restart_needed = true;
+        daemon.maybe_trigger_self_restart(t0).await;
+        assert!(
+            daemon.self_restart_draining(t0 + TimeDelta::seconds(5)),
+            "must enter pre-restart ACP drain mode while ACP run is active"
+        );
+        assert!(
+            triggers.lock().unwrap().is_empty(),
+            "must NOT trigger self-restart while ACP run is active"
+        );
+        let started_trail =
+            std::fs::read_to_string(home.state_dir().join("self-restart-drains.jsonl"))
+                .expect("Trail Rule started record must be written before entering drain");
+        assert!(
+            started_trail.contains("\"outcome\":\"started\"")
+                && started_trail.contains("run-acp-drain-test"),
+            "{started_trail}"
+        );
+
+        // Once the ACP run finishes, self-restart triggers immediately and writes a Trail record.
+        daemon.state.managed_runs.remove(&acp_run_id);
+        let t1 = t0 + TimeDelta::seconds(42);
+        daemon.maybe_trigger_self_restart(t1).await;
+        assert_eq!(
+            *triggers.lock().unwrap(),
+            vec![("111111111111".into(), "222222222222".into())]
+        );
+        let trail = std::fs::read_to_string(home.state_dir().join("self-restart-drains.jsonl"))
+            .expect("Trail Rule drain record must exist");
+        assert!(
+            trail.contains("\"outcome\":\"drained\"") && trail.contains("\"waited_secs\":42"),
+            "{trail}"
+        );
+
+        // 2. Bounded timeout: if an ACP run exceeds SELF_RESTART_ACP_DRAIN_SECS, logs timeout
+        //    Trail Rule record naming remaining ACP run(s) and proceeds with restart.
+        daemon.self_restart_triggered_at = None;
+        triggers.lock().unwrap().clear();
+        let stuck_run_id: RunId = "run-acp-stuck-test".parse().unwrap();
+        daemon.state.managed_runs.insert(
+            stuck_run_id.clone(),
+            ManagedRun {
+                run_id: stuck_run_id.clone(),
+                board: "agent-board".parse().unwrap(),
+                task_id: None,
+                tasks: vec![],
+                kind: RunKind::Review,
+                runner: "acp".into(),
+                native_id: Some("sess-2".into()),
+                agent_id: None,
+                worktree_id: None,
+                worktree_path: None,
+                branch: None,
+                cost_units: 2,
+                title: "review stuck".into(),
+                started_at: t1,
+                last_renewed_at: None,
+                lease_expires_at: None,
+                noted: false,
+                waiting_external: false,
+                last_event_seq: 0,
+            },
+        );
+        daemon.self_restart_needed = true;
+        daemon.maybe_trigger_self_restart(t1).await;
+        assert!(triggers.lock().unwrap().is_empty());
+        let t2 = t1 + TimeDelta::seconds(SELF_RESTART_ACP_DRAIN_SECS);
+        daemon.maybe_trigger_self_restart(t2).await;
+        assert_eq!(triggers.lock().unwrap().len(), 1);
+        let trail =
+            std::fs::read_to_string(home.state_dir().join("self-restart-drains.jsonl")).unwrap();
+        assert!(
+            trail.contains("\"outcome\":\"timeout\"") && trail.contains("run-acp-stuck-test"),
+            "{trail}"
+        );
     }
 
     #[test]

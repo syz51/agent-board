@@ -55,7 +55,22 @@ pub const DET_AFTER_MERGE_SKIPPED_PREFIX: &str =
 const SKIPPED_SUMMARY_PREFIX: &str = "left out because ssh could not connect:";
 
 /// Maximum wall-clock timeout for a deterministic `deploy/upgrade.sh --yes <sha>` execution.
-const DEPLOY_UPGRADE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const DEPLOY_UPGRADE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// Grace period after sending `SIGTERM` to `deploy/upgrade.sh`'s process group on timeout so
+/// its `EXIT`/`TERM` trap can release the server upgrade lock before falling back to `SIGKILL`.
+const DEPLOY_UPGRADE_TERM_GRACE: Duration = Duration::from_secs(15);
+
+/// Returns `true` when `deploy/upgrade.sh` output indicates transient server upgrade lock
+/// acquisition contention rather than a permanent deploy or unlock error.
+fn is_upgrade_lock_contention(output: &str) -> bool {
+    let lower = output.to_ascii_lowercase();
+    if lower.contains("could not release the lock") {
+        return false;
+    }
+    lower.contains("could not take the upgrade lock")
+        || (lower.contains(" holds ") && lower.contains("agent-board-upgrade.lock"))
+}
 
 /// Single source of truth for matching standard mechanical `deploy/upgrade.sh --yes`
 /// `after merge:` checks, shared with `board-server`.
@@ -223,27 +238,132 @@ impl RealUpgradeDeployer {
         project: &Path,
         args: &[&str],
     ) -> Result<(i32, String, String)> {
+        Self::run_script_with_timeout(
+            script,
+            project,
+            args,
+            DEPLOY_UPGRADE_TIMEOUT,
+            DEPLOY_UPGRADE_TERM_GRACE,
+        )
+        .await
+    }
+
+    async fn run_script_with_timeout(
+        script: &Path,
+        project: &Path,
+        args: &[&str],
+        timeout: Duration,
+        term_grace: Duration,
+    ) -> Result<(i32, String, String)> {
+        use tokio::io::AsyncReadExt as _;
+
         let joined = args.join(" ");
-        let child = tokio::process::Command::new(script)
-            .args(args)
+        let mut cmd = tokio::process::Command::new(script);
+        cmd.args(args)
             .current_dir(project)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        cmd.process_group(0);
+
+        let mut child = cmd
             .spawn()
             .with_context(|| format!("spawning {} {joined}", script.display()))?;
-        let Ok(out) = tokio::time::timeout(DEPLOY_UPGRADE_TIMEOUT, child.wait_with_output()).await
-        else {
-            bail!(
-                "deploy/upgrade.sh {joined} timed out after {}s",
-                DEPLOY_UPGRADE_TIMEOUT.as_secs()
-            );
+        #[cfg(unix)]
+        struct ProcessGroupGuard {
+            pgid: Option<rustix::process::Pid>,
+            armed: bool,
+        }
+        #[cfg(unix)]
+        impl Drop for ProcessGroupGuard {
+            fn drop(&mut self) {
+                if self.armed
+                    && let Some(pgid) = self.pgid
+                {
+                    let _ =
+                        rustix::process::kill_process_group(pgid, rustix::process::Signal::TERM);
+                }
+            }
+        }
+        #[cfg(unix)]
+        let pgid = child
+            .id()
+            .and_then(|raw| i32::try_from(raw).ok())
+            .and_then(rustix::process::Pid::from_raw);
+        #[cfg(unix)]
+        let mut pg_guard = ProcessGroupGuard { pgid, armed: true };
+        let mut stdout_pipe = child.stdout.take();
+        let mut stderr_pipe = child.stderr.take();
+        let stdout_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            if let Some(ref mut out) = stdout_pipe {
+                let _ = out.read_to_end(&mut buf).await;
+            }
+            buf
+        });
+        let stderr_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            if let Some(ref mut err) = stderr_pipe {
+                let _ = err.read_to_end(&mut buf).await;
+            }
+            buf
+        });
+
+        let status = match tokio::time::timeout(timeout, child.wait()).await {
+            Ok(res) => {
+                #[cfg(unix)]
+                {
+                    pg_guard.armed = false;
+                }
+                res.context("waiting for deploy/upgrade.sh")?
+            }
+            Err(_) => {
+                // Gracefully signal the entire process group with SIGTERM first so
+                // `deploy/upgrade.sh`'s trap releases the server lock and cleans up child SSH
+                // processes instead of leaking `/opt/agent-board/.git/agent-board-upgrade.lock`.
+                #[cfg(unix)]
+                if let Some(pgid) = pgid {
+                    let _ =
+                        rustix::process::kill_process_group(pgid, rustix::process::Signal::TERM);
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = child.start_kill();
+                }
+
+                if tokio::time::timeout(term_grace, child.wait())
+                    .await
+                    .is_err()
+                {
+                    #[cfg(unix)]
+                    if let Some(pgid) = pgid {
+                        let _ = rustix::process::kill_process_group(
+                            pgid,
+                            rustix::process::Signal::KILL,
+                        );
+                    }
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                }
+                #[cfg(unix)]
+                {
+                    pg_guard.armed = false;
+                }
+                stdout_task.abort();
+                stderr_task.abort();
+                bail!(
+                    "deploy/upgrade.sh {joined} timed out after {}s",
+                    timeout.as_secs()
+                );
+            }
         };
-        let out = out.context("waiting for deploy/upgrade.sh")?;
-        let exit_code = out.status.code().unwrap_or(-1);
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let stderr = String::from_utf8_lossy(&out.stderr);
+
+        let stdout_bytes = stdout_task.await.unwrap_or_default();
+        let stderr_bytes = stderr_task.await.unwrap_or_default();
+        let exit_code = status.code().unwrap_or(-1);
+        let stdout = String::from_utf8_lossy(&stdout_bytes);
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         let combined = format!("{stdout}\n{stderr}");
         let output_tail = if exit_code == 3 {
             // On exit 3 (`--skip-unreachable`), `deploy/upgrade.sh` prints the `done:`
@@ -1150,12 +1270,13 @@ impl DeterministicRunner {
         } else {
             members.len() - 1
         };
-        let tip_sha = members[tip_idx].sha.clone();
-        let tip_pr_url = members[tip_idx].pr_url.clone();
+        let mut tip_sha = members[tip_idx].sha.clone();
+        let mut tip_pr_url = members[tip_idx].pr_url.clone();
+        let tip_ready_at = members[tip_idx].ready_at;
 
         // Keep only tasks whose merge commit is covered by `tip_sha` (or all members when
         // running against a non-git test directory with a fake deployer).
-        let covered: Vec<TrainMember> = if !is_git_repo {
+        let mut covered: Vec<TrainMember> = if !is_git_repo {
             members
         } else {
             let proj_ref = proj.as_path();
@@ -1171,14 +1292,19 @@ impl DeterministicRunner {
         };
         let oldest_ready_at = covered.iter().map(|m| m.ready_at).min().unwrap_or(now);
 
-        // Wait for `main` CI `image` job on `tip_sha` before deploying.
+        // Wait for `main` CI `image` job on `tip_sha` before deploying. Measure `tip_sha`'s
+        // pending timeout from `tip_sha`'s own `ready_at` (not `oldest_ready_at`, which would
+        // falsely time out a freshly merged tip when an older train member waited >30m). If an
+        // older train member has waited past `PR_HOLD_WAIT` while `tip_sha` is still legitimately
+        // building, deploy the newest earlier commit in the train whose `image` check is already
+        // green so older tasks never starve behind continuous merges (`agent-board-904`).
         match gh
             .commit_check_status(&proj, tip_pr_url.as_deref(), &tip_sha, "image")
             .await
         {
             Ok(Checks::Passed) => {}
             Ok(Checks::Pending) => {
-                if now - oldest_ready_at >= PR_HOLD_WAIT {
+                if now - tip_ready_at >= PR_HOLD_WAIT {
                     let reason = format!(
                         "main CI `image` check on {tip_sha} stayed pending past {}m",
                         PR_HOLD_WAIT.num_minutes()
@@ -1198,12 +1324,102 @@ impl DeterministicRunner {
                     .await?;
                     return Ok(MergeOutcome::FallbackToAfterMergeJudge { reason });
                 }
-                return Ok(MergeOutcome::Deferred {
-                    reason: format!(
-                        "waiting for main CI `image` job on deploy train tip {tip_sha}"
-                    ),
-                    pr_head_sha: Some(tip_sha),
-                });
+                let mut green_candidates: Vec<(String, Option<String>)> = Vec::new();
+                if now - oldest_ready_at >= PR_HOLD_WAIT {
+                    let mut checked_shas: BTreeSet<String> = BTreeSet::new();
+                    checked_shas.insert(tip_sha.clone());
+                    for member in covered.iter().rev() {
+                        if !checked_shas.insert(member.sha.clone()) {
+                            continue;
+                        }
+                        if matches!(
+                            gh.commit_check_status(
+                                &proj,
+                                member.pr_url.as_deref(),
+                                &member.sha,
+                                "image",
+                            )
+                            .await,
+                            Ok(Checks::Passed)
+                        ) {
+                            green_candidates.push((member.sha.clone(), member.pr_url.clone()));
+                        }
+                    }
+                }
+                let green_fallback = if green_candidates.is_empty() {
+                    None
+                } else if is_git_repo && green_candidates.len() > 1 {
+                    let shas: Vec<&str> =
+                        green_candidates.iter().map(|(s, _)| s.as_str()).collect();
+                    let best_idx = select_deploy_train_tip(&proj, &shas).await;
+                    Some(green_candidates.swap_remove(best_idx))
+                } else {
+                    Some(green_candidates.remove(0))
+                };
+                if let Some((green_sha, green_pr_url)) = green_fallback {
+                    let green_idx_cutoff = covered
+                        .iter()
+                        .rposition(|m| m.sha == green_sha)
+                        .unwrap_or(0);
+                    let narrowed: Vec<TrainMember> = if !is_git_repo {
+                        covered.into_iter().take(green_idx_cutoff + 1).collect()
+                    } else {
+                        let proj_ref = proj.as_path();
+                        let green_ref = green_sha.as_str();
+                        join_all(covered.into_iter().map(|m| async move {
+                            let ok = m.sha == green_ref
+                                || git_is_ancestor(proj_ref, &m.sha, green_ref).await;
+                            (ok, m)
+                        }))
+                        .await
+                        .into_iter()
+                        .filter_map(|(ok, m)| ok.then_some(m))
+                        .collect()
+                    };
+                    if !narrowed.is_empty() {
+                        tracing::info!(
+                            "deploy train tip {tip_sha} CI still pending while older tasks waited past {}m; deploying newest green commit {green_sha} covering {} task(s)",
+                            PR_HOLD_WAIT.num_minutes(),
+                            narrowed.len()
+                        );
+                        tip_sha = green_sha;
+                        tip_pr_url = green_pr_url;
+                        covered = narrowed;
+                    } else {
+                        return Ok(MergeOutcome::Deferred {
+                            reason: format!(
+                                "waiting for main CI `image` job on deploy train tip {tip_sha}"
+                            ),
+                            pr_head_sha: Some(tip_sha),
+                        });
+                    }
+                } else if now - oldest_ready_at >= PR_HOLD_WAIT * 2 {
+                    let reason = format!(
+                        "deploy train waited past {}m without any green main CI `image` check (tip {tip_sha} still pending)",
+                        (PR_HOLD_WAIT * 2).num_minutes()
+                    );
+                    let text = clip_note(format!(
+                        "{DET_AFTER_MERGE_FALLBACK_PREFIX} ({reason}). Falling back to LLM after-merge review judge."
+                    ));
+                    try_join_all(covered.iter().map(|m| {
+                        add_note(
+                            client,
+                            &m.detail.task.id,
+                            agent,
+                            NoteKind::Finding,
+                            text.clone(),
+                        )
+                    }))
+                    .await?;
+                    return Ok(MergeOutcome::FallbackToAfterMergeJudge { reason });
+                } else {
+                    return Ok(MergeOutcome::Deferred {
+                        reason: format!(
+                            "waiting for main CI `image` job on deploy train tip {tip_sha}"
+                        ),
+                        pr_head_sha: Some(tip_sha),
+                    });
+                }
             }
             Ok(Checks::Failed(names)) => {
                 let reason = format!(
@@ -1402,6 +1618,15 @@ impl DeterministicRunner {
                 } else {
                     out.output_tail
                 };
+                if is_upgrade_lock_contention(&tail)
+                    && (now - tip_ready_at < PR_HOLD_WAIT
+                        || now - oldest_ready_at < PR_HOLD_WAIT * 2)
+                {
+                    return Ok(MergeOutcome::Deferred {
+                        reason: format!("server upgrade lock is busy; retrying later ({tail})"),
+                        pr_head_sha: Some(tip_sha),
+                    });
+                }
                 let reason = format!(
                     "{check_cmd} (train [{}]) exited {}: {tail}",
                     train_ids.join(", "),
@@ -2073,6 +2298,23 @@ impl DeterministicRunner {
                 } else {
                     out.output_tail
                 };
+                let ready_at = detail
+                    .notes
+                    .iter()
+                    .rev()
+                    .find(|n| {
+                        n.id > pass.id
+                            && n.agent.source() == AgentSource::Dispatch
+                            && n.text.starts_with(AFTER_MERGE_READY_NOTE)
+                    })
+                    .map(|n| n.at)
+                    .unwrap_or(pass.at);
+                if is_upgrade_lock_contention(&tail) && now - ready_at < PR_HOLD_WAIT {
+                    return Ok(MergeOutcome::Deferred {
+                        reason: format!("server upgrade lock is busy; retrying later ({tail})"),
+                        pr_head_sha: Some(sha),
+                    });
+                }
                 let reason = format!("{check_cmd} exited {}: {tail}", out.exit_code);
                 let text = clip_note(format!(
                     "{DET_AFTER_MERGE_FALLBACK_PREFIX} ({reason}). Falling back to LLM after-merge review judge."
@@ -3383,5 +3625,449 @@ mod tests {
         let parsed = parse_skipped_upgrade_output(&out3.output_tail, sha);
         assert_eq!(parsed.skipped_hosts, vec!["asleep-mac".to_owned()]);
         assert_eq!(parsed.catch_up_command, catch_up);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_script_timeout_sends_sigterm_to_process_group_so_trap_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("slow-upgrade.sh");
+        let marker = dir.path().join("lock-released");
+        crate::test_script::write_script(
+            &script,
+            &format!(
+                "#!/bin/sh\n\
+                 release() {{ echo released > \"{}\"; }}\n\
+                 trap release EXIT\n\
+                 trap 'exit 130' TERM\n\
+                 sleep 30 &\n\
+                 wait $!\n",
+                marker.display()
+            ),
+        );
+        let err = RealUpgradeDeployer::run_script_with_timeout(
+            &script,
+            dir.path(),
+            &[],
+            Duration::from_millis(800),
+            Duration::from_secs(3),
+        )
+        .await
+        .expect_err("slow upgrade script must time out");
+        assert!(err.to_string().contains("timed out"), "{err:#}");
+        assert_eq!(
+            std::fs::read_to_string(&marker)
+                .expect("SIGTERM trap must run to release server lock before timeout returns")
+                .trim(),
+            "released"
+        );
+    }
+
+    #[tokio::test]
+    async fn deterministic_deploy_defers_on_lock_contention_and_handles_fresh_tip_ci() {
+        use std::sync::{Arc, Mutex};
+
+        use board_proto::{
+            AddNote, AgentRole, BoardSlug, CreateBoard, CreateRun, CreateTask, DeviceName,
+            Priority, RegisterAgent, Runtime, UpdateRun,
+        };
+        use board_server::{AppState, Clock as _, Db, ManualClock, ServerConfig};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("board.db");
+        let db = Db::open(&db_path).unwrap();
+        let now: Timestamp = "2026-12-22T12:00:00Z".parse().unwrap();
+        let clock = Arc::new(ManualClock::new(now));
+        let state = AppState::new(db, &ServerConfig::new(db_path), clock.clone());
+        let dev: DeviceName = "mac-deploy".parse().unwrap();
+        let token = state.create_device(&dev, true).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_state = state.clone();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, board_server::app(srv_state)).await;
+        });
+
+        let base = format!("http://{addr}");
+        let dispatch_id: AgentId = "dispatch:mac-deploy".parse().unwrap();
+        let worker_id: AgentId = "t3:worker-deploy-fix".parse().unwrap();
+        let reviewer_id: AgentId = "t3:reviewer-deploy-fix".parse().unwrap();
+        let board_slug: BoardSlug = "agent-board".parse().unwrap();
+        let repo = "github.com/example/agent-board";
+
+        let client = Client::new(&base, token.clone(), Some(dispatch_id.clone()), None).unwrap();
+        let worker_client =
+            Client::new(&base, token.clone(), Some(worker_id.clone()), None).unwrap();
+        let reviewer_client = Client::new(&base, token, Some(reviewer_id.clone()), None).unwrap();
+
+        for (c, aid, role) in [
+            (&client, &dispatch_id, AgentRole::Coordinator),
+            (&worker_client, &worker_id, AgentRole::Worker),
+            (&reviewer_client, &reviewer_id, AgentRole::Worker),
+        ] {
+            c.register(&RegisterAgent {
+                id: aid.clone(),
+                runtime: Runtime::Antigravity,
+                device: dev.clone(),
+                role,
+                title: None,
+                repo: Some(repo.into()),
+                branch: Some("main".into()),
+                cwd: None,
+                native_ids: BTreeMap::new(),
+                forked_from: None,
+            })
+            .await
+            .unwrap();
+        }
+        let board = client
+            .create_board(&CreateBoard {
+                slug: board_slug.clone(),
+                title: "agent-board".into(),
+                goal: "Ship".into(),
+                repos: vec![repo.into()],
+                autopilot: true,
+                temporary: false,
+                home_devices: vec![dev.clone()],
+            })
+            .await
+            .unwrap();
+
+        const SHA_OLD: &str = "1111111111111111111111111111111111111111";
+        const SHA_TIP: &str = "2222222222222222222222222222222222222222";
+        const PR_OLD: &str = "https://github.com/example/agent-board/pull/901";
+        const PR_TIP: &str = "https://github.com/example/agent-board/pull/902";
+
+        let setup_merged_task = |title: &str, pr_url: &str, merge_sha: &str| {
+            let worker_client = worker_client.clone();
+            let reviewer_client = reviewer_client.clone();
+            let client = client.clone();
+            let board_slug = board_slug.clone();
+            let worker_id = worker_id.clone();
+            let reviewer_id = reviewer_id.clone();
+            let dispatch_id = dispatch_id.clone();
+            let dev = dev.clone();
+            let title = title.to_owned();
+            let pr_url = pr_url.to_owned();
+            let merge_sha = merge_sha.to_owned();
+            async move {
+                let task = worker_client
+                    .create_task(&CreateTask {
+                        board: board_slug.clone(),
+                        title,
+                        body: "Deploy".into(),
+                        acceptance: "deploy/upgrade.sh --yes".into(),
+                        priority: Priority::P2,
+                        parent: None,
+                        blockers: vec![],
+                        auto: Some(true),
+                        not_before: None,
+                        rank: None,
+                        rank_top: false,
+                        claim: true,
+                        agent: worker_id.clone(),
+                        repo: Some(repo.into()),
+                        weight: None,
+                        resource_units: None,
+                        requires: vec![],
+                        tolerations: vec![],
+                        conflict_keys: vec![],
+                        affinity: None,
+                        preferred_runner: None,
+                        origin: None,
+                        size: None,
+                        before: None,
+                        after: None,
+                        expedited: None,
+                    })
+                    .await
+                    .unwrap();
+                worker_client
+                    .update_task(
+                        &task.id,
+                        &UpdateTask {
+                            agent: Some(worker_id.clone().into()),
+                            version: task.version,
+                            status: Some(TaskStatus::Review),
+                            title: None,
+                            body: None,
+                            acceptance: None,
+                            priority: None,
+                            blockers: None,
+                            blocked_reason: None,
+                            auto: None,
+                            not_before: None,
+                            rank: None,
+                            owner: None,
+                            reason: None,
+                            repo: None,
+                            weight: None,
+                            resource_units: None,
+                            requires: None,
+                            tolerations: None,
+                            conflict_keys: None,
+                            affinity: None,
+                            preferred_runner: None,
+                            size: None,
+                            cooled: None,
+                            before: None,
+                            after: None,
+                            expedited: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let run = client
+                    .create_run(&CreateRun {
+                        task_id: Some(task.id.clone()),
+                        board: Some(board_slug.clone()),
+                        kind: RunKind::Review,
+                        origin: RunOrigin::Managed,
+                        device: dev,
+                        runner: "acp".into(),
+                        agent_id: Some(reviewer_id.clone()),
+                        state: Some(RunState::Running),
+                        lease_ttl_secs: Some(180),
+                        lease_expires_at: None,
+                        worktree_branch: None,
+                        cwd: None,
+                        title: Some("review".into()),
+                        attach_hint: None,
+                        cost_units: 2,
+                        policy_version: None,
+                        conflict_keys: vec![],
+                    })
+                    .await
+                    .unwrap();
+                let pass = reviewer_client
+                    .add_note(
+                        &task.id,
+                        &AddNote {
+                            agent: reviewer_id.clone(),
+                            kind: NoteKind::Decision,
+                            text: format!(
+                                "review: pass. Verified.\ncheck: cargo test => 0\nafter merge: deploy/upgrade.sh --yes\nhead: {merge_sha}\npr: {pr_url}"
+                            ),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                client
+                    .update_run(
+                        &run.id,
+                        &UpdateRun {
+                            state: Some(RunState::Succeeded),
+                            ..UpdateRun::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let ready = format!(
+                    "{AFTER_MERGE_READY_NOTE} (pass #{}):\npr: {pr_url}\ncommit: {merge_sha}\nbase: main\nleft: deploy/upgrade.sh --yes",
+                    pass.id
+                );
+                client
+                    .add_note(
+                        &task.id,
+                        &AddNote {
+                            agent: dispatch_id,
+                            kind: NoteKind::Note,
+                            text: ready,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                task.id
+            }
+        };
+
+        // 1. Server upgrade lock contention defers within PR_HOLD_WAIT instead of LLM fallback.
+        let t_lock = setup_merged_task("Lock contention task", PR_OLD, SHA_OLD).await;
+        struct MapGh {
+            checks: BTreeMap<String, Checks>,
+        }
+        impl Gh for MapGh {
+            fn view<'a>(&'a self, _: &'a Path, url: &'a str) -> BoxFuture<'a, Result<PullRequest>> {
+                let url = url.to_owned();
+                let sha = if url.ends_with("/901") {
+                    SHA_OLD
+                } else {
+                    SHA_TIP
+                };
+                Box::pin(async move {
+                    Ok(PullRequest {
+                        url,
+                        state: PrState::Merged,
+                        draft: false,
+                        base_ref: "main".into(),
+                        head_ref: "branch".into(),
+                        head_oid: sha.into(),
+                        cross_repository: false,
+                        merge_commit: Some(sha.into()),
+                        merge_state: crate::gh::MergeState::Clean,
+                        review_decision: crate::gh::ReviewDecision::Approved,
+                        checks: Checks::Passed,
+                        passed_checks: vec!["rust".into()],
+                    })
+                })
+            }
+            fn ready<'a>(&'a self, _: &'a Path, _: &'a str) -> BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn merge<'a>(
+                &'a self,
+                _: &'a Path,
+                _: &'a str,
+                _: &'a str,
+            ) -> BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn update_branch<'a>(
+                &'a self,
+                _: &'a Path,
+                _: &'a str,
+            ) -> BoxFuture<'a, Result<crate::gh::Updated>> {
+                Box::pin(async { Ok(crate::gh::Updated::Done) })
+            }
+            fn commit_check_status<'a>(
+                &'a self,
+                _: &'a Path,
+                _: Option<&'a str>,
+                sha: &'a str,
+                _: &'a str,
+            ) -> BoxFuture<'a, Result<Checks>> {
+                let status = self.checks.get(sha).cloned().unwrap_or(Checks::Passed);
+                Box::pin(async move { Ok(status) })
+            }
+        }
+        struct LockBusyDeployer {
+            calls: Mutex<Vec<String>>,
+        }
+        impl UpgradeDeployer for LockBusyDeployer {
+            fn run_upgrade<'a>(
+                &'a self,
+                _: &'a Path,
+                sha: &'a str,
+            ) -> BoxFuture<'a, Result<UpgradeRunOutput>> {
+                self.calls.lock().unwrap().push(sha.to_owned());
+                Box::pin(async {
+                    Ok(UpgradeRunOutput {
+                        exit_code: 1,
+                        output_tail: "upgrade: upgrade 20261222T111518Z-64368 holds /opt/agent-board/.git/agent-board-upgrade.lock\nupgrade: could not take the upgrade lock on sai".into(),
+                    })
+                })
+            }
+        }
+        let gh_all_pass = MapGh {
+            checks: BTreeMap::from([
+                (SHA_OLD.to_owned(), Checks::Passed),
+                (SHA_TIP.to_owned(), Checks::Passed),
+            ]),
+        };
+        let busy_deployer = LockBusyDeployer {
+            calls: Mutex::new(Vec::new()),
+        };
+        let runner = DeterministicRunner::new();
+        let mut merges = BTreeMap::new();
+        let proj = dir.path().to_path_buf();
+        let out_lock = runner
+            .execute_merge_with_deployer(
+                &board,
+                &t_lock,
+                &dispatch_id,
+                &client,
+                &gh_all_pass,
+                &busy_deployer,
+                |_| proj.clone(),
+                &mut merges,
+                now,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(out_lock, MergeOutcome::Deferred { ref reason, .. } if reason.contains("upgrade lock is busy")),
+            "lock contention within PR_HOLD_WAIT must defer without LLM fallback: {out_lock:?}"
+        );
+        let d_lock = client.task(&t_lock).await.unwrap();
+        assert!(
+            !d_lock
+                .notes
+                .iter()
+                .any(|n| n.text.starts_with(DET_AFTER_MERGE_FALLBACK_PREFIX)),
+            "deferred lock contention must not post fallback finding note"
+        );
+        assert!(
+            !is_upgrade_lock_contention(
+                "upgrade: could not release the lock: remove /opt/agent-board/.git/agent-board-upgrade.lock on sai"
+            ),
+            "post-failure unlock errors must NOT be misclassified as lock contention"
+        );
+
+        // 2. Deploy train with an older member (>30m) and a freshly merged tip (<30m, CI pending):
+        //    must NOT falsely report tip_sha CI timed out; deploys the newest green commit instead.
+        let t_old = setup_merged_task("Old train member", PR_OLD, SHA_OLD).await;
+        clock.advance(PR_HOLD_WAIT + chrono::TimeDelta::minutes(5));
+        let t_new = setup_merged_task("Fresh train tip", PR_TIP, SHA_TIP).await;
+        let now_after = clock.now();
+
+        let gh_old_green_tip_pending = MapGh {
+            checks: BTreeMap::from([
+                (SHA_OLD.to_owned(), Checks::Passed),
+                (SHA_TIP.to_owned(), Checks::Pending),
+            ]),
+        };
+        struct RecordingOkDeployer {
+            calls: Mutex<Vec<String>>,
+        }
+        impl UpgradeDeployer for RecordingOkDeployer {
+            fn run_upgrade<'a>(
+                &'a self,
+                _: &'a Path,
+                sha: &'a str,
+            ) -> BoxFuture<'a, Result<UpgradeRunOutput>> {
+                self.calls.lock().unwrap().push(sha.to_owned());
+                Box::pin(async {
+                    Ok(UpgradeRunOutput {
+                        exit_code: 0,
+                        output_tail: "ok".into(),
+                    })
+                })
+            }
+        }
+        let ok_deployer = RecordingOkDeployer {
+            calls: Mutex::new(Vec::new()),
+        };
+        let out_train = runner
+            .execute_deploy_train_with_deployer(
+                &board,
+                &[t_old.clone(), t_new.clone()],
+                &dispatch_id,
+                &client,
+                &gh_old_green_tip_pending,
+                &ok_deployer,
+                |_| proj.clone(),
+                &mut merges,
+                now_after,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(out_train, MergeOutcome::MergedAndDone { merge_commit: Some(ref c), .. } if c == SHA_OLD),
+            "train must deploy newest green commit SHA_OLD instead of timing out fresh tip: {out_train:?}"
+        );
+        assert_eq!(*ok_deployer.calls.lock().unwrap(), vec![SHA_OLD.to_owned()]);
+        assert_eq!(
+            client.task(&t_old).await.unwrap().task.status,
+            TaskStatus::Done
+        );
+        assert_eq!(
+            client.task(&t_new).await.unwrap().task.status,
+            TaskStatus::Review,
+            "newer pending task must remain in review for the next deploy train"
+        );
+
+        state.shutdown();
+        server_handle.abort();
     }
 }

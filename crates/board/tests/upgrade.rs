@@ -136,6 +136,11 @@ info)
     case " ${STUB_FAIL_PULL_HOSTS:-} " in
     *" $host "*) echo "pull failed on $host" >&2; exit 1 ;;
     esac
+    if [ -n "${STUB_FAIL_PULL_PREFIX:-}" ]; then
+        case "$3" in
+        "${STUB_FAIL_PULL_PREFIX}"*) echo "pull failed for $3" >&2; exit 1 ;;
+        esac
+    fi
     if [ "$is_server" = yes ]; then
         echo "$3" >> "$STATE/pulled"
     else
@@ -722,8 +727,10 @@ fn with_yes_it_verifies_pulls_backs_up_and_upgrades_the_server_then_every_device
             "server backup".to_string(),
             format!("server up {n}"),
             format!("server rm built-{o}"),
+            "board-host server-lock-touch".to_string(),
             format!("local install {new} commit={n}"),
             "local restart".to_string(),
+            "board-host server-lock-touch".to_string(),
             "laptop device-upgrade".to_string(),
             format!("laptop install {new} commit={n}"),
             "laptop restart".to_string(),
@@ -1691,7 +1698,7 @@ fn a_held_lock_stops_the_run_and_a_stale_one_is_replaced() {
     assert_eq!(env.server_head(), env.main[0]);
     assert!(env.lock().exists(), "another run's lock was removed");
 
-    // A lock over two hours old is from a run that died.
+    // A lock idle for over 30 minutes is from a run that died and is replaced.
     let touched = Command::new("touch")
         .args(["-t", "202001010000"])
         .arg(env.lock())
@@ -1702,6 +1709,7 @@ fn a_held_lock_stops_the_run_and_a_stale_one_is_replaced() {
     let (_, err) = text(&out);
     assert!(out.status.success(), "{err}");
     assert!(err.contains("replacing the lock"), "{err}");
+    assert!(err.contains("30 minutes"), "{err}");
     assert_eq!(env.server_head(), env.main[1]);
     assert!(!env.lock().exists());
 }
@@ -2575,6 +2583,129 @@ fn install_image_pulls_verified_digest_on_docker_hosts_and_falls_back_to_compres
     let err = fails(env.run(&[new], &[]));
     assert!(
         err.contains("pull= is only valid with install=image"),
+        "{err}"
+    );
+}
+
+#[test]
+fn install_image_mirror_pulls_verified_digest_and_falls_back_cleanly() {
+    let env = Env::new();
+    let old = &env.main[0];
+    let new = &env.main[1];
+    let digest_hex = digest(new);
+    let canonical = format!("{IMAGE}@sha256:{digest_hex}");
+    let mirrored = format!("mirror.example.test/syz51/agent-board@sha256:{digest_hex}");
+
+    let vps_bin = env.root.join("state/board-svps");
+    let reset_bin = |rev: &str| {
+        common::script::write_script(
+            &vps_bin,
+            &format!("#!/bin/sh\necho \"board 0.1.0 ({})\"\n", &rev[..12]),
+        );
+    };
+    reset_bin(old);
+
+    let conf = env.root.join("hosts.conf");
+    fs::write(
+        &conf,
+        format!(
+            "server board-host clone={} db={} port=7377\n\
+             device local\n\
+             device svps watch=no install=image mirror=mirror.example.test bin={}\n",
+            env.root.join("server").display(),
+            env.root.join("data/board.db").display(),
+            vps_bin.display(),
+        ),
+    )
+    .unwrap();
+
+    // 1. Happy path: mirror pulls exact provenance-verified digest and cleans it up.
+    let stdout = succeeds(env.run(&["--yes", new], &[("STUB_DOCKER_HOSTS", "svps")]));
+    let log = env.read("log");
+    assert!(
+        stdout.contains("via mirror mirror.example.test"),
+        "{stdout}"
+    );
+    assert!(
+        log.contains(&format!("svps pull {mirrored}"))
+            && log.contains(&format!("svps create-extract {mirrored}"))
+            && log.contains(&format!("svps rm {mirrored}"))
+            && !log.contains(&format!("svps pull {canonical}")),
+        "expected mirror digest pull without canonical pull:\n{log}"
+    );
+
+    // 2. When mirror pull fails, falls back to canonical GHCR digest before SSH transfer.
+    reset_bin(old);
+    env.clear_log();
+    succeeds(env.run(
+        &["--yes", new],
+        &[
+            ("STUB_DOCKER_HOSTS", "svps"),
+            ("STUB_FAIL_PULL_PREFIX", "mirror.example.test/"),
+        ],
+    ));
+    let log = env.read("log");
+    assert!(
+        log.contains(&format!("svps pull {canonical}"))
+            && log.contains(&format!("svps rm {canonical}"))
+            && !log.contains("server-extract-bin"),
+        "mirror failure should fall back to canonical digest pull:\n{log}"
+    );
+
+    // 3. Config validation for mirror= and BOARD_DOCKER_PULL_TIMEOUT_SECS.
+    let err = fails(env.run(&[new], &[("BOARD_DOCKER_PULL_TIMEOUT_SECS", "0")]));
+    assert!(
+        err.contains("BOARD_DOCKER_PULL_TIMEOUT_SECS must be a positive integer"),
+        "{err}"
+    );
+
+    fs::write(
+        &conf,
+        format!(
+            "server board-host clone={} db={} port=7377\n\
+             device svps install=image pull=no mirror=mirror.example.test bin={}\n",
+            env.root.join("server").display(),
+            env.root.join("data/board.db").display(),
+            vps_bin.display(),
+        ),
+    )
+    .unwrap();
+    let err = fails(env.run(&[new], &[]));
+    assert!(
+        err.contains("mirror= cannot be combined with pull=no"),
+        "{err}"
+    );
+
+    fs::write(
+        &conf,
+        format!(
+            "server board-host clone={} db={} port=7377\n\
+             device svps install=image mirror=https://bad.example bin={}\n",
+            env.root.join("server").display(),
+            env.root.join("data/board.db").display(),
+            vps_bin.display(),
+        ),
+    )
+    .unwrap();
+    let err = fails(env.run(&[new], &[]));
+    assert!(
+        err.contains("mirror must be a registry host or host:port"),
+        "{err}"
+    );
+
+    fs::write(
+        &conf,
+        format!(
+            "server board-host clone={} db={} port=7377\n\
+             device laptop mirror=mirror.example.test\n",
+            env.root.join("server").display(),
+            env.root.join("data/board.db").display(),
+        ),
+    )
+    .unwrap();
+    let err = fails(env.run(&[new], &[]));
+    assert!(
+        err.contains("mirror= is only valid with install=image"),
         "{err}"
     );
 }

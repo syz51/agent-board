@@ -322,7 +322,7 @@ outside the repository:
 ```text
 # server <ssh-target> [clone=/opt/agent-board] [db=/var/lib/agent-board/board.db] [port=7377] [identity=FILE]
 server root@board-host
-# device local | <ssh-target> [identity=FILE] [watch=no] [install=cargo|image] [bin=/usr/local/bin/board] [pull=auto|yes|no]
+# device local | <ssh-target> [identity=FILE] [watch=no] [install=cargo|image] [bin=/usr/local/bin/board] [pull=auto|yes|no] [mirror=HOST]
 device local
 device user@laptop identity=~/.ssh/id_ed25519_board
 device user@spare watch=no
@@ -340,8 +340,12 @@ directory is not writable by the SSH user):
   machine.
 - On remote Docker-enabled `linux/amd64` hosts when `--build` is not set and `pull` is not
   `no` (default `pull=auto`), it pulls the provenance-verified GHCR digest directly on the
-  host, extracts `board`, and removes the temporary image afterwards. Set `pull=yes` to
-  require direct pull instead of falling back, or `pull=no` to skip remote pull.
+  host (bounded by `BOARD_DOCKER_PULL_TIMEOUT_SECS`, default 180s), extracts `board`, and
+  removes the temporary image afterwards. Optional `mirror=HOST` (e.g. a regional GHCR
+  mirror) pulls `HOST/<owner>/<repo>@sha256:<digest>` first while keeping the exact
+  provenance-verified SHA-256 digest pin (falling back to canonical GHCR if the mirror
+  fails). Set `pull=yes` to require direct pull instead of falling back, or `pull=no` to
+  skip remote pull.
 - Otherwise (no Docker, non-`amd64`, pull failure under `pull=auto`, `pull=no`, or
   `--build`), it extracts `board` once from the server's `agent-board:local` image and
   streams it gzip-compressed over SSH.
@@ -352,9 +356,9 @@ directory is not writable by the SSH user):
 Without `--yes` the script prints each host's current and new revision and changes
 nothing. With `--yes` it:
 
-1. Takes a lock in the server's clone and holds it until the last device is done, so a
-   second run waits instead of racing this one. A lock over two hours old is from a run
-   that died, and is replaced.
+1. Takes a lock in the server's clone and refreshes it before each host step until the last
+   device is done, so a second run waits instead of racing this one. A lock idle for over
+   30 minutes is from a run that died, and is replaced.
 2. Refuses a revision older than any host's current one, so a late run cannot install an
    older build. `--rollback` allows it on purpose. `--at-least` (used by `DeterministicRunner`
    for after-merge deploys) instead succeeds without touching any host when at least one host

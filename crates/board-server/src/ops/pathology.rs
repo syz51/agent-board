@@ -409,21 +409,16 @@ fn detect_starvation(cx: &mut Ctx<'_>, out: &mut PathologySweepSummary) -> Resul
         }
     }
 
-    // Count tasks in `review` per board so boards intentionally paused by worker
-    // review-backlog backpressure (`review_count >= review_backlog_limit`) are not
+    // Count pre-merge `review` and post-merge deploy-pending tasks per board so boards
+    // intentionally paused by worker review-backlog or deploy-backlog backpressure are not
     // falsely reported as starved.
-    let mut review_count_by_board: HashMap<BoardSlug, usize> = HashMap::new();
-    {
-        let mut stmt = cx.db.prepare_cached(
-            "SELECT board, COUNT(*) FROM tasks WHERE status = 'review' GROUP BY board",
-        )?;
-        let mut rows = stmt.query([])?;
-        while let Some(r) = rows.next()? {
-            let b: BoardSlug = parse_id(&r.get::<_, String>(0)?)?;
-            let count: i64 = r.get(1)?;
-            review_count_by_board.insert(b, usize::try_from(count.max(0)).unwrap_or(0));
-        }
-    }
+    let review_tasks = load_tasks(
+        cx,
+        "t.status = 'review' AND EXISTS (SELECT 1 FROM boards b WHERE b.slug = t.board AND b.status = 'active' AND b.autopilot = 1)",
+        &Vec::new(),
+    )?;
+    let (review_count_by_board, deploy_backlog_by_board) =
+        crate::ops::dispatch::count_review_and_deploy_backlogs(cx, &review_tasks)?;
 
     let filter = format!(
         "{} AND t.auto = 1 \
@@ -472,6 +467,18 @@ fn detect_starvation(cx: &mut Ctx<'_>, out: &mut PathologySweepSummary) -> Resul
         }
         let review_count = review_count_by_board.get(&task.board).copied().unwrap_or(0);
         if review_count >= crate::ops::dispatch::review_backlog_limit(board.parallel_tasks) {
+            continue;
+        }
+        let deploy_count = deploy_backlog_by_board
+            .get(&task.board)
+            .copied()
+            .unwrap_or(0);
+        if deploy_count
+            >= crate::ops::dispatch::deploy_backlog_limit(
+                board.parallel_tasks,
+                cx.s.deploy_batch_max_size_clamped(),
+            )
+        {
             continue;
         }
         let repo = task
