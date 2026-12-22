@@ -58,7 +58,11 @@ pub fn app(state: AppState) -> axum::Router {
 /// in-flight requests finish, background tasks stop.
 pub async fn serve(config: ServerConfig) -> Result<(), Error> {
     config.check()?;
-    let db = Db::open(&config.db)?;
+    let db = Db::open_with_cache(
+        &config.db,
+        config.defaults.sqlite_writer_cache_kib,
+        config.defaults.sqlite_reader_cache_kib,
+    )?;
     let state = AppState::new(db, &config, Arc::new(SystemClock));
     let listener = TcpListener::bind(config.listen).await?;
     tracing::info!(addr = %config.listen, "board server listening");
@@ -114,17 +118,27 @@ async fn shutdown_signal() {
     }
 }
 
-/// Every minute until shutdown: sweeps expired leases, prunes old API error records,
-/// resumes a paused feedback board, announces passed `not_before` times, quiet reviews and
-/// owners away from their `doing` tasks, then ends sessions marked running but long
-/// unseen, in one transaction; the notices come first, so a notice due as a session is
-/// ended still goes out. Then it closes or deletes idle temporary boards, one transaction
-/// per board, then prunes history past the stats window in batches. The sweep of temporary boards, and the shutdown, record that the
-/// server is alive, so the next run knows how long the server was down.
+/// Every minute until shutdown (after `settings.sweeper_initial_delay_secs` so restarts do
+/// not immediately contend with reconnecting heartbeats):
+/// 1. Sweeps expired leases, expired runs, paused feedback board, timed board limits, and
+///    timed usage reserves in one short write transaction.
+/// 2. Announces passed `not_before` times, quiet reviews, and owners away from their `doing`
+///    tasks, sweeps Icebox, and ends sessions marked running but long unseen in one write
+///    transaction (notices come first so a notice due as a session ends still goes out).
+/// 3. Prunes old run events, health samples, and API error records in a separate write
+///    transaction so pruning never holds the writer lock across expiry or notices.
+/// 4. Runs pathology detection, read-then-write scheduler autotune, per-board temporary
+///    board sweeps, and batched history pruning.
+///
+/// The sweep of temporary boards, and the shutdown, record that the server is alive, so the
+/// next run knows how long the server was down.
 pub fn spawn_sweeper(state: AppState) -> JoinHandle<()> {
     tokio::spawn(async move {
         let started = state.started().timestamp_millis();
-        let mut tick = tokio::time::interval(SWEEP_EVERY);
+        let initial_delay = Duration::from_secs(state.settings().sweeper_initial_delay_secs);
+        let mut tick =
+            tokio::time::interval_at(tokio::time::Instant::now() + initial_delay, SWEEP_EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 () = state.stopped() => {
@@ -135,16 +149,26 @@ pub fn spawn_sweeper(state: AppState) -> JoinHandle<()> {
                     return;
                 }
                 _ = tick.tick() => {
+                    // Phase 1: fast lease/run/limit/reserve expirations.
                     let swept = state
                         .write(|cx| {
                             ops::leases::sweep_expired(cx)?;
                             ops::runs::sweep_expired(cx)?;
-                            ops::runs::prune_run_events(cx)?;
-                            ops::health::prune_samples(cx)?;
-                            ops::feedback::prune_signals(cx)?;
                             ops::boards::resume_feedback_board(cx)?;
                             ops::boards::sweep_expired_limits(cx)?;
-                            ops::usage::sweep_expired_reserves(cx)?;
+                            ops::usage::sweep_expired_reserves(cx)
+                        })
+                        .await;
+                    if let Err(error) = swept {
+                        tracing::error!(%error, "expiry sweep failed");
+                    }
+                    if futures_util::FutureExt::now_or_never(state.stopped()).is_some() {
+                        continue;
+                    }
+                    // Phase 2: notices, Icebox, and unseen-session expiry in one transaction so
+                    // notices due as a session ends still go out.
+                    let noticed = state
+                        .write(|cx| {
                             ops::tasks::announce_not_before(cx)?;
                             ops::tasks::announce_quiet_reviews(cx)?;
                             ops::tasks::announce_idle_doing(cx)?;
@@ -152,18 +176,43 @@ pub fn spawn_sweeper(state: AppState) -> JoinHandle<()> {
                             ops::agents::end_unseen(cx)
                         })
                         .await;
-                    if let Err(error) = swept {
-                        tracing::error!(%error, "sweep failed");
+                    if let Err(error) = noticed {
+                        tracing::error!(%error, "notice and session sweep failed");
+                    }
+                    if futures_util::FutureExt::now_or_never(state.stopped()).is_some() {
+                        continue;
+                    }
+                    // Phase 3: background pruning in its own write transaction so queued HTTP
+                    // heartbeats and writes can run between phases.
+                    let pruned = state
+                        .write(|cx| {
+                            ops::runs::prune_run_events(cx)?;
+                            ops::health::prune_samples(cx)?;
+                            ops::feedback::prune_signals(cx)?;
+                            Ok(())
+                        })
+                        .await;
+                    if let Err(error) = pruned {
+                        tracing::error!(%error, "pruning sweep failed");
+                    }
+                    if futures_util::FutureExt::now_or_never(state.stopped()).is_some() {
+                        continue;
                     }
                     // Run pathology detection in its own isolated write transaction so a
                     // failure never blocks leases, run expiry, notices, or pruning.
                     if let Err(error) = state.write(ops::pathology::sweep_pathologies).await {
                         tracing::error!(%error, "pathology sweep failed");
                     }
+                    if futures_util::FutureExt::now_or_never(state.stopped()).is_some() {
+                        continue;
+                    }
                     // Run automated scheduler evaluation & guardrailed self-tuning in a
                     // read-then-write split so replay never holds the SQLite writer lock.
                     if let Err(error) = ops::autotune::sweep_autotune_async(&state).await {
                         tracing::error!(%error, "scheduler autotune sweep failed");
+                    }
+                    if futures_util::FutureExt::now_or_never(state.stopped()).is_some() {
+                        continue;
                     }
                     sweep_temporary(&state).await;
                     if let Err(error) = prune_history(&state).await {

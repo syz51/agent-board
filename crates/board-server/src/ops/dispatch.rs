@@ -3241,18 +3241,21 @@ fn latest_board_task_done(
         .optional()?)
 }
 
+/// Whether a task has a `goal review:` decision note recorded at or after `?2`
+/// (`notes_goal_review_kind_at`).
+pub(crate) const TASK_HAS_GOAL_REVIEW_NOTE_SINCE_SQL: &str = "\
+    SELECT EXISTS ( \
+        SELECT 1 FROM notes \
+        WHERE task = ?1 AND kind = 'decision' AND at >= ?2 \
+          AND substr(lower(ltrim(text)), 1, 12) = 'goal review:' \
+    )";
+
 /// Whether `task` already has a `goal review:` decision note recorded at or after `since_ms`
 /// (e.g. from a manual review or a managed goal run that posted its note before being orphaned).
 fn task_has_goal_review_note_since(cx: &Ctx<'_>, task: &TaskId, since_ms: i64) -> Result<bool> {
     Ok(cx
         .db
-        .prepare_cached(
-            "SELECT EXISTS ( \
-                 SELECT 1 FROM notes \
-                 WHERE task = ?1 AND kind = 'decision' AND at >= ?2 \
-                   AND lower(ltrim(text)) LIKE 'goal review:%' \
-             )",
-        )?
+        .prepare_cached(TASK_HAS_GOAL_REVIEW_NOTE_SINCE_SQL)?
         .query_row(params![task.as_str(), since_ms], |r| r.get(0))?)
 }
 
@@ -3267,6 +3270,19 @@ pub(crate) const LATEST_BOARD_GOAL_REVIEW_TIMES_SQL: &str = "\
     FROM runs \
     WHERE board = ?1 AND kind = 'goal'";
 
+/// Latest legacy `board_updated` goal-review event timestamp for a board
+/// (`events_board_goal_updated`).
+pub(crate) const GOAL_REVIEW_EVENT_TIME_SQL: &str = "\
+    SELECT MAX(at) FROM events \
+    WHERE board = ?1 AND type = 'board_updated' \
+      AND json_extract(payload, '$.kind') = 'goal'";
+
+/// Latest `goal review:` decision note timestamp on a board (`notes_goal_review_kind_at`).
+pub(crate) const GOAL_REVIEW_NOTE_TIME_SQL: &str = "\
+    SELECT MAX(n.at) FROM notes n \
+    JOIN tasks t ON t.id = n.task \
+    WHERE t.board = ?1 AND n.kind = 'decision' \
+      AND substr(lower(ltrim(n.text)), 1, 12) = 'goal review:'";
 /// Returns `(last_succeeded_started_ms, last_cooldown_ms)` for goal reviews on `board`:
 /// - `last_succeeded_started_ms` combines succeeded managed `goal` runs
 ///   (`COALESCE(started_at, created_at)`) with legacy `board_updated` goal events so
@@ -3287,20 +3303,11 @@ fn latest_board_goal_review_times(
         .query_row([board.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))?;
     let event_at: Option<i64> = cx
         .db
-        .prepare_cached(
-            "SELECT MAX(at) FROM events \
-             WHERE board = ?1 AND type = 'board_updated' \
-               AND json_extract(payload, '$.kind') = 'goal'",
-        )?
+        .prepare_cached(GOAL_REVIEW_EVENT_TIME_SQL)?
         .query_row([board.as_str()], |r| r.get(0))?;
     let note_at: Option<i64> = cx
         .db
-        .prepare_cached(
-            "SELECT MAX(n.at) FROM notes n \
-             JOIN tasks t ON t.id = n.task \
-             WHERE t.board = ?1 AND n.kind = 'decision' \
-               AND lower(ltrim(n.text)) LIKE 'goal review:%'",
-        )?
+        .prepare_cached(GOAL_REVIEW_NOTE_TIME_SQL)?
         .query_row([board.as_str()], |r| r.get(0))?;
     let merge = |a: Option<i64>, b: Option<i64>| match (a, b) {
         (Some(x), Some(y)) => Some(x.max(y)),

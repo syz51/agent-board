@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -60,7 +61,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0043_board_reserve_exempt.sql"),
     include_str!("../migrations/0044_api_errors_task.sql"),
     include_str!("../migrations/0045_dispatch_query_indexes.sql"),
-    include_str!("../migrations/0046_device_free_units_updated_at.sql"),
+    include_str!("../migrations/0046_goal_review_indexes.sql"),
+    include_str!("../migrations/0047_device_free_units_updated_at.sql"),
 ];
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -71,6 +73,12 @@ const STATEMENT_CACHE: usize = 128;
 
 /// Read-only connections kept open beside the writer.
 const READERS: usize = 4;
+
+/// Default SQLite page cache size for the writer connection, in KiB (32 MiB).
+pub const DEFAULT_WRITER_CACHE_KIB: u32 = 32_768;
+
+/// Default SQLite page cache size per read-only connection, in KiB (8 MiB).
+pub const DEFAULT_READER_CACHE_KIB: u32 = 8_192;
 
 /// The board database. One writer connection serializes writes, each in a `BEGIN IMMEDIATE`
 /// transaction. Reads run on a small pool of read-only connections, which WAL lets read
@@ -93,11 +101,22 @@ pub struct Db {
 }
 
 impl Db {
-    /// Opens (creating if needed) and migrates a database file, in WAL mode.
+    /// Opens (creating if needed) and migrates a database file, in WAL mode, using the
+    /// default writer and reader SQLite page cache sizes.
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with_cache(path, DEFAULT_WRITER_CACHE_KIB, DEFAULT_READER_CACHE_KIB)
+    }
+
+    /// Opens (creating if needed) and migrates a database file, in WAL mode, with explicit
+    /// `PRAGMA cache_size` limits (in KiB) for the writer and each read-only connection.
+    pub fn open_with_cache(
+        path: &Path,
+        writer_cache_kib: u32,
+        reader_cache_kib: u32,
+    ) -> Result<Self> {
         // The writer migrates and turns on WAL before any reader opens.
-        let writer = open_file(path)?;
-        let readers = Readers::open(path)?;
+        let writer = open_file_with_cache(path, writer_cache_kib)?;
+        let readers = Readers::open(path, reader_cache_kib)?;
         let (events, _) = broadcast::channel(1024);
         let (run_events, _) = broadcast::channel(2048);
         Ok(Self {
@@ -201,10 +220,46 @@ impl Db {
         f: impl FnOnce(&mut Ctx<'_>) -> Result<T>,
     ) -> Result<T> {
         let mut conn = self.lock();
+        self.write_locked(&mut conn, now, settings, f)
+    }
+
+    /// Like [`Db::write`], but checks `cancelled` both before and immediately after acquiring
+    /// the writer mutex so an HTTP request dropped while queued never runs `f`. Sets
+    /// `started` to `true` right before opening the transaction.
+    pub(crate) fn write_if_not_cancelled<T>(
+        &self,
+        cancelled: &AtomicBool,
+        started: &AtomicBool,
+        now: impl FnOnce() -> Timestamp,
+        settings: &Settings,
+        f: impl FnOnce(&mut Ctx<'_>) -> Result<T>,
+    ) -> Result<T> {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(Error::Internal(
+                "write request cancelled before acquiring writer".into(),
+            ));
+        }
+        let mut conn = self.lock();
+        if cancelled.load(Ordering::Acquire) {
+            return Err(Error::Internal(
+                "write request cancelled before starting transaction".into(),
+            ));
+        }
+        started.store(true, Ordering::Release);
+        self.write_locked(&mut conn, now, settings, f)
+    }
+
+    fn write_locked<T>(
+        &self,
+        conn: &mut Connection,
+        now: impl FnOnce() -> Timestamp,
+        settings: &Settings,
+        f: impl FnOnce(&mut Ctx<'_>) -> Result<T>,
+    ) -> Result<T> {
         #[cfg(test)]
         self.count_transaction(true);
         #[cfg(test)]
-        self.trace(&mut conn);
+        self.trace(conn);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut cx = Ctx {
             db: &tx,
@@ -264,17 +319,19 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// A fixed set of read-only connections, each lent to one read at a time.
 struct Readers {
     path: PathBuf,
+    reader_cache_kib: u32,
     idle: Mutex<Vec<Connection>>,
     returned: Condvar,
 }
 
 impl Readers {
-    fn open(path: &Path) -> Result<Self> {
+    fn open(path: &Path, reader_cache_kib: u32) -> Result<Self> {
         let idle = (0..READERS)
-            .map(|_| open_reader(path))
+            .map(|_| open_reader_with_cache(path, reader_cache_kib))
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             path: path.to_owned(),
+            reader_cache_kib,
             idle: Mutex::new(idle),
             returned: Condvar::new(),
         })
@@ -284,7 +341,7 @@ impl Readers {
     /// fail every later read, so it is rolled back again, or else replaced.
     fn give_back(&self, mut conn: Connection) {
         if !conn.is_autocommit() && conn.execute_batch("ROLLBACK").is_err() {
-            match open_reader(&self.path) {
+            match open_reader_with_cache(&self.path, self.reader_cache_kib) {
                 Ok(fresh) => conn = fresh,
                 Err(error) => {
                     // Keep the connection: a pool one short would leave reads waiting.
@@ -339,8 +396,12 @@ impl Drop for Lent<'_> {
 }
 
 pub(crate) fn open_file(path: &Path) -> Result<Connection> {
+    open_file_with_cache(path, DEFAULT_WRITER_CACHE_KIB)
+}
+
+pub(crate) fn open_file_with_cache(path: &Path, cache_kib: u32) -> Result<Connection> {
     let conn = Connection::open(path)?;
-    configure(&conn)?;
+    configure(&conn, cache_kib)?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     migrate(&conn)?;
@@ -349,7 +410,7 @@ pub(crate) fn open_file(path: &Path) -> Result<Connection> {
 
 /// A read-only connection to a database the writer has opened and migrated, set up as the
 /// writer is, so reads can call the same SQL functions.
-pub(crate) fn open_reader(path: &Path) -> Result<Connection> {
+pub(crate) fn open_reader_with_cache(path: &Path, cache_kib: u32) -> Result<Connection> {
     let conn = Connection::open_with_flags(
         path,
         // As `Connection::open` does for the writer, so both read a `file:` URI path alike.
@@ -357,7 +418,7 @@ pub(crate) fn open_reader(path: &Path) -> Result<Connection> {
             | OpenFlags::SQLITE_OPEN_URI
             | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    configure(&conn)?;
+    configure(&conn, cache_kib)?;
     Ok(conn)
 }
 
@@ -369,13 +430,17 @@ pub(crate) fn open_read_only(path: &Path) -> Result<Connection> {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
+    conn.pragma_update(None, "cache_size", -i64::from(DEFAULT_READER_CACHE_KIB))?;
     conn.pragma_update(None, "query_only", "ON")?;
     Ok(conn)
 }
 
-fn configure(conn: &Connection) -> Result<()> {
+fn configure(conn: &Connection, cache_kib: u32) -> Result<()> {
     conn.busy_timeout(BUSY_TIMEOUT)?;
     conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
+    if cache_kib > 0 {
+        conn.pragma_update(None, "cache_size", -i64::from(cache_kib))?;
+    }
     conn.pragma_update(None, "foreign_keys", "ON")?;
     // SQL uses board-proto's rule, so a proposal is defined once.
     conn.create_scalar_function(
@@ -561,7 +626,7 @@ mod tests {
     /// An in-memory database with the first `n` migrations, to test the next one.
     fn migrated_to(n: usize) -> Connection {
         let conn = Connection::open_in_memory().unwrap();
-        configure(&conn).unwrap();
+        configure(&conn, DEFAULT_WRITER_CACHE_KIB).unwrap();
         for (index, migration) in MIGRATIONS[..n].iter().enumerate() {
             conn.execute_batch(migration).unwrap();
             conn.pragma_update(None, "user_version", index as i64 + 1)
@@ -711,7 +776,7 @@ mod tests {
     #[test]
     fn migration_lowercases_stored_repo_keys() {
         let conn = Connection::open_in_memory().unwrap();
-        configure(&conn).unwrap();
+        configure(&conn, DEFAULT_WRITER_CACHE_KIB).unwrap();
         conn.execute_batch(MIGRATIONS[0]).unwrap();
         conn.pragma_update(None, "user_version", 1).unwrap();
         conn.execute_batch(
@@ -815,7 +880,7 @@ mod tests {
 
         // A new database has nothing to count as seen.
         let fresh = Connection::open_in_memory().unwrap();
-        configure(&fresh).unwrap();
+        configure(&fresh, DEFAULT_WRITER_CACHE_KIB).unwrap();
         migrate(&fresh).unwrap();
         let rows: i64 = fresh
             .query_row("SELECT count(*) FROM user_seen", [], |r| r.get(0))
@@ -1213,7 +1278,7 @@ mod tests {
 
         // Fresh DB leaves usage_buckets empty.
         let fresh = Connection::open_in_memory().unwrap();
-        configure(&fresh).unwrap();
+        configure(&fresh, DEFAULT_WRITER_CACHE_KIB).unwrap();
         migrate(&fresh).unwrap();
         let count: i64 = fresh
             .query_row("SELECT COUNT(*) FROM usage_buckets", [], |r| r.get(0))
@@ -1402,7 +1467,7 @@ mod tests {
 
     #[test]
     fn migration_backfills_device_free_units_updated_at_from_heartbeat() {
-        let conn = migrated_to(45);
+        let conn = migrated_to(46);
         conn.execute_batch(
             "INSERT INTO devices (name, token_hash, user, created_at, free_units, heartbeat_at) VALUES \
              ('runner-a', 'h1', 0, 1000, 16, 5000), \

@@ -288,39 +288,49 @@ start it again.
 ## 5. Upgrade
 
 Run `deploy/upgrade.sh` from a clone of this repository on a device that reaches every
-host over SSH. It moves the server and every home device to one pinned revision: a full
-commit SHA on `main`, or a `v*` release tag whose commit is on `main`. Both are checked
-against the repository the hosts install from (`BOARD_GIT_URL`, default this one on
-GitHub), not against the clone's own remotes.
+host over SSH. It moves the server and every home device to one pinned revision: `main`
+(the current tip of `main`), a full commit SHA on `main`, or a `v*` release tag whose
+commit is on `main`. Every target is checked against the repository the hosts install
+from (`BOARD_GIT_URL`, default this one on GitHub), not against the clone's own remotes.
 
-The server runs the image CI publishes on `main` (on its 30-minute schedule whenever `main`
-has moved, or on a manual `workflow_dispatch` run), once every other check passes:
+Deploys are decoupled from PR merges and run explicitly in batches: `main` runs no
+automatic push or scheduled CI, and routine `agent-board` PR tasks close `done` on merge.
+When ready to ship a batch, inspect what is pending with a dry-run plan and then roll the
+fleet in one command:
+
+```sh
+deploy/upgrade.sh main            # dry-run plan: host revisions + pending commits on main
+deploy/upgrade.sh --yes --ci main # build/verify main's GHCR image via CI, then roll the fleet
+```
+
+The server runs the image CI publishes on `main` when manually dispatched via
+`workflow_dispatch` (which `--ci` triggers automatically if no attested image exists yet
+for that commit), once `rust`, `web`, and `docker` pass:
 `ghcr.io/syz51/agent-board:sha-<commit>` (built on a GitHub-hosted runner, smoke tested,
-with build provenance). When a run with `--yes` upgrades the server, the script checks
-that provenance on the device it runs on with `gh attestation verify`: the image must come
-from this repository's `ci.yml`, from that commit on `main`, on a GitHub-hosted runner.
-The server then pulls the image by the verified digest, so it runs exactly what was
-checked. The device needs `gh`, logged in (`gh auth login`); the server needs to reach
-`ghcr.io`. A plan without `--yes`, and a rerun that only finishes the devices, do not call
-`gh`. `BOARD_IMAGE` (default `ghcr.io/syz51/agent-board`) names another image for a fork.
+with build provenance). With `--ci`, `deploy/upgrade.sh` triggers `ci.yml` on `main` and
+waits for that run to succeed *before* taking the server upgrade lock, then deploys the
+exact `head_sha` built by that run (preventing races with concurrent PR merges). When a run
+with `--yes` upgrades the server, the script checks that provenance on the device it runs
+on with `gh attestation verify`: the image must come from this repository's `ci.yml`, from
+that commit on `main`, on a GitHub-hosted runner. The server then pulls the image by the
+verified digest, so it runs exactly what was checked. The device needs `gh`, logged in
+(`gh auth login`); the server needs to reach `ghcr.io`. A plan without `--yes`, and a
+rerun that only finishes the devices, do not call `gh`. `BOARD_IMAGE` (default
+`ghcr.io/syz51/agent-board`) names another image for a fork.
 
 `--build` builds the image on the server instead, as before (minutes of full CPU on a
-small host). Pass it when there is no image to pull:
+small host). Pass it when there is no image to pull and `--ci` cannot be used:
 
 - The server is not linux/amd64. CI publishes that platform only.
-- The commit's scheduled or dispatched CI run has not finished (or was cancelled): wait
-  for the `image` job, upgrade to a commit on `main` that already published an image, or
-  build.
-- The commit was merged between scheduled `main` CI runs (or is a `v*` tag on such a
-  commit, or predates CI image publishing): upgrade to the newer `main` commit built by
-  the next scheduled run, or build.
+- GitHub Actions is unavailable or you need to deploy an older pinned commit on `main`
+  that has no published image (since `workflow_dispatch` builds `main` HEAD).
 
 The rollback command the script prints passes `--build`, so it works for any earlier
 commit.
 
 ```sh
 deploy/upgrade.sh 0123456789abcdef0123456789abcdef01234567          # print the plan only
-deploy/upgrade.sh --yes 0123456789abcdef0123456789abcdef01234567    # apply it
+deploy/upgrade.sh --yes 0123456789abcdef0123456789abcdef01234567    # apply an already-built commit
 ```
 
 The hosts come from `~/.config/agent-board/upgrade.conf` (or `--config FILE`), which stays

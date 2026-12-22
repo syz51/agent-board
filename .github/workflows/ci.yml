@@ -1,10 +1,6 @@
 name: CI
 
 on:
-  schedule:
-    # Build main and publish the attested GHCR image at most every 30 minutes
-    # instead of serializing a full build on every PR merge.
-    - cron: "*/30 * * * *"
   pull_request:
   workflow_dispatch:
 
@@ -18,40 +14,7 @@ concurrency:
 # Job ids are the required status check names on `main`: rename them only together with
 # the ruleset.
 jobs:
-  # On a scheduled run: skip building when main's HEAD already has a passing `image` check
-  # run (nothing merged since the last published image). Pull requests and manual dispatches
-  # skip this job and run `rust`, `web`, and `docker` immediately.
-  gate:
-    if: github.event_name == 'schedule'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      checks: read
-    outputs:
-      run: ${{ steps.check.outputs.run }}
-    steps:
-      - id: check
-        name: Check whether main HEAD already has a published image
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
-          SHA: ${{ github.sha }}
-        run: |
-          passed=$(gh api --paginate "repos/${REPO}/commits/${SHA}/check-runs?check_name=image&per_page=100" \
-            --jq '[.check_runs[] | select(.status == "completed" and .conclusion == "success")] | length' \
-            | awk '{s += $1} END {print s + 0}')
-          if [ "${passed:-0}" -gt 0 ]; then
-            echo "main HEAD ${SHA} already has a passing image check; skipping scheduled CI"
-            echo "run=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "main HEAD ${SHA} has no passing image check yet; running scheduled CI"
-            echo "run=true" >> "$GITHUB_OUTPUT"
-          fi
-
   rust:
-    needs: [gate]
-    if: ${{ !cancelled() && (github.event_name != 'schedule' || (needs.gate.result == 'success' && needs.gate.outputs.run == 'true')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -74,8 +37,6 @@ jobs:
       - run: shellcheck deploy/*.sh
 
   web:
-    needs: [gate]
-    if: ${{ !cancelled() && (github.event_name != 'schedule' || (needs.gate.result == 'success' && needs.gate.outputs.run == 'true')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     defaults:
@@ -99,8 +60,6 @@ jobs:
       - run: bun run check
 
   docker:
-    needs: [gate]
-    if: ${{ !cancelled() && (github.event_name != 'schedule' || (needs.gate.result == 'success' && needs.gate.outputs.run == 'true')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -121,14 +80,14 @@ jobs:
       - name: Smoke test the image
         run: docker run --rm agent-board:ci --version
 
-  # On scheduled or manual main runs: publish the image of that commit as `sha-<commit>`
-  # with build provenance, so deploy/upgrade.sh pulls it by digest instead of building on
-  # the server. It runs after every other check passes, is built without the shared cache
-  # for linux/amd64 only (a server on another platform upgrades with --build), and is smoke
-  # tested before it is pushed.
+  # On manual main runs (workflow_dispatch, e.g. `deploy/upgrade.sh --yes --ci main`):
+  # publish the image of that commit as `sha-<commit>` with build provenance, so
+  # deploy/upgrade.sh pulls it by digest instead of building on the server. It runs after
+  # every other check passes, is built without the shared cache for linux/amd64 only (a
+  # server on another platform upgrades with --build), and is smoke tested before push.
   image:
     needs: [rust, web, docker]
-    if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
