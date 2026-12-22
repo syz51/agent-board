@@ -89,6 +89,6 @@ export default defineConfig({
     pool: "threads",
     environment: "happy-dom",
     setupFiles: ["./test/setup.ts"],
-    include: ["src/**/*.test.{ts,tsx}"],
+    include: ["src/**/*.test.{ts,tsx}", "scripts/**/*.test.ts"],
   },
 });
