@@ -3332,6 +3332,74 @@ fn show_reads_several_tasks_in_one_call_in_a_compact_form() {
     );
 }
 
+#[test]
+fn show_multi_id_counts_findings_older_decisions_and_caps_oversized_tasks() {
+    let e = env();
+    let mut done_detail = noted_detail(&[
+        ("finding", "first finding text", 1),
+        ("finding", "second finding text", 2),
+        ("decision", "older decision text", 3),
+        ("decision", "latest decision text", 4),
+        ("note", "plain note text", 5),
+    ]);
+    done_detail["task"]["status"] = json!("done");
+    done_detail["task"]["body"] = json!("Done task body");
+    done_detail["task"]["acceptance"] = json!("Done task acceptance");
+    done_detail["history"] = json!([{
+        "seq": 10, "at": "2026-11-25T15:12:20Z", "board": "factory",
+        "actor": "t3:peer", "type": "task_done", "task": "factory-12",
+        "payload": {},
+    }]);
+    e.stub.on("GET /v1/tasks/factory-12", done_detail);
+
+    let mut big_detail = noted_detail(&[("decision", "big task decision", 1)]);
+    big_detail["task"] = serde_json::to_value({
+        let mut t = task_fixture("factory-13", "Big body task");
+        t.body = format!("{}TAIL_MARKER", "a".repeat(9_000));
+        t.acceptance = "Big task acceptance".into();
+        t
+    })
+    .unwrap();
+    e.stub.on("GET /v1/tasks/factory-13", big_detail);
+
+    let out = e.run(&["show", "factory-12", "factory-13"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains(" · done 2026-11-25 15:12Z"), "{text}");
+    assert!(text.contains("Done task body"), "{text}");
+    assert!(text.contains("Done task acceptance"), "{text}");
+    assert!(text.contains("latest decision text"), "{text}");
+    assert!(!text.contains("first finding text"), "{text}");
+    assert!(!text.contains("older decision text"), "{text}");
+    assert!(!text.contains("plain note text"), "{text}");
+    assert!(
+        text.contains("2 findings, 1 older decision, 1 plain note not shown: task_show factory-12"),
+        "{text}"
+    );
+    assert!(!text.contains("TAIL_MARKER"), "{text}");
+    assert!(text.contains("Big task acceptance"), "{text}");
+    assert!(text.contains("big task decision"), "{text}");
+    assert!(
+        text.contains("text truncated: task_show factory-13"),
+        "{text}"
+    );
+    assert!(
+        text.contains("\"field\":\"truncated\"") && text.contains("task_show factory-13"),
+        "{text}"
+    );
+
+    // Single-id `board show` keeps all findings and older decisions.
+    let single = e.run(&["show", "factory-12"]);
+    assert!(single.status.success(), "{}", stderr(&single));
+    let single_text = stdout(&single);
+    assert!(single_text.contains("first finding text"), "{single_text}");
+    assert!(single_text.contains("older decision text"), "{single_text}");
+    assert!(
+        single_text.contains("latest decision text"),
+        "{single_text}"
+    );
+}
+
 /// `board status` and `board asks` are bounded by default; `--detailed` and `--limit` give
 /// the rest.
 #[test]
