@@ -339,10 +339,14 @@ fn find_zero_llm_match(
     title: &str,
     signature: &str,
 ) -> Result<Option<ZeroLlmMatch>> {
-    // 1. Exact token-bounded `signal:*` key match against any non-closed (including Icebox)
-    //    non-feedback task on a non-closed board. Distinct `signal:*` items carry deterministic
-    //    keys and must never be merged by fuzzy title overlap.
-    if signature.starts_with("signal:") {
+    // 1. Exact token-bounded deterministic signal key (`signal:*`, `schedule:*`, `alert:*`)
+    //    match against any non-closed (including Icebox) non-feedback task on a non-closed
+    //    board. Distinct server-emitted signals carry deterministic keys and must never be
+    //    merged by fuzzy title overlap across hosts or jobs.
+    if signature.starts_with("signal:")
+        || signature.starts_with("schedule:")
+        || signature.starts_with("alert:")
+    {
         let candidates: Vec<(String, String, String)> = cx
             .db
             .prepare_cached(

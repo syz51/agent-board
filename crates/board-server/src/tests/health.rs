@@ -2428,3 +2428,829 @@ async fn schedules_suppresses_running_flips_next_elapse_and_interval_jitter() {
         "return from \"Systemd timer\" fallback with unchanged schedule_raw must stay quiet"
     );
 }
+
+#[tokio::test]
+async fn health_feedback_disabled_by_default_never_files_for_failures_overdue_or_alerts() {
+    let t = T::new();
+    let t0 = t.clock.now();
+
+    // Fresh host health with a non-Watchdog firing alert.
+    t.ok(
+        "POST",
+        "/v1/hosts/mac/health",
+        None,
+        Some(json!({
+            "collector": "prometheus",
+            "ttl_secs": 3600,
+            "alerts": [
+                { "name": "HighCPU", "severity": "critical", "state": "firing", "host": "sai", "summary": "CPU pegged" }
+            ]
+        })),
+    )
+    .await;
+
+    // 3 consecutive failures of a non-OS job + an already-overdue non-OS job.
+    for run in 1..=3 {
+        t.advance(TimeDelta::minutes(10));
+        let now = t.clock.now();
+        t.ok(
+            "POST",
+            "/v1/hosts/mac/schedules",
+            None,
+            Some(json!({
+                "source": "launchd",
+                "jobs": [
+                    {
+                        "id": "sai-storage.backup",
+                        "name": "Sai storage backup",
+                        "category": "backup",
+                        "enabled": true,
+                        "schedule_human": "Hourly",
+                        "schedule_raw": "StartInterval=3600",
+                        "expected_interval_secs": 3600,
+                        "state": "failing",
+                        "last_run_at": iso(now),
+                        "last_exit_code": 1,
+                        "run_count": run,
+                        "last_error": "backup timed out"
+                    },
+                    {
+                        "id": "hourly-sync",
+                        "name": "Hourly sync",
+                        "category": "sync",
+                        "enabled": true,
+                        "schedule_human": "Hourly",
+                        "schedule_raw": "StartInterval=3600",
+                        "expected_interval_secs": 3600,
+                        "state": "ok",
+                        "last_run_at": iso(t0 - TimeDelta::hours(3)),
+                        "next_run_at": iso(t0 - TimeDelta::hours(2)),
+                        "last_exit_code": 0,
+                        "run_count": 5
+                    }
+                ]
+            })),
+        )
+        .await;
+    }
+
+    let sweep = t.sweep_health_feedback();
+    assert!(sweep.filed.is_empty() && sweep.updated.is_empty());
+    assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 0);
+}
+
+#[tokio::test]
+async fn schedule_feedback_failure_threshold_dedup_redaction_running_and_recovery() {
+    let t = T::with(|c| {
+        c.defaults.health_feedback_enabled = true;
+    });
+
+    // Helper to list feedback items on `board-feedback`.
+    let feedback_tasks = || async {
+        t.ok("GET", "/v1/tasks?board=board-feedback", None, None)
+            .await
+            .as_array()
+            .cloned()
+            .unwrap()
+    };
+
+    // Failure #1: below threshold (default 2) -> must NOT file feedback.
+    let t1 = t.clock.now();
+    t.ok(
+        "POST",
+        "/v1/hosts/mac/schedules",
+        None,
+        Some(json!({
+            "source": "launchd",
+            "jobs": [
+                {
+                    "id": "sai-storage.backup",
+                    "name": "Sai storage backup",
+                    "category": "backup",
+                    "enabled": true,
+                    "schedule_human": "Hourly",
+                    "schedule_raw": "StartInterval=3600",
+                    "expected_interval_secs": 3600,
+                    "state": "failing",
+                    "last_run_at": iso(t1),
+                    "last_exit_code": 1,
+                    "run_count": 1,
+                    "last_error": "first transient failure"
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 0);
+
+    // Repeat unchanged scrape of Failure #1 (same last_run_at + run_count) must NOT count as a 2nd failure.
+    t.advance(TimeDelta::minutes(5));
+    t.ok(
+        "POST",
+        "/v1/hosts/mac/schedules",
+        None,
+        Some(json!({
+            "source": "launchd",
+            "jobs": [
+                {
+                    "id": "sai-storage.backup",
+                    "name": "Sai storage backup",
+                    "category": "backup",
+                    "enabled": true,
+                    "schedule_human": "Hourly",
+                    "schedule_raw": "StartInterval=3600",
+                    "expected_interval_secs": 3600,
+                    "state": "failing",
+                    "last_run_at": iso(t1),
+                    "last_exit_code": 1,
+                    "run_count": 1,
+                    "last_error": "first transient failure"
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 0);
+
+    // Intermediate `running` transition preserves the streak (does not reset).
+    t.advance(TimeDelta::minutes(55));
+    t.ok(
+        "POST",
+        "/v1/hosts/mac/schedules",
+        None,
+        Some(json!({
+            "source": "launchd",
+            "jobs": [
+                {
+                    "id": "sai-storage.backup",
+                    "name": "Sai storage backup",
+                    "category": "backup",
+                    "enabled": true,
+                    "schedule_human": "Hourly",
+                    "schedule_raw": "StartInterval=3600",
+                    "expected_interval_secs": 3600,
+                    "state": "running",
+                    "last_run_at": iso(t1),
+                    "last_exit_code": 1,
+                    "run_count": 1
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 0);
+
+    // Failure #2 with secrets in `last_error`: hits threshold 2 -> files single redacted item.
+    t.advance(TimeDelta::minutes(2));
+    let t2 = t.clock.now();
+    t.ok(
+        "POST",
+        "/v1/hosts/mac/schedules",
+        None,
+        Some(json!({
+            "source": "launchd",
+            "jobs": [
+                {
+                    "id": "sai-storage.backup",
+                    "name": "Sai storage backup",
+                    "category": "backup",
+                    "enabled": true,
+                    "schedule_human": "Hourly",
+                    "schedule_raw": "StartInterval=3600",
+                    "expected_interval_secs": 3600,
+                    "state": "failing",
+                    "last_run_at": iso(t2),
+                    "last_exit_code": 124,
+                    "run_count": 2,
+                    "last_error": concat!(
+                        "upload failed: https://admin:supersecret@db.internal/b Authorization: Bearer ",
+                        "ghp_",
+                        "1234567890abcdef"
+                    )
+                }
+            ]
+        })),
+    )
+    .await;
+    let items = feedback_tasks().await;
+    assert_eq!(items.len(), 1);
+    let item = &items[0];
+    let first_id = item["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        item["feedback"]["signature"],
+        "schedule:mac:launchd:sai-storage.backup"
+    );
+    assert_eq!(item["feedback"]["about"], "schedules");
+    assert_eq!(item["feedback"]["source"], "signal");
+    assert_eq!(item["feedback"]["reports"], 1);
+    let body = item["body"].as_str().unwrap();
+    assert!(body.contains("Host: mac"), "{body}");
+    assert!(body.contains("Source: launchd"), "{body}");
+    assert!(body.contains("Exit code: 124"), "{body}");
+    assert!(body.contains("<redacted>"), "{body}");
+    assert!(!body.contains("supersecret"), "secret leaked: {body}");
+    assert!(
+        !body.contains(concat!("ghp_", "1234567890abcdef")),
+        "token leaked: {body}"
+    );
+
+    // Repeat unchanged scrape of Failure #2 must NOT inflate reports.
+    t.advance(TimeDelta::minutes(5));
+    t.ok(
+        "POST",
+        "/v1/hosts/mac/schedules",
+        None,
+        Some(json!({
+            "source": "launchd",
+            "jobs": [
+                {
+                    "id": "sai-storage.backup",
+                    "name": "Sai storage backup",
+                    "category": "backup",
+                    "enabled": true,
+                    "schedule_human": "Hourly",
+                    "schedule_raw": "StartInterval=3600",
+                    "expected_interval_secs": 3600,
+                    "state": "failing",
+                    "last_run_at": iso(t2),
+                    "last_exit_code": 124,
+                    "run_count": 2,
+                    "last_error": "upload failed: timeout"
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(feedback_tasks().await.len(), 1);
+    assert_eq!(feedback_tasks().await[0]["feedback"]["reports"], 1);
+
+    // Failure #3 (new failed run): deduplicates against open feedback item and increments reports.
+    t.advance(TimeDelta::minutes(55));
+    let t3 = t.clock.now();
+    t.ok(
+        "POST",
+        "/v1/hosts/mac/schedules",
+        None,
+        Some(json!({
+            "source": "launchd",
+            "jobs": [
+                {
+                    "id": "sai-storage.backup",
+                    "name": "Sai storage backup",
+                    "category": "backup",
+                    "enabled": true,
+                    "schedule_human": "Hourly",
+                    "schedule_raw": "StartInterval=3600",
+                    "expected_interval_secs": 3600,
+                    "state": "failing",
+                    "last_run_at": iso(t3),
+                    "last_exit_code": 124,
+                    "run_count": 3,
+                    "last_error": "timed out again"
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(feedback_tasks().await.len(), 1);
+    assert_eq!(feedback_tasks().await[0]["feedback"]["reports"], 2);
+
+    // Same job name failing 2x on a DIFFERENT host (`pro`) must file its own separate feedback item
+    // rather than fuzzy-merging across hosts.
+    for run in 1..=2 {
+        t.advance(TimeDelta::minutes(10));
+        let now = t.clock.now();
+        let (st, v) = t
+            .as_user(
+                "POST",
+                "/v1/hosts/pro/schedules",
+                Some(json!({
+                    "source": "launchd",
+                    "jobs": [
+                        {
+                            "id": "sai-storage.backup",
+                            "name": "Sai storage backup",
+                            "category": "backup",
+                            "enabled": true,
+                            "schedule_human": "Hourly",
+                            "schedule_raw": "StartInterval=3600",
+                            "expected_interval_secs": 3600,
+                            "state": "failing",
+                            "last_run_at": iso(now),
+                            "last_exit_code": 124,
+                            "run_count": run,
+                            "last_error": "timed out on pro"
+                        }
+                    ]
+                })),
+            )
+            .await;
+        assert!(st.is_success(), "{st} {v}");
+    }
+    let items = feedback_tasks().await;
+    assert_eq!(items.len(), 2);
+    assert!(
+        items
+            .iter()
+            .any(|i| i["feedback"]["signature"] == "schedule:pro:launchd:sai-storage.backup")
+    );
+
+    // Recovery (`ok`) resets consecutive failure streak for `mac`.
+    t.advance(TimeDelta::minutes(10));
+    let t_ok = t.clock.now();
+    t.ok(
+        "POST",
+        "/v1/hosts/mac/schedules",
+        None,
+        Some(json!({
+            "source": "launchd",
+            "jobs": [
+                {
+                    "id": "sai-storage.backup",
+                    "name": "Sai storage backup",
+                    "category": "backup",
+                    "enabled": true,
+                    "schedule_human": "Hourly",
+                    "schedule_raw": "StartInterval=3600",
+                    "expected_interval_secs": 3600,
+                    "state": "ok",
+                    "last_run_at": iso(t_ok),
+                    "next_run_at": iso(t_ok + TimeDelta::hours(1)),
+                    "last_exit_code": 0,
+                    "run_count": 4
+                }
+            ]
+        })),
+    )
+    .await;
+
+    // 1 failure after `ok` must NOT trigger (streak reset to 1 < 2).
+    t.advance(TimeDelta::hours(1));
+    let t4 = t.clock.now();
+    t.ok(
+        "POST",
+        "/v1/hosts/mac/schedules",
+        None,
+        Some(json!({
+            "source": "launchd",
+            "jobs": [
+                {
+                    "id": "sai-storage.backup",
+                    "name": "Sai storage backup",
+                    "category": "backup",
+                    "enabled": true,
+                    "schedule_human": "Hourly",
+                    "schedule_raw": "StartInterval=3600",
+                    "expected_interval_secs": 3600,
+                    "state": "failing",
+                    "last_run_at": iso(t4),
+                    "last_exit_code": 1,
+                    "run_count": 5,
+                    "last_error": "post-recovery fail 1"
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(t.get_task(&first_id).await["feedback"]["reports"], 2);
+
+    // 2nd consecutive failure after `ok` increments reports on the still-open feedback item.
+    t.advance(TimeDelta::hours(1));
+    let t5 = t.clock.now();
+    t.ok(
+        "POST",
+        "/v1/hosts/mac/schedules",
+        None,
+        Some(json!({
+            "source": "launchd",
+            "jobs": [
+                {
+                    "id": "sai-storage.backup",
+                    "name": "Sai storage backup",
+                    "category": "backup",
+                    "enabled": true,
+                    "schedule_human": "Hourly",
+                    "schedule_raw": "StartInterval=3600",
+                    "expected_interval_secs": 3600,
+                    "state": "failing",
+                    "last_run_at": iso(t5),
+                    "last_exit_code": 1,
+                    "run_count": 6,
+                    "last_error": "post-recovery fail 2"
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(t.get_task(&first_id).await["feedback"]["reports"], 3);
+    assert_eq!(feedback_tasks().await.len(), 2);
+
+    // Resolving the feedback item (`fixed`) + recovery (`ok`) + 2 new failures files a fresh
+    // recurring feedback item (`recurs == first_id`).
+    t.register("t3:triage", Some(REPO), None).await;
+    let (st, v) = t
+        .call(
+            "POST",
+            &format!("/v1/feedback/{first_id}/resolve"),
+            Some("t3:triage"),
+            Some(json!({
+                "agent": "t3:triage",
+                "kind": "fixed",
+                "reason": "increased backup timeout"
+            })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+
+    t.advance(TimeDelta::hours(1));
+    let t_ok2 = t.clock.now();
+    t.ok(
+        "POST",
+        "/v1/hosts/mac/schedules",
+        None,
+        Some(json!({
+            "source": "launchd",
+            "jobs": [
+                {
+                    "id": "sai-storage.backup",
+                    "name": "Sai storage backup",
+                    "category": "backup",
+                    "enabled": true,
+                    "schedule_human": "Hourly",
+                    "schedule_raw": "StartInterval=3600",
+                    "expected_interval_secs": 3600,
+                    "state": "ok",
+                    "last_run_at": iso(t_ok2),
+                    "next_run_at": iso(t_ok2 + TimeDelta::hours(1)),
+                    "last_exit_code": 0,
+                    "run_count": 7
+                }
+            ]
+        })),
+    )
+    .await;
+
+    for run in 8..=9 {
+        t.advance(TimeDelta::hours(1));
+        let now = t.clock.now();
+        t.ok(
+            "POST",
+            "/v1/hosts/mac/schedules",
+            None,
+            Some(json!({
+                "source": "launchd",
+                "jobs": [
+                    {
+                        "id": "sai-storage.backup",
+                        "name": "Sai storage backup",
+                        "category": "backup",
+                        "enabled": true,
+                        "schedule_human": "Hourly",
+                        "schedule_raw": "StartInterval=3600",
+                        "expected_interval_secs": 3600,
+                        "state": "failing",
+                        "last_run_at": iso(now),
+                        "last_exit_code": 124,
+                        "run_count": run,
+                        "last_error": "recurred timeout"
+                    }
+                ]
+            })),
+        )
+        .await;
+    }
+    let items_after_recur = feedback_tasks().await;
+    assert_eq!(items_after_recur.len(), 3);
+    let recurred = items_after_recur
+        .iter()
+        .find(|i| i["feedback"]["recurs"] == first_id)
+        .expect("expected recurring feedback item");
+    assert_eq!(
+        recurred["feedback"]["signature"],
+        "schedule:mac:launchd:sai-storage.backup"
+    );
+    assert_eq!(recurred["feedback"]["reports"], 1);
+}
+
+#[tokio::test]
+async fn schedule_feedback_excludes_os_category_and_handles_overdue_online_vs_asleep() {
+    let t = T::with(|c| {
+        c.defaults.health_feedback_enabled = true;
+    });
+
+    // Register a sleepable laptop (`air`) alongside always-on `mac`.
+    let (st, v) = t
+        .as_user("POST", "/v1/admin/devices", Some(json!({ "name": "air" })))
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    let (st, v) = t
+        .as_user(
+            "PATCH",
+            "/v1/admin/devices/air",
+            Some(json!({ "sleepable": true })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+
+    let t0 = t.clock.now();
+    // Both hosts start online/reporting.
+    t.ok(
+        "POST",
+        "/v1/hosts/mac/health",
+        None,
+        Some(json!({ "collector": "host", "ttl_secs": 300 })),
+    )
+    .await;
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/air/health",
+            Some(json!({ "collector": "host", "ttl_secs": 300, "sleepable": true })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+
+    // OS-category job fails 3x on `mac` -> excluded from feedback.
+    for run in 1..=3 {
+        let at = t0 + TimeDelta::minutes(run);
+        t.ok(
+            "POST",
+            "/v1/hosts/mac/schedules",
+            None,
+            Some(json!({
+                "source": "systemd",
+                "jobs": [
+                    {
+                        "id": "apt-daily.timer",
+                        "name": "APT daily",
+                        "category": "os",
+                        "enabled": true,
+                        "schedule_human": "Daily",
+                        "schedule_raw": "OnCalendar=daily",
+                        "expected_interval_secs": 86400,
+                        "state": "failing",
+                        "last_run_at": iso(at),
+                        "last_exit_code": 1,
+                        "run_count": run,
+                        "last_error": "os timer failed"
+                    },
+                    {
+                        "id": "online-sync.timer",
+                        "name": "Online sync",
+                        "category": "sync",
+                        "enabled": true,
+                        "schedule_human": "Hourly",
+                        "schedule_raw": "OnCalendar=hourly",
+                        "expected_interval_secs": 3600,
+                        "state": "ok",
+                        "last_run_at": iso(t0),
+                        "next_run_at": iso(t0 + TimeDelta::hours(1)),
+                        "last_exit_code": 0,
+                        "run_count": 10
+                    }
+                ]
+            })),
+        )
+        .await;
+    }
+
+    // Sleepable `air` has an hourly non-OS job.
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/air/schedules",
+            Some(json!({
+                "source": "launchd",
+                "jobs": [
+                    {
+                        "id": "air.backup",
+                        "name": "Air backup",
+                        "category": "backup",
+                        "enabled": true,
+                        "schedule_human": "Hourly",
+                        "schedule_raw": "StartInterval=3600",
+                        "expected_interval_secs": 3600,
+                        "state": "ok",
+                        "last_run_at": iso(t0),
+                        "next_run_at": iso(t0 + TimeDelta::hours(1)),
+                        "last_exit_code": 0,
+                        "run_count": 5
+                    }
+                ]
+            })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 0);
+
+    // Advance 90m (past next_run_at + 15m grace).
+    // Refresh ONLY `mac` health so `mac` is online/reporting while `air` is asleep!
+    t.advance(TimeDelta::minutes(90));
+    t.ok(
+        "POST",
+        "/v1/hosts/mac/health",
+        None,
+        Some(json!({ "collector": "host", "ttl_secs": 300 })),
+    )
+    .await;
+
+    let s1 = t.sweep_health_feedback();
+    assert_eq!(s1.filed.len(), 1, "{s1:?}");
+    let overdue_id = s1.filed[0].to_string();
+    let overdue_task = t.get_task(&overdue_id).await;
+    assert_eq!(
+        overdue_task["feedback"]["signature"],
+        "schedule:mac:systemd:online-sync.timer"
+    );
+    assert_eq!(overdue_task["feedback"]["reports"], 1);
+    // Neither `apt-daily.timer` (category=os) nor `air.backup` (host asleep) filed!
+    assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 1);
+
+    // Immediate repeat sweep within 1h cooldown skips without spamming.
+    t.advance(TimeDelta::minutes(5));
+    t.ok(
+        "POST",
+        "/v1/hosts/mac/health",
+        None,
+        Some(json!({ "collector": "host", "ttl_secs": 300 })),
+    )
+    .await;
+    let s2 = t.sweep_health_feedback();
+    assert!(s2.filed.is_empty() && s2.updated.is_empty());
+    assert_eq!(s2.skipped_cooldown, 1);
+    assert_eq!(t.get_task(&overdue_id).await["feedback"]["reports"], 1);
+
+    // After 1h cooldown while still overdue and online, increments reports on the same open item.
+    t.advance(TimeDelta::minutes(60));
+    t.ok(
+        "POST",
+        "/v1/hosts/mac/health",
+        None,
+        Some(json!({ "collector": "host", "ttl_secs": 300 })),
+    )
+    .await;
+    let s3 = t.sweep_health_feedback();
+    assert!(s3.filed.is_empty());
+    assert_eq!(s3.updated.len(), 1);
+    assert_eq!(t.get_task(&overdue_id).await["feedback"]["reports"], 2);
+    assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 1);
+}
+
+#[tokio::test]
+async fn external_alert_feedback_persistence_watchdog_pending_dedup_and_recovery() {
+    let t = T::with(|c| {
+        c.defaults.health_feedback_enabled = true;
+        c.defaults.alert_firing_after_secs = 600; // 10 minutes
+    });
+
+    let push_alerts = |alerts: serde_json::Value, ttl_secs: u64| {
+        let t = &t;
+        async move {
+            let (st, v) = t
+                .as_user(
+                    "POST",
+                    "/v1/hosts/mac/health",
+                    Some(json!({
+                        "collector": "prometheus",
+                        "ttl_secs": ttl_secs,
+                        "alerts": alerts
+                    })),
+                )
+                .await;
+            assert!(st.is_success(), "{st} {v}");
+        }
+    };
+
+    // t = 0: Watchdog (both flag and name), pending alert, HighMemory (firing), FlappyAlert (firing).
+    push_alerts(
+        json!([
+            { "name": "Watchdog", "severity": "info", "state": "firing", "is_watchdog": true, "summary": "alive", "source": "alertmanager" },
+            { "name": "watchdog", "severity": "warning", "state": "firing", "is_watchdog": false, "summary": "name-only watchdog", "source": "alertmanager" },
+            { "name": "PendingDisk", "severity": "warning", "state": "pending", "host": "sai", "summary": "disk rising", "source": "alertmanager" },
+            { "name": "HighMemory", "severity": "critical", "state": "firing", "host": "sai", "summary": "RAM > 95% on sai", "source": "alertmanager" },
+            { "name": "FlappyAlert", "severity": "warning", "state": "firing", "host": "sai", "summary": "brief spike", "source": "alertmanager" }
+        ]),
+        300,
+    )
+    .await;
+
+    // Overview ignores pending alerts and Watchdogs in `firing_alerts`.
+    let overview = t.ok("GET", "/v1/health/overview", None, None).await;
+    assert_eq!(overview["incidents"]["firing_alerts"], 2);
+    assert_eq!(overview["incidents"]["watchdog_ok"], true);
+    // Nothing filed yet at t = 0.
+    assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 0);
+
+    // t = 5m: `host` collector with empty alerts must NOT reset `prometheus` alert tracking;
+    // `FlappyAlert` flips to `pending`, resetting its firing window; `HighMemory` stays firing (5m < 10m).
+    t.advance(TimeDelta::minutes(5));
+    t.ok(
+        "POST",
+        "/v1/hosts/mac/health",
+        None,
+        Some(json!({ "collector": "host", "ttl_secs": 300 })),
+    )
+    .await;
+    push_alerts(
+        json!([
+            { "name": "Watchdog", "severity": "info", "is_watchdog": true, "summary": "alive" },
+            { "name": "PendingDisk", "severity": "warning", "state": "pending", "host": "sai", "summary": "disk rising" },
+            { "name": "HighMemory", "severity": "critical", "state": "firing", "host": "sai", "summary": "RAM > 95% on sai", "source": "alertmanager" },
+            { "name": "FlappyAlert", "severity": "warning", "state": "pending", "host": "sai", "summary": "brief spike" }
+        ]),
+        300,
+    )
+    .await;
+    assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 0);
+
+    // t = 10m: `HighMemory` hits 600s continuous firing -> files `alert:HighMemory:sai`!
+    // `FlappyAlert` and `PendingDisk` start firing at t = 10m -> must NOT file yet.
+    // `Watchdog` is always excluded.
+    t.advance(TimeDelta::minutes(5));
+    push_alerts(
+        json!([
+            { "name": "Watchdog", "severity": "info", "is_watchdog": true, "summary": "alive" },
+            { "name": "PendingDisk", "severity": "warning", "state": "firing", "host": "sai", "summary": "disk rising" },
+            { "name": "HighMemory", "severity": "critical", "state": "firing", "host": "sai", "summary": "RAM > 95% on sai", "source": "alertmanager" },
+            { "name": "FlappyAlert", "severity": "warning", "state": "firing", "host": "sai", "summary": "brief spike" }
+        ]),
+        300,
+    )
+    .await;
+
+    let tasks = t
+        .ok("GET", "/v1/tasks?board=board-feedback", None, None)
+        .await
+        .as_array()
+        .cloned()
+        .unwrap();
+    assert_eq!(tasks.len(), 1);
+    let mem_id = tasks[0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(tasks[0]["feedback"]["signature"], "alert:HighMemory:sai");
+    assert_eq!(tasks[0]["feedback"]["about"], "alerts");
+    assert_eq!(tasks[0]["feedback"]["source"], "signal");
+    assert_eq!(tasks[0]["feedback"]["reports"], 1);
+    let body = tasks[0]["body"].as_str().unwrap();
+    assert!(body.contains("Severity: critical"), "{body}");
+    assert!(body.contains("Host: sai"), "{body}");
+    assert!(body.contains("RAM > 95% on sai"), "{body}");
+
+    // t = 12m: repeat scrape within cooldown does NOT spam tasks or inflate reports.
+    t.advance(TimeDelta::minutes(2));
+    push_alerts(
+        json!([
+            { "name": "Watchdog", "severity": "info", "is_watchdog": true, "summary": "alive" },
+            { "name": "HighMemory", "severity": "critical", "state": "firing", "host": "sai", "summary": "RAM > 95% on sai", "source": "alertmanager" }
+        ]),
+        300,
+    )
+    .await;
+    assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 1);
+    assert_eq!(t.get_task(&mem_id).await["feedback"]["reports"], 1);
+
+    // t = 72m (past 1h cooldown): repeat scrape deduplicates against open item, incrementing reports.
+    t.advance(TimeDelta::minutes(60));
+    push_alerts(
+        json!([
+            { "name": "Watchdog", "severity": "info", "is_watchdog": true, "summary": "alive" },
+            { "name": "HighMemory", "severity": "critical", "state": "firing", "host": "sai", "summary": "RAM > 95% on sai", "source": "alertmanager" }
+        ]),
+        300,
+    )
+    .await;
+    assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 1);
+    assert_eq!(t.get_task(&mem_id).await["feedback"]["reports"], 2);
+
+    // Recovery: alert disappears -> state resets completely.
+    t.advance(TimeDelta::minutes(2));
+    push_alerts(
+        json!([
+            { "name": "Watchdog", "severity": "info", "is_watchdog": true, "summary": "alive" }
+        ]),
+        300,
+    )
+    .await;
+    assert_eq!(t.count("SELECT COUNT(*) FROM external_alert_state"), 0);
+
+    // Re-fires later: must stay continuously firing >= 10m again before reporting!
+    t.advance(TimeDelta::minutes(2));
+    push_alerts(
+        json!([
+            { "name": "HighMemory", "severity": "critical", "host": "sai", "summary": "RAM > 95% again", "source": "alertmanager" }
+        ]),
+        900,
+    )
+    .await;
+    t.advance(TimeDelta::minutes(5));
+    let s_early = t.sweep_health_feedback();
+    assert!(s_early.filed.is_empty() && s_early.updated.is_empty());
+    assert_eq!(t.get_task(&mem_id).await["feedback"]["reports"], 2);
+
+    // Reaching 10m continuous firing on a fresh snapshot triggers via sweeper and deduplicates!
+    t.advance(TimeDelta::minutes(5));
+    let s_due = t.sweep_health_feedback();
+    assert!(s_due.filed.is_empty());
+    assert_eq!(s_due.updated.len(), 1);
+    assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 1);
+    assert_eq!(t.get_task(&mem_id).await["feedback"]["reports"], 3);
+}
