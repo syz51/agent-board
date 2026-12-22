@@ -301,13 +301,16 @@ fn load_sim_devices(conn: &Connection) -> Result<Vec<SimDevice>> {
         |r| r.get(0),
     )?;
     let has_runs = table_exists(conn, "runs")?;
+    let has_approver = column_exists(conn, "devices", "approver")?;
+    let approver_col = if has_approver { "d.approver" } else { "0" };
     let mut out = Vec::new();
-    let mut stmt = conn.prepare(
+    let sql = format!(
         "SELECT d.name, d.role, d.capacity_json, d.capabilities_json, d.runners_json, \
                 d.repos_json, d.taints_json, d.preference, d.drain, d.heartbeat_at, d.user, \
-                d.protocol_features_json \
-         FROM devices d WHERE d.revoked_at IS NULL ORDER BY d.name",
-    )?;
+                d.protocol_features_json, {approver_col} \
+         FROM devices d WHERE d.revoked_at IS NULL ORDER BY d.name"
+    );
+    let mut stmt = conn.prepare(&sql)?;
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
         let name: DeviceName = parse_id(&r.get::<_, String>(0)?)?;
@@ -325,6 +328,7 @@ fn load_sim_devices(conn: &Connection) -> Result<Vec<SimDevice>> {
         let heartbeat_at: Option<i64> = r.get(9)?;
         let is_user: bool = r.get::<_, i64>(10)? != 0;
         let mut protocol_features: Vec<String> = parse_json(&r.get::<_, String>(11)?)?;
+        let is_approver: bool = r.get::<_, i64>(12)? != 0;
 
         let used_in_runs = has_runs
             && conn.query_row(
@@ -332,12 +336,12 @@ fn load_sim_devices(conn: &Connection) -> Result<Vec<SimDevice>> {
                 [name.as_str()],
                 |r| r.get::<_, bool>(0),
             )?;
-        // Exclude non-runner user-only tokens and unheartbeated devices when the DB has
+        // Exclude non-runner user/approver tokens and unheartbeated devices when the DB has
         // real heartbeated/active runner devices.
         if has_active_runners && heartbeat_at.is_none() && runners.is_empty() && !used_in_runs {
             continue;
         }
-        if !has_active_runners && is_user && !used_in_runs {
+        if !has_active_runners && (is_user || is_approver) && !used_in_runs {
             continue;
         }
 

@@ -2652,7 +2652,7 @@ async fn t3_hold_alert_survives_server_restart_without_second_message() {
         let state = AppState::new(db, &make_config(), clock.clone());
         let dev: board_proto::DeviceName = "mac-pro".parse().unwrap();
         state
-            .write(move |cx| crate::ops::devices::create(cx, &dev, false))
+            .write(move |cx| crate::ops::devices::create(cx, &dev, crate::DeviceTokenKind::Device))
             .await
             .unwrap();
         let events = state.db().subscribe();

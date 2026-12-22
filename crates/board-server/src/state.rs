@@ -147,6 +147,18 @@ impl AppState {
         self.inner.db.create_device(name, user, self.now())
     }
 
+    /// Creates a device with an explicit [`DeviceTokenKind`](crate::auth::DeviceTokenKind)
+    /// and returns its token, shown once.
+    pub fn create_device_with_kind(
+        &self,
+        name: &board_proto::DeviceName,
+        kind: crate::auth::DeviceTokenKind,
+    ) -> Result<String> {
+        self.inner
+            .db
+            .create_device_with_kind(name, kind, self.now())
+    }
+
     /// Creates a one-time Telegram pairing code and returns it, shown once.
     pub fn create_telegram_pairing(&self, replace: bool) -> Result<String> {
         self.inner.db.create_telegram_pairing(replace, self.now())

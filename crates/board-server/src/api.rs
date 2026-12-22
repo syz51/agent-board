@@ -35,7 +35,7 @@ use board_proto::{
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-use crate::auth::Caller;
+use crate::auth::{ApprovedCaller, Caller, DeviceTokenKind, authenticate_parts};
 use crate::device_rpc;
 use crate::error::{Error, Result, forbidden, invalid, not_found};
 use crate::ops::tasks::{TaskFilter, parse_task_id};
@@ -266,7 +266,7 @@ async fn authenticated_agent(state: &AppState, headers: HeaderMap) -> Option<Age
     let mut request = Request::new(());
     *request.headers_mut() = headers;
     let (mut parts, ()) = request.into_parts();
-    let caller = Caller::from_request_parts(&mut parts, state).await.ok()?;
+    let caller = authenticate_parts(&mut parts, state, true).await.ok()?;
     caller.agent().ok().cloned()
 }
 
@@ -437,20 +437,21 @@ async fn update_board(
 }
 
 /// Applies a change to the settings only the user may raise, which the user approved in
-/// their own words. It takes the user's login: an agent runs it on a device that holds one
-/// (`board approved board update`), and the event names the agent, the device and the words.
+/// their own words. It takes an approver or user login: an agent runs it on a device that
+/// holds one (`board approved board update`), and the event names the agent, the device
+/// and the words.
 async fn approved_board_change(
     State(state): State<AppState>,
-    caller: Caller,
+    ApprovedCaller(caller): ApprovedCaller,
     Path(slug): Path<String>,
     Body(req): Body<ApprovedBoardChange>,
 ) -> Result<Json<Board>> {
-    if !caller.is_user() {
+    if !caller.can_approve() {
         return Err(forbidden(
-            "only the user's login may apply an approved board change",
+            "only an approver or user login may apply an approved board change",
             "run `board approved board update` where the user home holds a login with a \
-             token created with --user, or ask the user with the change attached (ask_user \
-             with change)",
+             token created with --approver (or --user), or ask the user with the change \
+             attached (ask_user with change)",
         ));
     }
     let slug: BoardSlug = parse_path(&slug)?;
@@ -779,19 +780,19 @@ async fn set_reserve(
 }
 
 /// `POST /v1/usage/approved`: applies a usage reserve change the user approved in their own
-/// words (`board approved usage --reserve ... --said ...`). Takes the user's login and a
-/// registered agent; the event records the agent, the device and the quoted words.
+/// words (`board approved usage --reserve ... --said ...`). Takes an approver or user login
+/// and a registered agent; the event records the agent, the device and the quoted words.
 async fn approved_usage_reserve(
     State(state): State<AppState>,
-    caller: Caller,
+    ApprovedCaller(caller): ApprovedCaller,
     Body(req): Body<ApprovedUsageReserve>,
 ) -> Result<Json<UsageReserve>> {
-    if !caller.is_user() {
+    if !caller.can_approve() {
         return Err(forbidden(
-            "only the user's login may apply an approved usage reserve change",
+            "only an approver or user login may apply an approved usage reserve change",
             "run `board approved usage --reserve <n|off> --said \"<their words>\"` where the \
-             user home holds a login with a token created with --user, or ask the user \
-             (ask_user)",
+             user home holds a login with a token created with --approver (or --user), or \
+             ask the user (ask_user)",
         ));
     }
     let validated = usage::validate_approved_reserve(&req)?;
@@ -870,20 +871,20 @@ async fn put_usage_bucket_reserve(
 
 /// `POST /v1/usage/{provider}/{account}/approved`: applies a usage reserve change for one
 /// `(provider, account)` bucket that the user approved in their own words
-/// (`board approved usage --reserve ... --said ...`). Takes the user's login and a
+/// (`board approved usage --reserve ... --said ...`). Takes an approver or user login and a
 /// registered agent; the event records the agent, the device and the quoted words.
 async fn approved_usage_bucket_reserve(
     State(state): State<AppState>,
-    caller: Caller,
+    ApprovedCaller(caller): ApprovedCaller,
     Path((provider, account)): Path<(String, String)>,
     Body(req): Body<ApprovedUsageReserve>,
 ) -> Result<Json<UsageBucket>> {
-    if !caller.is_user() {
+    if !caller.can_approve() {
         return Err(forbidden(
-            "only the user's login may apply an approved usage reserve change",
+            "only an approver or user login may apply an approved usage reserve change",
             "run `board approved usage --reserve <n|off> --said \"<their words>\"` (with \
              --provider/--account for a specific bucket) where the user home holds a login \
-             with a token created with --user, or ask the user (ask_user)",
+             with a token created with --approver (or --user), or ask the user (ask_user)",
         ));
     }
     let provider = usage::validate_bucket_key("provider", &provider)?;
@@ -1116,15 +1117,15 @@ async fn take_task(
 /// when the user explicitly approved the takeover in their own words (`board approved take`).
 async fn approved_take_task(
     State(state): State<AppState>,
-    caller: Caller,
+    ApprovedCaller(caller): ApprovedCaller,
     Path(id): Path<String>,
     Body(req): Body<ApprovedTaskTake>,
 ) -> Result<Json<Task>> {
-    if !caller.is_user() {
+    if !caller.can_approve() {
         return Err(forbidden(
-            "only the user's login may apply an approved task takeover",
+            "only an approver or user login may apply an approved task takeover",
             "run `board approved take <id> --said \"<their words>\"` where the user home holds \
-             a login with a token created with --user",
+             a login with a token created with --approver (or --user)",
         ));
     }
     let id = parse_task_id(&id)?;
@@ -1146,15 +1147,15 @@ async fn approved_take_task(
 /// own words (`board approved accept`).
 async fn approved_accept_task(
     State(state): State<AppState>,
-    caller: Caller,
+    ApprovedCaller(caller): ApprovedCaller,
     Path(id): Path<String>,
     Body(req): Body<ApprovedProposalAccept>,
 ) -> Result<Json<Task>> {
-    if !caller.is_user() {
+    if !caller.can_approve() {
         return Err(forbidden(
-            "only the user's login may apply an approved proposal accept",
+            "only an approver or user login may apply an approved proposal accept",
             "run `board approved accept <id> --said \"<their words>\"` where the user home \
-             holds a login with a token created with --user",
+             holds a login with a token created with --approver (or --user)",
         ));
     }
     let id = parse_task_id(&id)?;
@@ -1376,16 +1377,16 @@ async fn answer_ask(
 /// their own words in an interactive session (`board approved answer`).
 async fn approved_ask_answer(
     State(state): State<AppState>,
-    caller: Caller,
+    ApprovedCaller(caller): ApprovedCaller,
     Path(id): Path<i64>,
     Body(req): Body<ApprovedAskAnswer>,
 ) -> Result<Json<Ask>> {
-    if !caller.is_user() {
+    if !caller.can_approve() {
         return Err(forbidden(
-            "only the user's login may apply an approved ask answer",
+            "only an approver or user login may apply an approved ask answer",
             "run `board approved answer <id> \"<answer>\" --said \"<their words>\"` where the \
-             user home holds a login with a token created with --user, or let the user answer \
-             on the web or Telegram",
+             user home holds a login with a token created with --approver (or --user), or let \
+             the user answer on the web or Telegram",
         ));
     }
     asks::validate_approved_answer(&req, state.settings())?;
@@ -2149,9 +2150,14 @@ async fn create_device(
     Body(req): Body<CreateDevice>,
 ) -> Result<Json<DeviceToken>> {
     caller.require_user()?;
+    let kind = if req.approver {
+        DeviceTokenKind::Approver
+    } else {
+        DeviceTokenKind::Device
+    };
     Ok(Json(
         state
-            .write(move |cx| devices::create(cx, &req.name, false))
+            .write(move |cx| devices::create(cx, &req.name, kind))
             .await?,
     ))
 }

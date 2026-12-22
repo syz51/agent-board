@@ -4,7 +4,7 @@ use board_proto::{
 };
 use rusqlite::{OptionalExtension, Row, params};
 
-use crate::auth::{hash_token, new_token};
+use crate::auth::{DeviceTokenKind, hash_token, new_token};
 use crate::db::{Ctx, enum_str, parse_enum, parse_id, parse_json, ts};
 use crate::error::{Result, invalid, not_found};
 use crate::text::normalize_repo;
@@ -308,7 +308,11 @@ pub(crate) fn validate_heartbeat(mut req: DeviceHeartbeat) -> Result<DeviceHeart
 }
 
 /// Creates a device and returns its token, shown once. A revoked name may be reused.
-pub(crate) fn create(cx: &mut Ctx<'_>, name: &DeviceName, user: bool) -> Result<DeviceToken> {
+pub(crate) fn create(
+    cx: &mut Ctx<'_>,
+    name: &DeviceName,
+    kind: DeviceTokenKind,
+) -> Result<DeviceToken> {
     let revoked: Option<Option<i64>> = cx
         .db
         .query_row(
@@ -323,15 +327,29 @@ pub(crate) fn create(cx: &mut Ctx<'_>, name: &DeviceName, user: bool) -> Result<
             format!("revoke it first (DELETE /v1/admin/devices/{name}) or pick another name"),
         ));
     }
+    let (user, approver, role) = match kind {
+        DeviceTokenKind::Device => (false, false, "runner"),
+        DeviceTokenKind::User => (true, false, "runner"),
+        DeviceTokenKind::Approver => (false, true, "control"),
+    };
     let token = new_token();
     cx.db.execute(
-        "INSERT INTO devices (name, token_hash, user, created_at) VALUES (?1, ?2, ?3, ?4) \
-         ON CONFLICT (name) DO UPDATE SET token_hash = ?2, user = ?3, created_at = ?4, \
-         revoked_at = NULL, role = 'runner', os = NULL, arch = NULL, capacity_json = NULL, \
-         free_units = NULL, capabilities_json = '[]', runners_json = '[]', repos_json = '[]', \
-         taints_json = '[]', preference = 0, protocol_features_json = '[]', drain = 0, \
-         sleepable = 0, heartbeat_at = NULL, free_units_updated_at = NULL",
-        params![name.as_str(), hash_token(&token), user, cx.now_ms()],
+        "INSERT INTO devices (name, token_hash, user, approver, role, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+         ON CONFLICT (name) DO UPDATE SET token_hash = ?2, user = ?3, approver = ?4, \
+         role = ?5, created_at = ?6, revoked_at = NULL, os = NULL, arch = NULL, \
+         capacity_json = NULL, free_units = NULL, capabilities_json = '[]', \
+         runners_json = '[]', repos_json = '[]', taints_json = '[]', preference = 0, \
+         protocol_features_json = '[]', drain = 0, sleepable = 0, heartbeat_at = NULL, \
+         free_units_updated_at = NULL",
+        params![
+            name.as_str(),
+            hash_token(&token),
+            user,
+            approver,
+            role,
+            cx.now_ms()
+        ],
     )?;
     cx.db.execute(
         "DELETE FROM telegram_t3_holds WHERE device = ?1",
@@ -346,13 +364,16 @@ pub(crate) fn create(cx: &mut Ctx<'_>, name: &DeviceName, user: bool) -> Result<
 pub(crate) fn list(cx: &Ctx<'_>) -> Result<Vec<DeviceInfo>> {
     Ok(cx
         .db
-        .prepare_cached("SELECT name, user, created_at, revoked_at FROM devices ORDER BY name")?
+        .prepare_cached(
+            "SELECT name, user, approver, created_at, revoked_at FROM devices ORDER BY name",
+        )?
         .query_map([], |r| {
             Ok(DeviceInfo {
                 name: parse_id(&r.get::<_, String>(0)?)?,
                 user: r.get(1)?,
-                created_at: ts(r.get(2)?),
-                revoked_at: r.get::<_, Option<i64>>(3)?.map(ts),
+                approver: r.get(2)?,
+                created_at: ts(r.get(3)?),
+                revoked_at: r.get::<_, Option<i64>>(4)?.map(ts),
             })
         })?
         .collect::<rusqlite::Result<_>>()?)

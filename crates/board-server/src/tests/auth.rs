@@ -968,3 +968,459 @@ async fn device_token_cannot_act_for_or_reregister_another_devices_agent() {
         .await;
     assert_refused_naming(s, &v, "air");
 }
+
+#[tokio::test]
+async fn only_user_can_create_approver_token_and_approver_is_scoped_to_approved_routes() {
+    let t = T::new();
+    t.register(A, None, None).await;
+    t.board("factory", &[super::REPO]).await;
+
+    // 1. Regular device token cannot create an approver token.
+    let (s, v) = t
+        .call(
+            "POST",
+            "/v1/admin/devices",
+            Some(A),
+            Some(json!({ "name": "evil-approver", "approver": true })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (403, Some("forbidden")),
+        "{v}"
+    );
+
+    // 2. Full `--user` device token CAN create an approver token; Tailscale browser user too.
+    let (s, created) = t
+        .as_user(
+            "POST",
+            "/v1/admin/devices",
+            Some(json!({ "name": "mac-approver", "approver": true })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{created}");
+    let approver_token = created["token"].as_str().unwrap().to_owned();
+    let approver_bearer = format!("Bearer {approver_token}");
+
+    let (s, ts_created) = t
+        .send(
+            "POST",
+            "/v1/admin/devices",
+            &[("tailscale-user-login", USER)],
+            Some(json!({ "name": "air-approver", "approver": true })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{ts_created}");
+
+    // `GET /v1/admin/devices` reports `approver: true, user: false` and `GET /v1/devices`
+    // marks it control-plane so it never looks like an offline runner host.
+    let admin_list = t.as_user("GET", "/v1/admin/devices", None).await.1;
+    let entry = admin_list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["name"] == "mac-approver")
+        .expect("mac-approver listed");
+    assert_eq!(
+        (entry["user"].as_bool(), entry["approver"].as_bool()),
+        (Some(false), Some(true))
+    );
+    let fleet_list = t.ok("GET", "/v1/devices", None, None).await;
+    let fleet_entry = fleet_list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["name"] == "mac-approver")
+        .expect("mac-approver in /v1/devices");
+    assert_eq!(fleet_entry["role"], "control");
+
+    // 3. Approver token itself cannot create another approver (or regular) device token.
+    let (s, v) = t
+        .send(
+            "POST",
+            "/v1/admin/devices",
+            &[("authorization", approver_bearer.as_str())],
+            Some(json!({ "name": "nested-approver", "approver": true })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (403, Some("forbidden")),
+        "{v}"
+    );
+
+    // 4. Approver token is refused with 403 forbidden on EVERY `/v1` route except the 6
+    //    approved-change routes (verified exhaustively against `CLIENT_ERROR_ROUTES` +
+    //    `POST /v1/errors`, which `contract::client_error_routes_matches_v1_router_bidirectionally`
+    //    keeps in 1:1 parity with `api::router`).
+    const APPROVED_ROUTES: &[&str] = &[
+        "POST /v1/boards/{slug}/approved",
+        "POST /v1/usage/approved",
+        "POST /v1/usage/{provider}/{account}/approved",
+        "POST /v1/asks/{id}/approved",
+        "POST /v1/tasks/{id}/approved-take",
+        "POST /v1/tasks/{id}/approved-accept",
+    ];
+    let mut checked = 0usize;
+    for &route in board_proto::CLIENT_ERROR_ROUTES
+        .iter()
+        .chain(std::iter::once(&"POST /v1/errors"))
+    {
+        if APPROVED_ROUTES.contains(&route) {
+            continue;
+        }
+        let (method, template) = route.split_once(' ').expect("METHOD PATH");
+        let path = template
+            .replace("{slug}", "factory")
+            .replace("{provider}", "anthropic")
+            .replace("{account}", "default")
+            .replace("{name}", "mac")
+            .replace("{host}", "mac")
+            .replace("{job_key}", "job-1")
+            .replace(
+                "{id}",
+                if template.starts_with("/v1/agents/") {
+                    A
+                } else if template.starts_with("/v1/tasks/")
+                    || template.starts_with("/v1/feedback/")
+                {
+                    "factory-1"
+                } else if template.starts_with("/v1/runs/") {
+                    "run-1"
+                } else {
+                    "1"
+                },
+            );
+        let body = matches!(method, "POST" | "PUT" | "PATCH").then(|| json!({}));
+        let (s, v) = t
+            .send(
+                method,
+                &path,
+                &[
+                    ("authorization", approver_bearer.as_str()),
+                    ("x-board-agent", A),
+                ],
+                body,
+            )
+            .await;
+        assert_eq!(
+            (s.as_u16(), v["code"].as_str()),
+            (403, Some("forbidden")),
+            "approver token must be refused on {route} (called {method} {path}): got {s} {v}"
+        );
+        assert!(
+            v["message"].as_str().unwrap_or("").contains("approver"),
+            "expected approver-scope message on {route}: {v}"
+        );
+        checked += 1;
+    }
+    assert!(
+        checked >= 60,
+        "expected to check every non-approved /v1 route, got {checked}"
+    );
+
+    // 5. Approver token succeeds on ALL 6 approved-change routes for agent `A` (registered on
+    //    `mac`, distinct from `mac-approver`) and records actor, approver device, and words.
+    let approver_headers = [
+        ("authorization", approver_bearer.as_str()),
+        ("x-board-agent", A),
+    ];
+
+    // 5a. POST /v1/boards/{slug}/approved
+    let (s, board) = t
+        .send(
+            "POST",
+            "/v1/boards/factory/approved",
+            &approver_headers,
+            Some(json!({
+                "said": "bump factory parallel to 2",
+                "change": { "parallel_tasks": 2 }
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{board}");
+    assert_eq!(board["parallel_tasks"], 2);
+
+    // 5b. POST /v1/usage/approved
+    let (s, reserve) = t
+        .send(
+            "POST",
+            "/v1/usage/approved",
+            &approver_headers,
+            Some(json!({
+                "said": "turn off legacy reserve",
+                "reserve": null
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{reserve}");
+    assert_eq!(reserve["reserve"], serde_json::Value::Null);
+
+    // 5c. POST /v1/usage/{provider}/{account}/approved
+    let (s, bucket) = t
+        .send(
+            "POST",
+            "/v1/usage/antigravity/default/approved",
+            &approver_headers,
+            Some(json!({
+                "said": "set antigravity reserve to 3",
+                "reserve": 3.0
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{bucket}");
+    assert_eq!(bucket["reserve"], 3.0);
+
+    // 5d. POST /v1/asks/{id}/approved
+    let ask = t
+        .ok(
+            "POST",
+            "/v1/asks",
+            Some(A),
+            Some(json!({
+                "board": "factory",
+                "agent": A,
+                "kind": "decision",
+                "question": "Proceed?"
+            })),
+        )
+        .await;
+    let ask_id = ask["id"].as_i64().unwrap();
+    let (s, answered) = t
+        .send(
+            "POST",
+            &format!("/v1/asks/{ask_id}/approved"),
+            &approver_headers,
+            Some(json!({
+                "said": "yes go ahead",
+                "answer": "Proceed"
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{answered}");
+    assert_eq!(answered["status"], "answered");
+
+    // 5e. POST /v1/tasks/{id}/approved-accept
+    let prop = t
+        .ok(
+            "POST",
+            "/v1/tasks",
+            Some(A),
+            Some(json!({
+                "board": "factory",
+                "agent": A,
+                "title": "Proposal: scoped approver",
+                "body": "Proposal: scoped approver",
+                "auto": false
+            })),
+        )
+        .await;
+    let prop_id = prop["id"].as_str().unwrap().to_owned();
+    let (s, accepted) = t
+        .send(
+            "POST",
+            &format!("/v1/tasks/{prop_id}/approved-accept"),
+            &approver_headers,
+            Some(json!({ "said": "accept that proposal" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{accepted}");
+    assert_eq!(accepted["auto"], true);
+
+    // 5f. POST /v1/tasks/{id}/approved-take
+    let (s, taken) = t
+        .send(
+            "POST",
+            &format!("/v1/tasks/{prop_id}/approved-take"),
+            &approver_headers,
+            Some(json!({ "said": "take it now" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{taken}");
+    assert_eq!(taken["status"], "doing");
+    assert_eq!(taken["owner"], A);
+
+    // Verify durable audit events record the agent, the approver device, and the quoted words.
+    let events = t
+        .ok("GET", "/v1/events?since=0&limit=200", None, None)
+        .await["events"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let board_ev = events
+        .iter()
+        .find(|e| {
+            e["type"] == "board_updated" && e["payload"]["said"] == "bump factory parallel to 2"
+        })
+        .expect("approved board_updated event");
+    assert_eq!(board_ev["actor"], A);
+    assert_eq!(board_ev["payload"]["approved"], "said");
+    assert_eq!(board_ev["payload"]["device"], "mac-approver");
+
+    // 6. Approver token cannot impersonate another device's `dispatch:<other>` agent.
+    let (s, v) = t
+        .send(
+            "POST",
+            "/v1/boards/factory/approved",
+            &[
+                ("authorization", approver_bearer.as_str()),
+                ("x-board-agent", "dispatch:mac"),
+            ],
+            Some(json!({
+                "said": "spoof",
+                "change": { "parallel_tasks": 3 }
+            })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (403, Some("forbidden")),
+        "{v}"
+    );
+
+    // 7. Revoking an approver token stops it immediately, and reusing the name as a regular
+    //    device resets `approver` to false and `role` to runner.
+    let (s, _) = t
+        .as_user("DELETE", "/v1/admin/devices/mac-approver", None)
+        .await;
+    assert_eq!(s.as_u16(), 204);
+    let (s, v) = t
+        .send(
+            "POST",
+            "/v1/boards/factory/approved",
+            &approver_headers,
+            Some(json!({
+                "said": "after revoke",
+                "change": { "parallel_tasks": 3 }
+            })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (401, Some("unauthorized"))
+    );
+
+    let reused = t
+        .as_user(
+            "POST",
+            "/v1/admin/devices",
+            Some(json!({ "name": "mac-approver" })),
+        )
+        .await
+        .1;
+    let reused_bearer = format!("Bearer {}", reused["token"].as_str().unwrap());
+    let (s, _) = t
+        .send(
+            "GET",
+            "/v1/boards",
+            &[("authorization", reused_bearer.as_str())],
+            None,
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+    let (s, v) = t
+        .send(
+            "POST",
+            "/v1/boards/factory/approved",
+            &[
+                ("authorization", reused_bearer.as_str()),
+                ("x-board-agent", A),
+            ],
+            Some(json!({
+                "said": "no longer approver",
+                "change": { "parallel_tasks": 3 }
+            })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (403, Some("forbidden")),
+        "{v}"
+    );
+}
+
+#[tokio::test]
+async fn existing_user_device_tokens_remain_backward_compatible_on_approved_and_user_routes() {
+    let t = T::new();
+    t.register(A, None, None).await;
+    t.board("factory", &[super::REPO]).await;
+    let user_bearer = format!("Bearer {}", t.user_token);
+    let user_with_agent = [
+        ("authorization", user_bearer.as_str()),
+        ("x-board-agent", A),
+    ];
+
+    // Full `--user` device token (`phone`) still passes approved-change routes.
+    let (s, board) = t
+        .send(
+            "POST",
+            "/v1/boards/factory/approved",
+            &user_with_agent,
+            Some(json!({
+                "said": "allow 2 parallel",
+                "change": { "parallel_tasks": 2 }
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{board}");
+    assert_eq!(board["parallel_tasks"], 2);
+
+    let (s, reserve) = t
+        .send(
+            "POST",
+            "/v1/usage/approved",
+            &user_with_agent,
+            Some(json!({ "said": "reserve 4", "reserve": 4.0 })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{reserve}");
+    assert_eq!(reserve["reserve"], 4.0);
+
+    // And still passes every user-only route (admin devices, ask answer, board delete).
+    let (s, devices) = t.as_user("GET", "/v1/admin/devices", None).await;
+    assert_eq!(s.as_u16(), 200, "{devices}");
+    let phone = devices
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["name"] == "phone")
+        .expect("phone listed");
+    assert_eq!(
+        (phone["user"].as_bool(), phone["approver"].as_bool()),
+        (Some(true), Some(false))
+    );
+
+    let ask = t
+        .ok(
+            "POST",
+            "/v1/asks",
+            Some(A),
+            Some(json!({
+                "board": "factory",
+                "agent": A,
+                "kind": "decision",
+                "question": "Ship?"
+            })),
+        )
+        .await;
+    let ask_id = ask["id"].as_i64().unwrap();
+    let (s, answered) = t
+        .as_user(
+            "POST",
+            &format!("/v1/asks/{ask_id}/answer"),
+            Some(json!({ "answer": "yes" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{answered}");
+
+    let (s, closed) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/factory",
+            Some(json!({ "status": "closed" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{closed}");
+    let (s, v) = t.as_user("DELETE", "/v1/boards/factory", None).await;
+    assert_eq!(s.as_u16(), 204, "{v}");
+}

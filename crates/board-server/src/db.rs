@@ -67,6 +67,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0049_task_search_cjk.sql"),
     include_str!("../migrations/0050_telegram_schedule_alerts.sql"),
     include_str!("../migrations/0051_telegram_t3_holds.sql"),
+    include_str!("../migrations/0052_device_approver.sql"),
 ];
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -183,11 +184,27 @@ impl Db {
 
     /// Creates a device (a user device when `user`) and returns its token, shown once.
     pub fn create_device(&self, name: &DeviceName, user: bool, now: Timestamp) -> Result<String> {
+        let kind = if user {
+            crate::auth::DeviceTokenKind::User
+        } else {
+            crate::auth::DeviceTokenKind::Device
+        };
+        self.create_device_with_kind(name, kind, now)
+    }
+
+    /// Creates a device with an explicit [`DeviceTokenKind`](crate::auth::DeviceTokenKind)
+    /// and returns its token, shown once.
+    pub fn create_device_with_kind(
+        &self,
+        name: &DeviceName,
+        kind: crate::auth::DeviceTokenKind,
+        now: Timestamp,
+    ) -> Result<String> {
         let now = crate::clock::truncate(now);
         self.write(
             || now,
             &Settings::default(),
-            |cx| crate::ops::devices::create(cx, name, user),
+            |cx| crate::ops::devices::create(cx, name, kind),
         )
         .map(|t| t.token)
     }
@@ -1600,5 +1617,28 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM task_search", [], |r| r.get(0))
             .unwrap();
         assert_eq!(docs, 3);
+    }
+
+    #[test]
+    fn migration_0052_adds_device_approver_defaulting_to_zero() {
+        let conn = migrated_to(51);
+        conn.execute_batch(
+            "INSERT INTO devices (name, token_hash, user, created_at) VALUES \
+             ('mac', 'h-mac', 0, 1000), \
+             ('phone', 'h-phone', 1, 1000);",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        let rows: Vec<(String, i64, i64)> = conn
+            .prepare("SELECT name, user, approver FROM devices ORDER BY name")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            [("mac".to_owned(), 0, 0), ("phone".to_owned(), 1, 0),]
+        );
     }
 }

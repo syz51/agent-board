@@ -504,6 +504,39 @@ fn legacy_minimal_v1_payloads_deserialize_without_new_additive_fields() {
     .expect("legacy ApiError JSON must deserialize");
     assert_eq!(err.code, ErrorCode::Invalid);
     assert_eq!(err.next, None);
+
+    // Minimal v1 DeviceInfo (predates `approver`)
+    let info: DeviceInfo = serde_json::from_value(json!({
+        "name": "mac",
+        "user": false,
+        "created_at": ts,
+        "revoked_at": null
+    }))
+    .expect("legacy DeviceInfo JSON must deserialize");
+    assert!(!info.user);
+    assert!(!info.approver);
+
+    // CreateDevice `approver` is strictly additive: omitted when false, explicit when true.
+    let legacy_create: CreateDevice = serde_json::from_value(json!({ "name": "mac" }))
+        .expect("legacy CreateDevice JSON must deserialize");
+    assert!(!legacy_create.approver);
+    assert_eq!(
+        serde_json::to_value(&legacy_create).unwrap(),
+        json!({ "name": "mac" })
+    );
+    let approver_create = CreateDevice {
+        name: "mac-approver".parse().unwrap(),
+        approver: true,
+    };
+    let encoded_approver = serde_json::to_value(&approver_create).unwrap();
+    assert_eq!(
+        encoded_approver,
+        json!({ "name": "mac-approver", "approver": true })
+    );
+    assert_eq!(
+        serde_json::from_value::<CreateDevice>(encoded_approver).unwrap(),
+        approver_create
+    );
 }
 
 #[test]
