@@ -1030,7 +1030,7 @@ async fn reports_are_validated() {
         json!({ "about": "board", "text": "  " }),
         json!({ "about": "board", "text": "x", "source": "signal" }),
         json!({ "about": "board", "text": "x", "signature": "s".repeat(121) }),
-        json!({ "about": "board", "text": "x".repeat(4001) }),
+        json!({ "about": "board", "text": "x".repeat(6001) }),
         json!({ "about": "board", "text": "x", "activity": "napping" }),
     ] {
         let (code, _, v) = t
@@ -1053,12 +1053,12 @@ async fn reports_are_validated() {
             "POST",
             "/v1/feedback",
             Some(A),
-            Some(json!({ "about": "board", "text": "x".repeat(4001) })),
+            Some(json!({ "about": "board", "text": "x".repeat(6001) })),
         )
         .await;
     assert_eq!(
         v["next"],
-        "shorten text to at most 4000 characters, or keep to what happened and what it cost, \
+        "shorten text to at most 6000 characters, or keep to what happened and what it cost, \
          and add the rest as notes on the item"
     );
     let long = format!("{}\nrest", "word ".repeat(30));

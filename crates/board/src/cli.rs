@@ -20,8 +20,8 @@ use crate::client::TaskQuery;
 use crate::config::{Config, Home, TokenStore, store_token};
 use crate::identity::{agent_from_env, proven_identity};
 use crate::ops::{
-    self, Ctx, HANDOFF_FIELD_AIM_CHARS, HANDOFF_NOW_AIM_CHARS, NOTE_AIM_CHARS, Output,
-    SUMMARY_AIM_CHARS, TITLE_AIM_CHARS, check_chars, limits, parse_enum,
+    self, BODY_AIM_CHARS, Ctx, HANDOFF_FIELD_AIM_CHARS, HANDOFF_NOW_AIM_CHARS, NOTE_AIM_CHARS,
+    Output, SUMMARY_AIM_CHARS, TITLE_AIM_CHARS, check_chars, limits, parse_enum,
 };
 
 #[derive(Debug, Parser)]
@@ -967,7 +967,10 @@ pub struct AddArgs {
     /// The repository whose board gets the task (its URL or key), in place of --board.
     #[arg(long, conflicts_with = "board")]
     repo: Option<String>,
-    #[arg(long, default_value = "", help = at_most("Markdown that stands alone", limits().body_chars))]
+    #[arg(long, default_value = "", help = at_most(
+        &format!("Markdown that stands alone. Aim for about {BODY_AIM_CHARS} characters"),
+        limits().body_chars,
+    ))]
     body: String,
     #[arg(long = "accept", visible_alias = "acceptance", default_value = "", help = at_most(
         "How done is checked: one observable check per line",
@@ -1029,7 +1032,10 @@ pub struct UpdateArgs {
         limits().title_chars,
     ))]
     title: Option<String>,
-    #[arg(long, help = at_most("New body", limits().body_chars))]
+    #[arg(long, help = at_most(
+        &format!("New body. Aim for about {BODY_AIM_CHARS} characters"),
+        limits().body_chars,
+    ))]
     body: Option<String>,
     #[arg(long = "accept", visible_alias = "acceptance", help = at_most("New acceptance checks", limits().body_chars))]
     acceptance: Option<String>,
@@ -2581,11 +2587,13 @@ mod tests {
 
     #[test]
     fn every_refusal_names_a_route_the_server_records() {
-        let long = "x".repeat(5000);
+        let long = "x".repeat(limits().body_chars + 1);
         let long = long.as_str();
         let cases: &[&[&str]] = &[
             &["add", long],
+            &["add", "t", "--body", long],
             &["update", "factory-1", "--title", long],
+            &["update", "factory-1", "--body", long],
             &["done", "factory-1", "--pr", long],
             &["done", "factory-1", "--pr", "x", "--summary", long],
             &["done", "factory-1", long, "--pr", "x"],

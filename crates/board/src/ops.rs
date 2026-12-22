@@ -347,6 +347,7 @@ pub const NOTE_AIM_CHARS: usize = 800;
 pub const HANDOFF_NOW_AIM_CHARS: usize = 400;
 pub const HANDOFF_FIELD_AIM_CHARS: usize = 300;
 pub const SUMMARY_AIM_CHARS: usize = 800;
+pub const BODY_AIM_CHARS: usize = 3000;
 
 /// Text over a limit, refused before the request was sent, with the server's message and
 /// hint. The CLI reports it to the server (`POST /v1/errors`), so signals count it.
