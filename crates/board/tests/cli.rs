@@ -6652,3 +6652,242 @@ fn claim_with_accept_sends_verdict_and_show_renders_unaccepted_proposal_banner()
         })
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn approved_board_update_works_with_approver_only_token_and_records_event() {
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("board.db");
+    let cwd = dir.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    // Helper that invokes `board` without `common::board`'s stub `BOARD_TOKEN`, so the CLI
+    // authenticates strictly from the token stored by `board login` in the target home.
+    let run_stored = |home: &std::path::Path,
+                      env: &[(&str, &str)],
+                      args: &[&str],
+                      stdin: &str|
+     -> std::process::Output {
+        use std::io::Write as _;
+        let mut cmd = board_command(home, &cwd, env, args);
+        cmd.env_remove("BOARD_TOKEN");
+        #[cfg(unix)]
+        if env.iter().any(|(k, _)| *k == "T3CODE_THREAD_ID") {
+            return detached(&cmd, stdin);
+        }
+        let mut child = cmd.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    // 1. `--user` and `--approver` are mutually exclusive on `board admin device`.
+    let dev_home = dir.path().join("dev-home");
+    std::fs::create_dir_all(&dev_home).unwrap();
+    let conflict = run_stored(
+        &dev_home,
+        &[],
+        &[
+            "admin",
+            "device",
+            "bad-combo",
+            "--user",
+            "--approver",
+            "--db",
+            db_path.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert!(!conflict.status.success());
+    assert!(
+        stderr(&conflict).contains("cannot be used with"),
+        "{}",
+        stderr(&conflict)
+    );
+
+    // 2. Provision a regular device (`mac`) and a scoped approver device (`mac-approver`)
+    //    via `board admin device`.
+    let out = run_stored(
+        &dev_home,
+        &[],
+        &["admin", "device", "mac", "--db", db_path.to_str().unwrap()],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let mac_token = stdout(&out).trim().to_owned();
+
+    let out = run_stored(
+        &dev_home,
+        &[],
+        &[
+            "admin",
+            "device",
+            "mac-approver",
+            "--approver",
+            "--db",
+            db_path.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let approver_token = stdout(&out).trim().to_owned();
+    assert_eq!(approver_token.len(), 64);
+
+    // Start a real server over that database.
+    let db = board_server::Db::open(&db_path).unwrap();
+    let config = board_server::ServerConfig::new(db_path.clone());
+    let state = board_server::AppState::new(db, &config, Arc::new(board_server::SystemClock));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server_state = state.clone();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, board_server::app(server_state)).await;
+    });
+
+    // Log in `mac` in `dev_home` and `mac-approver` in `approver_home`.
+    let approver_home = dir.path().join("approver-home");
+    std::fs::create_dir_all(&approver_home).unwrap();
+    for (h, dev, tok) in [
+        (&dev_home, "mac", mac_token.as_str()),
+        (&approver_home, "mac-approver", approver_token.as_str()),
+    ] {
+        let out = run_stored(h, &[], &["login", "--server", &url, "--device", dev], tok);
+        assert!(out.status.success(), "{}", stderr(&out));
+    }
+
+    // Create a board and register agent `t3:thread-1` on `mac` (as the session-start hook does).
+    let out = run_stored(
+        &dev_home,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["board", "create", "factory", "--title", "Factory"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let client =
+        board::client::Client::new(&url, mac_token, Some(ME.parse().unwrap()), None).unwrap();
+    client
+        .register(&board_proto::RegisterAgent {
+            id: ME.parse().unwrap(),
+            runtime: board_proto::Runtime::Claude,
+            device: "mac".parse().unwrap(),
+            role: board_proto::AgentRole::Worker,
+            title: None,
+            repo: None,
+            branch: None,
+            cwd: None,
+            native_ids: Default::default(),
+            forked_from: None,
+        })
+        .await
+        .unwrap();
+
+    // 3. `board approved board update` succeeds with a user home holding ONLY the approver
+    //    token, and its server event names the agent, the approver device, and the quoted words.
+    let out = run_stored(
+        &dev_home,
+        &[
+            ("T3CODE_THREAD_ID", "thread-1"),
+            ("BOARD_USER_HOME", approver_home.to_str().unwrap()),
+        ],
+        &[
+            "approved",
+            "board",
+            "update",
+            "factory",
+            "--parallel-tasks",
+            "2",
+            "--said",
+            "bump factory to 2",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("applied parallel_tasks=2 to factory"),
+        "{}",
+        stdout(&out)
+    );
+
+    // Check the real server event log via the regular `mac` login.
+    let out = run_stored(
+        &dev_home,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["log", "--board", "factory", "--json"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let events: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let approved_ev = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["type"] == "board_updated" && e["payload"]["approved"] == "said")
+        .expect("board_updated approved event recorded");
+    assert_eq!(approved_ev["actor"], ME);
+    assert_eq!(approved_ev["payload"]["device"], "mac-approver");
+    assert_eq!(approved_ev["payload"]["said"], "bump factory to 2");
+    assert_eq!(approved_ev["payload"]["parallel_tasks"], 2);
+
+    // 4. `--until-reset` also works with an approver-only user home because the CLI reads
+    //    usage reset time via the device's regular login (`dev_home`).
+    client
+        .put_usage_bucket(
+            "anthropic",
+            "default",
+            &board_proto::PutUsageBucket {
+                five_hour: None,
+                seven_day: Some(board_proto::UsageWindow {
+                    percent: 50.0,
+                    resets_at: Some(chrono::Utc::now() + chrono::Duration::hours(6)),
+                }),
+                read_at: chrono::Utc::now(),
+            },
+        )
+        .await
+        .unwrap();
+    let out = run_stored(
+        &dev_home,
+        &[
+            ("T3CODE_THREAD_ID", "thread-1"),
+            ("BOARD_USER_HOME", approver_home.to_str().unwrap()),
+        ],
+        &[
+            "approved",
+            "board",
+            "update",
+            "factory",
+            "--parallel-tasks",
+            "3",
+            "--until-reset",
+            "--said",
+            "3 until reset",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    // 5. Pointing `BOARD_HOME` at the approver home cannot run non-approved commands
+    //    (e.g. `board boards` or `board board update` without `--said`).
+    for args in [
+        vec!["boards"],
+        vec!["board", "update", "factory", "--parallel-tasks", "4"],
+        vec!["board", "delete", "factory"],
+    ] {
+        let out = run_stored(&approver_home, &[], &args, "");
+        assert!(!out.status.success(), "{args:?} unexpectedly succeeded");
+        assert!(
+            stderr(&out).contains("approver tokens may only call approved-change endpoints"),
+            "{args:?}: {}",
+            stderr(&out)
+        );
+    }
+
+    state.shutdown();
+    handle.abort();
+}

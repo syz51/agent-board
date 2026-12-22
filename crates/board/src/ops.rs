@@ -111,10 +111,10 @@ impl Ctx {
         else {
             bail!(
                 "no user login on this device: {} holds no login. The user sets it up once \
-                 with a token created with --user (BOARD_HOME={} board login --server <url> \
-                 --device <name>; BOARD_USER_HOME names another home). Without it, ask the \
-                 user with the change attached (ask_user with change; CLI: board ask \
-                 --set-...), which the server applies when they approve",
+                 with a token created with --approver (or --user) (BOARD_HOME={} board login \
+                 --server <url> --device <name>; BOARD_USER_HOME names another home). Without \
+                 it, ask the user with the change attached (ask_user with change; CLI: board \
+                 ask --set-...), which the server applies when they approve",
                 home.root().display(),
                 home.root().display(),
             );
