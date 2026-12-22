@@ -756,7 +756,13 @@ pub fn prune_launched_threads(home: &Home, age: std::time::Duration) -> Result<(
 
 /// The file stems of agent ids begin with their source and an encoded `:` ([`file_stem`]);
 /// the named state files (the daemon's, the hooks' breaker) never do.
-const AGENT_STEMS: [&str; 3] = ["t3_3a", "claude_3a", "codex_3a"];
+const AGENT_STEMS: [&str; 5] = [
+    "t3_3a",
+    "claude_3a",
+    "codex_3a",
+    "opencode_3a",
+    "antigravity_3a",
+];
 
 /// Removes the hook state (`state/<agent>.json`) and cached snapshots (`cache/<agent>.json`)
 /// not written for `age`: agents whose sessions ended long ago. An agent that comes back
@@ -1206,8 +1212,16 @@ mod tests {
             "kind": "full", "seq": 3, "at": chrono::Utc::now(), "text": "x"
         }))
         .unwrap();
-        let ids = ["t3:old", "claude:old", "codex:old", "t3:new"].map(|id| id.parse().unwrap());
-        for agent in &ids {
+        let expired = [
+            "t3:old",
+            "claude:old",
+            "codex:old",
+            "opencode:old",
+            "antigravity:old",
+        ]
+        .map(|id| id.parse().unwrap());
+        let fresh = ["t3:new", "opencode:new", "antigravity:new"].map(|id| id.parse().unwrap());
+        for agent in expired.iter().chain(&fresh) {
             save_agent(&home, agent, &AgentLocal::default()).unwrap();
             save_cached_snapshot(&home, agent, &snap).unwrap();
         }
@@ -1224,7 +1238,7 @@ mod tests {
                 .set_modified(old)
                 .unwrap();
         };
-        for agent in &ids[..3] {
+        for agent in &expired {
             backdate(&agent_state_path(&home, agent));
             backdate(&cache_path(&home, agent));
         }
@@ -1234,12 +1248,14 @@ mod tests {
         backdate(&tmp);
 
         prune_agents(&home, age).unwrap();
-        for agent in &ids[..3] {
+        for agent in &expired {
             assert!(!agent_state_path(&home, agent).exists(), "{agent}");
             assert!(!cache_path(&home, agent).exists(), "{agent}");
         }
-        assert!(agent_state_path(&home, &ids[3]).exists());
-        assert!(load_cached_snapshot(&home, &ids[3]).is_some());
+        for agent in &fresh {
+            assert!(agent_state_path(&home, agent).exists(), "{agent}");
+            assert!(load_cached_snapshot(&home, agent).is_some(), "{agent}");
+        }
         assert!(home.state_dir().join("watch.json").exists());
         assert!(home.state_dir().join("offline.json").exists());
         assert!(tmp.exists(), "a write in progress is left alone");
