@@ -180,18 +180,68 @@ pub fn build_launch_command(
 /// Buffer capacity for per-run buffered JSONL transcript writers.
 const TRANSCRIPT_BUF_CAPACITY: usize = 16 * 1024;
 
+#[derive(Default)]
+struct TranscriptRun {
+    leases: usize,
+    writer: Option<BufWriter<std::fs::File>>,
+}
+
+/// RAII lease keeping a run's buffered transcript writer eligible for reuse while its child
+/// process or stderr reader task is alive; dropping the last lease flushes, closes the file
+/// descriptor, and removes the map entry.
+struct TranscriptLease {
+    transcripts: Arc<TranscriptWriter>,
+    run_id: String,
+}
+
+impl Drop for TranscriptLease {
+    fn drop(&mut self) {
+        self.transcripts.release(&self.run_id);
+    }
+}
+
 /// Buffered per-run writer for `$BOARD_HOME/state/transcripts/<run-id>.jsonl`, avoiding
 /// per-line `create_dir_all` + `OpenOptions::open` + `close` syscalls during streaming.
 struct TranscriptWriter {
     home: Home,
-    files: Mutex<BTreeMap<String, BufWriter<std::fs::File>>>,
+    runs: Mutex<BTreeMap<String, TranscriptRun>>,
 }
 
 impl TranscriptWriter {
     fn new(home: Home) -> Self {
         Self {
             home,
-            files: Mutex::new(BTreeMap::new()),
+            runs: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn open(self: &Arc<Self>, run_id: &str) -> TranscriptLease {
+        let mut guard = self.runs.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = guard.entry(run_id.to_owned()).or_default();
+        entry.leases += 1;
+        TranscriptLease {
+            transcripts: Arc::clone(self),
+            run_id: run_id.to_owned(),
+        }
+    }
+
+    fn release(&self, run_id: &str) {
+        let mut guard = self.runs.lock().unwrap_or_else(PoisonError::into_inner);
+        let remove = if let Some(entry) = guard.get_mut(run_id) {
+            entry.leases = entry.leases.saturating_sub(1);
+            if entry.leases == 0 {
+                if let Some(mut writer) = entry.writer.take() {
+                    let _ = writer.flush();
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if remove {
+            guard.remove(run_id);
         }
     }
 
@@ -215,47 +265,91 @@ impl TranscriptWriter {
         let mut line = serde_json::to_vec(&record)?;
         line.push(b'\n');
 
-        let mut guard = self.files.lock().unwrap_or_else(PoisonError::into_inner);
-        let writer = match guard.entry(run_id.to_owned()) {
-            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::btree_map::Entry::Vacant(e) => {
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent)?;
+        let mut guard = self.runs.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = guard.get_mut(run_id) {
+            let writer = match entry.writer.as_mut() {
+                Some(writer) => writer,
+                None => {
+                    if let Some(parent) = path.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    let file = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&path)?;
+                    entry
+                        .writer
+                        .insert(BufWriter::with_capacity(TRANSCRIPT_BUF_CAPACITY, file))
                 }
-                let file = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&path)?;
-                e.insert(BufWriter::with_capacity(TRANSCRIPT_BUF_CAPACITY, file))
+            };
+            writer.write_all(&line)?;
+            if flush {
+                writer.flush()?;
             }
-        };
-        writer.write_all(&line)?;
-        if flush {
-            writer.flush()?;
+            return Ok(path);
         }
+
+        // No active transcript lease (e.g. a late/post-close record): write directly and close
+        // the file immediately so closed runs never leak persistent FDs or map entries.
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
+        file.write_all(&line)?;
         Ok(path)
     }
 
     fn flush(&self, run_id: &str) {
-        let mut guard = self.files.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(writer) = guard.get_mut(run_id) {
+        let mut guard = self.runs.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(writer) = guard.get_mut(run_id).and_then(|e| e.writer.as_mut()) {
             let _ = writer.flush();
         }
     }
 
     fn close(&self, run_id: &str) {
-        let mut guard = self.files.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(mut writer) = guard.remove(run_id) {
-            let _ = writer.flush();
+        let mut guard = self.runs.lock().unwrap_or_else(PoisonError::into_inner);
+        let remove = if let Some(entry) = guard.get_mut(run_id) {
+            if let Some(mut writer) = entry.writer.take() {
+                let _ = writer.flush();
+            }
+            entry.leases == 0
+        } else {
+            false
+        };
+        if remove {
+            guard.remove(run_id);
         }
+    }
+
+    #[cfg(test)]
+    fn open_entry_count(&self) -> usize {
+        self.runs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    #[cfg(test)]
+    fn open_file_count(&self) -> usize {
+        self.runs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .filter(|entry| entry.writer.is_some())
+            .count()
     }
 }
 
 impl Drop for TranscriptWriter {
     fn drop(&mut self) {
-        let mut guard = self.files.lock().unwrap_or_else(PoisonError::into_inner);
-        for writer in guard.values_mut() {
-            let _ = writer.flush();
+        let mut guard = self.runs.lock().unwrap_or_else(PoisonError::into_inner);
+        for entry in guard.values_mut() {
+            if let Some(writer) = entry.writer.as_mut() {
+                let _ = writer.flush();
+            }
         }
     }
 }
@@ -787,9 +881,45 @@ struct SpawnedProcess {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
+    stderr_task: Option<tokio::task::JoinHandle<()>>,
+    _transcript_lease: TranscriptLease,
     pid: Option<u32>,
     pgid: Option<u32>,
     process_identity: Option<ProcessIdentity>,
+}
+
+impl Drop for SpawnedProcess {
+    fn drop(&mut self) {
+        if let Some(task) = self.stderr_task.take() {
+            task.abort();
+        }
+    }
+}
+
+/// Waits boundedly for a child's stderr reader task to reach EOF and flush its final lines
+/// after process teardown, aborting and awaiting it if a lingering FD still holds the pipe open.
+async fn finish_stderr_task(task: &mut Option<tokio::task::JoinHandle<()>>, timeout: Duration) {
+    let Some(mut handle) = task.take() else {
+        return;
+    };
+    if tokio::time::timeout(timeout, &mut handle).await.is_err() {
+        handle.abort();
+        let _ = handle.await;
+    }
+}
+
+/// Tears down a spawned child's process group, joins its stderr reader task, releases its
+/// transcript lease, and closes the buffered transcript handle.
+async fn teardown_spawned_process(
+    mut proc: SpawnedProcess,
+    transcripts: &TranscriptWriter,
+    run_id: &str,
+    grace: Duration,
+) {
+    let _ = teardown_process_group(&mut proc.child, proc.pgid, grace).await;
+    finish_stderr_task(&mut proc.stderr_task, Duration::from_millis(500)).await;
+    drop(proc);
+    transcripts.close(run_id);
 }
 
 impl AcpRunner {
@@ -845,12 +975,15 @@ impl AcpRunner {
         let stdout = BufReader::new(child.stdout.take().context("ACP child stdout not piped")?);
         let stderr_tail = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_STDERR_TAIL)));
 
-        if let Some(stderr) = child.stderr.take() {
+        let transcript_lease = self.inner.transcripts.open(run_id);
+        let stderr_task = child.stderr.take().map(|stderr| {
             let tail = Arc::clone(&stderr_tail);
             let transcripts = Arc::clone(&self.inner.transcripts);
+            let stderr_lease = self.inner.transcripts.open(run_id);
             let clock = Arc::clone(&self.inner.clock);
             let run_id = run_id.to_owned();
             tokio::spawn(async move {
+                let _lease = stderr_lease;
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
                     let trimmed = line.trim();
@@ -874,14 +1007,16 @@ impl AcpRunner {
                     );
                 }
                 transcripts.flush(&run_id);
-            });
-        }
+            })
+        });
 
         Ok(SpawnedProcess {
             child,
             stdin,
             stdout,
             stderr_tail,
+            stderr_task,
+            _transcript_lease: transcript_lease,
             pid,
             pgid,
             process_identity: None,
@@ -1194,10 +1329,10 @@ impl Runner for AcpRunner {
             let (session_id, now) = match setup {
                 Ok(pair) => pair,
                 Err(err) => {
-                    self.inner.transcripts.close(&spec.run_id);
-                    let _ = teardown_process_group(
-                        &mut proc.child,
-                        proc.pgid,
+                    teardown_spawned_process(
+                        proc,
+                        &self.inner.transcripts,
+                        &spec.run_id,
                         self.inner.cancel_grace.min(Duration::from_secs(2)),
                     )
                     .await;
@@ -1356,7 +1491,7 @@ impl Runner for AcpRunner {
 
             // Re-check fast path in case an earlier `send()` respawned while we waited,
             // and reap any finished supervisor handle without holding `control` across respawn.
-            let (live_tx_retry, exited_supervisor) = {
+            let (retry_ack_rx, exited_supervisor) = {
                 let mut control = slot.control.lock().await;
                 let shared = slot.shared.lock().unwrap_or_else(PoisonError::into_inner);
                 if slot.cancel_tx.borrow().is_some()
@@ -1369,35 +1504,37 @@ impl Runner for AcpRunner {
                         shared.state
                     );
                 }
-                if let Some(tx) = control.cmd_tx.clone()
-                    && !tx.is_closed()
-                {
-                    (Some(tx), None)
+                if let Some(tx) = control.cmd_tx.as_ref() {
+                    let (ack_tx, ack_rx) = oneshot::channel();
+                    if tx
+                        .send(SupervisorCommand::SendPrompt {
+                            msg: msg.clone(),
+                            ack: ack_tx,
+                        })
+                        .is_ok()
+                    {
+                        (Some(ack_rx), None)
+                    } else {
+                        control.cmd_tx = None;
+                        (None, control.supervisor.take())
+                    }
                 } else {
-                    control.cmd_tx = None;
                     (None, control.supervisor.take())
                 }
             };
 
-            if let Some(tx) = live_tx_retry {
-                let (ack_tx, ack_rx) = oneshot::channel();
-                if tx
-                    .send(SupervisorCommand::SendPrompt {
-                        msg: msg.clone(),
-                        ack: ack_tx,
-                    })
-                    .is_ok()
-                {
-                    match ack_rx.await {
-                        Ok(SendAttempt::Delivered) => return Ok(()),
-                        Ok(SendAttempt::Rejected(reason)) => bail!("{reason}"),
-                        Ok(SendAttempt::ProcessGone) | Err(_) => {
+            if let Some(ack_rx) = retry_ack_rx {
+                match ack_rx.await {
+                    Ok(SendAttempt::Delivered) => return Ok(()),
+                    Ok(SendAttempt::Rejected(reason)) => bail!("{reason}"),
+                    Ok(SendAttempt::ProcessGone) | Err(_) => {
+                        let task = {
                             let mut control = slot.control.lock().await;
                             control.cmd_tx = None;
-                            if let Some(task) = control.supervisor.take() {
-                                drop(control);
-                                let _ = task.await;
-                            }
+                            control.supervisor.take()
+                        };
+                        if let Some(task) = task {
+                            let _ = task.await;
                         }
                     }
                 }
@@ -1561,8 +1698,112 @@ impl Runner for AcpRunner {
                     (new_id, Some((err_text, trail_path, trail_now)))
                 };
 
-                let now = (self.inner.clock)();
                 proc.process_identity = proc.pid.and_then(capture_process_identity);
+                let prompt_id = next_id;
+                Ok::<(String, Option<(String, PathBuf, Timestamp)>, u64, u64), anyhow::Error>((
+                    active_session_id,
+                    fallback_info,
+                    prompt_id,
+                    prompt_id + 1,
+                ))
+            };
+
+            let resume_result = tokio::select! {
+                biased;
+                _ = cancel_rx.wait_for(|r| r.is_some()) => {
+                    Err(anyhow::anyhow!(
+                        "ACP session {} cancelled during resume",
+                        handle.native_id
+                    ))
+                }
+                res = resume_fut => res,
+            };
+
+            let (active_session_id, fallback_info, prompt_id, next_rpc_id) = match resume_result {
+                Ok(res) => res,
+                Err(err) => {
+                    if !handshake_events.is_empty() {
+                        let mut shared = slot.shared.lock().unwrap_or_else(PoisonError::into_inner);
+                        for ev in handshake_events {
+                            shared.push_event(ev.at, ev.kind, ev.summary, ev.metadata);
+                        }
+                    }
+                    teardown_spawned_process(
+                        proc,
+                        &self.inner.transcripts,
+                        &run_id,
+                        self.inner.cancel_grace.min(Duration::from_secs(2)),
+                    )
+                    .await;
+                    return Err(err);
+                }
+            };
+
+            // Re-acquire `slot.control` to serialize prompt delivery, the `local_runs` Running
+            // update, and supervisor registration against `cancel()`/`close()`.
+            let mut control = slot.control.lock().await;
+            if slot.cancel_tx.borrow().is_some() {
+                drop(control);
+                teardown_spawned_process(
+                    proc,
+                    &self.inner.transcripts,
+                    &run_id,
+                    self.inner.cancel_grace.min(Duration::from_secs(2)),
+                )
+                .await;
+                bail!("ACP session {} cancelled during resume", handle.native_id);
+            }
+
+            let prompt_res = tokio::select! {
+                biased;
+                _ = cancel_rx.wait_for(|r| r.is_some()) => {
+                    Err(anyhow::anyhow!(
+                        "ACP session {} cancelled during resume",
+                        handle.native_id
+                    ))
+                }
+                res = send_session_prompt(
+                    &mut proc.stdin,
+                    &self.inner.transcripts,
+                    &run_id,
+                    &active_session_id,
+                    prompt_id,
+                    &msg.text,
+                    &self.inner.clock,
+                ) => res,
+            };
+            if let Err(err) = prompt_res {
+                if !handshake_events.is_empty() {
+                    let mut shared = slot.shared.lock().unwrap_or_else(PoisonError::into_inner);
+                    for ev in handshake_events {
+                        shared.push_event(ev.at, ev.kind, ev.summary, ev.metadata);
+                    }
+                }
+                drop(control);
+                teardown_spawned_process(
+                    proc,
+                    &self.inner.transcripts,
+                    &run_id,
+                    self.inner.cancel_grace.min(Duration::from_secs(2)),
+                )
+                .await;
+                return Err(err);
+            }
+            if slot.cancel_tx.borrow().is_some() {
+                drop(control);
+                teardown_spawned_process(
+                    proc,
+                    &self.inner.transcripts,
+                    &run_id,
+                    self.inner.cancel_grace.min(Duration::from_secs(2)),
+                )
+                .await;
+                bail!("ACP session {} cancelled during resume", handle.native_id);
+            }
+            self.inner.transcripts.flush(&run_id);
+
+            let now = (self.inner.clock)();
+            let db_res: Result<()> = (|| {
                 if active_session_id != prev_session_id {
                     self.inner.local_db.record_local_run_session_alias(
                         &run_id,
@@ -1579,83 +1820,18 @@ impl Runner for AcpRunner {
                     false,
                     now,
                 )?;
-
-                let prompt_id = next_id;
-                send_session_prompt(
-                    &mut proc.stdin,
+                Ok(())
+            })();
+            if let Err(err) = db_res {
+                drop(control);
+                teardown_spawned_process(
+                    proc,
                     &self.inner.transcripts,
                     &run_id,
-                    &active_session_id,
-                    prompt_id,
-                    &msg.text,
-                    &self.inner.clock,
-                )
-                .await?;
-                self.inner.transcripts.flush(&run_id);
-                Ok::<
-                    (
-                        String,
-                        Option<(String, PathBuf, Timestamp)>,
-                        u64,
-                        u64,
-                        Timestamp,
-                    ),
-                    anyhow::Error,
-                >((
-                    active_session_id,
-                    fallback_info,
-                    prompt_id,
-                    prompt_id + 1,
-                    now,
-                ))
-            };
-
-            let resume_result = tokio::select! {
-                biased;
-                _ = cancel_rx.wait_for(|r| r.is_some()) => {
-                    Err(anyhow::anyhow!(
-                        "ACP session {} cancelled during resume",
-                        handle.native_id
-                    ))
-                }
-                res = resume_fut => res,
-            };
-
-            let (active_session_id, fallback_info, prompt_id, next_rpc_id, now) =
-                match resume_result {
-                    Ok(res) => res,
-                    Err(err) => {
-                        if !handshake_events.is_empty() {
-                            let mut shared =
-                                slot.shared.lock().unwrap_or_else(PoisonError::into_inner);
-                            for ev in handshake_events {
-                                shared.push_event(ev.at, ev.kind, ev.summary, ev.metadata);
-                            }
-                        }
-                        self.inner.transcripts.close(&run_id);
-                        let _ = teardown_process_group(
-                            &mut proc.child,
-                            proc.pgid,
-                            self.inner.cancel_grace.min(Duration::from_secs(2)),
-                        )
-                        .await;
-                        return Err(err);
-                    }
-                };
-
-            // Re-acquire `slot.control` only to commit the new supervisor handle, checking
-            // whether `cancel()` or `close()` won the race right as handshake completed.
-            let mut control = slot.control.lock().await;
-            if slot.cancel_tx.borrow().is_some() {
-                drop(control);
-                self.inner.transcripts.close(&run_id);
-                let _ = teardown_process_group(
-                    &mut proc.child,
-                    proc.pgid,
                     self.inner.cancel_grace.min(Duration::from_secs(2)),
                 )
                 .await;
-                bail!("ACP session {} cancelled during resume", handle.native_id);
+                return Err(err);
             }
 
             if let Some((reason, trail_path, trail_now)) = fallback_info {
@@ -2712,6 +2888,8 @@ async fn run_supervisor(
             }
         }
     }
+    finish_stderr_task(&mut proc.stderr_task, Duration::from_millis(500)).await;
+    drop(proc);
     ctx.transcripts.close(&run_id);
 }
 
@@ -4318,5 +4496,412 @@ done
             !raw_process_group_alive(child_pid),
             "expected AcpRunnerInner::drop to kill live process group after timed-out close"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn transcript_writer_does_not_leak_entries_on_late_stderr_after_close() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let now: Timestamp = "2026-12-22T20:00:00Z".parse().unwrap();
+
+        // Direct post-close append must still persist the line without leaking a map entry.
+        let writer = TranscriptWriter::new(home.clone());
+        let path = writer
+            .append(
+                "run-direct-close",
+                now,
+                "runner",
+                None,
+                json!({"n": 1}),
+                true,
+            )
+            .unwrap();
+        writer.close("run-direct-close");
+        assert_eq!(writer.open_entry_count(), 0);
+        writer
+            .append(
+                "run-direct-close",
+                now,
+                "stderr",
+                None,
+                json!({"line": "late-after-close"}),
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            writer.open_entry_count(),
+            0,
+            "post-close append must not re-insert a persistent handle into TranscriptWriter"
+        );
+        assert_eq!(writer.open_file_count(), 0);
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.contains("late-after-close"));
+
+        // Real ACP child that emits stderr on SIGTERM when spawn() fails on session/new.
+        let db = LocalDb::open_for_home(&home).unwrap();
+        let script_path = dir.path().join("late-stderr-acp.sh");
+        let script = r#"#!/bin/sh
+trap 'printf "late-stderr-on-term\n" >&2; exit 0' TERM
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"boom"}}'
+      sleep 5
+      ;;
+  esac
+done
+"#;
+        std::fs::write(&script_path, script).unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let runner = AcpRunner::new(
+            AcpRunnerConfig {
+                bin: Some(script_path),
+                cancel_grace_secs: 1,
+                ..AcpRunnerConfig::default()
+            },
+            home.clone(),
+            db,
+        );
+        let spec = RunSpec {
+            run_id: "run-late-stderr".to_owned(),
+            title: "late stderr leak test".to_owned(),
+            prompt: "hello".to_owned(),
+            model: None,
+            worktree: None,
+            metadata: BTreeMap::from([("board".to_owned(), "agent-board".to_owned())]),
+        };
+        let err = runner.spawn(&spec, dir.path()).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("boom"),
+            "expected session/new boom error, got: {err:#}"
+        );
+        // Give any detached stderr task a moment to run if it was not joined before close.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            runner.inner.transcripts.open_entry_count(),
+            0,
+            "spawn error teardown must join stderr reader before closing and leak 0 transcript entries"
+        );
+        assert_eq!(runner.inner.transcripts.open_file_count(), 0);
+        let transcript_text =
+            std::fs::read_to_string(state::transcript_path(&home, "run-late-stderr")).unwrap();
+        assert!(
+            transcript_text.contains("late-stderr-on-term"),
+            "expected late stderr line to be flushed into transcript: {transcript_text}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn cancel_during_send_respawn_preserves_local_runs_cancelled_state() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let db = LocalDb::open_for_home(&home).unwrap();
+        let state_dir = dir.path().join("fake-state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let load_replied_flag = state_dir.join("load_replied.flag");
+        let spawn_count_file = state_dir.join("spawns");
+        let script_path = dir.path().join("race-acp.sh");
+        let script = format!(
+            r#"#!/bin/sh
+count=0
+if [ -f "{spawns}" ]; then count=$(cat "{spawns}"); fi
+count=$((count + 1))
+printf '%s' "$count" > "{spawns}"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true}}}}}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"sess-race-1"}}}}'
+      ;;
+    *'"method":"session/load"'*)
+      printf '1' > "{flag}"
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{}}}}'
+      sleep 10
+      ;;
+    *'"method":"session/prompt"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":${{id}},\"result\":{{\"stopReason\":\"end_turn\"}}}}"
+      exit 0
+      ;;
+  esac
+done
+"#,
+            spawns = spawn_count_file.display(),
+            flag = load_replied_flag.display(),
+        );
+        std::fs::write(&script_path, script).unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (hit_tx, hit_rx) = oneshot::channel::<()>();
+        let hit_tx = Arc::new(Mutex::new(Some(hit_tx)));
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let done_rx = Arc::new(Mutex::new(done_rx));
+        let triggered = Arc::new(AtomicBool::new(false));
+        let flag_for_clock = load_replied_flag.clone();
+        let fixed_ts: Timestamp = "2026-12-22T20:00:00Z".parse().unwrap();
+
+        let clock: Clock = Arc::new(move || {
+            if flag_for_clock.exists()
+                && triggered
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            {
+                if let Some(tx) = hit_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = done_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            }
+            fixed_ts
+        });
+
+        let runner = AcpRunner::new(
+            AcpRunnerConfig {
+                bin: Some(script_path),
+                cancel_grace_secs: 1,
+                ..AcpRunnerConfig::default()
+            },
+            home,
+            db.clone(),
+        )
+        .with_clock(clock);
+
+        let spec = RunSpec {
+            run_id: "run-cancel-race".to_owned(),
+            title: "cancel vs resume race".to_owned(),
+            prompt: "turn 1".to_owned(),
+            model: None,
+            worktree: None,
+            metadata: BTreeMap::from([("board".to_owned(), "agent-board".to_owned())]),
+        };
+        let handle = runner.spawn(&spec, dir.path()).await.unwrap();
+
+        for _ in 0..100 {
+            let st = runner.status(&handle).await.unwrap();
+            if st.state == RunnerState::Idle && !st.busy {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            runner.status(&handle).await.unwrap().state,
+            RunnerState::Idle
+        );
+
+        let runner_send = runner.clone();
+        let handle_send = handle.clone();
+        let send_task = tokio::spawn(async move {
+            runner_send
+                .send(&handle_send, &SteerMessage::new("turn 2"))
+                .await
+        });
+
+        // Wait until `send()` has just read the `session/load` response (outside `slot.control`).
+        tokio::time::timeout(Duration::from_secs(5), hit_rx)
+            .await
+            .expect("send() never reached session/load completion")
+            .unwrap();
+
+        // Run `cancel()` to completion while `send()` is paused right after `session/load`.
+        runner
+            .cancel(&handle, "cancel raced with respawn")
+            .await
+            .unwrap();
+        let _ = done_tx.send(());
+
+        let send_res = tokio::time::timeout(Duration::from_secs(5), send_task)
+            .await
+            .expect("send() must finish promptly after cancel")
+            .unwrap();
+        assert!(
+            send_res.is_err(),
+            "expected cancelled send() to return Err, got: {send_res:?}"
+        );
+        assert_eq!(
+            runner.status(&handle).await.unwrap().state,
+            RunnerState::Cancelled
+        );
+        let rec = db.get_local_run("run-cancel-race").unwrap().unwrap();
+        assert_eq!(
+            rec.state,
+            LocalRunState::Cancelled,
+            "send() respawn must never overwrite LocalRunState::Cancelled back to Running"
+        );
+        assert_eq!(rec.pid, None, "cancelled local_run must keep pid=None");
+        assert_eq!(runner.inner.transcripts.open_entry_count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn send_respawn_prompt_write_error_does_not_leave_local_runs_running() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let db = LocalDb::open_for_home(&home).unwrap();
+        let script_path = dir.path().join("epipe-acp.sh");
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess-epipe-1"}}'
+      ;;
+    *'"method":"session/load"'*)
+      exec 0<&-
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{}}'
+      sleep 5
+      ;;
+    *'"method":"session/prompt"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{\"stopReason\":\"end_turn\"}}"
+      exit 0
+      ;;
+  esac
+done
+"#;
+        std::fs::write(&script_path, script).unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let runner = AcpRunner::new(
+            AcpRunnerConfig {
+                bin: Some(script_path),
+                cancel_grace_secs: 1,
+                ..AcpRunnerConfig::default()
+            },
+            home,
+            db.clone(),
+        );
+        let spec = RunSpec {
+            run_id: "run-epipe".to_owned(),
+            title: "prompt write error on respawn".to_owned(),
+            prompt: "turn 1".to_owned(),
+            model: None,
+            worktree: None,
+            metadata: BTreeMap::from([("board".to_owned(), "agent-board".to_owned())]),
+        };
+        let handle = runner.spawn(&spec, dir.path()).await.unwrap();
+
+        for _ in 0..100 {
+            let st = runner.status(&handle).await.unwrap();
+            if st.state == RunnerState::Idle && !st.busy {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            db.get_local_run("run-epipe").unwrap().unwrap().state,
+            LocalRunState::Finished
+        );
+
+        let err = runner
+            .send(&handle, &SteerMessage::new("turn 2"))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").to_lowercase().contains("pipe")
+                || format!("{err:#}").to_lowercase().contains("writing"),
+            "expected prompt write failure, got: {err:#}"
+        );
+
+        let rec = db.get_local_run("run-epipe").unwrap().unwrap();
+        assert_eq!(
+            rec.state,
+            LocalRunState::Finished,
+            "failed prompt write on respawn must not leave local_runs Running with a dead PID"
+        );
+        assert_eq!(
+            rec.pid, None,
+            "failed respawn must not leave a dead PID in local_runs"
+        );
+        assert_eq!(runner.inner.transcripts.open_entry_count(), 0);
+        assert_eq!(runner.inner.transcripts.open_file_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn send_reaps_exited_supervisor_before_inspecting_shared_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let db = LocalDb::open_for_home(&home).unwrap();
+        let runner = AcpRunner::new(AcpRunnerConfig::default(), home, db);
+
+        let slot = Arc::new(SessionSlot {
+            shared: Mutex::new(SessionShared {
+                run_id: "run-reap-retry".to_owned(),
+                handle_native_id: "sess-reap-retry".to_owned(),
+                active_session_id: "sess-reap-retry".to_owned(),
+                board_agent: None,
+                workdir: dir.path().to_path_buf(),
+                model: None,
+                state: RunnerState::Idle,
+                runnable: true,
+                busy: false,
+                runs: 1,
+                pid: None,
+                pgid: None,
+                process_identity: None,
+                detached_from_db: false,
+                next_seq: 1,
+                events: VecDeque::new(),
+                prompt_usage: RunTokenUsage::default(),
+                update_usage: RunTokenUsage::default(),
+            }),
+            control: AsyncMutex::new(SessionControl::default()),
+            respawn_lock: AsyncMutex::new(()),
+            cancel_tx: watch::channel(None).0,
+        });
+
+        // Simulate a supervisor whose `cmd_rx` closes right after rejecting the fast-path send
+        // with `ProcessGone`, while the supervisor task still needs a tick to finish marking
+        // `slot.shared` as `Failed`.
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<SupervisorCommand>();
+        let slot_for_sup = Arc::clone(&slot);
+        let sup_task = tokio::spawn(async move {
+            if let Some(SupervisorCommand::SendPrompt { ack, .. }) = cmd_rx.recv().await {
+                let _ = ack.send(SendAttempt::ProcessGone);
+            }
+            drop(cmd_rx);
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let mut shared = slot_for_sup
+                .shared
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            shared.state = RunnerState::Failed;
+            shared.runnable = false;
+            shared.busy = false;
+        });
+        {
+            let mut control = slot.control.lock().await;
+            control.cmd_tx = Some(cmd_tx);
+            control.supervisor = Some(sup_task);
+        }
+        runner.insert_slot("sess-reap-retry".to_owned(), Arc::clone(&slot));
+
+        let handle = RunHandle::new("acp", "sess-reap-retry").with_workdir(dir.path());
+        let err = runner
+            .send(&handle, &SteerMessage::new("follow-up"))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("not runnable (state: Failed)"),
+            "send() must reap the exiting supervisor and observe Failed state before respawning; got: {err:#}"
+        );
+        let control = slot.control.lock().await;
+        assert!(control.cmd_tx.is_none());
+        assert!(control.supervisor.is_none());
     }
 }
