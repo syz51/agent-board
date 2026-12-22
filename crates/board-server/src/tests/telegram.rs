@@ -2014,3 +2014,475 @@ async fn ask_text_truncates_long_task_title_under_telegram_limit() {
     t.state.shutdown();
     notifier.await.unwrap();
 }
+
+async fn post_schedules(t: &T, host: &str, source: &str, jobs: Value) {
+    let (status, body) = t
+        .as_user(
+            "POST",
+            &format!("/v1/hosts/{host}/schedules"),
+            Some(json!({
+                "source": source,
+                "jobs": jobs,
+            })),
+        )
+        .await;
+    assert!(status.is_success(), "{status} {body}");
+}
+
+async fn post_health(t: &T, host: &str, ttl_secs: u64, sleepable: Option<bool>) {
+    let mut body = json!({
+        "collector": "host",
+        "ttl_secs": ttl_secs,
+    });
+    if let Some(sleepable) = sleepable {
+        body["sleepable"] = json!(sleepable);
+    }
+    let (status, resp) = t
+        .as_user("POST", &format!("/v1/hosts/{host}/health"), Some(body))
+        .await;
+    assert!(status.is_success(), "{status} {resp}");
+}
+
+#[tokio::test]
+async fn schedule_alerts_are_opt_in_per_category_and_deduplicate_until_recovery() {
+    use board_proto::ScheduleCategory;
+
+    // 1. Default config (no categories opted in) stays completely silent.
+    let (fake_off, api_off) = fake_api().await;
+    let t_off = T::new();
+    let mut notifier_off = Scheduled::start(&t_off, api_off, |c| {
+        c.stuck_after_secs = 0;
+        c.stalled_after_secs = 0;
+        c.digest_at = Some(chrono::NaiveTime::from_hms_opt(9, 0, 0).unwrap());
+    });
+    for _ in 0..3 {
+        post_schedules(
+            &t_off,
+            "mac",
+            "launchd",
+            json!([{
+                "id": "dev.backup.daily",
+                "name": "Daily backup",
+                "category": "backup",
+                "enabled": true,
+                "schedule_human": "daily",
+                "state": "failing",
+                "last_exit_code": 1,
+                "last_error": "disk full",
+            }]),
+        )
+        .await;
+    }
+    assert!(notifier_off.sent_after_check(&fake_off).await.is_empty());
+    drop(notifier_off);
+
+    // 2. Opt-in for backup + security only (with stuck/stalled/digest all off, proving
+    //    alert_loop starts for schedule_alert_categories alone).
+    let (fake, api_base) = fake_api().await;
+    let t = T::with(|c| c.public_url = Some("https://board.example".to_owned()));
+    let mut notifier = Scheduled::start(&t, api_base, |c| {
+        c.stuck_after_secs = 0;
+        c.stalled_after_secs = 0;
+        c.digest_at = None;
+        c.schedule_alert_categories = vec![ScheduleCategory::Backup, ScheduleCategory::Security];
+    });
+
+    let report_both_failing = || {
+        json!([
+            {
+                "id": "dev.backup.daily",
+                "name": "Daily backup",
+                "category": "backup",
+                "enabled": true,
+                "schedule_human": "daily at 02:00",
+                "state": "failing",
+                "last_exit_code": 2,
+                "last_error": "Authorization: Bearer super-secret-token\nrestic failed: repo locked",
+            },
+            {
+                "id": "dev.maint.gc",
+                "name": "Cache GC",
+                "category": "maintenance",
+                "enabled": true,
+                "schedule_human": "hourly",
+                "state": "failing",
+                "last_exit_code": 1,
+                "last_error": "cleanup failed",
+            },
+        ])
+    };
+
+    // Report 1: streak = 1 (< 2) -> no alert yet.
+    post_schedules(&t, "mac", "launchd", report_both_failing()).await;
+    assert!(notifier.sent_after_check(&fake).await.is_empty());
+
+    // Report 2: streak = 2 -> alerts for opted-in `backup` only (never `maintenance`).
+    t.advance(TimeDelta::minutes(5));
+    post_schedules(&t, "mac", "launchd", report_both_failing()).await;
+    let sent = fake.wait("sendMessage", 1).await;
+    let text = sent[0]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("Scheduled jobs: 1 job failing or overdue (2+ consecutive reports)."),
+        "{text}"
+    );
+    assert!(
+        text.contains("mac · Daily backup (backup, launchd): failing (2 consecutive reports"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Exit 2: restic failed: repo locked"),
+        "{text}"
+    );
+    assert!(!text.contains("super-secret-token"), "{text}");
+    assert!(!text.contains("Cache GC"), "{text}");
+    assert!(text.ends_with("https://board.example/schedules"), "{text}");
+
+    // Reports 3 & 4 while still failing -> deduplicated (no second message).
+    for _ in 0..2 {
+        t.advance(TimeDelta::minutes(5));
+        post_schedules(&t, "mac", "launchd", report_both_failing()).await;
+        assert_eq!(notifier.sent_after_check(&fake).await.len(), 1);
+    }
+
+    // Brief `running` then `failing` again while already alerted -> still deduplicated.
+    t.advance(TimeDelta::minutes(5));
+    post_schedules(
+        &t,
+        "mac",
+        "launchd",
+        json!([{
+            "id": "dev.backup.daily",
+            "name": "Daily backup",
+            "category": "backup",
+            "enabled": true,
+            "schedule_human": "daily at 02:00",
+            "state": "running",
+        }]),
+    )
+    .await;
+    assert_eq!(notifier.sent_after_check(&fake).await.len(), 1);
+    t.advance(TimeDelta::minutes(5));
+    post_schedules(&t, "mac", "launchd", report_both_failing()).await;
+    assert_eq!(notifier.sent_after_check(&fake).await.len(), 1);
+
+    // Recovery to `ok` resets streak and dedup state.
+    t.advance(TimeDelta::minutes(5));
+    post_schedules(
+        &t,
+        "mac",
+        "launchd",
+        json!([{
+            "id": "dev.backup.daily",
+            "name": "Daily backup",
+            "category": "backup",
+            "enabled": true,
+            "schedule_human": "daily at 02:00",
+            "state": "ok",
+            "last_exit_code": 0,
+        }]),
+    )
+    .await;
+    assert_eq!(notifier.sent_after_check(&fake).await.len(), 1);
+
+    // New incident after recovery requires 2 consecutive failing reports again.
+    t.advance(TimeDelta::minutes(5));
+    post_schedules(&t, "mac", "launchd", report_both_failing()).await;
+    assert_eq!(notifier.sent_after_check(&fake).await.len(), 1);
+
+    t.advance(TimeDelta::minutes(5));
+    post_schedules(&t, "mac", "launchd", report_both_failing()).await;
+    let sent = fake.wait("sendMessage", 2).await;
+    let second = sent[1]["text"].as_str().unwrap();
+    assert!(
+        second.contains("Daily backup (backup, launchd): failing (2 consecutive reports"),
+        "{second}"
+    );
+}
+
+#[tokio::test]
+async fn schedule_alerts_suppress_flapping_and_preserve_streak_across_running() {
+    use board_proto::ScheduleCategory;
+
+    let (fake, api_base) = fake_api().await;
+    let t = T::new();
+    let mut notifier = Scheduled::start(&t, api_base, |c| {
+        c.stuck_after_secs = 0;
+        c.stalled_after_secs = 0;
+        c.digest_at = None;
+        c.schedule_alert_categories = vec![ScheduleCategory::Security];
+    });
+
+    let job = |state: &str, err: Option<&str>| {
+        json!([{
+            "id": "sec.audit",
+            "name": "Security audit",
+            "category": "security",
+            "enabled": true,
+            "schedule_human": "every 10m",
+            "state": state,
+            "last_exit_code": if state == "failing" { json!(1) } else { json!(0) },
+            "last_error": err,
+        }])
+    };
+
+    // Flapping `failing -> ok -> failing -> ok -> failing -> running -> ok`: zero alerts.
+    for (state, err) in [
+        ("failing", Some("transient timeout")),
+        ("ok", None),
+        ("failing", Some("transient timeout")),
+        ("ok", None),
+        ("failing", Some("transient timeout")),
+        ("running", None),
+        ("ok", None),
+    ] {
+        t.advance(TimeDelta::minutes(5));
+        post_schedules(&t, "mac", "systemd", job(state, err)).await;
+        assert!(
+            notifier.sent_after_check(&fake).await.is_empty(),
+            "flapping state {state} must not alert"
+        );
+    }
+
+    // `failing -> running -> failing` reaches 2 consecutive failing reports and alerts once.
+    t.advance(TimeDelta::minutes(5));
+    post_schedules(
+        &t,
+        "mac",
+        "systemd",
+        job("failing", Some("Authorization: Bearer secret123")),
+    )
+    .await;
+    assert!(notifier.sent_after_check(&fake).await.is_empty());
+
+    t.advance(TimeDelta::minutes(5));
+    post_schedules(&t, "mac", "systemd", job("running", None)).await;
+    assert!(notifier.sent_after_check(&fake).await.is_empty());
+
+    t.advance(TimeDelta::minutes(5));
+    post_schedules(
+        &t,
+        "mac",
+        "systemd",
+        job("failing", Some("Authorization: Bearer secret123")),
+    )
+    .await;
+    let sent = fake.wait("sendMessage", 1).await;
+    let text = sent[0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("mac · Security audit (security, systemd): failing (2 consecutive reports"),
+        "{text}"
+    );
+    assert!(text.contains("Authorization: Bearer <redacted>"), "{text}");
+    assert!(!text.contains("secret123"), "{text}");
+}
+
+#[tokio::test]
+async fn schedule_alerts_cover_overdue_jobs_and_suppress_while_host_asleep_or_stale() {
+    use board_proto::ScheduleCategory;
+
+    let (fake, api_base) = fake_api().await;
+    let t = T::new();
+    let mut notifier = Scheduled::start(&t, api_base, |c| {
+        c.stuck_after_secs = 0;
+        c.stalled_after_secs = 0;
+        c.digest_at = None;
+        c.schedule_alert_categories = vec![ScheduleCategory::Backup];
+    });
+
+    let due_at = t.state.now();
+    let last_run = due_at - TimeDelta::hours(1);
+    let overdue_job = |id: &str, name: &str, next: chrono::DateTime<chrono::Utc>| {
+        json!({
+            "id": id,
+            "name": name,
+            "category": "backup",
+            "enabled": true,
+            "schedule_human": "hourly",
+            "expected_interval_secs": 3600,
+            "state": "ok",
+            "last_run_at": last_run.to_rfc3339(),
+            "next_run_at": next.to_rfc3339(),
+        })
+    };
+
+    // Host online and job is not yet past due + 15m grace.
+    post_health(&t, "mac", 300, Some(false)).await;
+    post_schedules(
+        &t,
+        "mac",
+        "systemd",
+        json!([overdue_job("restic.hourly", "Restic hourly", due_at)]),
+    )
+    .await;
+    assert!(notifier.sent_after_check(&fake).await.is_empty());
+
+    // Advance past due + 15m grace: Report 1 overdue -> streak 1 -> no alert yet.
+    t.advance(TimeDelta::minutes(20));
+    post_health(&t, "mac", 300, Some(false)).await;
+    post_schedules(
+        &t,
+        "mac",
+        "systemd",
+        json!([overdue_job("restic.hourly", "Restic hourly", due_at)]),
+    )
+    .await;
+    assert!(notifier.sent_after_check(&fake).await.is_empty());
+
+    // Report 2 overdue while host is fresh -> alerts once.
+    t.advance(TimeDelta::minutes(4));
+    post_health(&t, "mac", 300, Some(false)).await;
+    post_schedules(
+        &t,
+        "mac",
+        "systemd",
+        json!([overdue_job("restic.hourly", "Restic hourly", due_at)]),
+    )
+    .await;
+    let sent = fake.wait("sendMessage", 1).await;
+    let text = sent[0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("mac · Restic hourly (backup, systemd): overdue (2 consecutive reports"),
+        "{text}"
+    );
+    assert!(text.contains("Due "), "{text}");
+
+    // Report 3 still overdue -> deduplicated.
+    t.advance(TimeDelta::minutes(4));
+    post_health(&t, "mac", 300, Some(false)).await;
+    post_schedules(
+        &t,
+        "mac",
+        "systemd",
+        json!([overdue_job("restic.hourly", "Restic hourly", due_at)]),
+    )
+    .await;
+    assert_eq!(notifier.sent_after_check(&fake).await.len(), 1);
+
+    // Recovery (next_run_at in the future) clears the alert.
+    let future = t.state.now() + TimeDelta::hours(1);
+    t.advance(TimeDelta::minutes(4));
+    post_health(&t, "mac", 300, Some(false)).await;
+    post_schedules(
+        &t,
+        "mac",
+        "systemd",
+        json!([overdue_job("restic.hourly", "Restic hourly", future)]),
+    )
+    .await;
+    assert_eq!(notifier.sent_after_check(&fake).await.len(), 1);
+
+    // Sleepable host whose health snapshot expires (asleep/stale): overdue reports do NOT alert.
+    post_health(&t, "mac", 300, Some(true)).await;
+    t.advance(TimeDelta::hours(2));
+    for _ in 0..2 {
+        post_schedules(
+            &t,
+            "mac",
+            "systemd",
+            json!([overdue_job("restic.hourly", "Restic hourly", future)]),
+        )
+        .await;
+        assert_eq!(notifier.sent_after_check(&fake).await.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn schedule_alerts_retry_failed_sends_paginate_long_lists_and_replay_on_re_pair() {
+    use board_proto::ScheduleCategory;
+
+    let (fake, api_base) = fake_api().await;
+    let t = T::with(|c| c.public_url = Some("https://board.example".to_owned()));
+
+    // Pair chat 4242 dynamically so we can also test re-pairing.
+    let code = t
+        .state
+        .db()
+        .create_telegram_pairing(false, t.state.now())
+        .unwrap();
+    let mut notifier = Scheduled::start(&t, api_base, |c| {
+        c.chat_id = None;
+        c.stuck_after_secs = 0;
+        c.stalled_after_secs = 0;
+        c.digest_at = None;
+        c.schedule_alert_categories = vec![ScheduleCategory::Backup];
+    });
+    fake.push(json!({
+        "update_id": 1,
+        "message": { "message_id": 1, "chat": { "id": CHAT, "type": "private" }, "text": format!("/start {code}") }
+    }));
+    fake.wait("sendMessage", 1).await; // "Paired..."
+
+    // Create 20 failing backup jobs with long names so the batch exceeds DIGEST_CHARS and
+    // splits cleanly across two messages.
+    let long = "b".repeat(120);
+    let jobs: Value = (0..20)
+        .map(|i| {
+            json!({
+                "id": format!("job-{i:02}"),
+                "name": format!("Backup {i:02} {long}"),
+                "category": "backup",
+                "enabled": true,
+                "schedule_human": "hourly",
+                "state": "failing",
+                "last_exit_code": 1,
+                "last_error": format!("failed on shard {i:02}"),
+            })
+        })
+        .collect();
+
+    // First report -> streak 1. Second report -> streak 2. Refuse first send to test retry.
+    post_schedules(&t, "mac", "launchd", jobs.clone()).await;
+    *fake.fail_sends.lock().unwrap() = 1;
+    t.advance(TimeDelta::minutes(5));
+    post_schedules(&t, "mac", "launchd", jobs).await;
+
+    // Message 0 is "Paired...", messages 1 and 2 are the paginated schedule alert batch.
+    let sent = fake.wait("sendMessage", 3).await;
+    assert_eq!(*fake.fail_sends.lock().unwrap(), 0);
+    let first = sent[1]["text"].as_str().unwrap();
+    let second = sent[2]["text"].as_str().unwrap();
+    assert!(
+        first.starts_with("Scheduled jobs: 20 jobs failing or overdue"),
+        "{first}"
+    );
+    assert!(first.chars().count() <= 4096, "{first}");
+    assert!(first.contains("… and "), "{first}");
+    assert!(second.starts_with("Scheduled jobs: "), "{second}");
+    assert!(second.chars().count() <= 4096, "{second}");
+
+    let shown_first: Vec<_> = first
+        .lines()
+        .filter(|l| l.starts_with("mac · Backup "))
+        .collect();
+    let shown_second: Vec<_> = second
+        .lines()
+        .filter(|l| l.starts_with("mac · Backup "))
+        .collect();
+    assert!(!shown_first.is_empty());
+    assert!(!shown_second.is_empty());
+    assert_eq!(shown_first.len() + shown_second.len(), 20);
+    // Steady state: no further messages.
+    assert_eq!(notifier.sent_after_check(&fake).await.len(), 3);
+
+    // Re-pairing a new chat resets `telegram_schedule_alerts` so the new chat receives active alerts.
+    let replace_code = t
+        .state
+        .db()
+        .create_telegram_pairing(true, t.state.now())
+        .unwrap();
+    fake.push(json!({
+        "update_id": 2,
+        "message": { "message_id": 2, "chat": { "id": 9999, "type": "private" }, "text": format!("/start {replace_code}") }
+    }));
+    // Wait for "Paired..." + the first page sent to chat 9999.
+    let sent = fake.wait("sendMessage", 5).await;
+    assert_eq!(sent[4]["chat_id"], 9999);
+    assert!(
+        sent[4]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Scheduled jobs: 20 jobs failing or overdue"),
+        "{}",
+        sent[4]["text"]
+    );
+}
