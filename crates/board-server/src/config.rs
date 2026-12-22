@@ -575,7 +575,7 @@ impl Default for Settings {
             judge_batch_min_size: 3,
             deploy_batch_debounce_secs: 300,
             deploy_batch_max_wait_secs: 1500,
-            deploy_batch_max_size: 5,
+            deploy_batch_max_size: 10,
             default_goal_review_every_secs: None,
             scheduler_autotune: AutotuneConfig::default(),
         }

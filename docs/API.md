@@ -1740,10 +1740,15 @@ Section 3.3).
        holds `repo:<repo>:deploy` and `deploy:<task>` without holding `repo:<repo>:merge` so
        pre-merge PRs keep merging during deploys; when deferred waiting on pending CI or PR
        checks, the deterministic runner parks the existing merge run in `waiting_external`
-       (recording `pr_head_sha`, `poll_count`, `first_deferred_at`, and `last_polled_at` in
-       `outcome`, resetting `poll_count` to `1` when `pr_head_sha` changes) and
+       (recording `pr_head_sha`, `poll_count`, `first_deferred_at`, `last_polled_at`, and
+       `branch_updated: true` while waiting on CI after `gh pr update-branch` in `outcome`,
+       resetting `poll_count` to `1` when `pr_head_sha` changes) and
        `POST /v1/dispatch/claim` re-claims that same run in place once backoff elapses so
-       pending CI does not insert repeated `runs` rows; suppressed for a standing pass that
+       pending CI does not insert repeated `runs` rows; while a pre-merge PR on a repo holds
+       a `branch_updated` `waiting_external` run (up to a 25-minute safety valve), sibling
+       pre-merge PRs on that same repo wait for it to merge or fail checks before updating
+       their branches, and the active head polls every `60s` while siblings wait behind it;
+       suppressed for a standing pass that
        already returned `outcome.status = "unclear"` until a newer `review: pass` note or
        newer move to `review`, and cooled down per task with exponential backoff `60s -> 180s ->
        300s` on consecutive generic `deferred`/`noop` polls, `300s` after `deferred` with
