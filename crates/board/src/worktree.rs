@@ -8,9 +8,18 @@
 //! - Daemon-owned git worktree lifecycle ([`WorktreeManager`], [`WorktreeStore`],
 //!   [`WorktreeRecord`], [`WorktreeHandle`]) that creates isolated worktrees under
 //!   `$BOARD_HOME/worktrees/<repo-slug>/<run-or-task-id>`, tracks them behind a clean
-//!   persistence boundary (ready for Slice 1.3 `daemon.db`), and safely cleans up clean
-//!   ended worktrees while refusing to delete dirty worktrees silently (recording a Trail
-//!   Rule entry in `$BOARD_HOME/state/worktree-events.jsonl`).
+//!   persistence boundary (`daemon.db`), and safely cleans up clean ended worktrees while
+//!   refusing to delete dirty worktrees silently (recording a Trail Rule entry in
+//!   `$BOARD_HOME/state/worktree-events.jsonl`);
+//! - Empty worker worktree and local `task/*` branch cleanup
+//!   ([`WorktreeManager::cleanup_empty_worker_worktree`]) when a dispatched worker stops
+//!   without completing its task (leaves the task `open` or ends without claiming it), for
+//!   both daemon-managed and T3-created worktrees: once no live thread uses the worktree,
+//!   `git status --porcelain` is clean, and the local branch has no commits ahead of
+//!   `origin`'s default branch (or `origin` already holds its tip), the worktree is removed
+//!   and the unused local `task/<id>` branch is deleted so the next worker can reuse
+//!   `task/<id>` without a timestamp suffix; otherwise both are kept with a Trail Rule
+//!   entry and a board note stating why.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -218,6 +227,10 @@ pub enum WorktreeStatus {
     Released,
     /// Worktree had uncommitted or untracked changes and was intentionally left untouched.
     DirtySkipped,
+    /// Worktree was intentionally left untouched (for example, unpushed commits ahead of
+    /// `origin` or a live thread still using it) and excluded from automatic
+    /// [`WorktreeManager::cleanup_ended`] retries.
+    Kept,
     /// A transient error (such as lock contention or timeout) prevented cleanup; eligible for
     /// bounded exponential-backoff retry on later [`WorktreeManager::cleanup_ended`] passes
     /// until [`CLEANUP_ERROR_MAX_ATTEMPTS`] is reached.
@@ -267,7 +280,7 @@ impl WorktreeRecord {
     pub fn is_cleanup_due(&self, now: Timestamp) -> bool {
         if matches!(
             self.status,
-            WorktreeStatus::DirtySkipped | WorktreeStatus::CleanupParked
+            WorktreeStatus::DirtySkipped | WorktreeStatus::Kept | WorktreeStatus::CleanupParked
         ) {
             return false;
         }
@@ -338,6 +351,61 @@ pub enum CleanupOutcome {
         error: String,
         permanent: bool,
         attempts: u32,
+        trail_path: PathBuf,
+    },
+}
+
+/// Input describing an ended worker's worktree and local branch that may be cleaned up when
+/// the worker stopped without commits.
+#[derive(Debug, Clone)]
+pub struct EmptyWorkerCleanup<'a> {
+    /// Repository root checkout (`git -C <repo_root>`).
+    pub repo_root: &'a Path,
+    /// Local branch created for the worker (must be a `task/*` branch).
+    pub branch: &'a str,
+    /// Optional base ref the branch was created from (e.g. `origin/main`).
+    pub base: Option<&'a str>,
+    /// Daemon-managed [`WorktreeRecord::id`], when created by [`WorktreeManager`].
+    pub worktree_id: Option<&'a str>,
+    /// Known worktree directory path, when already known (otherwise discovered via
+    /// [`WorktreeStore`] or `git worktree list --porcelain` for `branch`).
+    pub worktree_path: Option<&'a Path>,
+}
+
+/// Result of [`WorktreeManager::cleanup_empty_worker_worktree`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EmptyWorkerCleanupOutcome {
+    /// Clean empty worktree (if present) was removed and unused local branch deleted.
+    Removed {
+        branch: String,
+        worktree_path: Option<PathBuf>,
+        worktree_removed: bool,
+        branch_deleted: bool,
+    },
+    /// Neither a linked worktree nor a local branch existed (nothing to clean up).
+    AlreadyAbsent { branch: String },
+    /// Worktree had uncommitted, staged, or untracked changes; both worktree and branch kept.
+    KeptDirty {
+        branch: String,
+        worktree_path: PathBuf,
+        dirty_count: usize,
+        dirty_entries: Vec<String>,
+        trail_path: PathBuf,
+    },
+    /// Local branch had unpushed commits ahead of `origin`; both worktree and branch kept.
+    KeptUnpushed {
+        branch: String,
+        worktree_path: Option<PathBuf>,
+        head_sha: String,
+        unpushed_commits: u64,
+        trail_path: PathBuf,
+    },
+    /// Checking or removing the worktree or deleting the branch failed; recorded in
+    /// `trail_path` (Trail Rule) without stopping reconcile.
+    Failed {
+        branch: String,
+        worktree_path: Option<PathBuf>,
+        error: String,
         trail_path: PathBuf,
     },
 }
@@ -1084,6 +1152,580 @@ impl WorktreeManager {
         Ok(outcomes)
     }
 
+    /// Marks a daemon-managed worktree record as [`WorktreeStatus::Kept`] so automatic
+    /// [`Self::cleanup_ended`] passes will not remove it, and records a Trail Rule event.
+    pub fn mark_kept(
+        &self,
+        worktree_id: &str,
+        reason: &str,
+        now: Timestamp,
+    ) -> Result<Option<PathBuf>> {
+        let Some(mut record) = self.store.get(worktree_id)? else {
+            return Ok(None);
+        };
+        let trail_path = state::append_worktree_event(
+            &self.home,
+            &serde_json::json!({
+                "at": now,
+                "action": "empty_worker_cleanup_kept",
+                "id": record.id,
+                "repo_slug": record.repo_slug,
+                "repo_root": record.repo_root,
+                "path": record.path,
+                "branch": record.branch,
+                "base": record.base,
+                "reason": reason,
+            }),
+        )?;
+        record.status = WorktreeStatus::Kept;
+        record.last_used_at = now;
+        record.cleanup_note = Some(format!("{reason}; see {}", trail_path.display()));
+        record.cleanup_attempts = 0;
+        record.next_cleanup_retry_at = None;
+        record.last_cleanup_error = None;
+        self.store.upsert(record)?;
+        Ok(Some(trail_path))
+    }
+
+    /// Safely removes an empty worker worktree (daemon-managed or T3-created) and deletes its
+    /// local `task/*` branch when:
+    /// - `git status --porcelain` is clean (if the worktree directory exists on disk), and
+    /// - the branch tip has no unpushed commits ahead of `origin` (or `base`/default branch
+    ///   when no `origin` remote exists).
+    ///
+    /// Callers must verify that no live thread uses the worktree before calling this method.
+    /// Never uses `--force`, never touches the shared `repo_root`, and records every kept,
+    /// removed, or failed decision in `$BOARD_HOME/state/worktree-events.jsonl` (Trail Rule).
+    pub async fn cleanup_empty_worker_worktree(
+        &self,
+        req: &EmptyWorkerCleanup<'_>,
+        now: Timestamp,
+    ) -> Result<EmptyWorkerCleanupOutcome> {
+        let branch = req.branch.to_owned();
+        if !branch.starts_with("task/") || !valid_branch_name(&branch) {
+            let error = format!("refusing to delete non-task or invalid worker branch {branch:?}");
+            let trail_path = state::append_worktree_event(
+                &self.home,
+                &serde_json::json!({
+                    "at": now,
+                    "action": "empty_worker_cleanup_failed",
+                    "repo_root": req.repo_root,
+                    "branch": branch,
+                    "error": error,
+                }),
+            )?;
+            return Ok(EmptyWorkerCleanupOutcome::Failed {
+                branch,
+                worktree_path: req.worktree_path.map(Path::to_path_buf),
+                error,
+                trail_path,
+            });
+        }
+
+        let record = match req.worktree_id {
+            Some(id) => self.store.get(id)?,
+            None => None,
+        };
+        let worktree_path = if let Some(rec) = &record {
+            Some(rec.path.clone())
+        } else if let Some(path) = req
+            .worktree_path
+            .filter(|p| !same_path_paths(p, req.repo_root))
+        {
+            Some(path.to_path_buf())
+        } else {
+            match find_worktree_for_branch(req.repo_root, &branch).await {
+                Ok(found) => found,
+                Err(err) => {
+                    let error = format!("listing git worktrees for {branch}: {err:#}");
+                    let trail_path = state::append_worktree_event(
+                        &self.home,
+                        &serde_json::json!({
+                            "at": now,
+                            "action": "empty_worker_cleanup_failed",
+                            "repo_root": req.repo_root,
+                            "branch": branch,
+                            "error": error,
+                        }),
+                    )?;
+                    return Ok(EmptyWorkerCleanupOutcome::Failed {
+                        branch,
+                        worktree_path: None,
+                        error,
+                        trail_path,
+                    });
+                }
+            }
+        };
+
+        if let Some(wt_path) = worktree_path.as_deref()
+            && same_path_paths(wt_path, req.repo_root)
+        {
+            let error = format!(
+                "refusing to remove shared project checkout {} for branch {branch}",
+                wt_path.display()
+            );
+            let trail_path = state::append_worktree_event(
+                &self.home,
+                &serde_json::json!({
+                    "at": now,
+                    "action": "empty_worker_cleanup_failed",
+                    "repo_root": req.repo_root,
+                    "path": wt_path,
+                    "branch": branch,
+                    "error": error,
+                }),
+            )?;
+            return Ok(EmptyWorkerCleanupOutcome::Failed {
+                branch,
+                worktree_path: Some(wt_path.to_path_buf()),
+                error,
+                trail_path,
+            });
+        }
+
+        let full_ref = format!("refs/heads/{branch}");
+        let branch_head = match git(
+            req.repo_root,
+            &["rev-parse", "--verify", "--quiet", &full_ref],
+            LOCAL,
+        )
+        .await
+        {
+            Ok(out) if out.ok => Some(out.stdout.trim().to_owned()),
+            Ok(out) if out.stderr.trim().is_empty() => None,
+            Ok(out) => {
+                let error = format!("checking ref {full_ref}: {}", out.stderr.trim());
+                let trail_path = self.record_empty_worker_failure(
+                    record,
+                    req.repo_root,
+                    worktree_path.as_deref(),
+                    &branch,
+                    &error,
+                    false,
+                    now,
+                )?;
+                return Ok(EmptyWorkerCleanupOutcome::Failed {
+                    branch,
+                    worktree_path,
+                    error,
+                    trail_path,
+                });
+            }
+            Err(err) => {
+                let error = format!("checking ref {full_ref}: {err:#}");
+                let trail_path = self.record_empty_worker_failure(
+                    record,
+                    req.repo_root,
+                    worktree_path.as_deref(),
+                    &branch,
+                    &error,
+                    false,
+                    now,
+                )?;
+                return Ok(EmptyWorkerCleanupOutcome::Failed {
+                    branch,
+                    worktree_path,
+                    error,
+                    trail_path,
+                });
+            }
+        };
+
+        let wt_exists = worktree_path.as_ref().is_some_and(|p| p.exists());
+        if !wt_exists && branch_head.is_none() {
+            if let Some(rec) = &record {
+                if rec.repo_root.exists() {
+                    let _ = git(&rec.repo_root, &["worktree", "prune"], LOCAL).await;
+                }
+                self.store.remove(&rec.id)?;
+            }
+            return Ok(EmptyWorkerCleanupOutcome::AlreadyAbsent { branch });
+        }
+
+        // Safety check 1: worktree must be clean before anything is removed.
+        if wt_exists && let Some(wt_path) = worktree_path.as_deref() {
+            match git(
+                wt_path,
+                &["status", "--porcelain", "--untracked-files=normal"],
+                LOCAL,
+            )
+            .await
+            {
+                Ok(out) if out.ok => {
+                    let all_dirty: Vec<String> = out
+                        .stdout
+                        .lines()
+                        .filter(|l| !l.trim().is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                    if !all_dirty.is_empty() {
+                        let dirty_count = all_dirty.len();
+                        let dirty_entries: Vec<String> =
+                            all_dirty.into_iter().take(DIRTY_ENTRIES_MAX).collect();
+                        let trail_path = state::append_worktree_event(
+                            &self.home,
+                            &serde_json::json!({
+                                "at": now,
+                                "action": "empty_worker_cleanup_kept_dirty",
+                                "id": record.as_ref().map(|r| r.id.as_str()),
+                                "repo_root": req.repo_root,
+                                "path": wt_path,
+                                "branch": branch,
+                                "dirty_count": dirty_count,
+                                "dirty_entries": dirty_entries,
+                                "reason": "refused to remove worker worktree with uncommitted or untracked files",
+                            }),
+                        )?;
+                        if let Some(mut rec) = record {
+                            rec.status = WorktreeStatus::DirtySkipped;
+                            rec.last_used_at = now;
+                            rec.cleanup_note = Some(format!(
+                                "dirty worker worktree left intact ({dirty_count} entries); see {}",
+                                trail_path.display()
+                            ));
+                            rec.cleanup_attempts = 0;
+                            rec.next_cleanup_retry_at = None;
+                            rec.last_cleanup_error = None;
+                            self.store.upsert(rec)?;
+                        }
+                        return Ok(EmptyWorkerCleanupOutcome::KeptDirty {
+                            branch,
+                            worktree_path: wt_path.to_path_buf(),
+                            dirty_count,
+                            dirty_entries,
+                            trail_path,
+                        });
+                    }
+                }
+                Ok(out) => {
+                    let error = format!("git status failed: {}", out.stderr.trim());
+                    let permanent = is_permanent_cleanup_error(&error, wt_path);
+                    let trail_path = self.record_empty_worker_failure(
+                        record,
+                        req.repo_root,
+                        Some(wt_path),
+                        &branch,
+                        &error,
+                        permanent,
+                        now,
+                    )?;
+                    return Ok(EmptyWorkerCleanupOutcome::Failed {
+                        branch,
+                        worktree_path,
+                        error,
+                        trail_path,
+                    });
+                }
+                Err(err) => {
+                    let error = format!("git status failed: {err:#}");
+                    let trail_path = self.record_empty_worker_failure(
+                        record,
+                        req.repo_root,
+                        Some(wt_path),
+                        &branch,
+                        &error,
+                        false,
+                        now,
+                    )?;
+                    return Ok(EmptyWorkerCleanupOutcome::Failed {
+                        branch,
+                        worktree_path,
+                        error,
+                        trail_path,
+                    });
+                }
+            }
+        }
+
+        // Safety check 2: branch (or detached HEAD) must have no unpushed commits ahead of
+        // origin's default branch / remote refs.
+        let commit_to_check = match (&branch_head, wt_exists, worktree_path.as_deref()) {
+            (Some(sha), _, _) => Some(sha.clone()),
+            (None, true, Some(wt_path)) => {
+                match git(
+                    wt_path,
+                    &["rev-parse", "--verify", "--quiet", "HEAD"],
+                    LOCAL,
+                )
+                .await
+                {
+                    Ok(out) if out.ok => Some(out.stdout.trim().to_owned()),
+                    Ok(out) => {
+                        let error = format!(
+                            "resolving HEAD in {}: {}",
+                            wt_path.display(),
+                            out.stderr.trim()
+                        );
+                        let trail_path = self.record_empty_worker_failure(
+                            record,
+                            req.repo_root,
+                            Some(wt_path),
+                            &branch,
+                            &error,
+                            false,
+                            now,
+                        )?;
+                        return Ok(EmptyWorkerCleanupOutcome::Failed {
+                            branch,
+                            worktree_path,
+                            error,
+                            trail_path,
+                        });
+                    }
+                    Err(err) => {
+                        let error = format!("resolving HEAD in {}: {err:#}", wt_path.display());
+                        let trail_path = self.record_empty_worker_failure(
+                            record,
+                            req.repo_root,
+                            Some(wt_path),
+                            &branch,
+                            &error,
+                            false,
+                            now,
+                        )?;
+                        return Ok(EmptyWorkerCleanupOutcome::Failed {
+                            branch,
+                            worktree_path,
+                            error,
+                            trail_path,
+                        });
+                    }
+                }
+            }
+            (None, _, _) => None,
+        };
+        if let Some(head_sha) = commit_to_check {
+            let base = record.as_ref().map(|r| r.base.as_str()).or(req.base);
+            match count_unpushed_worker_commits(req.repo_root, base, &head_sha).await {
+                Ok(0) => {}
+                Ok(unpushed_commits) => {
+                    let trail_path = state::append_worktree_event(
+                        &self.home,
+                        &serde_json::json!({
+                            "at": now,
+                            "action": "empty_worker_cleanup_kept_unpushed",
+                            "id": record.as_ref().map(|r| r.id.as_str()),
+                            "repo_root": req.repo_root,
+                            "path": worktree_path,
+                            "branch": branch,
+                            "base": base,
+                            "head_sha": head_sha,
+                            "unpushed_commits": unpushed_commits,
+                            "reason": "refused to remove worker worktree or branch with unpushed commits ahead of origin",
+                        }),
+                    )?;
+                    if let Some(mut rec) = record {
+                        rec.status = WorktreeStatus::Kept;
+                        rec.last_used_at = now;
+                        rec.cleanup_note = Some(format!(
+                            "kept worker worktree with {unpushed_commits} unpushed commit(s) (HEAD {head_sha}); see {}",
+                            trail_path.display()
+                        ));
+                        rec.cleanup_attempts = 0;
+                        rec.next_cleanup_retry_at = None;
+                        rec.last_cleanup_error = None;
+                        self.store.upsert(rec)?;
+                    }
+                    return Ok(EmptyWorkerCleanupOutcome::KeptUnpushed {
+                        branch,
+                        worktree_path,
+                        head_sha,
+                        unpushed_commits,
+                        trail_path,
+                    });
+                }
+                Err(err) => {
+                    let error = format!("checking unpushed commits on {branch}: {err:#}");
+                    let trail_path = self.record_empty_worker_failure(
+                        record,
+                        req.repo_root,
+                        worktree_path.as_deref(),
+                        &branch,
+                        &error,
+                        false,
+                        now,
+                    )?;
+                    return Ok(EmptyWorkerCleanupOutcome::Failed {
+                        branch,
+                        worktree_path,
+                        error,
+                        trail_path,
+                    });
+                }
+            }
+        }
+
+        // All safety checks passed: remove the worktree (without --force), then delete the
+        // local branch so the next worker can reuse `task/<id>` without a timestamp suffix.
+        let mut worktree_removed = false;
+        if wt_exists && let Some(wt_path) = worktree_path.as_deref() {
+            let path_str = wt_path.to_string_lossy().into_owned();
+            match git(
+                req.repo_root,
+                &["worktree", "remove", &path_str],
+                WORKTREE_OP,
+            )
+            .await
+            {
+                Ok(out) if out.ok => {
+                    worktree_removed = true;
+                }
+                Ok(out) => {
+                    let error = format!("git worktree remove failed: {}", out.stderr.trim());
+                    let permanent = is_permanent_cleanup_error(&error, wt_path);
+                    let trail_path = self.record_empty_worker_failure(
+                        record,
+                        req.repo_root,
+                        Some(wt_path),
+                        &branch,
+                        &error,
+                        permanent,
+                        now,
+                    )?;
+                    return Ok(EmptyWorkerCleanupOutcome::Failed {
+                        branch,
+                        worktree_path,
+                        error,
+                        trail_path,
+                    });
+                }
+                Err(err) => {
+                    let error = format!("git worktree remove failed: {err:#}");
+                    let trail_path = self.record_empty_worker_failure(
+                        record,
+                        req.repo_root,
+                        Some(wt_path),
+                        &branch,
+                        &error,
+                        false,
+                        now,
+                    )?;
+                    return Ok(EmptyWorkerCleanupOutcome::Failed {
+                        branch,
+                        worktree_path,
+                        error,
+                        trail_path,
+                    });
+                }
+            }
+        } else if worktree_path.is_some() || record.is_some() {
+            let _ = git(req.repo_root, &["worktree", "prune"], LOCAL).await;
+        }
+
+        let mut branch_deleted = false;
+        if branch_head.is_some() {
+            match git(req.repo_root, &["branch", "-D", "--", &branch], LOCAL).await {
+                Ok(out) if out.ok => {
+                    branch_deleted = true;
+                }
+                Ok(out) => {
+                    let error = format!("git branch -D {branch} failed: {}", out.stderr.trim());
+                    if worktree_removed && let Some(rec) = &record {
+                        let _ = self.store.remove(&rec.id);
+                    }
+                    let trail_path = state::append_worktree_event(
+                        &self.home,
+                        &serde_json::json!({
+                            "at": now,
+                            "action": "empty_worker_cleanup_failed",
+                            "id": record.as_ref().map(|r| r.id.as_str()),
+                            "repo_root": req.repo_root,
+                            "path": worktree_path,
+                            "branch": branch,
+                            "worktree_removed": worktree_removed,
+                            "error": error,
+                        }),
+                    )?;
+                    return Ok(EmptyWorkerCleanupOutcome::Failed {
+                        branch,
+                        worktree_path,
+                        error,
+                        trail_path,
+                    });
+                }
+                Err(err) => {
+                    let error = format!("git branch -D {branch} failed: {err:#}");
+                    if worktree_removed && let Some(rec) = &record {
+                        let _ = self.store.remove(&rec.id);
+                    }
+                    let trail_path = state::append_worktree_event(
+                        &self.home,
+                        &serde_json::json!({
+                            "at": now,
+                            "action": "empty_worker_cleanup_failed",
+                            "id": record.as_ref().map(|r| r.id.as_str()),
+                            "repo_root": req.repo_root,
+                            "path": worktree_path,
+                            "branch": branch,
+                            "worktree_removed": worktree_removed,
+                            "error": error,
+                        }),
+                    )?;
+                    return Ok(EmptyWorkerCleanupOutcome::Failed {
+                        branch,
+                        worktree_path,
+                        error,
+                        trail_path,
+                    });
+                }
+            }
+        }
+
+        if let Some(rec) = &record {
+            self.store.remove(&rec.id)?;
+        }
+        let _ = state::append_worktree_event(
+            &self.home,
+            &serde_json::json!({
+                "at": now,
+                "action": "empty_worker_worktree_removed",
+                "id": record.as_ref().map(|r| r.id.as_str()),
+                "repo_root": req.repo_root,
+                "path": worktree_path,
+                "branch": branch,
+                "worktree_removed": worktree_removed,
+                "branch_deleted": branch_deleted,
+            }),
+        );
+        Ok(EmptyWorkerCleanupOutcome::Removed {
+            branch,
+            worktree_path,
+            worktree_removed,
+            branch_deleted,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_empty_worker_failure(
+        &self,
+        record: Option<WorktreeRecord>,
+        repo_root: &Path,
+        worktree_path: Option<&Path>,
+        branch: &str,
+        error: &str,
+        permanent: bool,
+        now: Timestamp,
+    ) -> Result<PathBuf> {
+        let trail_path = state::append_worktree_event(
+            &self.home,
+            &serde_json::json!({
+                "at": now,
+                "action": "empty_worker_cleanup_failed",
+                "id": record.as_ref().map(|r| r.id.as_str()),
+                "repo_root": repo_root,
+                "path": worktree_path,
+                "branch": branch,
+                "error": error,
+                "permanent": permanent,
+            }),
+        )?;
+        if let Some(rec) = record {
+            let _ = self.record_cleanup_error(rec, error.to_owned(), permanent, now);
+        }
+        Ok(trail_path)
+    }
+
     /// Root directory for per-task CoW build caches (`$BOARD_HOME/worktrees/.build-cache`).
     pub fn build_cache_root(&self) -> PathBuf {
         self.root.join(BUILD_CACHE_DIR_NAME)
@@ -1469,11 +2111,56 @@ impl WorktreeManager {
     }
 }
 
+pub(crate) fn same_path_paths(a: &Path, b: &Path) -> bool {
+    let canon_a = std::fs::canonicalize(a).ok();
+    let canon_b = std::fs::canonicalize(b).ok();
+    same_path(a, b, canon_a.as_deref(), canon_b.as_deref())
+}
+
 fn same_path(a: &Path, b: &Path, canon_a: Option<&Path>, canon_b: Option<&Path>) -> bool {
     if let (Some(ca), Some(cb)) = (canon_a, canon_b) {
         return ca == cb;
     }
     a == b
+}
+
+/// Finds the linked git worktree checked out to `refs/heads/<branch>` in `repo_root`,
+/// skipping bare/prunable entries and never returning `repo_root` itself.
+pub async fn find_worktree_for_branch(repo_root: &Path, branch: &str) -> Result<Option<PathBuf>> {
+    if !valid_branch_name(branch) {
+        return Ok(None);
+    }
+    let out = git(repo_root, &["worktree", "list", "--porcelain"], LOCAL).await?;
+    if !out.ok {
+        bail!(
+            "git worktree list --porcelain in {} failed: {}",
+            repo_root.display(),
+            out.stderr.trim()
+        );
+    }
+    let want_ref = format!("refs/heads/{branch}");
+    for block in out.stdout.split("\n\n") {
+        let mut path: Option<PathBuf> = None;
+        let mut matched_branch = false;
+        let mut bare_or_prunable = false;
+        for line in block.lines() {
+            if let Some(rest) = line.strip_prefix("worktree ") {
+                path = Some(PathBuf::from(rest.trim()));
+            } else if let Some(rest) = line.strip_prefix("branch ") {
+                matched_branch = rest.trim() == want_ref;
+            } else if line == "bare" || line.starts_with("prunable") {
+                bare_or_prunable = true;
+            }
+        }
+        if matched_branch
+            && !bare_or_prunable
+            && let Some(wt_path) = path
+            && !same_path_paths(&wt_path, repo_root)
+        {
+            return Ok(Some(wt_path));
+        }
+    }
+    Ok(None)
 }
 
 async fn dir_is_non_empty(path: &Path) -> bool {
@@ -1955,6 +2642,71 @@ async fn count_unique_unpushed_commits(
         &["rev-list", "--count", head_sha, "--not", "--remotes"],
     )
     .await
+}
+
+/// Counts commits reachable from `head_sha` that are NOT already held by `origin` (when
+/// `origin` has any remote-tracking ref), or by `base` / local `main` / `master` when the
+/// repository has no `origin` remote refs at all.
+async fn count_unpushed_worker_commits(
+    repo_root: &Path,
+    base: Option<&str>,
+    head_sha: &str,
+) -> Result<u64> {
+    let origin_refs = git(
+        repo_root,
+        &["for-each-ref", "--count=1", "refs/remotes/origin"],
+        LOCAL,
+    )
+    .await?;
+    if !origin_refs.ok {
+        bail!(
+            "checking origin refs in {}: {}",
+            repo_root.display(),
+            origin_refs.stderr.trim()
+        );
+    }
+    if !origin_refs.stdout.trim().is_empty() {
+        return git_rev_list_count(
+            repo_root,
+            &["rev-list", "--count", head_sha, "--not", "--remotes=origin"],
+        )
+        .await;
+    }
+
+    // Local-only repository with no `origin` remote refs: compare against `base` or local
+    // default branch (`main` / `master`).
+    let candidates: Vec<&str> = base
+        .filter(|b| valid_branch_name(b))
+        .into_iter()
+        .chain(["refs/heads/main", "refs/heads/master"])
+        .collect();
+    for candidate in candidates {
+        let commit_ref = format!("{candidate}^{{commit}}");
+        let out = git(
+            repo_root,
+            &["rev-parse", "--verify", "--quiet", &commit_ref],
+            LOCAL,
+        )
+        .await?;
+        if out.ok {
+            let base_sha = out.stdout.trim();
+            if base_sha == head_sha {
+                return Ok(0);
+            }
+            return git_rev_list_count(
+                repo_root,
+                &["rev-list", "--count", head_sha, "--not", base_sha],
+            )
+            .await;
+        }
+        if !out.stderr.trim().is_empty() {
+            bail!("resolving base ref {candidate}: {}", out.stderr.trim());
+        }
+    }
+    bail!(
+        "could not verify branch tip {head_sha}: repository {} has no origin or default branch ref",
+        repo_root.display()
+    )
 }
 
 async fn git_rev_list_count(repo_root: &Path, args: &[&str]) -> Result<u64> {
@@ -4802,5 +5554,294 @@ mod tests {
                 "review cargo check must fail when review worktree source is broken"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn cleanup_empty_worker_worktree_removes_clean_daemon_worktree_and_frees_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let repo = clone(dir.path(), "main");
+        let manager = WorktreeManager::for_home(home.clone());
+        let task: TaskId = "agent-board-668".parse().unwrap();
+        let t1: Timestamp = "2026-12-22T12:00:00Z".parse().unwrap();
+        let t2: Timestamp = "2026-12-22T12:01:00Z".parse().unwrap();
+
+        let handle = manager
+            .prepare_worker(&repo, Some("org/repo"), &task, "run-worker-1", t1)
+            .await
+            .unwrap()
+            .expect("worker worktree");
+        assert_eq!(handle.branch, "task/agent-board-668");
+        assert!(handle.path.exists());
+
+        let outcome = manager
+            .cleanup_empty_worker_worktree(
+                &EmptyWorkerCleanup {
+                    repo_root: &repo,
+                    branch: &handle.branch,
+                    base: Some(&handle.base),
+                    worktree_id: Some(&handle.id),
+                    worktree_path: Some(&handle.path),
+                },
+                t2,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            EmptyWorkerCleanupOutcome::Removed {
+                branch: "task/agent-board-668".to_owned(),
+                worktree_path: Some(handle.path.clone()),
+                worktree_removed: true,
+                branch_deleted: true,
+            }
+        );
+        assert!(!handle.path.exists(), "worktree directory must be removed");
+        assert!(
+            !has_ref(&repo, "refs/heads/task/agent-board-668")
+                .await
+                .unwrap(),
+            "local task/<id> branch must be deleted"
+        );
+        assert!(manager.records().unwrap().is_empty());
+
+        // Next worker for the same task gets `task/agent-board-668` without a timestamp suffix.
+        let next = worker_worktree(&repo, &task, t2)
+            .await
+            .unwrap()
+            .expect("next worker worktree");
+        assert_eq!(next.branch, "task/agent-board-668");
+
+        let events =
+            std::fs::read_to_string(home.state_dir().join("worktree-events.jsonl")).unwrap();
+        assert!(
+            events.contains("\"action\":\"empty_worker_worktree_removed\""),
+            "expected removal trail event: {events}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cleanup_empty_worker_worktree_discovers_external_worktree_and_allows_pushed_tip() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let repo = clone(dir.path(), "main");
+        let manager = WorktreeManager::for_home(home);
+        let t1: Timestamp = "2026-12-22T12:00:00Z".parse().unwrap();
+
+        let ext_wt = dir.path().join("t3-wt-668");
+        run(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "task/agent-board-668",
+                ext_wt.to_str().unwrap(),
+                "origin/main",
+            ],
+        );
+        std::fs::write(ext_wt.join("pushed.txt"), "pushed\n").unwrap();
+        run(&ext_wt, &["add", "pushed.txt"]);
+        run(&ext_wt, &["commit", "-m", "pushed commit"]);
+        run(&ext_wt, &["push", "origin", "task/agent-board-668"]);
+
+        // Pass `worktree_id: None, worktree_path: None` so discovery uses `git worktree list`.
+        let outcome = manager
+            .cleanup_empty_worker_worktree(
+                &EmptyWorkerCleanup {
+                    repo_root: &repo,
+                    branch: "task/agent-board-668",
+                    base: Some("origin/main"),
+                    worktree_id: None,
+                    worktree_path: None,
+                },
+                t1,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                EmptyWorkerCleanupOutcome::Removed {
+                    worktree_removed: true,
+                    branch_deleted: true,
+                    ..
+                }
+            ),
+            "pushed tip held by origin should allow cleanup, got {outcome:?}"
+        );
+        assert!(!ext_wt.exists());
+        assert!(
+            !has_ref(&repo, "refs/heads/task/agent-board-668")
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn cleanup_empty_worker_worktree_keeps_dirty_and_unpushed_across_cleanup_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let repo = clone(dir.path(), "main");
+        let manager = WorktreeManager::for_home(home.clone());
+        let task_dirty: TaskId = "agent-board-668".parse().unwrap();
+        let task_unpushed: TaskId = "agent-board-669".parse().unwrap();
+        let t1: Timestamp = "2026-12-22T12:00:00Z".parse().unwrap();
+        let t2: Timestamp = "2026-12-22T12:05:00Z".parse().unwrap();
+
+        let dirty_wt = manager
+            .prepare_worker(&repo, Some("org/repo"), &task_dirty, "run-dirty", t1)
+            .await
+            .unwrap()
+            .unwrap();
+        std::fs::write(dirty_wt.path.join("untracked.txt"), "wip\n").unwrap();
+
+        let dirty_out = manager
+            .cleanup_empty_worker_worktree(
+                &EmptyWorkerCleanup {
+                    repo_root: &repo,
+                    branch: &dirty_wt.branch,
+                    base: Some(&dirty_wt.base),
+                    worktree_id: Some(&dirty_wt.id),
+                    worktree_path: Some(&dirty_wt.path),
+                },
+                t1,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                dirty_out,
+                EmptyWorkerCleanupOutcome::KeptDirty { dirty_count: 1, .. }
+            ),
+            "expected KeptDirty, got {dirty_out:?}"
+        );
+        assert!(dirty_wt.path.exists());
+        assert!(
+            has_ref(&repo, "refs/heads/task/agent-board-668")
+                .await
+                .unwrap()
+        );
+
+        let unpushed_wt = manager
+            .prepare_worker(&repo, Some("org/repo"), &task_unpushed, "run-unpushed", t1)
+            .await
+            .unwrap()
+            .unwrap();
+        std::fs::write(unpushed_wt.path.join("local.txt"), "committed locally\n").unwrap();
+        run(&unpushed_wt.path, &["add", "local.txt"]);
+        run(&unpushed_wt.path, &["commit", "-m", "local unpushed work"]);
+
+        let unpushed_out = manager
+            .cleanup_empty_worker_worktree(
+                &EmptyWorkerCleanup {
+                    repo_root: &repo,
+                    branch: &unpushed_wt.branch,
+                    base: Some(&unpushed_wt.base),
+                    worktree_id: Some(&unpushed_wt.id),
+                    worktree_path: Some(&unpushed_wt.path),
+                },
+                t1,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                unpushed_out,
+                EmptyWorkerCleanupOutcome::KeptUnpushed {
+                    unpushed_commits: 1,
+                    ..
+                }
+            ),
+            "expected KeptUnpushed, got {unpushed_out:?}"
+        );
+        assert!(unpushed_wt.path.exists());
+        assert!(
+            has_ref(&repo, "refs/heads/task/agent-board-669")
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            manager
+                .store()
+                .get(&unpushed_wt.id)
+                .unwrap()
+                .unwrap()
+                .status,
+            WorktreeStatus::Kept
+        );
+
+        // Subsequent `cleanup_ended` must NOT remove either the DirtySkipped or Kept worktree.
+        let ended = manager.cleanup_ended(&BTreeSet::new(), t2).await.unwrap();
+        assert!(
+            ended.is_empty(),
+            "cleanup_ended must skip DirtySkipped and Kept records: {ended:?}"
+        );
+        assert!(dirty_wt.path.exists());
+        assert!(unpushed_wt.path.exists());
+    }
+
+    #[tokio::test]
+    async fn cleanup_empty_worker_worktree_refuses_non_task_branch_and_records_broken_gitfile() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let repo = clone(dir.path(), "main");
+        let manager = WorktreeManager::for_home(home.clone());
+        let t1: Timestamp = "2026-12-22T12:00:00Z".parse().unwrap();
+
+        // Refuses non-task/* branches (e.g. main or review/*).
+        let non_task = manager
+            .cleanup_empty_worker_worktree(
+                &EmptyWorkerCleanup {
+                    repo_root: &repo,
+                    branch: "review/agent-board-668",
+                    base: Some("origin/main"),
+                    worktree_id: None,
+                    worktree_path: None,
+                },
+                t1,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(non_task, EmptyWorkerCleanupOutcome::Failed { .. }));
+
+        // Broken `.git` gitfile produces Failed and records trail event without deleting branch.
+        let task: TaskId = "agent-board-670".parse().unwrap();
+        let broken_wt = manager
+            .prepare_worker(&repo, Some("org/repo"), &task, "run-broken", t1)
+            .await
+            .unwrap()
+            .unwrap();
+        std::fs::write(
+            broken_wt.path.join(".git"),
+            "gitdir: /nonexistent/broken/gitdir\n",
+        )
+        .unwrap();
+        let broken_out = manager
+            .cleanup_empty_worker_worktree(
+                &EmptyWorkerCleanup {
+                    repo_root: &repo,
+                    branch: &broken_wt.branch,
+                    base: Some(&broken_wt.base),
+                    worktree_id: Some(&broken_wt.id),
+                    worktree_path: Some(&broken_wt.path),
+                },
+                t1,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            broken_out,
+            EmptyWorkerCleanupOutcome::Failed { .. }
+        ));
+        assert!(broken_wt.path.exists());
+        assert!(
+            has_ref(&repo, "refs/heads/task/agent-board-670")
+                .await
+                .unwrap()
+        );
+        let events =
+            std::fs::read_to_string(home.state_dir().join("worktree-events.jsonl")).unwrap();
+        assert!(events.contains("\"action\":\"empty_worker_cleanup_failed\""));
     }
 }

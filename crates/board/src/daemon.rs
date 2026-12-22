@@ -321,6 +321,15 @@ pub struct WatchState {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub worker_skips: BTreeMap<TaskId, BTreeSet<TaskId>>,
+    /// Empty worker worktrees waiting for their own stopped-worker thread to finish before
+    /// safe worktree and local `task/*` branch removal (`agent-board-668`). Read leniently
+    /// like `wakes`.
+    #[serde(
+        default,
+        deserialize_with = "lenient_pending_empty_worktrees",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub pending_empty_worktrees: Vec<PendingEmptyWorktreeCleanup>,
     /// The last usage-limit stop of each agent (its move to `paused`), kept for
     /// [`USAGE_STOP_KEPT`]: a further worker starts beside the tasks in progress only when
     /// no agent of the board stopped since they started. Read leniently like `wakes`.
@@ -599,6 +608,31 @@ struct InProgress {
     since: Timestamp,
 }
 
+/// An ended worker whose empty worktree and local `task/*` branch are waiting for its own
+/// thread to finish running before safe removal (`agent-board-668`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingEmptyWorktreeCleanup {
+    pub board: BoardSlug,
+    pub task: TaskId,
+    pub project: PathBuf,
+    pub branch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner: Option<String>,
+    /// True once a board note has been recorded for keeping this worktree while its thread is
+    /// still running (Trail Rule: once per cause).
+    #[serde(default)]
+    pub kept_noted: bool,
+    pub queued_at: Timestamp,
+}
+
 /// What became of a worker the dispatcher follows.
 #[derive(Debug, Clone)]
 enum Followed {
@@ -610,7 +644,10 @@ enum Followed {
     },
     /// It claimed its task and gave it back to `open`.
     Left,
-    /// It no longer holds a slot for any other reason.
+    /// It stopped without claiming its task.
+    Unclaimed,
+    /// It claimed its task and moved it out of `doing` (for example `review`, `blocked`, or
+    /// `done`).
     Freed,
 }
 
@@ -939,6 +976,28 @@ fn lenient_owed<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Owed>, D::
             Ok(step) => Some(step),
             Err(_) => {
                 tracing::warn!("watch state: skipped an owed step this version cannot read");
+                None
+            }
+        })
+        .collect())
+}
+
+/// Pending empty-worker worktree cleanup entries read one by one; unreadable entries are
+/// skipped so a partial upgrade never drops the rest of watch state.
+fn lenient_pending_empty_worktrees<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<PendingEmptyWorktreeCleanup>, D::Error> {
+    let serde_json::Value::Array(entries) = serde_json::Value::deserialize(d)? else {
+        return Ok(Vec::new());
+    };
+    Ok(entries
+        .into_iter()
+        .filter_map(|entry| match serde_json::from_value(entry) {
+            Ok(entry) => Some(entry),
+            Err(_) => {
+                tracing::warn!(
+                    "watch state: skipped a pending empty worktree cleanup entry this version cannot read"
+                );
                 None
             }
         })
@@ -3408,6 +3467,7 @@ impl<T: T3 + 'static> Daemon<T> {
             self.cleanup_worktree(&wt_id, now).await;
         }
         self.cleanup_ended_worktrees(now).await;
+        let boards = &self.boards;
         self.state
             .worker_retry
             .retain(|task, at| *at > now && boards.contains_key(&task.board()));
@@ -6540,24 +6600,13 @@ impl<T: T3 + 'static> Daemon<T> {
                         }
                         let _ =
                             self.enqueue_transcript_archive(&run_id, Some(run.board.clone()), now);
-                        if let Some(wt_id) = run.worktree_id.as_deref() {
-                            if matches!(run.kind, RunKind::Worker | RunKind::Review) {
-                                let stash_tasks: Vec<TaskId> = if run.tasks.is_empty() {
-                                    run.task_id.iter().cloned().collect()
-                                } else {
-                                    run.tasks.clone()
-                                };
-                                self.stash_build_cache_before_cleanup(
-                                    wt_id,
-                                    &stash_tasks,
-                                    run_kind_str(run.kind),
-                                    run_id.as_str(),
-                                    now,
-                                )
-                                .await;
-                            }
-                            self.cleanup_worktree(wt_id, now).await;
-                        }
+                        self.finalize_ended_managed_run_worktree(
+                            &run,
+                            status.workdir.as_deref(),
+                            Some(RunState::Cancelled),
+                            now,
+                        )
+                        .await;
                     }
                     Err(err) => {
                         tracing::warn!("renewing lease for managed run {run_id}: {err:#}");
@@ -6709,24 +6758,13 @@ impl<T: T3 + 'static> Daemon<T> {
                     self.self_restart_needed = true;
                 }
                 let _ = self.enqueue_transcript_archive(&run_id, Some(run.board.clone()), now);
-                if let Some(wt_id) = run.worktree_id.as_deref() {
-                    if matches!(run.kind, RunKind::Worker | RunKind::Review) {
-                        let stash_tasks: Vec<TaskId> = if run.tasks.is_empty() {
-                            run.task_id.iter().cloned().collect()
-                        } else {
-                            run.tasks.clone()
-                        };
-                        self.stash_build_cache_before_cleanup(
-                            wt_id,
-                            &stash_tasks,
-                            run_kind_str(run.kind),
-                            run_id.as_str(),
-                            now,
-                        )
-                        .await;
-                    }
-                    self.cleanup_worktree(wt_id, now).await;
-                }
+                self.finalize_ended_managed_run_worktree(
+                    &run,
+                    status.workdir.as_deref(),
+                    final_server_state.or(Some(server_state)),
+                    now,
+                )
+                .await;
             }
         }
         self.maybe_trigger_self_restart(now).await;
@@ -8917,10 +8955,678 @@ impl<T: T3 + 'static> Daemon<T> {
         }
     }
 
+    /// Handles worktree cleanup when a pull-claimed [`ManagedRun`] finishes.
+    ///
+    /// When a `Worker` run ends leaving its task `open` (unowned) or failed/cancelled/orphaned
+    /// without owning the task, runs the empty worker worktree + local `task/*` branch
+    /// cleanup (for both daemon-managed and T3-created worktrees). All other ended runs keep
+    /// the standard build-cache stash + daemon-managed worktree directory cleanup.
+    async fn finalize_ended_managed_run_worktree(
+        &mut self,
+        run: &ManagedRun,
+        observed_workdir: Option<&Path>,
+        final_server_state: Option<RunState>,
+        now: Timestamp,
+    ) {
+        if run.kind == RunKind::Worker
+            && let Some(task_id) = run.task_id.as_ref()
+            && let Some(branch) = run.branch.as_deref()
+        {
+            match self.client().task(task_id).await {
+                Ok(detail) => {
+                    let left_open =
+                        detail.task.status == TaskStatus::Open && detail.task.owner.is_none();
+                    let ended_unclaimed = matches!(
+                        final_server_state,
+                        Some(RunState::Failed | RunState::Cancelled | RunState::Orphaned)
+                    ) && detail.task.owner.as_ref() != run.agent_id.as_ref()
+                        && !matches!(detail.task.status, TaskStatus::Review | TaskStatus::Blocked);
+                    if (left_open || ended_unclaimed)
+                        && let Some(project) = self
+                            .resolve_project_for_empty_worker(
+                                &run.board,
+                                Some(&detail.task),
+                                run.worktree_id.as_deref(),
+                            )
+                            .await
+                    {
+                        let wt_path = observed_workdir
+                            .filter(|p| !crate::worktree::same_path_paths(p, &project))
+                            .map(Path::to_path_buf)
+                            .or_else(|| {
+                                run.worktree_path
+                                    .as_deref()
+                                    .filter(|p| !crate::worktree::same_path_paths(p, &project))
+                                    .map(Path::to_path_buf)
+                            });
+                        let base = self.base_branch_for_empty_worker(&run.board, &detail.task);
+                        let entry = PendingEmptyWorktreeCleanup {
+                            board: run.board.clone(),
+                            task: task_id.clone(),
+                            project,
+                            branch: branch.to_owned(),
+                            base,
+                            worktree_id: run.worktree_id.clone(),
+                            worktree_path: wt_path,
+                            thread: run.native_id.clone(),
+                            runner: Some(run.runner.clone()),
+                            kept_noted: false,
+                            queued_at: now,
+                        };
+                        self.cleanup_or_defer_empty_worker_worktree(entry, None, now)
+                            .await;
+                        return;
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "reading task {task_id} after worker run {} ended ({err:#}); falling back to standard worktree cleanup",
+                        run.run_id
+                    );
+                }
+            }
+        }
+
+        if let Some(wt_id) = run.worktree_id.as_deref() {
+            if matches!(run.kind, RunKind::Worker | RunKind::Review) {
+                let stash_tasks: Vec<TaskId> = if run.tasks.is_empty() {
+                    run.task_id.iter().cloned().collect()
+                } else {
+                    run.tasks.clone()
+                };
+                self.stash_build_cache_before_cleanup(
+                    wt_id,
+                    &stash_tasks,
+                    run_kind_str(run.kind),
+                    run.run_id.as_str(),
+                    now,
+                )
+                .await;
+            }
+            self.cleanup_worktree(wt_id, now).await;
+        }
+    }
+
+    async fn resolve_project_for_empty_worker(
+        &self,
+        board_slug: &BoardSlug,
+        task: Option<&Task>,
+        worktree_id: Option<&str>,
+    ) -> Option<PathBuf> {
+        if let Some(wt_id) = worktree_id
+            && let Ok(Some(record)) = self.worktrees.store().get(wt_id)
+        {
+            return Some(record.repo_root);
+        }
+        if let Some(board) = self.boards.get(board_slug)
+            && let Some((_, project)) = self.project_for_run(board, task)
+        {
+            return Some(project);
+        }
+        if let Some(repo) = task.and_then(|t| t.repo.as_deref())
+            && let Some(project) = self.ctx.config.projects.get(repo)
+        {
+            return Some(project.clone());
+        }
+        if let Ok(board) = self.client().board(board_slug).await
+            && let Some((_, project)) = self.project_for_run(&board, task)
+        {
+            return Some(project);
+        }
+        None
+    }
+
+    fn base_branch_for_empty_worker(&self, board_slug: &BoardSlug, task: &Task) -> Option<String> {
+        let repo_key = task.repo.as_deref().or_else(|| {
+            self.boards
+                .get(board_slug)
+                .and_then(|b| b.repos.first().map(String::as_str))
+        });
+        self.ctx
+            .config
+            .base_branch(board_slug, repo_key)
+            .map(ToOwned::to_owned)
+    }
+
+    /// Attempts to remove an empty worker worktree and delete its local `task/*` branch once
+    /// its thread is no longer running and no other live thread uses it.
+    ///
+    /// - When the worker's own thread is still running, keeps the worktree, records a board
+    ///   note once, and queues `entry` in [`WatchState::pending_empty_worktrees`] so a later
+    ///   reconcile removes it once that thread finishes.
+    /// - When another live thread uses the worktree, the worktree is dirty, the branch has
+    ///   unpushed commits ahead of `origin`, or removal fails, keeps both intact, records a
+    ///   Trail Rule event and a board note stating why, and never fails reconcile.
+    async fn cleanup_or_defer_empty_worker_worktree(
+        &mut self,
+        mut entry: PendingEmptyWorktreeCleanup,
+        note_agent: Option<&AgentId>,
+        now: Timestamp,
+    ) {
+        // Resolve the worktree path upfront so live-thread comparison checks the real path
+        // even for T3-created worktrees whose path was not known at spawn time.
+        let mut resolved_wt_path = if let Some(wt_id) = entry.worktree_id.as_deref()
+            && let Ok(Some(rec)) = self.worktrees.store().get(wt_id)
+        {
+            Some(rec.path)
+        } else {
+            entry
+                .worktree_path
+                .clone()
+                .filter(|p| !crate::worktree::same_path_paths(p, &entry.project))
+        };
+
+        // Check if another active worker, judge, or managed run in this daemon already owns
+        // this worktree or branch.
+        let active_in_daemon = self.is_worktree_or_branch_active_in_daemon(
+            &entry.board,
+            &entry.branch,
+            entry.worktree_id.as_deref(),
+            resolved_wt_path.as_deref(),
+        );
+        if active_in_daemon {
+            let reason = format!(
+                "kept worker worktree and branch {}: another active daemon run uses it",
+                entry.branch
+            );
+            if let Some(wt_id) = entry.worktree_id.as_deref() {
+                let _ = self.worktrees.mark_kept(wt_id, &reason, now);
+            } else {
+                let _ = state::append_worktree_event(
+                    &self.ctx.home,
+                    &serde_json::json!({
+                        "at": now,
+                        "action": "empty_worker_cleanup_kept_live_thread",
+                        "repo_root": entry.project,
+                        "path": resolved_wt_path,
+                        "branch": entry.branch,
+                        "reason": reason,
+                    }),
+                );
+            }
+            if !entry.kept_noted {
+                self.record_empty_worktree_note(&entry.task, note_agent, reason)
+                    .await;
+            }
+            return;
+        }
+
+        // Check the worker's own T3 thread first (which also discovers its `worktreePath`).
+        let mut own_thread_running = false;
+        let is_t3_worker = entry.runner.as_deref().unwrap_or("t3") == "t3";
+        if is_t3_worker && let Some(tid) = entry.thread.as_deref() {
+            match tokio::time::timeout(self.timing.thread_check, self.t3.thread_info(tid)).await {
+                Ok(Ok(Some(info))) => {
+                    if resolved_wt_path.is_none()
+                        && let Some(wt) = info.worktree
+                        && !crate::worktree::same_path_paths(&wt, &entry.project)
+                    {
+                        resolved_wt_path = Some(wt);
+                    }
+                    if info.busy {
+                        own_thread_running = true;
+                    }
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(err)) => {
+                    let reason = format!(
+                        "kept worker worktree and branch {}: could not check worker T3 thread {tid}: {err:#}",
+                        entry.branch
+                    );
+                    self.record_kept_empty_worktree_event(
+                        &entry,
+                        resolved_wt_path.as_deref(),
+                        "empty_worker_cleanup_failed",
+                        &reason,
+                        now,
+                    );
+                    if !entry.kept_noted {
+                        self.record_empty_worktree_note(&entry.task, note_agent, reason)
+                            .await;
+                    }
+                    return;
+                }
+                Err(_) => {
+                    let reason = format!(
+                        "kept worker worktree and branch {}: timed out checking worker T3 thread {tid}",
+                        entry.branch
+                    );
+                    self.record_kept_empty_worktree_event(
+                        &entry,
+                        resolved_wt_path.as_deref(),
+                        "empty_worker_cleanup_failed",
+                        &reason,
+                        now,
+                    );
+                    if !entry.kept_noted {
+                        self.record_empty_worktree_note(&entry.task, note_agent, reason)
+                            .await;
+                    }
+                    return;
+                }
+            }
+        }
+
+        if resolved_wt_path.is_none() {
+            match crate::worktree::find_worktree_for_branch(&entry.project, &entry.branch).await {
+                Ok(found) => resolved_wt_path = found,
+                Err(err) => {
+                    let reason = format!(
+                        "could not remove empty worker worktree for branch {}: listing git worktrees failed ({err:#}); kept intact",
+                        entry.branch
+                    );
+                    self.record_kept_empty_worktree_event(
+                        &entry,
+                        None,
+                        "empty_worker_cleanup_failed",
+                        &reason,
+                        now,
+                    );
+                    if !entry.kept_noted {
+                        self.record_empty_worktree_note(&entry.task, note_agent, reason)
+                            .await;
+                    }
+                    return;
+                }
+            }
+        }
+        entry.worktree_path = resolved_wt_path.clone();
+
+        // Check all live T3 threads in `entry.project`.
+        let mut live_other_thread: Option<String> = None;
+        match tokio::time::timeout(
+            self.timing.thread_check,
+            self.t3.running_threads(&entry.project),
+        )
+        .await
+        {
+            Ok(Ok(running_ids)) => {
+                for running_id in running_ids {
+                    if is_t3_worker && entry.thread.as_deref() == Some(running_id.as_str()) {
+                        own_thread_running = true;
+                        continue;
+                    }
+                    if let Some(wt_path) = resolved_wt_path.as_deref() {
+                        match tokio::time::timeout(
+                            self.timing.thread_check,
+                            self.t3.thread_info(&running_id),
+                        )
+                        .await
+                        {
+                            Ok(Ok(Some(info))) => {
+                                if info
+                                    .worktree
+                                    .as_deref()
+                                    .is_some_and(|p| crate::worktree::same_path_paths(p, wt_path))
+                                {
+                                    live_other_thread = Some(running_id);
+                                    break;
+                                }
+                            }
+                            Ok(Ok(None)) => {}
+                            Ok(Err(err)) => {
+                                let reason = format!(
+                                    "kept worker worktree and branch {}: could not inspect live T3 thread {running_id}: {err:#}",
+                                    entry.branch
+                                );
+                                self.record_kept_empty_worktree_event(
+                                    &entry,
+                                    Some(wt_path),
+                                    "empty_worker_cleanup_failed",
+                                    &reason,
+                                    now,
+                                );
+                                if !entry.kept_noted {
+                                    self.record_empty_worktree_note(
+                                        &entry.task,
+                                        note_agent,
+                                        reason,
+                                    )
+                                    .await;
+                                }
+                                return;
+                            }
+                            Err(_) => {
+                                let reason = format!(
+                                    "kept worker worktree and branch {}: timed out inspecting live T3 thread {running_id}",
+                                    entry.branch
+                                );
+                                self.record_kept_empty_worktree_event(
+                                    &entry,
+                                    Some(wt_path),
+                                    "empty_worker_cleanup_failed",
+                                    &reason,
+                                    now,
+                                );
+                                if !entry.kept_noted {
+                                    self.record_empty_worktree_note(
+                                        &entry.task,
+                                        note_agent,
+                                        reason,
+                                    )
+                                    .await;
+                                }
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Err(err)) => {
+                let reason = format!(
+                    "kept worker worktree and branch {}: could not list live T3 threads: {err:#}",
+                    entry.branch
+                );
+                self.record_kept_empty_worktree_event(
+                    &entry,
+                    resolved_wt_path.as_deref(),
+                    "empty_worker_cleanup_failed",
+                    &reason,
+                    now,
+                );
+                if !entry.kept_noted {
+                    self.record_empty_worktree_note(&entry.task, note_agent, reason)
+                        .await;
+                }
+                return;
+            }
+            Err(_) => {
+                let reason = format!(
+                    "kept worker worktree and branch {}: timed out listing live T3 threads",
+                    entry.branch
+                );
+                self.record_kept_empty_worktree_event(
+                    &entry,
+                    resolved_wt_path.as_deref(),
+                    "empty_worker_cleanup_failed",
+                    &reason,
+                    now,
+                );
+                if !entry.kept_noted {
+                    self.record_empty_worktree_note(&entry.task, note_agent, reason)
+                        .await;
+                }
+                return;
+            }
+        }
+
+        if let Some(other_id) = live_other_thread {
+            let reason = format!(
+                "kept worker worktree and branch {}: live T3 thread {other_id} still uses it",
+                entry.branch
+            );
+            self.record_kept_empty_worktree_event(
+                &entry,
+                resolved_wt_path.as_deref(),
+                "empty_worker_cleanup_kept_live_thread",
+                &reason,
+                now,
+            );
+            self.record_empty_worktree_note(&entry.task, note_agent, reason)
+                .await;
+            return;
+        }
+
+        if own_thread_running {
+            let thread_label = entry.thread.as_deref().unwrap_or("unknown");
+            let reason = format!(
+                "kept worker worktree and branch {}: live T3 thread {thread_label} is still running (will clean up once it stops)",
+                entry.branch
+            );
+            if !entry.kept_noted {
+                let _ = state::append_worktree_event(
+                    &self.ctx.home,
+                    &serde_json::json!({
+                        "at": now,
+                        "action": "empty_worker_cleanup_deferred_live_thread",
+                        "id": entry.worktree_id,
+                        "repo_root": entry.project,
+                        "path": resolved_wt_path,
+                        "branch": entry.branch,
+                        "thread": entry.thread,
+                        "reason": reason,
+                    }),
+                );
+                self.record_empty_worktree_note(&entry.task, note_agent, reason)
+                    .await;
+                entry.kept_noted = true;
+            }
+            let duplicate = self.state.pending_empty_worktrees.iter().any(|p| {
+                p.task == entry.task
+                    && p.branch == entry.branch
+                    && p.worktree_path == entry.worktree_path
+            });
+            if !duplicate {
+                self.state.pending_empty_worktrees.push(entry);
+            }
+            return;
+        }
+
+        // Preserve any compiled `target/` into the per-task CoW build cache before removing a
+        // daemon-managed worktree.
+        if let Some(wt_id) = entry.worktree_id.as_deref() {
+            self.stash_build_cache_before_cleanup(
+                wt_id,
+                std::slice::from_ref(&entry.task),
+                "worker",
+                wt_id,
+                now,
+            )
+            .await;
+        }
+
+        let req = crate::worktree::EmptyWorkerCleanup {
+            repo_root: &entry.project,
+            branch: &entry.branch,
+            base: entry.base.as_deref(),
+            worktree_id: entry.worktree_id.as_deref(),
+            worktree_path: resolved_wt_path.as_deref(),
+        };
+        match self
+            .worktrees
+            .cleanup_empty_worker_worktree(&req, now)
+            .await
+        {
+            Ok(crate::worktree::EmptyWorkerCleanupOutcome::Removed {
+                branch,
+                worktree_removed,
+                branch_deleted,
+                ..
+            }) => {
+                let note = match (worktree_removed, branch_deleted) {
+                    (true, true) => format!(
+                        "removed empty worker worktree and deleted local branch {branch} (worker stopped without commits)"
+                    ),
+                    (false, true) => format!(
+                        "deleted unused local branch {branch} (worker stopped without commits; worktree already absent)"
+                    ),
+                    (true, false) => format!(
+                        "removed empty worker worktree for branch {branch} (worker stopped without commits; local branch already absent)"
+                    ),
+                    (false, false) => return,
+                };
+                self.record_empty_worktree_note(&entry.task, note_agent, note)
+                    .await;
+            }
+            Ok(crate::worktree::EmptyWorkerCleanupOutcome::AlreadyAbsent { .. }) => {}
+            Ok(crate::worktree::EmptyWorkerCleanupOutcome::KeptDirty {
+                branch,
+                dirty_count,
+                ..
+            }) => {
+                let note = format!(
+                    "kept worker worktree and branch {branch}: worktree has {dirty_count} uncommitted or untracked change(s)"
+                );
+                self.record_empty_worktree_note(&entry.task, note_agent, note)
+                    .await;
+            }
+            Ok(crate::worktree::EmptyWorkerCleanupOutcome::KeptUnpushed {
+                branch,
+                head_sha,
+                unpushed_commits,
+                ..
+            }) => {
+                let short_sha: String = head_sha.chars().take(12).collect();
+                let note = format!(
+                    "kept worker worktree and branch {branch}: branch has {unpushed_commits} unpushed commit(s) ahead of origin (HEAD {short_sha})"
+                );
+                self.record_empty_worktree_note(&entry.task, note_agent, note)
+                    .await;
+            }
+            Ok(crate::worktree::EmptyWorkerCleanupOutcome::Failed { branch, error, .. }) => {
+                tracing::warn!(
+                    "removing empty worker worktree for {} ({branch}): {error}",
+                    entry.task
+                );
+                let note = format!(
+                    "could not remove empty worker worktree for branch {branch}: {error}; kept intact"
+                );
+                self.record_empty_worktree_note(&entry.task, note_agent, note)
+                    .await;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "removing empty worker worktree for {} ({}): {err:#}",
+                    entry.task,
+                    entry.branch
+                );
+                let note = format!(
+                    "could not remove empty worker worktree for branch {}: {err:#}; kept intact",
+                    entry.branch
+                );
+                self.record_empty_worktree_note(&entry.task, note_agent, note)
+                    .await;
+            }
+        }
+    }
+
+    fn is_worktree_or_branch_active_in_daemon(
+        &self,
+        board: &BoardSlug,
+        branch: &str,
+        worktree_id: Option<&str>,
+        worktree_path: Option<&Path>,
+    ) -> bool {
+        let same_wt =
+            |other_id: Option<&str>, other_path: Option<&Path>, other_branch: Option<&str>| {
+                worktree_id.is_some_and(|id| other_id == Some(id))
+                    || (worktree_path.is_some()
+                        && other_path.is_some_and(|p| {
+                            crate::worktree::same_path_paths(worktree_path.unwrap(), p)
+                        }))
+                    || other_branch == Some(branch)
+            };
+        if self.state.workers.iter().any(|(task, w)| {
+            task.board() == *board
+                && same_wt(
+                    w.worktree_id.as_deref(),
+                    w.worktree_path.as_deref(),
+                    w.branch.as_deref(),
+                )
+        }) {
+            return true;
+        }
+        if self.state.judges.iter().any(|j| {
+            j.board == *board && same_wt(j.worktree_id.as_deref(), j.worktree_path.as_deref(), None)
+        }) {
+            return true;
+        }
+        self.state.managed_runs.values().any(|r| {
+            r.board == *board
+                && same_wt(
+                    r.worktree_id.as_deref(),
+                    r.worktree_path.as_deref(),
+                    r.branch.as_deref(),
+                )
+        })
+    }
+
+    fn record_kept_empty_worktree_event(
+        &self,
+        entry: &PendingEmptyWorktreeCleanup,
+        worktree_path: Option<&Path>,
+        action: &str,
+        reason: &str,
+        now: Timestamp,
+    ) {
+        if let Some(wt_id) = entry.worktree_id.as_deref() {
+            let _ = self.worktrees.mark_kept(wt_id, reason, now);
+        } else {
+            let _ = state::append_worktree_event(
+                &self.ctx.home,
+                &serde_json::json!({
+                    "at": now,
+                    "action": action,
+                    "repo_root": entry.project,
+                    "path": worktree_path,
+                    "branch": entry.branch,
+                    "thread": entry.thread,
+                    "reason": reason,
+                }),
+            );
+        }
+    }
+
+    async fn record_empty_worktree_note(
+        &mut self,
+        task_id: &TaskId,
+        note_agent: Option<&AgentId>,
+        text: String,
+    ) {
+        let agent = match note_agent {
+            Some(a) => a.clone(),
+            None => match self.ensure_dispatch_registered().await {
+                Ok(a) => a,
+                Err(err) => {
+                    tracing::warn!(
+                        "registering dispatcher agent to record empty worktree note on {task_id}: {err:#}"
+                    );
+                    return;
+                }
+            },
+        };
+        let agent_client = self.client().with_agent(Some(agent.clone()));
+        if let Err(err) = add_note(&agent_client, task_id, &agent, NoteKind::Note, text).await {
+            tracing::warn!("recording empty worktree cleanup note on {task_id}: {err:#}");
+        }
+    }
+
+    /// Re-checks deferred empty worker worktrees whose own thread was still running when the
+    /// worker stopped, removing each once its thread stops (or recording why it was kept).
+    async fn drain_pending_empty_worktrees(&mut self, now: Timestamp) {
+        if self.state.pending_empty_worktrees.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.state.pending_empty_worktrees);
+        for entry in pending {
+            if now - entry.queued_at >= WAKE_TTL {
+                let reason = format!(
+                    "stopped waiting to remove empty worker worktree for branch {}: exceeded retry window ({}s); kept intact",
+                    entry.branch,
+                    WAKE_TTL.num_seconds()
+                );
+                self.record_kept_empty_worktree_event(
+                    &entry,
+                    entry.worktree_path.as_deref(),
+                    "empty_worker_cleanup_expired",
+                    &reason,
+                    now,
+                );
+                continue;
+            }
+            if !self.boards.is_empty() && !self.boards.contains_key(&entry.board) {
+                continue;
+            }
+            self.cleanup_or_defer_empty_worker_worktree(entry, None, now)
+                .await;
+        }
+    }
+
     /// Reconciles all tracked daemon-managed worktrees not owned by any live worker, judge,
     /// or pull-claimed managed run (including worktrees orphaned by a hard crash or transient
     /// cleanup error).
-    async fn cleanup_ended_worktrees(&self, now: Timestamp) {
+    async fn cleanup_ended_worktrees(&mut self, now: Timestamp) {
+        self.drain_pending_empty_worktrees(now).await;
         let active: BTreeSet<String> = self
             .state
             .workers
@@ -8937,6 +9643,12 @@ impl<T: T3 + 'static> Daemon<T> {
                     .managed_runs
                     .values()
                     .filter_map(|r| r.worktree_id.clone()),
+            )
+            .chain(
+                self.state
+                    .pending_empty_worktrees
+                    .iter()
+                    .filter_map(|p| p.worktree_id.clone()),
             )
             .collect();
         if let Ok(records) = self.worktrees.records() {
@@ -9545,6 +10257,7 @@ impl<T: T3 + 'static> Daemon<T> {
             return Ok(());
         }
         let _ = self.pay_owed(slug, &agent, now).await;
+        self.drain_pending_empty_worktrees(now).await;
         let followed = self.follow_workers(board, &agent, now).await;
         // A task in `doing` that no worker of this daemon follows also takes a slot: one
         // the user's own thread started, a worker another device started
@@ -9609,7 +10322,7 @@ impl<T: T3 + 'static> Daemon<T> {
                     }
                 }
                 Followed::Left => left.push(task),
-                Followed::Freed => {}
+                Followed::Unclaimed | Followed::Freed => {}
             }
         }
         // A worker that gave its task back while other tasks were in `doing` or `review`
@@ -10115,7 +10828,31 @@ impl<T: T3 + 'static> Daemon<T> {
                     );
                 }
                 self.sync_resource_ledger(now);
-                if let Some(wt_id) = worker.worktree_id.as_deref() {
+                if matches!(outcome, Followed::Left | Followed::Unclaimed)
+                    && let Some(branch) = worker.branch.clone()
+                    && let Ok((repo_key, project)) = self.host_project(board)
+                {
+                    let base = self
+                        .ctx
+                        .config
+                        .base_branch(&board.slug, repo_key.as_deref())
+                        .map(ToOwned::to_owned);
+                    let entry = PendingEmptyWorktreeCleanup {
+                        board: board.slug.clone(),
+                        task: task.clone(),
+                        project,
+                        branch,
+                        base,
+                        worktree_id: worker.worktree_id.clone(),
+                        worktree_path: worker.worktree_path.clone(),
+                        thread: worker.thread.clone(),
+                        runner: worker.runner.clone(),
+                        kept_noted: false,
+                        queued_at: now,
+                    };
+                    self.cleanup_or_defer_empty_worker_worktree(entry, Some(agent), now)
+                        .await;
+                } else if let Some(wt_id) = worker.worktree_id.as_deref() {
                     let source_run_id = worker.run_id.as_deref().unwrap_or(wt_id);
                     self.stash_build_cache_before_cleanup(
                         wt_id,
@@ -10165,7 +10902,7 @@ impl<T: T3 + 'static> Daemon<T> {
                     self.state
                         .worker_retry
                         .insert(task.clone(), now + WORKER_RETRY);
-                    return Ok(Followed::Freed);
+                    return Ok(Followed::Unclaimed);
                 }
             },
         };
@@ -10205,7 +10942,7 @@ impl<T: T3 + 'static> Daemon<T> {
             });
         }
         if !open {
-            // Closed, or taken by another agent, before the worker claimed it.
+            // Closed, parked, or taken by another agent before a poll observed it in `doing`.
             return Ok(Followed::Freed);
         }
         let ended = match self.client().agent_info(&worker_agent).await {
@@ -10224,7 +10961,7 @@ impl<T: T3 + 'static> Daemon<T> {
         self.state
             .worker_retry
             .insert(task.clone(), now + WORKER_RETRY);
-        Ok(Followed::Freed)
+        Ok(Followed::Unclaimed)
     }
 
     /// The thread of a worker start that did not record it (the daemon was killed, or `t3`
