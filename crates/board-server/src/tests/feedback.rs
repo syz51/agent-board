@@ -415,7 +415,9 @@ async fn an_error_signal_notes_the_routed_task_as_the_server() {
     let text = note["text"].as_str().unwrap();
     for part in [
         format!("feedback item {item} has 4 reports (4 of them API errors) from 3 agents."),
-        "Latest error, from the server's signal: \"not_found from GET /v1/tasks/{id}\".".to_owned(),
+        "Latest error, from the server's signal: \"not_found from GET /v1/tasks/{id} \
+         (tasks: factory-14, factory-13, factory-12, factory-11)\"."
+            .to_owned(),
         format!("Reporters, newest first: {stranger}, {B}, {A}"),
     ] {
         assert!(text.contains(&part), "{part} in {text}");
@@ -779,9 +781,17 @@ async fn resolve_is_for_the_owner_or_the_user() {
     let done_event = history.iter().find(|e| e["type"] == "task_done").unwrap();
     assert_eq!(done_event["payload"]["resolution"]["kind"], "declined");
 
-    // A resolved item must be reopened before it is resolved again; reopening clears it.
-    let (code, err, _) = t.fail("POST", &path, Some(A), Some(declined.clone())).await;
-    assert_eq!((code, err.as_str()), (400, "invalid_transition"));
+    // Another non-coordinator caller cannot re-resolve a done item, and the refusal names
+    // the existing resolution. Reopening clears the resolution.
+    let (code, err, v) = t.fail("POST", &path, Some(B), Some(declined.clone())).await;
+    assert_eq!((code, err.as_str()), (403, "forbidden"), "{v}");
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap()
+            .contains("declined: \"works as designed\""),
+        "{v}"
+    );
     assert!(
         t.patch(A, &item, json!({ "status": "open" }))
             .await
@@ -794,7 +804,7 @@ async fn resolve_is_for_the_owner_or_the_user() {
             .is_none()
     );
 
-    // The user resolves without owning it.
+    // The user resolves without owning it; a forwarded item still requires reopening.
     let (s, v) = t
         .as_user(
             "POST",
@@ -804,6 +814,16 @@ async fn resolve_is_for_the_owner_or_the_user() {
         .await;
     assert_eq!(s.as_u16(), 200, "{v}");
     assert_eq!(v["feedback"]["resolution"]["by"], "user");
+    let (s, v) = t.as_user("POST", &path, Some(declined.clone())).await;
+    assert_eq!(s.as_u16(), 400, "{v}");
+    assert_eq!(v["code"], "invalid_transition", "{v}");
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap()
+            .contains("forwarded: \"filed upstream as issue 12\""),
+        "{v}"
+    );
 
     // Other tasks are not feedback items.
     t.board("factory", &[]).await;
@@ -1030,7 +1050,7 @@ async fn reports_are_validated() {
         json!({ "about": "board", "text": "  " }),
         json!({ "about": "board", "text": "x", "source": "signal" }),
         json!({ "about": "board", "text": "x", "signature": "s".repeat(121) }),
-        json!({ "about": "board", "text": "x".repeat(4001) }),
+        json!({ "about": "board", "text": "x".repeat(6001) }),
         json!({ "about": "board", "text": "x", "activity": "napping" }),
     ] {
         let (code, _, v) = t
@@ -1053,12 +1073,12 @@ async fn reports_are_validated() {
             "POST",
             "/v1/feedback",
             Some(A),
-            Some(json!({ "about": "board", "text": "x".repeat(4001) })),
+            Some(json!({ "about": "board", "text": "x".repeat(6001) })),
         )
         .await;
     assert_eq!(
         v["next"],
-        "shorten text to at most 4000 characters, or keep to what happened and what it cost, \
+        "shorten text to at most 6000 characters, or keep to what happened and what it cost, \
          and add the rest as notes on the item"
     );
     let long = format!("{}\nrest", "word ".repeat(30));
@@ -1260,6 +1280,11 @@ async fn errors_lists_recorded_errors_per_signature_since_a_time() {
         (&json!(3), &json!(2))
     );
     assert_eq!(rows[0]["item"], item.as_str());
+    assert_eq!(
+        rows[0]["tasks"],
+        json!(["factory-102", "factory-101", "factory-100"]),
+        "distinct failing task ids, newest hit first"
+    );
     let signature = rows[0]["signature"].as_str().unwrap();
     assert_eq!(
         t.get_task(&item).await["feedback"]["signature"],
@@ -1272,6 +1297,11 @@ async fn errors_lists_recorded_errors_per_signature_since_a_time() {
     assert_eq!(under["template"], "text is N characters; the limit is N");
     assert_eq!((&under["count"], &under["agents"]), (&json!(2), &json!(1)));
     assert_eq!(under["item"], Value::Null, "no signal under the threshold");
+    assert_eq!(
+        under["tasks"],
+        json!([task]),
+        "repeated hits on one task are deduplicated"
+    );
     assert!(under["first_at"].as_str().unwrap() < under["last_at"].as_str().unwrap());
 
     // Filters: code, route, text; `since` drops earlier errors.
@@ -1334,6 +1364,121 @@ async fn errors_lists_recorded_errors_per_signature_since_a_time() {
         assert_eq!(s.as_u16(), 400, "{query}: {v}");
         assert!(v["next"].is_string(), "{v}");
     }
+}
+
+#[tokio::test]
+async fn api_errors_record_target_task_id_without_changing_signature_hash() {
+    let t = setup().await;
+    // Exact signature hash for `GET /v1/tasks/{id}` + `"task ID does not exist"` without
+    // any task id in the hash input — must remain identical across different task ids.
+    let expected_sig = {
+        use sha2::{Digest, Sha256};
+        let hash = crate::auth::hex(&Sha256::digest("GET /v1/tasks/{id} task ID does not exist"));
+        format!("signal:not_found:{}", &hash[..12])
+    };
+
+    // Route with a task `{id}`: hit factory-1, factory-2, factory-1 again (deduplicated,
+    // bumping factory-1 ahead of factory-2), then factory-4 from agent B to file a signal.
+    t.fail("GET", "/v1/tasks/factory-1", Some(A), None).await;
+    t.advance(TimeDelta::seconds(1));
+    t.fail("GET", "/v1/tasks/factory-2", Some(A), None).await;
+    t.advance(TimeDelta::seconds(1));
+    t.fail("GET", "/v1/tasks/factory-1", Some(A), None).await;
+    t.advance(TimeDelta::seconds(1));
+    t.fail("GET", "/v1/tasks/factory-4", Some(B), None).await;
+
+    // A malformed/guessed id on `/v1/tasks/{id}` is recorded too, under its own template.
+    t.fail("GET", "/v1/tasks/bogus_id", Some(A), None).await;
+
+    // `/v1/feedback/{id}/resolve` also targets a task id.
+    t.fail(
+        "POST",
+        "/v1/feedback/board-feedback-999/resolve",
+        Some(A),
+        Some(json!({ "kind": "declined", "reason": "nope" })),
+    )
+    .await;
+
+    // Routes without a task `{id}` (no param, `{slug}`, or non-task `{id}` like ask/lease)
+    // leave `api_errors.task` NULL and report `tasks: []`.
+    t.fail(
+        "POST",
+        "/v1/tasks",
+        Some(A),
+        Some(json!({ "board": "missing", "agent": A, "title": "Oops" })),
+    )
+    .await;
+    t.fail("GET", "/v1/boards/no-such-board", Some(A), None)
+        .await;
+    t.fail("GET", "/v1/asks/999", Some(A), None).await;
+    t.fail("DELETE", "/v1/leases/999", Some(A), None).await;
+
+    // All four `task ID does not exist` hits cluster into one signature matching the
+    // pre-existing hash formula (task id is excluded from the signature hash).
+    let log = t.ok("GET", "/v1/errors", None, None).await;
+    let rows = log["signatures"].as_array().unwrap();
+    let find_route = |route: &str, code: &str, needle: &str| {
+        rows.iter()
+            .find(|r| {
+                r["route"] == route
+                    && r["code"] == code
+                    && r["template"].as_str().unwrap().contains(needle)
+            })
+            .unwrap_or_else(|| panic!("missing {code} {route} ({needle}) in {log}"))
+    };
+
+    let nf = find_route("GET /v1/tasks/{id}", "not_found", "does not exist");
+    assert_eq!(nf["signature"], expected_sig);
+    assert_eq!(nf["count"], 4);
+    assert_eq!(nf["agents"], 2);
+    assert_eq!(nf["tasks"], json!(["factory-4", "factory-1", "factory-2"]));
+
+    let malformed = find_route("GET /v1/tasks/{id}", "not_found", "task id");
+    assert_eq!(malformed["tasks"], json!(["bogus_id"]));
+
+    let resolve = find_route(
+        "POST /v1/feedback/{id}/resolve",
+        "not_found",
+        "does not exist",
+    );
+    assert_eq!(resolve["tasks"], json!(["board-feedback-999"]));
+
+    for (route, code) in [
+        ("POST /v1/tasks", "not_found"),
+        ("GET /v1/boards/{slug}", "not_found"),
+        ("GET /v1/asks/{id}", "not_found"),
+        ("DELETE /v1/leases/{id}", "not_found"),
+    ] {
+        let row = find_route(route, code, "");
+        assert_eq!(row["tasks"], json!([]), "{route} must not record a task id");
+        assert_eq!(
+            t.count(&format!(
+                "SELECT COUNT(*) FROM api_errors WHERE route = '{route}' AND task IS NOT NULL"
+            )),
+            0,
+            "{route} stored a non-null task"
+        );
+    }
+
+    // The filed `not_found` signal feedback item lists the distinct failing task ids.
+    let item_id = nf["item"].as_str().unwrap().to_owned();
+    let item = t.get_task(&item_id).await;
+    let body = item["body"].as_str().unwrap();
+    assert!(
+        body.contains("Tasks: factory-4, factory-1, factory-2"),
+        "signal item body missing failing tasks: {body}"
+    );
+
+    // Later hits on a live signal item include the failing task ids in the repeat note.
+    t.advance(TimeDelta::hours(2));
+    t.fail("GET", "/v1/tasks/factory-5", Some(C), None).await;
+    let noted = notes(&t, &item_id).await;
+    assert!(
+        noted
+            .iter()
+            .any(|n| n.contains("(tasks: factory-5, factory-4, factory-1, factory-2)")),
+        "repeat signal note missing failing tasks: {noted:?}"
+    );
 }
 
 #[tokio::test]
@@ -1550,6 +1695,11 @@ async fn a_client_refusal_is_recorded_under_the_signature_of_the_servers_own() {
         (&json!(2), &json!(2), &json!(NOTE_ROUTE))
     );
     assert_eq!(rows[0]["template"], "text is N characters; the limit is N");
+    assert_eq!(
+        rows[0]["tasks"],
+        json!([task]),
+        "server error task id is listed while client refusal leaves task null"
+    );
 }
 
 #[tokio::test]
@@ -2952,4 +3102,409 @@ async fn expedited_feedback_propagates_one_hop_on_routed_resolve() {
     .await;
     assert_eq!(code, 200);
     assert_eq!(t.get_task(&paused_target).await["expedited"], true);
+}
+
+#[tokio::test]
+async fn rerouting_a_done_item_from_a_dropped_task_succeeds_in_one_call_without_reopening() {
+    let t = setup().await;
+    t.board("guwen", &[]).await;
+    let dispatch = "dispatch:mac";
+    let judge = "t3:verdict-judge";
+    t.register(dispatch, None, None).await;
+    t.register(judge, None, None).await;
+    t.ok(
+        "PATCH",
+        "/v1/boards/guwen",
+        None,
+        Some(json!({ "autopilot": true, "dispatch": "daemon" })),
+    )
+    .await;
+    t.ok(
+        "POST",
+        "/v1/boards/guwen/coordinator",
+        Some(dispatch),
+        Some(json!({ "device": "mac", "agent": dispatch })),
+    )
+    .await;
+
+    let merge_target = t.task(A, "guwen", "Existing target proposal").await;
+    let dropped_proposal = t.task(A, "guwen", "Duplicate proposal to merge").await;
+    let (s, v) = t
+        .call(
+            "POST",
+            "/v1/boards/guwen/judges",
+            Some(dispatch),
+            Some(json!({ "agent": judge, "kind": "verdict", "tasks": [dropped_proposal] })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+
+    let report_body = json!({ "about": "board", "text": "Feedback routed to merged proposal" });
+    let fb_id = report(&t, A, report_body.clone()).await["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (s, initial) = resolve(
+        &t,
+        Some(B),
+        &fb_id,
+        json!({ "kind": "routed", "task": dropped_proposal }),
+    )
+    .await;
+    assert_eq!(s, 200, "{initial}");
+    let original_done_at = initial["done_at"].clone();
+
+    // Verdict judge on `guwen` merges `dropped_proposal` into `merge_target` (drops it).
+    let (s, v) = t
+        .patch(
+            judge,
+            &dropped_proposal,
+            json!({ "status": "dropped", "reason": format!("merged into {merge_target}") }),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+
+    // While pointing at dropped work, the item is not live and target has no reports.
+    let live_before = t
+        .ok(
+            "GET",
+            "/v1/tasks?board=board-feedback&live=true",
+            None,
+            None,
+        )
+        .await;
+    assert!(
+        !live_before
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == fb_id),
+        "{live_before}"
+    );
+    assert_eq!(
+        t.get_task(&merge_target).await["report_count"]
+            .as_u64()
+            .unwrap_or(0),
+        0
+    );
+
+    // Verdict judge re-routes the done feedback item onto `merge_target` in one call.
+    let (s, rerouted) = resolve(
+        &t,
+        Some(judge),
+        &fb_id,
+        json!({ "kind": "routed", "task": merge_target }),
+    )
+    .await;
+    assert_eq!(s, 200, "{rerouted}");
+    assert_eq!(rerouted["status"], "done");
+    assert_eq!(rerouted["done_at"], original_done_at);
+    assert_eq!(rerouted["owner"], judge);
+    assert_eq!(rerouted["feedback"]["resolution"]["kind"], "routed");
+    assert_eq!(rerouted["feedback"]["resolution"]["task"], merge_target);
+    assert_eq!(rerouted["feedback"]["resolution"]["by"], judge);
+
+    // History records the re-route and proves the item never passed through `open`.
+    let detail = t.ok("GET", &format!("/v1/tasks/{fb_id}"), None, None).await;
+    let history = detail["history"].as_array().unwrap();
+    assert!(
+        !history.iter().any(|e| e["payload"]["to"] == "open"),
+        "item must never pass through open on re-resolve: {history:?}"
+    );
+    assert_eq!(
+        history.iter().filter(|e| e["type"] == "task_done").count(),
+        1,
+        "re-resolve must not emit a second task_done: {history:?}"
+    );
+    assert_eq!(
+        history
+            .iter()
+            .filter(|e| e["type"] == "task_claimed")
+            .count(),
+        1,
+        "re-resolve must not re-claim the item: {history:?}"
+    );
+    let reroute_ev = history
+        .iter()
+        .find(|e| e["type"] == "task_updated" && e["payload"]["re_resolved"] == true)
+        .expect("re-route event in history");
+    assert_eq!(reroute_ev["actor"], judge);
+    assert_eq!(
+        reroute_ev["payload"]["previous_resolution"]["kind"],
+        "routed"
+    );
+    assert_eq!(
+        reroute_ev["payload"]["previous_resolution"]["task"],
+        dropped_proposal
+    );
+    assert_eq!(reroute_ev["payload"]["previous_resolution"]["by"], B);
+    assert_eq!(reroute_ev["payload"]["resolution"]["kind"], "routed");
+    assert_eq!(reroute_ev["payload"]["resolution"]["task"], merge_target);
+
+    // Both the original and re-routed resolution artifacts remain in evidence.
+    let evidence = detail["evidence"].as_array().unwrap();
+    assert_eq!(evidence.len(), 2, "{evidence:?}");
+    assert_eq!(
+        evidence[0]["value"],
+        format!("feedback routed to {dropped_proposal}")
+    );
+    assert_eq!(
+        evidence[1]["value"],
+        format!("feedback routed to {merge_target} (was routed to {dropped_proposal} by {B})")
+    );
+
+    // The item is live again and repeat reports now count on `merge_target`.
+    let live_after = t
+        .ok(
+            "GET",
+            "/v1/tasks?board=board-feedback&live=true",
+            None,
+            None,
+        )
+        .await;
+    assert!(
+        live_after
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == fb_id),
+        "{live_after}"
+    );
+    assert_eq!(t.get_task(&merge_target).await["report_count"], 1);
+    let repeat = report(&t, C, report_body).await;
+    assert_eq!(repeat["duplicate"], true, "{repeat}");
+    assert_eq!(repeat["task"]["id"], fb_id, "{repeat}");
+    assert_eq!(repeat["reports"], 2, "{repeat}");
+    assert_eq!(t.get_task(&merge_target).await["report_count"], 2);
+
+    // An unrelated non-coordinator caller is refused and told the existing resolution.
+    let (code, err, v) = t
+        .fail(
+            "POST",
+            &format!("/v1/feedback/{fb_id}/resolve"),
+            Some(C),
+            Some(json!({ "kind": "declined", "reason": "nope" })),
+        )
+        .await;
+    assert_eq!((code, err.as_str()), (403, "forbidden"), "{v}");
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("routed to {merge_target} by {judge}")),
+        "{v}"
+    );
+}
+
+#[tokio::test]
+async fn reresolving_a_done_declined_item_succeeds_in_one_call_and_never_opens() {
+    let t = setup().await;
+    t.board("factory", &[]).await;
+    let work = t.task(A, "factory", "Fix the real cause").await;
+
+    // File a feedback item, creating `board-feedback`, then put a triage judge on it.
+    let fb_id = report(
+        &t,
+        A,
+        json!({ "about": "board", "text": "Declined item later re-triaged" }),
+    )
+    .await["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (s, declined) = resolve(
+        &t,
+        Some(B),
+        &fb_id,
+        json!({ "kind": "declined", "reason": "works as designed" }),
+    )
+    .await;
+    assert_eq!(s, 200, "{declined}");
+
+    // The resolver itself can re-resolve its own done, declined item in one call.
+    let (s, updated) = resolve(
+        &t,
+        Some(B),
+        &fb_id,
+        json!({ "kind": "declined", "reason": "clarified decline reason" }),
+    )
+    .await;
+    assert_eq!(s, 200, "{updated}");
+    assert_eq!(updated["status"], "done");
+    assert_eq!(
+        updated["feedback"]["resolution"]["reason"],
+        "clarified decline reason"
+    );
+
+    // A non-resolver, non-coordinator caller is refused and shown the existing resolution.
+    let (code, err, v) = t
+        .fail(
+            "POST",
+            &format!("/v1/feedback/{fb_id}/resolve"),
+            Some(C),
+            Some(json!({ "kind": "routed", "task": work })),
+        )
+        .await;
+    assert_eq!((code, err.as_str()), (403, "forbidden"), "{v}");
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap()
+            .contains("declined: \"clarified decline reason\""),
+        "{v}"
+    );
+
+    // A live triage judge on `board-feedback` re-resolves the declined item to `routed` in
+    // one call without reopening.
+    let dispatch = "dispatch:mac";
+    let triage = "t3:triage-judge";
+    t.register(dispatch, None, None).await;
+    t.register(triage, None, None).await;
+    t.ok(
+        "PATCH",
+        "/v1/boards/board-feedback",
+        None,
+        Some(json!({ "autopilot": true, "dispatch": "daemon" })),
+    )
+    .await;
+    t.ok(
+        "POST",
+        "/v1/boards/board-feedback/coordinator",
+        Some(dispatch),
+        Some(json!({ "device": "mac", "agent": dispatch })),
+    )
+    .await;
+    let (s, v) = t
+        .call(
+            "POST",
+            "/v1/boards/board-feedback/judges",
+            Some(dispatch),
+            Some(json!({ "agent": triage, "kind": "triage", "tasks": [fb_id] })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+
+    let (s, rerouted) = resolve(
+        &t,
+        Some(triage),
+        &fb_id,
+        json!({ "kind": "routed", "task": work }),
+    )
+    .await;
+    assert_eq!(s, 200, "{rerouted}");
+    assert_eq!(rerouted["status"], "done");
+    assert_eq!(rerouted["feedback"]["resolution"]["kind"], "routed");
+    assert_eq!(rerouted["feedback"]["resolution"]["task"], work);
+    assert_eq!(rerouted["feedback"]["resolution"]["by"], triage);
+
+    let detail = t.ok("GET", &format!("/v1/tasks/{fb_id}"), None, None).await;
+    let history = detail["history"].as_array().unwrap();
+    assert!(
+        !history.iter().any(|e| e["payload"]["to"] == "open"),
+        "declined item must never pass through open on re-resolve: {history:?}"
+    );
+    let re_events: Vec<&Value> = history
+        .iter()
+        .filter(|e| e["type"] == "task_updated" && e["payload"]["re_resolved"] == true)
+        .collect();
+    assert_eq!(re_events.len(), 2, "{re_events:?}");
+    assert_eq!(re_events[1]["actor"], triage);
+    assert_eq!(
+        re_events[1]["payload"]["previous_resolution"]["kind"],
+        "declined"
+    );
+    assert_eq!(re_events[1]["payload"]["resolution"]["kind"], "routed");
+    assert_eq!(re_events[1]["payload"]["resolution"]["task"], work);
+
+    // A done `duplicate` item can be re-resolved by the user, and a cycle attempt rolls back.
+    let dup_id = report(
+        &t,
+        C,
+        json!({ "about": "board", "text": "Duplicate item later re-resolved" }),
+    )
+    .await["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (s, v) = resolve(
+        &t,
+        Some(B),
+        &dup_id,
+        json!({ "kind": "duplicate", "task": fb_id }),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    // Attempting to make `fb_id` a duplicate of `dup_id` forms a loop and rolls back cleanly.
+    let (s, v) = user_resolve(&t, &fb_id, json!({ "kind": "duplicate", "task": dup_id })).await;
+    assert_eq!(s, 400, "{v}");
+    assert_eq!(
+        t.get_task(&fb_id).await["feedback"]["resolution"]["kind"],
+        "routed"
+    );
+    // Re-resolving `dup_id` directly as `routed` succeeds in one call.
+    let (s, v) = user_resolve(&t, &dup_id, json!({ "kind": "routed", "task": work })).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["feedback"]["resolution"]["kind"], "routed");
+
+    // `fixed` and `dropped` items still refuse direct re-resolve with invalid_transition.
+    let fixed_id = report(
+        &t,
+        A,
+        json!({ "about": "board", "text": "Fixed item stays closed" }),
+    )
+    .await["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (s, v) = resolve(
+        &t,
+        Some(B),
+        &fixed_id,
+        json!({ "kind": "fixed", "reason": "patched in ops/feedback.rs" }),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    let (code, err, v) = t
+        .fail(
+            "POST",
+            &format!("/v1/feedback/{fixed_id}/resolve"),
+            Some(B),
+            Some(json!({ "kind": "routed", "task": work })),
+        )
+        .await;
+    assert_eq!((code, err.as_str()), (400, "invalid_transition"), "{v}");
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap()
+            .contains("fixed: \"patched in ops/feedback.rs\""),
+        "{v}"
+    );
+
+    let dropped_fb = report(
+        &t,
+        A,
+        json!({ "about": "board", "text": "Dropped feedback item" }),
+    )
+    .await["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        t.patch(B, &dropped_fb, json!({ "status": "dropped" }))
+            .await
+            .0
+            .as_u16(),
+        200
+    );
+    let (code, err, v) = t
+        .fail(
+            "POST",
+            &format!("/v1/feedback/{dropped_fb}/resolve"),
+            Some(B),
+            Some(json!({ "kind": "routed", "task": work })),
+        )
+        .await;
+    assert_eq!((code, err.as_str()), (400, "invalid_transition"), "{v}");
+    assert!(v["message"].as_str().unwrap().contains("is dropped"), "{v}");
 }

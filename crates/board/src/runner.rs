@@ -430,6 +430,117 @@ fn thread_has_scheduled_origin(conn: &Connection, thread_id: &str) -> bool {
     .unwrap_or(false)
 }
 
+/// Result of a strictly read-only lookup of a T3 thread's status in `statev2.sqlite`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum T3DbThreadLookup {
+    /// The thread row exists and is not deleted.
+    Found(crate::t3::ThreadInfo),
+    /// The thread row exists and has `deleted_at IS NOT NULL`.
+    Deleted,
+    /// The database is absent/unreadable, lacks the tables, or does not contain this thread.
+    Unavailable,
+}
+
+/// Strictly read-only lookup of a T3 thread's live projection status (`archived`, `worktree`,
+/// `runs`, `busy`) from T3 Code's `statev2.sqlite`.
+///
+/// Opens strictly read-only with a short busy timeout so hooks can verify a local thread is
+/// not busy in <2ms without spawning the `t3` CLI. Returns [`T3DbThreadLookup::Unavailable`]
+/// if the database is absent, unreadable, lacks the projection tables, or does not contain
+/// `thread_id`.
+pub fn read_t3_thread_status(db_path: &Path, thread_id: &str) -> T3DbThreadLookup {
+    let tid = thread_id.trim();
+    if tid.is_empty() || !db_path.is_file() {
+        return T3DbThreadLookup::Unavailable;
+    }
+    let Ok(conn) = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return T3DbThreadLookup::Unavailable;
+    };
+    let _ = conn.busy_timeout(Duration::from_millis(50));
+    let _ = conn.execute_batch("PRAGMA query_only = ON;");
+
+    struct ThreadRow {
+        archived_at: Option<String>,
+        deleted_at: Option<String>,
+        provider_instance_id: Option<String>,
+        default_provider: Option<String>,
+        worktree_path: Option<String>,
+    }
+
+    let row = conn
+        .prepare(
+            "SELECT archived_at, deleted_at, provider_instance_id, default_provider, \
+                    CASE WHEN json_valid(payload_json) \
+                         THEN json_extract(payload_json, '$.worktreePath') END \
+             FROM orchestration_v2_projection_threads \
+             WHERE thread_id = ?1 LIMIT 1",
+        )
+        .ok()
+        .and_then(|mut stmt| {
+            stmt.query_row([tid], |r| {
+                Ok(ThreadRow {
+                    archived_at: r.get(0)?,
+                    deleted_at: r.get(1)?,
+                    provider_instance_id: r.get(2)?,
+                    default_provider: r.get(3)?,
+                    worktree_path: r.get(4)?,
+                })
+            })
+            .ok()
+        });
+    let Some(ThreadRow {
+        archived_at,
+        deleted_at,
+        provider_instance_id,
+        default_provider,
+        worktree_path,
+    }) = row
+    else {
+        return T3DbThreadLookup::Unavailable;
+    };
+    if deleted_at.is_some() {
+        return T3DbThreadLookup::Deleted;
+    }
+    let Some((total_runs, active_runs)): Option<(i64, i64)> = conn
+        .prepare(
+            "SELECT COUNT(*), \
+                    COALESCE(SUM(CASE WHEN status IN ('queued','preparing','starting','running','waiting') \
+                                      THEN 1 ELSE 0 END), 0) \
+             FROM orchestration_v2_projection_runs \
+             WHERE thread_id = ?1",
+        )
+        .ok()
+        .and_then(|mut stmt| stmt.query_row([tid], |r| Ok((r.get(0)?, r.get(1)?))).ok())
+    else {
+        return T3DbThreadLookup::Unavailable;
+    };
+    let provider = provider_instance_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or(default_provider.as_deref())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let runtime = if provider.contains("codex") {
+        Runtime::Codex
+    } else if provider.contains("antigravity") {
+        Runtime::Antigravity
+    } else if provider.contains("opencode") {
+        Runtime::Opencode
+    } else {
+        Runtime::Claude
+    };
+    T3DbThreadLookup::Found(crate::t3::ThreadInfo {
+        archived: archived_at.is_some(),
+        runtime,
+        worktree: worktree_path.filter(|p| !p.is_empty()).map(PathBuf::from),
+        runs: u64::try_from(total_runs).ok(),
+        busy: active_runs > 0,
+    })
+}
+
 /// Slack applied to `[since, until]` when matching T3 provider turn timestamps to a run window.
 const T3_TURN_WINDOW_SLACK_SECS: i64 = 60;
 
@@ -2421,5 +2532,112 @@ mod tests {
         assert!(!is_t3_scheduled_thread(&db_path, "thr-cycle-a"));
         assert!(!is_t3_scheduled_thread(&db_path, "thr-missing"));
         assert!(!is_t3_scheduled_thread(&db_path, ""));
+    }
+
+    #[test]
+    fn read_t3_thread_status_reads_busy_idle_archived_deleted_and_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("statev2.sqlite");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE orchestration_v2_projection_threads (
+                     thread_id TEXT PRIMARY KEY,
+                     default_provider TEXT NOT NULL,
+                     provider_instance_id TEXT,
+                     archived_at TEXT,
+                     deleted_at TEXT,
+                     payload_json TEXT NOT NULL
+                 );
+                 CREATE TABLE orchestration_v2_projection_runs (
+                     run_id TEXT PRIMARY KEY,
+                     thread_id TEXT NOT NULL,
+                     status TEXT NOT NULL
+                 );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES \
+                 ('thr-busy', 'antigravity', 'antigravity', NULL, NULL, '{\"worktreePath\":\"/tmp/wt-1\"}')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_runs VALUES ('r1', 'thr-busy', 'completed'), ('r2', 'thr-busy', 'running')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES \
+                 ('thr-idle', 'claude', 'claudeAgent', NULL, NULL, '{}')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_runs VALUES ('r3', 'thr-idle', 'interrupted')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES \
+                 ('thr-arch', 'codex', 'codex', '2026-12-22T12:00:00Z', NULL, '{}')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_runs VALUES ('r4', 'thr-arch', 'completed')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES \
+                 ('thr-del', 'claude', NULL, NULL, '2026-12-22T12:01:00Z', '{}')",
+                [],
+            )
+            .unwrap();
+        }
+
+        assert_eq!(
+            read_t3_thread_status(&db_path, "thr-busy"),
+            T3DbThreadLookup::Found(crate::t3::ThreadInfo {
+                archived: false,
+                runtime: Runtime::Antigravity,
+                worktree: Some(PathBuf::from("/tmp/wt-1")),
+                runs: Some(2),
+                busy: true,
+            })
+        );
+        assert_eq!(
+            read_t3_thread_status(&db_path, "thr-idle"),
+            T3DbThreadLookup::Found(crate::t3::ThreadInfo {
+                archived: false,
+                runtime: Runtime::Claude,
+                worktree: None,
+                runs: Some(1),
+                busy: false,
+            })
+        );
+        assert_eq!(
+            read_t3_thread_status(&db_path, "thr-arch"),
+            T3DbThreadLookup::Found(crate::t3::ThreadInfo {
+                archived: true,
+                runtime: Runtime::Codex,
+                worktree: None,
+                runs: Some(1),
+                busy: false,
+            })
+        );
+        assert_eq!(
+            read_t3_thread_status(&db_path, "thr-del"),
+            T3DbThreadLookup::Deleted
+        );
+        assert_eq!(
+            read_t3_thread_status(&db_path, "thr-missing"),
+            T3DbThreadLookup::Unavailable
+        );
+        assert_eq!(
+            read_t3_thread_status(&dir.path().join("nope.sqlite"), "thr-idle"),
+            T3DbThreadLookup::Unavailable
+        );
     }
 }

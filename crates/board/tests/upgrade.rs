@@ -32,12 +32,48 @@ case "$1 $2" in
 "attestation verify")
     echo "gh attestation verify $3" >> "$STATE/log"
     echo "$*" >> "$STATE/gh-args"
+    if [ -n "${STUB_GH_VERIFY_ONLY_AFTER_CI:-}" ] && [ ! -f "$STATE/ci-dispatched" ]; then
+        echo "no attestations found" >&2
+        exit 1
+    fi
     [ -z "${STUB_GH_VERIFY_FAIL:-}" ] || { echo "no attestations found" >&2; exit 1; }
     if [ -n "${STUB_DIGEST+set}" ]; then
         printf '%s\n' "$STUB_DIGEST"
     else
         printf '%.12s%052d\n' "${3##*:sha-}" 0
     fi
+    ;;
+"workflow run")
+    echo "gh workflow run $*" >> "$STATE/log"
+    [ -z "${STUB_CI_DISPATCH_FAIL:-}" ] || { echo "dispatch failed" >&2; exit 1; }
+    echo "1" > "$STATE/ci-dispatched"
+    ;;
+"api repos/"*)
+    endpoint="$2"
+    case "$endpoint" in
+    *"/actions/workflows/ci.yml/runs"*)
+        if [ ! -f "$STATE/ci-dispatched" ]; then
+            printf '%s\n' "${STUB_CI_PREV_MAX:-100}"
+        elif [ -n "${STUB_CI_NO_RUN:-}" ]; then
+            printf ''
+        else
+            printf '%s %s\n' "${STUB_CI_RUN_ID:-101}" "${STUB_CI_RUN_SHA}"
+        fi
+        ;;
+    *"/actions/runs/"*)
+        polls=0
+        [ -f "$STATE/ci-polls" ] && polls=$(cat "$STATE/ci-polls")
+        polls=$((polls + 1))
+        echo "$polls" > "$STATE/ci-polls"
+        want_polls="${STUB_CI_POLLS:-1}"
+        if [ "$polls" -lt "$want_polls" ]; then
+            printf 'in_progress none %s\n' "${STUB_CI_RUN_SHA}"
+        else
+            printf 'completed %s %s\n' "${STUB_CI_CONCLUSION:-success}" "${STUB_CI_RUN_SHA}"
+        fi
+        ;;
+    *) echo "unexpected gh api $*" >&2; exit 9 ;;
+    esac
     ;;
 *) echo "unexpected gh $*" >&2; exit 9 ;;
 esac
@@ -72,10 +108,32 @@ STUB_HOST=$host exec sh -c "$*"
     ),
     // $STATE/image holds the id agent-board:local names: built-<commit> after a build, or
     // the pulled reference after a tag. A container runs that image's commit.
+    // On non-server hosts, docker is reachable only when STUB_DOCKER_HOSTS lists the host.
     (
         "docker",
         r#"#!/bin/sh
+host="${STUB_HOST:-local}"
+prefix="server"
+is_server=yes
+if [ "$host" != "board-host" ]; then
+    prefix="$host"
+    is_server=no
+fi
+docker_available() {
+    [ "$is_server" = yes ] && return 0
+    case " ${STUB_DOCKER_HOSTS:-} " in
+    *" $host "*) return 0 ;;
+    *) return 1 ;;
+    esac
+}
+if [ "${1:-}" = "compose" ]; then
+    echo "$*" >> "$STATE/docker-compose-args"
+fi
 case "$*" in
+info)
+    docker_available || { echo "Cannot connect to the Docker daemon" >&2; exit 1; }
+    exit 0
+    ;;
 *"admin backup"*)
     [ -z "${STUB_FAIL_BACKUP:-}" ] || { echo "backup failed" >&2; exit 1; }
     while [ "$1" != "--out" ]; do shift; done
@@ -112,9 +170,22 @@ case "$*" in
     echo "server up-mcp $(cat "$STATE/mcp-running")" >> "$STATE/log"
     ;;
 "pull --quiet "*)
+    docker_available || { echo "Cannot connect to the Docker daemon" >&2; exit 1; }
     [ -z "${STUB_FAIL_PULL:-}" ] || { echo "pull failed" >&2; exit 1; }
-    echo "$3" >> "$STATE/pulled"
-    echo "server pull $3" >> "$STATE/log"
+    case " ${STUB_FAIL_PULL_HOSTS:-} " in
+    *" $host "*) echo "pull failed on $host" >&2; exit 1 ;;
+    esac
+    if [ -n "${STUB_FAIL_PULL_PREFIX:-}" ]; then
+        case "$3" in
+        "${STUB_FAIL_PULL_PREFIX}"*) echo "pull failed for $3" >&2; exit 1 ;;
+        esac
+    fi
+    if [ "$is_server" = yes ]; then
+        echo "$3" >> "$STATE/pulled"
+    else
+        echo "$3" >> "$STATE/pulled-$host"
+    fi
+    echo "$prefix pull $3" >> "$STATE/log"
     ;;
 "tag "*" agent-board:local")
     case "$2" in *@sha256:*)
@@ -129,13 +200,32 @@ case "$*" in
     [ -s "$STATE/image" ] || { echo "Error: No such image: agent-board:local" >&2; exit 1; }
     cat "$STATE/image"
     ;;
+"image inspect "*)
+    docker_available || exit 1
+    if [ "$is_server" = yes ]; then
+        grep -qxF "$3" "$STATE/pulled" 2>/dev/null
+    else
+        grep -qxF "$3" "$STATE/pulled-$host" 2>/dev/null
+    fi
+    ;;
 "image rm "*)
-    echo "server rm $3" >> "$STATE/log"
+    echo "$prefix rm $3" >> "$STATE/log"
+    if [ "$is_server" != yes ] && [ -f "$STATE/pulled-$host" ]; then
+        grep -vxF "$3" "$STATE/pulled-$host" > "$STATE/pulled-$host.tmp" 2>/dev/null || true
+        mv -f "$STATE/pulled-$host.tmp" "$STATE/pulled-$host"
+    fi
     [ -z "${STUB_FAIL_RM:-}" ] || { echo "image is being used by a container" >&2; exit 1; }
     ;;
 "create agent-board:local")
     echo "server create-extract" >> "$STATE/log"
     echo "extract-cid-1"
+    ;;
+"create "*)
+    docker_available || { echo "Cannot connect to the Docker daemon" >&2; exit 1; }
+    grep -qxF "$2" "$STATE/pulled-$host" 2>/dev/null || { echo "no such image $2" >&2; exit 1; }
+    echo "$2" > "$STATE/extract-img-$host"
+    echo "$prefix create-extract $2" >> "$STATE/log"
+    echo "extract-cid-$host"
     ;;
 "cp extract-cid-1:/usr/local/bin/board "*)
     id=$(cat "$STATE/image")
@@ -148,8 +238,21 @@ case "$*" in
     chmod 0755 "$3"
     echo "server cp-bin $commit" >> "$STATE/log"
     ;;
+"cp extract-cid-"*":/usr/local/bin/board "*)
+    id=$(cat "$STATE/extract-img-$host")
+    case "$id" in
+    *@sha256:*) commit=$(printf '%.12s' "${id#*@sha256:}") ;;
+    *) commit="unknown" ;;
+    esac
+    printf '#!/bin/sh\necho "board 0.1.0 (%s)"\n' "$commit" > "$3"
+    chmod 0755 "$3"
+    echo "$prefix cp-bin $commit" >> "$STATE/log"
+    ;;
 "rm -f extract-cid-1")
     echo "server rm-extract" >> "$STATE/log"
+    ;;
+"rm -f extract-cid-"*)
+    echo "$prefix rm-extract" >> "$STATE/log"
     ;;
 *) echo "unexpected docker $*" >&2; exit 9 ;;
 esac
@@ -245,8 +348,16 @@ esac
         "systemctl",
         "#!/bin/sh\n[ -z \"${STUB_FAIL_RESTART:-}\" ] || exit 1\necho \"${STUB_HOST:-local} restart\" >> \"$STATE/log\"\n",
     ),
-    // Linux, unless STUB_OS names another system, so a run on a Mac stays off its keychain.
-    ("uname", "#!/bin/sh\necho \"${STUB_OS:-Linux}\"\n"),
+    // Linux x86_64, unless STUB_OS / STUB_ARCH name another system, so a run on a Mac stays off its keychain.
+    (
+        "uname",
+        r#"#!/bin/sh
+case "${1:-}" in
+-m) echo "${STUB_ARCH:-x86_64}" ;;
+*) echo "${STUB_OS:-Linux}" ;;
+esac
+"#,
+    ),
     // A keychain is a file, empty until the identity is imported; one that holds only
     // `certificate` has a certificate but no identity. Unlocking, locking and deleting are
     // logged, and so is the name of the keychain whose partition list is set.
@@ -434,6 +545,7 @@ impl Env {
         let mut names: Vec<String> = fs::read_dir(self.root.join("data"))
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with("pre-upgrade-"))
             .collect();
         names.sort();
         names
@@ -454,6 +566,7 @@ impl Env {
             .env("HOME", self.root.join("home"))
             .env("STATE", self.root.join("state"))
             .env("BOARD_GIT_URL", self.root.join("origin.git"))
+            .env("BOARD_COMPOSE_OVERRIDE_DIR", self.root.join("etc"))
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1");
         for var in [
@@ -473,6 +586,9 @@ impl Env {
             "STUB_FAIL_RESTART",
             "STUB_UNREACHABLE",
             "STUB_OS",
+            "STUB_ARCH",
+            "STUB_DOCKER_HOSTS",
+            "STUB_FAIL_PULL_HOSTS",
             "STUB_FAIL_SIGN",
             "STUB_FAIL_VERIFY",
             "STUB_FAIL_UNLOCK",
@@ -516,7 +632,8 @@ fn a_rev_that_is_not_a_full_sha_or_release_tag_is_refused_before_any_remote_comm
     let upper = env.main[1].to_uppercase();
     let short = &env.main[1][..12];
     for rev in [
-        "main",
+        "origin/main",
+        "develop",
         "HEAD",
         short,
         upper.as_str(),
@@ -529,7 +646,7 @@ fn a_rev_that_is_not_a_full_sha_or_release_tag_is_refused_before_any_remote_comm
     ] {
         let err = fails(env.run(&["--yes", rev], &[]));
         assert!(
-            err.contains("not a full 40-character commit SHA"),
+            err.contains("not 'main', a full 40-character commit SHA"),
             "{rev}: {err}"
         );
     }
@@ -652,8 +769,10 @@ fn with_yes_it_verifies_pulls_backs_up_and_upgrades_the_server_then_every_device
             "server backup".to_string(),
             format!("server up {n}"),
             format!("server rm built-{o}"),
+            "board-host server-lock-touch".to_string(),
             format!("local install {new} commit={n}"),
             "local restart".to_string(),
+            "board-host server-lock-touch".to_string(),
             "laptop device-upgrade".to_string(),
             format!("laptop install {new} commit={n}"),
             "laptop restart".to_string(),
@@ -917,6 +1036,55 @@ fn a_failed_backup_puts_the_clone_and_the_tag_back() {
         assert_eq!(env.read("running").trim(), o, "{args:?}");
         assert_eq!(env.read("cargo-local").trim(), old, "{args:?}");
     }
+}
+
+#[test]
+fn server_upgrade_serializes_backup_with_flock_and_undoes_on_timeout() {
+    let flock_stub = r#"#!/bin/sh
+echo "$*" >> "$STATE/flock-calls"
+[ -z "${STUB_FLOCK_BUSY:-}" ] || exit 1
+exit 0
+"#;
+
+    // 1. Timeout waiting on the host backup lock rolls back clone and image tag cleanly.
+    let env = Env::new();
+    common::script::write_script(&env.root.join("bin/flock"), flock_stub);
+    let (old, new) = (&env.main[0], &env.main[1]);
+    let o = &old[..12];
+    let err = fails(env.run(
+        &["--yes", new],
+        &[("STUB_FLOCK_BUSY", "1"), ("BOARD_BACKUP_LOCK_WAIT", "1")],
+    ));
+    assert!(
+        err.contains("timed out after 1s waiting for the backup lock"),
+        "{err}"
+    );
+    assert!(err.contains("board.db.host-backup.lock"), "{err}");
+    assert!(err.contains("no device was changed"), "{err}");
+    assert_eq!(&env.server_head(), old);
+    assert_eq!(env.read("image").trim(), format!("built-{o}"));
+    assert_eq!(env.read("running").trim(), o);
+    assert!(env.backups().is_empty());
+    assert!(!env.lock().exists(), "the upgrade lock was not released");
+    assert_eq!(env.read("flock-calls").trim(), "-w 1 9");
+
+    // 2. When flock succeeds, the backup runs under the lock and the upgrade completes.
+    let env = Env::new();
+    common::script::write_script(&env.root.join("bin/flock"), flock_stub);
+    let new = &env.main[1];
+    succeeds(env.run(&["--yes", new], &[]));
+    assert_eq!(env.read("flock-calls").trim(), "-w 300 9");
+    assert_eq!(env.backups().len(), 1);
+    assert!(env.root.join("data/board.db.host-backup.lock").exists());
+
+    // 3. A backup command failure under flock still reports the backup error (not timeout).
+    let env = Env::new();
+    common::script::write_script(&env.root.join("bin/flock"), flock_stub);
+    let (old, new) = (&env.main[0], &env.main[1]);
+    let err = fails(env.run(&["--yes", new], &[("STUB_FAIL_BACKUP", "1")]));
+    assert!(err.contains("the backup to"), "{err}");
+    assert!(!err.contains("timed out"), "{err}");
+    assert_eq!(&env.server_head(), old);
 }
 
 #[test]
@@ -1621,7 +1789,7 @@ fn a_held_lock_stops_the_run_and_a_stale_one_is_replaced() {
     assert_eq!(env.server_head(), env.main[0]);
     assert!(env.lock().exists(), "another run's lock was removed");
 
-    // A lock over two hours old is from a run that died.
+    // A lock idle for over 30 minutes is from a run that died and is replaced.
     let touched = Command::new("touch")
         .args(["-t", "202001010000"])
         .arg(env.lock())
@@ -1632,6 +1800,7 @@ fn a_held_lock_stops_the_run_and_a_stale_one_is_replaced() {
     let (_, err) = text(&out);
     assert!(out.status.success(), "{err}");
     assert!(err.contains("replacing the lock"), "{err}");
+    assert!(err.contains("30 minutes"), "{err}");
     assert_eq!(env.server_head(), env.main[1]);
     assert!(!env.lock().exists());
 }
@@ -2156,5 +2325,831 @@ fn at_least_succeeds_when_all_hosts_already_run_newer_main_descendant_and_reject
     assert!(
         img_ok.contains(&format!("every host runs {c2} on main")),
         "{img_ok}"
+    );
+}
+
+#[test]
+fn install_image_on_server_host_copies_locally_without_downloading_to_operator() {
+    let env = Env::new();
+    let old = &env.main[0];
+    let new = &env.main[1];
+
+    let server_bin = env.root.join("state/board-on-server");
+    common::script::write_script(
+        &server_bin,
+        &format!("#!/bin/sh\necho \"board 0.1.0 ({})\"\n", &old[..12]),
+    );
+
+    fs::write(
+        env.root.join("hosts.conf"),
+        format!(
+            "server board-host clone={} db={} port=7377\n\
+             device local\n\
+             device board-host watch=no install=image bin={}\n",
+            env.root.join("server").display(),
+            env.root.join("data/board.db").display(),
+            server_bin.display(),
+        ),
+    )
+    .unwrap();
+
+    // Upgrading both server and the install=image device on the server host extracts locally
+    // from agent-board:local without streaming the binary through the operator host.
+    let stdout = succeeds(env.run(&["--yes", new], &[]));
+    let log = env.read("log");
+    assert!(
+        stdout.contains("device board-host: installing locally from server image"),
+        "{stdout}"
+    );
+    assert!(
+        log.contains("board-host device-install-local-image"),
+        "expected local server-image install step:\n{log}"
+    );
+    assert!(
+        !log.contains("server-extract-bin")
+            && !log.contains("board-host raw")
+            && !log.contains("device-mktemp")
+            && !log.contains("device-install-bin"),
+        "server host install=image must not download to operator or upload back:\n{log}"
+    );
+    let ver = Command::new(&server_bin).arg("--version").output().unwrap();
+    assert!(ver.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&ver.stdout).trim(),
+        format!("board 0.1.0 ({})", &new[..12])
+    );
+
+    // Works with --build and when the server itself is already at `new` (server_skip=1).
+    common::script::write_script(
+        &server_bin,
+        &format!("#!/bin/sh\necho \"board 0.1.0 ({})\"\n", &old[..12]),
+    );
+    env.clear_log();
+    let rerun = succeeds(env.run(&["--yes", new], &[("STUB_GH_LOGGED_OUT", "1")]));
+    let log = env.read("log");
+    assert!(
+        rerun.contains("device board-host: installing locally from server image"),
+        "{rerun}"
+    );
+    assert!(
+        log.contains("board-host device-install-local-image")
+            && !log.contains("server-extract-bin")
+            && !log.contains("gh "),
+        "server-host catch-up must stay local without gh or download:\n{log}"
+    );
+    let ver = Command::new(&server_bin).arg("--version").output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&ver.stdout).trim(),
+        format!("board 0.1.0 ({})", &new[..12])
+    );
+}
+
+#[test]
+fn install_image_pulls_verified_digest_on_docker_hosts_and_falls_back_to_compressed_transfer() {
+    let env = Env::new();
+    let old = &env.main[0];
+    let new = &env.main[1];
+    let pulled = format!("{IMAGE}@sha256:{}", digest(new));
+
+    let vps_bin = env.root.join("state/board-svps");
+    let plain_bin = env.root.join("state/board-plain");
+    let reset_bins = |rev: &str| {
+        for bin in [&vps_bin, &plain_bin] {
+            common::script::write_script(
+                bin,
+                &format!("#!/bin/sh\necho \"board 0.1.0 ({})\"\n", &rev[..12]),
+            );
+        }
+    };
+    reset_bins(old);
+
+    let conf = env.root.join("hosts.conf");
+    fs::write(
+        &conf,
+        format!(
+            "server board-host clone={} db={} port=7377\n\
+             device local\n\
+             device svps watch=no install=image bin={}\n",
+            env.root.join("server").display(),
+            env.root.join("data/board.db").display(),
+            vps_bin.display(),
+        ),
+    )
+    .unwrap();
+
+    // 1. Docker-enabled remote Linux amd64 host pulls the verified digest directly on host,
+    //    installs, and cleans up the temporary image without extracting through the operator.
+    let stdout = succeeds(env.run(&["--yes", new], &[("STUB_DOCKER_HOSTS", "svps")]));
+    let log = env.read("log");
+    assert!(
+        stdout.contains("device svps: installing from verified image"),
+        "{stdout}"
+    );
+    assert!(
+        log.contains(&format!("svps pull {pulled}"))
+            && log.contains(&format!("svps create-extract {pulled}"))
+            && log.contains(&format!("svps cp-bin {}", &new[..12]))
+            && log.contains("svps rm-extract")
+            && log.contains(&format!("svps rm {pulled}")),
+        "expected direct verified pull and cleanup on svps:\n{log}"
+    );
+    assert!(
+        !log.contains("server-extract-bin")
+            && !log.contains("svps raw")
+            && !log.contains("device-install-bin"),
+        "direct pull must avoid server extract and SSH upload:\n{log}"
+    );
+    let ver = Command::new(&vps_bin).arg("--version").output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&ver.stdout).trim(),
+        format!("board 0.1.0 ({})", &new[..12])
+    );
+
+    // 2. Catch-up rerun when server is already at `new` (server_skip=1): still verifies
+    //    provenance and pulls directly on svps without routing through the operator.
+    reset_bins(old);
+    env.clear_log();
+    let catchup = succeeds(env.run(&["--yes", new], &[("STUB_DOCKER_HOSTS", "svps")]));
+    let log = env.read("log");
+    assert!(
+        catchup.contains(&format!("image: provenance verified for {pulled}")),
+        "{catchup}"
+    );
+    assert!(
+        log.contains(&format!("svps pull {pulled}")) && !log.contains("server-extract-bin"),
+        "catch-up run should pull verified digest on svps:\n{log}"
+    );
+
+    // 3. Catch-up rerun when gh is unavailable under pull=auto: falls back cleanly to
+    //    gzip-compressed extraction from the server and compressed SSH upload.
+    reset_bins(old);
+    env.clear_log();
+    fs::write(env.state("ssh-args"), "").unwrap();
+    let fallback_gh = succeeds(env.run(
+        &["--yes", new],
+        &[("STUB_DOCKER_HOSTS", "svps"), ("STUB_GH_LOGGED_OUT", "1")],
+    ));
+    let log = env.read("log");
+    let ssh_args = env.read("ssh-args");
+    assert!(
+        fallback_gh.contains("device svps: installing from server image"),
+        "{fallback_gh}"
+    );
+    assert!(
+        log.contains("board-host server-extract-bin-gz") && !log.contains("svps pull"),
+        "expected gzip-compressed server fallback when gh is unavailable:\n{log}"
+    );
+    assert!(
+        ssh_args.contains("gzip -dc >"),
+        "expected compressed SSH upload stream:\n{ssh_args}"
+    );
+
+    // 4. When docker pull fails on svps under default pull=auto, falls back cleanly to
+    //    gzip-compressed transfer from the server.
+    reset_bins(old);
+    env.clear_log();
+    fs::write(env.state("ssh-args"), "").unwrap();
+    let fallback_pull = succeeds(env.run(
+        &["--yes", new],
+        &[
+            ("STUB_DOCKER_HOSTS", "svps"),
+            ("STUB_FAIL_PULL_HOSTS", "svps"),
+        ],
+    ));
+    let log = env.read("log");
+    assert!(
+        fallback_pull.contains(
+            "device svps: direct image pull unavailable; falling back to compressed transfer from board-host"
+        ),
+        "{fallback_pull}"
+    );
+    assert!(
+        log.contains("board-host server-extract-bin-gz") && log.contains("svps device-install-bin"),
+        "expected compressed server transfer fallback after pull failure:\n{log}"
+    );
+    let ver = Command::new(&vps_bin).arg("--version").output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&ver.stdout).trim(),
+        format!("board 0.1.0 ({})", &new[..12])
+    );
+
+    // 5. Non-amd64 host under pull=auto skips remote pull cleanly and uses compressed transfer.
+    reset_bins(old);
+    env.clear_log();
+    let arch_fallback = succeeds(env.run(
+        &["--yes", new],
+        &[("STUB_DOCKER_HOSTS", "svps"), ("STUB_ARCH", "aarch64")],
+    ));
+    let log = env.read("log");
+    assert!(
+        arch_fallback.contains("falling back to compressed transfer"),
+        "{arch_fallback}"
+    );
+    assert!(
+        !log.contains("svps pull") && log.contains("board-host server-extract-bin-gz"),
+        "non-amd64 host must not pull linux/amd64 image:\n{log}"
+    );
+
+    // 6. With --build, remote pull is skipped and compressed server transfer is used.
+    env.at(old);
+    reset_bins(old);
+    env.clear_log();
+    succeeds(env.run(
+        &["--yes", "--build", new],
+        &[("STUB_DOCKER_HOSTS", "svps"), ("STUB_GH_LOGGED_OUT", "1")],
+    ));
+    let log = env.read("log");
+    assert!(
+        !log.contains("svps pull") && log.contains("board-host server-extract-bin-gz"),
+        "--build must skip remote pull and transfer compressed from server:\n{log}"
+    );
+
+    // 7. With pull=no, Docker-enabled host skips pull and uses compressed transfer directly.
+    //    With pull=yes, a pull failure stops loudly instead of falling back to slow SSH upload.
+    fs::write(
+        &conf,
+        format!(
+            "server board-host clone={} db={} port=7377\n\
+             device local\n\
+             device svps watch=no install=image pull=no bin={}\n\
+             device plain watch=no install=image bin={}\n",
+            env.root.join("server").display(),
+            env.root.join("data/board.db").display(),
+            vps_bin.display(),
+            plain_bin.display(),
+        ),
+    )
+    .unwrap();
+    reset_bins(old);
+    env.clear_log();
+    succeeds(env.run(&["--yes", new], &[("STUB_DOCKER_HOSTS", "svps")]));
+    let log = env.read("log");
+    assert!(
+        !log.contains("svps device-install-pull-image")
+            && log.matches("board-host server-extract-bin-gz").count() == 1,
+        "pull=no must skip pull and reuse one compressed server extract across hosts:\n{log}"
+    );
+
+    fs::write(
+        &conf,
+        format!(
+            "server board-host clone={} db={} port=7377\n\
+             device local\n\
+             device svps watch=no install=image pull=yes bin={}\n",
+            env.root.join("server").display(),
+            env.root.join("data/board.db").display(),
+            vps_bin.display(),
+        ),
+    )
+    .unwrap();
+    reset_bins(old);
+    env.clear_log();
+    let err = fails(env.run(
+        &["--yes", new],
+        &[
+            ("STUB_DOCKER_HOSTS", "svps"),
+            ("STUB_FAIL_PULL_HOSTS", "svps"),
+        ],
+    ));
+    assert!(err.contains("svps stopped"), "{err}");
+    assert!(
+        !env.read("log").contains("server-extract-bin"),
+        "pull=yes must not silently fall back to server upload:\n{}",
+        env.read("log")
+    );
+
+    // 8. Install-phase failure (watch restart failure) after a successful remote pull must
+    //    fail loudly without falling back to SSH upload, and still clean up the pulled image.
+    fs::write(
+        &conf,
+        format!(
+            "server board-host clone={} db={} port=7377\n\
+             device svps watch=yes install=image bin={}\n",
+            env.root.join("server").display(),
+            env.root.join("data/board.db").display(),
+            vps_bin.display(),
+        ),
+    )
+    .unwrap();
+    reset_bins(old);
+    env.clear_log();
+    let err = fails(env.run(
+        &["--yes", new],
+        &[("STUB_DOCKER_HOSTS", "svps"), ("STUB_FAIL_RESTART", "1")],
+    ));
+    let log = env.read("log");
+    assert!(err.contains("board watch did not restart"), "{err}");
+    assert!(
+        log.contains(&format!("svps pull {pulled}"))
+            && log.contains(&format!("svps rm {pulled}"))
+            && !log.contains("server-extract-bin"),
+        "install failure after pull must fail without SSH fallback and still remove pulled image:\n{log}"
+    );
+
+    // 9. Config validation for pull=.
+    fs::write(
+        &conf,
+        format!(
+            "server board-host clone={} db={} port=7377\n\
+             device svps install=image pull=maybe bin={}\n",
+            env.root.join("server").display(),
+            env.root.join("data/board.db").display(),
+            vps_bin.display(),
+        ),
+    )
+    .unwrap();
+    let err = fails(env.run(&[new], &[]));
+    assert!(err.contains("pull must be auto, yes, or no"), "{err}");
+
+    fs::write(
+        &conf,
+        format!(
+            "server board-host clone={} db={} port=7377\n\
+             device laptop pull=no\n",
+            env.root.join("server").display(),
+            env.root.join("data/board.db").display(),
+        ),
+    )
+    .unwrap();
+    let err = fails(env.run(&[new], &[]));
+    assert!(
+        err.contains("pull= is only valid with install=image"),
+        "{err}"
+    );
+}
+
+#[test]
+fn install_image_mirror_pulls_verified_digest_and_falls_back_cleanly() {
+    let env = Env::new();
+    let old = &env.main[0];
+    let new = &env.main[1];
+    let digest_hex = digest(new);
+    let canonical = format!("{IMAGE}@sha256:{digest_hex}");
+    let mirrored = format!("mirror.example.test/syz51/agent-board@sha256:{digest_hex}");
+
+    let vps_bin = env.root.join("state/board-svps");
+    let reset_bin = |rev: &str| {
+        common::script::write_script(
+            &vps_bin,
+            &format!("#!/bin/sh\necho \"board 0.1.0 ({})\"\n", &rev[..12]),
+        );
+    };
+    reset_bin(old);
+
+    let conf = env.root.join("hosts.conf");
+    fs::write(
+        &conf,
+        format!(
+            "server board-host clone={} db={} port=7377\n\
+             device local\n\
+             device svps watch=no install=image mirror=mirror.example.test bin={}\n",
+            env.root.join("server").display(),
+            env.root.join("data/board.db").display(),
+            vps_bin.display(),
+        ),
+    )
+    .unwrap();
+
+    // 1. Happy path: mirror pulls exact provenance-verified digest and cleans it up.
+    let stdout = succeeds(env.run(&["--yes", new], &[("STUB_DOCKER_HOSTS", "svps")]));
+    let log = env.read("log");
+    assert!(
+        stdout.contains("via mirror mirror.example.test"),
+        "{stdout}"
+    );
+    assert!(
+        log.contains(&format!("svps pull {mirrored}"))
+            && log.contains(&format!("svps create-extract {mirrored}"))
+            && log.contains(&format!("svps rm {mirrored}"))
+            && !log.contains(&format!("svps pull {canonical}")),
+        "expected mirror digest pull without canonical pull:\n{log}"
+    );
+
+    // 2. When mirror pull fails, falls back to canonical GHCR digest before SSH transfer.
+    reset_bin(old);
+    env.clear_log();
+    succeeds(env.run(
+        &["--yes", new],
+        &[
+            ("STUB_DOCKER_HOSTS", "svps"),
+            ("STUB_FAIL_PULL_PREFIX", "mirror.example.test/"),
+        ],
+    ));
+    let log = env.read("log");
+    assert!(
+        log.contains(&format!("svps pull {canonical}"))
+            && log.contains(&format!("svps rm {canonical}"))
+            && !log.contains("server-extract-bin"),
+        "mirror failure should fall back to canonical digest pull:\n{log}"
+    );
+
+    // 3. Config validation for mirror= and BOARD_DOCKER_PULL_TIMEOUT_SECS.
+    let err = fails(env.run(&[new], &[("BOARD_DOCKER_PULL_TIMEOUT_SECS", "0")]));
+    assert!(
+        err.contains("BOARD_DOCKER_PULL_TIMEOUT_SECS must be a positive integer"),
+        "{err}"
+    );
+
+    fs::write(
+        &conf,
+        format!(
+            "server board-host clone={} db={} port=7377\n\
+             device svps install=image pull=no mirror=mirror.example.test bin={}\n",
+            env.root.join("server").display(),
+            env.root.join("data/board.db").display(),
+            vps_bin.display(),
+        ),
+    )
+    .unwrap();
+    let err = fails(env.run(&[new], &[]));
+    assert!(
+        err.contains("mirror= cannot be combined with pull=no"),
+        "{err}"
+    );
+
+    fs::write(
+        &conf,
+        format!(
+            "server board-host clone={} db={} port=7377\n\
+             device svps install=image mirror=https://bad.example bin={}\n",
+            env.root.join("server").display(),
+            env.root.join("data/board.db").display(),
+            vps_bin.display(),
+        ),
+    )
+    .unwrap();
+    let err = fails(env.run(&[new], &[]));
+    assert!(
+        err.contains("mirror must be a registry host or host:port"),
+        "{err}"
+    );
+
+    fs::write(
+        &conf,
+        format!(
+            "server board-host clone={} db={} port=7377\n\
+             device laptop mirror=mirror.example.test\n",
+            env.root.join("server").display(),
+            env.root.join("data/board.db").display(),
+        ),
+    )
+    .unwrap();
+    let err = fails(env.run(&[new], &[]));
+    assert!(
+        err.contains("mirror= is only valid with install=image"),
+        "{err}"
+    );
+}
+
+#[test]
+fn server_upgrade_includes_host_compose_overrides_when_present() {
+    let env = Env::new();
+    let (old, new) = (&env.main[0], &env.main[1]);
+    let etc = env.root.join("etc");
+
+    // 1. When the override directory does not exist, docker compose uses only deploy/compose.yaml.
+    fs::write(env.state("mcp-running"), &old[..12]).unwrap();
+    succeeds(env.run(&["--yes", new], &[]));
+    let args = env.read("docker-compose-args");
+    assert!(
+        !args.is_empty()
+            && args
+                .lines()
+                .all(|l| l.starts_with("compose -f deploy/compose.yaml ") && !l.contains("etc/")),
+        "expected only deploy/compose.yaml when override dir is missing:\n{args}"
+    );
+    assert!(
+        args.lines()
+            .any(|l| l == "compose -f deploy/compose.yaml up -d --no-build board")
+            && args.lines().any(|l| {
+                l == "compose -f deploy/compose.yaml --profile mcp-http up -d --no-build board-mcp"
+            }),
+        "expected board and board-mcp up calls:\n{args}"
+    );
+
+    // 2. Non-matching files and directories in the override dir are ignored.
+    fs::create_dir_all(&etc).unwrap();
+    fs::write(etc.join("compose.yaml"), "services: {}\n").unwrap();
+    fs::write(etc.join("compose.host.yaml.bak"), "services: {}\n").unwrap();
+    fs::create_dir_all(etc.join("compose.dir.yaml")).unwrap();
+    env.at(old);
+    fs::write(env.state("mcp-running"), &old[..12]).unwrap();
+    fs::write(env.state("docker-compose-args"), "").unwrap();
+    succeeds(env.run(&["--yes", new], &[]));
+    let args = env.read("docker-compose-args");
+    assert!(
+        !args.is_empty()
+            && args
+                .lines()
+                .all(|l| l.starts_with("compose -f deploy/compose.yaml ") && !l.contains("etc/")),
+        "expected non-matching files and dirs to be ignored:\n{args}"
+    );
+
+    // 3. With a single host override (compose.host.yaml) present, every compose call (including
+    //    --build, backup, board, and board-mcp) passes -f <etc>/compose.host.yaml.
+    let host_override = etc.join("compose.host.yaml");
+    fs::write(
+        &host_override,
+        "services:\n  board:\n    cgroup_parent: board.slice\n",
+    )
+    .unwrap();
+    env.at(old);
+    fs::write(env.state("mcp-running"), &old[..12]).unwrap();
+    fs::write(env.state("docker-compose-args"), "").unwrap();
+    succeeds(env.run(&["--build", "--yes", new], &[]));
+    let args = env.read("docker-compose-args");
+    let expected_prefix = format!(
+        "compose -f deploy/compose.yaml -f {} ",
+        host_override.display()
+    );
+    assert!(
+        !args.is_empty() && args.lines().all(|l| l.starts_with(&expected_prefix)),
+        "expected compose.host.yaml on every compose call:\n{args}"
+    );
+    assert!(
+        args.lines()
+            .any(|l| l == format!("{expected_prefix}build board"))
+            && args
+                .lines()
+                .any(|l| l == format!("{expected_prefix}up -d --no-build board"))
+            && args.lines().any(|l| {
+                l == format!("{expected_prefix}--profile mcp-http up -d --no-build board-mcp")
+            }),
+        "expected build, board up, and board-mcp up with compose.host.yaml:\n{args}"
+    );
+
+    // 4. With compose.override.yaml and multiple compose.*.yaml files present,
+    //    compose.override.yaml comes first (before lexicographically earlier names like
+    //    compose.alpha.yaml), followed by remaining compose.*.yaml files in sorted order
+    //    without duplicating compose.override.yaml. A trailing slash on
+    //    BOARD_COMPOSE_OVERRIDE_DIR is also normalized cleanly.
+    let generic_override = etc.join("compose.override.yaml");
+    let alpha_override = etc.join("compose.alpha.yaml");
+    let zeta_override = etc.join("compose.zeta.yaml");
+    fs::write(
+        &generic_override,
+        "services:\n  board:\n    mem_limit: 512m\n",
+    )
+    .unwrap();
+    fs::write(
+        &alpha_override,
+        "services:\n  board:\n    pids_limit: 256\n",
+    )
+    .unwrap();
+    fs::write(&zeta_override, "services:\n  board:\n    mem_limit: 384m\n").unwrap();
+    env.at(old);
+    fs::write(env.state("mcp-running"), &old[..12]).unwrap();
+    fs::write(env.state("docker-compose-args"), "").unwrap();
+    let etc_with_slash = format!("{}/", etc.display());
+    succeeds(env.run(
+        &["--yes", new],
+        &[("BOARD_COMPOSE_OVERRIDE_DIR", etc_with_slash.as_str())],
+    ));
+    let args = env.read("docker-compose-args");
+    let ordered_prefix = format!(
+        "compose -f deploy/compose.yaml -f {} -f {} -f {} -f {} ",
+        generic_override.display(),
+        alpha_override.display(),
+        host_override.display(),
+        zeta_override.display(),
+    );
+    assert!(
+        !args.is_empty()
+            && args.lines().all(|l| l.starts_with(&ordered_prefix)
+                && l.matches("compose.override.yaml").count() == 1),
+        "expected compose.override.yaml then sorted compose.*.yaml without duplicates:\n{args}"
+    );
+
+    // 5. With only compose.override.yaml present, only that override is passed.
+    fs::remove_file(&alpha_override).unwrap();
+    fs::remove_file(&host_override).unwrap();
+    fs::remove_file(&zeta_override).unwrap();
+    env.at(old);
+    fs::write(env.state("mcp-running"), &old[..12]).unwrap();
+    fs::write(env.state("docker-compose-args"), "").unwrap();
+    succeeds(env.run(&["--yes", new], &[]));
+    let args = env.read("docker-compose-args");
+    let generic_prefix = format!(
+        "compose -f deploy/compose.yaml -f {} ",
+        generic_override.display()
+    );
+    assert!(
+        !args.is_empty()
+            && args
+                .lines()
+                .all(|l| l.starts_with(&generic_prefix) && !l.contains("compose.host.yaml")),
+        "expected only compose.override.yaml:\n{args}"
+    );
+}
+
+#[test]
+fn main_rev_shows_pending_commits_and_ci_dispatches_before_locking() {
+    let env = Env::new();
+    let work = env.root.join("work");
+    fs::write(work.join("file"), "2").unwrap();
+    git(&work, &["add", "file"]);
+    git(&work, &["commit", "-q", "-m", "c2"]);
+    let tip = git(&work, &["rev-parse", "HEAD"]);
+    git(&work, &["push", "-q", "origin", "main"]);
+    let (old, mid, tip) = (&env.main[0], &env.main[1], &tip);
+    env.at(old);
+
+    // 1. Dry-run `main` resolves origin/main tip and prints pending commits without changing anything.
+    let plan = succeeds(env.run(&["main"], &[]));
+    assert!(
+        plan.contains(&format!("upgrade to {} (main, {tip})", &tip[..12]))
+            && plan.contains("pending commits (2):")
+            && plan.contains("plan only: nothing changed"),
+        "expected main tip and pending commits in plan:\n{plan}"
+    );
+    assert_eq!(env.server_head(), *old);
+
+    // 2. Flag validation: --ci rejects --build and --rollback.
+    let err = fails(env.run(&["--ci", "--build", "--yes", "main"], &[]));
+    assert!(
+        err.contains("--ci and --build cannot be used together"),
+        "{err}"
+    );
+    let err = fails(env.run(&["--ci", "--rollback", "--yes", "main"], &[]));
+    assert!(
+        err.contains("--ci and --rollback cannot be used together"),
+        "{err}"
+    );
+
+    // 3. With --ci when no attested image exists yet, upgrade.sh dispatches ci.yml on main,
+    //    waits across polling ticks, verifies provenance, and upgrades to tip AFTER CI passes.
+    env.clear_log();
+    let out = succeeds(env.run(
+        &["--yes", "--ci", "main"],
+        &[
+            ("BOARD_CI_POLL_SECS", "0"),
+            ("STUB_GH_VERIFY_ONLY_AFTER_CI", "1"),
+            ("STUB_CI_RUN_SHA", tip),
+            ("STUB_CI_POLLS", "2"),
+        ],
+    ));
+    assert!(
+        out.contains("ci: dispatching ci.yml on main")
+            && out.contains("ci: workflow run 101 succeeded")
+            && out.contains(&format!("done: the server runs {}", &tip[..12])),
+        "unexpected --ci output:\n{out}"
+    );
+    let log = env.read("log");
+    let dispatch_pos = log
+        .find("gh workflow run")
+        .expect("expected gh workflow run in log");
+    let lock_pos = log
+        .find("board-host server-lock")
+        .expect("expected server-lock in log");
+    assert!(
+        dispatch_pos < lock_pos,
+        "CI dispatch must run before taking server lock:\n{log}"
+    );
+    assert_eq!(env.server_head(), *tip);
+
+    // 4. When an attested image already exists for target commit, --ci skips dispatch
+    //    and reuses the cached provenance digest without calling attestation verify twice.
+    env.at(old);
+    let _ = fs::remove_file(env.state("ci-dispatched"));
+    let _ = fs::remove_file(env.state("ci-polls"));
+    env.clear_log();
+    let out = succeeds(env.run(
+        &["--yes", "--ci", "main"],
+        &[("BOARD_CI_POLL_SECS", "0"), ("STUB_CI_RUN_SHA", tip)],
+    ));
+    let log = env.read("log");
+    assert!(
+        out.contains("attested image already exists")
+            && !log.contains("workflow run")
+            && log.matches("gh attestation verify").count() == 1,
+        "expected --ci to skip dispatch and verify provenance once:\n{out}\n{log}"
+    );
+
+    // 5. When CI fails, --ci aborts before locking or touching any host.
+    env.at(old);
+    let _ = fs::remove_file(env.state("ci-dispatched"));
+    let _ = fs::remove_file(env.state("ci-polls"));
+    env.clear_log();
+    let err = fails(env.run(
+        &["--yes", "--ci", "main"],
+        &[
+            ("BOARD_CI_POLL_SECS", "0"),
+            ("STUB_GH_VERIFY_ONLY_AFTER_CI", "1"),
+            ("STUB_CI_RUN_SHA", tip),
+            ("STUB_CI_CONCLUSION", "failure"),
+        ],
+    ));
+    assert!(err.contains("finished with conclusion 'failure'"), "{err}");
+    assert!(
+        !env.read("log").contains("server-lock"),
+        "failed CI must not take server lock:\n{}",
+        env.read("log")
+    );
+    assert_eq!(env.server_head(), *old);
+
+    // 6. Pinned older SHA without --at-least refuses when no image exists and main moved ahead;
+    //    with --at-least, --ci dispatches on main and upgrades to the newer built tip.
+    env.at(old);
+    let _ = fs::remove_file(env.state("ci-dispatched"));
+    let _ = fs::remove_file(env.state("ci-polls"));
+    let err = fails(env.run(
+        &["--yes", "--ci", mid],
+        &[
+            ("BOARD_CI_POLL_SECS", "0"),
+            ("STUB_GH_VERIFY_ONLY_AFTER_CI", "1"),
+            ("STUB_CI_RUN_SHA", tip),
+        ],
+    ));
+    assert!(
+        err.contains("runs ci.yml on main HEAD") && err.contains("--at-least"),
+        "{err}"
+    );
+
+    let _ = fs::remove_file(env.state("ci-dispatched"));
+    let _ = fs::remove_file(env.state("ci-polls"));
+    let out = succeeds(env.run(
+        &["--yes", "--ci", "--at-least", mid],
+        &[
+            ("BOARD_CI_POLL_SECS", "0"),
+            ("STUB_GH_VERIFY_ONLY_AFTER_CI", "1"),
+            ("STUB_CI_RUN_SHA", tip),
+        ],
+    ));
+    assert!(
+        out.contains(&format!("built newer main commit {}", &tip[..12]))
+            && out.contains(&format!("done: the server runs {}", &tip[..12])),
+        "expected --at-least --ci to advance to built main tip:\n{out}"
+    );
+    assert_eq!(env.server_head(), *tip);
+
+    // 7. --help prints the full header comment (including the final line).
+    let help = fails(env.run(&["--help"], &[]));
+    assert!(
+        help.contains("--ci") && help.contains("instead of cargo install."),
+        "truncated --help output:\n{help}"
+    );
+
+    // 8. --ci --at-least must NOT skip CI when server clone is ahead on main but its running
+    //    container is still on an older commit.
+    env.at(old);
+    git(
+        &env.root.join("server"),
+        &["checkout", "-q", "--detach", tip],
+    );
+    let _ = fs::remove_file(env.state("ci-dispatched"));
+    let _ = fs::remove_file(env.state("ci-polls"));
+    env.clear_log();
+    let out = succeeds(env.run(
+        &["--yes", "--ci", "--at-least", mid],
+        &[
+            ("BOARD_CI_POLL_SECS", "0"),
+            ("STUB_GH_VERIFY_ONLY_AFTER_CI", "1"),
+            ("STUB_CI_RUN_SHA", tip),
+        ],
+    ));
+    assert!(
+        env.read("log").contains("gh workflow run")
+            && out.contains(&format!("done: the server runs {}", &tip[..12])),
+        "stale running container on ahead clone must still dispatch CI:\n{out}\n{}",
+        env.read("log")
+    );
+
+    // 9. --ci must NOT skip CI when server already runs target sha if a remote install=image
+    //    pull=yes device still needs the attested GHCR image.
+    let vps_bin = env.root.join("state/board-svps-ci");
+    common::script::write_script(
+        &vps_bin,
+        &format!("#!/bin/sh\necho \"board 0.1.0 ({})\"\n", &old[..12]),
+    );
+    let conf = env.root.join("hosts.conf");
+    fs::write(
+        &conf,
+        format!(
+            "server board-host clone={} db={} port=7377\n\
+             device local\n\
+             device svps watch=no install=image pull=yes bin={}\n",
+            env.root.join("server").display(),
+            env.root.join("data/board.db").display(),
+            vps_bin.display(),
+        ),
+    )
+    .unwrap();
+    env.at(tip);
+    let _ = fs::remove_file(env.state("ci-dispatched"));
+    let _ = fs::remove_file(env.state("ci-polls"));
+    env.clear_log();
+    let out = succeeds(env.run(
+        &["--yes", "--ci", tip],
+        &[
+            ("BOARD_CI_POLL_SECS", "0"),
+            ("STUB_GH_VERIFY_ONLY_AFTER_CI", "1"),
+            ("STUB_CI_RUN_SHA", tip),
+            ("STUB_DOCKER_HOSTS", "svps"),
+        ],
+    ));
+    assert!(
+        env.read("log").contains("gh workflow run") && env.read("log").contains("svps pull "),
+        "remote install=image pull=yes must trigger --ci even when server already runs tip:\n{out}\n{}",
+        env.read("log")
     );
 }

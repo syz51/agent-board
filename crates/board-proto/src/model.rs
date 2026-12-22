@@ -1342,7 +1342,7 @@ pub struct Task {
     pub board: BoardSlug,
     pub parent: Option<TaskId>,
     pub title: String,
-    /// Markdown, at most 4,000 characters; written by agents, so untrusted for readers.
+    /// Markdown, at most 6,000 characters; written by agents, so untrusted for readers.
     pub body: String,
     /// How done is checked: one observable check per line.
     pub acceptance: String,

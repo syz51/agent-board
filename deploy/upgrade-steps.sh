@@ -53,9 +53,30 @@ watch_running_commit() {
 health() {
     curl -fsS --max-time 3 "http://127.0.0.1:$1/healthz" 2>/dev/null || true
 }
-compose() {
-    docker compose -f deploy/compose.yaml "$@"
-}
+compose() (
+    # Include host-specific Compose override(s) under /etc/agent-board without
+    # dirtying the server clone (for example cgroup_parent, mem_limit, and pids_limit).
+    override_dir=${BOARD_COMPOSE_OVERRIDE_DIR:-/etc/agent-board}
+    override_dir=${override_dir%/}
+    argc=$#
+    set -- "$@" -f deploy/compose.yaml
+    if [ -f "$override_dir/compose.override.yaml" ]; then
+        set -- "$@" -f "$override_dir/compose.override.yaml"
+    fi
+    for f in "$override_dir"/compose.*.yaml; do
+        [ -f "$f" ] || continue
+        case "$f" in
+        */compose.override.yaml) continue ;;
+        esac
+        set -- "$@" -f "$f"
+    done
+    while [ "$argc" -gt 0 ]; do
+        set -- "$@" "$1"
+        shift
+        argc=$((argc - 1))
+    done
+    exec docker compose "$@"
+)
 # Signs a staged board binary on a fresh temp inode with this Mac's own code-signing
 # identity, made on first use, so macOS privacy grants survive upgrades and live `$bin`
 # is never modified in place (modifying a signed Mach-O in place on Apple Silicon
@@ -282,6 +303,82 @@ EOF
         exit 1
     }
 )
+run_docker() {
+    if [ "${use_sudo_docker:-no}" = yes ]; then
+        sudo -n docker "$@"
+    else
+        docker "$@"
+    fi
+}
+run_docker_pull() {
+    pull_secs=$1 pull_target=$2
+    if [ "${use_sudo_docker:-no}" = yes ]; then
+        if [ -n "$pull_secs" ] && [ "$pull_secs" -gt 0 ] 2>/dev/null && command -v timeout >/dev/null 2>&1; then
+            sudo -n timeout "$pull_secs" docker pull --quiet "$pull_target" >/dev/null
+        else
+            sudo -n docker pull --quiet "$pull_target" >/dev/null
+        fi
+    elif [ -n "$pull_secs" ] && [ "$pull_secs" -gt 0 ] 2>/dev/null && command -v timeout >/dev/null 2>&1; then
+        timeout "$pull_secs" docker pull --quiet "$pull_target" >/dev/null
+    else
+        docker pull --quiet "$pull_target" >/dev/null
+    fi
+}
+# Atomically installs a staged board binary at $2, verifies its --version matches $3, and
+# restarts board watch when $4 is `yes` and the running daemon is not already at $3.
+install_staged_bin() {
+    staged=$1 bin=$2 short=$3 watch=$4
+    [ -s "$staged" ] || fail "staged board binary $staged is missing or empty"
+    dir=$(dirname "$bin")
+    base=$(basename "$bin")
+    # Stage into the target directory, sign on macOS, and verify --version there before
+    # moving into place, so hosts with a `noexec` /tmp mount still verify and replace
+    # atomically on a fresh signed inode.
+    if [ -d "$dir" ] && [ -w "$dir" ]; then
+        tmp_dst=$(mktemp "$dir/.${base}.new.XXXXXX") ||
+            fail "could not create temp file in $dir for $bin"
+        if ! cp "$staged" "$tmp_dst" || ! chmod 0755 "$tmp_dst"; then
+            rm -f "$tmp_dst"
+            fail "could not stage $bin in $dir"
+        fi
+        if [ "$(uname -s)" = Darwin ] && ! sign_binary "$tmp_dst" >&2; then
+            echo "upgrade: could not sign board with a lasting identity (see above), so macOS may ask again for folder access" >&2
+        fi
+        got=$(installed_bin "$tmp_dst")
+        if [ "$got" != "$short" ]; then
+            rm -f "$tmp_dst"
+            fail "staged binary reported '${got:-nothing}', not '$short' (check target OS/arch matches the server image)"
+        fi
+        if ! mv -f "$tmp_dst" "$bin"; then
+            rm -f "$tmp_dst"
+            fail "could not replace $bin"
+        fi
+    else
+        tmp_dst="$dir/.${base}.new.$$"
+        if ! sudo -n install -m 0755 -o root -g root "$staged" "$tmp_dst"; then
+            sudo -n rm -f "$tmp_dst" 2>/dev/null || true
+            fail "could not stage $bin in $dir (needs write access to $dir or passwordless sudo)"
+        fi
+        got=$(installed_bin "$tmp_dst")
+        if [ "$got" != "$short" ]; then
+            sudo -n rm -f "$tmp_dst" 2>/dev/null || true
+            fail "staged binary reported '${got:-nothing}', not '$short' (check target OS/arch matches the server image)"
+        fi
+        if ! sudo -n mv -f "$tmp_dst" "$bin"; then
+            sudo -n rm -f "$tmp_dst" 2>/dev/null || true
+            fail "could not replace $bin (needs write access to $dir or passwordless sudo)"
+        fi
+    fi
+    if [ "$watch" = yes ] && [ "$(watch_running_commit)" != "$short" ]; then
+        case "$(uname -s)" in
+        Darwin) restart_watch_darwin ;;
+        *) systemctl --user restart agent-board-watch.service ;;
+        esac || fail "board $short is installed at $bin but board watch did not restart: set watch=no for a host that runs no board watch"
+    fi
+    rev=$(installed_bin "$bin")
+    [ "$rev" = "$short" ] || fail "$bin reports ${rev:-nothing}, not $short"
+    echo "$rev"
+}
 action=$1
 shift
 case "$action" in
@@ -300,8 +397,8 @@ server-lock)
     lock="$(git rev-parse --git-dir)/agent-board-upgrade.lock"
     if ! mkdir "$lock" 2>/dev/null; then
         owner=$(cat "$lock/owner" 2>/dev/null || echo unknown)
-        if [ -n "$(find "$lock" -maxdepth 0 -mmin +120)" ]; then
-            echo "upgrade: replacing the lock of upgrade $owner, which is over 2 hours old" >&2
+        if [ -n "$(find "$lock" -maxdepth 0 -mmin +30)" ]; then
+            echo "upgrade: replacing the lock of upgrade $owner, which has been idle for over 30 minutes" >&2
             rm -rf "$lock"
             mkdir "$lock"
         else
@@ -309,6 +406,13 @@ server-lock)
         fi
     fi
     echo "$2" >"$lock/owner"
+    ;;
+server-lock-touch)
+    cd "$1"
+    lock="$(git rev-parse --git-dir)/agent-board-upgrade.lock"
+    if [ "$(cat "$lock/owner" 2>/dev/null)" = "$2" ]; then
+        touch "$lock"
+    fi
     ;;
 server-unlock)
     cd "$1"
@@ -321,8 +425,25 @@ server-upgrade)
     clone=$1 port=$2 db=$3 url=$4 sha=$5 token=$6 image=$7
     cd "$clone"
     git_dir=$(git rev-parse --git-dir)
-    [ "$(cat "$git_dir/agent-board-upgrade.lock/owner" 2>/dev/null)" = "$token" ] ||
+    lock="$git_dir/agent-board-upgrade.lock"
+    [ "$(cat "$lock/owner" 2>/dev/null)" = "$token" ] ||
         fail "this run no longer holds the upgrade lock in $clone: run again"
+    # Keep the lock mtime fresh during long --build or image pull steps so the 30-minute
+    # idle-lock reaper never replaces a legitimately running server upgrade. Redirect stdio
+    # and kill the child sleep on TERM so ssh/test pipes close immediately on exit.
+    (
+        sleep_pid=""
+        trap 'if [ -n "$sleep_pid" ]; then kill "$sleep_pid" >/dev/null 2>&1 || true; fi; exit 0' TERM INT HUP
+        while [ "$(cat "$lock/owner" 2>/dev/null)" = "$token" ]; do
+            touch "$lock" 2>/dev/null || true
+            sleep 60 &
+            sleep_pid=$!
+            wait "$sleep_pid" 2>/dev/null || break
+            sleep_pid=""
+        done
+    ) </dev/null >/dev/null 2>&1 &
+    lock_hb_pid=$!
+    trap 'kill "$lock_hb_pid" >/dev/null 2>&1 || true; wait "$lock_hb_pid" >/dev/null 2>&1 || true' EXIT
     data=$(dirname "$db")
     if [ ! -r "$data" ] || [ ! -w "$data" ]; then
         fail "$(id -un) cannot read and write $data, where the backup goes: run the server steps as root"
@@ -357,8 +478,34 @@ server-upgrade)
     fi
     ts=$(date -u +%Y%m%dT%H%M%SZ)
     backup="$data/pre-upgrade-$ts.db"
-    if ! compose exec -T board board admin backup --db "$db" --out "$backup" >/dev/null ||
-        [ ! -s "$backup" ]; then
+    backup_lock="$db.host-backup.lock"
+    backup_lock_wait=${BOARD_BACKUP_LOCK_WAIT:-300}
+    case "$backup_lock_wait" in
+    '' | *[!0-9]*)
+        undo
+        fail "BOARD_BACKUP_LOCK_WAIT must be a non-negative integer number of seconds (got '$backup_lock_wait')"
+        ;;
+    esac
+    # Serialize with deploy/backup.sh so pre-upgrade and scheduled VACUUM INTO scans never
+    # overlap, including while the running container still executes an older board image.
+    backup_rc=0
+    if command -v flock >/dev/null 2>&1; then
+        (
+            if [ "$backup_lock_wait" = 0 ]; then
+                flock -n 9 || exit 75
+            else
+                flock -w "$backup_lock_wait" 9 || exit 75
+            fi
+            compose exec -T board board admin backup --db "$db" --out "$backup" >/dev/null
+        ) 9>>"$backup_lock" || backup_rc=$?
+    else
+        compose exec -T board board admin backup --db "$db" --out "$backup" >/dev/null || backup_rc=$?
+    fi
+    if [ "$backup_rc" -eq 75 ]; then
+        undo
+        fail "timed out after ${backup_lock_wait}s waiting for the backup lock $backup_lock, so the old server keeps running and the clone is back at $prev: wait for the running backup to finish and run again"
+    fi
+    if [ "$backup_rc" -ne 0 ] || [ ! -s "$backup" ]; then
         undo
         fail "the backup to $backup failed, so the old server keeps running and the clone is back at $prev: check 'docker compose -f $clone/deploy/compose.yaml ps' and the container's logs. A server that is not running needs the manual steps in docs/DEPLOY.md"
     fi
@@ -427,17 +574,141 @@ server-upgrade)
 server-extract-bin)
     # Extracts /usr/local/bin/board from the server's agent-board:local image onto stdout.
     # Diagnostics go to stderr so stdout carries only the binary.
+    tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/agent-board-extract.XXXXXX") ||
+        fail "mktemp failed on server while extracting board binary"
+    cid=""
+    trap 'rm -rf "$tmp_dir"; [ -z "$cid" ] || docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
     cid=$(docker create agent-board:local 2>/dev/null) ||
         fail "docker create agent-board:local failed on server: cannot extract board binary"
-    tmp=$(mktemp) || {
-        docker rm -f "$cid" >/dev/null 2>&1 || true
-        fail "mktemp failed on server while extracting board binary"
-    }
-    trap 'rm -f "$tmp"; docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
-    docker cp "$cid:/usr/local/bin/board" "$tmp" >&2 ||
+    docker cp "$cid:/usr/local/bin/board" "$tmp_dir/board" >&2 ||
         fail "docker cp /usr/local/bin/board from agent-board:local failed"
-    [ -s "$tmp" ] || fail "extracted /usr/local/bin/board from agent-board:local is empty"
-    cat "$tmp"
+    docker rm -f "$cid" >/dev/null 2>&1 || true
+    cid=""
+    [ -s "$tmp_dir/board" ] || fail "extracted /usr/local/bin/board from agent-board:local is empty"
+    cat "$tmp_dir/board"
+    ;;
+server-extract-bin-gz)
+    # Extracts /usr/local/bin/board from agent-board:local, gzip-compressed on stdout.
+    # Exits 75 if gzip is unavailable so upgrade.sh can fall back to uncompressed transfer.
+    command -v gzip >/dev/null 2>&1 || exit 75
+    tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/agent-board-extract.XXXXXX") ||
+        fail "mktemp failed on server while extracting board binary"
+    cid=""
+    trap 'rm -rf "$tmp_dir"; [ -z "$cid" ] || docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+    cid=$(docker create agent-board:local 2>/dev/null) ||
+        fail "docker create agent-board:local failed on server: cannot extract board binary"
+    docker cp "$cid:/usr/local/bin/board" "$tmp_dir/board" >&2 ||
+        fail "docker cp /usr/local/bin/board from agent-board:local failed"
+    docker rm -f "$cid" >/dev/null 2>&1 || true
+    cid=""
+    [ -s "$tmp_dir/board" ] || fail "extracted /usr/local/bin/board from agent-board:local is empty"
+    gzip -c "$tmp_dir/board"
+    ;;
+device-install-local-image)
+    # Installs /usr/local/bin/board directly from agent-board:local on the server host
+    # without copying the binary through the operator machine.
+    bin=$1 short=$2 watch=$3
+    tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/agent-board-upgrade.XXXXXX") ||
+        fail "mktemp failed while staging board binary"
+    cid=""
+    trap 'rm -rf "$tmp_dir"; [ -z "$cid" ] || docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+    cid=$(docker create agent-board:local 2>/dev/null) ||
+        fail "docker create agent-board:local failed on server: cannot extract board binary"
+    docker cp "$cid:/usr/local/bin/board" "$tmp_dir/board" >&2 ||
+        fail "docker cp /usr/local/bin/board from agent-board:local failed"
+    docker rm -f "$cid" >/dev/null 2>&1 || true
+    cid=""
+    [ -s "$tmp_dir/board" ] || fail "extracted /usr/local/bin/board from agent-board:local is empty"
+    install_staged_bin "$tmp_dir/board" "$bin" "$short" "$watch"
+    ;;
+device-install-pull-image)
+    # Pulls a provenance-verified digest image directly on a Docker-enabled Linux amd64
+    # host, extracts /usr/local/bin/board, installs it, and removes the temporary image.
+    # Exits 75 if OS/arch/Docker/pull/extract is unavailable so upgrade.sh can fall back.
+    img=$1 bin=$2 short=$3 watch=$4 pull_timeout=${5:-180} fallback_img=${6:-}
+    case "$img" in
+    *@sha256:*) ;;
+    *) fail "refusing to pull unpinned image '$img'" ;;
+    esac
+    if [ -n "$fallback_img" ]; then
+        case "$fallback_img" in
+        *@sha256:*) ;;
+        *) fail "refusing to pull unpinned fallback image '$fallback_img'" ;;
+        esac
+    fi
+    if [ "$(uname -s)" != Linux ]; then
+        echo "upgrade: direct image pull requires Linux (host is $(uname -s))" >&2
+        exit 75
+    fi
+    case "$(uname -m)" in
+    x86_64 | amd64) ;;
+    *)
+        echo "upgrade: direct image pull requires linux/amd64 (host is $(uname -m))" >&2
+        exit 75
+        ;;
+    esac
+    if ! command -v docker >/dev/null 2>&1; then
+        echo "upgrade: docker is not installed on host" >&2
+        exit 75
+    fi
+    use_sudo_docker=no
+    if docker info >/dev/null 2>&1; then
+        use_sudo_docker=no
+    elif command -v sudo >/dev/null 2>&1 && sudo -n docker info >/dev/null 2>&1; then
+        use_sudo_docker=yes
+    else
+        echo "upgrade: docker daemon is not reachable on host" >&2
+        exit 75
+    fi
+    tmp_dir=""
+    cid=""
+    pulled_img=""
+    active_img=$img
+    cleanup_pull() {
+        [ -z "$tmp_dir" ] || rm -rf "$tmp_dir"
+        if [ -n "$cid" ]; then
+            run_docker rm -f "$cid" >/dev/null 2>&1 || true
+        fi
+        if [ -n "$pulled_img" ]; then
+            run_docker image rm "$pulled_img" >/dev/null 2>&1 || true
+        fi
+    }
+    trap cleanup_pull EXIT
+    if ! run_docker image inspect "$active_img" >/dev/null 2>&1; then
+        if run_docker_pull "$pull_timeout" "$active_img"; then
+            pulled_img=$active_img
+        elif [ -n "$fallback_img" ]; then
+            echo "upgrade: docker pull $active_img failed or timed out (${pull_timeout}s); trying $fallback_img" >&2
+            active_img=$fallback_img
+            if ! run_docker image inspect "$active_img" >/dev/null 2>&1; then
+                if ! run_docker_pull "$pull_timeout" "$active_img"; then
+                    echo "upgrade: docker pull $active_img failed or timed out (${pull_timeout}s) on host" >&2
+                    exit 75
+                fi
+                pulled_img=$active_img
+            fi
+        else
+            echo "upgrade: docker pull $active_img failed or timed out (${pull_timeout}s) on host" >&2
+            exit 75
+        fi
+    fi
+    tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/agent-board-upgrade.XXXXXX") ||
+        fail "mktemp failed while staging board binary"
+    cid=$(run_docker create "$active_img" 2>/dev/null) || {
+        echo "upgrade: docker create $active_img failed on host" >&2
+        exit 75
+    }
+    if ! run_docker cp "$cid:/usr/local/bin/board" "$tmp_dir/board" >&2; then
+        echo "upgrade: docker cp /usr/local/bin/board from $active_img failed on host" >&2
+        exit 75
+    fi
+    run_docker rm -f "$cid" >/dev/null 2>&1 || true
+    cid=""
+    [ -s "$tmp_dir/board" ] || {
+        echo "upgrade: extracted /usr/local/bin/board from $active_img is empty" >&2
+        exit 75
+    }
+    install_staged_bin "$tmp_dir/board" "$bin" "$short" "$watch"
     ;;
 device-status)
     rev=$(installed_device)
@@ -461,56 +732,7 @@ device-rm-tmp)
 device-install-bin)
     staged=$1 bin=$2 short=$3 watch=$4
     trap 'rm -f "$staged"' EXIT
-    [ -s "$staged" ] || fail "staged board binary $staged is missing or empty"
-    dir=$(dirname "$bin")
-    base=$(basename "$bin")
-    # Stage into the target directory, sign on macOS, and verify --version there before
-    # moving into place, so hosts with a `noexec` /tmp mount still verify and replace
-    # atomically on a fresh signed inode.
-    if [ -d "$dir" ] && [ -w "$dir" ]; then
-        tmp_dst=$(mktemp "$dir/.${base}.new.XXXXXX") ||
-            fail "could not create temp file in $dir for $bin"
-        if ! cp "$staged" "$tmp_dst" || ! chmod 0755 "$tmp_dst"; then
-            rm -f "$tmp_dst"
-            fail "could not stage $bin in $dir"
-        fi
-        if [ "$(uname -s)" = Darwin ] && ! sign_binary "$tmp_dst" >&2; then
-            echo "upgrade: could not sign board with a lasting identity (see above), so macOS may ask again for folder access" >&2
-        fi
-        got=$(installed_bin "$tmp_dst")
-        if [ "$got" != "$short" ]; then
-            rm -f "$tmp_dst"
-            fail "staged binary reported '${got:-nothing}', not '$short' (check target OS/arch matches the server image)"
-        fi
-        if ! mv -f "$tmp_dst" "$bin"; then
-            rm -f "$tmp_dst"
-            fail "could not replace $bin"
-        fi
-    else
-        tmp_dst="$dir/.${base}.new.$$"
-        if ! sudo -n install -m 0755 -o root -g root "$staged" "$tmp_dst"; then
-            sudo -n rm -f "$tmp_dst" 2>/dev/null || true
-            fail "could not stage $bin in $dir (needs write access to $dir or passwordless sudo)"
-        fi
-        got=$(installed_bin "$tmp_dst")
-        if [ "$got" != "$short" ]; then
-            sudo -n rm -f "$tmp_dst" 2>/dev/null || true
-            fail "staged binary reported '${got:-nothing}', not '$short' (check target OS/arch matches the server image)"
-        fi
-        if ! sudo -n mv -f "$tmp_dst" "$bin"; then
-            sudo -n rm -f "$tmp_dst" 2>/dev/null || true
-            fail "could not replace $bin (needs write access to $dir or passwordless sudo)"
-        fi
-    fi
-    if [ "$watch" = yes ] && [ "$(watch_running_commit)" != "$short" ]; then
-        case "$(uname -s)" in
-        Darwin) restart_watch_darwin ;;
-        *) systemctl --user restart agent-board-watch.service ;;
-        esac || fail "board $short is installed at $bin but board watch did not restart: set watch=no for a host that runs no board watch"
-    fi
-    rev=$(installed_bin "$bin")
-    [ "$rev" = "$short" ] || fail "$bin reports ${rev:-nothing}, not $short"
-    echo "$rev"
+    install_staged_bin "$staged" "$bin" "$short" "$watch"
     ;;
 device-restart-watch)
     bin=$1 short=$2

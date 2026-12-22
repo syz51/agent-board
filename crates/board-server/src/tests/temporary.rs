@@ -755,11 +755,11 @@ async fn a_board_used_after_it_was_found_due_is_kept() {
 
 #[tokio::test]
 async fn the_sweeper_task_closes_idle_temporary_boards() {
-    let t = T::new();
+    let t = T::with(|cfg| cfg.defaults.sweeper_initial_delay_secs = 0);
     temporary_board(&t, "scratch").await;
     t.advance(close_after());
     let task = crate::spawn_sweeper(t.state.clone());
-    // The first tick runs at once.
+    // With `sweeper_initial_delay_secs = 0`, the first tick runs at once.
     for _ in 0..200 {
         if status(&t, "scratch").await == "closed" {
             break;
@@ -775,6 +775,38 @@ async fn the_sweeper_task_closes_idle_temporary_boards() {
     t.state.shutdown();
     task.await.unwrap();
     assert_eq!(t.strings(RUNS), [(up + 5000).to_string()]);
+}
+
+#[tokio::test]
+async fn the_sweeper_task_delays_its_initial_tick_by_default() {
+    assert!(
+        crate::Settings::default().sweeper_initial_delay_secs > 0,
+        "default sweeper_initial_delay_secs must delay startup sweeps"
+    );
+    let t = T::with(|cfg| cfg.defaults.sweeper_initial_delay_secs = 1);
+    temporary_board(&t, "scratch").await;
+    t.advance(close_after());
+
+    let (_, writes_before) = t.state.db().transactions();
+    let task = crate::spawn_sweeper(t.state.clone());
+
+    // Immediately after startup (well before the 1s delay), the sweeper must NOT lock the
+    // writer at t=0.
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert_eq!(t.state.db().transactions().1, writes_before);
+    assert_eq!(status(&t, "scratch").await, "active");
+
+    // Once the initial delay elapses, the first sweep runs and closes the idle board.
+    for _ in 0..200 {
+        if status(&t, "scratch").await == "closed" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(status(&t, "scratch").await, "closed");
+
+    t.state.shutdown();
+    task.await.unwrap();
 }
 
 async fn close_and_delete(t: &T, slug: &str) {

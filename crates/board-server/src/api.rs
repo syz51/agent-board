@@ -2,7 +2,10 @@
 //! Rules live in `ops`; handlers check who may act, validate input, then run one
 //! transaction.
 
-use axum::extract::{FromRequest, FromRequestParts, MatchedPath, Path, Request, State};
+use axum::extract::rejection::RawPathParamsRejection;
+use axum::extract::{
+    FromRequest, FromRequestParts, MatchedPath, Path, RawPathParams, Request, State,
+};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -11,23 +14,23 @@ use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use board_proto::{
     AGENT_HEADER, AddNote, AdminUpdateDevice, Agent, AgentId, AgentState, AgentStateUpdate,
-    AnswerAsk, ApiError, ApprovedAskAnswer, ApprovedBoardChange, ApprovedTaskTake,
-    ApprovedUsageReserve, Ask, AskStatus, Board, BoardSlug, CancelRunRequest, CancelRunResponse,
-    ClaimCoordinator, ClientError, CreateAsk, CreateBoard, CreateDevice, CreateFeedback,
-    CreateLeases, CreateRun, CreateTask, CreatedAsk, DeviceEntry, DeviceHeartbeat, DeviceInfo,
-    DeviceName, DeviceRpcCall, DeviceRpcReply, DeviceRpcRequest, DeviceRpcResponse, DeviceToken,
-    DispatchClaimRequest, DispatchClaimResponse, DoneTask, ErrorCode, ErrorLog, FeedbackResult,
-    Handoff, HealthOverview, HealthRefreshFailure, HealthRefreshResponse, HostHealthAck,
-    HostHealthReport, HostSchedulesAck, Judge, LeaseResult, MarkSeen, Note, PostHostSchedules,
-    PushRunEvents, PutHandoff, PutSchedulerPolicy, PutUsageBucket, PutUsageBucketReserve,
-    RUN_EVENTS_LIMIT_DEFAULT, RUN_EVENTS_LIMIT_MAX, RankTasks, RankedTasks, RegisterAgent,
-    RegisterJudge, ReportUsage, ResolveFeedback, Run, RunEventRecord, RunFilter, RunId, Said,
-    ScheduleCategory, ScheduleHistoryResponse, ScheduleListResponse, ScheduleSource, ScheduleState,
-    SchedulerEvaluation, SchedulerEvaluationsResponse, SchedulerPolicy, SchedulerPolicyResponse,
-    SchedulerStats, SeenCursor, Snapshot, SnapshotFormat, SnapshotKind, Stats, SteerRunRequest,
-    SteerRunResponse, StickyWake, Task, TaskAction, TaskDetail, TaskId, TaskStatus, Timestamp,
-    TouchResult, Touches, UpdateBoard, UpdateRun, UpdateTask, Updates, Usage, UsageBucket,
-    UsageReserve,
+    AnswerAsk, ApiError, ApprovedAskAnswer, ApprovedBoardChange, ApprovedProposalAccept,
+    ApprovedTaskTake, ApprovedUsageReserve, Ask, AskStatus, Board, BoardSlug, CancelRunRequest,
+    CancelRunResponse, ClaimCoordinator, ClientError, CreateAsk, CreateBoard, CreateDevice,
+    CreateFeedback, CreateLeases, CreateRun, CreateTask, CreatedAsk, DeviceEntry, DeviceHeartbeat,
+    DeviceInfo, DeviceName, DeviceRpcCall, DeviceRpcReply, DeviceRpcRequest, DeviceRpcResponse,
+    DeviceToken, DispatchClaimRequest, DispatchClaimResponse, DoneTask, ErrorCode, ErrorLog,
+    EventType, FeedbackResult, Handoff, HealthOverview, HealthRefreshFailure,
+    HealthRefreshResponse, HostHealthAck, HostHealthReport, HostSchedulesAck, Judge, LeaseResult,
+    MarkSeen, Note, PostHostSchedules, PushRunEvents, PutHandoff, PutSchedulerPolicy,
+    PutUsageBucket, PutUsageBucketReserve, RUN_EVENTS_LIMIT_DEFAULT, RUN_EVENTS_LIMIT_MAX,
+    RankTasks, RankedTasks, RegisterAgent, RegisterJudge, ReportUsage, ResolveFeedback, Run,
+    RunEventRecord, RunFilter, RunId, Said, ScheduleCategory, ScheduleHistoryResponse,
+    ScheduleListResponse, ScheduleSource, ScheduleState, SchedulerEvaluation,
+    SchedulerEvaluationsResponse, SchedulerPolicy, SchedulerPolicyResponse, SchedulerStats,
+    SeenCursor, Snapshot, SnapshotFormat, SnapshotKind, Stats, SteerRunRequest, SteerRunResponse,
+    StickyWake, Task, TaskAction, TaskDetail, TaskId, TaskStatus, Timestamp, TouchResult, Touches,
+    UpdateBoard, UpdateRun, UpdateTask, Updates, Usage, UsageBucket, UsageReserve,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -143,6 +146,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/tasks/{id}/release", post(release_task))
         .route("/tasks/{id}/take", post(take_task))
         .route("/tasks/{id}/approved-take", post(approved_take_task))
+        .route("/tasks/{id}/approved-accept", post(approved_accept_task))
         .route("/tasks/{id}/done", post(done_task))
         .route("/tasks/{id}/notes", post(add_note))
         .route("/leases", post(create_leases))
@@ -197,23 +201,43 @@ async fn unknown_api() -> Error {
     )
 }
 
+/// Whether `matched` (a `/v1` route template) names a target task id in `{id}`.
+/// Other `{id}` routes name agents, runs, asks, leases, wakes or RPC calls and stay `None`.
+fn is_task_id_route(matched: &str) -> bool {
+    matched == "/v1/tasks/{id}"
+        || matched.starts_with("/v1/tasks/{id}/")
+        || matched == "/v1/feedback/{id}/resolve"
+}
+
 /// Records every error answered to an agent's request (one that sends `X-Board-Agent`),
 /// except expected ones (`ops::feedback::is_expected`), for the feedback signals
 /// (`ops::feedback::record_error`). Expected errors are skipped before the credentials are
 /// checked, so they cost no read or write. Recording never changes the answer; a failure
 /// to record is logged.
-async fn record_errors(State(state): State<AppState>, req: Request, next: Next) -> Response {
+async fn record_errors(
+    State(state): State<AppState>,
+    params: std::result::Result<RawPathParams, RawPathParamsRejection>,
+    req: Request,
+    next: Next,
+) -> Response {
     let named_agent = req.headers().contains_key(AGENT_HEADER);
     let headers = named_agent.then(|| req.headers().clone());
-    let route = format!(
-        "{} {}",
-        req.method(),
-        req.extensions()
-            .get::<MatchedPath>()
-            .map_or("(no route)", MatchedPath::as_str)
-    );
+    let matched = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map(MatchedPath::as_str);
+    let route = format!("{} {}", req.method(), matched.unwrap_or("(no route)"));
+    let task = if named_agent && matched.is_some_and(is_task_id_route) {
+        params.ok().and_then(|p| {
+            p.iter()
+                .find_map(|(k, v)| (k == "id").then(|| v.to_owned()))
+        })
+    } else {
+        None
+    };
     let response = next.run(req).await;
-    if let Some(headers) = headers
+    if response.status() != StatusCode::SERVICE_UNAVAILABLE
+        && let Some(headers) = headers
         && let Some(error) = response.extensions().get::<ApiError>()
         && !feedback::is_expected(error.code, &route, &error.message)
         // Only authenticated callers: a request without a valid token never writes.
@@ -225,6 +249,7 @@ async fn record_errors(State(state): State<AppState>, req: Request, next: Next) 
             route,
             message: error.message.clone(),
             source: feedback::ErrorSource::Server,
+            task,
         };
         if let Err(error) = state
             .write(move |cx| feedback::record_error(cx, seen))
@@ -1109,6 +1134,36 @@ async fn approved_take_task(
     ))
 }
 
+/// `POST /v1/tasks/{id}/approved-accept`: accepts/promotes a pending proposal (and optionally
+/// sets priority, ranks to top, or claims it) when the user explicitly approved it in their
+/// own words (`board approved accept`).
+async fn approved_accept_task(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(id): Path<String>,
+    Body(req): Body<ApprovedProposalAccept>,
+) -> Result<Json<Task>> {
+    if !caller.is_user() {
+        return Err(forbidden(
+            "only the user's login may apply an approved proposal accept",
+            "run `board approved accept <id> --said \"<their words>\"` where the user home \
+             holds a login with a token created with --user",
+        ));
+    }
+    let id = parse_task_id(&id)?;
+    tasks::validate_approved_accept(&req)?;
+    let agent = caller.agent()?.clone();
+    let device = caller.device().cloned();
+    Ok(Json(
+        state
+            .write(move |cx| {
+                get_agent(cx, &agent)?;
+                tasks::approved_accept(cx, &id, &agent, &req, device.as_ref())
+            })
+            .await?,
+    ))
+}
+
 async fn done_task(
     State(state): State<AppState>,
     caller: Caller,
@@ -1370,7 +1425,42 @@ async fn show_snapshot(
 struct EventsQuery {
     since: Option<i64>,
     board: Option<BoardSlug>,
+    #[serde(rename = "type")]
+    event_type: Option<String>,
     limit: Option<u32>,
+}
+
+fn parse_event_types(raw: Option<&str>) -> Result<Vec<EventType>> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let mut types = Vec::new();
+    for part in raw.split(',') {
+        let name = part.trim();
+        if name.is_empty() {
+            return Err(invalid(
+                "empty event type in type filter",
+                "send comma-separated event types such as type=board_updated,task_done (see board log --help)",
+            ));
+        }
+        let parsed: EventType =
+            serde_json::from_value(serde_json::Value::String(name.to_owned())).map_err(|_| {
+                invalid(
+                    format!("unknown event type {name:?}"),
+                    "send valid event types (for example board_updated, task_done, ask_created; see board log --help or docs/API.md)",
+                )
+            })?;
+        if parsed == EventType::Unknown {
+            return Err(invalid(
+                format!("unknown event type {name:?}"),
+                "send valid event types (for example board_updated, task_done, ask_created; see board log --help or docs/API.md)",
+            ));
+        }
+        if !types.contains(&parsed) {
+            types.push(parsed);
+        }
+    }
+    Ok(types)
 }
 
 async fn show_events(
@@ -1379,6 +1469,7 @@ async fn show_events(
     headers: HeaderMap,
     Q(q): Q<EventsQuery>,
 ) -> Result<Response> {
+    let types = parse_event_types(q.event_type.as_deref())?;
     let wants_stream = headers
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
@@ -1399,7 +1490,7 @@ async fn show_events(
             })
             .transpose()?;
         let since = resume.or(q.since).unwrap_or(0);
-        return Ok(events::stream(state, since, q.board).into_response());
+        return Ok(events::stream(state, since, q.board, types).into_response());
     }
     let since = q.since.unwrap_or(0);
     let limit = q
@@ -1407,7 +1498,7 @@ async fn show_events(
         .unwrap_or(events::DEFAULT_LIMIT)
         .clamp(1, events::MAX_LIMIT);
     let page = state
-        .read(move |cx| events::page(cx, since, q.board.as_ref(), limit))
+        .read(move |cx| events::page(cx, since, q.board.as_ref(), &types, limit))
         .await?;
     Ok(Json(page).into_response())
 }

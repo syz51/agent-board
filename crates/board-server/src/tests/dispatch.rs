@@ -10240,3 +10240,691 @@ async fn git_cloneable_without_on_demand_feature_does_not_bypass_warm_repo_check
     assert_eq!(resp["claimed"][0]["board"], "kb-rag");
     assert_eq!(resp["claimed"][0]["run"]["kind"], "verdict");
 }
+
+#[tokio::test]
+async fn after_merge_deploy_does_not_block_pre_merge_and_review_cap_separates_post_merge() {
+    let t = T::new();
+    let tok = create_device(&t, "mac-pro").await;
+    t.register(WORKER, Some(REPO), Some("main")).await;
+    let reviewer = "t3:reviewer-backlog";
+    let dispatch_agent = "dispatch:mac-pro";
+    t.register(reviewer, Some(REPO), Some("main")).await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "POST",
+            "/v1/agents",
+            Some(dispatch_agent),
+            Some(json!({
+                "id": dispatch_agent,
+                "runtime": "antigravity",
+                "device": "mac-pro",
+                "role": "coordinator",
+                "repo": REPO,
+                "branch": "main",
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+    // parallel_tasks=1 => pre-merge review_backlog_limit=3, post-merge deploy_backlog_limit=20.
+    autopilot_board(&t, "proj", &[REPO], 1).await;
+    let hb = json!({
+        "os": "macos",
+        "arch": "arm64",
+        "capacity": { "weight_units": 12, "mem_gib": 32, "cpu_cores": 10 },
+        "free_units": 12,
+        "capabilities": ["os:macos", "deploy:upgrade-conf"],
+        "runners": ["t3", "acp", "deterministic"],
+        "repos": [REPO],
+    });
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PUT",
+            "/v1/devices/mac-pro/heartbeat",
+            None,
+            Some(hb)
+        )
+        .await
+        .0,
+        200
+    );
+
+    // Helper: create a task in `review` with a registered standing `review: pass` requiring
+    // `after merge: deploy/upgrade.sh --yes`, optionally already marked merged.
+    let make_review_task = |title: &str, pr_num: u32, merged: bool| {
+        let t = &t;
+        let tok = &tok;
+        let title = title.to_owned();
+        async move {
+            let tid = t.task(WORKER, "proj", &title).await;
+            t.claim(WORKER, &tid).await;
+            let (s, body) = send_as(
+                t,
+                tok,
+                "PATCH",
+                &format!("/v1/tasks/{tid}"),
+                Some(WORKER),
+                Some(json!({ "agent": WORKER, "version": 2, "status": "review" })),
+            )
+            .await;
+            assert_eq!(s, 200, "{body}");
+            let (s, run) = send_as(
+                t,
+                tok,
+                "POST",
+                "/v1/runs",
+                None,
+                Some(json!({
+                    "task_id": tid,
+                    "board": "proj",
+                    "kind": "review",
+                    "origin": "managed",
+                    "device": "mac-pro",
+                    "runner": "acp",
+                    "agent_id": reviewer,
+                })),
+            )
+            .await;
+            assert_eq!(s, 200, "{run}");
+            let rid = run["id"].as_str().unwrap();
+            assert_eq!(
+                send_as(
+                    t,
+                    tok,
+                    "PATCH",
+                    &format!("/v1/runs/{rid}"),
+                    None,
+                    Some(json!({ "state": "running" })),
+                )
+                .await
+                .0,
+                200
+            );
+            let sha = format!("{:040x}", pr_num);
+            let (s, note) = send_as(
+                t,
+                tok,
+                "POST",
+                &format!("/v1/tasks/{tid}/notes"),
+                Some(reviewer),
+                Some(json!({
+                    "agent": reviewer,
+                    "kind": "decision",
+                    "text": format!(
+                        "review: pass. Checked.\ncheck: cargo test => 0\nafter merge: deploy/upgrade.sh --yes\nhead: {sha}\npr: https://github.com/o/r/pull/{pr_num}"
+                    ),
+                })),
+            )
+            .await;
+            assert_eq!(s, 200, "{note}");
+            let pass_id = note["id"].as_i64().unwrap();
+            assert_eq!(
+                send_as(
+                    t,
+                    tok,
+                    "PATCH",
+                    &format!("/v1/runs/{rid}"),
+                    None,
+                    Some(json!({ "state": "succeeded" })),
+                )
+                .await
+                .0,
+                200
+            );
+            if merged {
+                assert_eq!(
+                    send_as(
+                        t,
+                        tok,
+                        "POST",
+                        &format!("/v1/tasks/{tid}/notes"),
+                        Some(dispatch_agent),
+                        Some(json!({
+                            "agent": dispatch_agent,
+                            "kind": "note",
+                            "text": format!(
+                                "note: merged; waiting for after-merge checks (pass #{pass_id}):\npr: https://github.com/o/r/pull/{pr_num}\ncommit: {sha}\nbase: main\nleft: deploy/upgrade.sh --yes"
+                            ),
+                        })),
+                    )
+                    .await
+                    .0,
+                    200
+                );
+            }
+            tid
+        }
+    };
+
+    // 1. Create 3 already-merged tasks (at the old pre-merge review_backlog_limit=3) plus
+    //    1 pre-merge passed PR and 1 ready worker task.
+    let _m1 = make_review_task("Merged deploy 1", 101, true).await;
+    let _m2 = make_review_task("Merged deploy 2", 102, true).await;
+    let _m3 = make_review_task("Merged deploy 3", 103, true).await;
+    let pre_merge = make_review_task("Pre-merge PR", 104, false).await;
+    let ready_worker = t.task(WORKER, "proj", "New worker task").await;
+
+    // Advance past deploy_batch_debounce_secs (300s) so the deploy train flushes even while
+    // `pre_merge` is in flight.
+    t.advance(TimeDelta::seconds(301));
+
+    // 2. Claim both `after-merge-deploy` AND pre-merge `merge` AND `worker` in one pass:
+    //    - `after-merge-deploy` holds `repo:<repo>:deploy`, NOT `repo:<repo>:merge`, so
+    //      `pre_merge` claims `merge` concurrently!
+    //    - The 3 merged deploy-waiting tasks do NOT trip pre-merge `review_backlog_limit` (3),
+    //      so `ready_worker` STILL claims `worker`!
+    let (s, resp) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-pro",
+            "free_units": 12,
+            "runners": ["t3", "acp", "deterministic"],
+            "capabilities": ["os:macos", "deploy:upgrade-conf"],
+            "repos": [REPO],
+            "supported_kinds": ["merge", "worker"],
+            "max_claims": 4,
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{resp}");
+    let claimed = resp["claimed"].as_array().unwrap();
+    let has_deploy = claimed.iter().any(|c| {
+        c["run"]["kind"] == "merge"
+            && c["run"]["title"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("after-merge-deploy ")
+    });
+    let has_pre_merge = claimed
+        .iter()
+        .any(|c| c["run"]["kind"] == "merge" && c["task_id"].as_str() == Some(pre_merge.as_str()));
+    let has_worker = claimed.iter().any(|c| {
+        c["run"]["kind"] == "worker" && c["task_id"].as_str() == Some(ready_worker.as_str())
+    });
+    assert!(
+        has_deploy && has_pre_merge,
+        "after-merge-deploy must not block pre-merge PR merge on repo:<repo>:merge: {resp}"
+    );
+    assert!(
+        has_worker,
+        "3 already-merged deploy-waiting tasks must not pause new workers under pre-merge review_backlog_limit=3: {resp}"
+    );
+
+    // 3. Once post-merge deploy-waiting tasks hit deploy_backlog_limit (20 for parallel_tasks=1,
+    //    deploy_batch_max_size=10), new workers ARE paused with a distinct deploy-backlog hold.
+    let worker_run_id = claimed
+        .iter()
+        .find(|c| c["run"]["kind"] == "worker")
+        .unwrap()["run"]["id"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{worker_run_id}"),
+            None,
+            Some(json!({ "state": "cancelled" })),
+        )
+        .await
+        .0,
+        200
+    );
+    for idx in 4..=20 {
+        let _ = make_review_task(&format!("Merged deploy {idx}"), 100 + idx, true).await;
+    }
+    let (s, held) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-pro",
+            "free_units": 12,
+            "runners": ["t3"],
+            "capabilities": ["os:macos"],
+            "repos": [REPO],
+            "supported_kinds": ["worker"],
+            "max_claims": 1,
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{held}");
+    assert!(
+        held["claimed"].as_array().unwrap().is_empty(),
+        "20 merged deploy-waiting tasks must pause new workers: {held}"
+    );
+    let holds = held["holds_summary"].as_array().unwrap();
+    assert!(
+        holds.iter().any(|h| h["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("merged tasks wait for deploy (limit 20)")),
+        "expected deploy-backlog hold detail: {held}"
+    );
+}
+
+#[tokio::test]
+async fn serialized_pre_merge_head_blocks_sibling_stampede_polls_fast_and_releases_on_fail_or_timeout()
+ {
+    let t = T::new();
+    let tok = create_device(&t, "mac-pro").await;
+    t.register(WORKER, Some(REPO), Some("main")).await;
+    let reviewer = "t3:reviewer-mqueue";
+    let dispatch_agent = "dispatch:mac-pro";
+    t.register(reviewer, Some(REPO), Some("main")).await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "POST",
+            "/v1/agents",
+            Some(dispatch_agent),
+            Some(json!({
+                "id": dispatch_agent,
+                "runtime": "antigravity",
+                "device": "mac-pro",
+                "role": "coordinator",
+                "repo": REPO,
+                "branch": "main",
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+    autopilot_board(&t, "mqueue", &[REPO], 2).await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PUT",
+            "/v1/devices/mac-pro/heartbeat",
+            None,
+            Some(json!({
+                "os": "macos",
+                "arch": "arm64",
+                "capacity": { "weight_units": 12, "mem_gib": 32, "cpu_cores": 10 },
+                "free_units": 12,
+                "capabilities": ["os:macos"],
+                "runners": ["t3", "acp", "deterministic"],
+                "repos": [REPO],
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    let make_passed_task = |title: &str| {
+        let t = &t;
+        let tok = &tok;
+        let title = title.to_owned();
+        async move {
+            let tid = t.task(WORKER, "mqueue", &title).await;
+            t.claim(WORKER, &tid).await;
+            assert_eq!(
+                send_as(
+                    t,
+                    tok,
+                    "PATCH",
+                    &format!("/v1/tasks/{tid}"),
+                    Some(WORKER),
+                    Some(json!({ "agent": WORKER, "version": 2, "status": "review" })),
+                )
+                .await
+                .0,
+                200
+            );
+            let (s, run) = send_as(
+                t,
+                tok,
+                "POST",
+                "/v1/runs",
+                None,
+                Some(json!({
+                    "task_id": tid,
+                    "board": "mqueue",
+                    "kind": "review",
+                    "origin": "managed",
+                    "device": "mac-pro",
+                    "runner": "acp",
+                    "agent_id": reviewer,
+                })),
+            )
+            .await;
+            assert_eq!(s, 200, "{run}");
+            let rid = run["id"].as_str().unwrap();
+            assert_eq!(
+                send_as(
+                    t,
+                    tok,
+                    "PATCH",
+                    &format!("/v1/runs/{rid}"),
+                    None,
+                    Some(json!({ "state": "running" })),
+                )
+                .await
+                .0,
+                200
+            );
+            assert_eq!(
+                send_as(
+                    t,
+                    tok,
+                    "POST",
+                    &format!("/v1/tasks/{tid}/notes"),
+                    Some(reviewer),
+                    Some(json!({
+                        "agent": reviewer,
+                        "kind": "decision",
+                        "text": "review: pass. Clean.\npr: https://github.com/o/r/pull/10",
+                    })),
+                )
+                .await
+                .0,
+                200
+            );
+            assert_eq!(
+                send_as(
+                    t,
+                    tok,
+                    "PATCH",
+                    &format!("/v1/runs/{rid}"),
+                    None,
+                    Some(json!({ "state": "succeeded" })),
+                )
+                .await
+                .0,
+                200
+            );
+            tid
+        }
+    };
+
+    let t1 = make_passed_task("PR 1").await;
+    let t2 = make_passed_task("PR 2").await;
+    let t3 = make_passed_task("PR 3").await;
+
+    let claim_merge = || {
+        json!({
+            "device": "mac-pro",
+            "free_units": 12,
+            "runners": ["deterministic"],
+            "capabilities": ["os:macos"],
+            "repos": [REPO],
+            "supported_kinds": ["merge"],
+            "max_claims": 3,
+        })
+    };
+
+    // 1. t1 claims merge, updates its branch from main, and parks in waiting_external with
+    //    `branch_updated: true`. Sibling t2/t3 MUST NOT be dispatched while t1 waits on CI!
+    let (s, c1) = claim_as(&t, &tok, claim_merge()).await;
+    assert_eq!(s, 200, "{c1}");
+    assert_eq!(c1["claimed"].as_array().unwrap().len(), 1);
+    assert_eq!(c1["claimed"][0]["task_id"], t1);
+    let r1 = c1["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{r1}"),
+            None,
+            Some(json!({ "state": "running" })),
+        )
+        .await
+        .0,
+        200
+    );
+    let first_at = t.state.now().to_rfc3339();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{r1}"),
+            None,
+            Some(json!({
+                "state": "waiting_external",
+                "outcome": {
+                    "status": "deferred",
+                    "reason": "updated PR branch from base; waiting for checks",
+                    "branch_updated": true,
+                    "pr_head_sha": "aaa111",
+                    "poll_count": 1,
+                    "first_deferred_at": first_at
+                }
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+    let (s, blocked) = claim_as(&t, &tok, claim_merge()).await;
+    assert_eq!(s, 200, "{blocked}");
+    assert!(
+        blocked["claimed"].as_array().unwrap().is_empty(),
+        "sibling PRs must wait while branch_updated head t1 runs CI: {blocked}"
+    );
+
+    // 2. Even at poll_count=3 ("checks still pending" with branch_updated: true), t1 re-polls
+    //    in 60s (NOT 300s!) because siblings t2/t3 are queued behind it.
+    t.advance(TimeDelta::seconds(60));
+    let (s, c1b) = claim_as(&t, &tok, claim_merge()).await;
+    assert_eq!(s, 200, "{c1b}");
+    assert_eq!(c1b["claimed"][0]["task_id"], t1);
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{r1}"),
+            None,
+            Some(json!({ "state": "running" })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{r1}"),
+            None,
+            Some(json!({
+                "state": "waiting_external",
+                "outcome": {
+                    "status": "deferred",
+                    "reason": "checks still pending",
+                    "branch_updated": true,
+                    "pr_head_sha": "bbb222",
+                    "poll_count": 3,
+                    "first_deferred_at": first_at
+                }
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+    t.advance(TimeDelta::seconds(59));
+    assert!(
+        claim_as(&t, &tok, claim_merge()).await.1["claimed"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "active head stays in 60s cooldown at 59s and still holds siblings"
+    );
+    t.advance(TimeDelta::seconds(1));
+    let (s, c1c) = claim_as(&t, &tok, claim_merge()).await;
+    assert_eq!(s, 200, "{c1c}");
+    assert_eq!(
+        c1c["claimed"][0]["task_id"], t1,
+        "poll_count=3 active head with queued siblings must re-poll at 60s, not 300s: {c1c}"
+    );
+
+    // 3. When t1's checks FAIL (clearing branch_updated), t2 immediately advances!
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{r1}"),
+            None,
+            Some(json!({ "state": "running" })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{r1}"),
+            None,
+            Some(json!({
+                "state": "waiting_external",
+                "outcome": {
+                    "status": "deferred",
+                    "reason": "checks failed on bbb222: rust",
+                    "pr_head_sha": "bbb222",
+                    "poll_count": 4,
+                    "first_deferred_at": first_at
+                }
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+    let (s, c2) = claim_as(&t, &tok, claim_merge()).await;
+    assert_eq!(s, 200, "{c2}");
+    assert_eq!(
+        c2["claimed"][0]["task_id"], t2,
+        "t2 must immediately claim merge once t1 checks fail: {c2}"
+    );
+    let r2 = c2["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{r2}"),
+            None,
+            Some(json!({ "state": "running" })),
+        )
+        .await
+        .0,
+        200
+    );
+    let t2_first = t.state.now().to_rfc3339();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{r2}"),
+            None,
+            Some(json!({
+                "state": "waiting_external",
+                "outcome": {
+                    "status": "deferred",
+                    "reason": "updated PR branch from base; waiting for checks",
+                    "branch_updated": true,
+                    "pr_head_sha": "ccc333",
+                    "poll_count": 1,
+                    "first_deferred_at": t2_first
+                }
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // 4. Safety valve: if t2 stays parked past 25 minutes without merging, sibling PRs can advance.
+    //    First cancel t1's failed wait and close t1 so t3 is the sole waiting sibling behind t2.
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "POST",
+            &format!("/v1/runs/{r1}/cancel"),
+            None,
+            Some(json!({ "reason": "done" })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(t.done(WORKER, &t1, check(0)).await.0.as_u16(), 200);
+    t.advance(TimeDelta::minutes(26));
+    let (s, c3) = claim_as(&t, &tok, claim_merge()).await;
+    assert_eq!(s, 200, "{c3}");
+    let claimed_ids: Vec<&str> = c3["claimed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["task_id"].as_str())
+        .collect();
+    assert!(
+        claimed_ids.contains(&t3.as_str()) || claimed_ids.contains(&t2.as_str()),
+        "safety valve must unblock merge queue after 25m: {c3}"
+    );
+    if !claimed_ids.contains(&t3.as_str()) {
+        let r2_id = c3["claimed"][0]["run"]["id"].as_str().unwrap();
+        assert_eq!(
+            send_as(
+                &t,
+                &tok,
+                "PATCH",
+                &format!("/v1/runs/{r2_id}"),
+                None,
+                Some(json!({ "state": "running" })),
+            )
+            .await
+            .0,
+            200
+        );
+        assert_eq!(
+            send_as(
+                &t,
+                &tok,
+                "PATCH",
+                &format!("/v1/runs/{r2_id}"),
+                None,
+                Some(json!({
+                    "state": "waiting_external",
+                    "outcome": {
+                        "status": "deferred",
+                        "reason": "checks still pending",
+                        "branch_updated": true,
+                        "pr_head_sha": "ccc333",
+                        "poll_count": 2,
+                        "first_deferred_at": t2_first
+                    }
+                })),
+            )
+            .await
+            .0,
+            200
+        );
+        let (s, c3b) = claim_as(&t, &tok, claim_merge()).await;
+        assert_eq!(s, 200, "{c3b}");
+        assert_eq!(
+            c3b["claimed"][0]["task_id"], t3,
+            "t3 must advance once t2 exceeds 25m active-head safety valve: {c3b}"
+        );
+    }
+}

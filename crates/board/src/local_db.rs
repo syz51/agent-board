@@ -100,6 +100,21 @@ pub struct LocalRunRecord {
     pub meta_json: Option<String>,
 }
 
+/// Computes available weighted units for managed dispatch, treating `reserve_units` as a
+/// floor for interactive headroom rather than subtracting `reserve_units` on top of
+/// already-counted interactive sessions:
+/// `max_units - managed_units - max(interactive_units, reserve_units)` (saturating at 0).
+pub fn compute_free_units(
+    max_units: u32,
+    reserve_units: u32,
+    managed_units: u32,
+    interactive_units: u32,
+) -> u32 {
+    max_units
+        .saturating_sub(managed_units)
+        .saturating_sub(interactive_units.max(reserve_units))
+}
+
 /// Origin of a live entry in `resource_ledger`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1087,13 +1102,35 @@ impl LocalDb {
         Ok(u32::try_from(sum.max(0)).unwrap_or(u32::MAX))
     }
 
-    /// Computes available weighted units:
-    /// `max_units.saturating_sub(reserve_units).saturating_sub(active_units)`.
+    /// Weighted units currently active in `resource_ledger`, split into
+    /// `(managed_units, interactive_units)`.
+    pub fn active_units_by_origin(&self) -> Result<(u32, u32)> {
+        let conn = self.lock();
+        let (managed, interactive): (i64, i64) = conn.query_row(
+            "SELECT \
+                 COALESCE(SUM(CASE WHEN origin = 'interactive' THEN 0 ELSE cost_units END), 0), \
+                 COALESCE(SUM(CASE WHEN origin = 'interactive' THEN cost_units ELSE 0 END), 0) \
+             FROM resource_ledger",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((
+            u32::try_from(managed.max(0)).unwrap_or(u32::MAX),
+            u32::try_from(interactive.max(0)).unwrap_or(u32::MAX),
+        ))
+    }
+
+    /// Computes available weighted units for managed dispatch, treating `reserve_units` as an
+    /// interactive headroom floor rather than double-charging already-active interactive turns:
+    /// `max_units.saturating_sub(managed_units).saturating_sub(interactive_units.max(reserve_units))`.
     pub fn free_units(&self, max_units: u32, reserve_units: u32) -> Result<u32> {
-        let active = self.active_units()?;
-        Ok(max_units
-            .saturating_sub(reserve_units)
-            .saturating_sub(active))
+        let (managed, interactive) = self.active_units_by_origin()?;
+        Ok(compute_free_units(
+            max_units,
+            reserve_units,
+            managed,
+            interactive,
+        ))
     }
 
     // -------------------------------------------------------------------------
@@ -2022,15 +2059,95 @@ mod tests {
         .unwrap();
 
         assert_eq!(db.active_units().unwrap(), 7);
-        assert_eq!(db.free_units(12, 2).unwrap(), 3);
-        // Saturates cleanly at 0 when over capacity.
+        assert_eq!(db.active_units_by_origin().unwrap(), (5, 2));
+        // Interactive 2u consumes the 2u interactive headroom floor without double-charging:
+        // 12 - 5 managed - max(2 interactive, 2 reserve) = 5.
+        assert_eq!(db.free_units(12, 2).unwrap(), 5);
+        // Saturates cleanly at 0 when over capacity (6 - 5 - max(2, 2) = 0).
         assert_eq!(db.free_units(6, 2).unwrap(), 0);
 
-        // Replacing interactive entries leaves managed entries untouched.
+        // Adding a second interactive session (total 4u interactive > 2u reserve) reduces free:
+        // 12 - 5 managed - max(4 interactive, 2 reserve) = 3.
+        db.upsert_resource(&ResourceEntry {
+            entry_id: "interactive:t3:user-2".into(),
+            origin: ResourceOrigin::Interactive,
+            agent_id: Some("t3:user-2".into()),
+            run_id: None,
+            cost_units: 2,
+            updated_at: at(4),
+        })
+        .unwrap();
+        assert_eq!(db.active_units().unwrap(), 9);
+        assert_eq!(db.active_units_by_origin().unwrap(), (5, 4));
+        assert_eq!(db.free_units(12, 2).unwrap(), 3);
+
+        // Replacing interactive entries leaves managed entries untouched; the 2u reserve floor
+        // still keeps 12 - 5 - max(0, 2) = 5 free.
         db.replace_resources_by_origin(ResourceOrigin::Interactive, &[])
             .unwrap();
         assert_eq!(db.active_units().unwrap(), 5);
+        assert_eq!(db.active_units_by_origin().unwrap(), (5, 0));
         assert_eq!(db.free_units(12, 2).unwrap(), 5);
+    }
+
+    #[test]
+    fn free_units_treats_reserve_as_interactive_headroom_floor() {
+        let db = LocalDb::open_in_memory().unwrap();
+        let insert = |entry_id: &str, origin: ResourceOrigin, cost_units: u32| {
+            db.upsert_resource(&ResourceEntry {
+                entry_id: entry_id.into(),
+                origin,
+                agent_id: None,
+                run_id: None,
+                cost_units,
+                updated_at: at(1),
+            })
+            .unwrap();
+        };
+
+        // Baseline runner: max_units = 8, reserve_units = 2 (reserve_runs = 1).
+        // 0 managed, 0 interactive => 8 - 0 - max(0, 2) = 6.
+        assert_eq!(db.free_units(8, 2).unwrap(), 6);
+
+        // 1u interactive stays under the 2u floor => still 6 free (remaining 1u held as headroom).
+        insert("interactive:t3:light", ResourceOrigin::Interactive, 1);
+        assert_eq!(db.free_units(8, 2).unwrap(), 6);
+
+        // 2u interactive fills the 2u floor without double-charging => still 6 free.
+        db.replace_resources_by_origin(ResourceOrigin::Interactive, &[])
+            .unwrap();
+        insert("interactive:t3:u1", ResourceOrigin::Interactive, 2);
+        assert_eq!(db.free_units(8, 2).unwrap(), 6);
+
+        // 3 interactive sessions (6u) => 8 - 0 - max(6, 2) = 2 free (NOT 0).
+        insert("interactive:t3:u2", ResourceOrigin::Interactive, 2);
+        insert("interactive:t3:u3", ResourceOrigin::Interactive, 2);
+        assert_eq!(db.free_units(8, 2).unwrap(), 2);
+
+        // 4 interactive sessions (8u) => 0 free.
+        insert("interactive:t3:u4", ResourceOrigin::Interactive, 2);
+        assert_eq!(db.free_units(8, 2).unwrap(), 0);
+
+        // 4u managed + 2u interactive => 8 - 4 - max(2, 2) = 2 free.
+        db.replace_resources_by_origin(ResourceOrigin::Interactive, &[])
+            .unwrap();
+        insert("interactive:t3:u1", ResourceOrigin::Interactive, 2);
+        insert("run:m1", ResourceOrigin::Managed, 4);
+        assert_eq!(db.free_units(8, 2).unwrap(), 2);
+
+        // 6u managed + 0 interactive => 8 - 6 - max(0, 2) = 0 free (interactive floor preserved).
+        db.replace_resources_by_origin(ResourceOrigin::Interactive, &[])
+            .unwrap();
+        insert("run:m2", ResourceOrigin::Managed, 2);
+        assert_eq!(db.free_units(8, 2).unwrap(), 0);
+
+        // reserve_units = 0 disables the floor => 8 - 6 - 0 = 2 free.
+        assert_eq!(db.free_units(8, 0).unwrap(), 2);
+
+        // reserve_units > max_units saturates cleanly at 0.
+        db.replace_resources_by_origin(ResourceOrigin::Managed, &[])
+            .unwrap();
+        assert_eq!(db.free_units(2, 4).unwrap(), 0);
     }
 
     #[test]

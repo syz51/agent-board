@@ -5,7 +5,8 @@
 mod common;
 
 use board_proto::{
-    Ask, AskKind, AskStatus, EventsPage, Handoff, Note, NoteKind, SnapshotKind, TaskDetail,
+    Ask, AskKind, AskStatus, Event, EventType, EventsPage, Handoff, Note, NoteKind, SnapshotKind,
+    TaskDetail,
 };
 use common::*;
 use serde_json::{Value, json};
@@ -1236,17 +1237,39 @@ fn errors_asks_since_a_time_and_prints_one_line_per_signature_or_the_json() {
     let log = board_proto::ErrorLog {
         since: at("2026-11-07T07:45:00Z"),
         retention_days: 35,
-        signatures: vec![board_proto::ErrorSignature {
-            signature: "signal:invalid:0123456789ab".into(),
-            code: "invalid".into(),
-            route: "POST /v1/tasks/{id}/notes".into(),
-            template: "text is N characters; the limit is N".into(),
-            count: 2,
-            agents: 1,
-            first_at: at("2026-11-07T08:00:00Z"),
-            last_at: at("2026-11-08T09:30:00Z"),
-            item: None,
-        }],
+        signatures: vec![
+            board_proto::ErrorSignature {
+                signature: "signal:invalid:0123456789ab".into(),
+                code: "invalid".into(),
+                route: "POST /v1/tasks/{id}/notes".into(),
+                template: "text is N characters; the limit is N".into(),
+                count: 2,
+                agents: 1,
+                first_at: at("2026-11-07T08:00:00Z"),
+                last_at: at("2026-11-08T09:30:00Z"),
+                item: None,
+                tasks: vec![],
+            },
+            board_proto::ErrorSignature {
+                signature: "signal:not_found:5d7bb2fad796".into(),
+                code: "not_found".into(),
+                route: "GET /v1/tasks/{id}".into(),
+                template: "task ID does not exist".into(),
+                count: 6,
+                agents: 2,
+                first_at: at("2026-11-07T08:00:00Z"),
+                last_at: at("2026-11-08T10:00:00Z"),
+                item: Some("board-feedback-6".parse().unwrap()),
+                tasks: vec![
+                    "factory-6".into(),
+                    "factory-5".into(),
+                    "factory-4".into(),
+                    "factory-3".into(),
+                    "factory-2".into(),
+                    "factory-1".into(),
+                ],
+            },
+        ],
     };
     e.stub.on("GET /v1/errors", &log);
 
@@ -1263,7 +1286,8 @@ fn errors_asks_since_a_time_and_prints_one_line_per_signature_or_the_json() {
     assert_eq!(
         stdout(&out).trim(),
         "API errors since 2026-11-07 07:45Z (kept 35 days)\n\
-         2 × invalid from 1 agent · POST /v1/tasks/{id}/notes · no item · \"text is N characters; the limit is N\" · last 2026-11-08 09:30Z"
+         2 × invalid from 1 agent · POST /v1/tasks/{id}/notes · no item · \"text is N characters; the limit is N\" · last 2026-11-08 09:30Z\n\
+         6 × not_found from 2 agents · GET /v1/tasks/{id} · board-feedback-6 · \"task ID does not exist\" · last 2026-11-08 10:00Z · tasks factory-6, factory-5, factory-4, factory-3, factory-2 (+1)"
     );
     assert_eq!(
         e.stub.requests_to("GET /v1/errors")[0].query,
@@ -1639,7 +1663,7 @@ fn not_before_takes_a_date_or_a_time_and_none_clears_it() {
 #[test]
 fn over_long_text_fails_before_any_request() {
     let e = env();
-    let cases: [(Vec<String>, &str); 9] = [
+    let cases: [(Vec<String>, &str); 11] = [
         (
             vec!["note".into(), "factory-12".into(), "x".repeat(1501)],
             "text is 1501 characters; the limit is 1500 (not sent)",
@@ -1649,6 +1673,10 @@ fn over_long_text_fails_before_any_request() {
             "title is 121 characters; the limit is 120 (not sent)",
         ),
         (
+            vec!["add".into(), "t".into(), "--body".into(), "x".repeat(6001)],
+            "body is 6001 characters; the limit is 6000 (not sent)",
+        ),
+        (
             vec![
                 "update".into(),
                 "factory-12".into(),
@@ -1656,6 +1684,15 @@ fn over_long_text_fails_before_any_request() {
                 "x".repeat(121),
             ],
             "title is 121 characters; the limit is 120 (not sent)",
+        ),
+        (
+            vec![
+                "update".into(),
+                "factory-12".into(),
+                "--body".into(),
+                "x".repeat(6001),
+            ],
+            "body is 6001 characters; the limit is 6000 (not sent)",
         ),
         (
             vec![
@@ -1724,14 +1761,21 @@ fn over_long_text_fails_before_any_request() {
         assert_only_the_refusal_was_sent(&e, &args);
     }
 
-    let at_limit: [Vec<String>; 6] = [
+    let at_limit: [Vec<String>; 8] = [
         vec!["note".into(), "factory-12".into(), "x".repeat(1500)],
         vec!["add".into(), "x".repeat(120)],
+        vec!["add".into(), "t".into(), "--body".into(), "x".repeat(6000)],
         vec![
             "update".into(),
             "factory-12".into(),
             "--title".into(),
             "x".repeat(120),
+        ],
+        vec![
+            "update".into(),
+            "factory-12".into(),
+            "--body".into(),
+            "x".repeat(6000),
         ],
         vec![
             "handoff".into(),
@@ -1782,9 +1826,19 @@ fn help_states_text_limits_and_enum_values() {
     assert!(add.contains("At most 120 characters"), "{add}");
     assert!(add.contains("[possible values: p1, p2, p3]"), "{add}");
     assert!(add.contains("Aim for about 60 characters"), "{add}");
+    let add_words = add.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        add_words.contains("Aim for about 3000 characters. At most 6000 characters"),
+        "{add}"
+    );
     let update = help(&["update", "--help"]);
     assert!(
         update.contains("Aim for about 60 characters. At most 120 characters"),
+        "{update}"
+    );
+    let update_words = update.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        update_words.contains("Aim for about 3000 characters. At most 6000 characters"),
         "{update}"
     );
     // Agents sent a blocked reason with other statuses and were refused: the help says when
@@ -1911,8 +1965,8 @@ fn other_over_long_text_fails_before_any_request() {
             "put the detail in a note",
         ),
         (
-            vec!["feedback".into(), long(4001)],
-            "text is 4001 characters; the limit is 4000",
+            vec!["feedback".into(), long(6001)],
+            "text is 6001 characters; the limit is 6000",
             "keep to what happened and what it cost",
         ),
         (
@@ -2344,7 +2398,15 @@ fn help_names_the_json_shape_and_sends_nothing() {
         ),
         (
             &["log", "--help"],
-            "Print JSON instead of text: {events: [...], next_since}",
+            "Print JSON instead of text: {events: [{seq, at, actor, board, task, type, payload}], next_since}",
+        ),
+        (
+            &["ls", "--help"],
+            "Print JSON instead of text: a JSON array of task objects [{id, board, title, status, priority, owner, ready, ...}]",
+        ),
+        (
+            &["show", "--help"],
+            "Print JSON instead of text: {task: {id, title, status, ...}, notes, evidence, blocks, children, child_tasks?, history, handles?}",
         ),
         (
             &["--json", "errors", "--help"],
@@ -4572,6 +4634,93 @@ fn approved_answer_and_take_use_user_login_and_quote_words() {
     );
     assert_eq!(sent.auth.as_deref(), Some("Bearer user-token"));
     assert_eq!(sent.agent.as_deref(), Some(ME));
+
+    // `board approved accept` uses the user login (ignoring BOARD_TOKEN) and passes
+    // optional `--priority`, `--rank-top`, and `--claim`.
+    let mut accepted = task_fixture("factory-2", "Proposal: add accept route");
+    accepted.auto = true;
+    accepted.priority = board_proto::Priority::P1;
+    accepted.rank = Some(1);
+    accepted.status = board_proto::TaskStatus::Doing;
+    accepted.owner = Some(ME.parse().unwrap());
+    e.stub
+        .on("POST /v1/tasks/factory-2/approved-accept", &accepted);
+
+    let out = board(
+        &e.home,
+        &e.cwd,
+        &[
+            ("T3CODE_THREAD_ID", "thread-1"),
+            ("BOARD_USER_HOME", home.to_str().unwrap()),
+            ("BOARD_TOKEN", "session-device-token-must-be-ignored"),
+        ],
+        &[
+            "approved",
+            "accept",
+            "factory-2",
+            "--said",
+            "promote to p1 and fix it now",
+            "--priority",
+            "p1",
+            "--rank-top",
+            "--claim",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("accepted and claimed proposal factory-2 as the user approved"),
+        "{}",
+        stdout(&out)
+    );
+    let sent = &e
+        .stub
+        .requests_to("POST /v1/tasks/factory-2/approved-accept")[0];
+    assert_eq!(
+        sent.body,
+        json!({
+            "said": "promote to p1 and fix it now",
+            "priority": "p1",
+            "rank_top": true,
+            "claim": true,
+        })
+    );
+    assert_eq!(sent.auth.as_deref(), Some("Bearer user-token"));
+    assert_eq!(sent.agent.as_deref(), Some(ME));
+
+    // Minimal `board approved accept` without optional flags omits them from the JSON body.
+    let mut accepted_only = task_fixture("factory-3", "Proposal: queue for later");
+    accepted_only.auto = true;
+    e.stub
+        .on("POST /v1/tasks/factory-3/approved-accept", &accepted_only);
+    let out = board(
+        &e.home,
+        &e.cwd,
+        &[
+            ("T3CODE_THREAD_ID", "thread-1"),
+            ("BOARD_USER_HOME", home.to_str().unwrap()),
+        ],
+        &[
+            "approved",
+            "accept",
+            "factory-3",
+            "--said",
+            "yes accept that proposal",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("accepted proposal factory-3 as the user approved"),
+        "{}",
+        stdout(&out)
+    );
+    let sent = &e
+        .stub
+        .requests_to("POST /v1/tasks/factory-3/approved-accept")[0];
+    assert_eq!(sent.body, json!({ "said": "yes accept that proposal" }));
+    assert_eq!(sent.auth.as_deref(), Some("Bearer user-token"));
+    assert_eq!(sent.agent.as_deref(), Some(ME));
 }
 
 #[test]
@@ -5362,6 +5511,165 @@ fn handoff_accepts_optional_positional_task_id_with_per_agent_note() {
 }
 
 #[test]
+fn handoff_accepts_set_alias_and_reports_per_agent_errors_for_invalid_positionals() {
+    let e = env();
+    let path = format!("/v1/agents/{}/handoff", enc(ME));
+    let handoff = Handoff {
+        agent: ME.parse().unwrap(),
+        now: "working on cli".into(),
+        next: "run tests".into(),
+        blockers: "none".into(),
+        updated_at: at(),
+        last_change_at: Some(at()),
+        version: 1,
+    };
+    e.stub.on(&format!("PUT {path}"), &handoff);
+
+    // `board handoff set --now ... --next ...` succeeds without printing an ignored-task note.
+    let out = e.run(&[
+        "handoff",
+        "set",
+        "--now",
+        "working on cli",
+        "--next",
+        "run tests",
+        "--blockers",
+        "none",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("handoff saved (version 1)"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(
+        !stderr(&out).contains("ignoring task id"),
+        "unexpected ignored-task note: {}",
+        stderr(&out)
+    );
+
+    // `board handoff set <task-id> --now ... --next ...` succeeds and prints the per-agent note.
+    let out = e.run(&[
+        "handoff",
+        "set",
+        "factory-12",
+        "--now",
+        "working on cli",
+        "--next",
+        "run tests",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("handoff saved (version 1)"),
+        "{}",
+        stdout(&out)
+    );
+    let err = stderr(&out);
+    assert!(
+        err.contains("per-agent") && err.contains("factory-12"),
+        "{err}"
+    );
+
+    // With `--json`, stdout stays valid JSON while the ignored-task note goes to stderr.
+    let out = e.run(&[
+        "handoff",
+        "set",
+        "factory-12",
+        "--now",
+        "working on cli",
+        "--next",
+        "run tests",
+        "--json",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let parsed: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(parsed["now"], "working on cli");
+    let err = stderr(&out);
+    assert!(
+        err.contains("per-agent") && err.contains("factory-12"),
+        "{err}"
+    );
+
+    let puts = e.stub.requests_to(&format!("PUT {path}"));
+    assert_eq!(puts.len(), 3);
+    assert_eq!(puts[0].body["now"], "working on cli");
+    assert_eq!(puts[0].body["next"], "run tests");
+    assert_eq!(puts[0].body["blockers"], "none");
+    assert_eq!(puts[1].body["now"], "working on cli");
+    assert_eq!(puts[1].body["next"], "run tests");
+
+    // `board handoff set` without `--now`/`--next` is rejected with a clear per-agent usage error
+    // and makes no server request.
+    let before = e.stub.requests().len();
+    for args in [
+        &["handoff", "set"][..],
+        &["handoff", "set", "factory-12"],
+        &["handoff", "set", "--of", "t3:7f3a"],
+    ] {
+        let out = e.run(args);
+        assert!(!out.status.success(), "{args:?} should fail");
+        let err = stderr(&out);
+        assert!(
+            err.contains("per-agent")
+                && err.contains("--now")
+                && err.contains("--next")
+                && err.contains("--of <agent>"),
+            "{args:?}: {err}"
+        );
+    }
+
+    // Invalid or extra positional arguments report a clear per-agent error on the first attempt
+    // instead of clap's bare `unexpected argument` error, and make no server request.
+    for args in [
+        &["handoff", "not-a-task"][..],
+        &["handoff", "t3:7f3a"],
+        &["handoff", "foo", "bar"],
+        &[
+            "handoff",
+            "factory-12",
+            "extra",
+            "--now",
+            "a",
+            "--next",
+            "b",
+        ],
+        &["handoff", "set", "not-a-task", "--now", "a", "--next", "b"],
+        &[
+            "handoff",
+            "set",
+            "factory-12",
+            "extra",
+            "--now",
+            "a",
+            "--next",
+            "b",
+        ],
+        &["handoff", "set", "set", "--now", "a", "--next", "b"],
+        &["handoff", "factory-12", "set", "--now", "a", "--next", "b"],
+    ] {
+        let out = e.run(args);
+        assert!(!out.status.success(), "{args:?} should fail");
+        let err = stderr(&out);
+        assert!(
+            err.contains("per-agent")
+                && err.contains("--now")
+                && err.contains("--next")
+                && err.contains("--of <agent>"),
+            "{args:?}: {err}"
+        );
+        assert!(
+            !err.contains("unexpected argument '"),
+            "{args:?} hit bare clap error: {err}"
+        );
+    }
+    assert_eq!(
+        e.stub.requests().len(),
+        before,
+        "invalid handoff invocations must fail before sending any server request"
+    );
+}
+
+#[test]
 fn feedback_guards_bare_subcommand_words_and_allows_explicit_reports() {
     let e = env();
     let item = task_fixture("board-feedback-1", "list");
@@ -5529,4 +5837,381 @@ fn done_accepts_positional_summary_and_note_alias_and_rejects_duplicates() {
         "{err}"
     );
     assert_only_the_refusal_was_sent(&e, &["done", "factory-12", "<long>", "--pr", "x"]);
+}
+
+#[test]
+fn claim_take_and_add_claim_remind_that_a_handoff_is_due() {
+    const EXPECTED_REMINDER: &str = "Handoff due before the turn ends while this task stays in doing: call handoff_set (now, next, blockers) so a later session can resume.";
+
+    let e = env();
+    let mut doing = task_fixture("factory-12", "Write docs");
+    doing.status = board_proto::TaskStatus::Doing;
+    doing.owner = Some(ME.parse().unwrap());
+    doing.ready = false;
+    e.stub.on("POST /v1/tasks/factory-12/claim", &doing);
+    e.stub.on("POST /v1/tasks/factory-12/take", &doing);
+    e.stub.on("GET /v1/tasks/factory-12", noted_detail(&[]));
+
+    for args in [&["claim", "factory-12"][..], &["take", "factory-12"][..]] {
+        let out = e.run(args);
+        assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+        let text = stdout(&out);
+        assert_eq!(
+            text.trim_end().lines().last(),
+            Some(EXPECTED_REMINDER),
+            "{args:?}: {text}"
+        );
+    }
+
+    // `board add --claim` also reminds that a handoff is due.
+    e.stub.on("POST /v1/tasks", &doing);
+    let out = e.run(&["add", "Write docs", "--board", "factory", "--claim"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert_eq!(
+        text.trim_end().lines().last(),
+        Some(EXPECTED_REMINDER),
+        "{text}"
+    );
+
+    // `board add` without `--claim` does not include the handoff reminder.
+    e.stub
+        .on("POST /v1/tasks", task_fixture("factory-12", "Write docs"));
+    let out = e.run(&["add", "Write docs", "--board", "factory"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        !text.contains("handoff_set") && !text.contains("Handoff due"),
+        "{text}"
+    );
+
+    // `board release` does not include the claim handoff reminder.
+    e.stub.on(
+        "POST /v1/tasks/factory-12/release",
+        task_fixture("factory-12", "Write docs"),
+    );
+    let out = e.run(&["release", "factory-12"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        !text.contains("handoff_set") && !text.contains("Handoff due"),
+        "{text}"
+    );
+
+    // `board approved take` also moves the task into doing and includes the handoff reminder.
+    let user_home = e._dir.path().join("user-home");
+    std::fs::create_dir_all(&user_home).unwrap();
+    std::fs::write(
+        user_home.join("config.toml"),
+        format!("server = \"{}\"\ndevice = \"{DEVICE}\"\n", e.stub.url),
+    )
+    .unwrap();
+    std::fs::write(user_home.join("token"), "user-token\n").unwrap();
+    e.stub.on("POST /v1/tasks/factory-12/approved-take", &doing);
+    let out = board(
+        &e.home,
+        &e.cwd,
+        &[
+            ("T3CODE_THREAD_ID", "thread-1"),
+            ("BOARD_USER_HOME", user_home.to_str().unwrap()),
+        ],
+        &["approved", "take", "factory-12", "--said", "take it over"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert_eq!(
+        text.trim_end().lines().last(),
+        Some(EXPECTED_REMINDER),
+        "{text}"
+    );
+}
+
+#[test]
+fn log_help_names_event_fields_types_and_flags_and_type_filters_events() {
+    let e = env();
+
+    // `board log --help` documents every event field, where to find event types, and every flag.
+    let help_out = e.run(&["log", "--help"]);
+    assert!(help_out.status.success(), "{}", stderr(&help_out));
+    let help = stdout(&help_out);
+    for expected in [
+        "{events: [{seq, at, actor, board, task, type, payload}], next_since}",
+        "see --type for event types and docs/API.md for payloads",
+        "--board <BOARD>",
+        "Only events for this board",
+        "--since <SINCE>",
+        "Only events with sequence number greater than this",
+        "--type <TYPE>",
+        "board_updated",
+        "task_done",
+        "ask_created",
+        "--limit <LIMIT>",
+        "Maximum number of events to return",
+    ] {
+        assert!(help.contains(expected), "missing {expected:?} in:\n{help}");
+    }
+    assert!(e.stub.requests().is_empty(), "help sent a request");
+
+    // Stub returns mixed events (like an older server that ignores `type=`).
+    let mixed = EventsPage {
+        events: vec![
+            Event {
+                seq: 10,
+                at: at(),
+                board: Some("factory".parse().unwrap()),
+                actor: "user".into(),
+                event_type: EventType::BoardUpdated,
+                task: None,
+                payload: json!({"fields": ["status"], "status": "paused"}),
+            },
+            Event {
+                seq: 11,
+                at: at(),
+                board: Some("factory".parse().unwrap()),
+                actor: ME.into(),
+                event_type: EventType::TaskCreated,
+                task: Some("factory-1".parse().unwrap()),
+                payload: json!({"title": "Noise"}),
+            },
+            Event {
+                seq: 12,
+                at: at(),
+                board: Some("factory".parse().unwrap()),
+                actor: ME.into(),
+                event_type: EventType::TaskDone,
+                task: Some("factory-1".parse().unwrap()),
+                payload: json!({}),
+            },
+        ],
+        next_since: 12,
+    };
+    e.stub.on("GET /v1/events", &mixed);
+
+    // Single --type sends type=board_updated and returns only board_updated in JSON and text.
+    let out = e.run(&[
+        "log",
+        "--board",
+        "factory",
+        "--type",
+        "board_updated",
+        "--json",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let page: EventsPage = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(page.next_since, 12);
+    assert_eq!(page.events.len(), 1);
+    assert_eq!(page.events[0].seq, 10);
+    assert_eq!(page.events[0].event_type, EventType::BoardUpdated);
+    let q = e.stub.requests_to("GET /v1/events")[0].query_pairs();
+    assert_eq!(q["board"], "factory");
+    assert_eq!(q["type"], "board_updated");
+
+    let text_out = e.run(&["log", "--type", "board_updated"]);
+    assert!(text_out.status.success(), "{}", stderr(&text_out));
+    let text = stdout(&text_out);
+    assert!(text.contains("board_updated"), "{text}");
+    assert!(!text.contains("task_created"), "{text}");
+    assert!(!text.contains("task_done"), "{text}");
+
+    // Repeatable and comma-separated --type values are deduplicated and return all matching types.
+    let out = e.run(&[
+        "log",
+        "--type",
+        "board_updated",
+        "--type",
+        "task_done,board_updated",
+        "--json",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let page: EventsPage = serde_json::from_str(&stdout(&out)).unwrap();
+    let types: Vec<EventType> = page.events.iter().map(|ev| ev.event_type).collect();
+    assert_eq!(types, [EventType::BoardUpdated, EventType::TaskDone]);
+    let q = e.stub.requests_to("GET /v1/events")[2].query_pairs();
+    assert_eq!(q["type"], "board_updated,task_done");
+
+    // Invalid and `unknown` types are rejected locally with possible values before any request.
+    let before = e.stub.requests().len();
+    for bad in ["bogus", "unknown"] {
+        let out = e.run(&["log", "--type", bad]);
+        assert!(!out.status.success(), "{bad} should fail");
+        let err = stderr(&out);
+        assert!(err.contains("board_updated"), "{bad}: {err}");
+        assert!(err.contains("task_done"), "{bad}: {err}");
+    }
+    assert_eq!(e.stub.requests().len(), before);
+}
+
+#[test]
+fn board_update_autopilot_and_status_warn_on_missing_project_and_stay_quiet_when_present() {
+    let e = env();
+    let config_path = e.home.join("config.toml");
+    let config_display = config_path.display().to_string();
+
+    let mut guwen = board_fixture("guwen", &[]);
+    guwen.repos = vec!["github.com/syz51/guwen".into()];
+    guwen.autopilot = true;
+    guwen.home_devices = vec!["mac".parse().unwrap()];
+
+    e.stub.on("PATCH /v1/boards/guwen", &guwen);
+    e.stub.on("GET /v1/boards/guwen", &guwen);
+    e.stub.on("GET /v1/boards", [&guwen]);
+    e.stub.on("GET /v1/agents", json!([]));
+
+    // 1. Turning autopilot on without [projects] or [board_projects] prints a warning naming
+    //    the repository and the config.toml file path.
+    let out = e.run(&["board", "update", "guwen", "--autopilot", "true"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains("warning: no T3 project for github.com/syz51/guwen")
+            && text.contains("[projects]")
+            && text.contains("[board_projects]")
+            && text.contains(&config_display),
+        "{text}"
+    );
+
+    // Turning autopilot off does not print the missing-project warning.
+    let mut guwen_off = guwen.clone();
+    guwen_off.autopilot = false;
+    e.stub.on("PATCH /v1/boards/guwen", &guwen_off);
+    let out = e.run(&["board", "update", "guwen", "--autopilot", "false"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!stdout(&out).contains("no T3 project"), "{}", stdout(&out));
+    e.stub.on("PATCH /v1/boards/guwen", &guwen);
+
+    // 2. When the dispatcher persisted an active warning in state/dispatcher-warnings.json,
+    //    `board status --board guwen` (text + JSON) and `board status` show it.
+    let state_dir = e.home.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::write(
+        state_dir.join("dispatcher-warnings.json"),
+        serde_json::to_string(&json!({
+            "boards": {
+                "guwen": {
+                    "at": "2026-12-22T10:00:00Z",
+                    "device": "mac",
+                    "kind": "missing_project",
+                    "message": format!("no T3 project for github.com/syz51/guwen on this device: add it under [projects] (or the board under [board_projects]) in {config_display}; board watch reads it within a minute"),
+                    "trail_file": "state/device-holds.jsonl"
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let status_out = e.run(&["status", "--board", "guwen"]);
+    assert!(status_out.status.success(), "{}", stderr(&status_out));
+    let status_text = stdout(&status_out);
+    assert!(
+        status_text.contains("dispatcher warning:")
+            && status_text.contains("github.com/syz51/guwen")
+            && status_text.contains(&config_display)
+            && status_text.contains("since 2026-12-22T10:00:00+00:00")
+            && status_text.contains("trail: state/device-holds.jsonl"),
+        "{status_text}"
+    );
+    let status_json: Value =
+        serde_json::from_str(&stdout(&e.run(&["status", "--board", "guwen", "--json"]))).unwrap();
+    assert_eq!(status_json["dispatcher_warning"]["kind"], "missing_project");
+    assert_eq!(
+        status_json["dispatcher_warning"]["trail_file"],
+        "state/device-holds.jsonl"
+    );
+
+    // 3. With a valid [projects] path present on disk, neither command prints a warning.
+    let proj_dir = e.cwd.join("guwen-checkout");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let base_config = std::fs::read_to_string(&config_path).unwrap();
+    std::fs::write(
+        &config_path,
+        format!(
+            "{base_config}\n[projects]\n\"github.com/syz51/guwen\" = {:?}\n",
+            proj_dir
+        ),
+    )
+    .unwrap();
+
+    let out = e.run(&["board", "update", "guwen", "--autopilot", "true"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        !stdout(&out).contains("warning:") && !stdout(&out).contains("no T3 project"),
+        "{}",
+        stdout(&out)
+    );
+    let status_out = e.run(&["status", "--board", "guwen"]);
+    assert!(status_out.status.success(), "{}", stderr(&status_out));
+    assert!(
+        !stdout(&status_out).contains("dispatcher warning"),
+        "{}",
+        stdout(&status_out)
+    );
+    let status_json: Value =
+        serde_json::from_str(&stdout(&e.run(&["status", "--board", "guwen", "--json"]))).unwrap();
+    assert!(status_json.get("dispatcher_warning").is_none());
+
+    // 4. With [board_projects] present on disk instead of [projects], neither command warns.
+    std::fs::write(
+        &config_path,
+        format!("{base_config}\n[board_projects]\nguwen = {:?}\n", proj_dir),
+    )
+    .unwrap();
+    let out = e.run(&["board", "update", "guwen", "--autopilot", "true"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!stdout(&out).contains("warning:"), "{}", stdout(&out));
+    let status_out = e.run(&["status", "--board", "guwen"]);
+    assert!(status_out.status.success(), "{}", stderr(&status_out));
+    assert!(
+        !stdout(&status_out).contains("dispatcher warning"),
+        "{}",
+        stdout(&status_out)
+    );
+
+    // 5. When [projects] points at a folder that does not exist on disk, `--autopilot true` warns.
+    let missing_dir = e.cwd.join("deleted-guwen");
+    std::fs::write(
+        &config_path,
+        format!(
+            "{base_config}\n[projects]\n\"github.com/syz51/guwen\" = {:?}\n",
+            missing_dir
+        ),
+    )
+    .unwrap();
+    let out = e.run(&["board", "update", "guwen", "--autopilot", "true"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains("warning: the project folder")
+            && text.contains("deleted-guwen")
+            && text.contains(&config_display),
+        "{text}"
+    );
+
+    // 6. A repo-less board warns about [board_projects] when absent and stays quiet when present.
+    let mut feedback = board_fixture("board-feedback", &[]);
+    feedback.autopilot = true;
+    feedback.home_devices = vec!["mac".parse().unwrap()];
+    e.stub.on("PATCH /v1/boards/board-feedback", &feedback);
+    std::fs::write(&config_path, &base_config).unwrap();
+    let out = e.run(&["board", "update", "board-feedback", "--autopilot", "true"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains("warning: no T3 project for board board-feedback")
+            && text.contains("[board_projects]")
+            && text.contains(&config_display),
+        "{text}"
+    );
+    std::fs::write(
+        &config_path,
+        format!(
+            "{base_config}\n[board_projects]\nboard-feedback = {:?}\n",
+            proj_dir
+        ),
+    )
+    .unwrap();
+    let out = e.run(&["board", "update", "board-feedback", "--autopilot", "true"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!stdout(&out).contains("warning:"), "{}", stdout(&out));
 }

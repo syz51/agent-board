@@ -1,9 +1,10 @@
 //! Small JSON files in `$BOARD_HOME/state` and `$BOARD_HOME/cache`.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use board_proto::{AgentId, Overlap, Runtime, Snapshot, Timestamp};
+use board_proto::{AgentId, BoardSlug, DeviceName, Overlap, Runtime, Snapshot, Timestamp};
 use chrono::TimeDelta;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -102,6 +103,11 @@ pub struct AgentLocal {
     /// board pause and usage-reserve holds.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub scheduled_thread: bool,
+    /// Whether hooks have registered this agent with the server, so non-`SessionStart`
+    /// hooks register proactively before posting state, fetching a snapshot, or reporting
+    /// file touches instead of triggering a server-logged `404 not_found`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub registered: bool,
 }
 
 /// An overlap alert the hooks showed: a peer's lease or edit of a path in a repo, as of `at`.
@@ -845,6 +851,38 @@ pub fn load_named_keeping_unreadable<T: DeserializeOwned + Default>(home: &Home,
     }
 }
 
+/// Name of the active per-board dispatcher warnings file (`$BOARD_HOME/state/dispatcher-warnings.json`).
+pub const DISPATCHER_WARNINGS_STATE: &str = "dispatcher-warnings";
+
+/// An active dispatcher warning held for a board on this device, persisted by `board watch`
+/// alongside its append-only Trail Rule record and cleared once the condition resolves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatcherWarning {
+    pub at: Timestamp,
+    pub device: DeviceName,
+    pub kind: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trail_file: Option<String>,
+}
+
+/// Active per-board dispatcher warnings on this device, keyed by board slug.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatcherWarnings {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub boards: BTreeMap<BoardSlug, DispatcherWarning>,
+}
+
+/// Loads the active per-board dispatcher warnings for this device (`$BOARD_HOME/state/dispatcher-warnings.json`).
+pub fn load_dispatcher_warnings(home: &Home) -> DispatcherWarnings {
+    load_named(home, DISPATCHER_WARNINGS_STATE)
+}
+
+/// Saves the active per-board dispatcher warnings atomically (`$BOARD_HOME/state/dispatcher-warnings.json`).
+pub fn save_dispatcher_warnings(home: &Home, warnings: &DispatcherWarnings) -> Result<()> {
+    save_named(home, DISPATCHER_WARNINGS_STATE, warnings)
+}
+
 pub fn save_named<T: Serialize>(home: &Home, name: &str, value: &T) -> Result<()> {
     write_json(&home.state_dir().join(format!("{name}.json")), value)
 }
@@ -1013,10 +1051,15 @@ mod tests {
         let state = AgentLocal {
             seq: Some(4),
             offline_notified: true,
+            registered: true,
             ..AgentLocal::default()
         };
         save_agent(&home, &agent, &state).unwrap();
         assert_eq!(load_agent(&home, &agent), state);
+        // Legacy state files without `registered` default to false.
+        let legacy: AgentLocal =
+            serde_json::from_str(r#"{"seq":4,"offline_notified":false}"#).unwrap();
+        assert!(!legacy.registered);
     }
 
     #[test]

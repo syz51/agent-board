@@ -30,6 +30,12 @@ const NOTE_EVERY_MS: i64 = 3_600_000;
 pub(crate) const DUPLICATE_DEPTH_MAX: usize = 8;
 /// Characters of a normalized error message kept.
 const TEMPLATE_MAX: usize = 200;
+/// Longest target task id stored in `api_errors.task`, in characters.
+const ERROR_TASK_CHARS_MAX: usize = 120;
+/// Distinct target task ids listed per signature in `GET /v1/errors`.
+const ERROR_TASKS_MAX: usize = 50;
+/// Distinct target task ids listed on a signal feedback item (body or repeat note).
+const SIGNAL_TASKS_MAX: usize = 20;
 
 /// A validated report.
 #[derive(Debug, Clone)]
@@ -1471,8 +1477,64 @@ fn needs_reason(req: &ResolveFeedback, hint: &str) -> Result<()> {
     Ok(())
 }
 
+/// Short summary of an existing resolution, with any free-form reason quoted so
+/// [`normalize`] folds different reasons into one signal template.
+fn describe_resolution(res: &FeedbackResolution) -> String {
+    let kind = enum_str(&res.kind);
+    let detail = match (&res.task, &res.reason) {
+        (Some(task), Some(reason)) => format!("{kind} to {task}: {}", quote(reason)),
+        (Some(task), None) => format!("{kind} to {task}"),
+        (None, Some(reason)) => format!("{kind}: {}", quote(reason)),
+        (None, None) => kind.to_owned(),
+    };
+    format!("{detail} by {}", res.by)
+}
+
+/// Resolution kinds on a `done` feedback item that may be re-resolved in one call without
+/// reopening (`docs/API.md`, "Feedback").
+fn can_re_resolve_kind(kind: ResolutionKind) -> bool {
+    matches!(
+        kind,
+        ResolutionKind::Routed | ResolutionKind::Duplicate | ResolutionKind::Declined
+    )
+}
+
+/// Whether the caller may re-resolve a `done` feedback item in one call: the user, the
+/// item's current resolver, a coordinator or live judge of the item's board, or a
+/// coordinator or live judge of the currently routed task's board (such as a verdict judge
+/// merging a proposal and re-routing the feedback item onto the merge target).
+fn can_re_resolve_caller(
+    cx: &Ctx<'_>,
+    task: &Task,
+    existing: &FeedbackResolution,
+    agent: Option<&AgentId>,
+    by_user: bool,
+) -> Result<bool> {
+    if by_user {
+        return Ok(true);
+    }
+    let Some(me) = agent else {
+        return Ok(false);
+    };
+    if existing.by == me.as_str() {
+        return Ok(true);
+    }
+    if crate::ops::judges::has_coordinator_rights(cx, &task.board, me)? {
+        return Ok(true);
+    }
+    if let Some(target) = routed_task(cx, &task.id)?
+        && crate::ops::judges::has_coordinator_rights(cx, &target.board(), me)?
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 /// Resolves a feedback item: it moves to done with the resolution recorded and artifact
-/// evidence naming it. Only its owner or the user may.
+/// evidence naming it. Only its owner or the user may (an open, unowned item is claimed in
+/// the same transaction). A `done` item resolved as `routed`, `duplicate` or `declined`
+/// may be re-resolved in one call without reopening by its resolver, a coordinator/judge of
+/// the feedback board or currently routed task's board, or the user.
 pub(crate) fn resolve(
     cx: &mut Ctx<'_>,
     id: &TaskId,
@@ -1490,13 +1552,52 @@ pub(crate) fn resolve(
             format!("mark it done with task_done {id} and evidence"),
         ));
     }
-    if task.status.is_closed() {
-        return Err(bad_transition(
-            format!("{id} is {}", status_str(task.status)),
-            format!("reopen it first (task_update {id} status=open) to resolve it again"),
-        ));
-    }
-    if !by_user {
+    let previous_resolution = if task.status.is_closed() {
+        if task.status != TaskStatus::Done {
+            return Err(bad_transition(
+                format!("{id} is {}", status_str(task.status)),
+                format!("reopen it first (task_update {id} status=open) to resolve it again"),
+            ));
+        }
+        let existing = task
+            .feedback
+            .as_ref()
+            .and_then(|f| f.resolution.as_ref())
+            .cloned();
+        match existing {
+            Some(res) if can_re_resolve_kind(res.kind) => {
+                if !can_re_resolve_caller(cx, &task, &res, agent.as_ref(), by_user)? {
+                    return Err(forbidden(
+                        format!(
+                            "{id} is done ({}); only its resolver, the board's coordinator or \
+                             the user may re-resolve it",
+                            describe_resolution(&res)
+                        ),
+                        format!(
+                            "add a note instead (task_note {id}), or ask its resolver, the \
+                             board's coordinator or the user"
+                        ),
+                    ));
+                }
+                Some(res)
+            }
+            Some(res) => {
+                return Err(bad_transition(
+                    format!("{id} is done ({})", describe_resolution(&res)),
+                    format!("reopen it first (task_update {id} status=open) to resolve it again"),
+                ));
+            }
+            None => {
+                return Err(bad_transition(
+                    format!("{id} is done"),
+                    format!("reopen it first (task_update {id} status=open) to resolve it again"),
+                ));
+            }
+        }
+    } else {
+        None
+    };
+    if !by_user && previous_resolution.is_none() {
         match (&task.owner, &agent) {
             (Some(owner), Some(me)) if owner == me => {}
             (Some(owner), _) => {
@@ -1549,11 +1650,15 @@ pub(crate) fn resolve(
         .as_ref()
         .map_or_else(|| "user".to_owned(), ToString::to_string);
     let kind = enum_str(&req.kind);
-    let value = match (&req.task, &req.reason) {
+    let base_value = match (&req.task, &req.reason) {
         (Some(task), Some(reason)) => format!("feedback {kind} to {task}: {reason}"),
         (Some(task), None) => format!("feedback {kind} to {task}"),
         (None, Some(reason)) => format!("feedback {kind}: {reason}"),
         (None, None) => format!("feedback {kind}"),
+    };
+    let value = match &previous_resolution {
+        Some(prev) => format!("{base_value} (was {})", describe_resolution(prev)),
+        None => base_value,
     };
     let evidence = NewEvidence {
         kind: EvidenceKind::Artifact,
@@ -1587,15 +1692,31 @@ pub(crate) fn resolve(
          VALUES (?1, 'artifact', ?2, NULL, ?3, ?4)",
         params![id.as_str(), evidence.value, credited.as_str(), now],
     )?;
-    cx.db.execute(
-        "UPDATE tasks SET status = 'done', done_at = ?2, blocked_reason = NULL, rank = NULL, \
-         cooled_at = NULL, ready_at = NULL, expedited = 0, version = version + 1, updated_at = ?2 \
-         WHERE id = ?1",
-        params![id.as_str(), now],
-    )?;
-    // The checks above see `id` still open. Once it is resolved, a chain of duplicates that
-    // leads back to it (or runs past the depth limit) leaves it taking no reports; the
-    // error rolls the resolution back.
+    if previous_resolution.is_some() {
+        // Stay done without passing through open, keeping the original `done_at`.
+        if let Some(ref resolver) = agent {
+            cx.db.execute(
+                "UPDATE tasks SET owner = ?2, version = version + 1, updated_at = ?3 \
+                 WHERE id = ?1",
+                params![id.as_str(), resolver.as_str(), now],
+            )?;
+        } else {
+            cx.db.execute(
+                "UPDATE tasks SET version = version + 1, updated_at = ?2 WHERE id = ?1",
+                params![id.as_str(), now],
+            )?;
+        }
+    } else {
+        cx.db.execute(
+            "UPDATE tasks SET status = 'done', done_at = ?2, blocked_reason = NULL, rank = NULL, \
+             cooled_at = NULL, ready_at = NULL, expedited = 0, version = version + 1, updated_at = ?2 \
+             WHERE id = ?1",
+            params![id.as_str(), now],
+        )?;
+    }
+    // The checks above see `id` still open (or with its old resolution). Once it is
+    // resolved, a chain of duplicates that leads back to it (or runs past the depth limit)
+    // leaves it taking no reports; the error rolls the resolution back.
     let mut takes_reports = None;
     if req.kind == ResolutionKind::Duplicate
         && let Some(original) = &req.task
@@ -1615,47 +1736,79 @@ pub(crate) fn resolve(
         // A duplicate of a plain task keeps its own reports.
         takes_reports = (&live != id).then_some(live);
     }
-    crate::ops::leases::release_for_task(cx, id, &task.board, &by)?;
-    if let Some(ref resolver) = agent {
-        crate::ops::runs::sync_agent_doing_task(cx, resolver)?;
-    }
-    if let Some(ref prev_owner) = task.owner
-        && task.owner.as_ref() != agent.as_ref()
-    {
-        crate::ops::runs::sync_agent_doing_task(cx, prev_owner)?;
-    }
-    let propagated_to = if task.expedited
-        && req.kind == ResolutionKind::Routed
-        && let Some(ref target) = req.task
-        && propagate_expedited(cx, target, &by, id)?
-    {
-        Some(target.as_str().to_owned())
-    } else {
-        None
-    };
-    let doing_since: Option<i64> = cx.db.query_row(
-        "SELECT doing_since FROM tasks WHERE id = ?1",
-        [id.as_str()],
-        |r| r.get(0),
-    )?;
-    let mut done_payload = serde_json::json!({
-        "evidence": [evidence],
-        "doing_ms": doing_since.map(|d| now - d),
-        "resolution": { "kind": req.kind, "task": req.task, "reason": req.reason },
-    });
-    if task.expedited {
-        done_payload["expedited_cleared"] = serde_json::json!(true);
-        if let Some(ref target) = propagated_to {
-            done_payload["expedited_propagated_to"] = serde_json::json!(target);
+    if let Some(prev) = previous_resolution {
+        let mut fields = vec!["feedback"];
+        if req.reason.is_some() {
+            fields.push("resolution_reason");
         }
+        let mut payload = serde_json::json!({
+            "fields": fields,
+            "re_resolved": true,
+            "previous_resolution": {
+                "kind": prev.kind,
+                "task": prev.task,
+                "reason": prev.reason,
+                "by": prev.by,
+                "at": prev.at,
+            },
+            "resolution": { "kind": req.kind, "task": req.task, "reason": req.reason },
+            "evidence": [evidence],
+        });
+        if let Some(ref resolver) = agent
+            && task.owner.as_ref() != Some(resolver)
+        {
+            payload["previous_owner"] = serde_json::json!(task.owner);
+        }
+        cx.emit(
+            Some(&task.board),
+            &by,
+            EventType::TaskUpdated,
+            Some(id),
+            payload,
+        )?;
+    } else {
+        crate::ops::leases::release_for_task(cx, id, &task.board, &by)?;
+        if let Some(ref resolver) = agent {
+            crate::ops::runs::sync_agent_doing_task(cx, resolver)?;
+        }
+        if let Some(ref prev_owner) = task.owner
+            && task.owner.as_ref() != agent.as_ref()
+        {
+            crate::ops::runs::sync_agent_doing_task(cx, prev_owner)?;
+        }
+        let propagated_to = if task.expedited
+            && req.kind == ResolutionKind::Routed
+            && let Some(ref target) = req.task
+            && propagate_expedited(cx, target, &by, id)?
+        {
+            Some(target.as_str().to_owned())
+        } else {
+            None
+        };
+        let doing_since: Option<i64> = cx.db.query_row(
+            "SELECT doing_since FROM tasks WHERE id = ?1",
+            [id.as_str()],
+            |r| r.get(0),
+        )?;
+        let mut done_payload = serde_json::json!({
+            "evidence": [evidence],
+            "doing_ms": doing_since.map(|d| now - d),
+            "resolution": { "kind": req.kind, "task": req.task, "reason": req.reason },
+        });
+        if task.expedited {
+            done_payload["expedited_cleared"] = serde_json::json!(true);
+            if let Some(ref target) = propagated_to {
+                done_payload["expedited_propagated_to"] = serde_json::json!(target);
+            }
+        }
+        cx.emit(
+            Some(&task.board),
+            &by,
+            EventType::TaskDone,
+            Some(id),
+            done_payload,
+        )?;
     }
-    cx.emit(
-        Some(&task.board),
-        &by,
-        EventType::TaskDone,
-        Some(id),
-        done_payload,
-    )?;
     // The item's reports now count on the original, which announces them as a repeat
     // report does, crediting the item's latest reporter and quoting its title.
     if let Some(live) = takes_reports {
@@ -1742,6 +1895,8 @@ pub(crate) struct ApiErrorSeen {
     pub route: String,
     pub message: String,
     pub source: ErrorSource,
+    /// Target `{id}` path parameter when the route names a task, else `None`.
+    pub task: Option<String>,
 }
 
 /// Who answered a recorded error (`api_errors.source`).
@@ -1786,6 +1941,7 @@ pub(crate) fn validate_client_error(req: ClientError, agent: AgentId) -> Result<
         route: req.route,
         message: req.message,
         source: ErrorSource::Client,
+        task: None,
     })
 }
 
@@ -1825,6 +1981,42 @@ pub(crate) fn is_expected(code: ErrorCode, route: &str, message: &str) -> bool {
             .any(|(c, r, start)| *c == code && *r == route && message.starts_with(start))
 }
 
+/// Cleans and bounds a target task id from a request path before storing it in
+/// `api_errors`: replaces control characters with spaces, trims whitespace, drops empty
+/// values and caps length at [`ERROR_TASK_CHARS_MAX`]. Keeps malformed strings as well as
+/// valid `TaskId`s so `not_found` signals capture guessed ids too.
+fn clean_error_task(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(cut(trimmed, ERROR_TASK_CHARS_MAX))
+}
+
+/// Distinct non-null target task ids recorded for `signature` at or after `since`,
+/// newest hit first, capped at `limit`.
+fn distinct_error_tasks(
+    cx: &Ctx<'_>,
+    signature: &str,
+    since: i64,
+    limit: usize,
+) -> Result<Vec<String>> {
+    let tasks = cx
+        .db
+        .prepare_cached(
+            "SELECT task FROM api_errors \
+             WHERE signature = ?1 AND at >= ?2 AND task IS NOT NULL \
+             GROUP BY task ORDER BY MAX(at) DESC, MAX(id) DESC LIMIT ?3",
+        )?
+        .query_map(params![signature, since, limit as i64], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    Ok(tasks)
+}
+
 /// Records an error answered to an agent, unless it [`is_expected`]. Once its signature
 /// reaches the signal threshold it files feedback (source `signal`); later ones add to that
 /// item while it is live.
@@ -1834,12 +2026,14 @@ pub(crate) fn record_error(cx: &mut Ctx<'_>, e: ApiErrorSeen) -> Result<Option<T
     }
     let code = enum_str(&e.code);
     let template = cut(&normalize(&e.message, true), TEMPLATE_MAX);
+    // The target task id stays out of the signature hash so clustering does not change.
     let hash = crate::auth::hex(&Sha256::digest(format!("{} {template}", e.route)));
     let signature = format!("signal:{code}:{}", &hash[..12]);
+    let task = e.task.as_deref().and_then(clean_error_task);
     let now = cx.now_ms();
     cx.db.execute(
-        "INSERT INTO api_errors (signature, agent, code, route, template, at, source) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO api_errors (signature, agent, code, route, template, at, source, task) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             signature,
             e.agent.as_str(),
@@ -1847,17 +2041,38 @@ pub(crate) fn record_error(cx: &mut Ctx<'_>, e: ApiErrorSeen) -> Result<Option<T
             e.route,
             template,
             now,
-            enum_str(&e.source)
+            enum_str(&e.source),
+            task,
         ],
     )?;
     let earlier = match prior(cx, &signature)? {
         Prior::Live(item) => {
-            let summary = match e.source {
+            let mut summary = match e.source {
                 ErrorSource::Server => format!("{code} from {}", e.route),
                 ErrorSource::Client => {
                     format!("{code} from {}, refused by the client", e.route)
                 }
             };
+            if task.is_some() {
+                let mut since = now - cx.s.signal_window_ms();
+                let recurs: Option<String> = cx
+                    .db
+                    .prepare_cached("SELECT recurs FROM feedback WHERE task = ?1")?
+                    .query_row([item.as_str()], |r| r.get(0))
+                    .optional()?
+                    .flatten();
+                if let Some(earlier) = recurs {
+                    let last: i64 = cx
+                        .db
+                        .prepare_cached(CHAIN_LAST_REPORTED)?
+                        .query_row(params![earlier, DUPLICATE_DEPTH_MAX as i64], |r| r.get(0))?;
+                    since = since.max(last + 1);
+                }
+                let tasks = distinct_error_tasks(cx, &signature, since, SIGNAL_TASKS_MAX)?;
+                if !tasks.is_empty() {
+                    summary.push_str(&format!(" (tasks: {})", tasks.join(", ")));
+                }
+            }
             add_report(cx, &item, &e.agent, &summary, true)?;
             return Ok(Some(item));
         }
@@ -1909,13 +2124,19 @@ pub(crate) fn record_error(cx: &mut Ctx<'_>, e: ApiErrorSeen) -> Result<Option<T
     };
     let days = cx.s.signal_window_days;
     let listed: Vec<&str> = agents.iter().map(AgentId::as_str).collect();
+    let tasks = distinct_error_tasks(cx, &signature, from, SIGNAL_TASKS_MAX)?;
+    let tasks_line = if tasks.is_empty() {
+        String::new()
+    } else {
+        format!("\nTasks: {}", tasks.join(", "))
+    };
     let title = cut(
         &format!("{code} from {}: {template}", e.route),
         cx.s.title_chars,
     );
     let body = format!(
         "{title}\n\n{answered} from {} agents within {days} days.\n\nRoute: {}\n\
-         Message (normalized): {template}\nAgents: {}",
+         Message (normalized): {template}\nAgents: {}{tasks_line}",
         agents.len(),
         e.route,
         listed.join(", "),
@@ -1962,7 +2183,12 @@ pub(crate) fn record_error(cx: &mut Ctx<'_>, e: ApiErrorSeen) -> Result<Option<T
                 if let Some(target) = routed_task(cx, &item)? {
                     revive_if_cooled(cx, &target, "server", &item)?;
                 }
-                note_reports(cx, &item, &report.reporter, "server", &report.title, true)?;
+                let summary = if tasks.is_empty() {
+                    report.title.clone()
+                } else {
+                    format!("{} (tasks: {})", report.title, tasks.join(", "))
+                };
+                note_reports(cx, &item, &report.reporter, "server", &summary, true)?;
                 reopen_declined(cx, &item, &report.reporter, "server")?;
                 get_task(cx, &item)?
             }
@@ -2169,6 +2395,7 @@ pub(crate) fn errors(cx: &Ctx<'_>, f: &ErrorsFilter) -> Result<ErrorLog> {
         .into_iter()
         .map(
             |(signature, code, route, template, count, agents, first, last, item)| {
+                let tasks = distinct_error_tasks(cx, &signature, f.since, ERROR_TASKS_MAX)?;
                 Ok(ErrorSignature {
                     signature,
                     code,
@@ -2179,6 +2406,7 @@ pub(crate) fn errors(cx: &Ctx<'_>, f: &ErrorsFilter) -> Result<ErrorLog> {
                     first_at: ts(first),
                     last_at: ts(last),
                     item: item.as_deref().map(parse_id).transpose()?,
+                    tasks,
                 })
             },
         )

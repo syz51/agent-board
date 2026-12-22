@@ -13,9 +13,9 @@ use board_proto::{
     AGENT_TITLE_CHARS_MAX, AddNote, AdminUpdateDevice, AgentId, AgentRole, ApprovedBoardChange,
     Ask, Board, BoardChange, BoardSlug, BoardStatus, CancelRunRequest, CreateRun, CreateTask,
     DeviceEntry, DeviceName, DeviceRole, DeviceRpcRequest, DeviceStatus, NoteKind, Priority,
-    RankTasks, RegisterAgent, ResolutionKind, ResolveFeedback, ResourceWeight, Run, RunFilter,
-    RunId, RunKind, RunOrigin, RunState, Runtime, SteerRunRequest, TaskAffinity, TaskId,
-    TaskStatus, Timestamp, UpdateBoard, UpdateTask, Usage, UsageReserve,
+    RESOLUTION_REASON_CHARS_MAX, RankTasks, RegisterAgent, ResolutionKind, ResolveFeedback,
+    ResourceWeight, Run, RunFilter, RunId, RunKind, RunOrigin, RunState, Runtime, SteerRunRequest,
+    TaskAffinity, TaskId, TaskStatus, Timestamp, UpdateBoard, UpdateTask, Usage, UsageReserve,
 };
 use chrono::Utc;
 use rmcp::model::{
@@ -602,14 +602,21 @@ const TOOLS: &[ToolSpec] = &[
                 (
                     "body",
                     s(
-                        "Standalone markdown description (start with 'Proposal:' for proposals).",
-                        4000,
+                        &format!(
+                            "Standalone markdown description (start with 'Proposal:' for proposals; aim ~{} chars, max {}).",
+                            crate::ops::BODY_AIM_CHARS,
+                            crate::ops::limits().body_chars
+                        ),
+                        crate::ops::limits().body_chars,
                     ),
                     false,
                 ),
                 (
                     "acceptance",
-                    s("Observable acceptance checks, one per line.", 4000),
+                    s(
+                        "Observable acceptance checks, one per line.",
+                        crate::ops::limits().body_chars,
+                    ),
                     false,
                 ),
                 (
@@ -715,8 +722,23 @@ const TOOLS: &[ToolSpec] = &[
                     ),
                     false,
                 ),
-                ("body", s("New markdown body.", 4000), false),
-                ("acceptance", s("New acceptance checks.", 4000), false),
+                (
+                    "body",
+                    s(
+                        &format!(
+                            "New markdown body (aim ~{} chars, max {}).",
+                            crate::ops::BODY_AIM_CHARS,
+                            crate::ops::limits().body_chars
+                        ),
+                        crate::ops::limits().body_chars,
+                    ),
+                    false,
+                ),
+                (
+                    "acceptance",
+                    s("New acceptance checks.", crate::ops::limits().body_chars),
+                    false,
+                ),
                 ("priority", one_of(PRIORITIES, "New priority."), false),
                 ("status", one_of(STATUSES, "New status."), false),
                 (
@@ -816,7 +838,7 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "feedback_resolve",
         title: "Resolve Feedback",
-        description: "Resolve a board-feedback item as duplicate, routed (with target task id), forwarded, fixed, or declined.",
+        description: "Resolve a board-feedback item (or re-resolve a done routed, duplicate, or declined item in one call) as duplicate, routed (with target task id), forwarded, fixed, or declined.",
         safety: ToolSafety::Write,
         params: || {
             vec![
@@ -843,7 +865,10 @@ const TOOLS: &[ToolSpec] = &[
                 ),
                 (
                     "reason",
-                    s("Explanation (required for forwarded/fixed/declined).", 500),
+                    s(
+                        "Explanation (required for forwarded/fixed/declined).",
+                        RESOLUTION_REASON_CHARS_MAX,
+                    ),
                     false,
                 ),
             ]
@@ -934,7 +959,11 @@ const TOOLS: &[ToolSpec] = &[
                     b("Turn automatic verdict judges on or off."),
                     false,
                 ),
-                ("goal", s("Updated board goal.", 4000), false),
+                (
+                    "goal",
+                    s("Updated board goal.", crate::ops::limits().body_chars),
+                    false,
+                ),
                 (
                     "home_devices",
                     strings("Ordered list of home device names.", DEVICE_MAX),
@@ -2695,6 +2724,59 @@ mod tests {
         assert!(
             rendered.contains("cut: part B, dropped: out of scope"),
             "{rendered}"
+        );
+    }
+
+    #[test]
+    fn task_and_board_schemas_use_body_chars_limit_and_soft_aim() {
+        let all = tools();
+        let by_name = |name: &str| all.iter().find(|t| t.name == name).unwrap();
+        let body_max = crate::ops::limits().body_chars;
+        let body_aim = crate::ops::BODY_AIM_CHARS;
+
+        for (tool_name, param) in [
+            ("task_add", "body"),
+            ("task_add", "acceptance"),
+            ("task_update", "body"),
+            ("task_update", "acceptance"),
+            ("board_update", "goal"),
+        ] {
+            let prop = &by_name(tool_name).input_schema["properties"][param];
+            assert_eq!(prop["maxLength"], body_max, "{tool_name}.{param}");
+        }
+        for tool_name in ["task_add", "task_update"] {
+            let desc = by_name(tool_name).input_schema["properties"]["body"]["description"]
+                .as_str()
+                .unwrap();
+            assert!(
+                desc.contains(&format!("aim ~{body_aim} chars, max {body_max}")),
+                "{tool_name}.body: {desc}"
+            );
+        }
+        assert_eq!(
+            by_name("ask_answer").input_schema["properties"]["answer"]["maxLength"],
+            4000
+        );
+        assert_eq!(
+            by_name("run_steer").input_schema["properties"]["message"]["maxLength"],
+            4000
+        );
+    }
+
+    #[test]
+    fn feedback_resolve_reason_schema_uses_proto_limit() {
+        let all = tools();
+        let resolve = all
+            .iter()
+            .find(|t| t.name == "feedback_resolve")
+            .expect("feedback_resolve tool must exist");
+        let max_len = resolve.input_schema["properties"]["reason"]["maxLength"]
+            .as_u64()
+            .expect("feedback_resolve.reason must declare maxLength");
+        assert_eq!(
+            max_len,
+            board_proto::RESOLUTION_REASON_CHARS_MAX as u64,
+            "feedback_resolve.reason maxLength must match board_proto::RESOLUTION_REASON_CHARS_MAX"
         );
     }
 }

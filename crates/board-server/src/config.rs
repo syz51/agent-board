@@ -522,6 +522,23 @@ pub struct Settings {
     /// Optional server-wide fallback cooldown in seconds between `RunKind::Goal` reviews on
     /// active project boards whose own `goal_review_every_secs` is unset (`None`).
     pub default_goal_review_every_secs: Option<u64>,
+    /// SQLite `PRAGMA cache_size` for the single writer connection, in KiB (passed as
+    /// negative KiB to SQLite; default 32,768 = 32 MiB instead of SQLite's 2 MiB default).
+    pub sqlite_writer_cache_kib: u32,
+    /// SQLite `PRAGMA cache_size` per read-only pool connection, in KiB (default 8,192 =
+    /// 8 MiB; 4 readers + 1 writer = 64 MiB total max cache).
+    pub sqlite_reader_cache_kib: u32,
+    /// Maximum async write requests allowed to wait behind the active writer before
+    /// `AppState::write` sheds load with `503 Service Unavailable` and `Retry-After`
+    /// without spawning blocking threads (default 64; `0` allows 1 active write and 0 queued).
+    pub max_write_waiters: usize,
+    /// Maximum seconds a queued write waits to acquire the writer turn before failing fast
+    /// with `503 Service Unavailable` and `Retry-After` (default 15; `0` disables timeout).
+    pub write_queue_timeout_secs: u64,
+    /// Delay in seconds before the background sweeper runs its first tick after startup,
+    /// preventing immediate `t=0` write-lock contention with reconnecting heartbeats
+    /// (default 15; `0` runs the first tick immediately).
+    pub sweeper_initial_delay_secs: u64,
     /// Automated scheduler evaluation and self-tuning settings loaded from
     /// `[scheduler.autotune]` (not `[defaults]`).
     #[serde(skip)]
@@ -550,7 +567,7 @@ impl Default for Settings {
             handoff_field_chars: 600,
             handoff_now_chars: 800,
             question_chars: 1500,
-            body_chars: 4000,
+            body_chars: 6000,
             feedback_board: "board-feedback".parse().expect("a valid slug"),
             signal_min_reports: 3,
             signal_min_agents: 2,
@@ -575,8 +592,13 @@ impl Default for Settings {
             judge_batch_min_size: 3,
             deploy_batch_debounce_secs: 300,
             deploy_batch_max_wait_secs: 1500,
-            deploy_batch_max_size: 5,
+            deploy_batch_max_size: 10,
             default_goal_review_every_secs: None,
+            sqlite_writer_cache_kib: crate::db::DEFAULT_WRITER_CACHE_KIB,
+            sqlite_reader_cache_kib: crate::db::DEFAULT_READER_CACHE_KIB,
+            max_write_waiters: 64,
+            write_queue_timeout_secs: 15,
+            sweeper_initial_delay_secs: 15,
             scheduler_autotune: AutotuneConfig::default(),
         }
     }
@@ -632,6 +654,14 @@ impl Settings {
             ("orphan_storm_count", u64::from(self.orphan_storm_count)),
             ("conflict_hot_percent", u64::from(self.conflict_hot_percent)),
             ("spawn_fail_count", u64::from(self.spawn_fail_count)),
+            (
+                "sqlite_writer_cache_kib",
+                u64::from(self.sqlite_writer_cache_kib),
+            ),
+            (
+                "sqlite_reader_cache_kib",
+                u64::from(self.sqlite_reader_cache_kib),
+            ),
         ];
         if let Some((name, _)) = positive.iter().find(|(_, v)| *v == 0) {
             return Err(Error::Config(format!("defaults.{name} must be positive")));
@@ -882,6 +912,8 @@ mod tests {
             "declined_reopen_agents",
             "duplicate_ask_window_secs",
             "handoff_now_chars",
+            "sqlite_writer_cache_kib",
+            "sqlite_reader_cache_kib",
         ] {
             assert!(
                 ServerConfig::from_toml(&format!("db = \"b\"\n[defaults]\n{name} = 0")).is_err(),
@@ -905,7 +937,7 @@ mod tests {
                 d.question_chars,
                 d.body_chars,
             ),
-            (120, 1500, 800, 600, 1500, 4000)
+            (120, 1500, 800, 600, 1500, 6000)
         );
         assert_eq!(d.handoff_now_max(), 800);
         let raised =
@@ -994,5 +1026,33 @@ mod tests {
         assert_eq!(custom.defaults.judge_batch_debounce_secs, 0);
         assert_eq!(custom.defaults.judge_batch_debounce_ms(), 0);
         assert_eq!(custom.defaults.effective_judge_batch_min_size(), 1);
+    }
+
+    #[test]
+    fn parses_sqlite_cache_and_write_queue_defaults() {
+        let minimal = ServerConfig::from_toml("db = \"board.db\"").unwrap();
+        assert_eq!(minimal.defaults.sqlite_writer_cache_kib, 32_768);
+        assert_eq!(minimal.defaults.sqlite_reader_cache_kib, 8_192);
+        assert_eq!(minimal.defaults.max_write_waiters, 64);
+        assert_eq!(minimal.defaults.write_queue_timeout_secs, 15);
+        assert_eq!(minimal.defaults.sweeper_initial_delay_secs, 15);
+
+        let custom = ServerConfig::from_toml(
+            r#"
+            db = "board.db"
+            [defaults]
+            sqlite_writer_cache_kib = 16384
+            sqlite_reader_cache_kib = 4096
+            max_write_waiters = 0
+            write_queue_timeout_secs = 0
+            sweeper_initial_delay_secs = 0
+            "#,
+        )
+        .unwrap();
+        assert_eq!(custom.defaults.sqlite_writer_cache_kib, 16_384);
+        assert_eq!(custom.defaults.sqlite_reader_cache_kib, 4_096);
+        assert_eq!(custom.defaults.max_write_waiters, 0);
+        assert_eq!(custom.defaults.write_queue_timeout_secs, 0);
+        assert_eq!(custom.defaults.sweeper_initial_delay_secs, 0);
     }
 }

@@ -26,7 +26,9 @@ use sha2::{Digest, Sha256};
 use crate::db::{Ctx, enum_str, parse_enum, parse_id, parse_json, ts};
 use crate::error::{Result, invalid, not_found};
 use crate::ops::devices::{check_token, list_entries as list_device_entries};
-use crate::ops::runs::{after_merge_ready_at, has_after_merge_checks, standing_review_pass};
+use crate::ops::runs::{
+    after_merge_ready_at, has_after_merge_checks, standing_review_pass_for_task,
+};
 use crate::ops::usage::list_buckets as list_usage_buckets;
 use crate::store::{list_boards, load_tasks};
 
@@ -1751,7 +1753,7 @@ fn build_deploy_trains(cx: &Ctx<'_>, active_boards: &[&Board]) -> Result<Vec<Dep
         let Some(board) = boards_map.get(&task.board) else {
             continue;
         };
-        let Some(pass_note) = standing_review_pass(cx, &task.id)? else {
+        let Some(pass_note) = standing_review_pass_for_task(cx, task)? else {
             continue;
         };
         if !has_after_merge_checks(&pass_note.text) {

@@ -7,15 +7,16 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use board_proto::{
     AddNote, AdminUpdateDevice, Agent, AgentId, AgentRole, AgentSource, AgentState,
-    ApprovedAskAnswer, ApprovedBoardChange, ApprovedTaskTake, ApprovedUsageReserve, AskKind, Board,
-    BoardChange, BoardKind, BoardSlug, BoardStatus, CancelRunRequest, CreateAsk, CreateBoard,
-    CreateFeedback, CreateLeases, CreateTask, DeviceEntry, DeviceName, DoneTask, ErrorCode,
-    EvidenceKind, Lease, NewEvidence, NoteKind, Priority, PutHandoff, QuotaBucketRef,
-    RUN_CANCEL_REASON_CHARS_MAX, RUN_STEER_MESSAGE_CHARS_MAX, RegisterAgent, ReplayComparison,
-    ResolveFeedback, RunEventKind, RunEventRecord, RunFilter, RunId, RunState, Runtime,
-    SchedulerStats, SnapshotFormat, SnapshotKind, SteerRunRequest, TASKS_LIMIT_DEFAULT,
-    TASKS_LIMIT_MAX, Task, TaskDetail, TaskId, TaskOrigin, TaskSize, TaskStatus, Timestamp,
-    UpdateBoard, UpdateTask, UsageReserve, check_usage_bucket_key,
+    ApprovedAskAnswer, ApprovedBoardChange, ApprovedProposalAccept, ApprovedTaskTake,
+    ApprovedUsageReserve, AskKind, Board, BoardChange, BoardKind, BoardSlug, BoardStatus,
+    CancelRunRequest, CreateAsk, CreateBoard, CreateFeedback, CreateLeases, CreateTask,
+    DeviceEntry, DeviceName, DoneTask, ErrorCode, EventType, EvidenceKind, Lease, NewEvidence,
+    NoteKind, Priority, PutHandoff, QuotaBucketRef, RUN_CANCEL_REASON_CHARS_MAX,
+    RUN_STEER_MESSAGE_CHARS_MAX, RegisterAgent, ReplayComparison, ResolveFeedback, RunEventKind,
+    RunEventRecord, RunFilter, RunId, RunState, Runtime, SchedulerStats, SnapshotFormat,
+    SnapshotKind, SteerRunRequest, TASKS_LIMIT_DEFAULT, TASKS_LIMIT_MAX, Task, TaskDetail, TaskId,
+    TaskOrigin, TaskSize, TaskStatus, Timestamp, UpdateBoard, UpdateTask, UsageReserve,
+    check_usage_bucket_key,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -347,6 +348,7 @@ pub const NOTE_AIM_CHARS: usize = 800;
 pub const HANDOFF_NOW_AIM_CHARS: usize = 400;
 pub const HANDOFF_FIELD_AIM_CHARS: usize = 300;
 pub const SUMMARY_AIM_CHARS: usize = 800;
+pub const BODY_AIM_CHARS: usize = 3000;
 
 /// Text over a limit, refused before the request was sent, with the server's message and
 /// hint. The CLI reports it to the server (`POST /v1/errors`), so signals count it.
@@ -464,6 +466,97 @@ pub const STATUS_AGENTS: usize = 20;
 /// the newest.
 pub const ASKS_LIMIT_DEFAULT: usize = 50;
 
+/// A board's active dispatcher warning shown by `board status` (either persisted by `board watch`
+/// alongside its Trail Rule record, or detected live from this device's `config.toml`).
+struct StatusDispatcherWarning {
+    at: Option<Timestamp>,
+    device: DeviceName,
+    kind: String,
+    message: String,
+    trail_file: Option<String>,
+}
+
+impl StatusDispatcherWarning {
+    fn format_line(&self, board_prefix: Option<&BoardSlug>) -> String {
+        let mut line = match board_prefix {
+            Some(slug) => format!("dispatcher warning ({slug}): {}", self.message),
+            None => format!("dispatcher warning: {}", self.message),
+        };
+        let mut meta = Vec::new();
+        if let Some(at) = self.at {
+            meta.push(format!("since {}", at.to_rfc3339()));
+        }
+        if let Some(trail) = &self.trail_file {
+            meta.push(format!("trail: {trail}"));
+        }
+        if !meta.is_empty() {
+            line.push_str(&format!(" ({})", meta.join(", ")));
+        }
+        line
+    }
+
+    fn to_json(&self) -> Value {
+        let mut obj = json!({
+            "device": self.device,
+            "kind": self.kind,
+            "message": self.message,
+        });
+        if let Some(at) = self.at {
+            obj["at"] = json!(at);
+        }
+        if let Some(trail) = &self.trail_file {
+            obj["trail_file"] = json!(trail);
+        }
+        obj
+    }
+}
+
+fn status_dispatcher_warning(
+    ctx: &Ctx,
+    board: &Board,
+    warnings: &crate::state::DispatcherWarnings,
+) -> Option<StatusDispatcherWarning> {
+    if let Some(w) = warnings.boards.get(&board.slug) {
+        if w.kind == "missing_project" {
+            if board.status != BoardStatus::Active {
+                return None;
+            }
+            if w.trail_file.as_deref() != Some("state/daemon-drops.jsonl")
+                && crate::daemon::board_missing_project(&ctx.config, &ctx.home, board).is_none()
+            {
+                return None;
+            }
+            if w.trail_file.as_deref() == Some("state/daemon-drops.jsonl")
+                && crate::daemon::missing_project_warning(&ctx.config, &ctx.home, board).is_none()
+                && !w.message.contains("(board ")
+            {
+                return None;
+            }
+        }
+        return Some(StatusDispatcherWarning {
+            at: Some(w.at),
+            device: w.device.clone(),
+            kind: w.kind.clone(),
+            message: w.message.clone(),
+            trail_file: w.trail_file.clone(),
+        });
+    }
+    if board.status == BoardStatus::Active
+        && board.autopilot
+        && (board.home_devices.is_empty() || board.home_devices.contains(&ctx.device))
+        && let Some(message) = crate::daemon::board_missing_project(&ctx.config, &ctx.home, board)
+    {
+        return Some(StatusDispatcherWarning {
+            at: None,
+            device: ctx.device.clone(),
+            kind: "missing_project".to_owned(),
+            message,
+            trail_file: None,
+        });
+    }
+    None
+}
+
 /// Without `detailed`, leaves out the ended agents past [`STATUS_AGENTS`] agents, the ones
 /// seen longest ago, and says how many: a board keeps every agent of the last 7 days, most
 /// of them ended child threads. An agent that is not ended may own work, so it always shows.
@@ -483,6 +576,7 @@ pub async fn status(ctx: &Ctx, board: Option<BoardSlug>, detailed: bool) -> Resu
         Some(b) => Some(b),
         None => ctx.resolve_board(None).await.ok(),
     };
+    let warnings = crate::state::load_dispatcher_warnings(&ctx.home);
     let json = match board {
         Some(slug) => {
             let b = ctx.client.board(&slug).await?;
@@ -519,12 +613,27 @@ pub async fn status(ctx: &Ctx, board: Option<BoardSlug>, detailed: bool) -> Resu
                 ));
                 json["agents_left_out"] = json!(more);
             }
+            if let Some(warning) = status_dispatcher_warning(ctx, &b, &warnings) {
+                lines.push(warning.format_line(None));
+                json["dispatcher_warning"] = warning.to_json();
+            }
             json
         }
         None => {
             let boards = ctx.client.boards().await?;
             lines.push(render::board_list(&boards));
-            json!({"boards": boards})
+            let mut json = json!({"boards": boards});
+            let mut active_warnings = serde_json::Map::new();
+            for b in &boards {
+                if let Some(warning) = status_dispatcher_warning(ctx, b, &warnings) {
+                    lines.push(warning.format_line(Some(&b.slug)));
+                    active_warnings.insert(b.slug.to_string(), warning.to_json());
+                }
+            }
+            if !active_warnings.is_empty() {
+                json["dispatcher_warnings"] = Value::Object(active_warnings);
+            }
+            json
         }
     };
     Ok(Output {
@@ -887,7 +996,10 @@ pub async fn task_add(ctx: &Ctx, new: NewTask) -> Result<Output> {
         task
     };
     Ok(Output::new(
-        format!("added and claimed {}{duplicates}", render::task_line(&task)),
+        format!(
+            "added and claimed {}{duplicates}\n{CLAIM_HANDOFF_REMINDER}",
+            render::task_line(&task)
+        ),
         &task,
     ))
 }
@@ -1019,6 +1131,8 @@ pub async fn task_action(ctx: &Ctx, id: &TaskId, action: &str) -> Result<Output>
         };
         text.push('\n');
         text.push_str(&notes);
+        text.push('\n');
+        text.push_str(CLAIM_HANDOFF_REMINDER);
     }
     Ok(Output::new(text, &task))
 }
@@ -1253,6 +1367,12 @@ pub async fn task_done(
 /// work around these and count them as solved, so they filed them only when the owner asked.
 /// It asks for no reply of its own.
 const DONE_REMINDER: &str = "File now what remains, unless it is on the board: a sub-task for this task's remaining scope, a Proposal: task for work you found outside it, a blocked task with an ask for the user's part. Then go back over this task's tool calls: report with feedback each problem a tool, hook, instruction or setup gave you that you have not reported, also one you worked around, and file a Proposal: task for each step you did by hand that a tool should do. Name each open item's id in your final reply.";
+
+/// The last line of a claim's text (`task_claim`, `task_add claim=true`, `board approved
+/// take`): tells the agent at claim time that a handoff is due while the task stays in
+/// `doing`, so it writes or updates its handoff while working instead of learning only at a
+/// later heartbeat or turn end that it has no handoff or that its handoff predates the claim.
+const CLAIM_HANDOFF_REMINDER: &str = "Handoff due before the turn ends while this task stays in doing: call handoff_set (now, next, blockers) so a later session can resume.";
 
 /// The last line of a release's text ([`released`]): as [`DONE_REMINDER`], but what remains
 /// of a released task's own steps stays in it, so it asks for a note of the steps done and
@@ -2130,6 +2250,13 @@ pub async fn board_update(ctx: &Ctx, slug: &BoardSlug, body: UpdateBoard) -> Res
             render::enum_str(&board.status)
         ));
     }
+    if body.autopilot == Some(true)
+        && board.autopilot
+        && let Some(warning) =
+            crate::daemon::missing_project_warning(&ctx.config, &ctx.home, &board)
+    {
+        text.push_str(&format!("\nwarning: {warning}"));
+    }
     Ok(Output::new(text, &board))
 }
 
@@ -2297,7 +2424,40 @@ pub async fn task_approved_take(ctx: &Ctx, id: &TaskId, said: String) -> Result<
     let task = ctx.client.approved_take_task(id, &body).await?;
     Ok(Output::new(
         format!(
-            "took {} into doing as the user approved; the event log records you and their words",
+            "took {} into doing as the user approved; the event log records you and their words\n{CLAIM_HANDOFF_REMINDER}",
+            task.id
+        ),
+        &task,
+    ))
+}
+
+/// Accepts/promotes a pending proposal as the user approved in their own words
+/// (`board approved accept`), with the user's login; `ctx` comes from [`Ctx::load_user_login`].
+pub async fn task_approved_accept(
+    ctx: &Ctx,
+    id: &TaskId,
+    priority: Option<Priority>,
+    rank_top: bool,
+    claim: bool,
+    said: String,
+) -> Result<Output> {
+    // The event names who used the user's login; the server refuses a request without one.
+    ctx.agent()?;
+    let body = ApprovedProposalAccept {
+        said,
+        priority,
+        rank_top,
+        claim,
+    };
+    let task = ctx.client.approved_accept_task(id, &body).await?;
+    let action = if claim {
+        "accepted and claimed"
+    } else {
+        "accepted"
+    };
+    Ok(Output::new(
+        format!(
+            "{action} proposal {} as the user approved; the event log records you and their words",
             task.id
         ),
         &task,
@@ -2330,9 +2490,18 @@ pub async fn log(
     ctx: &Ctx,
     since: Option<i64>,
     board: Option<&BoardSlug>,
+    types: &[EventType],
     limit: Option<u32>,
 ) -> Result<Output> {
-    let page = ctx.client.events(since, board, limit).await?;
+    let mut page = ctx
+        .client
+        .events_filtered(since, board, types, limit)
+        .await?;
+    // Older servers ignore the `type` query parameter; filter client-side as well so
+    // `board log --type` always returns only the requested event types.
+    if !types.is_empty() {
+        page.events.retain(|e| types.contains(&e.event_type));
+    }
     Ok(Output::new(render::event_list(&page.events), &page))
 }
 

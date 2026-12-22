@@ -225,6 +225,10 @@ const LLM_SPAWN_BACKOFF_STREAK_RESET: TimeDelta = TimeDelta::hours(1);
 pub struct Timing {
     /// The boards are reconciled this often.
     pub reconcile_every: Duration,
+    /// Local `t3:` interactive agents marked `running` are synced against T3's live thread
+    /// status this often so interrupted or archived threads flip to `idle`/`ended` within
+    /// seconds instead of waiting for `reconcile_every`.
+    pub local_t3_sync_every: Duration,
     /// Queued wake-ups are sent this often.
     pub flush_every: Duration,
     /// Device heartbeats (`PUT /v1/devices/{name}/heartbeat`) are sent this often.
@@ -249,6 +253,7 @@ impl Default for Timing {
     fn default() -> Self {
         Self {
             reconcile_every: Duration::from_secs(60),
+            local_t3_sync_every: Duration::from_secs(5),
             flush_every: Duration::from_secs(3),
             heartbeat_every: HEARTBEAT_EVERY,
             stream_idle: Duration::from_secs(45),
@@ -1400,6 +1405,11 @@ struct StartFailure {
 /// a service manager and no `SIGTERM` arrives in this window, normal dispatch resumes.
 const SELF_RESTART_DRAIN_SECS: i64 = 15;
 
+/// Maximum time `board watch` waits for in-flight ACP runs to finish (while pausing new
+/// pull claims) before triggering a detached self-restart after a binary upgrade
+/// (`agent-board-844`).
+const SELF_RESTART_ACP_DRAIN_SECS: i64 = 300;
+
 /// Returns `true` when the installed `board` binary commit on disk is a known commit that
 /// differs from this running daemon's build commit (so a graceful self-restart is needed).
 pub(crate) fn should_self_restart(running_commit: &str, installed_commit: Option<&str>) -> bool {
@@ -1432,8 +1442,8 @@ pub trait SelfRestarter: Send + Sync {
 /// Traps `TERM`/`HUP` so the detached helper survives `bootout` long enough to run
 /// `bootstrap` after `launchd` finishes tearing down the old job.
 #[cfg(any(target_os = "macos", test))]
-fn macos_self_restart_script(uid: u32, label: &str, default_plist: Option<&Path>) -> String {
-    let domain = format!("gui/{uid}");
+fn macos_self_restart_script(gui_domain: u32, label: &str, default_plist: Option<&Path>) -> String {
+    let domain = format!("gui/{gui_domain}");
     let service = format!("{domain}/{label}");
     let plist_expr = match default_plist {
         Some(p) => format!("'{}'", p.display().to_string().replace('\'', "'\\''")),
@@ -1485,14 +1495,14 @@ impl SelfRestarter for RealSelfRestarter {
             use std::process::Stdio;
             #[cfg(target_os = "macos")]
             let script = {
-                let uid = rustix::process::geteuid().as_raw();
+                let gui_domain = rustix::process::geteuid().as_raw();
                 let default_plist = dirs::home_dir().map(|h| {
                     h.join("Library")
                         .join("LaunchAgents")
                         .join(format!("{}.plist", crate::install::LAUNCHD_LABEL))
                 });
                 macos_self_restart_script(
-                    uid,
+                    gui_domain,
                     crate::install::LAUNCHD_LABEL,
                     default_plist.as_deref(),
                 )
@@ -1511,7 +1521,7 @@ impl SelfRestarter for RealSelfRestarter {
                 .process_group(0);
             let _child = cmd
                 .spawn()
-                .with_context(|| format!("spawning detached self-restart ({script})"))?;
+                .context("spawning detached self-restart helper")?;
             Ok(())
         }
         #[cfg(not(unix))]
@@ -1621,10 +1631,13 @@ pub struct Daemon<T: T3 + 'static> {
     /// multi-minute `deploy/upgrade.sh --yes --no-restart-local <sha>` runs never exceed
     /// `reconcile_budget` (90s) or stall heartbeats and lease renewals.
     bg_merges: BTreeMap<RunId, (TaskId, tokio::task::JoinHandle<BgMergeResult>)>,
-    /// Set once a deterministic after-merge deploy finishes so the daemon checks whether the
-    /// installed binary commit changed and triggers a detached graceful self-restart once no
-    /// background deploys remain.
+    /// Set once a deterministic after-merge deploy or LLM review/after-merge run finishes so
+    /// the daemon checks whether the installed binary commit changed and triggers a detached
+    /// graceful self-restart once background deploys and active ACP runs drain.
     self_restart_needed: bool,
+    /// When pre-restart ACP drain started (`agent-board-844`); pauses new pull claims until
+    /// in-flight ACP runs complete or [`SELF_RESTART_ACP_DRAIN_SECS`] elapses.
+    self_restart_drain_started_at: Option<Timestamp>,
     /// When a detached self-restart was triggered; pauses new pull claims briefly while
     /// waiting for launchd/systemd to send `SIGTERM`.
     self_restart_triggered_at: Option<Timestamp>,
@@ -1672,6 +1685,10 @@ pub struct Daemon<T: T3 + 'static> {
     /// `[projects]`/`[board_projects]` entry or its configured folder is missing on disk
     /// (`agent-board-889`). Cleared on config reload or when the checkout becomes available.
     missing_project_backoffs: MissingProjectBackoff,
+    /// Active per-board dispatcher warnings persisted to `$BOARD_HOME/state/dispatcher-warnings.json`
+    /// alongside their Trail Rule records so `board status --board <slug>` surfaces why dispatch
+    /// is held on this device (`agent-board-594`).
+    dispatcher_warnings: state::DispatcherWarnings,
     /// Per-runner device-wide backoff after runner-wide authentication failures (such as ACP
     /// `-32000: Authentication required`) so this device omits the affected runner from
     /// `dispatch/claim` and heartbeats until credentials recover (`agent-board-825`).
@@ -1764,6 +1781,7 @@ impl<T: T3 + 'static> Daemon<T> {
             }
         };
         let config_text = std::fs::read_to_string(ctx.home.config_path()).ok();
+        let dispatcher_warnings = state::load_dispatcher_warnings(&ctx.home);
         let t3 = Arc::new(t3);
         let acp_runner: Option<Arc<dyn Runner>> = ctx
             .config
@@ -1811,6 +1829,7 @@ impl<T: T3 + 'static> Daemon<T> {
             self_restarter: Arc::new(RealSelfRestarter),
             bg_merges: BTreeMap::new(),
             self_restart_needed: false,
+            self_restart_drain_started_at: None,
             self_restart_triggered_at: None,
             clock: system_clock(),
             dispatch_claim_supported: None,
@@ -1828,6 +1847,7 @@ impl<T: T3 + 'static> Daemon<T> {
             llm_spawn_backoffs: LlmSpawnBackoff::default(),
             tcc_repo_backoffs: TccRepoBackoff::default(),
             missing_project_backoffs: MissingProjectBackoff::default(),
+            dispatcher_warnings,
             runner_auth_backoffs: RunnerAuthBackoff::default(),
             sticky_resent: BTreeSet::new(),
             sticky_exhausted: BTreeSet::new(),
@@ -2283,6 +2303,7 @@ impl<T: T3 + 'static> Daemon<T> {
             self.failures.clear();
             self.tcc_repo_backoffs.clear();
             self.missing_project_backoffs.clear();
+            self.clear_resolved_missing_project_warnings();
             tracing::info!(
                 "re-read {}: projects, base branches, and feedback board updated",
                 path.display()
@@ -2369,6 +2390,179 @@ impl<T: T3 + 'static> Daemon<T> {
     fn hold_ended(&mut self, kind: &str, subject: &str) {
         self.state.holds.remove(&format!("{kind} {subject}"));
         self.state.holds.remove(&format!("{kind} {subject} unread"));
+    }
+
+    /// Persists an active per-board dispatcher warning to `$BOARD_HOME/state/dispatcher-warnings.json`
+    /// without churning the file when the same warning is already active.
+    fn set_board_warning(
+        &mut self,
+        board: &BoardSlug,
+        kind: &str,
+        message: String,
+        trail_file: Option<&str>,
+        now: Timestamp,
+    ) {
+        let trail = trail_file.map(ToOwned::to_owned);
+        if let Some(existing) = self.dispatcher_warnings.boards.get(board)
+            && existing.kind == kind
+            && existing.message == message
+            && existing.trail_file == trail
+            && existing.device == self.ctx.device
+        {
+            return;
+        }
+        self.dispatcher_warnings.boards.insert(
+            board.clone(),
+            state::DispatcherWarning {
+                at: now,
+                device: self.ctx.device.clone(),
+                kind: kind.to_owned(),
+                message,
+                trail_file: trail,
+            },
+        );
+        if let Err(err) = state::save_dispatcher_warnings(&self.ctx.home, &self.dispatcher_warnings)
+        {
+            tracing::warn!("saving dispatcher warnings for {board}: {err:#}");
+        }
+    }
+
+    /// Clears any active dispatcher warning for `board` when its kind matches `kind`.
+    fn clear_board_warning_kind(&mut self, board: &BoardSlug, kind: &str) {
+        if self
+            .dispatcher_warnings
+            .boards
+            .get(board)
+            .is_some_and(|w| w.kind == kind)
+        {
+            self.dispatcher_warnings.boards.remove(board);
+            if let Err(err) =
+                state::save_dispatcher_warnings(&self.ctx.home, &self.dispatcher_warnings)
+            {
+                tracing::warn!("saving dispatcher warnings after clearing {board}: {err:#}");
+            }
+        }
+    }
+
+    /// Writes a Trail Rule hold to `$BOARD_HOME/state/device-holds.jsonl` (once per hold spell)
+    /// and updates `$BOARD_HOME/state/dispatcher-warnings.json` when dispatch for `board` is held
+    /// because this device lacks its local project folder (`agent-board-594`). Returns `true`
+    /// when a new hold spell started.
+    fn record_board_missing_project_hold(
+        &mut self,
+        board: &Board,
+        missing: &MissingLocalProject,
+        now: Timestamp,
+    ) -> bool {
+        let detail = missing.detail();
+        let subject = board.slug.as_str();
+        if self
+            .dispatcher_warnings
+            .boards
+            .get(&board.slug)
+            .is_some_and(|w| w.kind == "missing_project" && w.message != detail)
+        {
+            self.hold_ended("missing_project", subject);
+        }
+        let key = format!("missing_project {subject}");
+        let is_new = !self.state.holds.contains_key(&key);
+        self.record_hold("missing_project", &board.slug, subject, 0, detail, now);
+        self.set_board_warning(
+            &board.slug,
+            "missing_project",
+            detail.to_owned(),
+            Some("state/device-holds.jsonl"),
+            now,
+        );
+        is_new
+    }
+
+    /// Ends any board-level missing-project hold and clears its active warning for `slug`.
+    fn clear_board_missing_project_hold(&mut self, slug: &BoardSlug) {
+        self.hold_ended("missing_project", slug.as_str());
+        self.clear_board_warning_kind(slug, "missing_project");
+    }
+
+    /// Removes active `missing_project` warnings for known boards whose local project now
+    /// resolves after a `config.toml` reload.
+    fn clear_resolved_missing_project_warnings(&mut self) {
+        let resolved: Vec<BoardSlug> = self
+            .dispatcher_warnings
+            .boards
+            .iter()
+            .filter(|(slug, w)| {
+                w.kind == "missing_project"
+                    && self
+                        .boards
+                        .get(*slug)
+                        .is_some_and(|board| self.check_host_project(board).is_ok())
+            })
+            .map(|(slug, _)| slug.clone())
+            .collect();
+        for slug in resolved {
+            self.clear_board_missing_project_hold(&slug);
+        }
+    }
+
+    /// Drops active dispatcher warnings for boards no longer present on the server.
+    fn retain_board_warnings(&mut self) {
+        let before = self.dispatcher_warnings.boards.len();
+        self.dispatcher_warnings
+            .boards
+            .retain(|slug, _| self.boards.contains_key(slug));
+        if self.dispatcher_warnings.boards.len() != before
+            && let Err(err) =
+                state::save_dispatcher_warnings(&self.ctx.home, &self.dispatcher_warnings)
+        {
+            tracing::warn!("saving pruned dispatcher warnings: {err:#}");
+        }
+    }
+
+    /// Proactive pull-dispatch check: records a Trail Rule hold and active warning for any
+    /// active autopilot board eligible on this device (listed in `home_devices` or with empty
+    /// `home_devices`) or active off-autopilot home board whose local project is missing on this
+    /// device, and clears holds once the project is configured and present (`agent-board-594`).
+    fn reconcile_pull_missing_project_holds(&mut self, boards: &[Board], now: Timestamp) {
+        for board in boards {
+            let managed_here = board.status == BoardStatus::Active
+                && ((board.autopilot
+                    && (board.home_devices.is_empty()
+                        || board.home_devices.contains(&self.ctx.device)))
+                    || self.judges_proposals(board));
+            if !managed_here {
+                if !self
+                    .missing_project_backoffs
+                    .is_board_held(&board.slug, now)
+                {
+                    self.clear_board_missing_project_hold(&board.slug);
+                }
+                continue;
+            }
+            match self.check_host_project(board) {
+                Ok(_) => {
+                    if !self
+                        .missing_project_backoffs
+                        .is_board_held(&board.slug, now)
+                    {
+                        self.clear_board_missing_project_hold(&board.slug);
+                    }
+                }
+                Err(missing) => {
+                    // If `execute_claimed_run` already recorded a pull-claim hold for this board
+                    // into `state/daemon-drops.jsonl`, keep that trail record without duplicating.
+                    if self
+                        .missing_project_backoffs
+                        .is_board_held(&board.slug, now)
+                    {
+                        continue;
+                    }
+                    if self.record_board_missing_project_hold(board, &missing, now) {
+                        tracing::warn!("dispatcher of {}: {}", board.slug, missing.detail());
+                    }
+                }
+            }
+        }
+        self.retain_board_warnings();
     }
 
     pub fn save(&self) -> Result<()> {
@@ -2565,6 +2759,13 @@ impl<T: T3 + 'static> Daemon<T> {
                 "attempts": attempts,
                 "error": missing.detail(),
             }),
+            now,
+        );
+        self.set_board_warning(
+            board,
+            "missing_project",
+            missing.detail().to_owned(),
+            trail_path.as_ref().map(|_| "state/daemon-drops.jsonl"),
             now,
         );
         self.missing_project_backoffs.record(
@@ -2846,18 +3047,20 @@ impl<T: T3 + 'static> Daemon<T> {
         }
     }
 
-    /// Weighted device load description with exact unit numbers (`active`, `max`, `reserve`,
-    /// `free`, `needed`) for Trail Rule hold records and board notes whenever a weighted
-    /// limit is configured or triggers a hold.
+    /// Weighted device load description with exact unit numbers (`active`, `max`, `managed`,
+    /// `interactive`, `reserve`, `free`, `needed`) for Trail Rule hold records and board notes
+    /// whenever a weighted limit is configured or triggers a hold.
     pub(super) fn weighted_load(&self, needed_units: u32) -> (usize, String) {
         let max_units = self.bounded_weight_units().unwrap_or(0);
         let reserve = device::reserve_units(&self.ctx.config);
-        let active = self.db.active_units().unwrap_or(0);
-        let free = max_units.saturating_sub(reserve).saturating_sub(active);
+        let (managed, interactive) = self.db.active_units_by_origin().unwrap_or((0, 0));
+        let active = managed.saturating_add(interactive);
+        let free = crate::local_db::compute_free_units(max_units, reserve, managed, interactive);
         let others = self.other_turns();
         let mut text = format!(
-            "device {} has {active} of {max_units} weight units active ({reserve} reserved, \
-             {free} free, need {needed_units}): {} managed runs, {} turns of other threads",
+            "device {} has {active} of {max_units} weight units active ({managed} managed, \
+             {interactive} interactive, {reserve} reserved interactive floor, {free} free, \
+             need {needed_units}): {} managed runs, {} turns of other threads",
             self.ctx.device,
             self.own_runs(),
             others.len()
@@ -3015,6 +3218,7 @@ impl<T: T3 + 'static> Daemon<T> {
                 self.dispatch_renewed.remove(&board.slug);
                 // A paused board keeps its dispatcher named and starts no worker.
                 if self.hosts(board) && board.status == BoardStatus::Paused {
+                    self.clear_board_missing_project_hold(&board.slug);
                     continue;
                 }
                 if board.coordinator.as_ref() == Some(&self.dispatch_agent()) {
@@ -3022,46 +3226,49 @@ impl<T: T3 + 'static> Daemon<T> {
                 }
                 if self.judges_proposals(board) {
                     off_autopilot.push(board);
-                } else if !board.autopilot && !board.verdict_judges {
-                    // Turning verdict judges off ends lease-less judge rights on the
-                    // server; drop tracked runs so they neither leak in daemon.db nor
-                    // trigger a spurious JUDGE_RETRY delay if re-enabled later.
-                    let dropped: Vec<JudgeRun> = self
-                        .state
-                        .judges
-                        .iter()
-                        .filter(|r| r.board == board.slug)
-                        .cloned()
-                        .collect();
-                    for run in &dropped {
-                        self.record_drop(
-                            "reconcile_dropped_judge",
-                            Some(&board.slug),
-                            run.tasks.first(),
-                            None,
-                            "autopilot and verdict_judges are both disabled on this board",
-                            serde_json::to_value(run).unwrap_or_default(),
-                            now,
-                        );
-                        if let Some(run_id) = run.run_id.as_deref() {
-                            let _ = self.db.update_local_run_state(
-                                run_id,
-                                LocalRunState::Cancelled,
+                } else {
+                    self.clear_board_missing_project_hold(&board.slug);
+                    if !board.autopilot && !board.verdict_judges {
+                        // Turning verdict judges off ends lease-less judge rights on the
+                        // server; drop tracked runs so they neither leak in daemon.db nor
+                        // trigger a spurious JUDGE_RETRY delay if re-enabled later.
+                        let dropped: Vec<JudgeRun> = self
+                            .state
+                            .judges
+                            .iter()
+                            .filter(|r| r.board == board.slug)
+                            .cloned()
+                            .collect();
+                        for run in &dropped {
+                            self.record_drop(
+                                "reconcile_dropped_judge",
+                                Some(&board.slug),
+                                run.tasks.first(),
                                 None,
+                                "autopilot and verdict_judges are both disabled on this board",
+                                serde_json::to_value(run).unwrap_or_default(),
                                 now,
                             );
-                        } else if let Some(thread) = run.thread.as_deref() {
-                            let _ = self.db.finish_local_run_by_session(
-                                thread,
-                                LocalRunState::Cancelled,
-                                now,
-                            );
+                            if let Some(run_id) = run.run_id.as_deref() {
+                                let _ = self.db.update_local_run_state(
+                                    run_id,
+                                    LocalRunState::Cancelled,
+                                    None,
+                                    now,
+                                );
+                            } else if let Some(thread) = run.thread.as_deref() {
+                                let _ = self.db.finish_local_run_by_session(
+                                    thread,
+                                    LocalRunState::Cancelled,
+                                    now,
+                                );
+                            }
                         }
-                    }
-                    self.state.judges.retain(|r| r.board != board.slug);
-                    for run in dropped {
-                        if let Some(wt_id) = run.worktree_id.as_deref() {
-                            self.cleanup_worktree(wt_id, now).await;
+                        self.state.judges.retain(|r| r.board != board.slug);
+                        for run in dropped {
+                            if let Some(wt_id) = run.worktree_id.as_deref() {
+                                self.cleanup_worktree(wt_id, now).await;
+                            }
                         }
                     }
                 }
@@ -3196,8 +3403,9 @@ impl<T: T3 + 'static> Daemon<T> {
             .retain(|_, at| now - *at < USAGE_STOP_KEPT);
         self.dispatch_renewed
             .retain(|slug, _| boards.contains_key(slug));
+        self.retain_board_warnings();
         self.reconcile_stale_local_runs(now).await;
-        self.reconcile_local_t3_agents_budgeted(now, reconcile_deadline)
+        self.reconcile_local_t3_agents_budgeted(now, reconcile_deadline, true)
             .await;
         self.sync_resource_ledger(now);
         self.save_at(now)
@@ -3516,11 +3724,12 @@ impl<T: T3 + 'static> Daemon<T> {
             tracing::warn!("flushing telemetry outbox: {err:#}");
         }
         self.cleanup_ended_worktrees(now).await;
-        self.reconcile_local_t3_agents_budgeted(now, reconcile_deadline)
+        self.reconcile_local_t3_agents_budgeted(now, reconcile_deadline, true)
             .await;
         self.state
             .merges
             .retain(|task, _| self.boards.contains_key(&task.board()));
+        self.reconcile_pull_missing_project_holds(boards, now);
         self.sync_resource_ledger(now);
         self.save_at(now)?;
         Ok(true)
@@ -4491,6 +4700,7 @@ impl<T: T3 + 'static> Daemon<T> {
         );
         self.missing_project_backoffs
             .clear_for(&board.slug, &repo_keys, &project);
+        self.clear_board_missing_project_hold(&board.slug);
         if let Some(active) = self
             .tcc_repo_backoffs
             .active_for(&repo_keys, &project, now)
@@ -5840,11 +6050,14 @@ impl<T: T3 + 'static> Daemon<T> {
         }
     }
 
-    /// Returns `true` while the daemon is inside the brief post-restart drain window waiting
-    /// for launchd/systemd to send `SIGTERM`. If no signal arrives within
-    /// [`SELF_RESTART_DRAIN_SECS`] (e.g., when run manually outside a service manager), clears
-    /// the drain window and resumes normal dispatch.
+    /// Returns `true` while the daemon is draining in-flight ACP runs before a self-restart
+    /// or inside the brief post-restart drain window waiting for launchd/systemd to send
+    /// `SIGTERM`. If no signal arrives within [`SELF_RESTART_DRAIN_SECS`] (e.g., when run
+    /// manually outside a service manager), clears the drain window and resumes normal dispatch.
     fn self_restart_draining(&mut self, now: Timestamp) -> bool {
+        if self.self_restart_drain_started_at.is_some() {
+            return true;
+        }
         let Some(triggered_at) = self.self_restart_triggered_at else {
             return false;
         };
@@ -5858,33 +6071,151 @@ impl<T: T3 + 'static> Daemon<T> {
         false
     }
 
-    /// When a deterministic after-merge deploy has finished closing tasks and updating its
-    /// server run, probes the installed `board` binary on disk and triggers a detached
-    /// graceful self-restart ONLY if the installed binary commit changed from this running
-    /// process's build commit and no other background deploys remain in flight.
+    fn active_acp_run_ids(&self) -> Vec<RunId> {
+        self.state
+            .managed_runs
+            .iter()
+            .filter(|(_, r)| r.runner == "acp")
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    fn record_self_restart_drain(
+        &self,
+        outcome: &str,
+        running: &str,
+        installed: &str,
+        waited_secs: i64,
+        remaining_acp_runs: &[RunId],
+        now: Timestamp,
+    ) -> bool {
+        let entry = serde_json::json!({
+            "at": now.to_rfc3339(),
+            "device": self.ctx.device,
+            "outcome": outcome,
+            "running_commit": running,
+            "installed_commit": installed,
+            "waited_secs": waited_secs,
+            "remaining_acp_runs": remaining_acp_runs,
+        });
+        let path = self.ctx.home.state_dir().join("self-restart-drains.jsonl");
+        let write_res = (|| -> std::io::Result<()> {
+            let line = serde_json::to_string(&entry)
+                .map_err(|err| std::io::Error::other(err.to_string()))?;
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)?;
+            use std::io::Write as _;
+            writeln!(file, "{line}")
+        })();
+        if let Err(err) = write_res {
+            tracing::warn!(
+                "writing Trail Rule self-restart drain record to {}: {err:#}",
+                path.display()
+            );
+            return false;
+        }
+        true
+    }
+
+    /// When a deterministic after-merge deploy or LLM review/after-merge run finishes, probes
+    /// the installed `board` binary on disk and triggers a detached graceful self-restart ONLY
+    /// if the installed binary commit changed from this running process's build commit, no
+    /// background deploys remain in flight, and active ACP runs have drained (or hit the
+    /// bounded [`SELF_RESTART_ACP_DRAIN_SECS`] timeout, with a Trail Rule record).
     async fn maybe_trigger_self_restart(&mut self, now: Timestamp) {
-        if !self.self_restart_needed || !self.bg_merges.is_empty() {
+        if (!self.self_restart_needed && self.self_restart_drain_started_at.is_none())
+            || !self.bg_merges.is_empty()
+        {
             return;
         }
-        if self.self_restart_draining(now) {
-            return;
+        if let Some(triggered_at) = self.self_restart_triggered_at {
+            if now - triggered_at < TimeDelta::seconds(SELF_RESTART_DRAIN_SECS) {
+                return;
+            }
+            self.self_restart_triggered_at = None;
         }
-        self.self_restart_needed = false;
         let running = self.self_restarter.running_commit().to_owned();
         let installed = self.self_restarter.installed_commit().await;
         if !should_self_restart(&running, installed.as_deref()) {
+            self.self_restart_needed = false;
+            self.self_restart_drain_started_at = None;
             tracing::debug!(
-                "after-merge-deploy finished without binary change (running={running}, installed={}); skipping self-restart",
+                "self-restart check found no binary change (running={running}, installed={}); skipping self-restart",
                 installed.as_deref().unwrap_or("unknown")
             );
             return;
         }
         let installed = installed.unwrap_or_default();
+        let active_acp = self.active_acp_run_ids();
+        if !active_acp.is_empty() {
+            let drain_started = match self.self_restart_drain_started_at {
+                Some(started) => started,
+                None => {
+                    // Trail Rule ("Record before you act"): persist the drain hold before
+                    // pausing pull claims.
+                    if !self.record_self_restart_drain(
+                        "started",
+                        &running,
+                        &installed,
+                        0,
+                        &active_acp,
+                        now,
+                    ) {
+                        tracing::warn!(
+                            "skipping pre-restart ACP drain hold because Trail Rule record could not be written"
+                        );
+                        return;
+                    }
+                    self.self_restart_drain_started_at = Some(now);
+                    tracing::info!(
+                        "installed board commit {installed} differs from running {running}; pausing new claims to drain {} active ACP run(s) (limit {SELF_RESTART_ACP_DRAIN_SECS}s)",
+                        active_acp.len()
+                    );
+                    return;
+                }
+            };
+            let waited_secs = (now - drain_started).num_seconds().max(0);
+            if waited_secs < SELF_RESTART_ACP_DRAIN_SECS {
+                return;
+            }
+            tracing::warn!(
+                "pre-restart ACP drain timed out after {waited_secs}s with {} active ACP run(s) still running; proceeding with self-restart to {installed}",
+                active_acp.len()
+            );
+            let _ = self.record_self_restart_drain(
+                "timeout",
+                &running,
+                &installed,
+                waited_secs,
+                &active_acp,
+                now,
+            );
+        } else if let Some(drain_started) = self.self_restart_drain_started_at {
+            let waited_secs = (now - drain_started).num_seconds().max(0);
+            tracing::info!(
+                "pre-restart ACP drain completed in {waited_secs}s; proceeding with self-restart to {installed}"
+            );
+            let _ = self.record_self_restart_drain(
+                "drained",
+                &running,
+                &installed,
+                waited_secs,
+                &[],
+                now,
+            );
+        }
+        self.self_restart_needed = false;
+        self.self_restart_drain_started_at = None;
         if let Err(err) = self.save() {
             tracing::warn!("saving daemon state before self-restart: {err:#}");
         }
         tracing::info!(
-            "installed board commit {installed} differs from running {running} after deterministic deploy; triggering detached graceful self-restart"
+            "installed board commit {installed} differs from running {running} after deploy; triggering detached graceful self-restart"
         );
         match self.self_restarter.trigger_restart(&running, &installed) {
             Ok(()) => {
@@ -5937,7 +6268,6 @@ impl<T: T3 + 'static> Daemon<T> {
                 }
             }
         }
-        self.maybe_trigger_self_restart(now).await;
 
         let run_ids: Vec<RunId> = self.state.managed_runs.keys().cloned().collect();
         for run_id in run_ids {
@@ -6103,6 +6433,9 @@ impl<T: T3 + 'static> Daemon<T> {
                         );
                         let _ = self.db.remove_resource(&format!("run:{run_id}"));
                         self.state.managed_runs.remove(&run_id);
+                        if run.kind == RunKind::Review {
+                            self.self_restart_needed = true;
+                        }
                         let _ =
                             self.enqueue_transcript_archive(&run_id, Some(run.board.clone()), now);
                         if let Some(wt_id) = run.worktree_id.as_deref() {
@@ -6204,12 +6537,16 @@ impl<T: T3 + 'static> Daemon<T> {
                 }
                 let _ = self.db.remove_resource(&format!("run:{run_id}"));
                 self.state.managed_runs.remove(&run_id);
+                if run.kind == RunKind::Review {
+                    self.self_restart_needed = true;
+                }
                 let _ = self.enqueue_transcript_archive(&run_id, Some(run.board.clone()), now);
                 if let Some(wt_id) = run.worktree_id.as_deref() {
                     self.cleanup_worktree(wt_id, now).await;
                 }
             }
         }
+        self.maybe_trigger_self_restart(now).await;
         self.sync_resource_ledger(now);
         self.cleanup_ended_worktrees(now).await;
         let _ = self.flush_telemetry_outbox(now).await;
@@ -6885,8 +7222,8 @@ impl<T: T3 + 'static> Daemon<T> {
 
     /// Reconciles local `t3:` interactive agents registered on this device against T3's live
     /// thread status so interrupted, archived, or deleted T3 threads transition to `ended` or
-    /// `idle` within one reconcile pass instead of waiting `owner_left_secs` (1 hour) for
-    /// server-side `end_unseen`.
+    /// `idle` promptly instead of waiting `owner_left_secs` (1 hour) for server-side
+    /// `end_unseen`.
     ///
     /// Covers both:
     /// - Local `t3:` agents currently marked `running` on the server (excluding active managed
@@ -6896,15 +7233,28 @@ impl<T: T3 + 'static> Daemon<T> {
     pub async fn reconcile_local_t3_agents(&mut self, now: Timestamp) -> usize {
         const LOCAL_T3_SYNC_BUDGET: Duration = Duration::from_secs(10);
         let deadline = tokio::time::Instant::now() + LOCAL_T3_SYNC_BUDGET;
-        self.reconcile_local_t3_agents_budgeted(now, deadline).await
+        self.reconcile_local_t3_agents_budgeted(now, deadline, true)
+            .await
+    }
+
+    /// Fast-cadence local T3 sync for `running` local `t3:` interactive agents only (a single
+    /// `GET /v1/agents?state=running` probe when none are running), called on
+    /// [`Timing::local_t3_sync_every`] so interrupted or archived threads flip to `idle`/`ended`
+    /// within seconds.
+    pub async fn reconcile_local_t3_running_agents(&mut self, now: Timestamp) -> usize {
+        const FAST_SYNC_BUDGET: Duration = Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + FAST_SYNC_BUDGET;
+        self.reconcile_local_t3_agents_budgeted(now, deadline, false)
+            .await
     }
 
     async fn reconcile_local_t3_agents_budgeted(
         &mut self,
         now: Timestamp,
         reconcile_deadline: tokio::time::Instant,
+        include_idle_owners: bool,
     ) -> usize {
-        const LOCAL_T3_IDLE_GRACE: TimeDelta = TimeDelta::seconds(30);
+        const LOCAL_T3_IDLE_GRACE: TimeDelta = TimeDelta::seconds(5);
         const LOCAL_T3_SYNC_LIMIT: usize = 32;
         const LOCAL_T3_SYNC_BUDGET: Duration = Duration::from_secs(10);
         let sync_deadline =
@@ -6936,49 +7286,52 @@ impl<T: T3 + 'static> Daemon<T> {
             .collect();
         let mut seen_ids: BTreeSet<AgentId> = candidates.iter().map(|a| a.id.clone()).collect();
 
-        // Also check `idle` local T3 agents that still own an active task (`doing`, `review`,
-        // or `blocked`) so archiving an idle thread in T3 marks it `ended` promptly too.
-        // Batch via a single `GET /v1/agents?state=idle` rather than N per-owner lookups.
-        let mut idle_owners: BTreeSet<AgentId> = BTreeSet::new();
-        for status in [TaskStatus::Doing, TaskStatus::Review, TaskStatus::Blocked] {
-            if let Ok(tasks) = self
-                .client()
-                .tasks(&TaskQuery {
-                    status: Some(status),
-                    limit: Some(200),
-                    ..Default::default()
-                })
-                .await
-            {
-                for task in tasks {
-                    if let Some(owner) = task.owner
-                        && owner.source() == AgentSource::T3
-                        && !seen_ids.contains(&owner)
-                        && !self.is_tracked_managed_agent(&owner)
-                    {
-                        idle_owners.insert(owner);
+        // On full reconcile passes, also check `idle` local T3 agents that still own an active
+        // task (`doing`, `review`, or `blocked`) so archiving an idle thread in T3 marks it
+        // `ended` promptly too. Batch via a single `GET /v1/agents?state=idle` rather than N
+        // per-owner lookups.
+        if include_idle_owners {
+            let mut idle_owners: BTreeSet<AgentId> = BTreeSet::new();
+            for status in [TaskStatus::Doing, TaskStatus::Review, TaskStatus::Blocked] {
+                if let Ok(tasks) = self
+                    .client()
+                    .tasks(&TaskQuery {
+                        status: Some(status),
+                        limit: Some(200),
+                        ..Default::default()
+                    })
+                    .await
+                {
+                    for task in tasks {
+                        if let Some(owner) = task.owner
+                            && owner.source() == AgentSource::T3
+                            && !seen_ids.contains(&owner)
+                            && !self.is_tracked_managed_agent(&owner)
+                        {
+                            idle_owners.insert(owner);
+                        }
                     }
                 }
             }
-        }
-        if !idle_owners.is_empty()
-            && candidates.len() < LOCAL_T3_SYNC_LIMIT
-            && let Ok(idle_agents) = self
-                .client()
-                .agents_with_state(None, Some(AgentState::Idle))
-                .await
-        {
-            for info in idle_agents {
-                if candidates.len() >= LOCAL_T3_SYNC_LIMIT {
-                    break;
-                }
-                if info.device == self.ctx.device
-                    && info.state == AgentState::Idle
-                    && idle_owners.contains(&info.id)
-                    && info.paused_until.is_none_or(|until| until <= now)
-                    && seen_ids.insert(info.id.clone())
-                {
-                    candidates.push(info);
+            if !idle_owners.is_empty()
+                && candidates.len() < LOCAL_T3_SYNC_LIMIT
+                && let Ok(idle_agents) = self
+                    .client()
+                    .agents_with_state(None, Some(AgentState::Idle))
+                    .await
+            {
+                for info in idle_agents {
+                    if candidates.len() >= LOCAL_T3_SYNC_LIMIT {
+                        break;
+                    }
+                    if info.device == self.ctx.device
+                        && info.state == AgentState::Idle
+                        && idle_owners.contains(&info.id)
+                        && info.paused_until.is_none_or(|until| until <= now)
+                        && seen_ids.insert(info.id.clone())
+                    {
+                        candidates.push(info);
+                    }
                 }
             }
         }
@@ -8255,23 +8608,27 @@ impl<T: T3 + 'static> Daemon<T> {
         (runner, handle)
     }
 
+    fn check_host_project(
+        &self,
+        board: &Board,
+    ) -> std::result::Result<(Option<String>, PathBuf), MissingLocalProject> {
+        check_host_project_config(&self.ctx.config, &self.ctx.home, board)
+    }
+
     fn host_project_for_run(
         &self,
         board: &Board,
         task: Option<&Task>,
     ) -> std::result::Result<(Option<String>, PathBuf), MissingLocalProject> {
+        let config_path = self.ctx.home.config_path();
         let Some((repo, project)) = self.project_for_run(board, task) else {
             return Err(MissingLocalProject::Unconfigured {
-                detail: no_project_for_run(board, task),
+                detail: no_project_for_run_at(board, task, &config_path),
             });
         };
         if folder_gone(&project) {
             return Err(MissingLocalProject::FolderGone {
-                detail: format!(
-                    "the project folder {} of board {} is missing on this device: restore it or update [projects] in config.toml",
-                    project.display(),
-                    board.slug
-                ),
+                detail: folder_gone_at(board, &project, &config_path),
                 path: project,
             });
         }
@@ -8538,7 +8895,19 @@ impl<T: T3 + 'static> Daemon<T> {
         let agent = self.dispatch_agent();
         // Before the agent is registered: a device that cannot host the judge's thread
         // asks the server for nothing.
-        self.host_folder(board)?;
+        match self.check_host_project(board) {
+            Ok(_) => self.clear_board_missing_project_hold(&board.slug),
+            Err(missing) => {
+                self.set_board_warning(
+                    &board.slug,
+                    "missing_project",
+                    missing.detail().to_owned(),
+                    Some("state/device-holds.jsonl"),
+                    now,
+                );
+                anyhow::bail!("{}", missing.detail());
+            }
+        }
         if !self.dispatch_registered {
             self.register_dispatch(&agent).await?;
             self.dispatch_registered = true;
@@ -8561,15 +8930,20 @@ impl<T: T3 + 'static> Daemon<T> {
     async fn dispatch(&mut self, board: &Board, now: Timestamp) -> Result<()> {
         let slug = &board.slug;
         let agent = self.dispatch_agent();
-        // A device that cannot start workers leaves the lease to a home device that can.
-        let (repo_key, project) = match self.host_project(board) {
-            Ok(pair) => pair,
-            Err(err) => {
+        // A device that cannot start workers leaves the lease to a home device that can,
+        // recording the hold once per spell per the Trail Rule (`agent-board-594`).
+        let (repo_key, project) = match self.check_host_project(board) {
+            Ok(pair) => {
+                self.clear_board_missing_project_hold(slug);
+                pair
+            }
+            Err(missing) => {
+                self.record_board_missing_project_hold(board, &missing, now);
                 if board.coordinator.as_ref() == Some(&agent) {
                     self.release(slug).await;
                 }
                 self.dispatch_renewed.remove(slug);
-                return Err(err);
+                anyhow::bail!("{}", missing.detail());
             }
         };
         let repo_keys = repo_keys_for_run(repo_key.as_deref(), board, None);
@@ -9702,24 +10076,13 @@ impl<T: T3 + 'static> Daemon<T> {
 
     /// [`host_folder`] on this device, paired with the matched repo key when any.
     pub(super) fn host_project(&self, board: &Board) -> Result<(Option<String>, PathBuf)> {
-        let (repo, project) =
-            project_for(&self.ctx.config, board).with_context(|| no_project(board))?;
-        if folder_gone(&project) {
-            anyhow::bail!(
-                "the project folder {} of board {} is missing on this device: restore it, point \
-                 config.toml at where it is now, or switch the board's autopilot off (board board \
-                 update {} --autopilot false)",
-                project.display(),
-                board.slug,
-                board.slug
-            );
-        }
-        Ok((repo, project))
+        self.check_host_project(board)
+            .map_err(|missing| anyhow::anyhow!("{}", missing.detail()))
     }
 
     /// [`host_folder`] on this device.
     fn host_folder(&self, board: &Board) -> Result<PathBuf> {
-        host_folder(&self.ctx.config, board)
+        self.host_project(board).map(|(_, project)| project)
     }
 
     /// Whether `slug` is this device's feedback board, which gets triage judges.
@@ -12122,12 +12485,7 @@ fn project_for(config: &Config, board: &Board) -> Option<(Option<String>, PathBu
     board
         .repos
         .iter()
-        .find_map(|repo| {
-            config
-                .projects
-                .get(repo)
-                .map(|path| (Some(repo.clone()), path.clone()))
-        })
+        .find_map(|repo| lookup_project_repo(config, repo))
         .or_else(|| {
             config
                 .board_projects
@@ -12136,50 +12494,114 @@ fn project_for(config: &Config, board: &Board) -> Option<(Option<String>, PathBu
         })
 }
 
-/// The folder a device runs the board's threads in: [`project_for`], which must not be
-/// gone, since T3 fails every run of a thread whose folder is gone. Checked before claiming:
-/// a device that cannot host the thread leaves the lease alone.
-pub fn host_folder(config: &Config, board: &Board) -> Result<PathBuf> {
-    let (_, project) = project_for(config, board).with_context(|| no_project(board))?;
+fn check_host_project_config(
+    config: &Config,
+    home: &Home,
+    board: &Board,
+) -> std::result::Result<(Option<String>, PathBuf), MissingLocalProject> {
+    let config_path = home.config_path();
+    let Some((repo, project)) = project_for(config, board) else {
+        return Err(MissingLocalProject::Unconfigured {
+            detail: no_project_at(board, &config_path),
+        });
+    };
     if folder_gone(&project) {
-        anyhow::bail!(
-            "the project folder {} of board {} is missing on this device: restore it, point \
-             config.toml at where it is now, or switch the board's autopilot off (board board \
-             update {} --autopilot false)",
-            project.display(),
-            board.slug,
-            board.slug
-        );
+        return Err(MissingLocalProject::FolderGone {
+            detail: folder_gone_at(board, &project, &config_path),
+            path: project,
+        });
     }
-    Ok(project)
+    Ok((repo, project))
 }
 
-fn no_project(board: &Board) -> String {
+/// Warning text when this device cannot host `board` at all (neither any of its repos under
+/// `[projects]` nor the board under `[board_projects]` resolves to an existing folder).
+pub fn board_missing_project(config: &Config, home: &Home, board: &Board) -> Option<String> {
+    check_host_project_config(config, home, board)
+        .err()
+        .map(|missing| missing.detail().to_owned())
+}
+
+/// Warning text for `board board update <slug> --autopilot true` when this device's `config.toml`
+/// lacks a `[projects]` path for one or more of the board's repositories (and has no valid
+/// `[board_projects]` fallback) or points to a folder missing on disk (`agent-board-594`).
+pub fn missing_project_warning(config: &Config, home: &Home, board: &Board) -> Option<String> {
+    let config_path = home.config_path();
     if board.repos.is_empty() {
+        return match config.board_projects.get(&board.slug) {
+            None => Some(no_project_at(board, &config_path)),
+            Some(path) if folder_gone(path) => Some(folder_gone_at(board, path, &config_path)),
+            Some(_) => None,
+        };
+    }
+    let mut missing_repos = Vec::new();
+    for repo in &board.repos {
+        match lookup_project_repo(config, repo) {
+            Some((_, path)) => {
+                if folder_gone(&path) {
+                    return Some(folder_gone_at(board, &path, &config_path));
+                }
+            }
+            None => missing_repos.push(repo.clone()),
+        }
+    }
+    if missing_repos.is_empty() {
+        return None;
+    }
+    if let Some(path) = config.board_projects.get(&board.slug) {
+        if folder_gone(path) {
+            return Some(folder_gone_at(board, path, &config_path));
+        }
+        return None;
+    }
+    Some(no_project_for_repos(board, &missing_repos, &config_path))
+}
+
+fn no_project_at(board: &Board, config_path: &Path) -> String {
+    no_project_for_repos(board, &board.repos, config_path)
+}
+
+fn no_project_for_repos(board: &Board, repos: &[String], config_path: &Path) -> String {
+    if repos.is_empty() {
         return format!(
             "no T3 project for board {} on this device: add it under [board_projects] in \
-             config.toml; board watch reads it within a minute",
-            board.slug
+             {}; board watch reads it within a minute",
+            board.slug,
+            config_path.display()
         );
     }
     format!(
         "no T3 project for {} on this device: add it under [projects] (or the board under \
-         [board_projects]) in config.toml; board watch reads it within a minute",
-        board.repos.join(", ")
+         [board_projects]) in {}; board watch reads it within a minute",
+        repos.join(", "),
+        config_path.display()
     )
 }
 
-fn no_project_for_run(board: &Board, task: Option<&Task>) -> String {
+fn folder_gone_at(board: &Board, project: &Path, config_path: &Path) -> String {
+    format!(
+        "the project folder {} of board {} is missing on this device: restore it, point \
+         {} at where it is now, or switch the board's autopilot off (board board \
+         update {} --autopilot false)",
+        project.display(),
+        board.slug,
+        config_path.display(),
+        board.slug
+    )
+}
+
+fn no_project_for_run_at(board: &Board, task: Option<&Task>, config_path: &Path) -> String {
     if let Some(repo) = task.and_then(|t| t.repo.as_deref())
         && !board.repos.iter().any(|r| r == repo)
     {
         return format!(
             "no T3 project for {repo} (board {}) on this device: add it under [projects] \
-             (or the board under [board_projects]) in config.toml; board watch reads it within a minute",
-            board.slug
+             (or the board under [board_projects]) in {}; board watch reads it within a minute",
+            board.slug,
+            config_path.display()
         );
     }
-    no_project(board)
+    no_project_at(board, config_path)
 }
 
 /// Outcome of re-reading a task right before starting a worker.
@@ -12513,6 +12935,7 @@ impl Shutdown {
 enum Step {
     Event(String),
     Flush,
+    LocalT3Sync,
     Reconcile,
     Heartbeat,
 }
@@ -12526,6 +12949,8 @@ impl<T: T3 + 'static> Daemon<T> {
         let first = self.timing.reconnect_first;
         let mut delay = first;
         let mut reconcile_tick = tokio::time::interval(self.timing.reconcile_every);
+        let mut local_t3_sync_tick = tokio::time::interval(self.timing.local_t3_sync_every);
+        local_t3_sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut flush_tick = tokio::time::interval(self.timing.flush_every);
         let mut heartbeat_tick = tokio::time::interval(self.timing.heartbeat_every);
         let mut reconcile_needed = false;
@@ -12542,6 +12967,7 @@ impl<T: T3 + 'static> Daemon<T> {
             return self.stop().await;
         }
         reconcile_tick.reset();
+        local_t3_sync_tick.reset();
         heartbeat_tick.reset();
         loop {
             let client = self.client().clone();
@@ -12581,6 +13007,7 @@ impl<T: T3 + 'static> Daemon<T> {
                                 None => break,
                             },
                             _ = flush_tick.tick() => Step::Flush,
+                            _ = local_t3_sync_tick.tick() => Step::LocalT3Sync,
                             _ = reconcile_tick.tick() => Step::Reconcile,
                             _ = heartbeat_tick.tick() => Step::Heartbeat,
                             () = shutdown.wait() => return self.stop().await,
@@ -12609,6 +13036,7 @@ impl<T: T3 + 'static> Daemon<T> {
                 let step = tokio::select! {
                     () = &mut reopen => break,
                     _ = flush_tick.tick() => Step::Flush,
+                    _ = local_t3_sync_tick.tick() => Step::LocalT3Sync,
                     _ = reconcile_tick.tick() => Step::Reconcile,
                     _ = heartbeat_tick.tick() => Step::Heartbeat,
                     () = shutdown.wait() => return self.stop().await,
@@ -12647,6 +13075,9 @@ impl<T: T3 + 'static> Daemon<T> {
                 }
                 self.flush((self.clock)()).await;
                 self.save()?;
+            }
+            Step::LocalT3Sync => {
+                self.reconcile_local_t3_running_agents(now).await;
             }
             Step::Reconcile => {
                 *reconcile_needed |= self.retry_failed(now).await;
@@ -15737,7 +16168,10 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
         std::fs::write(&plist, "<plist/>").unwrap();
         std::fs::write(&loaded_path, "").unwrap();
         let script = macos_self_restart_script(501, "dev.agent-board.watch", Some(&plist));
-        assert!(script.contains("trap '' TERM HUP"), "{script}");
+        assert!(
+            script.contains("trap '' TERM HUP"),
+            "macos self-restart script must trap TERM and HUP"
+        );
         let fast_script = script.replacen("sleep 1; ", "", 1);
         let out = std::process::Command::new("/bin/sh")
             .arg("-c")
@@ -16306,6 +16740,161 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
 
         state.shutdown();
         server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn self_restart_drains_active_acp_runs_and_records_trail_on_drain_and_timeout() {
+        use std::sync::Mutex;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().to_path_buf());
+        let dev: DeviceName = "test-mac".parse().unwrap();
+        let config = Config {
+            server: Some("http://127.0.0.1:1".into()),
+            device: Some(dev.clone()),
+            ..Config::default()
+        };
+        let ctx = Ctx {
+            home: home.clone(),
+            config,
+            client: Client::new("http://127.0.0.1:1", "tok".into(), None, None).unwrap(),
+            device: dev,
+            repo: crate::identity::RepoInfo::default(),
+            known: None,
+        };
+
+        struct CountingRestarter {
+            running: String,
+            installed: String,
+            triggers: Arc<Mutex<Vec<(String, String)>>>,
+        }
+        impl SelfRestarter for CountingRestarter {
+            fn running_commit(&self) -> &str {
+                &self.running
+            }
+            fn installed_commit(&self) -> BoxFuture<'_, Option<String>> {
+                let installed = self.installed.clone();
+                Box::pin(async move { Some(installed) })
+            }
+            fn trigger_restart(&self, running: &str, installed: &str) -> Result<()> {
+                self.triggers
+                    .lock()
+                    .unwrap()
+                    .push((running.to_owned(), installed.to_owned()));
+                Ok(())
+            }
+        }
+
+        let triggers = Arc::new(Mutex::new(Vec::new()));
+        let mut daemon =
+            Daemon::new(ctx, T3Cli::locate(None)).with_self_restarter(CountingRestarter {
+                running: "111111111111".into(),
+                installed: "222222222222".into(),
+                triggers: Arc::clone(&triggers),
+            });
+        let t0 = chrono::Utc::now();
+
+        // 1. Active ACP run holds self-restart in drain mode (blocking new claims) until done.
+        let acp_run_id: RunId = "run-acp-drain-test".parse().unwrap();
+        daemon.state.managed_runs.insert(
+            acp_run_id.clone(),
+            ManagedRun {
+                run_id: acp_run_id.clone(),
+                board: "agent-board".parse().unwrap(),
+                task_id: None,
+                tasks: vec![],
+                kind: RunKind::Review,
+                runner: "acp".into(),
+                native_id: Some("sess-1".into()),
+                agent_id: None,
+                worktree_id: None,
+                worktree_path: None,
+                branch: None,
+                cost_units: 2,
+                title: "review test".into(),
+                started_at: t0,
+                last_renewed_at: None,
+                lease_expires_at: None,
+                noted: false,
+                waiting_external: false,
+                last_event_seq: 0,
+            },
+        );
+        daemon.self_restart_needed = true;
+        daemon.maybe_trigger_self_restart(t0).await;
+        assert!(
+            daemon.self_restart_draining(t0 + TimeDelta::seconds(5)),
+            "must enter pre-restart ACP drain mode while ACP run is active"
+        );
+        assert!(
+            triggers.lock().unwrap().is_empty(),
+            "must NOT trigger self-restart while ACP run is active"
+        );
+        let started_trail =
+            std::fs::read_to_string(home.state_dir().join("self-restart-drains.jsonl"))
+                .expect("Trail Rule started record must be written before entering drain");
+        assert!(
+            started_trail.contains("\"outcome\":\"started\"")
+                && started_trail.contains("run-acp-drain-test"),
+            "{started_trail}"
+        );
+
+        // Once the ACP run finishes, self-restart triggers immediately and writes a Trail record.
+        daemon.state.managed_runs.remove(&acp_run_id);
+        let t1 = t0 + TimeDelta::seconds(42);
+        daemon.maybe_trigger_self_restart(t1).await;
+        assert_eq!(
+            *triggers.lock().unwrap(),
+            vec![("111111111111".into(), "222222222222".into())]
+        );
+        let trail = std::fs::read_to_string(home.state_dir().join("self-restart-drains.jsonl"))
+            .expect("Trail Rule drain record must exist");
+        assert!(
+            trail.contains("\"outcome\":\"drained\"") && trail.contains("\"waited_secs\":42"),
+            "{trail}"
+        );
+
+        // 2. Bounded timeout: if an ACP run exceeds SELF_RESTART_ACP_DRAIN_SECS, logs timeout
+        //    Trail Rule record naming remaining ACP run(s) and proceeds with restart.
+        daemon.self_restart_triggered_at = None;
+        triggers.lock().unwrap().clear();
+        let stuck_run_id: RunId = "run-acp-stuck-test".parse().unwrap();
+        daemon.state.managed_runs.insert(
+            stuck_run_id.clone(),
+            ManagedRun {
+                run_id: stuck_run_id.clone(),
+                board: "agent-board".parse().unwrap(),
+                task_id: None,
+                tasks: vec![],
+                kind: RunKind::Review,
+                runner: "acp".into(),
+                native_id: Some("sess-2".into()),
+                agent_id: None,
+                worktree_id: None,
+                worktree_path: None,
+                branch: None,
+                cost_units: 2,
+                title: "review stuck".into(),
+                started_at: t1,
+                last_renewed_at: None,
+                lease_expires_at: None,
+                noted: false,
+                waiting_external: false,
+                last_event_seq: 0,
+            },
+        );
+        daemon.self_restart_needed = true;
+        daemon.maybe_trigger_self_restart(t1).await;
+        assert!(triggers.lock().unwrap().is_empty());
+        let t2 = t1 + TimeDelta::seconds(SELF_RESTART_ACP_DRAIN_SECS);
+        daemon.maybe_trigger_self_restart(t2).await;
+        assert_eq!(triggers.lock().unwrap().len(), 1);
+        let trail =
+            std::fs::read_to_string(home.state_dir().join("self-restart-drains.jsonl")).unwrap();
+        assert!(
+            trail.contains("\"outcome\":\"timeout\"") && trail.contains("run-acp-stuck-test"),
+            "{trail}"
+        );
     }
 
     #[test]
@@ -18694,5 +19283,439 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
             }),
             "expected folder_gone missing_local_project trail record: {drops:?}"
         );
+
+        // Active per-board dispatcher warnings persisted for `board status --board <slug>`.
+        let warnings = state::load_dispatcher_warnings(&home);
+        let config_path = home.config_path().display().to_string();
+        let kb_warn = warnings
+            .boards
+            .get(&kb_board)
+            .expect("kb-rag-2 dispatcher warning persisted");
+        assert_eq!(kb_warn.kind, "missing_project");
+        assert_eq!(
+            kb_warn.trail_file.as_deref(),
+            Some("state/daemon-drops.jsonl")
+        );
+        assert!(
+            kb_warn.message.contains("github.com/syz51/kb-rag")
+                && kb_warn.message.contains(&config_path),
+            "unexpected kb-rag-2 warning: {}",
+            kb_warn.message
+        );
+        let gone_warn = warnings
+            .boards
+            .get(&gone_board)
+            .expect("gone-board dispatcher warning persisted");
+        assert_eq!(gone_warn.kind, "missing_project");
+        assert_eq!(
+            gone_warn.trail_file.as_deref(),
+            Some("state/daemon-drops.jsonl")
+        );
+        assert!(
+            gone_warn.message.contains("is missing on this device")
+                && gone_warn.message.contains(&config_path),
+            "unexpected gone-board warning: {}",
+            gone_warn.message
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_dispatch_missing_project_writes_trail_hold_and_warning_then_clears() {
+        let srv = UsageStubServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        std::fs::create_dir_all(home.root()).unwrap();
+        let t0: Timestamp = "2026-12-22T10:00:00Z".parse().unwrap();
+
+        let guwen: BoardSlug = "guwen".parse().unwrap();
+        let repo = "github.com/syz51/guwen";
+        let board_json = serde_json::json!({
+            "slug": guwen,
+            "title": "Guwen",
+            "goal": "",
+            "repos": [repo],
+            "status": "active",
+            "autopilot": true,
+            "coordinator": null,
+            "home_devices": ["test-mac"],
+            "counts": {
+                "open": 1, "doing": 0, "blocked": 0, "review": 0,
+                "done": 0, "dropped": 0, "ready": 1, "ready_auto": 1,
+            },
+            "open_asks": 0,
+            "created_at": t0.to_rfc3339(),
+            "updated_at": t0.to_rfc3339(),
+        });
+        {
+            let mut responses = srv.responses.lock().unwrap();
+            responses.insert(
+                ("GET".to_owned(), "/v1/boards".to_owned()),
+                (StatusCode::OK, serde_json::json!([board_json])),
+            );
+            responses.insert(
+                ("GET".to_owned(), "/v1/boards/guwen".to_owned()),
+                (StatusCode::OK, board_json.clone()),
+            );
+            responses.insert(
+                ("GET".to_owned(), "/v1/agents".to_owned()),
+                (StatusCode::OK, serde_json::json!([])),
+            );
+            responses.insert(
+                ("GET".to_owned(), "/v1/usage".to_owned()),
+                (
+                    StatusCode::NOT_FOUND,
+                    serde_json::json!({"code": "not_found", "message": "none", "next": "none"}),
+                ),
+            );
+            responses.insert(
+                ("POST".to_owned(), "/v1/agents".to_owned()),
+                (
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "id": "dispatch:test-mac",
+                        "handle": "dispatch:test-mac",
+                        "device": "test-mac",
+                        "runtime": "claude",
+                        "role": "coordinator",
+                        "state": "running",
+                        "last_seen": t0.to_rfc3339(),
+                        "stale": false,
+                    }),
+                ),
+            );
+            responses.insert(
+                ("POST".to_owned(), "/v1/boards/guwen/coordinator".to_owned()),
+                (StatusCode::OK, board_json.clone()),
+            );
+            responses.insert(
+                ("GET".to_owned(), "/v1/boards/guwen/judges".to_owned()),
+                (StatusCode::OK, serde_json::json!([])),
+            );
+            responses.insert(
+                ("GET".to_owned(), "/v1/tasks".to_owned()),
+                (StatusCode::OK, serde_json::json!([])),
+            );
+        }
+
+        let cfg = Config {
+            server: Some(format!("http://{}", srv.addr)),
+            device: Some("test-mac".parse().unwrap()),
+            dispatch_mode: DispatchMode::Legacy,
+            ..Config::default()
+        };
+        cfg.save(&home).unwrap();
+        let mut daemon = srv.make_daemon(&home, cfg, UsageSource::Server);
+
+        // 1. First reconcile holds dispatch for `guwen`, writing a Trail Rule record and active warning.
+        daemon.reconcile(t0).await.unwrap();
+        let config_path = home.config_path().display().to_string();
+        let holds_path = home.state_dir().join("device-holds.jsonl");
+        let holds: Vec<serde_json::Value> = std::fs::read_to_string(&holds_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(holds.len(), 1, "expected 1 Trail Rule hold: {holds:?}");
+        assert_eq!(holds[0]["kind"], "missing_project");
+        assert_eq!(holds[0]["board"], "guwen");
+        assert_eq!(holds[0]["device"], "test-mac");
+        let cause = holds[0]["cause"].as_str().unwrap();
+        assert!(
+            cause.contains(repo) && cause.contains(&config_path),
+            "unexpected hold cause: {cause}"
+        );
+
+        let warnings = state::load_dispatcher_warnings(&home);
+        let warn = warnings
+            .boards
+            .get(&guwen)
+            .expect("active warning persisted for guwen");
+        assert_eq!(warn.kind, "missing_project");
+        assert_eq!(warn.trail_file.as_deref(), Some("state/device-holds.jsonl"));
+        assert!(warn.message.contains(repo) && warn.message.contains(&config_path));
+
+        // `board status --board guwen` surfaces that warning.
+        let status_out = crate::ops::status(&daemon.ctx, Some(guwen.clone()), false)
+            .await
+            .unwrap();
+        assert!(
+            status_out.text.contains("dispatcher warning:")
+                && status_out.text.contains(repo)
+                && status_out.text.contains(&config_path)
+                && status_out.text.contains("state/device-holds.jsonl"),
+            "{}",
+            status_out.text
+        );
+
+        // 2. Second reconcile while still missing does not duplicate the Trail Rule line.
+        daemon.reconcile(t0 + TimeDelta::minutes(1)).await.unwrap();
+        let hold_lines = std::fs::read_to_string(&holds_path)
+            .unwrap()
+            .lines()
+            .count();
+        assert_eq!(hold_lines, 1, "hold must be recorded once per spell");
+
+        // 3. Adding `[projects]` to config.toml clears the hold and warning on next reconcile.
+        let proj_dir = dir.path().join("guwen-src");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        let mut updated_cfg = Config::load(&home).unwrap();
+        updated_cfg.projects.insert(repo.to_owned(), proj_dir);
+        updated_cfg.save(&home).unwrap();
+
+        daemon.reconcile(t0 + TimeDelta::minutes(2)).await.unwrap();
+        let warnings_after = state::load_dispatcher_warnings(&home);
+        assert!(
+            !warnings_after.boards.contains_key(&guwen),
+            "warning must clear once project path is configured: {warnings_after:?}"
+        );
+        let status_after = crate::ops::status(&daemon.ctx, Some(guwen), false)
+            .await
+            .unwrap();
+        assert!(
+            !status_after.text.contains("dispatcher warning"),
+            "{}",
+            status_after.text
+        );
+    }
+
+    #[tokio::test]
+    async fn pull_dispatch_missing_project_writes_trail_hold_and_warning_then_clears() {
+        use crate::runner::FakeRunner;
+
+        let srv = UsageStubServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        std::fs::create_dir_all(home.root()).unwrap();
+        let t0: Timestamp = "2026-12-22T11:00:00Z".parse().unwrap();
+
+        let guwen: BoardSlug = "guwen".parse().unwrap();
+        let repo = "github.com/syz51/guwen";
+        let board_json = serde_json::json!({
+            "slug": guwen,
+            "title": "Guwen",
+            "goal": "",
+            "repos": [repo],
+            "status": "active",
+            "autopilot": true,
+            "coordinator": null,
+            "home_devices": ["test-mac"],
+            "counts": {
+                "open": 1, "doing": 0, "blocked": 0, "review": 0,
+                "done": 0, "dropped": 0, "ready": 1, "ready_auto": 1,
+            },
+            "open_asks": 0,
+            "created_at": t0.to_rfc3339(),
+            "updated_at": t0.to_rfc3339(),
+        });
+        {
+            let mut responses = srv.responses.lock().unwrap();
+            responses.insert(
+                ("GET".to_owned(), "/v1/boards".to_owned()),
+                (StatusCode::OK, serde_json::json!([board_json])),
+            );
+            responses.insert(
+                ("GET".to_owned(), "/v1/usage".to_owned()),
+                (
+                    StatusCode::NOT_FOUND,
+                    serde_json::json!({"code": "not_found", "message": "none", "next": "none"}),
+                ),
+            );
+            responses.insert(
+                ("POST".to_owned(), "/v1/dispatch/claim".to_owned()),
+                (
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "claimed": [],
+                        "holds_summary": [{
+                            "reason": "repo",
+                            "count": 1,
+                            "detail": "device lacks repo \"github.com/syz51/guwen\""
+                        }]
+                    }),
+                ),
+            );
+            responses.insert(
+                ("GET".to_owned(), "/v1/devices/test-mac/wakes".to_owned()),
+                (StatusCode::OK, serde_json::json!([])),
+            );
+            responses.insert(
+                ("GET".to_owned(), "/v1/agents".to_owned()),
+                (StatusCode::OK, serde_json::json!([])),
+            );
+        }
+
+        let cfg = Config {
+            server: Some(format!("http://{}", srv.addr)),
+            device: Some("test-mac".parse().unwrap()),
+            dispatch_mode: DispatchMode::Pull,
+            ..Config::default()
+        };
+        cfg.save(&home).unwrap();
+        let runner = FakeRunner::new("acp");
+        let mut daemon = srv
+            .make_daemon(&home, cfg, UsageSource::Server)
+            .with_runner(runner);
+        daemon.set_dispatch_claim_supported(true);
+
+        // 1. Pull reconcile returns 0 claims (server filtered unmapped repo), yet proactive
+        //    check writes a Trail Rule hold and active warning for `guwen`.
+        daemon.reconcile(t0).await.unwrap();
+        let config_path = home.config_path().display().to_string();
+        let holds_path = home.state_dir().join("device-holds.jsonl");
+        let holds: Vec<serde_json::Value> = std::fs::read_to_string(&holds_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(holds.len(), 1, "expected 1 Trail Rule hold: {holds:?}");
+        assert_eq!(holds[0]["kind"], "missing_project");
+        assert_eq!(holds[0]["board"], "guwen");
+        let cause = holds[0]["cause"].as_str().unwrap();
+        assert!(
+            cause.contains(repo) && cause.contains(&config_path),
+            "{cause}"
+        );
+
+        let warnings = state::load_dispatcher_warnings(&home);
+        assert!(warnings.boards.contains_key(&guwen));
+
+        // 2. Second pull reconcile does not duplicate the Trail Rule line.
+        daemon.reconcile(t0 + TimeDelta::minutes(1)).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&holds_path)
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+
+        // 3. Adding `[board_projects]` resolves the hold and clears the active warning.
+        let proj_dir = dir.path().join("guwen-board-src");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        let mut updated_cfg = Config::load(&home).unwrap();
+        updated_cfg.board_projects.insert(guwen.clone(), proj_dir);
+        updated_cfg.save(&home).unwrap();
+
+        daemon.reconcile(t0 + TimeDelta::minutes(2)).await.unwrap();
+        let warnings_after = state::load_dispatcher_warnings(&home);
+        assert!(
+            !warnings_after.boards.contains_key(&guwen),
+            "warning must clear once [board_projects] is configured: {warnings_after:?}"
+        );
+    }
+
+    #[test]
+    fn weighted_capacity_treats_reserve_runs_as_interactive_headroom_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let now: Timestamp = "2026-12-22T15:00:00Z".parse().unwrap();
+        let cfg = Config {
+            server: Some("http://127.0.0.1:1".to_owned()),
+            device: Some("test-mac".parse().unwrap()),
+            weight_units: Some(8),
+            reserve_runs: Some(1),
+            ..Config::default()
+        };
+        let client = Client::new(
+            cfg.server.as_deref().unwrap(),
+            "test-token".to_owned(),
+            None,
+            None,
+        )
+        .unwrap();
+        let ctx = Ctx {
+            home,
+            config: cfg,
+            device: "test-mac".parse().unwrap(),
+            repo: crate::identity::RepoInfo::default(),
+            known: None,
+            client,
+        };
+        let mut daemon = Daemon::new(ctx, T3Cli::locate(None));
+        let make_managed = |id: &str, units: u32| ManagedRun {
+            run_id: id.parse().unwrap(),
+            board: "agent-board".parse().unwrap(),
+            kind: RunKind::Worker,
+            task_id: None,
+            tasks: vec![],
+            runner: "acp".to_owned(),
+            native_id: Some(format!("acp-{id}")),
+            agent_id: None,
+            worktree_id: None,
+            worktree_path: None,
+            branch: None,
+            cost_units: units,
+            title: format!("worker {id}"),
+            started_at: now,
+            last_renewed_at: None,
+            lease_expires_at: Some(now + TimeDelta::minutes(3)),
+            noted: false,
+            waiting_external: false,
+            last_event_seq: 0,
+        };
+
+        // 1. Idle (0 managed, 0 interactive): 8 - 0 - max(0, 2) = 6 free.
+        daemon.running = Some(device::Running::default());
+        daemon.sync_resource_ledger(now);
+        assert_eq!(daemon.free_units_for_claim(), 6);
+        assert_eq!(daemon.build_heartbeat_at(now).free_units, Some(6));
+        assert!(!daemon.weighted_full(6));
+        assert!(daemon.weighted_full(7));
+
+        // 2. Measured baseline: 3 interactive T3 turns (6u), 0 managed => 2 free (NOT 0).
+        daemon.running = Some(device::Running {
+            threads: ["int-1", "int-2", "int-3"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            unread: Vec::new(),
+        });
+        daemon.sync_resource_ledger(now);
+        assert_eq!(daemon.free_units_for_claim(), 2);
+        assert_eq!(daemon.build_heartbeat_at(now).free_units, Some(2));
+        assert!(!daemon.weighted_full(2));
+        assert!(daemon.weighted_full(4));
+        let (max_units, load_text) = daemon.weighted_load(4);
+        assert_eq!(max_units, 8);
+        assert!(
+            load_text.contains("6 of 8 weight units active")
+                && load_text.contains("0 managed")
+                && load_text.contains("6 interactive")
+                && load_text.contains("2 reserved")
+                && load_text.contains("2 free")
+                && load_text.contains("need 4"),
+            "unexpected weighted_load text: {load_text}"
+        );
+
+        // 3. 1 managed standard run (2u) + 1 interactive (2u) => 8 - 2 - max(2, 2) = 4 free.
+        let r1 = make_managed("run-m1", 2);
+        daemon.state.managed_runs.insert(r1.run_id.clone(), r1);
+        daemon.running = Some(device::Running {
+            threads: ["int-1".to_owned()].into_iter().collect(),
+            unread: Vec::new(),
+        });
+        daemon.sync_resource_ledger(now);
+        assert_eq!(daemon.free_units_for_claim(), 4);
+        assert_eq!(daemon.build_heartbeat_at(now).free_units, Some(4));
+        assert!(!daemon.weighted_full(4));
+        assert!(daemon.weighted_full(5));
+
+        // 4. 3 managed standard runs (6u) + 0 interactive => 8 - 6 - max(0, 2) = 0 free
+        //    (interactive floor still reserves 2u headroom when no interactive turn is active).
+        let r2 = make_managed("run-m2", 2);
+        let r3 = make_managed("run-m3", 2);
+        daemon.state.managed_runs.insert(r2.run_id.clone(), r2);
+        daemon.state.managed_runs.insert(r3.run_id.clone(), r3);
+        daemon.running = Some(device::Running::default());
+        daemon.sync_resource_ledger(now);
+        assert_eq!(daemon.free_units_for_claim(), 0);
+        assert_eq!(daemon.build_heartbeat_at(now).free_units, Some(0));
+        assert!(daemon.weighted_full(1));
+
+        // 5. Setting reserve_runs = 0 removes the floor => 8 - 6 - 0 = 2 free.
+        daemon.ctx.config.reserve_runs = Some(0);
+        assert_eq!(daemon.free_units_for_claim(), 2);
+        assert_eq!(daemon.build_heartbeat_at(now).free_units, Some(2));
+        assert!(!daemon.weighted_full(2));
     }
 }

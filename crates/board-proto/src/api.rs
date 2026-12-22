@@ -454,6 +454,7 @@ pub const CLIENT_ERROR_ROUTES: &[&str] = &[
     "POST /v1/tasks/{id}/release",
     "POST /v1/tasks/{id}/take",
     "POST /v1/tasks/{id}/approved-take",
+    "POST /v1/tasks/{id}/approved-accept",
     "POST /v1/tasks/{id}/done",
     "POST /v1/tasks/{id}/notes",
     "POST /v1/leases",
@@ -502,6 +503,11 @@ pub struct ErrorSignature {
     pub last_at: Timestamp,
     /// The newest feedback item with this signature, when one was filed.
     pub item: Option<TaskId>,
+    /// Distinct target task ids recorded for this signature in the window, newest hit
+    /// first (capped; empty when the route names no task id or from servers that predate
+    /// the field).
+    #[serde(default)]
+    pub tasks: Vec<String>,
 }
 
 /// Longest feedback `about`.
@@ -1154,6 +1160,29 @@ pub struct ApprovedTaskTake {
     pub said: String,
 }
 
+/// `POST /v1/tasks/{id}/approved-accept` (user only): accepts/promotes a pending proposal
+/// for the calling registered agent when the user explicitly approved it in their own words.
+/// Flips `auto=true`, optionally updates `priority`, places at rank 1 in `(board, priority)`
+/// with `rank_top`, and atomically claims the task into `doing` with `claim`. Refuses tasks
+/// that are not pending proposals. The event records the calling agent, device and `said`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovedProposalAccept {
+    /// The user's words approving this proposal, quoted; at most
+    /// [`crate::APPROVAL_SAID_CHARS_MAX`] characters.
+    pub said: String,
+    /// Optional priority to set when promoting the proposal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<Priority>,
+    /// Place the promoted task at rank 1 inside `(board, priority)`, shifting existing ranked
+    /// tasks down.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rank_top: bool,
+    /// Atomically claim the promoted proposal into `doing` for the calling agent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub claim: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SnapshotKind {
@@ -1220,7 +1249,7 @@ pub const EDIT_OVERLAP_ACTION: &str = "re-read before editing";
 /// What ends the alert line of a peer's lease that overlaps the agent's lease or edit.
 pub const LEASE_OVERLAP_ACTION: &str = "coordinate before editing those files";
 
-/// Answer to `GET /v1/events?since=&board=&limit=`.
+/// Answer to `GET /v1/events?since=&board=&type=&limit=`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EventsPage {
     pub events: Vec<Event>,
@@ -3097,5 +3126,64 @@ mod tests {
         .unwrap();
         assert!(legacy.dropped.is_empty());
         assert!(legacy.cuts.is_empty());
+
+        // Older servers omitting `tasks` still deserialize into `ErrorSignature`.
+        let legacy_err: ErrorSignature = serde_json::from_value(serde_json::json!({
+            "signature": "signal:not_found:5d7bb2fad796",
+            "code": "not_found",
+            "route": "GET /v1/tasks/{id}",
+            "template": "task ID does not exist",
+            "count": 3,
+            "agents": 2,
+            "first_at": "2026-11-07T08:00:00Z",
+            "last_at": "2026-11-08T09:30:00Z",
+            "item": null
+        }))
+        .unwrap();
+        assert!(legacy_err.tasks.is_empty());
+    }
+
+    #[test]
+    fn approved_proposal_accept_serde_and_deny_unknown_fields() {
+        let minimal: ApprovedProposalAccept =
+            serde_json::from_value(serde_json::json!({ "said": "ship it" })).unwrap();
+        assert_eq!(
+            minimal,
+            ApprovedProposalAccept {
+                said: "ship it".to_owned(),
+                priority: None,
+                rank_top: false,
+                claim: false,
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(&minimal).unwrap(),
+            serde_json::json!({ "said": "ship it" })
+        );
+
+        let full = ApprovedProposalAccept {
+            said: "promote to p1 and fix now".to_owned(),
+            priority: Some(Priority::P1),
+            rank_top: true,
+            claim: true,
+        };
+        let encoded = serde_json::to_value(&full).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "said": "promote to p1 and fix now",
+                "priority": "p1",
+                "rank_top": true,
+                "claim": true,
+            })
+        );
+        let decoded: ApprovedProposalAccept = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, full);
+
+        let unknown = serde_json::from_value::<ApprovedProposalAccept>(serde_json::json!({
+            "said": "ship it",
+            "extra": true,
+        }));
+        assert!(unknown.is_err());
     }
 }

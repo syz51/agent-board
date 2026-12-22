@@ -6,12 +6,12 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use board_proto::{
     ASK_OPTION_CHARS_MAX, AdminUpdateDevice, AskKind, BoardSlug, BoardStatus, CreateBoard,
-    CreateFeedback, DeviceName, DeviceRole, EVIDENCE_VALUE_CHARS_MAX, FEEDBACK_ABOUT_MAX,
-    FEEDBACK_SIGNATURE_MAX, FeedbackActivity, FeedbackSource, NoteKind, Priority,
-    RESOLUTION_REASON_CHARS_MAX, RUN_CANCEL_REASON_CHARS_MAX, RUN_EVENTS_LIMIT_MAX,
-    RUN_STEER_MESSAGE_CHARS_MAX, RUNS_LIMIT_MAX, ResolutionKind, ResolveFeedback, RunFilter, RunId,
-    RunKind, RunOrigin, RunState, SUMMARY_CHARS_MAX, SnapshotFormat, SnapshotKind, Taint,
-    TaintEffect, TaskId, TaskStatus, UpdateBoard,
+    CreateFeedback, DeviceName, DeviceRole, EVIDENCE_ITEMS_MAX, EVIDENCE_VALUE_CHARS_MAX,
+    EventType, FEEDBACK_ABOUT_MAX, FEEDBACK_SIGNATURE_MAX, FeedbackActivity, FeedbackSource,
+    NoteKind, Priority, RESOLUTION_REASON_CHARS_MAX, RUN_CANCEL_REASON_CHARS_MAX,
+    RUN_EVENTS_LIMIT_MAX, RUN_STEER_MESSAGE_CHARS_MAX, RUNS_LIMIT_MAX, ResolutionKind,
+    ResolveFeedback, RunFilter, RunId, RunKind, RunOrigin, RunState, SUMMARY_CHARS_MAX,
+    SnapshotFormat, SnapshotKind, Taint, TaintEffect, TaskId, TaskStatus, UpdateBoard,
 };
 use clap::builder::TypedValueParser as _;
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -20,8 +20,8 @@ use crate::client::TaskQuery;
 use crate::config::{Config, Home, TokenStore, store_token};
 use crate::identity::{agent_from_env, proven_identity};
 use crate::ops::{
-    self, Ctx, HANDOFF_FIELD_AIM_CHARS, HANDOFF_NOW_AIM_CHARS, NOTE_AIM_CHARS, Output,
-    SUMMARY_AIM_CHARS, TITLE_AIM_CHARS, check_chars, limits, parse_enum,
+    self, BODY_AIM_CHARS, Ctx, HANDOFF_FIELD_AIM_CHARS, HANDOFF_NOW_AIM_CHARS, NOTE_AIM_CHARS,
+    Output, SUMMARY_AIM_CHARS, TITLE_AIM_CHARS, check_chars, limits, parse_enum,
 };
 
 #[derive(Debug, Parser)]
@@ -55,10 +55,13 @@ const JSON_SHAPES: &[(&str, &str)] = &[
         "status",
         "{board, agents} for a board, or {boards: [...]} when none resolves",
     ),
-    ("ls", "a JSON array of tasks"),
+    (
+        "ls",
+        "a JSON array of task objects [{id, board, title, status, priority, owner, ready, ...}] (optional/zero fields like child_count, rank, summary are omitted unless set)",
+    ),
     (
         "show",
-        "{task, notes, evidence, blocks, children, child_tasks?, history}",
+        "{task: {id, title, status, ...}, notes, evidence, blocks, children, child_tasks?, history, handles?} (task fields are under .task; multiple ids print {tasks, not_shown})",
     ),
     ("add", "the task object {id, status, owner, ...}"),
     ("claim", "the task object {id, status, owner, ...}"),
@@ -142,7 +145,14 @@ const JSON_SHAPES: &[(&str, &str)] = &[
         "the ask object {id, status, answer, ...}",
     ),
     ("approved take", "the task object {id, status, owner, ...}"),
-    ("log", "{events: [...], next_since}"),
+    (
+        "approved accept",
+        "the task object {id, status, priority, auto, ...}",
+    ),
+    (
+        "log",
+        "{events: [{seq, at, actor, board, task, type, payload}], next_since} (see --type for event types and docs/API.md for payloads)",
+    ),
     (
         "stats",
         "{days, tasks_created, tasks_done, ..., boards: [...]} (or SchedulerStats with --scheduler)",
@@ -293,8 +303,11 @@ pub enum Command {
         #[arg(long)]
         clear_others: bool,
     },
-    /// Mark a task done with evidence, only when every acceptance check passes; file what
-    /// remains first (sub-tasks, proposals).
+    #[command(about = format!(
+        "Mark a task done with evidence (1-{EVIDENCE_ITEMS_MAX} items total across --check, \
+         --commit, --pr and --artifact), only when every acceptance check passes; file what \
+         remains first (sub-tasks, proposals)."
+    ))]
     Done(DoneArgs),
     /// Add a note to a task.
     Note {
@@ -312,9 +325,11 @@ pub enum Command {
     },
     /// Show your handoff, or replace it with --now and --next. Handoffs are per-agent, not per-task.
     Handoff {
-        /// Ignored: handoffs are per-agent, not per-task (accepted so `board handoff <id> --now ...` works).
-        #[arg(value_name = "TASK", hide = true, value_parser = parse_handoff_task)]
-        task: Option<TaskId>,
+        /// Ignored optional `set` alias and/or task id; validated by `parse_handoff_args` so
+        /// `board handoff set [TASK] --now ... --next ...` works and invalid or extra positionals
+        /// report a clear per-agent handoff error.
+        #[arg(value_name = "ARGS", hide = true)]
+        args: Vec<String>,
         #[arg(long, requires = "next", help = at_most(
             &format!("Where the work stands. Aim for about {HANDOFF_NOW_AIM_CHARS} characters"),
             limits().handoff_now_max(),
@@ -480,10 +495,22 @@ pub enum Command {
     },
     /// Show the event log.
     Log {
+        /// Only events for this board (omit for events across all boards).
         #[arg(long)]
         board: Option<BoardSlug>,
+        /// Only events with sequence number greater than this (`next_since` from an earlier page).
         #[arg(long)]
         since: Option<i64>,
+        /// Only events of this type; repeat or comma-separate for several (e.g. `board_updated`
+        /// for board pause/resume changes).
+        #[arg(
+            long = "type",
+            value_name = "TYPE",
+            value_delimiter = ',',
+            value_parser = enum_arg_excluding::<EventType>(&["unknown"]),
+        )]
+        types: Vec<EventType>,
+        /// Maximum number of events to return (server max 1000).
         #[arg(long, default_value_t = 50)]
         limit: u32,
     },
@@ -560,7 +587,7 @@ pub enum Command {
         #[arg(help = at_most("The first line becomes the title", limits().body_chars))]
         text: String,
     },
-    /// Resolve a feedback item you own or an open one nobody owns (or as the user); it moves to done.
+    /// Resolve a feedback item you own or an open one nobody owns, or re-resolve a done routed/duplicate/declined item in one call.
     #[command(group(clap::ArgGroup::new("resolution").required(true)))]
     Resolve {
         id: TaskId,
@@ -727,15 +754,44 @@ fn priority_arg() -> impl clap::builder::TypedValueParser<Value = Priority> {
     })
 }
 
-/// Parses the optional ignored positional task id on `board handoff`, emitting an actionable
-/// per-agent hint instead of a bare task-id syntax error when another positional argument is passed.
-fn parse_handoff_task(value: &str) -> std::result::Result<TaskId, String> {
-    value.parse::<TaskId>().map_err(|_| {
-        "handoffs are per-agent, not per-task: omit the positional argument and pass \
-         `--now <text> --next <text>` to update your handoff or `--of <agent>` to show \
-         another agent's handoff"
-            .to_owned()
-    })
+/// Validates optional positional arguments on `board handoff`: an optional leading `set` alias
+/// (requiring `--now` and `--next`) and/or an optional ignored `TaskId`, emitting a clear
+/// per-agent usage error for missing `--now`/`--next` on `set` or any invalid/extra positionals.
+fn parse_handoff_args(args: &[String], has_now_and_next: bool) -> Result<Option<TaskId>> {
+    let (used_set, rest) = match args.first() {
+        Some(first) if first.eq_ignore_ascii_case("set") => (true, &args[1..]),
+        _ => (false, args),
+    };
+
+    let task = match rest {
+        [] => None,
+        [only] => match only.parse::<TaskId>() {
+            Ok(task) => Some(task),
+            Err(_) => bail!(
+                "unexpected positional argument `{only}`: handoffs are per-agent, not per-task; \
+                 omit positional arguments and pass `--now <text> --next <text>` to update your \
+                 handoff or `--of <agent>` to show another agent's handoff"
+            ),
+        },
+        _ => {
+            let extra = rest.join(" ");
+            bail!(
+                "unexpected positional arguments `{extra}`: handoffs are per-agent, not per-task; \
+                 omit positional arguments and pass `--now <text> --next <text>` to update your \
+                 handoff or `--of <agent>` to show another agent's handoff"
+            );
+        }
+    };
+
+    if used_set && !has_now_and_next {
+        bail!(
+            "`board handoff set` requires `--now <text> --next <text>` (handoffs are per-agent, \
+             not per-task; omit `set` to show your handoff, or pass `--of <agent>` to show \
+             another agent's handoff)"
+        );
+    }
+
+    Ok(task)
 }
 
 /// Bare single-word arguments that look like a mistaken subcommand on `board feedback`.
@@ -967,7 +1023,10 @@ pub struct AddArgs {
     /// The repository whose board gets the task (its URL or key), in place of --board.
     #[arg(long, conflicts_with = "board")]
     repo: Option<String>,
-    #[arg(long, default_value = "", help = at_most("Markdown that stands alone", limits().body_chars))]
+    #[arg(long, default_value = "", help = at_most(
+        &format!("Markdown that stands alone. Aim for about {BODY_AIM_CHARS} characters"),
+        limits().body_chars,
+    ))]
     body: String,
     #[arg(long = "accept", visible_alias = "acceptance", default_value = "", help = at_most(
         "How done is checked: one observable check per line",
@@ -1029,7 +1088,10 @@ pub struct UpdateArgs {
         limits().title_chars,
     ))]
     title: Option<String>,
-    #[arg(long, help = at_most("New body", limits().body_chars))]
+    #[arg(long, help = at_most(
+        &format!("New body. Aim for about {BODY_AIM_CHARS} characters"),
+        limits().body_chars,
+    ))]
     body: Option<String>,
     #[arg(long = "accept", visible_alias = "acceptance", help = at_most("New acceptance checks", limits().body_chars))]
     acceptance: Option<String>,
@@ -1303,6 +1365,24 @@ pub enum ApprovedCommand {
         ))]
         said: String,
     },
+    /// Accept/promote a pending proposal as the user approved, quoting the user's words.
+    Accept {
+        id: TaskId,
+        /// Priority to set when promoting the proposal (also accepts 1, 2, 3).
+        #[arg(long, value_parser = priority_arg())]
+        priority: Option<Priority>,
+        /// Place at rank 1 inside its priority level, shifting existing ranked tasks down.
+        #[arg(long)]
+        rank_top: bool,
+        /// Atomically claim the accepted proposal into doing.
+        #[arg(long)]
+        claim: bool,
+        #[arg(long, help = at_most(
+            "The user's words that approve accepting this proposal, quoted",
+            board_proto::APPROVAL_SAID_CHARS_MAX,
+        ))]
+        said: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1371,6 +1451,10 @@ pub enum AdminCommand {
         /// The copy to write; must not exist.
         #[arg(long)]
         out: std::path::PathBuf,
+        /// How long to wait if another backup holds the lock beside the database: seconds
+        /// such as 300, or a duration such as 30s or 5m (0 fails immediately without waiting).
+        #[arg(long, default_value = "300", value_parser = parse_timeout)]
+        lock_timeout: std::time::Duration,
     },
     /// Update a device's plane governance metadata over HTTP (requires a --user token).
     DeviceUpdate {
@@ -1467,8 +1551,12 @@ fn admin(cmd: AdminCommand, json: bool) -> anyhow::Result<()> {
                  open a private chat with your bot and send: /start {code}"
             );
         }
-        AdminCommand::Backup { db, out } => {
-            board_server::backup(&db, &out)?;
+        AdminCommand::Backup {
+            db,
+            out,
+            lock_timeout,
+        } => {
+            board_server::backup_with_timeout(&db, &out, lock_timeout)?;
             eprintln!("board: wrote {}", out.display());
         }
         AdminCommand::ReplaySchedule {
@@ -1665,23 +1753,29 @@ impl Command {
         })
     }
 
-    /// Refuses accidental CLI misuse (such as `board feedback list`) before any request is sent.
+    /// Refuses accidental CLI misuse (such as `board feedback list` or invalid `board handoff`
+    /// positional arguments) before any request is sent.
     fn check_cli_guards(&self) -> Result<()> {
-        if let Self::Feedback {
-            about,
-            activity,
-            source,
-            signature,
-            text,
-        } = self
-        {
-            check_feedback_subcommand_guard(
+        match self {
+            Self::Feedback {
+                about,
+                activity,
+                source,
+                signature,
+                text,
+            } => check_feedback_subcommand_guard(
                 about.as_deref(),
                 *activity,
                 *source,
                 signature.as_deref(),
                 text,
-            )?;
+            )?,
+            Self::Handoff {
+                args, now, next, ..
+            } => {
+                parse_handoff_args(args, now.is_some() && next.is_some())?;
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -1809,6 +1903,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             .with_read_retries(crate::client::READ_RETRY_DELAYS);
         Ok(loaded.get_or_init(|| ctx).clone())
     };
+    cli.command.check_cli_guards()?;
     if let Err(err) = cli.command.check_text_limits() {
         if let (Some(refused), Some(route)) = (
             err.downcast_ref::<ops::Refused>(),
@@ -1821,7 +1916,6 @@ async fn dispatch(cli: Cli) -> Result<()> {
         }
         return Err(err);
     }
-    cli.command.check_cli_guards()?;
     if cli.command.acts_as_agent() {
         let ctx = ctx()?;
         let named = cli.agent.is_some() && !cli.register && !named_own.get();
@@ -2029,12 +2123,13 @@ async fn dispatch(cli: Cli) -> Result<()> {
         }
         Command::Note { id, text, kind } => ops::task_note(&ctx()?, &id, kind, text).await?,
         Command::Handoff {
-            task,
+            args,
             now,
             next,
             blockers,
             of,
         } => {
+            let task = parse_handoff_args(&args, now.is_some() && next.is_some())?;
             if let Some(task) = task {
                 if now.is_some() || of.is_some() {
                     eprintln!(
@@ -2248,11 +2343,23 @@ async fn dispatch(cli: Cli) -> Result<()> {
             let ctx = Ctx::load_user_login(agent()?)?;
             ops::task_approved_take(&ctx, &id, said).await?
         }
+        Command::Approved(ApprovedCommand::Accept {
+            id,
+            priority,
+            rank_top,
+            claim,
+            said,
+        }) => {
+            // The user's login, not the session's device token; the agent is recorded.
+            let ctx = Ctx::load_user_login(agent()?)?;
+            ops::task_approved_accept(&ctx, &id, priority, rank_top, claim, said).await?
+        }
         Command::Log {
             board,
             since,
+            types,
             limit,
-        } => ops::log(&ctx()?, since, board.as_ref(), Some(limit)).await?,
+        } => ops::log(&ctx()?, since, board.as_ref(), &types, Some(limit)).await?,
         Command::Snapshot {
             kind,
             format,
@@ -2570,7 +2677,10 @@ mod tests {
         let mut cmd = command();
         for (args, shape) in [
             (&["asks"][..], "a JSON array of asks"),
-            (&["log"], "{events: [...], next_since}"),
+            (
+                &["log"],
+                "{events: [{seq, at, actor, board, task, type, payload}], next_since}",
+            ),
             (&["board", "delete"], "{deleted: slug}"),
         ] {
             let err = cmd
@@ -2583,16 +2693,19 @@ mod tests {
 
     #[test]
     fn every_refusal_names_a_route_the_server_records() {
-        let long = "x".repeat(5000);
+        let long = "x".repeat(limits().body_chars + 1);
         let long = long.as_str();
         let cases: &[&[&str]] = &[
             &["add", long],
+            &["add", "t", "--body", long],
             &["update", "factory-1", "--title", long],
+            &["update", "factory-1", "--body", long],
             &["done", "factory-1", "--pr", long],
             &["done", "factory-1", "--pr", "x", "--summary", long],
             &["done", "factory-1", long, "--pr", "x"],
             &["note", "factory-1", long],
             &["handoff", "--now", long, "--next", "x"],
+            &["handoff", "set", "--now", long, "--next", "x"],
             &["ask", long],
             &["answer", "7", long],
             &["errors", "--grep", long],
@@ -3085,7 +3198,10 @@ mod tests {
         // Alias subcommand help keeps its `--json` shape.
         let mut cmd = command();
         for (alias, shape) in [
-            ("list", "a JSON array of tasks"),
+            (
+                "list",
+                "a JSON array of task objects [{id, board, title, status, priority, owner, ready, ...}]",
+            ),
             ("lease-paths", "{leases: [...], conflicts: [...], warning?}"),
         ] {
             let err = cmd
@@ -3097,36 +3213,105 @@ mod tests {
     }
 
     #[test]
-    fn handoff_parses_optional_positional_task_id_and_rejects_non_task_words() {
-        let cli = Cli::try_parse_from([
-            "board",
-            "handoff",
-            "factory-12",
-            "--now",
-            "editing",
-            "--next",
-            "test",
-        ])
-        .unwrap();
-        let Command::Handoff {
-            task, now, next, ..
-        } = cli.command
-        else {
-            panic!("expected handoff");
-        };
-        assert_eq!(task.as_ref().map(TaskId::as_str), Some("factory-12"));
-        assert_eq!(now.as_deref(), Some("editing"));
-        assert_eq!(next.as_deref(), Some("test"));
+    fn handoff_parses_optional_set_alias_and_task_id_and_rejects_invalid_positionals() {
+        for (argv, expected_task) in [
+            (
+                &[
+                    "board",
+                    "handoff",
+                    "factory-12",
+                    "--now",
+                    "editing",
+                    "--next",
+                    "test",
+                ][..],
+                Some("factory-12"),
+            ),
+            (
+                &[
+                    "board", "handoff", "set", "--now", "editing", "--next", "test",
+                ][..],
+                None,
+            ),
+            (
+                &[
+                    "board",
+                    "handoff",
+                    "set",
+                    "factory-12",
+                    "--now",
+                    "editing",
+                    "--next",
+                    "test",
+                ][..],
+                Some("factory-12"),
+            ),
+            (&["board", "handoff", "factory-12"][..], Some("factory-12")),
+        ] {
+            let cli = Cli::try_parse_from(argv).unwrap();
+            assert!(cli.command.check_cli_guards().is_ok(), "{argv:?}");
+            let Command::Handoff {
+                args, now, next, ..
+            } = cli.command
+            else {
+                panic!("expected handoff");
+            };
+            let task = parse_handoff_args(&args, now.is_some() && next.is_some()).unwrap();
+            assert_eq!(task.as_ref().map(TaskId::as_str), expected_task, "{argv:?}");
+        }
 
-        // Non-TaskId positional words (such as unquoted words or agent ids) are rejected with a
-        // targeted per-agent hint instead of a bare task-id syntax error.
-        for bad in ["not-a-task", "t3:7f3a"] {
-            let err = Cli::try_parse_from(["board", "handoff", bad])
-                .unwrap_err()
-                .to_string();
+        // `set` without `--now`/`--next`, non-TaskId positional words, and extra positionals are
+        // rejected with a targeted per-agent hint instead of clap's bare unexpected-argument error.
+        for bad in [
+            &["board", "handoff", "set"][..],
+            &["board", "handoff", "set", "factory-12"],
+            &["board", "handoff", "set", "--of", "t3:7f3a"],
+            &["board", "handoff", "not-a-task"],
+            &["board", "handoff", "t3:7f3a"],
+            &["board", "handoff", "foo", "bar"],
+            &[
+                "board",
+                "handoff",
+                "factory-12",
+                "extra",
+                "--now",
+                "a",
+                "--next",
+                "b",
+            ],
+            &[
+                "board",
+                "handoff",
+                "set",
+                "not-a-task",
+                "--now",
+                "a",
+                "--next",
+                "b",
+            ],
+            &[
+                "board",
+                "handoff",
+                "set",
+                "factory-12",
+                "extra",
+                "--now",
+                "a",
+                "--next",
+                "b",
+            ],
+            &[
+                "board", "handoff", "set", "set", "--now", "a", "--next", "b",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(bad).unwrap();
+            let err = cli.command.check_cli_guards().unwrap_err().to_string();
             assert!(
-                err.contains("per-agent") && err.contains("--of <agent>") && err.contains("--now"),
-                "{bad}: {err}"
+                err.contains("per-agent")
+                    && err.contains("--of <agent>")
+                    && err.contains("--now")
+                    && err.contains("--next"),
+                "{bad:?}: {err}"
             );
         }
     }
@@ -3279,5 +3464,9 @@ mod tests {
         assert!(help.contains("[SUMMARY]"), "{help}");
         assert!(help.contains("--summary"), "{help}");
         assert!(help.contains("note"), "{help}");
+        assert!(
+            help.contains(&format!("1-{EVIDENCE_ITEMS_MAX} items total")),
+            "board done --help must state the 1-{EVIDENCE_ITEMS_MAX} total evidence limit: {help}"
+        );
     }
 }

@@ -668,7 +668,10 @@ mod tests {
         assert!(
             flat(&verdict).contains("Verify each distinct claim or clause independently")
                 && flat(&verdict).contains("Two declines / cut-drops")
-                && flat(&verdict).contains("--cool"),
+                && flat(&verdict).contains("--cool")
+                && flat(&verdict).contains(
+                    "re-route each feedback item routed to the dropped proposal onto the merge target"
+                ),
             "{verdict}"
         );
         let curate = judge_brief(JudgeKind::Curate, &board(), &[task(7)]);
@@ -850,16 +853,25 @@ mod tests {
         let review = flat(&judge_brief(JudgeKind::Review, &board(), &[task(1000)]));
         assert!(review.contains("`after merge: <check>`"), "{review}");
         assert!(
-            review.contains("after merge: deploy/upgrade.sh --yes"),
-            "review prompt must name canonical zero-LLM deploy check: {review}"
+            review.contains("routine `agent-board` fleet deploys")
+                && review.contains("deploy/upgrade.sh --yes --ci main"),
+            "review prompt must decouple routine agent-board deploys from PR merge: {review}"
         );
         assert!(
-            review.contains("title <= 120 chars") && review.contains("note <= 1500 chars"),
-            "judge shared prompt must state title and note limits: {review}"
+            review.contains("title <= 120 chars")
+                && review.contains("note <= 1500 chars")
+                && review.contains(&format!(
+                    "resolve reason <= {} chars",
+                    board_proto::RESOLUTION_REASON_CHARS_MAX
+                )),
+            "judge shared prompt must state title, note, and resolve reason limits: {review}"
         );
         assert!(
-            after_merge.contains("deploy train") && after_merge.contains("pulling GHCR"),
-            "after-merge prompt must cover deploy trains and GHCR default: {after_merge}"
+            after_merge.contains("deploy train")
+                && after_merge.contains("--ci --at-least")
+                && after_merge.contains("pulls GHCR")
+                && after_merge.contains("--no-restart-local"),
+            "after-merge prompt must cover deploy trains, --ci --at-least GHCR dispatch, and --no-restart-local: {after_merge}"
         );
         let worker = flat(&worker_brief(&board(), &task(1000), ""));
         assert!(
@@ -913,6 +925,13 @@ mod tests {
         let triage = flat(&judge_brief(JudgeKind::Triage, &board(), &[task(7)]));
         assert!(triage.contains("board claim <id>"), "{triage}");
         assert!(triage.contains("board resolve <id>"), "{triage}");
+        assert!(
+            triage.contains(&format!(
+                "resolve reason <= {} chars",
+                board_proto::RESOLUTION_REASON_CHARS_MAX
+            )),
+            "triage brief must state resolve reason limit: {triage}"
+        );
         assert!(
             triage.contains("Never call unfiltered `task_list(include_closed=true)`"),
             "{triage}"

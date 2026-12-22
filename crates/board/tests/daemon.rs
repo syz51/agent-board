@@ -2267,6 +2267,7 @@ fn following_env(request: Duration) -> Env {
     daemon.state.last_seq = Some(5);
     daemon.timing = board::daemon::Timing {
         reconcile_every: Duration::from_secs(60),
+        local_t3_sync_every: Duration::from_secs(60),
         flush_every: Duration::from_millis(100),
         heartbeat_every: Duration::from_secs(60),
         stream_idle: Duration::from_secs(60),
@@ -7093,6 +7094,10 @@ async fn a_wake_up_prompt_carries_the_board_change_without_a_snapshot_call() {
     let repo = git_repo(&dir, "git@github.com:syz51/agent-board.git");
     let delta = "<board>\nalerts: factory-4 is ready\ncounts: ready 1\n</board>";
     e.stub.on(
+        "POST /v1/agents",
+        agent_fixture(&format!("claude:{SESSION}"), DEVICE, AgentState::Running),
+    );
+    e.stub.on(
         &format!(
             "POST /v1/agents/{}/state",
             enc(&format!("claude:{SESSION}"))
@@ -9416,9 +9421,9 @@ async fn weighted_resource_ledger_enforces_heavy_standard_light_and_interactive_
     let dir = tempfile::tempdir().unwrap();
     let stub = Stub::start();
     let t3 = FakeT3::default();
-    // 6 total units, reserve_runs = 1 (2 units reserved) => 4 daemon units available.
-    // With 1 interactive thread (2 units), only 2 free units remain:
-    // heavy (4 units) MUST be held while light (1 unit) fits!
+    // 6 total units, reserve_runs = 1 (2u interactive floor) => 4 daemon units available with
+    // 0 or 1 interactive thread (2u). With 2 interactive threads (4u), only 2 free units remain
+    // (6 - 0 managed - max(4 interactive, 2 reserve) = 2), so heavy (4 units) MUST be held!
     let config = Config {
         server: Some(stub.url.clone()),
         device: Some(DEVICE.parse().unwrap()),
@@ -9445,7 +9450,10 @@ async fn weighted_resource_ledger_enforces_heavy_standard_light_and_interactive_
         "GET /v1/boards/factory/judges",
         Vec::<board_proto::Judge>::new(),
     );
-    t3.running.lock().unwrap().push("interactive-1".into());
+    t3.running
+        .lock()
+        .unwrap()
+        .extend(["interactive-1".into(), "interactive-2".into()]);
 
     // First reconcile: heavy (4 units) is first in priority order and exceeds free_units (2),
     // so it is held.
@@ -9455,21 +9463,24 @@ async fn weighted_resource_ledger_enforces_heavy_standard_light_and_interactive_
         "4-unit heavy task must not start when only 2 free units remain"
     );
     let ledger = daemon.db().list_resources().unwrap();
-    assert!(
+    assert_eq!(
         ledger
             .iter()
-            .any(|r| r.origin == ResourceOrigin::Interactive && r.cost_units == 2),
-        "interactive turn accounted as 2 units: {ledger:?}"
+            .filter(|r| r.origin == ResourceOrigin::Interactive && r.cost_units == 2)
+            .count(),
+        2,
+        "two interactive turns accounted as 2 units each: {ledger:?}"
     );
     assert_eq!(daemon.db().free_units(6, 2).unwrap(), 2);
 
-    // Clear the interactive turn: now 4 free units are available, so heavy (4 units) starts!
-    t3.running.lock().unwrap().clear();
+    // Drop to 1 interactive turn (2u): it uses the 2u interactive floor without double-charging,
+    // leaving 6 - 0 - max(2, 2) = 4 free units so heavy (4 units) starts!
+    t3.running.lock().unwrap().truncate(1);
     daemon.reconcile(minute(1)).await.unwrap();
     assert_eq!(worker_starts(&t3).len(), 1);
     assert!(daemon.state.workers.contains_key(&heavy.id));
     assert_eq!(daemon.state.workers[&heavy.id].cost_units, Some(4));
-    assert_eq!(daemon.db().active_units().unwrap(), 4);
+    assert_eq!(daemon.db().active_units().unwrap(), 6);
     assert_eq!(daemon.db().free_units(6, 2).unwrap(), 0);
 
     // Weighted hold record must report exact weighted unit numbers (never usize::MAX!).
@@ -9484,11 +9495,13 @@ async fn weighted_resource_ledger_enforces_heavy_standard_light_and_interactive_
         "must never print usize::MAX in hold record: {holds_text}"
     );
 
-    // With heavy (4 units) occupying all 4 daemon units, light (1 unit) is ALSO held.
+    // With heavy (4 units) occupying all 4 daemon units, light (1 unit) is ALSO held — even
+    // when interactive drops to 0, because the 2u interactive headroom floor protects those 2u.
     assert!(!daemon.state.workers.contains_key(&light.id));
 
     // Also verify send_heartbeat refreshes interactive turns even without a reconcile:
-    // adding an interactive turn reduces free_units, and clearing it restores free_units.
+    // 1 interactive turn (2u) fits within the 2u reserve floor (4 free), a 2nd interactive turn
+    // (4u) reduces free_units to 2, and clearing all interactive turns restores 4 free.
     let hb_route = format!("PUT /v1/devices/{DEVICE}/heartbeat");
     stub.on(
         &hb_route,
@@ -9512,16 +9525,25 @@ async fn weighted_resource_ledger_enforces_heavy_standard_light_and_interactive_
         },
     );
     daemon.state.workers.clear();
-    t3.running.lock().unwrap().push("interactive-hb".into());
+    {
+        let mut running = t3.running.lock().unwrap();
+        running.clear();
+        running.push("interactive-hb-1".into());
+    }
     assert!(daemon.send_heartbeat(minute(2)).await.unwrap());
     let hb1: board_proto::DeviceHeartbeat =
         serde_json::from_value(stub.requests_to(&hb_route)[0].body.clone()).unwrap();
-    assert_eq!(hb1.free_units, Some(2));
-    t3.running.lock().unwrap().clear();
+    assert_eq!(hb1.free_units, Some(4));
+    t3.running.lock().unwrap().push("interactive-hb-2".into());
     assert!(daemon.send_heartbeat(minute(3)).await.unwrap());
     let hb2: board_proto::DeviceHeartbeat =
         serde_json::from_value(stub.requests_to(&hb_route)[1].body.clone()).unwrap();
-    assert_eq!(hb2.free_units, Some(4));
+    assert_eq!(hb2.free_units, Some(2));
+    t3.running.lock().unwrap().clear();
+    assert!(daemon.send_heartbeat(minute(4)).await.unwrap());
+    let hb3: board_proto::DeviceHeartbeat =
+        serde_json::from_value(stub.requests_to(&hb_route)[2].body.clone()).unwrap();
+    assert_eq!(hb3.free_units, Some(4));
 }
 
 #[tokio::test]
@@ -10222,12 +10244,12 @@ async fn reconcile_local_t3_agents_syncs_archived_interrupted_and_idle_archived_
         make_agent(
             &archived_agent_id,
             AgentState::Running,
-            now - chrono::Duration::seconds(5),
+            now - chrono::Duration::seconds(1),
         ),
         make_agent(
             &interrupted_agent_id,
             AgentState::Running,
-            now - chrono::Duration::seconds(45),
+            now - chrono::Duration::seconds(6),
         ),
         make_agent(
             &busy_agent_id,
@@ -10237,7 +10259,7 @@ async fn reconcile_local_t3_agents_syncs_archived_interrupted_and_idle_archived_
         make_agent(
             &fresh_agent_id,
             AgentState::Running,
-            now - chrono::Duration::seconds(10),
+            now - chrono::Duration::seconds(2),
         ),
     ];
     let idle_archived_agent = make_agent(
@@ -10318,7 +10340,7 @@ async fn reconcile_local_t3_agents_syncs_archived_interrupted_and_idle_archived_
             format!("/v1/agents/{}/state", enc(interrupted_agent_id.as_str())),
             Some("idle".to_owned()),
         )),
-        "interrupted non-archived thread past grace must flip running -> idle: {state_calls:?}"
+        "interrupted non-archived thread past 5s grace must flip running -> idle: {state_calls:?}"
     );
     assert!(
         state_calls.contains(&(
@@ -10337,6 +10359,100 @@ async fn reconcile_local_t3_agents_syncs_archived_interrupted_and_idle_archived_
         !state_calls
             .iter()
             .any(|(p, _)| p.contains(&enc(fresh_agent_id.as_str()))),
-        "non-archived thread within 30s grace must not be flipped to idle yet: {state_calls:?}"
+        "non-archived thread within 5s grace must not be flipped to idle yet: {state_calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn follow_fast_syncs_interrupted_local_t3_thread_before_reconcile_every() {
+    assert_eq!(
+        board::daemon::Timing::default().local_t3_sync_every,
+        Duration::from_secs(5),
+        "default local T3 sync cadence must run every 5s"
+    );
+
+    let interrupted_tid = "mcp:fast-sync:interrupted-1";
+    let busy_tid = "mcp:fast-sync:busy-2";
+    let interrupted_id: board_proto::AgentId = format!("t3:{interrupted_tid}").parse().unwrap();
+    let busy_id: board_proto::AgentId = format!("t3:{busy_tid}").parse().unwrap();
+
+    let mut e = following_env(Duration::from_secs(2));
+    // Reconcile is 60s, while local_t3_sync_every fires quickly (50ms).
+    e.daemon.timing.reconcile_every = Duration::from_secs(60);
+    e.daemon.timing.local_t3_sync_every = Duration::from_millis(50);
+
+    // Start both threads busy during the initial reconcile on follow() start.
+    for tid in [interrupted_tid, busy_tid] {
+        e.t3.threads.lock().unwrap().insert(
+            tid.to_owned(),
+            ThreadInfo {
+                archived: false,
+                runtime: Runtime::Antigravity,
+                worktree: None,
+                runs: Some(1),
+                busy: true,
+            },
+        );
+        e.t3.runs.lock().unwrap().insert(tid.to_owned(), 1);
+    }
+
+    let now = chrono::Utc::now();
+    let make_running = |id: &board_proto::AgentId| {
+        let mut a = agent_fixture(id.as_str(), DEVICE, AgentState::Running);
+        a.last_seen = now - chrono::Duration::seconds(10);
+        a.native_ids
+            .insert("t3_thread".to_owned(), id.native().to_owned());
+        a
+    };
+    e.stub.on(
+        "GET /v1/agents",
+        vec![make_running(&interrupted_id), make_running(&busy_id)],
+    );
+    e.stub.on(
+        &format!("POST /v1/agents/{}/state", enc(interrupted_id.as_str())),
+        agent_fixture(interrupted_id.as_str(), DEVICE, AgentState::Idle),
+    );
+    e.stub.on(
+        &format!("POST /v1/agents/{}/state", enc(busy_id.as_str())),
+        agent_fixture(busy_id.as_str(), DEVICE, AgentState::Idle),
+    );
+
+    // Once the initial reconcile completes, simulate `interrupted_tid` becoming `!busy`
+    // in T3 without firing Stop while `busy_tid` stays genuinely busy.
+    let t3_flip = e.t3.clone();
+    let flip_tid = interrupted_tid.to_owned();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        if let Some(info) = t3_flip.threads.lock().unwrap().get_mut(&flip_tid) {
+            info.busy = false;
+        }
+    });
+
+    let interrupted_path = format!("/v1/agents/{}/state", enc(interrupted_id.as_str()));
+    let busy_path = format!("/v1/agents/{}/state", enc(busy_id.as_str()));
+    let (elapsed, _) = follow_until(&mut e, Duration::from_secs(3), |stub, _| {
+        stub.requests()
+            .iter()
+            .any(|r| r.method == "POST" && r.path == interrupted_path && r.body["state"] == "idle")
+    })
+    .await;
+
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "interrupted thread must sync via fast local_t3_sync_every tick, not 60s reconcile (took {elapsed:?})"
+    );
+    assert!(
+        e.stub
+            .requests()
+            .iter()
+            .any(|r| r.method == "POST" && r.path == interrupted_path && r.body["state"] == "idle"),
+        "expected interrupted local T3 thread to sync running -> idle"
+    );
+    assert!(
+        !e.stub
+            .requests()
+            .iter()
+            .any(|r| r.method == "POST" && r.path == busy_path),
+        "genuinely busy local T3 thread must remain untouched"
     );
 }

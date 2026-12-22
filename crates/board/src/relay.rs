@@ -116,6 +116,7 @@ fn hook_route(method: &Method, path: &str, agent: &AgentId) -> bool {
     match segments.as_slice() {
         ["agents"] | ["touches"] => method == Method::POST,
         ["snapshot"] | ["boards"] | ["tasks"] | ["runs"] => method == Method::GET,
+        ["agents", id] => method == Method::GET && *id == own,
         ["agents", id, "state"] => method == Method::POST && *id == own,
         ["agents", id, "handoff"] => method == Method::GET && *id == own,
         // The record of a launch the device limit refused (`hook/launch.rs`).
@@ -759,6 +760,7 @@ mod tests {
         let other = crate::client::enc("claude:someone-else");
         let ok = [
             (Method::POST, "/v1/agents".to_owned()),
+            (Method::GET, format!("/v1/agents/{mine}")),
             (Method::POST, format!("/v1/agents/{mine}/state")),
             (Method::GET, format!("/v1/agents/{mine}/handoff")),
             (Method::GET, "/v1/snapshot".to_owned()),
@@ -772,6 +774,7 @@ mod tests {
             assert!(hook_route(method, path, &me), "{method} {path}");
         }
         let refused = [
+            (Method::GET, format!("/v1/agents/{other}")),
             (Method::POST, format!("/v1/agents/{other}/state")),
             (Method::GET, format!("/v1/agents/{other}/handoff")),
             (Method::PUT, format!("/v1/agents/{mine}/handoff")),

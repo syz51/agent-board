@@ -11,5 +11,5 @@ Automated checks (`cargo fmt --all -- --check`, `cargo clippy --workspace --all-
 
 ## Merging
 
-- `main` accepts changes only through a PR whose `rust`, `web`, and `docker` checks pass on a branch up to date with `main`, with every review thread resolved.
-- When a PR is ready, run `gh pr merge <N> --merge --auto`; when behind `main`, run `gh pr update-branch <N>` rather than merging `main` locally unless GitHub reports a conflict.
+- `main` accepts changes only through a PR whose `rust`, `web`, and `docker` checks pass, with every review thread resolved. `strict_required_status_checks_policy` is off so non-conflicting PRs merge without re-running CI on every sibling merge; `main` CI and attested GHCR image builds run on demand via `workflow_dispatch` (or `deploy/upgrade.sh --yes --ci main`) before batch deploys.
+- When a PR is ready, run `gh pr merge <N> --merge --auto`; merge `main` locally only when GitHub reports a conflict, then re-run checks and push.

@@ -26,7 +26,7 @@ use crate::ops::judges::LIVE as LIVE_JUDGE;
 use crate::ops::runs::{
     RUN_COLUMNS, acquire_conflict_locks, after_merge_ready_at, get as get_run,
     has_after_merge_checks, has_det_after_merge_fallback_note, is_standard_upgrade_deploy_pass,
-    new_run_id, run_row, standing_review_pass,
+    new_run_id, run_row, standing_review_pass_for_task,
 };
 use crate::ops::tasks::{ENTERED_DOING, LAST_RUN, delegate_at_work};
 use crate::ops::usage::{get_bucket, validate_bucket_key};
@@ -46,6 +46,12 @@ const MERGE_COOLDOWN_CHECKS_FAILED_MS: i64 = 300 * 1000;
 /// Exponential per-task merge backoff for consecutive generic `deferred`/`noop` polls:
 /// 60s -> 180s -> 300s.
 const MERGE_COOLDOWN_DEFERRED_BACKOFF_MS: [i64; 3] = [60 * 1000, 180 * 1000, 300 * 1000];
+/// Fast poll interval (60s) for a repo's active serialized pre-merge head while sibling PRs
+/// are queued behind it waiting for their turn to update-branch and merge.
+const MERGE_COOLDOWN_ACTIVE_HEAD_MS: i64 = 60 * 1000;
+/// Maximum time (25 minutes) a `branch_updated` pre-merge run in `waiting_external` may hold
+/// its repo's single-file pre-merge queue before sibling PRs are allowed to advance.
+const ACTIVE_MERGE_HEAD_MAX_WAIT_MS: i64 = 25 * 60 * 1000;
 /// Per-task merge cooldown after a failed merge run (120 seconds).
 const MERGE_COOLDOWN_FAILED_MS: i64 = 120 * 1000;
 /// Maximum running duration (ms) for a failed pull-dispatched LLM run to count as a fast
@@ -246,8 +252,10 @@ struct SchedulerState {
     boards: HashMap<BoardSlug, Board>,
     /// Tasks currently in `doing` per board.
     doing_tasks_by_board: HashMap<BoardSlug, HashSet<TaskId>>,
-    /// Tasks currently in `review` per board (for worker review-backlog backpressure).
+    /// Pre-merge tasks currently in `review` per board (for worker review-backlog backpressure).
     review_count_by_board: HashMap<BoardSlug, usize>,
+    /// Already-merged tasks in `review` waiting only for post-merge deploy per board.
+    deploy_backlog_by_board: HashMap<BoardSlug, usize>,
     /// Active worker runs (`leased | starting | running`) whose `task_id` is not in `doing`
     /// (so `doing.len() + unclaimed_worker_runs` is the exact union count).
     unclaimed_worker_runs_by_board: HashMap<BoardSlug, usize>,
@@ -450,16 +458,15 @@ pub(crate) fn claim(
     }
 
     // Review tasks across active autopilot boards (for Review/Merge candidates and
-    // worker review-backlog backpressure).
+    // worker review-backlog / post-merge deploy-backlog backpressure, classified in one pass
+    // inside `enumerate_candidates` to avoid duplicate SQLite lookups).
     let review_tasks = load_tasks(
         cx,
         "t.status = 'review' AND EXISTS (SELECT 1 FROM boards b WHERE b.slug = t.board AND b.status = 'active' AND b.autopilot = 1)",
         &Vec::new(),
     )?;
     let mut review_count_by_board: HashMap<BoardSlug, usize> = HashMap::new();
-    for t in &review_tasks {
-        *review_count_by_board.entry(t.board.clone()).or_insert(0) += 1;
-    }
+    let mut deploy_backlog_by_board: HashMap<BoardSlug, usize> = HashMap::new();
 
     // Stage 1: Candidate Enumeration across all active boards.
     let candidates = enumerate_candidates(
@@ -472,12 +479,15 @@ pub(crate) fn claim(
         &doing_tasks,
         &review_tasks,
         &blocked_by_in_progress,
+        &mut review_count_by_board,
+        &mut deploy_backlog_by_board,
     )?;
 
     let mut state = SchedulerState {
         boards: boards_map,
         doing_tasks_by_board,
         review_count_by_board,
+        deploy_backlog_by_board,
         unclaimed_worker_runs_by_board,
         active_judges_by_board,
         off_autopilot_verdicts,
@@ -1317,6 +1327,8 @@ fn enumerate_candidates(
     doing_tasks: &[Task],
     review_tasks: &[Task],
     blocked_by_in_progress: &HashSet<TaskId>,
+    review_count_by_board: &mut HashMap<BoardSlug, usize>,
+    deploy_backlog_by_board: &mut HashMap<BoardSlug, usize>,
 ) -> Result<Vec<Candidate>> {
     let mut out: Vec<Candidate> = Vec::new();
 
@@ -1461,6 +1473,13 @@ fn enumerate_candidates(
         (BoardSlug, Option<String>),
         Vec<DeployTrainEntry<'_>>,
     > = BTreeMap::new();
+    struct PreMergeEntry<'a> {
+        task: &'a Task,
+        pass_note: Note,
+        repo: Option<String>,
+        eff_prio: Priority,
+    }
+    let mut pre_merge_entries: Vec<PreMergeEntry<'_>> = Vec::new();
     for task in review_tasks {
         boards_with_review.insert(task.board.clone());
         let Some(board) = boards_map.get(&task.board) else {
@@ -1469,13 +1488,16 @@ fn enumerate_candidates(
         let repo = task.repo.clone().or_else(|| board.repos.first().cloned());
         let eff_prio = task.effective_priority.unwrap_or(task.priority);
         let blocker_fanout = review_blocker_fanout.get(&task.id).copied().unwrap_or(0);
-        if let Some(pass_note) = standing_review_pass(cx, &task.id)? {
+        if let Some(pass_note) = standing_review_pass_for_task(cx, task)? {
             let ready_at_ms = if has_after_merge_checks(&pass_note.text) {
                 after_merge_ready_at(cx, &task.id, pass_note.id)?
             } else {
                 None
             };
             if let Some(ready_at_ms) = ready_at_ms {
+                *deploy_backlog_by_board
+                    .entry(task.board.clone())
+                    .or_insert(0) += 1;
                 // Standard mechanical `deploy/upgrade.sh --yes` after-merge checks run
                 // deterministically inside `DeterministicRunner` at 0 LLM tokens, falling
                 // back to the LLM `AfterMerge` review judge if custom checks exist or if
@@ -1490,7 +1512,13 @@ fn enumerate_candidates(
                         continue;
                     }
                     if let Some(waiting_merge) = waiting_merge_runs.get(&task.id) {
-                        if is_waiting_merge_in_cooldown(cx, &task.id, &pass_note, waiting_merge)? {
+                        if is_waiting_merge_in_cooldown(
+                            cx,
+                            &task.id,
+                            &pass_note,
+                            waiting_merge,
+                            false,
+                        )? {
                             det_deploy_in_cooldown.insert((task.board.clone(), repo.clone()));
                             continue;
                         }
@@ -1527,61 +1555,17 @@ fn enumerate_candidates(
                         });
                 }
             } else {
+                *review_count_by_board.entry(task.board.clone()).or_insert(0) += 1;
                 boards_with_inflight_pre_merge.insert(task.board.clone());
-                // Merge candidate (zero-LLM, deterministic, cost 1, repo:<repo>:merge max 1).
-                if active_task_kinds.contains(&(task.id.clone(), RunKind::Merge)) {
-                    continue;
-                }
-                let existing_waiting = if let Some(waiting_merge) = waiting_merge_runs.get(&task.id)
-                {
-                    if is_waiting_merge_in_cooldown(cx, &task.id, &pass_note, waiting_merge)? {
-                        continue;
-                    }
-                    Some((waiting_merge.id.clone(), RunState::WaitingExternal))
-                } else {
-                    if let Some(latest_merge) = latest_merge_runs.get(&task.id)
-                        && is_merge_in_cooldown(cx, &task.id, &pass_note, latest_merge)?
-                    {
-                        continue;
-                    }
-                    None
-                };
-                let derived = repo.as_ref().map(|r| ConflictKeySpec {
-                    key: format!("repo:{r}:merge"),
-                    max: 1,
-                });
-                let conflict_keys = merge_conflict_keys(derived, &task.conflict_keys);
-                out.push(Candidate {
-                    key: format!("merge:{}", task.id),
-                    kind: RunKind::Merge,
-                    expedited: task.expedited,
-                    board: task.board.clone(),
-                    task_id: Some(task.id.clone()),
-                    tasks: vec![task.id.clone()],
-                    title: format!("merge {} {}", task.id, task.title),
-                    priority: eff_prio,
-                    rank: task.rank,
-                    size: task.size,
-                    report_count: task.report_count,
-                    blocker_fanout: 0,
-                    created_at: task.updated_at,
-                    ready_at: task.updated_at,
-                    cost_units: 1,
-                    weight_tier: ResourceWeight::Light,
+                pre_merge_entries.push(PreMergeEntry {
+                    task,
+                    pass_note,
                     repo,
-                    needs_local_repo: false,
-                    zero_llm: true,
-                    requires: Vec::new(),
-                    tolerations: task.tolerations.clone(),
-                    affinity: task.affinity.clone(),
-                    preferred_runner: Some("deterministic".to_owned()),
-                    conflict_keys,
-                    likely_paths: Vec::new(),
-                    housekeeping_action: None,
-                    existing_run: existing_waiting,
+                    eff_prio,
                 });
             }
         } else {
+            *review_count_by_board.entry(task.board.clone()).or_insert(0) += 1;
             boards_with_inflight_pre_merge.insert(task.board.clone());
             // Pre-merge Review candidate (LLM, standard cost 2), gated on owner/PR readiness.
             if active_task_kinds.contains(&(task.id.clone(), RunKind::Review))
@@ -1622,13 +1606,130 @@ fn enumerate_candidates(
         }
     }
 
+    // Emit pre-merge `Merge` candidates with per-repo single-file serialization whenever a PR
+    // on that repo already called `gh pr update-branch` (`branch_updated`) and is actively
+    // waiting in `waiting_external` for its fresh CI run (runs that are currently `leased`/
+    // `starting`/`running` already hold `repo:<repo>:merge` in `conflict_locks`). This prevents
+    // N sibling PRs on a strict-up-to-date repo from concurrently calling `update-branch`,
+    // racing CI, and invalidating each other in a loop.
+    let now_ms = cx.now_ms();
+    let mut pre_merge_count_by_repo: HashMap<String, usize> = HashMap::new();
+    // Map repo -> (active_since_ms, eff_prio, rank_sort, task_id).
+    let mut active_merge_head_by_repo: HashMap<String, (i64, Priority, u32, TaskId)> =
+        HashMap::new();
+    for entry in &pre_merge_entries {
+        let Some(ref repo) = entry.repo else {
+            continue;
+        };
+        *pre_merge_count_by_repo.entry(repo.clone()).or_insert(0) += 1;
+        let Some(serializing_wait) = waiting_merge_runs
+            .get(&entry.task.id)
+            .filter(|run| is_serializing_merge_head_run(run, now_ms))
+        else {
+            continue;
+        };
+        let candidate_key = (
+            waiting_merge_active_since_ms(serializing_wait),
+            entry.eff_prio,
+            entry.task.rank.unwrap_or(u32::MAX),
+            entry.task.id.clone(),
+        );
+        match active_merge_head_by_repo.get(repo) {
+            Some(existing) if *existing <= candidate_key => {}
+            _ => {
+                active_merge_head_by_repo.insert(repo.clone(), candidate_key);
+            }
+        }
+    }
+
+    for entry in pre_merge_entries {
+        let task = entry.task;
+        let pass_note = entry.pass_note;
+        let repo = entry.repo;
+        let eff_prio = entry.eff_prio;
+        let is_active_head = repo.as_ref().is_some_and(|r| {
+            active_merge_head_by_repo
+                .get(r)
+                .is_some_and(|(_, _, _, head_id)| head_id == &task.id)
+        });
+        if let Some(ref r) = repo
+            && let Some((_, _, _, head_id)) = active_merge_head_by_repo.get(r)
+            && head_id != &task.id
+        {
+            continue;
+        }
+        // Merge candidate (zero-LLM, deterministic, cost 1, repo:<repo>:merge max 1).
+        if active_task_kinds.contains(&(task.id.clone(), RunKind::Merge)) {
+            continue;
+        }
+        let has_queued_siblings = is_active_head
+            && repo
+                .as_ref()
+                .and_then(|r| pre_merge_count_by_repo.get(r))
+                .copied()
+                .unwrap_or(0)
+                > 1;
+        let existing_waiting = if let Some(waiting_merge) = waiting_merge_runs.get(&task.id) {
+            if is_waiting_merge_in_cooldown(
+                cx,
+                &task.id,
+                &pass_note,
+                waiting_merge,
+                has_queued_siblings,
+            )? {
+                continue;
+            }
+            Some((waiting_merge.id.clone(), RunState::WaitingExternal))
+        } else {
+            if let Some(latest_merge) = latest_merge_runs.get(&task.id)
+                && is_merge_in_cooldown(cx, &task.id, &pass_note, latest_merge)?
+            {
+                continue;
+            }
+            None
+        };
+        let derived = repo.as_ref().map(|r| ConflictKeySpec {
+            key: format!("repo:{r}:merge"),
+            max: 1,
+        });
+        let conflict_keys = merge_conflict_keys(derived, &task.conflict_keys);
+        out.push(Candidate {
+            key: format!("merge:{}", task.id),
+            kind: RunKind::Merge,
+            expedited: task.expedited,
+            board: task.board.clone(),
+            task_id: Some(task.id.clone()),
+            tasks: vec![task.id.clone()],
+            title: format!("merge {} {}", task.id, task.title),
+            priority: eff_prio,
+            rank: task.rank,
+            size: task.size,
+            report_count: task.report_count,
+            blocker_fanout: 0,
+            created_at: task.updated_at,
+            ready_at: task.updated_at,
+            cost_units: 1,
+            weight_tier: ResourceWeight::Light,
+            repo,
+            needs_local_repo: false,
+            zero_llm: true,
+            requires: Vec::new(),
+            tolerations: task.tolerations.clone(),
+            affinity: task.affinity.clone(),
+            preferred_runner: Some("deterministic".to_owned()),
+            conflict_keys,
+            likely_paths: Vec::new(),
+            housekeeping_action: None,
+            existing_run: existing_waiting,
+        });
+    }
+
     // Flush batched Deploy Trains (both zero-LLM deterministic deploys and LLM after-merge
     // review trains) once the wave completes, a P1/blocker task requires immediate deploy,
     // batch size hits the cap, or the quiet/max-wait window elapses.
     let deploy_debounce_ms = cx.s.deploy_batch_debounce_ms();
     let deploy_max_wait_ms = cx.s.deploy_batch_max_wait_ms();
     let deploy_max_size = cx.s.deploy_batch_max_size_clamped();
-    let now_ms = cx.now_ms();
     let should_flush_train = |batch: &[DeployTrainEntry<'_>], has_sibling_inflight: bool| -> bool {
         if deploy_debounce_ms == 0 || !has_sibling_inflight || batch.len() >= deploy_max_size {
             return true;
@@ -1693,11 +1794,10 @@ fn enumerate_candidates(
             });
             extra_keys.extend(e.task.conflict_keys.iter().cloned());
         }
-        let derived = repo.as_ref().map(|r| ConflictKeySpec {
-            key: format!("repo:{r}:merge"),
-            max: 1,
-        });
-        let conflict_keys = merge_conflict_keys(derived, &extra_keys);
+        // Deterministic `after-merge-deploy` deploys already-merged commits on `main`, so it
+        // serializes on `repo:<repo>:deploy` and per-task `deploy:<task>` without holding
+        // `repo:<repo>:merge` (allowing pre-merge PRs to keep merging for the next train).
+        let conflict_keys = merge_conflict_keys(None, &extra_keys);
         let title = if entries.len() == 1 {
             format!("after-merge-deploy {} {}", first.task.id, first.task.title)
         } else {
@@ -2742,6 +2842,15 @@ fn board_curate_metrics(cx: &Ctx<'_>, board: &BoardSlug) -> Result<BoardCurateMe
     })
 }
 
+/// Query for a board's latest `curate` run timestamps (`runs_board_kind_state_ended`).
+pub(crate) const LATEST_BOARD_CURATE_TIMES_SQL: &str = "\
+    SELECT \
+        MAX(CASE WHEN state = 'succeeded' THEN COALESCE(ended_at, started_at, created_at) END), \
+        MAX(CASE WHEN state IN ('succeeded', 'failed', 'orphaned', 'preempted') \
+            THEN COALESCE(ended_at, started_at, created_at) END) \
+    FROM runs \
+    WHERE board = ?1 AND kind = 'curate'";
+
 /// Returns `(last_succeeded_ms, last_attempt_ms)` for `RunKind::Curate` runs on `board`.
 fn latest_board_curate_times(
     cx: &Ctx<'_>,
@@ -2749,14 +2858,7 @@ fn latest_board_curate_times(
 ) -> Result<(Option<i64>, Option<i64>)> {
     let row: (Option<i64>, Option<i64>) = cx
         .db
-        .prepare_cached(
-            "SELECT \
-                 MAX(CASE WHEN state = 'succeeded' THEN COALESCE(ended_at, started_at, created_at) END), \
-                 MAX(CASE WHEN state IN ('succeeded', 'failed', 'orphaned', 'preempted') \
-                     THEN COALESCE(ended_at, started_at, created_at) END) \
-             FROM runs \
-             WHERE board = ?1 AND kind = 'curate'",
-        )?
+        .prepare_cached(LATEST_BOARD_CURATE_TIMES_SQL)?
         .query_row([board.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))?;
     Ok(row)
 }
@@ -2783,21 +2885,48 @@ fn latest_board_task_done(
         .optional()?)
 }
 
+/// Whether a task has a `goal review:` decision note recorded at or after `?2`
+/// (`notes_goal_review_kind_at`).
+pub(crate) const TASK_HAS_GOAL_REVIEW_NOTE_SINCE_SQL: &str = "\
+    SELECT EXISTS ( \
+        SELECT 1 FROM notes \
+        WHERE task = ?1 AND kind = 'decision' AND at >= ?2 \
+          AND substr(lower(ltrim(text)), 1, 12) = 'goal review:' \
+    )";
+
 /// Whether `task` already has a `goal review:` decision note recorded at or after `since_ms`
 /// (e.g. from a manual review or a managed goal run that posted its note before being orphaned).
 fn task_has_goal_review_note_since(cx: &Ctx<'_>, task: &TaskId, since_ms: i64) -> Result<bool> {
     Ok(cx
         .db
-        .prepare_cached(
-            "SELECT EXISTS ( \
-                 SELECT 1 FROM notes \
-                 WHERE task = ?1 AND kind = 'decision' AND at >= ?2 \
-                   AND lower(ltrim(text)) LIKE 'goal review:%' \
-             )",
-        )?
+        .prepare_cached(TASK_HAS_GOAL_REVIEW_NOTE_SINCE_SQL)?
         .query_row(params![task.as_str(), since_ms], |r| r.get(0))?)
 }
 
+/// Query for a board's latest `goal` run timestamps (`runs_board_kind_state_ended`).
+pub(crate) const LATEST_BOARD_GOAL_REVIEW_TIMES_SQL: &str = "\
+    SELECT \
+        MAX(CASE WHEN state = 'succeeded' \
+            THEN COALESCE(started_at, created_at) END), \
+        MAX(CASE WHEN state IN ('succeeded', 'orphaned', 'preempted') \
+                      OR (state IN ('failed', 'cancelled') AND started_at IS NOT NULL) \
+            THEN COALESCE(ended_at, started_at, created_at) END) \
+    FROM runs \
+    WHERE board = ?1 AND kind = 'goal'";
+
+/// Latest legacy `board_updated` goal-review event timestamp for a board
+/// (`events_board_goal_updated`).
+pub(crate) const GOAL_REVIEW_EVENT_TIME_SQL: &str = "\
+    SELECT MAX(at) FROM events \
+    WHERE board = ?1 AND type = 'board_updated' \
+      AND json_extract(payload, '$.kind') = 'goal'";
+
+/// Latest `goal review:` decision note timestamp on a board (`notes_goal_review_kind_at`).
+pub(crate) const GOAL_REVIEW_NOTE_TIME_SQL: &str = "\
+    SELECT MAX(n.at) FROM notes n \
+    JOIN tasks t ON t.id = n.task \
+    WHERE t.board = ?1 AND n.kind = 'decision' \
+      AND substr(lower(ltrim(n.text)), 1, 12) = 'goal review:'";
 /// Returns `(last_succeeded_started_ms, last_cooldown_ms)` for goal reviews on `board`:
 /// - `last_succeeded_started_ms` combines succeeded managed `goal` runs
 ///   (`COALESCE(started_at, created_at)`) with legacy `board_updated` goal events so
@@ -2814,33 +2943,15 @@ fn latest_board_goal_review_times(
 ) -> Result<(Option<i64>, Option<i64>)> {
     let (run_started, run_cooldown): (Option<i64>, Option<i64>) = cx
         .db
-        .prepare_cached(
-            "SELECT \
-                 MAX(CASE WHEN state = 'succeeded' \
-                     THEN COALESCE(started_at, created_at) END), \
-                 MAX(CASE WHEN state IN ('succeeded', 'orphaned', 'preempted') \
-                               OR (state IN ('failed', 'cancelled') AND started_at IS NOT NULL) \
-                     THEN COALESCE(ended_at, started_at, created_at) END) \
-             FROM runs \
-             WHERE board = ?1 AND kind = 'goal'",
-        )?
+        .prepare_cached(LATEST_BOARD_GOAL_REVIEW_TIMES_SQL)?
         .query_row([board.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))?;
     let event_at: Option<i64> = cx
         .db
-        .prepare_cached(
-            "SELECT MAX(at) FROM events \
-             WHERE board = ?1 AND type = 'board_updated' \
-               AND json_extract(payload, '$.kind') = 'goal'",
-        )?
+        .prepare_cached(GOAL_REVIEW_EVENT_TIME_SQL)?
         .query_row([board.as_str()], |r| r.get(0))?;
     let note_at: Option<i64> = cx
         .db
-        .prepare_cached(
-            "SELECT MAX(n.at) FROM notes n \
-             JOIN tasks t ON t.id = n.task \
-             WHERE t.board = ?1 AND n.kind = 'decision' \
-               AND lower(ltrim(n.text)) LIKE 'goal review:%'",
-        )?
+        .prepare_cached(GOAL_REVIEW_NOTE_TIME_SQL)?
         .query_row([board.as_str()], |r| r.get(0))?;
     let merge = |a: Option<i64>, b: Option<i64>| match (a, b) {
         (Some(x), Some(y)) => Some(x.max(y)),
@@ -2852,9 +2963,44 @@ fn latest_board_goal_review_times(
     ))
 }
 
-/// Worker review-backlog cap for a board (`max(3, parallel_tasks * 2)`).
+/// Pre-merge worker review-backlog cap for a board (`max(3, parallel_tasks * 2)`).
 pub(crate) fn review_backlog_limit(parallel_tasks: u32) -> usize {
     (parallel_tasks.max(1) as usize * 2).max(3)
+}
+
+/// Post-merge deploy-backlog cap for a board (`max(deploy_batch_max_size * 2,
+/// review_backlog_limit * 2)`). Kept separate from [`review_backlog_limit`] so a healthy
+/// batched deploy train of already-merged PRs never freezes workers while a stalled deploy
+/// pipeline still applies backpressure.
+pub(crate) fn deploy_backlog_limit(parallel_tasks: u32, deploy_batch_max_size: usize) -> usize {
+    (deploy_batch_max_size.max(1) * 2).max(review_backlog_limit(parallel_tasks) * 2)
+}
+
+/// Classifies `review_tasks` per board into `(pre_merge_review, post_merge_deploy)`: a task in
+/// `review` whose standing `review: pass` names `after merge:` checks and already has a
+/// dispatcher `AFTER_MERGE_READY_NOTE_PREFIX` note is already merged on `main` and waiting only
+/// for post-merge deploy.
+pub(crate) fn count_review_and_deploy_backlogs(
+    cx: &Ctx<'_>,
+    review_tasks: &[Task],
+) -> Result<(HashMap<BoardSlug, usize>, HashMap<BoardSlug, usize>)> {
+    let mut pre_merge: HashMap<BoardSlug, usize> = HashMap::new();
+    let mut post_merge_deploy: HashMap<BoardSlug, usize> = HashMap::new();
+    for task in review_tasks {
+        let is_post_merge_deploy = match standing_review_pass_for_task(cx, task)? {
+            Some(pass) => {
+                has_after_merge_checks(&pass.text)
+                    && after_merge_ready_at(cx, &task.id, pass.id)?.is_some()
+            }
+            None => false,
+        };
+        if is_post_merge_deploy {
+            *post_merge_deploy.entry(task.board.clone()).or_insert(0) += 1;
+        } else {
+            *pre_merge.entry(task.board.clone()).or_insert(0) += 1;
+        }
+    }
+    Ok((pre_merge, post_merge_deploy))
 }
 
 struct LatestMergeRun {
@@ -2995,14 +3141,58 @@ fn has_newer_merge_activity(
         .query_row(params![task_id.as_str(), after_seq, after_ms], |r| r.get(0))?)
 }
 
+fn waiting_merge_active_since_ms(run: &Run) -> i64 {
+    run.outcome
+        .as_ref()
+        .and_then(|v| v.get("first_deferred_at"))
+        .and_then(serde_json::Value::as_str)
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.timestamp_millis())
+        .unwrap_or_else(|| run.created_at.timestamp_millis())
+}
+
+/// Returns `true` when `run` (a pre-merge `RunKind::Merge` parked in `waiting_external`)
+/// updated its PR branch from `main` and is actively waiting for those checks to finish
+/// within [`ACTIVE_MERGE_HEAD_MAX_WAIT_MS`], so it holds the repo's single-file pre-merge
+/// queue until it merges, fails checks, or hits the safety valve.
+fn is_serializing_merge_head_run(run: &Run, now_ms: i64) -> bool {
+    let Some(outcome) = run.outcome.as_ref() else {
+        return false;
+    };
+    if outcome.get("status").and_then(serde_json::Value::as_str) != Some("deferred") {
+        return false;
+    }
+    let reason = outcome.get("reason").and_then(serde_json::Value::as_str);
+    let branch_updated = outcome
+        .get("branch_updated")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let active_wait = reason == Some("updated PR branch from base; waiting for checks")
+        || (branch_updated
+            && matches!(
+                reason,
+                Some(
+                    "checks still pending"
+                        | "merge submitted; waiting for GitHub to report merged state"
+                )
+            ));
+    active_wait
+        && now_ms.saturating_sub(waiting_merge_active_since_ms(run)) < ACTIVE_MERGE_HEAD_MAX_WAIT_MS
+}
+
 /// Returns `true` when `waiting_merge` (a managed `RunKind::Merge` run parked in
 /// `waiting_external`) is still within its per-task backoff window for the current
 /// standing `pass_note`.
+///
+/// When `fast_active_head` is `true` (this run is holding its repo's single-file pre-merge
+/// queue with sibling PRs waiting behind it), generic pending polls cap at
+/// [`MERGE_COOLDOWN_ACTIVE_HEAD_MS`] (60s) instead of backing off to 300s.
 fn is_waiting_merge_in_cooldown(
     cx: &Ctx<'_>,
     task_id: &TaskId,
     pass_note: &Note,
     waiting_merge: &Run,
+    fast_active_head: bool,
 ) -> Result<bool> {
     let anchors = load_merge_cooldown_anchors(cx, task_id, pass_note, waiting_merge.id.as_str())?;
     let last_polled_ms = waiting_merge.updated_at.timestamp_millis();
@@ -3041,6 +3231,8 @@ fn is_waiting_merge_in_cooldown(
 
     let cooldown_ms = if outcome_reason.is_some_and(|r| r.starts_with("checks failed")) {
         MERGE_COOLDOWN_CHECKS_FAILED_MS
+    } else if fast_active_head {
+        MERGE_COOLDOWN_ACTIVE_HEAD_MS
     } else {
         let idx = poll_count
             .saturating_sub(1)
@@ -3321,6 +3513,14 @@ fn load_latest_succeeded_run(
     Ok(row)
 }
 
+/// Query for a board's latest succeeded managed run of a given kind
+/// (`runs_board_kind_state_ended`).
+pub(crate) const LATEST_BOARD_SUCCEEDED_RUN_SQL: &str = "\
+    SELECT id, board, task_id, COALESCE(ended_at, updated_at) AS ended_at, rowid \
+    FROM runs \
+    WHERE origin = 'managed' AND board = ?1 AND kind = ?2 AND state = 'succeeded' \
+    ORDER BY COALESCE(ended_at, updated_at) DESC, rowid DESC LIMIT 1";
+
 fn succeeded_is_after_fail(
     cx: &Ctx<'_>,
     succ: &SucceededRunRef,
@@ -3476,10 +3676,7 @@ fn llm_spawn_fail_backoff(
     } else {
         load_latest_succeeded_run(
             cx,
-            "SELECT id, board, task_id, COALESCE(ended_at, updated_at) AS ended_at, rowid \
-             FROM runs \
-             WHERE origin = 'managed' AND board = ?1 AND kind = ?2 AND state = 'succeeded' \
-             ORDER BY COALESCE(ended_at, updated_at) DESC, rowid DESC LIMIT 1",
+            LATEST_BOARD_SUCCEEDED_RUN_SQL,
             cand.board.as_str(),
             &kind_str,
         )?
@@ -3690,6 +3887,23 @@ fn admit_candidate(
                 DispatchHoldReason::Capacity,
                 format!(
                     "board {} paused new workers while {review_count} tasks wait in review (limit {review_backlog_limit})",
+                    board.slug
+                ),
+                None,
+            ));
+        }
+        let deploy_count = state
+            .deploy_backlog_by_board
+            .get(&board.slug)
+            .copied()
+            .unwrap_or(0);
+        let deploy_limit =
+            deploy_backlog_limit(board.parallel_tasks, cx.s.deploy_batch_max_size_clamped());
+        if deploy_count >= deploy_limit {
+            return Err((
+                DispatchHoldReason::Capacity,
+                format!(
+                    "board {} paused new workers while {deploy_count} merged tasks wait for deploy (limit {deploy_limit})",
                     board.slug
                 ),
                 None,
