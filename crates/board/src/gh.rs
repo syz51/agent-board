@@ -988,11 +988,33 @@ mod tests {
             MergeState::Conflict
         );
         assert_eq!(
+            state(json!({"mergeable": "CONFLICTING", "mergeStateStatus": "UNKNOWN"})),
+            MergeState::Conflict
+        );
+        assert_eq!(
+            state(json!({"mergeable": "UNKNOWN", "mergeStateStatus": "DIRTY"})),
+            MergeState::Conflict
+        );
+        assert_eq!(
+            state(
+                json!({"isDraft": true, "mergeable": "CONFLICTING", "mergeStateStatus": "DRAFT"})
+            ),
+            MergeState::Conflict
+        );
+        assert_eq!(
             state(json!({"mergeStateStatus": "BLOCKED"})),
             MergeState::Waits
         );
         assert_eq!(
             state(json!({"mergeStateStatus": "UNKNOWN"})),
+            MergeState::Waits
+        );
+        assert_eq!(
+            state(json!({"mergeable": "UNKNOWN", "mergeStateStatus": "UNKNOWN"})),
+            MergeState::Waits
+        );
+        assert_eq!(
+            state(json!({"isDraft": true, "mergeable": "MERGEABLE", "mergeStateStatus": "DRAFT"})),
             MergeState::Waits
         );
         assert_eq!(state(json!({"isDraft": true})), MergeState::Waits);
