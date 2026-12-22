@@ -167,6 +167,7 @@ export class DevState {
         owner,
         owner_stale,
       })),
+      asks: this.data.asks.filter((ask) => ask.task === id),
       history: this.data.events.filter((event) => event.task === id),
     };
   }

@@ -673,6 +673,7 @@ pub fn snapshot_fixture(kind: SnapshotKind, text: &str, seq: i64) -> Snapshot {
         kind,
         text: text.to_owned(),
         seq,
+        #[allow(clippy::disallowed_methods)]
         at: Utc::now(),
         held_by: Vec::new(),
         held_since: None,
@@ -706,6 +707,7 @@ pub fn parent_detail() -> board_proto::TaskDetail {
         blocks: vec![],
         children: child_tasks.iter().map(|c| c.id.clone()).collect(),
         child_tasks,
+        asks: vec![],
         history: vec![],
         handles: Default::default(),
     }

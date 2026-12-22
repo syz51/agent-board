@@ -182,7 +182,8 @@ impl TestServer {
         let db_path = dir.path().join("board.db");
         let db = Db::open(&db_path).unwrap();
         let clock = ManualClock::new(t0());
-        let config = ServerConfig::new(db_path);
+        let mut config = ServerConfig::new(db_path);
+        config.defaults.sweeper_initial_delay_secs = 0;
         let state = AppState::new(db, &config, Arc::new(clock.clone()));
         let user_dev: DeviceName = "admin-user".parse().unwrap();
         let user_token = state.create_device(&user_dev, true).unwrap();
@@ -1450,6 +1451,192 @@ async fn sticky_wake_timeout_prevents_duplicate_resend_and_acks_once_verified() 
         .await
         .unwrap();
     assert!(remaining.is_empty());
+}
+
+#[tokio::test]
+async fn expired_unconfirmed_sticky_wake_is_marked_exhausted_and_not_resent() {
+    let server = TestServer::start().await;
+    let board = server.create_autopilot_board("factory", 1).await;
+    let task_id = server
+        .add_ready_task(&board, "Task with unconfirmed expired wake")
+        .await;
+
+    let mut mac_pro = spawn_device_node(&server, "mac-pro", 12, 1, None);
+    mac_pro.daemon.send_heartbeat(server.now()).await.unwrap();
+    mac_pro.daemon.reconcile(server.now()).await.unwrap();
+
+    let managed = mac_pro
+        .daemon
+        .state
+        .managed_runs
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+    let native_id = managed.native_id.clone().unwrap();
+    let agent_id = managed.agent_id.clone().unwrap();
+    let worker_client = server.device_client(&mac_pro.token, Some(agent_id.clone()));
+    worker_client
+        .register(&RegisterAgent {
+            id: agent_id.clone(),
+            runtime: Runtime::Antigravity,
+            device: "mac-pro".parse().unwrap(),
+            role: AgentRole::Worker,
+            title: Some("worker".into()),
+            repo: Some(REPO.into()),
+            branch: None,
+            cwd: None,
+            native_ids: BTreeMap::new(),
+            forked_from: None,
+        })
+        .await
+        .unwrap();
+    let claimed = worker_client.task_action(&task_id, "claim").await.unwrap();
+    let ask = worker_client
+        .create_ask(&CreateAsk {
+            agent: agent_id.clone(),
+            board: board.clone(),
+            task: Some(task_id.clone()),
+            kind: board_proto::AskKind::Decision,
+            question: "Proceed with rollout?".to_owned(),
+            options: vec!["Yes".into(), "No".into()],
+            change: None,
+        })
+        .await
+        .unwrap();
+    worker_client
+        .update_task(
+            &task_id,
+            &UpdateTask {
+                status: Some(TaskStatus::Blocked),
+                blocked_reason: Some(format!("waiting on ask #{}", ask.ask.id)),
+                ..update_task_base(agent_id.clone(), claimed.version)
+            },
+        )
+        .await
+        .unwrap();
+    mac_pro.runner.set_status(
+        &native_id,
+        RunnerStatus {
+            state: RunnerState::Idle,
+            runnable: true,
+            busy: false,
+            runtime: Some(Runtime::Antigravity),
+            workdir: Some(mac_pro.project.clone()),
+            runs: Some(1),
+        },
+    );
+    server.advance(TimeDelta::seconds(30));
+    mac_pro.daemon.send_heartbeat(server.now()).await.unwrap();
+    assert_eq!(
+        server
+            .user_client()
+            .get_run(&managed.run_id)
+            .await
+            .unwrap()
+            .state,
+        RunState::WaitingExternal
+    );
+
+    // User answers ask while send times out without recording delivery, and the runner
+    // reports busy so verification stays Waiting until WAKE_TTL elapses.
+    server
+        .user_client()
+        .answer(ask.ask.id, "Yes, proceed")
+        .await
+        .unwrap();
+    mac_pro.runner.set_time_out_send(Some(false));
+    mac_pro.runner.set_status(
+        &native_id,
+        RunnerStatus {
+            state: RunnerState::WaitingExternal,
+            runnable: true,
+            busy: true,
+            runtime: Some(Runtime::Antigravity),
+            workdir: Some(mac_pro.project.clone()),
+            runs: Some(1),
+        },
+    );
+
+    // Poll 1: send times out; sticky wake is recorded in unsure_wakes.
+    assert_eq!(
+        mac_pro
+            .daemon
+            .poll_sticky_wakes(server.now())
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(mac_pro.runner.sends().len(), 1);
+    assert!(!mac_pro.daemon.state.unsure_wakes.is_empty());
+
+    // After SEND_CHECK_AFTER (still < WAKE_TTL), runner is busy so wake remains unconfirmed.
+    server.advance(TimeDelta::seconds(65));
+    mac_pro.daemon.flush(server.now()).await;
+    assert_eq!(mac_pro.runner.sends().len(), 1);
+    assert!(!mac_pro.daemon.state.unsure_wakes.is_empty());
+
+    // Advance past WAKE_TTL: flush() must prune the expired sticky wake, record an
+    // unsure_wake_expired Trail Rule drop, and mark the wake exhausted.
+    server.advance(board::daemon::WAKE_TTL);
+    mac_pro.daemon.flush(server.now()).await;
+    assert!(
+        mac_pro.daemon.state.unsure_wakes.is_empty(),
+        "expired sticky wake must be pruned from unsure_wakes"
+    );
+    assert_eq!(mac_pro.runner.sends().len(), 1);
+
+    // Even when the runner becomes idle and healthy while the server still lists the
+    // unacked sticky wake for the live run, subsequent flushes and polls must NOT re-send it.
+    mac_pro.runner.set_time_out_send(None);
+    mac_pro.runner.set_status(
+        &native_id,
+        RunnerStatus {
+            state: RunnerState::Idle,
+            runnable: true,
+            busy: false,
+            runtime: Some(Runtime::Antigravity),
+            workdir: Some(mac_pro.project.clone()),
+            runs: Some(1),
+        },
+    );
+    let pending = server
+        .device_client(&mac_pro.token, None)
+        .list_device_wakes(&"mac-pro".parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        pending.len(),
+        1,
+        "expired unconfirmed wake remains unacked on server while run is live"
+    );
+
+    server.advance(TimeDelta::seconds(5));
+    mac_pro.daemon.flush(server.now()).await;
+    assert_eq!(
+        mac_pro
+            .daemon
+            .poll_sticky_wakes(server.now())
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        mac_pro.runner.sends().len(),
+        1,
+        "expired unconfirmed sticky wake must not be re-sent after pruning"
+    );
+
+    let drops_path = mac_pro._dir.path().join("home/state/daemon-drops.jsonl");
+    let drops_raw = std::fs::read_to_string(&drops_path).expect("daemon-drops.jsonl exists");
+    assert!(
+        drops_raw.lines().any(|line| {
+            serde_json::from_str::<serde_json::Value>(line)
+                .ok()
+                .is_some_and(|v| v["kind"] == "unsure_wake_expired")
+        }),
+        "expected unsure_wake_expired Trail Rule record in {drops_raw}"
+    );
 }
 
 #[tokio::test]

@@ -33,11 +33,14 @@ const MAX_GOAL_OPEN_ITEMS: usize = 15;
 const MAX_CURATE_FRONTIER: usize = 15;
 const MAX_CURATE_PROPOSALS: usize = 15;
 const MAX_CURATE_BACKLOG: usize = 20;
+const MAX_CURATE_STALE_P2: usize = 10;
+const CURATE_STALE_P2_DAYS: i64 = 21;
 const MAX_CURATE_COMMITS: usize = 30;
 const CURATE_GOAL_BUDGET: usize = 1_500;
 const CURATE_FRONTIER_BUDGET: usize = 3_000;
 const CURATE_PROPOSALS_BUDGET: usize = 6_000;
 const CURATE_BACKLOG_BUDGET: usize = 3_500;
+const CURATE_STALE_P2_BUDGET: usize = 2_000;
 const CURATE_GIT_LOG_BUDGET: usize = 3_000;
 const MAX_PLAIN_NOTES_BATCH: usize = 4;
 const MAX_PLAIN_NOTES_REVIEW: usize = 6;
@@ -467,7 +470,8 @@ pub(crate) fn format_goal_context_with_dropped(
 /// 2. Current ranked Top-15 Frontier (`id | prio | rank | size | reports | title`),
 /// 3. Up to 15 pending `Proposals` (sorted by priority + `report_count`),
 /// 4. Up to 20 top unranked ready Backlog candidates (sorted by priority + WSJF + reports + recency),
-/// 5. Last 30 merged commits (`git log --oneline -n 30`) from `git_dir`.
+/// 5. Up to 10 oldest stale unranked agent-origin P2 open tasks (`updated_at <= now - 21d`),
+/// 6. Last 30 merged commits (`git log --oneline -n 30`) from `git_dir`.
 pub(crate) async fn build_curate_context(
     client: &Client,
     board: &Board,
@@ -756,7 +760,58 @@ pub(crate) fn format_curate_context(
         out.push_str(&section);
     }
 
-    // 5. Last 30 merged commits (`git log --oneline -n 30`).
+    // 5. Up to 10 oldest untouched unranked agent-origin P2 open tasks (`updated_at <= now - 21d`).
+    let stale_p2_cutoff = now - TimeDelta::days(CURATE_STALE_P2_DAYS);
+    let mut stale_p2: Vec<&Task> = open_tasks
+        .iter()
+        .filter(|t| {
+            t.status == TaskStatus::Open
+                && t.auto
+                && !t.proposal
+                && t.rank.is_none()
+                && t.cooled_at.is_none()
+                && !t.expedited
+                && t.priority == Priority::P2
+                && t.effective_priority.unwrap_or(t.priority) == Priority::P2
+                && matches!(t.origin, Some(TaskOrigin::Agent) | None)
+                && t.feedback.is_none()
+                && t.owner.is_none()
+                && t.not_before.is_none_or(|nb| nb <= now)
+                && t.updated_at <= stale_p2_cutoff
+        })
+        .collect();
+    stale_p2.sort_by(|a, b| {
+        a.updated_at
+            .cmp(&b.updated_at)
+            .then_with(|| a.created_at.cmp(&b.created_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let total_stale_p2 = stale_p2.len();
+    stale_p2.truncate(MAX_CURATE_STALE_P2);
+    if !stale_p2.is_empty() {
+        let mut section = format!(
+            "\n### Stale Unranked P2s (untouched >={CURATE_STALE_P2_DAYS}d, showing {} of {total_stale_p2}, oldest first)\n\
+             id | idle | size | reports | title\n",
+            stale_p2.len()
+        );
+        for task in stale_p2 {
+            let idle_days = (now - task.updated_at).num_days().max(0);
+            let line = format!(
+                "{} | {idle_days}d | {} | {} | {}\n",
+                task.id,
+                size_str(task.size),
+                task.report_count,
+                one_line(&task.title, 100),
+            );
+            if section.chars().count() + line.chars().count() > CURATE_STALE_P2_BUDGET {
+                break;
+            }
+            section.push_str(&line);
+        }
+        out.push_str(&section);
+    }
+
+    // 6. Last 30 merged commits (`git log --oneline -n 30`).
     if let Some(log) = git_log.map(str::trim).filter(|s| !s.is_empty()) {
         let (log_cut, _) = truncate_chars_flag(log, CURATE_GIT_LOG_BUDGET);
         let _ = writeln!(
@@ -2025,6 +2080,7 @@ mod tests {
             blocks: Vec::new(),
             children: children.iter().map(|c| c.id.clone()).collect(),
             child_tasks: children,
+            asks: Vec::new(),
             history: Vec::new(),
             handles: BTreeMap::from([("t3:creator".to_owned(), "t3:crea".to_owned())]),
         }
@@ -2496,6 +2552,7 @@ channel = "board"
             history: Vec::new(),
             children: Vec::new(),
             child_tasks: Vec::new(),
+            asks: Vec::new(),
             handles: BTreeMap::new(),
         };
         let text = format_goal_context(
@@ -2786,6 +2843,290 @@ channel = "board"
         // Section 5: Recent merged commits.
         assert!(text.contains("abc1234 Fix auth retry"), "{text}");
         assert!(text.contains("def5678 Ship curate judge"), "{text}");
+        assert!(
+            !text.contains("### Stale Unranked P2s"),
+            "fresh tasks must not emit Stale Unranked P2s section: {text}"
+        );
+    }
+
+    #[test]
+    fn curate_context_surfaces_bounded_stale_unranked_p2s_with_exclusions_and_budget() {
+        let now = ts("2026-12-22T12:00:00Z");
+        let board = Board {
+            slug: "factory".parse().unwrap(),
+            title: "Factory".to_owned(),
+            goal: "Keep P2 backlog crisp.".to_owned(),
+            status: board_proto::BoardStatus::Active,
+            autopilot: true,
+            temporary: false,
+            repos: vec!["github.com/o/r".to_owned()],
+            home_devices: vec!["mac".parse().unwrap()],
+            coordinator: None,
+            parallel_tasks: 2,
+            parallel_tasks_until: None,
+            parallel_tasks_prev: None,
+            usage_stop_at: 90,
+            usage_stop_at_until: None,
+            usage_stop_at_prev: None,
+            reserve_exempt: false,
+            verdict_judges: true,
+            goal_review_every_secs: None,
+            kind: board_proto::BoardKind::Project,
+            curate_every_secs: Some(86_400),
+            dispatch: board_proto::Dispatch::Daemon,
+            counts: board_proto::StatusCounts::default(),
+            open_asks: 0,
+            created_at: ts("2026-10-01T00:00:00Z"),
+            updated_at: now,
+        };
+
+        let stale_p2 = |id: &str, title: &str, days_ago: i64| {
+            let mut t = make_task(id, title, TaskStatus::Open);
+            t.priority = Priority::P2;
+            t.origin = Some(TaskOrigin::Agent);
+            t.created_at = now - TimeDelta::days(days_ago + 2);
+            t.updated_at = now - TimeDelta::days(days_ago);
+            t
+        };
+
+        // Qualifying tasks covering exact 21d threshold, ordering, legacy origin=None, size, reports.
+        let mut oldest = stale_p2("factory-101", "Oldest stale P2", 45);
+        oldest.size = Some(TaskSize::M);
+        oldest.report_count = 3;
+
+        let mut middle = stale_p2("factory-102", "Middle stale P2", 30);
+        middle.origin = None; // legacy pre-origin server defaults to agent
+        middle.size = Some(TaskSize::S);
+        middle.report_count = 1;
+
+        let exact_cutoff = stale_p2("factory-103", "Exact 21d boundary P2", 21);
+
+        // Excluded tasks:
+        let just_under = stale_p2("factory-201", "20d fresh P2", 20);
+
+        let mut user_origin = stale_p2("factory-202", "User-origin stale P2", 50);
+        user_origin.origin = Some(TaskOrigin::User);
+
+        let mut fb_origin = stale_p2("factory-203", "Feedback-origin stale P2", 50);
+        fb_origin.origin = Some(TaskOrigin::Feedback);
+
+        let mut unknown_origin = stale_p2("factory-204", "Unknown-origin stale P2", 50);
+        unknown_origin.origin = Some(TaskOrigin::Unknown);
+
+        let mut legacy_fb = stale_p2("factory-205", "Legacy feedback payload stale P2", 50);
+        legacy_fb.origin = None;
+        legacy_fb.feedback = Some(Feedback {
+            about: "board".to_owned(),
+            activity: None,
+            source: FeedbackSource::Agent,
+            signature: "board:legacy".to_owned(),
+            reports: 1,
+            reporters: Vec::new(),
+            last_reported_at: now - TimeDelta::days(50),
+            resolution: None,
+            recurs: None,
+        });
+
+        let mut ranked = stale_p2("factory-206", "Ranked stale P2", 50);
+        ranked.rank = Some(3);
+
+        let mut p1 = stale_p2("factory-207", "Stale P1", 50);
+        p1.priority = Priority::P1;
+
+        let mut p3 = stale_p2("factory-208", "Stale P3", 50);
+        p3.priority = Priority::P3;
+
+        let mut p2_inherited_p1 = stale_p2("factory-209", "P2 blocking P1", 50);
+        p2_inherited_p1.effective_priority = Some(Priority::P1);
+
+        let mut p3_inherited_p2 = stale_p2("factory-210", "P3 blocking P2", 50);
+        p3_inherited_p2.priority = Priority::P3;
+        p3_inherited_p2.effective_priority = Some(Priority::P2);
+
+        let mut cooled = stale_p2("factory-211", "Already cooled P2", 50);
+        cooled.cooled_at = Some(now - TimeDelta::days(5));
+
+        let mut pending_prop = stale_p2("factory-212", "Pending proposal P2", 50);
+        pending_prop.proposal = true;
+        pending_prop.auto = false;
+
+        let mut manual_non_auto = stale_p2("factory-213", "Manual user-action P2", 50);
+        manual_non_auto.auto = false;
+
+        let mut blocked_status = stale_p2("factory-214", "Blocked P2", 50);
+        blocked_status.status = TaskStatus::Blocked;
+
+        let mut owned = stale_p2("factory-215", "Owned open P2", 50);
+        owned.owner = Some("t3:worker".parse().unwrap());
+
+        let mut expedited = stale_p2("factory-216", "Expedited P2", 50);
+        expedited.expedited = true;
+
+        let mut deferred = stale_p2("factory-217", "Deferred not_before P2", 50);
+        deferred.not_before = Some(now + TimeDelta::days(3));
+
+        let text = format_curate_context(
+            &board,
+            &[
+                exact_cutoff,
+                oldest,
+                middle,
+                just_under,
+                user_origin,
+                fb_origin,
+                unknown_origin,
+                legacy_fb,
+                ranked,
+                p1,
+                p3,
+                p2_inherited_p1,
+                p3_inherited_p2,
+                cooled,
+                pending_prop,
+                manual_non_auto,
+                blocked_status,
+                owned,
+                expedited,
+                deferred,
+            ],
+            &[],
+            None,
+            now,
+        );
+
+        let stale_section = text
+            .split("### Stale Unranked P2s (untouched >=21d, showing 3 of 3, oldest first)\n")
+            .nth(1)
+            .unwrap_or_else(|| panic!("missing stale P2 section: {text}"));
+        let pos_101 = stale_section
+            .find("factory-101 | 45d | m | 3 | Oldest stale P2")
+            .unwrap_or_else(|| panic!("missing factory-101: {stale_section}"));
+        let pos_102 = stale_section
+            .find("factory-102 | 30d | s | 1 | Middle stale P2")
+            .unwrap_or_else(|| panic!("missing factory-102: {stale_section}"));
+        let pos_103 = stale_section
+            .find("factory-103 | 21d | - | 0 | Exact 21d boundary P2")
+            .unwrap_or_else(|| panic!("missing factory-103: {stale_section}"));
+        assert!(
+            pos_101 < pos_102 && pos_102 < pos_103,
+            "stale P2s must sort oldest updated_at first: {stale_section}"
+        );
+        for excluded_id in 201..=217 {
+            let needle = format!("factory-{excluded_id} |");
+            assert!(
+                !stale_section.contains(&needle),
+                "excluded {needle} must not appear in Stale Unranked P2s: {stale_section}"
+            );
+        }
+
+        // Bounding: 15 qualifying stale P2s -> capped at 10 oldest (`showing 10 of 15`).
+        let many_stale: Vec<Task> = (1..=15)
+            .map(|n| stale_p2(&format!("factory-{n}"), &format!("Stale task {n}"), 20 + n))
+            .collect();
+        let bounded_text = format_curate_context(&board, &many_stale, &[], None, now);
+        let bounded_section = bounded_text
+            .split("### Stale Unranked P2s (untouched >=21d, showing 10 of 15, oldest first)\n")
+            .nth(1)
+            .unwrap_or_else(|| panic!("missing bounded stale P2 header: {bounded_text}"));
+        let rows: Vec<&str> = bounded_section
+            .lines()
+            .filter(|l| l.starts_with("factory-"))
+            .collect();
+        assert_eq!(rows.len(), MAX_CURATE_STALE_P2, "{bounded_section}");
+        // Tasks 15 (35d old) down to 6 (26d old) kept; tasks 5..=1 (25d..21d) omitted.
+        assert!(rows[0].starts_with("factory-15 | 35d |"), "{rows:?}");
+        assert!(rows[9].starts_with("factory-6 | 26d |"), "{rows:?}");
+        for newer in 1..=5 {
+            assert!(
+                !bounded_section.contains(&format!("factory-{newer} |")),
+                "newer stale task factory-{newer} should be truncated beyond top 10: {bounded_section}"
+            );
+        }
+
+        // Worst-case full Curate context across all 6 sections stays under CURATE_PREPACKED_CONTEXT_CHARS_MAX.
+        let mut full_board = board;
+        full_board.goal = "Goal sentence with concrete targets and invariants. ".repeat(50);
+        let mut all_open = Vec::new();
+        for n in 1..=20 {
+            let mut t = make_task(
+                &format!("factory-{n}"),
+                &format!("Frontier task {n} {}", "detail ".repeat(20)),
+                TaskStatus::Open,
+            );
+            t.rank = Some(n);
+            all_open.push(t);
+        }
+        for n in 21..=40 {
+            let mut t = make_task(
+                &format!("factory-{n}"),
+                &format!("Proposal task {n} {}", "detail ".repeat(20)),
+                TaskStatus::Open,
+            );
+            t.proposal = true;
+            t.auto = false;
+            t.body = "Proposal body with verifiable evidence. ".repeat(12);
+            all_open.push(t);
+        }
+        for n in 41..=70 {
+            let mut t = make_task(
+                &format!("factory-{n}"),
+                &format!("Backlog task {n} {}", "detail ".repeat(20)),
+                TaskStatus::Open,
+            );
+            t.updated_at = now - TimeDelta::days(2);
+            all_open.push(t);
+        }
+        for n in 71..=85 {
+            all_open.push(stale_p2(
+                &format!("factory-{n}"),
+                &format!("Stale unranked P2 task {n} {}", "detail ".repeat(20)),
+                25 + i64::from(n - 70),
+            ));
+        }
+        let big_log = (1..=35)
+            .map(|n| {
+                format!("deadbeef{n:02} Commit message summarizing merged change {n} with context")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let full_text = format_curate_context(&full_board, &all_open, &[], Some(&big_log), now);
+        let wrapped = crate::brief::append_prepacked_context_with_limit(
+            String::new(),
+            &full_text,
+            crate::brief::CURATE_PREPACKED_CONTEXT_CHARS_MAX,
+        );
+        assert!(
+            !wrapped.contains("... [truncated]"),
+            "worst-case Curate prepack must fit within CURATE_PREPACKED_CONTEXT_CHARS_MAX ({} chars)",
+            wrapped.chars().count()
+        );
+        assert!(
+            wrapped.contains("### Stale Unranked P2s")
+                && wrapped.contains("### Recent merged commits"),
+            "all trailing sections must survive intact"
+        );
+
+        // Curate prompt itself stays under JUDGE_BRIEF_CHARS_MAX and covers stale P2 actions.
+        let curate_brief =
+            crate::brief::judge_brief(crate::brief::JudgeKind::Curate, &full_board.slug, &[]);
+        assert!(
+            curate_brief.chars().count() < crate::brief::JUDGE_BRIEF_CHARS_MAX,
+            "curate brief has {} chars (limit {})",
+            curate_brief.chars().count(),
+            crate::brief::JUDGE_BRIEF_CHARS_MAX
+        );
+        for needle in [
+            "Stale Unranked P2s",
+            "--priority p3",
+            "--priority p3 --cool",
+            "origin=user",
+            "origin=feedback",
+        ] {
+            assert!(
+                curate_brief.contains(needle),
+                "curate prompt missing {needle:?}: {curate_brief}"
+            );
+        }
     }
 
     #[test]
@@ -2916,6 +3257,7 @@ channel = "board"
             history: Vec::new(),
             children: Vec::new(),
             child_tasks: Vec::new(),
+            asks: Vec::new(),
             handles: BTreeMap::new(),
         };
         let bounded = format_goal_context_with_dropped(

@@ -1,5 +1,7 @@
 //! The CLI's requests and output, against a stub server.
 
+#![allow(clippy::disallowed_methods)]
+
 mod common;
 
 use board_proto::{
@@ -336,6 +338,7 @@ fn done_reads_the_version_and_sends_paired_evidence() {
         blocks: vec![],
         children: vec![],
         child_tasks: vec![],
+        asks: vec![],
         history: vec![],
         handles: Default::default(),
     };
@@ -416,6 +419,7 @@ fn show_frames_peer_text_and_escapes_tags() {
         blocks: vec![],
         children: vec![],
         child_tasks: vec![],
+        asks: vec![],
         history: vec![],
         handles: Default::default(),
     };
@@ -438,6 +442,7 @@ fn show_reads_resolution_kinds_from_newer_servers() {
         blocks: vec![],
         children: vec![],
         child_tasks: vec![],
+        asks: vec![],
         history: vec![],
         handles: Default::default(),
     };
@@ -1437,6 +1442,7 @@ fn update_says_when_nothing_changed_and_when_the_task_is_closed() {
         blocks: vec![],
         children: vec![],
         child_tasks: vec![],
+        asks: vec![],
         history: vec![],
         handles: Default::default(),
     };
@@ -1511,6 +1517,7 @@ fn update_owner_hands_the_task_over_and_catches_an_old_server() {
             blocks: vec![],
             children: vec![],
             child_tasks: vec![],
+            asks: vec![],
             history: vec![],
             handles: Default::default(),
         },
@@ -1537,6 +1544,7 @@ fn update_owner_hands_the_task_over_and_catches_an_old_server() {
             blocks: vec![],
             children: vec![],
             child_tasks: vec![],
+            asks: vec![],
             history: vec![],
             handles: [(full.to_owned(), "t3:01ab".to_owned())].into(),
         },
@@ -1616,6 +1624,7 @@ fn not_before_takes_a_date_or_a_time_and_none_clears_it() {
             blocks: vec![],
             children: vec![],
             child_tasks: vec![],
+            asks: vec![],
             history: vec![],
             handles: Default::default(),
         },
@@ -5030,6 +5039,7 @@ fn v2_cli_flags_send_rank_size_icebox_and_board_kind_cadences() {
         blocks: vec![],
         children: vec![],
         child_tasks: vec![],
+        asks: vec![],
         history: vec![],
         handles: Default::default(),
     };
@@ -5144,6 +5154,7 @@ fn add_show_and_update_set_display_and_clear_task_requires() {
         blocks: vec![],
         children: vec![],
         child_tasks: vec![],
+        asks: vec![],
         history: vec![],
         handles: Default::default(),
     };
@@ -5225,6 +5236,7 @@ fn add_show_and_update_set_display_and_clear_task_requires() {
         blocks: vec![],
         children: vec![],
         child_tasks: vec![],
+        asks: vec![],
         history: vec![],
         handles: Default::default(),
     };
@@ -5435,6 +5447,7 @@ fn cli_aliases_list_lease_paths_acceptance_and_numeric_priority_work() {
             blocks: vec![],
             children: vec![],
             child_tasks: vec![],
+            asks: vec![],
             history: vec![],
             handles: Default::default(),
         },
@@ -5719,6 +5732,7 @@ fn done_accepts_positional_summary_and_note_alias_and_rejects_duplicates() {
         blocks: vec![],
         children: vec![],
         child_tasks: vec![],
+        asks: vec![],
         history: vec![],
         handles: Default::default(),
     };
@@ -6038,4 +6052,178 @@ fn log_help_names_event_fields_types_and_flags_and_type_filters_events() {
         assert!(err.contains("task_done"), "{bad}: {err}");
     }
     assert_eq!(e.stub.requests().len(), before);
+}
+
+#[test]
+fn board_update_autopilot_and_status_warn_on_missing_project_and_stay_quiet_when_present() {
+    let e = env();
+    let config_path = e.home.join("config.toml");
+    let config_display = config_path.display().to_string();
+
+    let mut guwen = board_fixture("guwen", &[]);
+    guwen.repos = vec!["github.com/syz51/guwen".into()];
+    guwen.autopilot = true;
+    guwen.home_devices = vec!["mac".parse().unwrap()];
+
+    e.stub.on("PATCH /v1/boards/guwen", &guwen);
+    e.stub.on("GET /v1/boards/guwen", &guwen);
+    e.stub.on("GET /v1/boards", [&guwen]);
+    e.stub.on("GET /v1/agents", json!([]));
+
+    // 1. Turning autopilot on without [projects] or [board_projects] prints a warning naming
+    //    the repository and the config.toml file path.
+    let out = e.run(&["board", "update", "guwen", "--autopilot", "true"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains("warning: no T3 project for github.com/syz51/guwen")
+            && text.contains("[projects]")
+            && text.contains("[board_projects]")
+            && text.contains(&config_display),
+        "{text}"
+    );
+
+    // Turning autopilot off does not print the missing-project warning.
+    let mut guwen_off = guwen.clone();
+    guwen_off.autopilot = false;
+    e.stub.on("PATCH /v1/boards/guwen", &guwen_off);
+    let out = e.run(&["board", "update", "guwen", "--autopilot", "false"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!stdout(&out).contains("no T3 project"), "{}", stdout(&out));
+    e.stub.on("PATCH /v1/boards/guwen", &guwen);
+
+    // 2. When the dispatcher persisted an active warning in state/dispatcher-warnings.json,
+    //    `board status --board guwen` (text + JSON) and `board status` show it.
+    let state_dir = e.home.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::write(
+        state_dir.join("dispatcher-warnings.json"),
+        serde_json::to_string(&json!({
+            "boards": {
+                "guwen": {
+                    "at": "2026-12-22T10:00:00Z",
+                    "device": "mac",
+                    "kind": "missing_project",
+                    "message": format!("no T3 project for github.com/syz51/guwen on this device: add it under [projects] (or the board under [board_projects]) in {config_display}; board watch reads it within a minute"),
+                    "trail_file": "state/device-holds.jsonl"
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let status_out = e.run(&["status", "--board", "guwen"]);
+    assert!(status_out.status.success(), "{}", stderr(&status_out));
+    let status_text = stdout(&status_out);
+    assert!(
+        status_text.contains("dispatcher warning:")
+            && status_text.contains("github.com/syz51/guwen")
+            && status_text.contains(&config_display)
+            && status_text.contains("since 2026-12-22T10:00:00+00:00")
+            && status_text.contains("trail: state/device-holds.jsonl"),
+        "{status_text}"
+    );
+    let status_json: Value =
+        serde_json::from_str(&stdout(&e.run(&["status", "--board", "guwen", "--json"]))).unwrap();
+    assert_eq!(status_json["dispatcher_warning"]["kind"], "missing_project");
+    assert_eq!(
+        status_json["dispatcher_warning"]["trail_file"],
+        "state/device-holds.jsonl"
+    );
+
+    // 3. With a valid [projects] path present on disk, neither command prints a warning.
+    let proj_dir = e.cwd.join("guwen-checkout");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let base_config = std::fs::read_to_string(&config_path).unwrap();
+    std::fs::write(
+        &config_path,
+        format!(
+            "{base_config}\n[projects]\n\"github.com/syz51/guwen\" = {:?}\n",
+            proj_dir
+        ),
+    )
+    .unwrap();
+
+    let out = e.run(&["board", "update", "guwen", "--autopilot", "true"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        !stdout(&out).contains("warning:") && !stdout(&out).contains("no T3 project"),
+        "{}",
+        stdout(&out)
+    );
+    let status_out = e.run(&["status", "--board", "guwen"]);
+    assert!(status_out.status.success(), "{}", stderr(&status_out));
+    assert!(
+        !stdout(&status_out).contains("dispatcher warning"),
+        "{}",
+        stdout(&status_out)
+    );
+    let status_json: Value =
+        serde_json::from_str(&stdout(&e.run(&["status", "--board", "guwen", "--json"]))).unwrap();
+    assert!(status_json.get("dispatcher_warning").is_none());
+
+    // 4. With [board_projects] present on disk instead of [projects], neither command warns.
+    std::fs::write(
+        &config_path,
+        format!("{base_config}\n[board_projects]\nguwen = {:?}\n", proj_dir),
+    )
+    .unwrap();
+    let out = e.run(&["board", "update", "guwen", "--autopilot", "true"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!stdout(&out).contains("warning:"), "{}", stdout(&out));
+    let status_out = e.run(&["status", "--board", "guwen"]);
+    assert!(status_out.status.success(), "{}", stderr(&status_out));
+    assert!(
+        !stdout(&status_out).contains("dispatcher warning"),
+        "{}",
+        stdout(&status_out)
+    );
+
+    // 5. When [projects] points at a folder that does not exist on disk, `--autopilot true` warns.
+    let missing_dir = e.cwd.join("deleted-guwen");
+    std::fs::write(
+        &config_path,
+        format!(
+            "{base_config}\n[projects]\n\"github.com/syz51/guwen\" = {:?}\n",
+            missing_dir
+        ),
+    )
+    .unwrap();
+    let out = e.run(&["board", "update", "guwen", "--autopilot", "true"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains("warning: the project folder")
+            && text.contains("deleted-guwen")
+            && text.contains(&config_display),
+        "{text}"
+    );
+
+    // 6. A repo-less board warns about [board_projects] when absent and stays quiet when present.
+    let mut feedback = board_fixture("board-feedback", &[]);
+    feedback.autopilot = true;
+    feedback.home_devices = vec!["mac".parse().unwrap()];
+    e.stub.on("PATCH /v1/boards/board-feedback", &feedback);
+    std::fs::write(&config_path, &base_config).unwrap();
+    let out = e.run(&["board", "update", "board-feedback", "--autopilot", "true"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains("warning: no T3 project for board board-feedback")
+            && text.contains("[board_projects]")
+            && text.contains(&config_display),
+        "{text}"
+    );
+    std::fs::write(
+        &config_path,
+        format!(
+            "{base_config}\n[board_projects]\nboard-feedback = {:?}\n",
+            proj_dir
+        ),
+    )
+    .unwrap();
+    let out = e.run(&["board", "update", "board-feedback", "--autopilot", "true"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!stdout(&out).contains("warning:"), "{}", stdout(&out));
 }

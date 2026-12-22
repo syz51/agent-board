@@ -1,15 +1,35 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use axum::http::{HeaderName, HeaderValue};
 use board_proto::Timestamp;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 
 use crate::clock::{Clock, now_ms};
 use crate::config::{ServerConfig, Settings};
 use crate::db::{Ctx, Db};
 use crate::device_rpc::DeviceRpcBroker;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, overloaded};
+
+/// `Retry-After` hint (in seconds) returned when write load shedding triggers HTTP 503.
+pub(crate) const OVERLOAD_RETRY_AFTER_SECS: u64 = 2;
+
+/// Marks a write request cancelled if the caller's future is dropped before `Db::write`
+/// starts its transaction.
+struct CancelBeforeStart {
+    cancelled: Arc<AtomicBool>,
+    started: Arc<AtomicBool>,
+}
+
+impl Drop for CancelBeforeStart {
+    fn drop(&mut self) {
+        if !self.started.load(Ordering::Acquire) {
+            self.cancelled.store(true, Ordering::Release);
+        }
+    }
+}
 
 /// Everything a request handler needs: the database, the clock and the settings.
 /// Cheap to clone.
@@ -33,6 +53,13 @@ struct Inner {
     build: [(HeaderName, HeaderValue); 4],
     rpc: DeviceRpcBroker,
     shutdown: watch::Sender<bool>,
+    /// Bounds total concurrent writes (1 active + `settings.max_write_waiters` queued).
+    /// Excess callers fail fast with `503 Service Unavailable` + `Retry-After` without
+    /// spawning blocking threads.
+    write_queue: Arc<Semaphore>,
+    /// Serializes blocking-pool writes so at most 1 blocking thread ever waits on SQLite's
+    /// writer mutex at a time; queued callers await asynchronously and cancel cleanly.
+    write_turn: Arc<Semaphore>,
     /// Fires when `read_then_write` finishes its read transaction before waiting for the
     /// writer, so tests wait on the render itself instead of polling a read counter.
     #[cfg(test)]
@@ -85,6 +112,10 @@ impl AppState {
                 ],
                 rpc: DeviceRpcBroker::new(),
                 shutdown,
+                write_queue: Arc::new(Semaphore::new(
+                    config.defaults.max_write_waiters.saturating_add(1),
+                )),
+                write_turn: Arc::new(Semaphore::new(1)),
                 #[cfg(test)]
                 after_read_then_write_read: std::sync::Mutex::new(None),
             }),
@@ -173,20 +204,80 @@ impl AppState {
         &self.inner.rpc
     }
 
-    /// Runs a write transaction on a blocking thread.
+    /// Runs a write transaction on a blocking thread, bounding queued waiters asynchronously
+    /// so slow disk I/O cannot pile up `spawn_blocking` threads toward `pids_limit`.
+    ///
+    /// - When `max_write_waiters` are already queued behind the active writer, fails fast
+    ///   with `503 Service Unavailable` (`Retry-After`) without spawning a blocking thread.
+    /// - Queued callers await `write_turn` asynchronously (0 extra blocking threads); if the
+    ///   caller's future is dropped before acquiring the writer mutex, the queue slot is
+    ///   freed immediately and `f` never executes.
+    /// - If `write_queue_timeout_secs > 0` elapses before acquiring `write_turn`, fails fast
+    ///   with `503 Service Unavailable` (`Retry-After`) and `f` never executes.
     pub(crate) async fn write<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Ctx<'_>) -> Result<T> + Send + 'static,
     ) -> Result<T> {
+        let queue_permit = self
+            .inner
+            .write_queue
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| {
+                overloaded(
+                    format!(
+                        "write queue is full (limit {} queued waiters)",
+                        self.inner.settings.max_write_waiters
+                    ),
+                    OVERLOAD_RETRY_AFTER_SECS,
+                )
+            })?;
+
+        let turn_permit = {
+            let acquire = self.inner.write_turn.clone().acquire_owned();
+            let timeout_secs = self.inner.settings.write_queue_timeout_secs;
+            if timeout_secs > 0 {
+                match tokio::time::timeout(Duration::from_secs(timeout_secs), acquire).await {
+                    Ok(Ok(permit)) => permit,
+                    Ok(Err(_)) => return Err(Error::Internal("write queue closed".into())),
+                    Err(_) => {
+                        return Err(overloaded(
+                            format!(
+                                "timed out after {timeout_secs}s waiting for the database writer"
+                            ),
+                            OVERLOAD_RETRY_AFTER_SECS,
+                        ));
+                    }
+                }
+            } else {
+                acquire
+                    .await
+                    .map_err(|_| Error::Internal("write queue closed".into()))?
+            }
+        };
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(AtomicBool::new(false));
+        let guard = CancelBeforeStart {
+            cancelled: Arc::clone(&cancelled),
+            started: Arc::clone(&started),
+        };
         let state = self.clone();
-        tokio::task::spawn_blocking(move || {
-            state
-                .inner
-                .db
-                .write(|| state.now(), &state.inner.settings, f)
+        let out = tokio::task::spawn_blocking(move || {
+            let _queue_permit = queue_permit;
+            let _turn_permit = turn_permit;
+            state.inner.db.write_if_not_cancelled(
+                &cancelled,
+                &started,
+                || state.now(),
+                &state.inner.settings,
+                f,
+            )
         })
         .await
-        .map_err(|e| Error::Internal(format!("write task failed: {e}")))?
+        .map_err(|e| Error::Internal(format!("write task failed: {e}")))?;
+        drop(guard);
+        out
     }
 
     /// Runs a read transaction on a blocking thread.
@@ -203,6 +294,16 @@ impl AppState {
         .map_err(|e| Error::Internal(format!("read task failed: {e}")))?
     }
 
+    #[cfg(test)]
+    pub(crate) fn write_queue_available_permits(&self) -> usize {
+        self.inner.write_queue.available_permits()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn write_turn_available_permits(&self) -> usize {
+        self.inner.write_turn.available_permits()
+    }
+
     /// Returns a oneshot that fires as soon as the next [`AppState::read_then_write`]
     /// finishes its read transaction and before its write transaction acquires the writer.
     #[cfg(test)]
@@ -216,32 +317,27 @@ impl AppState {
         rx
     }
 
-    /// Runs `read` in a read transaction, then `write` with its result in a write
-    /// transaction, both on one blocking thread. The writer is held only for `write`, so
-    /// the work in `read` neither waits for other writes nor makes them wait. Other writes
-    /// may commit between the two: `write` checks whatever it relies on from `read`.
+    /// Runs `read` in a read transaction, then `write` with its result through the bounded
+    /// async write queue. The writer is held only for `write`, so the work in `read` neither
+    /// waits for other writes nor makes them wait, and queued write phases cannot pile up
+    /// blocking threads. Other writes may commit between the two: `write` checks whatever it
+    /// relies on from `read`.
     pub(crate) async fn read_then_write<M: Send + 'static, T: Send + 'static>(
         &self,
         read: impl FnOnce(&Ctx<'_>) -> Result<M> + Send + 'static,
         write: impl FnOnce(&mut Ctx<'_>, M) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let state = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let (db, settings) = (&state.inner.db, &state.inner.settings);
-            let found = db.read(state.now(), settings, read)?;
-            #[cfg(test)]
-            if let Some(tx) = state
-                .inner
-                .after_read_then_write_read
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take()
-            {
-                let _ = tx.send(());
-            }
-            db.write(|| state.now(), settings, |cx| write(cx, found))
-        })
-        .await
-        .map_err(|e| Error::Internal(format!("read and write task failed: {e}")))?
+        let found = self.read(read).await?;
+        #[cfg(test)]
+        if let Some(tx) = self
+            .inner
+            .after_read_then_write_read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            let _ = tx.send(());
+        }
+        self.write(move |cx| write(cx, found)).await
     }
 }

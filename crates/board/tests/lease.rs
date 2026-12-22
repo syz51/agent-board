@@ -1,5 +1,7 @@
 //! `board lease` warnings name each overlapping lease's task, its status and its holder.
 
+#![allow(clippy::disallowed_methods)]
+
 mod common;
 
 use board_proto::{AgentState, Lease, LeaseResult, TaskDetail, TaskStatus};
@@ -46,6 +48,7 @@ fn overlaps_name_the_task_its_status_and_the_holders_handle() {
             blocks: vec![],
             children: vec![],
             child_tasks: vec![],
+            asks: vec![],
             history: vec![],
             handles: Default::default(),
         },
@@ -129,6 +132,7 @@ fn renewing_an_earlier_lease_says_earlier_lease_holds_over_a_later_peer() {
             blocks: vec![],
             children: vec![],
             child_tasks: vec![],
+            asks: vec![],
             history: vec![],
             handles: Default::default(),
         },
@@ -357,6 +361,7 @@ fn lease_without_origin_uses_task_repo_or_single_board_repo() {
             blocks: vec![],
             children: vec![],
             child_tasks: vec![],
+            asks: vec![],
             history: vec![],
             handles: Default::default(),
         },
@@ -376,6 +381,7 @@ fn lease_without_origin_uses_task_repo_or_single_board_repo() {
             blocks: vec![],
             children: vec![],
             child_tasks: vec![],
+            asks: vec![],
             history: vec![],
             handles: Default::default(),
         },
@@ -389,6 +395,7 @@ fn lease_without_origin_uses_task_repo_or_single_board_repo() {
             blocks: vec![],
             children: vec![],
             child_tasks: vec![],
+            asks: vec![],
             history: vec![],
             handles: Default::default(),
         },
@@ -403,6 +410,7 @@ fn lease_without_origin_uses_task_repo_or_single_board_repo() {
             blocks: vec![],
             children: vec![],
             child_tasks: vec![],
+            asks: vec![],
             history: vec![],
             handles: Default::default(),
         },

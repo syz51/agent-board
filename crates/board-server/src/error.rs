@@ -8,6 +8,11 @@ use board_proto::{ApiError, ErrorCode};
 pub enum Error {
     #[error("{}", .0.message)]
     Api(Box<ApiError>),
+    #[error("{}", .api.message)]
+    Overloaded {
+        api: Box<ApiError>,
+        retry_after_secs: u64,
+    },
     #[error("database: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("i/o: {0}")]
@@ -26,10 +31,15 @@ impl Error {
         message: impl Into<String>,
         next: impl Into<String>,
     ) -> Self {
+        let next = next.into();
+        debug_assert!(
+            !next.trim().is_empty(),
+            "ApiError.next must tell the caller what to do next"
+        );
         Self::Api(Box::new(ApiError {
             code,
             message: message.into(),
-            next: Some(next.into()),
+            next: Some(next),
         }))
     }
 
@@ -37,6 +47,7 @@ impl Error {
     pub fn code(&self) -> Option<ErrorCode> {
         match self {
             Self::Api(e) => Some(e.code),
+            Self::Overloaded { api, .. } => Some(api.code),
             _ => None,
         }
     }
@@ -70,6 +81,19 @@ pub(crate) fn bad_transition(message: impl Into<String>, next: impl Into<String>
     Error::api(ErrorCode::InvalidTransition, message, next)
 }
 
+pub(crate) fn overloaded(message: impl Into<String>, retry_after_secs: u64) -> Error {
+    Error::Overloaded {
+        api: Box::new(ApiError {
+            code: ErrorCode::Internal,
+            message: message.into(),
+            next: Some(format!(
+                "server write queue is busy; retry after {retry_after_secs}s"
+            )),
+        }),
+        retry_after_secs,
+    }
+}
+
 pub(crate) fn status_of(code: ErrorCode) -> StatusCode {
     match code {
         ErrorCode::Invalid | ErrorCode::EvidenceRequired | ErrorCode::InvalidTransition => {
@@ -85,8 +109,24 @@ pub(crate) fn status_of(code: ErrorCode) -> StatusCode {
 
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
+        if let Self::Overloaded {
+            api,
+            retry_after_secs,
+        } = self
+        {
+            tracing::warn!(retry_after_secs, message = %api.message, "shedding write load");
+            let mut response = (StatusCode::SERVICE_UNAVAILABLE, axum::Json(*api)).into_response();
+            response.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from(retry_after_secs),
+            );
+            // Deliberately omit `ApiError` from extensions so `record_errors` does not
+            // attempt another DB write while the write queue is already saturated.
+            return response;
+        }
         let body = match self {
             Self::Api(e) => *e,
+            Self::Overloaded { .. } => unreachable!(),
             other => {
                 tracing::error!(error = %other, "request failed");
                 ApiError {

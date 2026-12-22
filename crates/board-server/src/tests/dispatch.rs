@@ -10928,3 +10928,875 @@ async fn serialized_pre_merge_head_blocks_sibling_stampede_polls_fast_and_releas
         );
     }
 }
+
+#[tokio::test]
+async fn load_spread_yields_to_less_loaded_peer_records_trail_hold_and_never_strands() {
+    let t = T::new();
+    let tok_a = create_device(&t, "runner-a").await;
+    let tok_b = create_device(&t, "runner-b").await;
+    t.register(WORKER, Some(REPO), None).await;
+    autopilot_board(&t, "fleet", &[REPO], 4).await;
+
+    // Configure heterogeneous runners matching production baseline (24u pref=10 vs 8u pref=5).
+    for (dev, pref) in [("runner-a", 10), ("runner-b", 5)] {
+        let (s, v) = t
+            .as_user(
+                "PATCH",
+                &format!("/v1/admin/devices/{dev}"),
+                Some(json!({ "preference": pref })),
+            )
+            .await;
+        assert_eq!(s.as_u16(), 200, "{v}");
+    }
+    let hb = |units: u32, free: u32| {
+        json!({
+            "os": "macos",
+            "arch": "arm64",
+            "capacity": { "weight_units": units, "mem_gib": 32, "cpu_cores": 10 },
+            "free_units": free,
+            "capabilities": [],
+            "runners": ["acp", "deterministic", "t3"],
+            "repos": [REPO],
+            "protocol_features": ["v1-json", "runs-v1", "dispatch-claim-v1"]
+        })
+    };
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_a,
+            "PUT",
+            "/v1/devices/runner-a/heartbeat",
+            None,
+            Some(hb(24, 24)),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_b,
+            "PUT",
+            "/v1/devices/runner-b/heartbeat",
+            None,
+            Some(hb(8, 8)),
+        )
+        .await
+        .0,
+        200
+    );
+
+    let mut tasks = Vec::new();
+    for i in 1..=6 {
+        tasks.push(t.task(WORKER, "fleet", &format!("Fleet task {i}")).await);
+    }
+
+    // 1. Both runners at 100% free: runner-a claims task 1 (drops to 22/24 = 91.7%).
+    let (s, c1) = claim_as(&t, &tok_a, default_claim_body("runner-a", 24, &[REPO])).await;
+    assert_eq!(s, 200, "{c1}");
+    assert_eq!(c1["claimed"].as_array().unwrap().len(), 1);
+    let r1 = c1["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+
+    // 2. Immediately in the same tick, runner-a calls again (22/24 = 91.7% < runner-b 8/8 = 100%):
+    //    runner-a yields with `load_spread` instead of vacuuming the queue!
+    let (s, c2) = claim_as(&t, &tok_a, default_claim_body("runner-a", 22, &[REPO])).await;
+    assert_eq!(s, 200, "{c2}");
+    assert!(
+        c2["claimed"].as_array().unwrap().is_empty(),
+        "runner-a must yield when idle runner-b has higher free ratio: {c2}"
+    );
+    let holds = c2["holds_summary"].as_array().unwrap();
+    let ls_hold = holds
+        .iter()
+        .find(|h| h["reason"] == "load_spread")
+        .unwrap_or_else(|| panic!("expected load_spread hold summary: {c2}"));
+    let detail = ls_hold["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("runner-a") && detail.contains("runner-b"),
+        "Trail Rule hold detail must name both devices and ratios: {detail}"
+    );
+    let hold_count_1 = t.count(
+        "SELECT COUNT(*) FROM scheduler_holds WHERE reason = 'load_spread' AND conflict_key IS NULL",
+    );
+    assert!(
+        hold_count_1 >= 1,
+        "Trail Rule must persist load_spread hold in scheduler_holds"
+    );
+
+    // 3. Repeat poll 10s later still yields and deduplicates `scheduler_holds` (once per cause).
+    t.advance(TimeDelta::seconds(10));
+    let (s, c2b) = claim_as(&t, &tok_a, default_claim_body("runner-a", 22, &[REPO])).await;
+    assert_eq!(s, 200, "{c2b}");
+    assert!(c2b["claimed"].as_array().unwrap().is_empty());
+    let hold_count_2 = t.count("SELECT COUNT(*) FROM scheduler_holds WHERE reason = 'load_spread'");
+    assert_eq!(
+        hold_count_2, hold_count_1,
+        "load_spread holds must deduplicate within the grace window"
+    );
+
+    // 4. runner-b (8/8 = 100% > runner-a 22/24 = 91.7%) claims task 2 and drops to 6/8 = 75%.
+    let (s, cb1) = claim_as(&t, &tok_b, default_claim_body("runner-b", 8, &[REPO])).await;
+    assert_eq!(s, 200, "{cb1}");
+    assert_eq!(cb1["claimed"].as_array().unwrap().len(), 1);
+    let rb1 = cb1["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+
+    // 5. runner-b's second claim (6/8 = 75% < runner-a 22/24 = 91.7%) yields back to runner-a!
+    let (s, cb2) = claim_as(&t, &tok_b, default_claim_body("runner-b", 6, &[REPO])).await;
+    assert_eq!(s, 200, "{cb2}");
+    assert!(
+        cb2["claimed"].as_array().unwrap().is_empty(),
+        "runner-b at 75% must yield to runner-a at 91.7%: {cb2}"
+    );
+    assert!(
+        cb2["holds_summary"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["reason"] == "load_spread"),
+        "{cb2}"
+    );
+
+    // 6. Multi-claim burst (`max_claims = 4`, workers only) from runner-a at 22/24 (91.7%) vs
+    //    runner-b at 6/8 (75%): runner-a claims 2 more workers (dropping to 18/24 = 75%), then
+    //    parallel_tasks=4 caps workers (3 on runner-a, 1 on runner-b — exact 24:8 ratio!).
+    let mut burst_req = default_claim_body("runner-a", 22, &[REPO]);
+    burst_req["supported_kinds"] = json!(["worker"]);
+    burst_req["max_claims"] = json!(4);
+    let (s, c_burst) = claim_as(&t, &tok_a, burst_req).await;
+    assert_eq!(s, 200, "{c_burst}");
+    assert_eq!(
+        c_burst["claimed"].as_array().unwrap().len(),
+        2,
+        "runner-a should fill up to parallel_tasks=4 proportionally (3 on 24u, 1 on 8u): {c_burst}"
+    );
+
+    // Complete runner-b's run (`leased -> running -> succeeded`) so parallel_tasks has 1 slot free,
+    // and make runner-b appear idle (fresh heartbeat 8/8) while runner-a is at 18/24 = 75%, then
+    // verify the 75s anti-stranding grace window lets runner-a claim even if runner-b stops polling.
+    for st in ["running", "succeeded"] {
+        assert_eq!(
+            send_as(
+                &t,
+                &tok_b,
+                "PATCH",
+                &format!("/v1/runs/{rb1}"),
+                None,
+                Some(json!({ "state": st })),
+            )
+            .await
+            .0,
+            200
+        );
+    }
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_a,
+            "PATCH",
+            &format!("/v1/runs/{r1}"),
+            None,
+            Some(json!({ "state": "running" })),
+        )
+        .await
+        .0,
+        200
+    );
+    t.advance(TimeDelta::seconds(5));
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_b,
+            "PUT",
+            "/v1/devices/runner-b/heartbeat",
+            None,
+            Some(hb(8, 8)),
+        )
+        .await
+        .0,
+        200
+    );
+    // First poll: runner-a (18/24 = 75%) yields remaining ready tasks to idle runner-b (8/8 = 100%).
+    let (s, cy) = claim_as(&t, &tok_a, default_claim_body("runner-a", 18, &[REPO])).await;
+    assert_eq!(s, 200, "{cy}");
+    assert!(cy["claimed"].as_array().unwrap().is_empty(), "{cy}");
+
+    // Advance 76s while keeping runner-b heartbeating (simulating a locally-holding peer).
+    // Anti-stranding grace expires -> runner-a claims so work is never stranded!
+    t.advance(TimeDelta::seconds(76));
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_b,
+            "PUT",
+            "/v1/devices/runner-b/heartbeat",
+            None,
+            Some(hb(8, 8)),
+        )
+        .await
+        .0,
+        200
+    );
+    let (s, c_rescue) = claim_as(&t, &tok_a, default_claim_body("runner-a", 18, &[REPO])).await;
+    assert_eq!(s, 200, "{c_rescue}");
+    assert_eq!(
+        c_rescue["claimed"].as_array().unwrap().len(),
+        1,
+        "runner-a must claim once 75s anti-stranding grace elapses: {c_rescue}"
+    );
+}
+
+#[tokio::test]
+async fn load_spread_respects_soft_taints_affinity_repo_spawn_backoff_drain_stale_and_no_livelock()
+{
+    let t = T::new();
+    let tok_a = create_device(&t, "runner-a").await;
+    let tok_b = create_device(&t, "runner-b").await;
+    let repo_only_a = "github.com/example/only-on-a";
+    t.register(WORKER, Some(REPO), None).await;
+    autopilot_board(&t, "shared", &[REPO], 4).await;
+    autopilot_board(&t, "exclusive", &[repo_only_a], 2).await;
+
+    // Give runner-b `weight=heavy:PreferNoSchedule` (matching production Air config).
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            "/v1/admin/devices/runner-b",
+            Some(json!({
+                "taints": [{ "key": "weight", "value": "heavy", "effect": "prefer_no_schedule" }]
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+
+    let hb = |units: u32, free: u32, repos: &[&str]| {
+        json!({
+            "os": "macos",
+            "arch": "arm64",
+            "capacity": { "weight_units": units, "mem_gib": 32, "cpu_cores": 10 },
+            "free_units": free,
+            "capabilities": [],
+            "runners": ["acp", "deterministic", "t3"],
+            "repos": repos,
+            "protocol_features": ["v1-json", "runs-v1", "dispatch-claim-v1"]
+        })
+    };
+    // Give runner-a 1 active managed run (2u on an unrelated board) so it has active load
+    // (10/12 = 83.3%) while runner-b is idle (0 active, 8/8 = 100%, or 6/8 = 75% with reserve).
+    autopilot_board(&t, "bg-load", &[repo_only_a], 2).await;
+    let bg_task = t.task(WORKER, "bg-load", "Background run on A").await;
+    let (s, bg_run) = send_as(
+        &t,
+        &tok_a,
+        "POST",
+        "/v1/runs",
+        None,
+        Some(json!({
+            "task_id": bg_task,
+            "board": "bg-load",
+            "kind": "worker",
+            "device": "runner-a",
+            "runner": "acp",
+            "cost_units": 2,
+            "state": "running"
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{bg_run}");
+    let bg_run_id = bg_run["id"].as_str().unwrap().to_owned();
+
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_a,
+            "PUT",
+            "/v1/devices/runner-a/heartbeat",
+            None,
+            Some(hb(12, 10, &[REPO, repo_only_a])),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_b,
+            "PUT",
+            "/v1/devices/runner-b/heartbeat",
+            None,
+            Some(hb(8, 6, &[REPO])),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // Baseline check: a normal standard task on shared REPO DOES yield to idle runner-b even
+    // though runner-b's reserve-adjusted free ratio (6/8 = 75%) is below runner-a (10/12 = 83%)!
+    let spread_probe = t
+        .task(WORKER, "shared", "Shared probe yields to idle B")
+        .await;
+    let (s, c_probe) = claim_as(
+        &t,
+        &tok_a,
+        default_claim_body("runner-a", 10, &[REPO, repo_only_a]),
+    )
+    .await;
+    assert_eq!(s, 200, "{c_probe}");
+    assert!(
+        c_probe["claimed"].as_array().unwrap().is_empty()
+            && c_probe["holds_summary"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|h| h["reason"] == "load_spread"),
+        "busy runner-a must yield shared task to idle runner-b even with fixed reserve_runs: {c_probe}"
+    );
+    assert_eq!(t.claim(WORKER, &spread_probe).await.0, 200);
+    assert_eq!(
+        t.done(WORKER, &spread_probe, check(0)).await.0.as_u16(),
+        200
+    );
+
+    // 1. Heavy task (4u): runner-b has `weight=heavy:PreferNoSchedule`, so runner-a does NOT yield.
+    let heavy_task = t
+        .task_with(
+            WORKER,
+            json!({ "board": "shared", "title": "Heavy build", "weight": "heavy" }),
+        )
+        .await;
+    let (s, c_heavy) = claim_as(
+        &t,
+        &tok_a,
+        default_claim_body("runner-a", 10, &[REPO, repo_only_a]),
+    )
+    .await;
+    assert_eq!(s, 200, "{c_heavy}");
+    assert_eq!(
+        c_heavy["claimed"][0]["task_id"], heavy_task,
+        "runner-a must not yield heavy task to soft-tainted runner-b: {c_heavy}"
+    );
+    let r_heavy = c_heavy["claimed"][0]["run"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for st in ["running", "succeeded"] {
+        assert_eq!(
+            send_as(
+                &t,
+                &tok_a,
+                "PATCH",
+                &format!("/v1/runs/{r_heavy}"),
+                None,
+                Some(json!({ "state": st })),
+            )
+            .await
+            .0,
+            200
+        );
+    }
+    assert_eq!(t.claim(WORKER, &heavy_task).await.0, 200);
+    assert_eq!(t.done(WORKER, &heavy_task, check(0)).await.0.as_u16(), 200);
+
+    // 2. Explicit `affinity.prefer_device = "runner-a"`: runner-a does NOT yield.
+    let aff_task = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "shared",
+                "title": "Pinned to A",
+                "affinity": { "prefer_device": "runner-a" }
+            }),
+        )
+        .await;
+    let (s, c_aff) = claim_as(
+        &t,
+        &tok_a,
+        default_claim_body("runner-a", 10, &[REPO, repo_only_a]),
+    )
+    .await;
+    assert_eq!(s, 200, "{c_aff}");
+    assert_eq!(
+        c_aff["claimed"][0]["task_id"], aff_task,
+        "runner-a must not yield task with prefer_device=runner-a: {c_aff}"
+    );
+    let r_aff = c_aff["claimed"][0]["run"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for st in ["running", "succeeded"] {
+        assert_eq!(
+            send_as(
+                &t,
+                &tok_a,
+                "PATCH",
+                &format!("/v1/runs/{r_aff}"),
+                None,
+                Some(json!({ "state": st })),
+            )
+            .await
+            .0,
+            200
+        );
+    }
+    assert_eq!(t.claim(WORKER, &aff_task).await.0, 200);
+    assert_eq!(t.done(WORKER, &aff_task, check(0)).await.0.as_u16(), 200);
+
+    // 3. Repo exclusive to runner-a: runner-b lacks `repo_only_a`, so runner-a does NOT yield.
+    let excl_task = t.task(WORKER, "exclusive", "Only on A").await;
+    let (s, c_excl) = claim_as(
+        &t,
+        &tok_a,
+        default_claim_body("runner-a", 10, &[REPO, repo_only_a]),
+    )
+    .await;
+    assert_eq!(s, 200, "{c_excl}");
+    assert_eq!(
+        c_excl["claimed"][0]["task_id"], excl_task,
+        "runner-a must not yield repo-exclusive task to peer lacking repo: {c_excl}"
+    );
+    let r_excl = c_excl["claimed"][0]["run"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for st in ["running", "succeeded"] {
+        assert_eq!(
+            send_as(
+                &t,
+                &tok_a,
+                "PATCH",
+                &format!("/v1/runs/{r_excl}"),
+                None,
+                Some(json!({ "state": st })),
+            )
+            .await
+            .0,
+            200
+        );
+    }
+    assert_eq!(t.claim(WORKER, &excl_task).await.0, 200);
+    assert_eq!(t.done(WORKER, &excl_task, check(0)).await.0.as_u16(), 200);
+
+    // 4. Standard task on shared REPO when runner-b has a fast spawn failure on it:
+    //    runner-a must NOT yield to backed-off runner-b!
+    let bo_task = t.task(WORKER, "shared", "Backoff on B").await;
+    let (s, failed_run) = send_as(
+        &t,
+        &tok_b,
+        "POST",
+        "/v1/runs",
+        None,
+        Some(json!({
+            "task_id": bo_task,
+            "board": "shared",
+            "kind": "worker",
+            "device": "runner-b",
+            "runner": "acp",
+            "state": "leased"
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{failed_run}");
+    let fr_id = failed_run["id"].as_str().unwrap();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_b,
+            "PATCH",
+            &format!("/v1/runs/{fr_id}"),
+            None,
+            Some(json!({ "state": "failed" })),
+        )
+        .await
+        .0,
+        200
+    );
+    let (s, c_bo) = claim_as(&t, &tok_a, default_claim_body("runner-a", 10, &[REPO])).await;
+    assert_eq!(s, 200, "{c_bo}");
+    assert_eq!(
+        c_bo["claimed"][0]["task_id"], bo_task,
+        "runner-a must not yield to peer in spawn_backoff: {c_bo}"
+    );
+    let r_bo = c_bo["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    for st in ["running", "succeeded"] {
+        assert_eq!(
+            send_as(
+                &t,
+                &tok_a,
+                "PATCH",
+                &format!("/v1/runs/{r_bo}"),
+                None,
+                Some(json!({ "state": st })),
+            )
+            .await
+            .0,
+            200
+        );
+    }
+    assert_eq!(t.claim(WORKER, &bo_task).await.0, 200);
+    assert_eq!(t.done(WORKER, &bo_task, check(0)).await.0.as_u16(), 200);
+
+    // 5. Draining peer: runner-b draining -> runner-a claims immediately.
+    let drain_task = t.task(WORKER, "shared", "When B drains").await;
+    let (s, _) = t
+        .as_user(
+            "PATCH",
+            "/v1/admin/devices/runner-b",
+            Some(json!({ "drain": true })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+    let (s, c_dr) = claim_as(&t, &tok_a, default_claim_body("runner-a", 10, &[REPO])).await;
+    assert_eq!(s, 200, "{c_dr}");
+    assert_eq!(c_dr["claimed"][0]["task_id"], drain_task);
+    let r_dr = c_dr["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    for st in ["running", "succeeded"] {
+        assert_eq!(
+            send_as(
+                &t,
+                &tok_a,
+                "PATCH",
+                &format!("/v1/runs/{r_dr}"),
+                None,
+                Some(json!({ "state": st })),
+            )
+            .await
+            .0,
+            200
+        );
+    }
+    assert_eq!(t.claim(WORKER, &drain_task).await.0, 200);
+    assert_eq!(t.done(WORKER, &drain_task, check(0)).await.0.as_u16(), 200);
+    let (s, _) = t
+        .as_user(
+            "PATCH",
+            "/v1/admin/devices/runner-b",
+            Some(json!({ "drain": false })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+
+    // 6. Stale peer heartbeat (> device_stale_secs = 90s): runner-a claims immediately.
+    let stale_task = t.task(WORKER, "shared", "When B is stale").await;
+    t.advance(TimeDelta::seconds(95));
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_a,
+            "PUT",
+            "/v1/devices/runner-a/heartbeat",
+            None,
+            Some(hb(12, 10, &[REPO])),
+        )
+        .await
+        .0,
+        200
+    );
+    let (s, c_st) = claim_as(&t, &tok_a, default_claim_body("runner-a", 10, &[REPO])).await;
+    assert_eq!(s, 200, "{c_st}");
+    assert_eq!(c_st["claimed"][0]["task_id"], stale_task);
+    let r_st = c_st["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    for st in ["running", "succeeded"] {
+        assert_eq!(
+            send_as(
+                &t,
+                &tok_a,
+                "PATCH",
+                &format!("/v1/runs/{r_st}"),
+                None,
+                Some(json!({ "state": st })),
+            )
+            .await
+            .0,
+            200
+        );
+    }
+    assert_eq!(t.claim(WORKER, &stale_task).await.0, 200);
+    assert_eq!(t.done(WORKER, &stale_task, check(0)).await.0.as_u16(), 200);
+
+    // 7. No livelock when both busy devices independently drop free_units before heartbeating:
+    //    finish bg_run_id, give both devices 1 active run (2u) with stale 8/10 heartbeats, then
+    //    both call with free_units=6 (interactive load). runner-a yields once (updating its stored
+    //    free_units to 6); runner-b immediately sees runner-a at 6/10 == 6/10 and claims!
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_a,
+            "PATCH",
+            &format!("/v1/runs/{bg_run_id}"),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await
+        .0,
+        200
+    );
+    for (dev, tok, label) in [("runner-a", &tok_a, "bg-a"), ("runner-b", &tok_b, "bg-b")] {
+        let tid = t.task(WORKER, "bg-load", label).await;
+        let (s, _) = send_as(
+            &t,
+            tok,
+            "POST",
+            "/v1/runs",
+            None,
+            Some(json!({
+                "task_id": tid,
+                "board": "bg-load",
+                "kind": "worker",
+                "device": dev,
+                "runner": "acp",
+                "cost_units": 2,
+                "state": "running"
+            })),
+        )
+        .await;
+        assert_eq!(s, 200);
+        assert_eq!(
+            send_as(
+                &t,
+                tok,
+                "PUT",
+                &format!("/v1/devices/{dev}/heartbeat"),
+                None,
+                Some(hb(10, 8, &[REPO])),
+            )
+            .await
+            .0,
+            200
+        );
+    }
+    let live_task = t.task(WORKER, "shared", "No livelock").await;
+    let (s, ca_live) = claim_as(&t, &tok_a, default_claim_body("runner-a", 6, &[REPO])).await;
+    assert_eq!(s, 200, "{ca_live}");
+    assert!(ca_live["claimed"].as_array().unwrap().is_empty());
+    let (s, cb_live) = claim_as(&t, &tok_b, default_claim_body("runner-b", 6, &[REPO])).await;
+    assert_eq!(s, 200, "{cb_live}");
+    assert_eq!(
+        cb_live["claimed"][0]["task_id"], live_task,
+        "runner-b must claim immediately once runner-a's free_units refreshed to 6/10: {cb_live}"
+    );
+}
+
+#[tokio::test]
+async fn load_spread_does_not_double_subtract_post_heartbeat_claims() {
+    let t = T::new();
+    let tok_a = create_device(&t, "runner-a").await;
+    let tok_b = create_device(&t, "runner-b").await;
+    let repo_a = "github.com/example/fleet-a";
+    let repo_b = "github.com/example/fleet-b";
+    let repo_c = "github.com/example/fleet-c";
+    let all_repos = [repo_a, repo_b, repo_c];
+    t.register(WORKER, Some(repo_a), None).await;
+    // 3 boards x 3 distinct repos x parallel_tasks=4 = 12 worker slots (> burst size) so
+    // neither parallel_tasks nor repo write-lock caps mask load-spread math.
+    for (board, repo) in [
+        ("fleet-a", repo_a),
+        ("fleet-b", repo_b),
+        ("fleet-c", repo_c),
+    ] {
+        autopilot_board(&t, board, &[repo], 4).await;
+    }
+
+    let hb = |units: u32, free: u32| {
+        json!({
+            "os": "macos",
+            "arch": "arm64",
+            "capacity": { "weight_units": units, "mem_gib": 32, "cpu_cores": 10 },
+            "free_units": free,
+            "capabilities": [],
+            "runners": ["acp", "deterministic", "t3"],
+            "repos": all_repos,
+            "protocol_features": ["v1-json", "runs-v1", "dispatch-claim-v1"]
+        })
+    };
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_a,
+            "PUT",
+            "/v1/devices/runner-a/heartbeat",
+            None,
+            Some(hb(24, 24)),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_b,
+            "PUT",
+            "/v1/devices/runner-b/heartbeat",
+            None,
+            Some(hb(8, 8)),
+        )
+        .await
+        .0,
+        200
+    );
+
+    let boards = ["fleet-a", "fleet-b", "fleet-c"];
+    for i in 0..12 {
+        t.task(WORKER, boards[i % 3], &format!("Post-hb task {}", i + 1))
+            .await;
+    }
+
+    // Advance strictly past heartbeat_at so every claimed run has created_at > heartbeat_at.
+    t.advance(TimeDelta::seconds(10));
+
+    // runner-a claims 1 worker (2u -> 22/24 = 91.7%); runner-b claims 1 worker (2u -> 6/8 = 75.0%).
+    let (s, ca1) = claim_as(&t, &tok_a, default_claim_body("runner-a", 24, &all_repos)).await;
+    assert_eq!(s, 200, "{ca1}");
+    assert_eq!(ca1["claimed"].as_array().unwrap().len(), 1);
+    let (s, cb1) = claim_as(&t, &tok_b, default_claim_body("runner-b", 8, &all_repos)).await;
+    assert_eq!(s, 200, "{cb1}");
+    assert_eq!(cb1["claimed"].as_array().unwrap().len(), 1);
+    let rb1 = cb1["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+
+    // 1. Burst from runner-a at 22/24 (91.7%) vs runner-b at 6/8 (75.0%).
+    //    runner-a should claim 3 workers (22->20->18->16, dropping to 16/24 = 66.7% < 75.0%)
+    //    and then yield to runner-b (NOT double-subtract runner-b down to 4/8 = 50% and grab 6).
+    let mut burst_a1 = default_claim_body("runner-a", 22, &all_repos);
+    burst_a1["supported_kinds"] = json!(["worker"]);
+    burst_a1["max_claims"] = json!(8);
+    let (s, c_burst1) = claim_as(&t, &tok_a, burst_a1).await;
+    assert_eq!(s, 200, "{c_burst1}");
+    assert_eq!(
+        c_burst1["claimed"].as_array().unwrap().len(),
+        3,
+        "runner-a must yield once free ratio drops below runner-b's true 6/8 (75%): {c_burst1}"
+    );
+    let ls1 = c_burst1["holds_summary"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["reason"] == "load_spread")
+        .unwrap_or_else(|| panic!("expected load_spread hold summary: {c_burst1}"));
+    assert!(
+        ls1["detail"].as_str().unwrap().contains("6/8u free, 75%"),
+        "peer free ratio must reflect 6/8 (not double-subtracted 4/8): {ls1}"
+    );
+
+    // 2. runner-b (6/8 = 75% > runner-a 16/24 = 66.7%) claims a 2nd worker -> 4/8 = 50%.
+    //    That is 50% of runner-b's capacity claimed after heartbeat_at: double-subtraction
+    //    would compute effective_free = 4 - 4 = 0 and drop runner-b from online_peers!
+    let (s, cb2) = claim_as(&t, &tok_b, default_claim_body("runner-b", 6, &all_repos)).await;
+    assert_eq!(s, 200, "{cb2}");
+    assert_eq!(cb2["claimed"].as_array().unwrap().len(), 1);
+    let rb2 = cb2["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+
+    // runner-a bursts again from 16/24 (66.7%) vs runner-b at 4/8 (50.0%):
+    // should claim 3 workers (16->14->12->10, dropping to 10/24 = 41.7% < 50.0%) and yield.
+    let mut burst_a2 = default_claim_body("runner-a", 16, &all_repos);
+    burst_a2["supported_kinds"] = json!(["worker"]);
+    burst_a2["max_claims"] = json!(8);
+    let (s, c_burst2) = claim_as(&t, &tok_a, burst_a2).await;
+    assert_eq!(s, 200, "{c_burst2}");
+    assert_eq!(
+        c_burst2["claimed"].as_array().unwrap().len(),
+        3,
+        "runner-b at 4/8 (50%) must stay in online_peers and halt runner-a's burst: {c_burst2}"
+    );
+    let ls2 = c_burst2["holds_summary"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["reason"] == "load_spread")
+        .unwrap_or_else(|| panic!("expected load_spread hold summary: {c_burst2}"));
+    assert!(
+        ls2["detail"].as_str().unwrap().contains("4/8u free, 50%"),
+        "peer free ratio must reflect 4/8 (not dropped at 0/8): {ls2}"
+    );
+
+    // 3. Heartbeat staleness remains strictly heartbeat-driven: advance 85s so total elapsed
+    //    since runner-b's t=0 heartbeat is 95s (> 90s device_stale_secs), even though runner-b's
+    //    claim refreshed free_units_updated_at at t=10s (85s ago). runner-a must claim immediately.
+    t.advance(TimeDelta::seconds(85));
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_a,
+            "PUT",
+            "/v1/devices/runner-a/heartbeat",
+            None,
+            Some(hb(24, 10)),
+        )
+        .await
+        .0,
+        200
+    );
+    let (s, c_stale) = claim_as(&t, &tok_a, default_claim_body("runner-a", 10, &all_repos)).await;
+    assert_eq!(s, 200, "{c_stale}");
+    assert_eq!(
+        c_stale["claimed"].as_array().unwrap().len(),
+        1,
+        "staleness must remain heartbeat-driven even after free_units refresh: {c_stale}"
+    );
+
+    // 4. Runs created via POST /v1/runs *after* free_units_updated_at are still subtracted once.
+    //    Finish runner-b's earlier runs, refresh runner-b to 8/8 at t=95s, advance 5s, and create
+    //    a 6u managed run on runner-b (true free = 2/8 = 25%). runner-a at 8/24 = 33.3% > 25%
+    //    must claim immediately instead of seeing stale 8/8 = 100% on runner-b.
+    for rid in [&rb1, &rb2] {
+        for st in ["running", "succeeded"] {
+            assert_eq!(
+                send_as(
+                    &t,
+                    &tok_b,
+                    "PATCH",
+                    &format!("/v1/runs/{rid}"),
+                    None,
+                    Some(json!({ "state": st })),
+                )
+                .await
+                .0,
+                200
+            );
+        }
+    }
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_b,
+            "PUT",
+            "/v1/devices/runner-b/heartbeat",
+            None,
+            Some(hb(8, 8)),
+        )
+        .await
+        .0,
+        200
+    );
+    t.advance(TimeDelta::seconds(5));
+    let bg_tid = t.task(WORKER, "fleet-a", "External post-hb run").await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_b,
+            "POST",
+            "/v1/runs",
+            None,
+            Some(json!({
+                "task_id": bg_tid,
+                "board": "fleet-a",
+                "kind": "worker",
+                "device": "runner-b",
+                "runner": "acp",
+                "cost_units": 6,
+                "state": "running"
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+    let (s, c_post_run) = claim_as(&t, &tok_a, default_claim_body("runner-a", 8, &all_repos)).await;
+    assert_eq!(s, 200, "{c_post_run}");
+    assert_eq!(
+        c_post_run["claimed"].as_array().unwrap().len(),
+        1,
+        "post-heartbeat POST /v1/runs must still be subtracted once from runner-b's free_units: {c_post_run}"
+    );
+}

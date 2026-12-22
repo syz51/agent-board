@@ -2423,3 +2423,85 @@ async fn unschedulable_checks_on_demand_clone_feature_and_spawn_fail_ignores_can
         "cancelled missing-project runs must never file signal:runner:spawn_fail: {fb_after}"
     );
 }
+
+#[tokio::test]
+async fn replay_spreads_work_across_heterogeneous_runners_and_reports_fleet_balance() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("fleet-balance-replay.db");
+    let db = Db::open(&db_path).unwrap();
+    let t = T::over(db, |_| {});
+    let tok_a = create_device(&t, "runner-a").await;
+    let tok_b = create_device(&t, "runner-b").await;
+    t.register(WORKER, Some(REPO), None).await;
+    let repo_a = "github.com/example/alpha";
+    let repo_b = "github.com/example/beta";
+    let repo_c = "github.com/example/gamma";
+    autopilot_board(&t, "alpha", &[repo_a], 4).await;
+    autopilot_board(&t, "beta", &[repo_b], 4).await;
+    autopilot_board(&t, "gamma", &[repo_c], 4).await;
+
+    for (dev, pref) in [("runner-a", 10), ("runner-b", 5)] {
+        let (s, v) = t
+            .as_user(
+                "PATCH",
+                &format!("/v1/admin/devices/{dev}"),
+                Some(json!({ "preference": pref })),
+            )
+            .await;
+        assert_eq!(s.as_u16(), 200, "{v}");
+    }
+    let all_repos = [repo_a, repo_b, repo_c];
+    heartbeat_device(&t, &tok_a, "runner-a", &[], &all_repos, 24).await;
+    heartbeat_device(&t, &tok_b, "runner-b", &[], &all_repos, 8).await;
+
+    // Seed 12 staggered 2u worker runs arriving 10s apart (each 5 minutes long) across 3 boards.
+    // Previously sorting by absolute free units sent all 12 to runner-a (24 > 8) and 0 to runner-b;
+    // ratio-based spreading allocates proportionally to 24:8 (9 on runner-a, 3 on runner-b).
+    let base_ms = t.state.now().timestamp_millis();
+    let boards = ["alpha", "beta", "gamma"];
+    for i in 0..12_i64 {
+        let board = boards[(i % 3) as usize];
+        let tid = t.task(WORKER, board, &format!("Staggered task {i}")).await;
+        let run_id = format!("run-spread-{i}");
+        let start = base_ms + i * 10_000;
+        let end = start + 300_000;
+        t.exec(&format!(
+            "INSERT INTO runs ( \
+                 id, task_id, board, kind, origin, device, runner, state, cost_units, \
+                 policy_version, created_at, started_at, ended_at, updated_at \
+             ) VALUES ( \
+                 '{run_id}', '{tid}', '{board}', 'worker', 'managed', 'runner-a', 'acp', \
+                 'succeeded', 2, 'v1-default', {start}, {start}, {end}, {end} \
+             );"
+        ));
+    }
+
+    let cmp = replay_schedule(
+        &db_path,
+        ReplayOptions {
+            since: None,
+            until: t.state.now() + TimeDelta::minutes(30),
+            days: 1,
+            candidate: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(cmp.baseline.tasks_scheduled, 12);
+    assert_eq!(cmp.baseline.p50_wait_secs, Some(0.0));
+    let dev_a: board_proto::DeviceName = "runner-a".parse().unwrap();
+    let dev_b: board_proto::DeviceName = "runner-b".parse().unwrap();
+    let runs_a = cmp.baseline.device_runs.get(&dev_a).copied().unwrap_or(0);
+    let runs_b = cmp.baseline.device_runs.get(&dev_b).copied().unwrap_or(0);
+    assert_eq!(runs_a + runs_b, 12, "{:?}", cmp.baseline.device_runs);
+    assert!(
+        runs_b >= 2 && runs_a >= 6,
+        "expected proportional fleet spreading (24u vs 8u), got {:?}",
+        cmp.baseline.device_runs
+    );
+    assert!(
+        cmp.baseline.device_utilization_gini < 0.15,
+        "expected balanced device_utilization_gini < 0.15, got {:.4} ({:?})",
+        cmp.baseline.device_utilization_gini,
+        cmp.baseline.device_runs
+    );
+}

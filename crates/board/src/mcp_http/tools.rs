@@ -205,7 +205,7 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "task_show",
         title: "Show Task",
-        description: "Show full details of a task: metadata, body, acceptance checks, evidence, notes, verdicts, blockers, and children.",
+        description: "Show full details of a task: metadata, body, acceptance checks, evidence, asks, notes, verdicts, blockers, and children.",
         safety: ToolSafety::ReadOnly,
         params: || {
             vec![
@@ -1129,6 +1129,7 @@ impl FleetMcp {
         Ok(())
     }
 
+    #[allow(clippy::disallowed_methods)] // MCP HTTP tool call wall-clock boundary
     pub async fn call(&self, name: &str, args: Value) -> Result<String> {
         refuse_unknown_args(name, &args)?;
         let now = Utc::now();

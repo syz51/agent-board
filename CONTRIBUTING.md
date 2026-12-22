@@ -31,8 +31,9 @@ same ones, plus a Docker build, on every pull request.
 [`AGENTS.md`](AGENTS.md) holds the project rules, for people and coding agents alike. The
 ones that matter most in review:
 
-- read [`docs/DESIGN.md`](docs/DESIGN.md) and [`docs/API.md`](docs/API.md) before changing
-  behavior, and change `crates/board-proto`, `docs/API.md` and their tests together;
+- read [`docs/DESIGN.md`](docs/DESIGN.md) and [`docs/API.md`](docs/API.md) for the
+  project's design rationale and `/v1` compatibility rules, and keep `crates/board-proto`
+  and its contract tests in sync;
 - add tests with every behavior change;
 - this repository is public: examples, tests and fixtures use placeholders, never real
   hostnames, tokens, Telegram ids, bucket names or board contents.

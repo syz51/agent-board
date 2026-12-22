@@ -251,7 +251,7 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "task_show",
         description: ToolDescription::Static(
-            "Show task(s): acceptance, findings, decisions, notes, evidence, links. Takes id, ids alone, or both.",
+            "Show task(s): acceptance, findings, decisions, notes, evidence, asks, links. Takes id, ids alone, or both.",
         ),
         params: || {
             vec![
@@ -1023,6 +1023,7 @@ impl BoardMcp {
         })
     }
 
+    #[allow(clippy::disallowed_methods)] // MCP tool call wall-clock boundary
     async fn call(&self, name: &str, mut args: Value) -> Result<String> {
         refuse_unknown_args(name, &args)?;
         // Taken here, so the argument types below refuse every field they do not read.

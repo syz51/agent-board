@@ -23,7 +23,8 @@ pub(crate) struct Seen {
     pub last_seen: i64,
 }
 
-/// Whether `agent` is live: seen within the stale period, or paused until a time ahead.
+/// Whether `agent` is live: seen within the stale period, or paused/ended while waiting for
+/// a usage-limit reset still ahead.
 pub(crate) fn seen(cx: &Ctx<'_>, agent: &str) -> Result<Option<Seen>> {
     let row = cx
         .db
@@ -46,9 +47,9 @@ pub(crate) fn seen(cx: &Ctx<'_>, agent: &str) -> Result<Option<Seen>> {
 }
 
 /// Whether an agent with these columns is live (see [`seen`]).
-fn live(cx: &Ctx<'_>, last_seen: i64, state: &str, paused_until: Option<i64>) -> bool {
+pub(crate) fn live(cx: &Ctx<'_>, last_seen: i64, state: &str, paused_until: Option<i64>) -> bool {
     last_seen > cx.stale_cutoff()
-        || (state == "paused" && paused_until.is_some_and(|p| p > cx.now_ms()))
+        || (matches!(state, "paused" | "ended") && paused_until.is_some_and(|p| p > cx.now_ms()))
 }
 
 pub(crate) fn is_live(cx: &Ctx<'_>, agent: &str) -> Result<bool> {
@@ -538,6 +539,8 @@ pub(crate) fn task_detail(cx: &Ctx<'_>, id: &TaskId) -> Result<TaskDetail> {
             owner_stale: t.owner_stale,
         })
         .collect();
+    // Asks on this task, oldest first, so `task_show` shows open asks and user answers.
+    let asks = load_asks(cx, "task = :task", &vec![(":task", &id.as_str())])?;
     // The newest events, oldest first; a cut history no longer starts with task_created.
     let mut history = latest_events(
         cx,
@@ -553,6 +556,7 @@ pub(crate) fn task_detail(cx: &Ctx<'_>, id: &TaskId) -> Result<TaskDetail> {
         .chain([&task.created_by])
         .chain(notes.iter().map(|n| &n.agent))
         .chain(evidence.iter().map(|e| &e.agent))
+        .chain(asks.iter().map(|a| &a.agent))
         .map(AgentId::as_str)
         .chain(history.iter().map(|e| e.actor.as_str()))
         .chain(
@@ -579,6 +583,7 @@ pub(crate) fn task_detail(cx: &Ctx<'_>, id: &TaskId) -> Result<TaskDetail> {
         blocks,
         children,
         child_tasks,
+        asks,
         history,
         handles,
     })
@@ -1063,16 +1068,19 @@ pub(crate) fn load_newest_asks(
     Ok(asks)
 }
 
-pub(crate) fn get_ask(cx: &Ctx<'_>, id: i64) -> Result<Ask> {
-    load_asks(cx, "id = :id", &vec![(":id", &id)])?
+pub(crate) fn find_ask(cx: &Ctx<'_>, id: i64) -> Result<Option<Ask>> {
+    Ok(load_asks(cx, "id = :id", &vec![(":id", &id)])?
         .into_iter()
-        .next()
-        .ok_or_else(|| {
-            not_found(
-                format!("ask {id} does not exist"),
-                "check the id; GET /v1/asks lists the asks",
-            )
-        })
+        .next())
+}
+
+pub(crate) fn get_ask(cx: &Ctx<'_>, id: i64) -> Result<Ask> {
+    find_ask(cx, id)?.ok_or_else(|| {
+        not_found(
+            format!("ask {id} does not exist"),
+            "check the id; GET /v1/asks lists the asks",
+        )
+    })
 }
 
 /// The columns [`event_row`] reads, in its order.

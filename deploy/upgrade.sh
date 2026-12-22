@@ -1,18 +1,22 @@
 #!/usr/bin/env bash
 # Upgrades the board server and every home device to one pinned revision.
 #
-#   deploy/upgrade.sh [--yes] [--rollback] [--at-least] [--build] [--skip-unreachable] [--no-restart-local] [--config FILE] REV
+#   deploy/upgrade.sh [--yes] [--ci] [--rollback] [--at-least] [--build] [--skip-unreachable] [--no-restart-local] [--config FILE] REV
 #
-# REV is a full commit SHA on main or a v* release tag whose commit is on main. The server
-# runs the image CI published for that commit (ghcr.io/syz51/agent-board:sha-<commit>):
-# before it upgrades the server, this script checks the image's build provenance with
-# `gh attestation verify` and the server pulls it by digest. --build builds the image on
-# the server instead. Without --yes the script prints the plan (each host: current
-# revision -> new revision) and changes nothing. With --yes it locks the server, pulls or
-# builds the new image, backs up the database, restarts the server and waits for /healthz,
-# then installs the board CLI at REV on each device and restarts its `board watch` daemon
-# unless that device already runs REV. It stops at the first failure and says what to do
-# next. It refuses a REV older than a host's current one unless --rollback is given.
+# REV is `main` (current tip of main), a full commit SHA on main, or a v* release tag whose
+# commit is on main. The server runs the image CI published for that commit
+# (ghcr.io/syz51/agent-board:sha-<commit>): before it upgrades the server, this script
+# checks the image's build provenance with `gh attestation verify` and the server pulls it by
+# digest. --ci checks whether an attested image already exists and, if not, triggers
+# ci.yml via workflow_dispatch on main, waits for that run to succeed, and deploys its
+# built commit (advancing to the run's newer main HEAD when REV is `main` or --at-least is
+# given). --build builds the image on the server instead. Without --yes the script prints
+# the plan (each host: current revision -> new revision, plus pending commits on main) and
+# changes nothing. With --yes it locks the server, pulls or builds the new image, backs up
+# the database, restarts the server and waits for /healthz, then installs the board CLI at
+# REV on each device and restarts its `board watch` daemon unless that device already runs
+# REV. It stops at the first failure and says what to do next. It refuses a REV older than
+# a host's current one unless --rollback is given.
 # --at-least succeeds without changing any host when at least one host already runs a
 # newer commit on main than REV and every configured host already runs REV or a main
 # descendant of REV (verified with `git merge-base --is-ancestor`).
@@ -33,7 +37,7 @@
 set -euo pipefail
 
 usage() {
-    sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//' >&2
+    sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//' >&2
     exit 2
 }
 
@@ -43,6 +47,7 @@ die() {
 }
 
 yes=0
+ci=0
 rollback=0
 at_least=0
 build=0
@@ -53,6 +58,7 @@ rev=""
 while [ $# -gt 0 ]; do
     case "$1" in
     --yes) yes=1 ;;
+    --ci) ci=1 ;;
     --rollback) rollback=1 ;;
     --at-least) at_least=1 ;;
     --build) build=1 ;;
@@ -75,17 +81,23 @@ done
 [ -n "$rev" ] || usage
 [ $at_least = 0 ] || [ $rollback = 0 ] ||
     die "--at-least and --rollback cannot be used together"
+[ $ci = 0 ] || [ $build = 0 ] ||
+    die "--ci and --build cannot be used together"
+[ $ci = 0 ] || [ $rollback = 0 ] ||
+    die "--ci and --rollback cannot be used together"
 
 # The revision is checked against a strict pattern before anything else runs, since it
 # ends up in commands on other hosts.
 sha_re='^[0-9a-f]{40}$'
 tag_re='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
-if [[ $rev =~ $sha_re ]]; then
+if [ "$rev" = main ]; then
+    kind=main
+elif [[ $rev =~ $sha_re ]]; then
     kind=sha
 elif [[ $rev =~ $tag_re ]]; then
     kind=tag
 else
-    die "'$rev' is not a full 40-character commit SHA or a v* release tag (such as v0.2.0): pass one of those"
+    die "'$rev' is not 'main', a full 40-character commit SHA, or a v* release tag (such as v0.2.0): pass one of those"
 fi
 
 # Devices install from this repository, and the server fetches from it, so the revision
@@ -98,7 +110,9 @@ repo=$(cd "$(dirname "$0")/.." && pwd)
 git -C "$repo" fetch --quiet "$git_url" main ||
     die "git fetch of main from $git_url failed: check the network and run again"
 main_tip=$(git -C "$repo" rev-parse FETCH_HEAD)
-if [ "$kind" = sha ]; then
+if [ "$kind" = main ]; then
+    sha=$main_tip
+elif [ "$kind" = sha ]; then
     sha=$(git -C "$repo" rev-parse --verify --quiet "$rev^{commit}") ||
         die "$rev is not a commit on main of $git_url: pass one that is"
 else
@@ -125,23 +139,135 @@ image=${BOARD_IMAGE:-ghcr.io/syz51/agent-board}
     die "BOARD_IMAGE must be ghcr.io/<owner>/<repository>, the image CI publishes"
 image_repo=${image#ghcr.io/}
 
-# verify_image: prints the one digest of $image:sha-$sha whose provenance checks out.
-verify_image() {
+ci_poll_secs=${BOARD_CI_POLL_SECS:-10}
+ci_discovery_timeout_secs=${BOARD_CI_DISCOVERY_TIMEOUT_SECS:-60}
+ci_timeout_secs=${BOARD_CI_TIMEOUT_SECS:-2700}
+[[ $ci_poll_secs =~ ^[0-9]+$ ]] ||
+    die "BOARD_CI_POLL_SECS must be a non-negative integer number of seconds"
+[[ $ci_discovery_timeout_secs =~ ^[0-9]+$ ]] ||
+    die "BOARD_CI_DISCOVERY_TIMEOUT_SECS must be a non-negative integer number of seconds"
+[[ $ci_timeout_secs =~ ^[0-9]+$ ]] ||
+    die "BOARD_CI_TIMEOUT_SECS must be a non-negative integer number of seconds"
+
+require_gh_auth() {
     command -v gh >/dev/null ||
         die "gh checks the image's provenance and is not installed: install it, or pass --build to build on the server"
-    local status digest
+    local status
     if ! status=$(gh auth status 2>&1); then
         printf '%s\n' "$status" >&2
         die "gh auth status failed (its output is above); nothing was changed. Either gh is not logged in: run gh auth login. Or gh cannot reach GitHub: fix the network and run again. Or pass --build to build on the server"
     fi
+}
+
+# verify_image: prints the one digest of $image:sha-$sha whose provenance checks out.
+verify_image() {
+    require_gh_auth
+    local digest
     digest=$(gh attestation verify "oci://$image:sha-$sha" --repo "$image_repo" \
         --signer-workflow "$image_repo/.github/workflows/ci.yml" --source-ref refs/heads/main \
         --source-digest "$sha" --deny-self-hosted-runners --format json \
         --jq '[.[].verificationResult.statement.subject[].digest.sha256] | unique | .[]') ||
-        die "gh found no image with verified provenance at $image:sha-$sha; nothing was changed. Read gh's output above. CI publishes an image on its main schedule (every 30 minutes) and manual workflow_dispatch runs (its 'image' job), so an intermediate or recent commit on main may have none: wait for the next scheduled run, upgrade to a commit on main that published an image, or pass --build to build on the server. The verification itself can fail too (gh too old for these flags, or no network): fix that and run again"
+        die "gh found no image with verified provenance at $image:sha-$sha; nothing was changed. Read gh's output above. CI publishes an image only on manual workflow_dispatch runs on main (its 'image' job), so a commit on main has none until built: pass --ci to trigger ci.yml on main and wait for its image, upgrade to a commit on main that already published an image, or pass --build to build on the server. The verification itself can fail too (gh too old for these flags, or no network): fix that and run again"
     [[ $digest =~ ^[0-9a-f]{64}$ ]] ||
         die "the provenance of $image:sha-$sha names '$digest', not one sha256 digest; nothing was changed: pass --build to build on the server"
     printf '%s\n' "$digest"
+}
+
+verified_ci_sha=""
+verified_ci_digest=""
+
+# ensure_ci_image: with --ci, reuse an existing attested image for $sha or dispatch
+# ci.yml on main and wait for that run to publish an attested image (before locking the
+# server). Advances $sha/$short/$main_tip when workflow_dispatch builds a newer main HEAD
+# and $kind=main or --at-least is set.
+ensure_ci_image() {
+    require_gh_auth
+    local existing_digest
+    if existing_digest=$(gh attestation verify "oci://$image:sha-$sha" --repo "$image_repo" \
+        --signer-workflow "$image_repo/.github/workflows/ci.yml" --source-ref refs/heads/main \
+        --source-digest "$sha" --deny-self-hosted-runners --format json \
+        --jq '[.[].verificationResult.statement.subject[].digest.sha256] | unique | .[]' 2>/dev/null) &&
+        [[ $existing_digest =~ ^[0-9a-f]{64}$ ]]; then
+        verified_ci_sha=$sha
+        verified_ci_digest=$existing_digest
+        echo "ci: attested image already exists for $short; skipping workflow dispatch"
+        return 0
+    fi
+    if [ "$sha" != "$main_tip" ] && [ "$kind" != main ] && [ $at_least = 0 ]; then
+        die "no attested image exists for $short, and --ci runs ci.yml on main HEAD (${main_tip:0:12}) rather than an earlier commit; pass 'main' or --at-least to deploy main HEAD, or --build to build $short on the server"
+    fi
+    local prev_max run_info run_id run_sha status conclusion discovery_deadline deadline polls
+    prev_max=$(gh api "repos/$image_repo/actions/workflows/ci.yml/runs?branch=main&event=workflow_dispatch&per_page=10" \
+        --jq '[.workflow_runs[].id] | max // 0') ||
+        die "could not list ci.yml workflow runs on $image_repo; nothing was changed"
+    [[ $prev_max =~ ^[0-9]+$ ]] ||
+        die "unexpected workflow run id '$prev_max' from GitHub API; nothing was changed"
+    echo "ci: dispatching ci.yml on main of $image_repo"
+    gh workflow run ci.yml --repo "$image_repo" --ref main ||
+        die "gh workflow run ci.yml failed; nothing was changed"
+
+    run_id=""
+    run_sha=""
+    discovery_deadline=$((SECONDS + ci_discovery_timeout_secs))
+    polls=0
+    while true; do
+        run_info=$(gh api "repos/$image_repo/actions/workflows/ci.yml/runs?branch=main&event=workflow_dispatch&per_page=10" \
+            --jq "[.workflow_runs[] | select(.id > ${prev_max})] | sort_by(.id) | last | if . == null then \"\" else \"\(.id) \(.head_sha)\" end") ||
+            die "could not poll ci.yml workflow runs on $image_repo; nothing was changed"
+        if [ -n "$run_info" ]; then
+            read -r run_id run_sha <<<"$run_info"
+            break
+        fi
+        polls=$((polls + 1))
+        if [ "$SECONDS" -ge "$discovery_deadline" ] || { [ "$ci_poll_secs" = 0 ] && [ "$polls" -ge 5 ]; }; then
+            die "timed out waiting for dispatched ci.yml run on main to appear; nothing was changed"
+        fi
+        [ "$ci_poll_secs" = 0 ] || sleep "$ci_poll_secs"
+    done
+    [[ $run_id =~ ^[0-9]+$ ]] || die "unexpected workflow run id '$run_id'; nothing was changed"
+    [[ $run_sha =~ $sha_re ]] || die "unexpected head_sha '$run_sha' for workflow run $run_id; nothing was changed"
+    echo "ci: waiting for run $run_id (${run_sha:0:12}, https://github.com/$image_repo/actions/runs/$run_id)"
+
+    deadline=$((SECONDS + ci_timeout_secs))
+    polls=0
+    while true; do
+        run_info=$(gh api "repos/$image_repo/actions/runs/$run_id" \
+            --jq '"\(.status) \(.conclusion // "none") \(.head_sha)"') ||
+            die "could not read status of workflow run $run_id; nothing was changed"
+        read -r status conclusion run_sha <<<"$run_info"
+        if [ "$status" = completed ]; then
+            break
+        fi
+        polls=$((polls + 1))
+        if [ "$SECONDS" -ge "$deadline" ] || { [ "$ci_poll_secs" = 0 ] && [ "$polls" -ge 20 ]; }; then
+            die "timed out waiting for CI workflow run $run_id (last status: $status); nothing was changed"
+        fi
+        [ "$ci_poll_secs" = 0 ] || sleep "$ci_poll_secs"
+    done
+    if [ "$conclusion" != success ]; then
+        die "CI workflow run $run_id on main finished with conclusion '${conclusion:-unknown}' (https://github.com/$image_repo/actions/runs/$run_id); nothing was changed"
+    fi
+    [[ $run_sha =~ $sha_re ]] || die "unexpected head_sha '$run_sha' for completed run $run_id; nothing was changed"
+    git -C "$repo" fetch --quiet "$git_url" main ||
+        die "git fetch of main from $git_url failed after CI completed; nothing was changed"
+    main_tip=$(git -C "$repo" rev-parse FETCH_HEAD)
+    if ! git -C "$repo" cat-file -e "$run_sha^{commit}" 2>/dev/null ||
+        ! git -C "$repo" merge-base --is-ancestor "$run_sha" "$main_tip"; then
+        die "CI workflow run $run_id built $run_sha, which is not on main of $git_url; nothing was changed"
+    fi
+    git -C "$repo" merge-base --is-ancestor "$sha" "$run_sha" ||
+        die "CI workflow run $run_id built ${run_sha:0:12}, which does not include requested $short; nothing was changed"
+    if [ "$run_sha" != "$sha" ]; then
+        if [ "$kind" = main ] || [ $at_least = 1 ]; then
+            sha=$run_sha
+            short=${sha:0:12}
+            echo "ci: workflow run $run_id built newer main commit $short ($sha); upgrading to it"
+        else
+            die "CI workflow run $run_id built newer main commit ${run_sha:0:12} instead of pinned $short; pass 'main' or --at-least to deploy it, or --build to build $short on the server"
+        fi
+    else
+        echo "ci: workflow run $run_id succeeded for $short"
+    fi
 }
 
 # --- Hosts ---------------------------------------------------------------------------
@@ -335,6 +461,40 @@ running_at_least() {
     [ -n "$resolved" ] && on_main_at_least "$resolved"
 }
 
+# With --ci during an applying run, build/verify the attested GHCR image BEFORE taking
+# the server upgrade lock so a multi-minute CI build or CI failure never locks or touches
+# any host.
+if [ $yes = 1 ] && [ $ci = 1 ]; then
+    pre_status=$(run_on "$server" "$server_id" server-status "$clone" "$port") ||
+        die "could not read the server's revision: check that 'ssh $server' works without a prompt"
+    read -r pre_server_prev pre_server_running _ <<<"$pre_status"
+    [[ $pre_server_prev =~ $sha_re ]] || die "the server reported '$pre_status', not a revision"
+    if older_than "$pre_server_prev" && [ $at_least = 0 ]; then
+        die "$short is older than the revision on: server. A newer build would be lost; pass --rollback to go back on purpose"
+    fi
+    has_remote_pull_required=0
+    i=0
+    while [ $i -lt ${#devices[@]} ]; do
+        if [ "${device_install[$i]}" = image ] &&
+            [ "${devices[$i]}" != "$server" ] &&
+            [ "${device_pull[$i]}" = yes ]; then
+            has_remote_pull_required=1
+            break
+        fi
+        i=$((i + 1))
+    done
+    if [ "$pre_server_prev" = "$sha" ] && [ "$pre_server_running" = "$short" ] && [ $has_remote_pull_required = 0 ]; then
+        echo "ci: server already runs $short; skipping workflow dispatch"
+    elif [ $at_least = 1 ] && [ $has_remote_pull_required = 0 ] &&
+        on_main_at_least "$pre_server_prev" &&
+        [ "$pre_server_prev" != "$sha" ] &&
+        [ "$pre_server_running" = "${pre_server_prev:0:12}" ]; then
+        echo "ci: server already ahead of $short on main (${pre_server_prev:0:12}); skipping workflow dispatch"
+    else
+        ensure_ci_image
+    fi
+fi
+
 # --- Lock ------------------------------------------------------------------------------
 
 # An applying run holds the server's lock from before it reads the hosts' revisions until
@@ -425,10 +585,22 @@ check_order() {
     fi
 }
 
-if [ "$kind" = tag ]; then
+if [ "$kind" = tag ] || [ "$kind" = main ]; then
     echo "upgrade to $short ($rev, $sha)"
 else
     echo "upgrade to $short ($sha)"
+fi
+if [ "$server_prev" != "$sha" ] &&
+    git -C "$repo" cat-file -e "$server_prev^{commit}" 2>/dev/null &&
+    git -C "$repo" merge-base --is-ancestor "$server_prev" "$sha"; then
+    pending_count=$(git -C "$repo" rev-list --count --first-parent "$server_prev..$sha")
+    if [ "${pending_count:-0}" -gt 0 ]; then
+        echo "  pending commits ($pending_count):"
+        git -C "$repo" log --oneline --first-parent -n 20 "$server_prev..$sha" | sed 's/^/    /'
+        if [ "$pending_count" -gt 20 ]; then
+            echo "    ... and $((pending_count - 20)) more"
+        fi
+    fi
 fi
 server_skip=0
 server_ahead_main=0
@@ -456,6 +628,8 @@ if [ $server_skip = 1 ] || { [ $at_least = 1 ] && [ $server_ahead_main = 1 ]; };
     : # The server keeps its image.
 elif [ $build = 1 ]; then
     echo "  image: built on the server (--build)"
+elif [ $ci = 1 ]; then
+    echo "  image: $image:sha-$sha (provenance verified, or built via ci.yml --ci when applied)"
 else
     echo "  image: $image:sha-$sha (provenance checked when applied)"
 fi
@@ -560,15 +734,24 @@ while [ $i -lt ${#devices[@]} ]; do
 done
 
 # Verify image provenance when upgrading the server, or when a remote install=image
-# device can pull directly by digest (unless --build is set).
+# device can pull directly by digest (unless --build is set). Reuse the digest already
+# verified in ensure_ci_image() when $sha matches.
 image_ref=build
 if [ $build = 0 ]; then
     if [ $server_skip = 0 ] || [ $need_pull_required = 1 ]; then
-        digest=$(verify_image) || exit 1
+        if [ "$verified_ci_sha" = "$sha" ] && [ -n "$verified_ci_digest" ]; then
+            digest=$verified_ci_digest
+        else
+            digest=$(verify_image) || exit 1
+        fi
         image_ref="$image@sha256:$digest"
         echo "image: provenance verified for $image_ref"
     elif [ $need_pull_auto = 1 ]; then
-        if digest=$(verify_image 2>/dev/null); then
+        if [ "$verified_ci_sha" = "$sha" ] && [ -n "$verified_ci_digest" ]; then
+            digest=$verified_ci_digest
+            image_ref="$image@sha256:$digest"
+            echo "image: provenance verified for $image_ref"
+        elif digest=$(verify_image 2>/dev/null); then
             image_ref="$image@sha256:$digest"
             echo "image: provenance verified for $image_ref"
         else

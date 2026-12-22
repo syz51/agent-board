@@ -35,6 +35,7 @@ pub use crate::acp_runner::AcpRunner;
 pub type Clock = Arc<dyn Fn() -> Timestamp + Send + Sync>;
 
 /// Default wall-clock implementation (`Utc::now`).
+#[allow(clippy::disallowed_methods)] // default wall-clock implementation for Runner
 pub fn system_clock() -> Clock {
     Arc::new(Utc::now)
 }

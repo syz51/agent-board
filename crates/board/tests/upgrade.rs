@@ -32,12 +32,48 @@ case "$1 $2" in
 "attestation verify")
     echo "gh attestation verify $3" >> "$STATE/log"
     echo "$*" >> "$STATE/gh-args"
+    if [ -n "${STUB_GH_VERIFY_ONLY_AFTER_CI:-}" ] && [ ! -f "$STATE/ci-dispatched" ]; then
+        echo "no attestations found" >&2
+        exit 1
+    fi
     [ -z "${STUB_GH_VERIFY_FAIL:-}" ] || { echo "no attestations found" >&2; exit 1; }
     if [ -n "${STUB_DIGEST+set}" ]; then
         printf '%s\n' "$STUB_DIGEST"
     else
         printf '%.12s%052d\n' "${3##*:sha-}" 0
     fi
+    ;;
+"workflow run")
+    echo "gh workflow run $*" >> "$STATE/log"
+    [ -z "${STUB_CI_DISPATCH_FAIL:-}" ] || { echo "dispatch failed" >&2; exit 1; }
+    echo "1" > "$STATE/ci-dispatched"
+    ;;
+"api repos/"*)
+    endpoint="$2"
+    case "$endpoint" in
+    *"/actions/workflows/ci.yml/runs"*)
+        if [ ! -f "$STATE/ci-dispatched" ]; then
+            printf '%s\n' "${STUB_CI_PREV_MAX:-100}"
+        elif [ -n "${STUB_CI_NO_RUN:-}" ]; then
+            printf ''
+        else
+            printf '%s %s\n' "${STUB_CI_RUN_ID:-101}" "${STUB_CI_RUN_SHA}"
+        fi
+        ;;
+    *"/actions/runs/"*)
+        polls=0
+        [ -f "$STATE/ci-polls" ] && polls=$(cat "$STATE/ci-polls")
+        polls=$((polls + 1))
+        echo "$polls" > "$STATE/ci-polls"
+        want_polls="${STUB_CI_POLLS:-1}"
+        if [ "$polls" -lt "$want_polls" ]; then
+            printf 'in_progress none %s\n' "${STUB_CI_RUN_SHA}"
+        else
+            printf 'completed %s %s\n' "${STUB_CI_CONCLUSION:-success}" "${STUB_CI_RUN_SHA}"
+        fi
+        ;;
+    *) echo "unexpected gh api $*" >&2; exit 9 ;;
+    esac
     ;;
 *) echo "unexpected gh $*" >&2; exit 9 ;;
 esac
@@ -596,7 +632,8 @@ fn a_rev_that_is_not_a_full_sha_or_release_tag_is_refused_before_any_remote_comm
     let upper = env.main[1].to_uppercase();
     let short = &env.main[1][..12];
     for rev in [
-        "main",
+        "origin/main",
+        "develop",
         "HEAD",
         short,
         upper.as_str(),
@@ -609,7 +646,7 @@ fn a_rev_that_is_not_a_full_sha_or_release_tag_is_refused_before_any_remote_comm
     ] {
         let err = fails(env.run(&["--yes", rev], &[]));
         assert!(
-            err.contains("not a full 40-character commit SHA"),
+            err.contains("not 'main', a full 40-character commit SHA"),
             "{rev}: {err}"
         );
     }
@@ -2902,5 +2939,217 @@ fn server_upgrade_includes_host_compose_overrides_when_present() {
                 .lines()
                 .all(|l| l.starts_with(&generic_prefix) && !l.contains("compose.host.yaml")),
         "expected only compose.override.yaml:\n{args}"
+    );
+}
+
+#[test]
+fn main_rev_shows_pending_commits_and_ci_dispatches_before_locking() {
+    let env = Env::new();
+    let work = env.root.join("work");
+    fs::write(work.join("file"), "2").unwrap();
+    git(&work, &["add", "file"]);
+    git(&work, &["commit", "-q", "-m", "c2"]);
+    let tip = git(&work, &["rev-parse", "HEAD"]);
+    git(&work, &["push", "-q", "origin", "main"]);
+    let (old, mid, tip) = (&env.main[0], &env.main[1], &tip);
+    env.at(old);
+
+    // 1. Dry-run `main` resolves origin/main tip and prints pending commits without changing anything.
+    let plan = succeeds(env.run(&["main"], &[]));
+    assert!(
+        plan.contains(&format!("upgrade to {} (main, {tip})", &tip[..12]))
+            && plan.contains("pending commits (2):")
+            && plan.contains("plan only: nothing changed"),
+        "expected main tip and pending commits in plan:\n{plan}"
+    );
+    assert_eq!(env.server_head(), *old);
+
+    // 2. Flag validation: --ci rejects --build and --rollback.
+    let err = fails(env.run(&["--ci", "--build", "--yes", "main"], &[]));
+    assert!(
+        err.contains("--ci and --build cannot be used together"),
+        "{err}"
+    );
+    let err = fails(env.run(&["--ci", "--rollback", "--yes", "main"], &[]));
+    assert!(
+        err.contains("--ci and --rollback cannot be used together"),
+        "{err}"
+    );
+
+    // 3. With --ci when no attested image exists yet, upgrade.sh dispatches ci.yml on main,
+    //    waits across polling ticks, verifies provenance, and upgrades to tip AFTER CI passes.
+    env.clear_log();
+    let out = succeeds(env.run(
+        &["--yes", "--ci", "main"],
+        &[
+            ("BOARD_CI_POLL_SECS", "0"),
+            ("STUB_GH_VERIFY_ONLY_AFTER_CI", "1"),
+            ("STUB_CI_RUN_SHA", tip),
+            ("STUB_CI_POLLS", "2"),
+        ],
+    ));
+    assert!(
+        out.contains("ci: dispatching ci.yml on main")
+            && out.contains("ci: workflow run 101 succeeded")
+            && out.contains(&format!("done: the server runs {}", &tip[..12])),
+        "unexpected --ci output:\n{out}"
+    );
+    let log = env.read("log");
+    let dispatch_pos = log
+        .find("gh workflow run")
+        .expect("expected gh workflow run in log");
+    let lock_pos = log
+        .find("board-host server-lock")
+        .expect("expected server-lock in log");
+    assert!(
+        dispatch_pos < lock_pos,
+        "CI dispatch must run before taking server lock:\n{log}"
+    );
+    assert_eq!(env.server_head(), *tip);
+
+    // 4. When an attested image already exists for target commit, --ci skips dispatch
+    //    and reuses the cached provenance digest without calling attestation verify twice.
+    env.at(old);
+    let _ = fs::remove_file(env.state("ci-dispatched"));
+    let _ = fs::remove_file(env.state("ci-polls"));
+    env.clear_log();
+    let out = succeeds(env.run(
+        &["--yes", "--ci", "main"],
+        &[("BOARD_CI_POLL_SECS", "0"), ("STUB_CI_RUN_SHA", tip)],
+    ));
+    let log = env.read("log");
+    assert!(
+        out.contains("attested image already exists")
+            && !log.contains("workflow run")
+            && log.matches("gh attestation verify").count() == 1,
+        "expected --ci to skip dispatch and verify provenance once:\n{out}\n{log}"
+    );
+
+    // 5. When CI fails, --ci aborts before locking or touching any host.
+    env.at(old);
+    let _ = fs::remove_file(env.state("ci-dispatched"));
+    let _ = fs::remove_file(env.state("ci-polls"));
+    env.clear_log();
+    let err = fails(env.run(
+        &["--yes", "--ci", "main"],
+        &[
+            ("BOARD_CI_POLL_SECS", "0"),
+            ("STUB_GH_VERIFY_ONLY_AFTER_CI", "1"),
+            ("STUB_CI_RUN_SHA", tip),
+            ("STUB_CI_CONCLUSION", "failure"),
+        ],
+    ));
+    assert!(err.contains("finished with conclusion 'failure'"), "{err}");
+    assert!(
+        !env.read("log").contains("server-lock"),
+        "failed CI must not take server lock:\n{}",
+        env.read("log")
+    );
+    assert_eq!(env.server_head(), *old);
+
+    // 6. Pinned older SHA without --at-least refuses when no image exists and main moved ahead;
+    //    with --at-least, --ci dispatches on main and upgrades to the newer built tip.
+    env.at(old);
+    let _ = fs::remove_file(env.state("ci-dispatched"));
+    let _ = fs::remove_file(env.state("ci-polls"));
+    let err = fails(env.run(
+        &["--yes", "--ci", mid],
+        &[
+            ("BOARD_CI_POLL_SECS", "0"),
+            ("STUB_GH_VERIFY_ONLY_AFTER_CI", "1"),
+            ("STUB_CI_RUN_SHA", tip),
+        ],
+    ));
+    assert!(
+        err.contains("runs ci.yml on main HEAD") && err.contains("--at-least"),
+        "{err}"
+    );
+
+    let _ = fs::remove_file(env.state("ci-dispatched"));
+    let _ = fs::remove_file(env.state("ci-polls"));
+    let out = succeeds(env.run(
+        &["--yes", "--ci", "--at-least", mid],
+        &[
+            ("BOARD_CI_POLL_SECS", "0"),
+            ("STUB_GH_VERIFY_ONLY_AFTER_CI", "1"),
+            ("STUB_CI_RUN_SHA", tip),
+        ],
+    ));
+    assert!(
+        out.contains(&format!("built newer main commit {}", &tip[..12]))
+            && out.contains(&format!("done: the server runs {}", &tip[..12])),
+        "expected --at-least --ci to advance to built main tip:\n{out}"
+    );
+    assert_eq!(env.server_head(), *tip);
+
+    // 7. --help prints the full header comment (including the final line).
+    let help = fails(env.run(&["--help"], &[]));
+    assert!(
+        help.contains("--ci") && help.contains("instead of cargo install."),
+        "truncated --help output:\n{help}"
+    );
+
+    // 8. --ci --at-least must NOT skip CI when server clone is ahead on main but its running
+    //    container is still on an older commit.
+    env.at(old);
+    git(
+        &env.root.join("server"),
+        &["checkout", "-q", "--detach", tip],
+    );
+    let _ = fs::remove_file(env.state("ci-dispatched"));
+    let _ = fs::remove_file(env.state("ci-polls"));
+    env.clear_log();
+    let out = succeeds(env.run(
+        &["--yes", "--ci", "--at-least", mid],
+        &[
+            ("BOARD_CI_POLL_SECS", "0"),
+            ("STUB_GH_VERIFY_ONLY_AFTER_CI", "1"),
+            ("STUB_CI_RUN_SHA", tip),
+        ],
+    ));
+    assert!(
+        env.read("log").contains("gh workflow run")
+            && out.contains(&format!("done: the server runs {}", &tip[..12])),
+        "stale running container on ahead clone must still dispatch CI:\n{out}\n{}",
+        env.read("log")
+    );
+
+    // 9. --ci must NOT skip CI when server already runs target sha if a remote install=image
+    //    pull=yes device still needs the attested GHCR image.
+    let vps_bin = env.root.join("state/board-svps-ci");
+    common::script::write_script(
+        &vps_bin,
+        &format!("#!/bin/sh\necho \"board 0.1.0 ({})\"\n", &old[..12]),
+    );
+    let conf = env.root.join("hosts.conf");
+    fs::write(
+        &conf,
+        format!(
+            "server board-host clone={} db={} port=7377\n\
+             device local\n\
+             device svps watch=no install=image pull=yes bin={}\n",
+            env.root.join("server").display(),
+            env.root.join("data/board.db").display(),
+            vps_bin.display(),
+        ),
+    )
+    .unwrap();
+    env.at(tip);
+    let _ = fs::remove_file(env.state("ci-dispatched"));
+    let _ = fs::remove_file(env.state("ci-polls"));
+    env.clear_log();
+    let out = succeeds(env.run(
+        &["--yes", "--ci", tip],
+        &[
+            ("BOARD_CI_POLL_SECS", "0"),
+            ("STUB_GH_VERIFY_ONLY_AFTER_CI", "1"),
+            ("STUB_CI_RUN_SHA", tip),
+            ("STUB_DOCKER_HOSTS", "svps"),
+        ],
+    ));
+    assert!(
+        env.read("log").contains("gh workflow run") && env.read("log").contains("svps pull "),
+        "remote install=image pull=yes must trigger --ci even when server already runs tip:\n{out}\n{}",
+        env.read("log")
     );
 }

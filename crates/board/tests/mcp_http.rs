@@ -1,6 +1,8 @@
 //! End-to-end integration tests for `board mcp-http`:
 //! - RFC 9728 / RFC 8414 OAuth discovery & RFC 7591 Dynamic Client Registration
 //! - OAuth 2.1 Authorization Code + PKCE S256 with >2000-char state (Gemini compatibility)
+
+#![allow(clippy::disallowed_methods)]
 //! - Static OAuth client credentials + refresh token rotation + expiry via injectable clock
 //! - Unauthenticated 401 with WWW-Authenticate resource_metadata
 //! - Streamable HTTP MCP handshake, tool annotations, peer-text framing, and live calls
@@ -1542,4 +1544,21 @@ esac
     stopper.stop();
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), rpc1).await;
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), rpc2).await;
+}
+
+#[test]
+fn deploy_mcp_http_example_toml_parses_cleanly() {
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let raw = std::fs::read_to_string(root.join("deploy/mcp-http.example.toml"))
+        .expect("read deploy/mcp-http.example.toml");
+    let cfg: board::mcp_http::McpHttpConfig =
+        toml::from_str(&raw).expect("deploy/mcp-http.example.toml must parse");
+    assert_eq!(cfg.listen, "127.0.0.1:7378");
+    assert_eq!(cfg.board_server, "http://127.0.0.1:7377");
+    assert!(!cfg.allowed_redirect_prefixes.is_empty());
 }
