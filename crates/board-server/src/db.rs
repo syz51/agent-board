@@ -59,6 +59,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0042_task_expedited.sql"),
     include_str!("../migrations/0043_board_reserve_exempt.sql"),
     include_str!("../migrations/0044_api_errors_task.sql"),
+    include_str!("../migrations/0045_dispatch_query_indexes.sql"),
 ];
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -517,11 +518,13 @@ pub(crate) fn ts(ms: i64) -> Timestamp {
 }
 
 /// SQL that is true when the agent in column `col` is live: seen within the stale period,
-/// or paused until a time still ahead. Expects the named parameters `:now` and `:cutoff`.
+/// or paused/ended while waiting for a usage-limit reset still ahead. Expects the named
+/// parameters `:now` and `:cutoff`.
 pub(crate) fn live_sql(col: &str) -> String {
     format!(
         "EXISTS (SELECT 1 FROM agents la WHERE la.id = {col} \
-         AND (la.last_seen > :cutoff OR (la.state = 'paused' AND la.paused_until > :now)))"
+         AND (la.last_seen > :cutoff \
+              OR (la.state IN ('paused', 'ended') AND la.paused_until > :now)))"
     )
 }
 
