@@ -1459,10 +1459,14 @@ duplicate links is refused (400 `invalid`), since its last item would take no re
   (each left out when the reading lacks it), `read` (age), `stop_at`, and while over
   `over` with `window` (`5h` or `week`), `percent`, `resets` (when known) and `action`.
   The size caps never cut it.
-- `GET /v1/events?since=&board=&limit=` → `[EventsPage]`. With
-  `Accept: text/event-stream`, streams events as SSE (`id: <seq>`, `data: <Event JSON>`),
-  resuming from `Last-Event-ID`, else from `since`. Events older than 365 days are pruned
-  (the newest event always stays), so the events just after an old `since` may be gone.
+- `GET /v1/events?since=&board=&type=&limit=` → `[EventsPage]` (`{events: [Event],
+  next_since}`, where each `[Event]` has `{seq, at, actor, board, task, type, payload}`).
+  Optional `type` is a comma-separated list of `[EventType]` values (for example
+  `board_updated,task_done`; `unknown`, empty segments and unrecognized names are refused
+  with 400 `invalid`; blank is ignored). With `Accept: text/event-stream`, streams events as
+  SSE (`id: <seq>`, `data: <Event JSON>`), resuming from `Last-Event-ID`, else from `since`,
+  and honoring `board` and `type`. Events older than 365 days are pruned (the newest event
+  always stays), so the events just after an old `since` may be gone.
 
 ### Usage
 
@@ -2086,6 +2090,12 @@ review, may rely on these shapes, which follow `/v1`'s compatibility rules:
   percentiles are `null` when nothing was measured. Without `--json` it prints a summary,
   says when the history starts more than an hour into the period asked, and adds one line
   per board.
+- `board log [--board <slug>] [--since <seq>] [--type <type>...] [--limit N] --json` →
+  `[EventsPage]` (`{events: [{seq, at, actor, board, task, type, payload}], next_since}`)
+  from `GET /v1/events`. `--type` is repeatable and comma-delimited, accepts any
+  `[EventType]` value (listed in `board log --help`), sends `type=<t1>,<t2>` to the server,
+  and also filters the returned page client-side so older servers that predate `type` still
+  return only matching events.
 - `board errors [--since T] [--code C] [--route R] [--grep TEXT] [--limit N] --json` →
   `[ErrorLog]` from `GET /v1/errors`. `--since` takes an RFC 3339 time, a date
   (`YYYY-MM-DD`, midnight UTC) or a duration back from now (`30m`, `12h`, `14d`); `--grep`
