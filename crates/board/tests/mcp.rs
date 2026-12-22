@@ -2489,3 +2489,88 @@ fn task_show_displays_answered_asks_and_handles_missing_asks_field() {
     assert_ne!(legacy["isError"], true, "{legacy}");
     assert!(text(&legacy).contains("factory-78"), "{legacy}");
 }
+
+#[test]
+fn board_status_shows_goal_without_full_7d_agent_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start();
+    stub.on(
+        "POST /v1/agents",
+        agent_fixture("t3:thread-1", DEVICE, board_proto::AgentState::Running),
+    );
+    let mut board = board_fixture("factory", &["github.com/o/r"]);
+    board.goal = "Ship clean board status output.".into();
+    board.home_devices = vec!["mac".parse().unwrap()];
+    stub.on("GET /v1/boards/factory", &board);
+    let agents: Vec<board_proto::Agent> = (0..200)
+        .map(|i| {
+            let state = if i < 198 {
+                board_proto::AgentState::Ended
+            } else {
+                board_proto::AgentState::Idle
+            };
+            let mut agent = agent_fixture(&format!("t3:a{i:03}"), "mac", state);
+            agent.last_seen = at() - chrono::TimeDelta::minutes(i);
+            agent
+        })
+        .collect();
+    stub.on("GET /v1/agents", &agents);
+
+    let home = home_for(dir.path(), &stub.url);
+    let cwd = dir.path().join("repo");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let mut mcp = Mcp::start(&home, &cwd);
+    mcp.request(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}),
+    );
+    mcp.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    let plain = mcp.call(2, "board_status", json!({"board": "factory"}));
+    assert_ne!(plain["isError"], true, "{plain}");
+    let plain_text = text(&plain);
+    assert!(
+        plain_text.contains(board::render::PEER_HEADER),
+        "plain board_status must frame goal in peer block: {plain_text}"
+    );
+    assert!(
+        plain_text.contains("\"field\":\"goal\"")
+            && plain_text.contains("Ship clean board status output."),
+        "plain board_status must show the board goal: {plain_text}"
+    );
+    assert!(
+        plain_text.lines().count() < 30,
+        "plain board_status with 200 agents must stay under 30 lines (got {}):\n{plain_text}",
+        plain_text.lines().count()
+    );
+    assert!(
+        plain_text.contains("t3:a000")
+            && plain_text.contains("t3:a017")
+            && !plain_text.contains("t3:a018")
+            && !plain_text.contains("t3:a197")
+            && plain_text.contains("t3:a198")
+            && plain_text.contains("t3:a199"),
+        "plain board_status must bound ended agents while keeping live ones: {plain_text}"
+    );
+    assert!(
+        plain_text.contains(
+            "left out 180 ended agents, seen before the ones listed: detailed lists every one"
+        ),
+        "{plain_text}"
+    );
+
+    let detailed = mcp.call(
+        3,
+        "board_status",
+        json!({"board": "factory", "detailed": true}),
+    );
+    assert_ne!(detailed["isError"], true, "{detailed}");
+    let detailed_text = text(&detailed);
+    assert!(
+        detailed_text.contains("Ship clean board status output.")
+            && detailed_text.contains("t3:a197")
+            && !detailed_text.contains("left out"),
+        "{detailed_text}"
+    );
+}
