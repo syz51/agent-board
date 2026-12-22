@@ -853,8 +853,9 @@ mod tests {
         let review = flat(&judge_brief(JudgeKind::Review, &board(), &[task(1000)]));
         assert!(review.contains("`after merge: <check>`"), "{review}");
         assert!(
-            review.contains("after merge: deploy/upgrade.sh --yes"),
-            "review prompt must name canonical zero-LLM deploy check: {review}"
+            review.contains("routine `agent-board` fleet deploys")
+                && review.contains("deploy/upgrade.sh --yes --ci main"),
+            "review prompt must decouple routine agent-board deploys from PR merge: {review}"
         );
         assert!(
             review.contains("title <= 120 chars")
@@ -867,9 +868,10 @@ mod tests {
         );
         assert!(
             after_merge.contains("deploy train")
-                && after_merge.contains("pulling GHCR")
+                && after_merge.contains("--ci")
+                && after_merge.contains("pulls GHCR")
                 && after_merge.contains("--no-restart-local"),
-            "after-merge prompt must cover deploy trains, GHCR default, and --no-restart-local: {after_merge}"
+            "after-merge prompt must cover deploy trains, --ci GHCR dispatch, and --no-restart-local: {after_merge}"
         );
         let worker = flat(&worker_brief(&board(), &task(1000), ""));
         assert!(
