@@ -539,6 +539,22 @@ pub struct Settings {
     /// preventing immediate `t=0` write-lock contention with reconnecting heartbeats
     /// (default 15; `0` runs the first tick immediately).
     pub sweeper_initial_delay_secs: u64,
+    /// Opt-in policy to auto-file deduplicated `signal` items on `feedback_board` for
+    /// repeated non-OS scheduled-job failures / online overdue jobs (`schedule:<job_key>`)
+    /// and non-Watchdog external alerts continuously firing past `alert_firing_after_secs`
+    /// (`alert:<alertname>:<host>`). Default `false`.
+    pub health_feedback_enabled: bool,
+    /// Consecutive failures of a non-OS scheduled job required before auto-filing
+    /// `schedule:<job_key>` feedback when `health_feedback_enabled` is true (default 2).
+    pub schedule_failure_threshold: u32,
+    /// Whether non-OS scheduled jobs that stay `overdue` while their host is online and
+    /// reporting (never while asleep or stale) also auto-file `schedule:<job_key>` feedback
+    /// when `health_feedback_enabled` is true (default `true`).
+    pub schedule_overdue_feedback: bool,
+    /// Continuous `'firing'` persistence window in seconds (ignoring `'pending'` and
+    /// `Watchdog`) before auto-filing `alert:<alertname>:<host>` feedback when
+    /// `health_feedback_enabled` is true (default 600s / 10m).
+    pub alert_firing_after_secs: u64,
     /// Automated scheduler evaluation and self-tuning settings loaded from
     /// `[scheduler.autotune]` (not `[defaults]`).
     #[serde(skip)]
@@ -599,6 +615,10 @@ impl Default for Settings {
             max_write_waiters: 64,
             write_queue_timeout_secs: 15,
             sweeper_initial_delay_secs: 15,
+            health_feedback_enabled: false,
+            schedule_failure_threshold: 2,
+            schedule_overdue_feedback: true,
+            alert_firing_after_secs: 600,
             scheduler_autotune: AutotuneConfig::default(),
         }
     }
@@ -662,6 +682,11 @@ impl Settings {
                 "sqlite_reader_cache_kib",
                 u64::from(self.sqlite_reader_cache_kib),
             ),
+            (
+                "schedule_failure_threshold",
+                u64::from(self.schedule_failure_threshold),
+            ),
+            ("alert_firing_after_secs", self.alert_firing_after_secs),
         ];
         if let Some((name, _)) = positive.iter().find(|(_, v)| *v == 0) {
             return Err(Error::Config(format!("defaults.{name} must be positive")));
@@ -804,6 +829,10 @@ impl Settings {
     pub(crate) fn effective_judge_batch_min_size(&self) -> usize {
         self.judge_batch_min_size.max(1)
     }
+
+    pub(crate) fn alert_firing_after_ms(&self) -> i64 {
+        secs_ms(self.alert_firing_after_secs)
+    }
 }
 
 fn secs_ms(secs: u64) -> i64 {
@@ -914,6 +943,8 @@ mod tests {
             "handoff_now_chars",
             "sqlite_writer_cache_kib",
             "sqlite_reader_cache_kib",
+            "schedule_failure_threshold",
+            "alert_firing_after_secs",
         ] {
             assert!(
                 ServerConfig::from_toml(&format!("db = \"b\"\n[defaults]\n{name} = 0")).is_err(),
@@ -1054,5 +1085,32 @@ mod tests {
         assert_eq!(custom.defaults.max_write_waiters, 0);
         assert_eq!(custom.defaults.write_queue_timeout_secs, 0);
         assert_eq!(custom.defaults.sweeper_initial_delay_secs, 0);
+    }
+
+    #[test]
+    fn parses_health_feedback_defaults_opt_in() {
+        let minimal = ServerConfig::from_toml("db = \"board.db\"").unwrap();
+        assert!(!minimal.defaults.health_feedback_enabled);
+        assert_eq!(minimal.defaults.schedule_failure_threshold, 2);
+        assert!(minimal.defaults.schedule_overdue_feedback);
+        assert_eq!(minimal.defaults.alert_firing_after_secs, 600);
+        assert_eq!(minimal.defaults.alert_firing_after_ms(), 600_000);
+
+        let custom = ServerConfig::from_toml(
+            r#"
+            db = "board.db"
+            [defaults]
+            health_feedback_enabled = true
+            schedule_failure_threshold = 3
+            schedule_overdue_feedback = false
+            alert_firing_after_secs = 900
+            "#,
+        )
+        .unwrap();
+        assert!(custom.defaults.health_feedback_enabled);
+        assert_eq!(custom.defaults.schedule_failure_threshold, 3);
+        assert!(!custom.defaults.schedule_overdue_feedback);
+        assert_eq!(custom.defaults.alert_firing_after_secs, 900);
+        assert_eq!(custom.defaults.alert_firing_after_ms(), 900_000);
     }
 }

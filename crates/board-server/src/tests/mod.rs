@@ -417,6 +417,18 @@ impl T {
             .unwrap()
     }
 
+    /// Runs the sweeper's opt-in health and schedule auto-feedback pass.
+    pub fn sweep_health_feedback(&self) -> crate::HealthFeedbackSweepSummary {
+        self.state
+            .db()
+            .write(
+                || self.state.now(),
+                self.state.settings(),
+                crate::ops::health::sweep_health_feedback,
+            )
+            .unwrap()
+    }
+
     /// Runs the sweeper's automated scheduler evaluation & self-tuning loop using the
     /// exact read-then-write split used in production.
     pub fn sweep_autotune(&self) -> Option<board_proto::SchedulerEvaluation> {

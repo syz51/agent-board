@@ -38,6 +38,7 @@ pub use config::{
 pub use db::Db;
 pub use error::Error;
 pub use ops::devices::DeviceInfo;
+pub use ops::health::HealthFeedbackSweepSummary;
 pub use ops::leases::globs_overlap;
 pub use ops::pathology::PathologySweepSummary;
 pub use ops::replay::{ReplayOptions, load_policy_config, replay_schedule};
@@ -202,6 +203,16 @@ pub fn spawn_sweeper(state: AppState) -> JoinHandle<()> {
                     // failure never blocks leases, run expiry, notices, or pruning.
                     if let Err(error) = state.write(ops::pathology::sweep_pathologies).await {
                         tracing::error!(%error, "pathology sweep failed");
+                    }
+                    if futures_util::FutureExt::now_or_never(state.stopped()).is_some() {
+                        continue;
+                    }
+                    // Opt-in health & schedule auto-feedback sweep (skipped with zero writer
+                    // contention when `defaults.health_feedback_enabled` is false).
+                    if state.settings().health_feedback_enabled
+                        && let Err(error) = state.write(ops::health::sweep_health_feedback).await
+                    {
+                        tracing::error!(%error, "health feedback sweep failed");
                     }
                     if futures_util::FutureExt::now_or_never(state.stopped()).is_some() {
                         continue;

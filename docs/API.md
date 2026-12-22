@@ -1989,21 +1989,33 @@ Generic, config-driven telemetry and scheduled-job endpoints shared by `board re
   valid `DeviceName` slug). Stores the latest snapshot per `(host, collector)` (default
   `collector = "host"`, `ttl_secs = 300`, range `30..=86400`), records an hourly resource
   rollup in `host_health_samples` (pruned at 30 days on write and during the minute sweep),
+  reconciles continuous `'firing'` persistence for external alerts (ignoring `Watchdog` and
+  non-firing states such as `"pending"`, with omitted `state` defaulting to `"firing"`),
   and emits `host_health_updated` over SSE whenever state-significant fields (alerts,
-  services, containers, backups, certs, vault, CI, network, or versions) change.
+  services, containers, backups, certs, vault, CI, network, or versions) change. When
+  `defaults.health_feedback_enabled` is `true`, non-Watchdog alerts continuously firing for
+  `>= alert_firing_after_secs` (default 600s / 10m) auto-file a single deduplicated `signal`
+  feedback item on `feedback_board` with signature `alert:<alertname>:<host>` (resetting
+  tracking state once resolved or non-firing).
 - `POST /v1/hosts/{host}/schedules` `[PostHostSchedules]` → `[HostSchedulesAck]`. Same
   authentication rules as `/health`. Upserts the full list of `[ScheduledJobReport]` entries
   (up to 500) for `(host, source)` (`launchd`, `systemd`, `t3`, `cron`, `github`, `board`,
   `other`), caps `last_error` at 2,048 UTF-8 bytes, diffs against stored rows to append
   ring-buffered execution/state transitions in `scheduled_job_history` (capped at 30 entries
-  per `job_key`), prunes jobs removed from that `(host, source)`, and emits
+  per `job_key`), tracks consecutive failure streaks (resetting on `ok` or disable), prunes
+  jobs removed from that `(host, source)`, and emits
   `schedules_updated` over SSE when state-significant fields change (non-routine state
   transitions, exit-code or `last_error` changes, `enabled` or `schedule_human`/normalized
   `schedule_raw` edits, or added/removed jobs), updating routine `ok <-> running` flips (with
   `None`/`0` exit codes), timestamp/run-count advances, ephemeral systemd `; next_elapse=...`
   segments, transient systemd `"Systemd timer"` `schedule_human` fallbacks (preserving the
   prior `schedule_human` while normalized `schedule_raw` is unchanged), and
-  `expected_interval_secs` jitter quietly. For `launchd` jobs that report a
+  `expected_interval_secs` jitter quietly. When `defaults.health_feedback_enabled` is `true`,
+  non-OS (`category != os`) enabled jobs reaching `>= schedule_failure_threshold` consecutive
+  failures (default 2) or staying `overdue` while their host is online/reporting (never while
+  asleep or stale; controlled by `schedule_overdue_feedback`) auto-file a single deduplicated
+  `signal` feedback item on `feedback_board` with signature `schedule:<job_key>`, attaching
+  host, source, exit code, and a secret-redacted `last_error` tail. For `launchd` jobs that report a
   monotonic `run_count`, the server tracks counter increments (and counter resets after
   reload/reboot, preserving `ok`, `last_run_at`, and `last_exit_code` when `run_count` drops
   to `0` after a prior run) so silent `exit 0` runs advance `last_run_at`, `next_run_at`, and
@@ -2273,5 +2285,6 @@ no nonce.
 | SQLite page cache size (`sqlite_writer_cache_kib`, `sqlite_reader_cache_kib`) | 32,768 KiB (32 MiB) on the writer, 8,192 KiB (8 MiB) per read connection |
 | Bounded async write queue (`max_write_waiters`, `write_queue_timeout_secs`) | 64 queued waiters behind the active writer (`0` allows 0 queued), 15 seconds max wait (`0` disables timeout); excess or timed-out writes fail fast with HTTP 503 and `Retry-After` |
 | Initial delay before the first sweeper tick after startup (`sweeper_initial_delay_secs`) | 15 seconds (`0` runs immediately) |
+| Opt-in auto-filing of deduplicated `board-feedback` items for repeated non-OS schedule failures/online overdue jobs and persistently firing non-Watchdog alerts (`health_feedback_enabled`, `schedule_failure_threshold`, `schedule_overdue_feedback`, `alert_firing_after_secs`) | `false` (off), 2 consecutive failures, `true` (overdue while online), 600 seconds (10 minutes) continuous firing |
 
 All defaults are server settings, tuned through the feedback loop (`DESIGN.md`).
