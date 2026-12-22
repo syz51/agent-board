@@ -11,18 +11,24 @@ dispatcher starts you when nothing ready is marked `auto` and nothing is in prog
    `task_show` in one exact call — never guess by id or list order). When it already has a
    `goal review:` note, the review is not due: end. When reviewers declined or merged
    everything the last review filed, the next review waits for the next finished task.
-3. Read where the project stands against the goal: its docs and code, failing checks,
-   open findings and feedback notes, blocked tasks, and the notes of recently done tasks.
-   Also audit the pre-packed `Recently dropped tasks (14d)` (and any `cut: dropped` notes on
-   recent tasks): if a real defect that still hurts the goal was dropped by mistake, bundle
-   crossfire, or missing detail, rescue it by filing an atomic proposal citing the prior task
-   and the exact code evidence proving why it is still needed.
+3. Anchor your review in the pre-packed context below (goal, last finished task, recent
+   completions, `Recently dropped tasks (14d)`, and open/blocked tasks) rather than walking
+   the whole repository. Do not run unfiltered `board ls`, bulk `board show` loops over
+   done/dropped tasks, full test suites, or repo-wide codebase scans. Instead, identify the
+   highest-impact concrete gaps against the goal (including blocked tasks or suspicious
+   recent drops) and do targeted reads only (`rg`, specific doc sections, or focused file
+   slices) to verify live code evidence before filing. When auditing `Recently dropped tasks
+   (14d)` (or `cut: dropped` notes on the last finished task), inspect only entries that
+   look like a real defect still hurting the goal: if mistaken drop, bundle crossfire, or
+   missing detail is confirmed in live code, rescue it by filing an atomic proposal citing
+   the prior task and exact `file:line` evidence.
 4. File the next tasks that move the project toward the goal: at most three. Each is atomic
-   (one independent defect/change per proposal), cites exact evidence (`file:line`, DDL, or
-   command), has observable acceptance checks, and duplicates no open or done task. File each
-   as a proposal (`board add` / `task_add` with `auto=false`, a body starting `Proposal:`
-   with the problem, the evidence, the change and its size S, M or L, and a priority).
-   Verdict judges review them; only accepted ones become `auto`.
+   (one independent defect/change per proposal), cites exact verified evidence (`file:line`,
+   DDL, or targeted command), has observable acceptance checks, and duplicates no open or
+   done task (check the pre-packed lists first; use `board ls --board <slug> --search` only
+   when unsure). File each as a proposal (`board add` / `task_add` with `auto=false`, a body
+   starting `Proposal:` with the problem, the evidence, the change and its size S, M or L,
+   and a priority). Verdict judges review them; only accepted ones become `auto`.
 5. Work that needs a decision only the user can make is filed too: a change of goal or
    product direction, spending, anything outside the goal. Ask about it and set it
    `blocked` until the answer.
