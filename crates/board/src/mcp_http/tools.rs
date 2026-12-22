@@ -160,7 +160,14 @@ const TOOLS: &[ToolSpec] = &[
                     s("Board slug (omit for all boards).", SLUG_MAX),
                     false,
                 ),
-                ("status", one_of(STATUSES, "Filter by status."), false),
+                (
+                    "status",
+                    s(
+                        "Filter by status or comma-separated statuses (open, doing, blocked, review, done, dropped); omit for non-closed (CLI --open).",
+                        crate::client::STATUS_LIST_MAX,
+                    ),
+                    false,
+                ),
                 (
                     "ready",
                     b("Only ready open tasks with all blockers done."),
@@ -1153,16 +1160,18 @@ impl FleetMcp {
             }
             "tasks_list" => {
                 let a: TasksListArgs = parse(name, args)?;
+                let closed = (!a.include_closed && a.status.is_empty()).then_some(false);
                 let q = TaskQuery {
                     board: a.board,
-                    status: a.status,
+                    status: None,
+                    statuses: a.status,
                     owner: None,
                     ready: a.ready.then_some(true),
                     proposal: a.proposal.then_some(true),
                     mine: None,
                     parent: a.parent,
                     live: a.live.then_some(true),
-                    closed: (!a.include_closed && a.status.is_none()).then_some(false),
+                    closed,
                     icebox: None,
                     q: a.q,
                     since: None,
@@ -2416,7 +2425,8 @@ struct BoardStatusArgs {
 #[serde(deny_unknown_fields)]
 struct TasksListArgs {
     board: Option<BoardSlug>,
-    status: Option<TaskStatus>,
+    #[serde(default, deserialize_with = "crate::client::deserialize_status_list")]
+    status: Vec<TaskStatus>,
     #[serde(default)]
     ready: bool,
     #[serde(default)]

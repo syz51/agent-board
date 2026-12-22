@@ -29,8 +29,8 @@ use board_proto::{
     ScheduleState, SchedulerEvaluation, SchedulerEvaluationsResponse, SchedulerPolicy,
     SchedulerPolicyResponse, SchedulerStats, SeenCursor, Snapshot, SnapshotFormat, SnapshotKind,
     Stats, SteerRunRequest, SteerRunResponse, StickyWake, Task, TaskAction, TaskDetail, TaskId,
-    TaskStatus, Timestamp, TouchResult, Touches, UpdateBoard, UpdateRun, UpdateTask, Updates,
-    Usage, UsageBucket, UsageReserve,
+    Timestamp, TouchResult, Touches, UpdateBoard, UpdateRun, UpdateTask, Updates, Usage,
+    UsageBucket, UsageReserve,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -942,7 +942,7 @@ async fn report_error(
 #[derive(Deserialize)]
 struct TasksQuery {
     board: Option<BoardSlug>,
-    status: Option<TaskStatus>,
+    status: Option<String>,
     owner: Option<AgentId>,
     ready: Option<bool>,
     proposal: Option<bool>,
@@ -976,7 +976,7 @@ async fn list_tasks(
     };
     let filter = TaskFilter {
         board: q.board,
-        status: q.status,
+        statuses: tasks::parse_statuses(q.status.as_deref())?,
         owner,
         ready: q.ready,
         proposal: q.proposal,

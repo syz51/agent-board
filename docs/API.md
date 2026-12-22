@@ -545,6 +545,11 @@ approval for another board is not one. An agent that has no such approval asks (
 - `GET /v1/tasks?board=&status=&owner=&ready=&proposal=&mine=&parent=&live=&closed=&q=&since=&after=&limit=` â
   `[Task]` list in list order: by priority, then the ranked tasks by `rank` (lower first),
   then the tasks without a rank by id number, then board. `mine=true` uses the `X-Board-Agent` header.
+  `status` accepts a single status (`status=open`) or a comma-separated list of statuses
+  (`status=open,doing,blocked`), returning tasks matching any listed status; invalid or
+  empty entries fail with 400 `invalid`, and `limit`/`after` pagination applies to the
+  filtered list. Servers that predate multi-status `status` return 400 `invalid` for a
+  comma-separated value; single-status requests are unchanged.
   `icebox=true` lists only cooled Icebox tasks (`cooled_at IS NOT NULL`); omitting `icebox` or
   passing `icebox=false` excludes cooled Icebox tasks from listings and from `ready=true`.
   Each `Task` also carries additive v2 backlog fields (all optional / defaulted for `/v1`
@@ -2087,6 +2092,10 @@ review, may rely on these shapes, which follow `/v1`'s compatibility rules:
   `board ls` without `--board` lists the tasks of every board, as before; unless
   `--parent` is given, its text then ends with `boards listed: <slugs>; name a board to
   narrow it`, the boards of the tasks it listed. The JSON output has no such line.
+  `--status <STATUS>` accepts a single status, a comma-separated list (`--status
+  open,doing,blocked`), or repeated flags (`--status open --status doing`), sending
+  `status=<comma-separated>` to `GET /v1/tasks`; MCP `task_list` accepts a single status,
+  a comma-separated string, or an array of statuses in `status`.
   `--open` sends `closed=false`, which leaves out the done and dropped tasks; it cannot
   go with `--status`. Without it the CLI lists tasks of every status.
   `--parent <id>` sends `parent=<id>`. Without `--json`, a task with children ends its line
