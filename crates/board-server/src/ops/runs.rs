@@ -2572,10 +2572,11 @@ fn is_registered_reviewer(
 ///
 /// Returns `Ok(Some(note))` if and only if:
 /// 1. The task is currently in `review`.
-/// 2. Its newest `decision` note carrying a `review:` verdict was written **after** the
-///    task's latest move to `review`.
-/// 3. That verdict is `review: pass` (a `review: fail` or `review: void`—even from a run
-///    that exited `succeeded`—never counts as a standing pass).
+/// 2. Its newest `decision` note carrying an authoritative `review:` verdict was written
+///    **after** the task's latest move to `review` (non-dispatcher `review: void` notes are
+///    ignored because only `dispatch:<device>` may void a review pass).
+/// 3. That verdict is `review: pass` (a `review: fail` or a dispatcher `review: void`—even
+///    from a run that exited `succeeded`—never counts as a standing pass).
 /// 4. The note's author is not the task's owner and matches either a registered `review`
 ///    [`Run`] for `task_id` (on any device) or a legacy registered review judge.
 pub(crate) fn standing_review_pass(cx: &Ctx<'_>, task_id: &TaskId) -> Result<Option<Note>> {
@@ -2642,6 +2643,9 @@ pub(crate) fn standing_review_pass_for_task(
 
     let Some((note, note_seq, verdict)) = decision_notes.into_iter().find_map(|(note, seq)| {
         let verdict = review_verdict(&note.text)?;
+        if verdict == ReviewVerdict::Void && note.agent.source() != AgentSource::Dispatch {
+            return None;
+        }
         Some((note, seq, verdict))
     }) else {
         return Ok(None);

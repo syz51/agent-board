@@ -24,9 +24,9 @@ use crate::daemon::judges::{
     AFTER_MERGE_READY_NOTE, AdvanceOutcome, DispatchAskOutcome, JUDGE_NOTE, Merge, PassedPr,
     ReviewVerdict, advance_pr, after_merge_checks, after_merge_loop_detected,
     after_merge_ready_info, check_shared_pr_merge_gate, collect_pass_checks,
-    format_after_merge_ready_note, handle_dispatch_ask_answer, has_after_merge_ready_note_after,
-    invalidates_review_pass, parked_in_review_at, passed_pr, passed_summary, reopen_passed_task,
-    review_verdict,
+    decision_review_verdict, format_after_merge_ready_note, handle_dispatch_ask_answer,
+    has_after_merge_ready_note_after, invalidates_review_pass, parked_in_review_at, passed_pr,
+    passed_summary, reopen_passed_task,
 };
 use crate::daemon::{Worker, add_note, clip_note, reopen_held_task};
 use crate::gh::{Checks, Gh, PrState, PullRequest};
@@ -1523,18 +1523,21 @@ pub(crate) enum StandingReview<'a> {
 /// - a registered managed `review` [`Run`] for this task (on any device), or
 /// - a legacy review judge noted by any device's `dispatch:<device>` agent.
 ///
+/// Only a dispatcher (`dispatch:<device>`) may author `review: void`; a `review: void`
+/// decision note from any other agent is ignored so it neither withdraws a standing pass
+/// nor reopens a task in `review`.
+///
 /// Mirrors `board-server`'s `ops::runs::standing_review_pass` so cross-device handoffs
 /// between worker, reviewer, and merger work seamlessly without trusting unverified notes.
 pub(crate) fn standing_review<'a>(
     detail: &'a TaskDetail,
     review_runs: &[Run],
 ) -> StandingReview<'a> {
-    let newest = detail.notes.iter().rev().find_map(|n| {
-        (n.kind == NoteKind::Decision)
-            .then(|| review_verdict(&n.text))
-            .flatten()
-            .map(|verdict| (n, verdict))
-    });
+    let newest = detail
+        .notes
+        .iter()
+        .rev()
+        .find_map(|n| decision_review_verdict(n).map(|verdict| (n, verdict)));
     let Some((note, verdict)) = newest else {
         return StandingReview::Waits;
     };
@@ -6020,6 +6023,444 @@ mod tests {
         assert!(
             matches!(out_auto_timeout, MergeOutcome::FallbackToAfterMergeJudge { ref reason } if reason.contains("stayed pending past 90m")),
             "automatic-CI repo must still fall back after 90m DEPLOY_IMAGE_WAIT: {out_auto_timeout:?}"
+        );
+
+        state.shutdown();
+        server_handle.abort();
+    }
+
+    #[test]
+    fn standing_review_ignores_non_dispatcher_void_and_accepts_dispatcher_void() {
+        let pass = note(
+            2,
+            "antigravity:rev-1",
+            NoteKind::Decision,
+            "review: pass. Clean diff.\npr: none",
+            "2026-11-08T12:00:00Z",
+        );
+        let parked_before = json!([{
+            "seq": 9, "at": "2026-11-08T11:00:00Z", "board": "factory", "actor": "t3:worker",
+            "type": "task_updated", "task": "factory-7",
+            "payload": {"from": "doing", "to": "review"},
+        }]);
+        let run = review_run("antigravity:rev-1", RunState::Succeeded);
+
+        for spoof_agent in ["t3:worker", "antigravity:rev-1", "t3:unrelated"] {
+            let spoof_void = note(
+                3,
+                spoof_agent,
+                NoteKind::Decision,
+                "review: void. Unauthorized.",
+                "2026-11-08T12:30:00Z",
+            );
+            // Without a prior pass: stays Waits (must NOT withdraw).
+            let d_no_pass = detail(vec![spoof_void.clone()], parked_before.clone());
+            assert_eq!(
+                standing_review(&d_no_pass, std::slice::from_ref(&run)),
+                StandingReview::Waits,
+                "non-dispatcher ({spoof_agent}) review: void without prior pass must stay Waits"
+            );
+
+            // With a prior standing pass: pass still stands.
+            let d_with_pass = detail(vec![pass.clone(), spoof_void], parked_before.clone());
+            assert!(
+                matches!(
+                    standing_review(&d_with_pass, std::slice::from_ref(&run)),
+                    StandingReview::Passed(n) if n.id == 2
+                ),
+                "non-dispatcher ({spoof_agent}) review: void must not withdraw standing pass"
+            );
+        }
+
+        // Dispatcher's review: void withdraws the pass.
+        for dispatch_agent in ["dispatch:mac-air", "dispatch:mac-pro"] {
+            let disp_void = note(
+                4,
+                dispatch_agent,
+                NoteKind::Decision,
+                "decision: review: void. Conflict.",
+                "2026-11-08T12:45:00Z",
+            );
+            let d_void = detail(vec![pass.clone(), disp_void], parked_before.clone());
+            assert_eq!(
+                standing_review(&d_void, std::slice::from_ref(&run)),
+                StandingReview::Withdrawn,
+                "dispatcher ({dispatch_agent}) review: void must withdraw"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_merge_reopens_only_on_dispatcher_void_not_other_agents() {
+        use board_proto::{
+            AddNote, AgentRole, CreateBoard, CreateRun, CreateTask, DeviceName, Priority,
+            RegisterAgent, Runtime, UpdateRun, UpdateTask,
+        };
+        use board_server::{AppState, Db, ManualClock, ServerConfig};
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        struct PendingPrGh;
+
+        impl Gh for PendingPrGh {
+            fn view<'a>(
+                &'a self,
+                _project: &'a Path,
+                pr: &'a str,
+            ) -> BoxFuture<'a, Result<crate::gh::PullRequest>> {
+                let url = pr.to_owned();
+                Box::pin(async move {
+                    Ok(crate::gh::PullRequest {
+                        url,
+                        state: crate::gh::PrState::Open,
+                        draft: false,
+                        base_ref: "main".to_owned(),
+                        head_ref: "feat/void-test".to_owned(),
+                        head_oid: "2222222222222222222222222222222222222222".to_owned(),
+                        cross_repository: false,
+                        merge_commit: None,
+                        merge_state: crate::gh::MergeState::Clean,
+                        review_decision: crate::gh::ReviewDecision::Approved,
+                        checks: Checks::Pending,
+                        passed_checks: Vec::new(),
+                    })
+                })
+            }
+
+            fn ready<'a>(&'a self, _project: &'a Path, _pr: &'a str) -> BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn update_branch<'a>(
+                &'a self,
+                _project: &'a Path,
+                _pr: &'a str,
+            ) -> BoxFuture<'a, Result<crate::gh::Updated>> {
+                Box::pin(async { Ok(crate::gh::Updated::Done) })
+            }
+
+            fn merge<'a>(
+                &'a self,
+                _project: &'a Path,
+                _pr: &'a str,
+                _head: &'a str,
+            ) -> BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn commit_check_status<'a>(
+                &'a self,
+                _project: &'a Path,
+                _pr_url: Option<&'a str>,
+                _sha: &'a str,
+                _check_name: &'a str,
+            ) -> BoxFuture<'a, Result<Checks>> {
+                Box::pin(async { Ok(Checks::Pending) })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("board.db");
+        let db = Db::open(&db_path).unwrap();
+        let now: Timestamp = "2026-11-25T12:00:00Z".parse().unwrap();
+        let clock = Arc::new(ManualClock::new(now));
+        let state = AppState::new(db, &ServerConfig::new(db_path), clock.clone());
+        let dev: DeviceName = "mac-air".parse().unwrap();
+        let token = state.create_device(&dev, true).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_state = state.clone();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, board_server::app(srv_state)).await;
+        });
+
+        let base_url = format!("http://{addr}");
+        let client_as =
+            |agent: Option<AgentId>| Client::new(&base_url, token.clone(), agent, None).unwrap();
+        let worker_id: AgentId = "t3:worker-1".parse().unwrap();
+        let review_id: AgentId = "antigravity:rev-1".parse().unwrap();
+        let outsider_id: AgentId = "t3:outsider-1".parse().unwrap();
+        let dispatch_id: AgentId = "dispatch:mac-air".parse().unwrap();
+        let dispatch_client = client_as(Some(dispatch_id.clone()));
+        let worker_client = client_as(Some(worker_id.clone()));
+        let review_client = client_as(Some(review_id.clone()));
+        let outsider_client = client_as(Some(outsider_id.clone()));
+
+        for (c, id, role) in [
+            (&worker_client, &worker_id, AgentRole::Worker),
+            (&review_client, &review_id, AgentRole::Worker),
+            (&outsider_client, &outsider_id, AgentRole::Worker),
+            (&dispatch_client, &dispatch_id, AgentRole::Coordinator),
+        ] {
+            c.register(&RegisterAgent {
+                id: id.clone(),
+                runtime: Runtime::Antigravity,
+                device: dev.clone(),
+                role,
+                title: None,
+                repo: Some("github.com/o/r".into()),
+                branch: None,
+                cwd: None,
+                native_ids: BTreeMap::new(),
+                forked_from: None,
+            })
+            .await
+            .unwrap();
+        }
+        let board = dispatch_client
+            .create_board(&CreateBoard {
+                slug: "factory".parse().unwrap(),
+                title: "Factory".into(),
+                goal: "Ship".into(),
+                autopilot: true,
+                temporary: false,
+                repos: vec!["github.com/o/r".into()],
+                home_devices: vec![dev.clone()],
+            })
+            .await
+            .unwrap();
+
+        let create_in_review = |title: &str| {
+            let worker_client = worker_client.clone();
+            let worker_id = worker_id.clone();
+            let title = title.to_owned();
+            async move {
+                let created = worker_client
+                    .create_task(&CreateTask {
+                        board: "factory".parse().unwrap(),
+                        title,
+                        body: "Ship change".into(),
+                        acceptance: "cargo test".into(),
+                        priority: Priority::P2,
+                        parent: None,
+                        blockers: vec![],
+                        auto: Some(true),
+                        not_before: None,
+                        rank: None,
+                        rank_top: false,
+                        claim: true,
+                        agent: worker_id.clone(),
+                        repo: Some("github.com/o/r".into()),
+                        weight: None,
+                        resource_units: None,
+                        requires: vec![],
+                        tolerations: vec![],
+                        conflict_keys: vec![],
+                        affinity: None,
+                        preferred_runner: None,
+                        origin: None,
+                        size: None,
+                        before: None,
+                        after: None,
+                        expedited: None,
+                    })
+                    .await
+                    .unwrap();
+                let _ = worker_client
+                    .update_task(
+                        &created.id,
+                        &UpdateTask {
+                            agent: Some(worker_id.clone().into()),
+                            version: created.version,
+                            status: Some(TaskStatus::Review),
+                            title: None,
+                            body: None,
+                            acceptance: None,
+                            priority: None,
+                            blockers: None,
+                            blocked_reason: None,
+                            auto: None,
+                            not_before: None,
+                            rank: None,
+                            owner: None,
+                            reason: None,
+                            repo: None,
+                            weight: None,
+                            resource_units: None,
+                            requires: None,
+                            tolerations: None,
+                            conflict_keys: None,
+                            affinity: None,
+                            preferred_runner: None,
+                            size: None,
+                            cooled: None,
+                            before: None,
+                            after: None,
+                            expedited: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                created.id
+            }
+        };
+
+        let runner = DeterministicRunner::new();
+        let mut merges = BTreeMap::new();
+        let project_for = |_: &Task| dir.path().to_path_buf();
+
+        // 1. Task in review with NO prior pass: owner, judge, and unrelated agent each post
+        //    `review: void` -> runner MUST NOT withdraw/reopen it (stays Review).
+        let unpassed = create_in_review("Unpassed review task").await;
+        for (c, id) in [
+            (&worker_client, &worker_id),
+            (&review_client, &review_id),
+            (&outsider_client, &outsider_id),
+        ] {
+            c.add_note(
+                &unpassed,
+                &AddNote {
+                    agent: id.clone(),
+                    kind: NoteKind::Decision,
+                    text: format!("review: void. Spoofed by {id}."),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let out_unpassed = runner
+            .execute_merge(
+                &board,
+                &unpassed,
+                &dispatch_id,
+                &dispatch_client,
+                &PendingPrGh,
+                project_for,
+                &mut merges,
+                now,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(out_unpassed, MergeOutcome::Noop { .. }),
+            "non-dispatcher review: void on unpassed task must Noop, got {out_unpassed:?}"
+        );
+        assert_eq!(
+            dispatch_client.task(&unpassed).await.unwrap().task.status,
+            TaskStatus::Review,
+            "non-dispatcher review: void must not reopen task"
+        );
+
+        // 2. Task in review WITH a standing pass: non-dispatcher review: void notes from owner,
+        //    judge, and unrelated agent must NOT withdraw or reopen it; checks remain Deferred.
+        let passed = create_in_review("Passed review task").await;
+        let rev_run = dispatch_client
+            .create_run(&CreateRun {
+                task_id: Some(passed.clone()),
+                board: Some("factory".parse().unwrap()),
+                kind: RunKind::Review,
+                origin: RunOrigin::Managed,
+                device: dev.clone(),
+                runner: "acp".into(),
+                agent_id: Some(review_id.clone()),
+                state: Some(RunState::Running),
+                lease_ttl_secs: Some(300),
+                lease_expires_at: None,
+                worktree_branch: None,
+                cwd: None,
+                title: Some("review".into()),
+                attach_hint: None,
+                cost_units: 2,
+                policy_version: None,
+                conflict_keys: vec![],
+            })
+            .await
+            .unwrap();
+        review_client
+            .add_note(
+                &passed,
+                &AddNote {
+                    agent: review_id.clone(),
+                    kind: NoteKind::Decision,
+                    text: "review: pass. LGTM.\npr: https://github.com/o/r/pull/42".into(),
+                },
+            )
+            .await
+            .unwrap();
+        dispatch_client
+            .update_run(
+                &rev_run.id,
+                &UpdateRun {
+                    state: Some(RunState::Succeeded),
+                    outcome: Some(Some(json!({"status": "review_pass"}))),
+                    ..UpdateRun::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        for (c, id) in [
+            (&worker_client, &worker_id),
+            (&review_client, &review_id),
+            (&outsider_client, &outsider_id),
+        ] {
+            c.add_note(
+                &passed,
+                &AddNote {
+                    agent: id.clone(),
+                    kind: NoteKind::Decision,
+                    text: format!("review: void. Spoofed by {id}."),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let out_passed = runner
+            .execute_merge(
+                &board,
+                &passed,
+                &dispatch_id,
+                &dispatch_client,
+                &PendingPrGh,
+                project_for,
+                &mut merges,
+                now,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(out_passed, MergeOutcome::Deferred { .. }),
+            "standing pass must survive non-dispatcher review: void and defer on pending checks, got {out_passed:?}"
+        );
+        assert_eq!(
+            dispatch_client.task(&passed).await.unwrap().task.status,
+            TaskStatus::Review
+        );
+
+        // 3. Dispatcher's own `review: void` DOES withdraw the pass and set the task `open`.
+        dispatch_client
+            .add_note(
+                &passed,
+                &AddNote {
+                    agent: dispatch_id.clone(),
+                    kind: NoteKind::Decision,
+                    text: "decision: review: void. Reopened by dispatcher.".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let out_reopened = runner
+            .execute_merge(
+                &board,
+                &passed,
+                &dispatch_id,
+                &dispatch_client,
+                &PendingPrGh,
+                project_for,
+                &mut merges,
+                now,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(out_reopened, MergeOutcome::Reopened { .. }),
+            "dispatcher review: void must reopen task, got {out_reopened:?}"
+        );
+        assert_eq!(
+            dispatch_client.task(&passed).await.unwrap().task.status,
+            TaskStatus::Open,
+            "dispatcher review: void must set task open"
         );
 
         state.shutdown();

@@ -1027,7 +1027,7 @@ async fn standing_review_pass_verifies_registered_review_run_across_devices_and_
     let linux_token = create_device(&t, "linux-runner").await;
     t.board("factory", &[REPO]).await;
     t.register(WORKER, Some(REPO), None).await;
-    for agent in [REVIEWER, OUTSIDER] {
+    for agent in [REVIEWER, OUTSIDER, DISPATCH_LINUX] {
         let (s, v) = send_as_device(
             &t,
             &linux_token,
@@ -1181,8 +1181,9 @@ async fn standing_review_pass_verifies_registered_review_run_across_devices_and_
         "older review: pass before latest move to review must not stand"
     );
 
-    // New `review: pass` stands, then `review: void` withdraws it.
-    let (s, _) = send_as_device(
+    // New `review: pass` stands; non-dispatcher `review: void` notes (owner, judge,
+    // unrelated agent) must NOT withdraw it, while a dispatcher's `review: void` DOES.
+    let (s, pass2) = send_as_device(
         &t,
         &linux_token,
         "POST",
@@ -1191,19 +1192,74 @@ async fn standing_review_pass_verifies_registered_review_run_across_devices_and_
         Some(json!({ "agent": REVIEWER, "kind": "decision", "text": "decision: review: pass. Ready" })),
     )
     .await;
-    assert_eq!(s, 200);
-    assert!(t.standing_review_pass(&task_id).is_some());
+    assert_eq!(s, 200, "{pass2}");
+    let pass2_id = pass2["id"].as_i64().unwrap();
+    assert_eq!(
+        t.standing_review_pass(&task_id).map(|n| n.id),
+        Some(pass2_id)
+    );
 
-    let (s, _) = send_as_device(
+    // Task owner's `review: void` does not withdraw the standing pass.
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{task_id}/notes"),
+        Some(WORKER),
+        Some(json!({ "agent": WORKER, "kind": "decision", "text": "review: void: owner attempt" })),
+    )
+    .await;
+    assert_eq!(
+        t.standing_review_pass(&task_id).map(|n| n.id),
+        Some(pass2_id),
+        "owner review: void must not withdraw standing pass"
+    );
+
+    // Registered judge's `review: void` does not withdraw the standing pass.
+    let (s, v) = send_as_device(
         &t,
         &linux_token,
         "POST",
         &format!("/v1/tasks/{task_id}/notes"),
         Some(REVIEWER),
-        Some(json!({ "agent": REVIEWER, "kind": "decision", "text": "review: void: PR closed" })),
+        Some(
+            json!({ "agent": REVIEWER, "kind": "decision", "text": "review: void: judge attempt" }),
+        ),
     )
     .await;
-    assert_eq!(s, 200);
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(
+        t.standing_review_pass(&task_id).map(|n| n.id),
+        Some(pass2_id),
+        "judge review: void must not withdraw standing pass"
+    );
+
+    // Unrelated outsider's `review: void` does not withdraw the standing pass.
+    let (s, v) = send_as_device(
+        &t,
+        &linux_token,
+        "POST",
+        &format!("/v1/tasks/{task_id}/notes"),
+        Some(OUTSIDER),
+        Some(json!({ "agent": OUTSIDER, "kind": "decision", "text": "review: void: outsider attempt" })),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(
+        t.standing_review_pass(&task_id).map(|n| n.id),
+        Some(pass2_id),
+        "unrelated agent review: void must not withdraw standing pass"
+    );
+
+    // Dispatcher's own `review: void` DOES withdraw the standing pass.
+    let (s, v) = send_as_device(
+        &t,
+        &linux_token,
+        "POST",
+        &format!("/v1/tasks/{task_id}/notes"),
+        Some(DISPATCH_LINUX),
+        Some(json!({ "agent": DISPATCH_LINUX, "kind": "decision", "text": "review: void: PR closed" })),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
     assert_eq!(t.standing_review_pass(&task_id), None);
 }
 
