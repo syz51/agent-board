@@ -1,5 +1,7 @@
 //! `board lease` warnings name each overlapping lease's task, its status and its holder.
 
+#![allow(clippy::disallowed_methods)]
+
 mod common;
 
 use board_proto::{AgentState, Lease, LeaseResult, TaskDetail, TaskStatus};
@@ -46,6 +48,7 @@ fn overlaps_name_the_task_its_status_and_the_holders_handle() {
             blocks: vec![],
             children: vec![],
             child_tasks: vec![],
+            asks: vec![],
             history: vec![],
             handles: Default::default(),
         },
@@ -129,6 +132,7 @@ fn renewing_an_earlier_lease_says_earlier_lease_holds_over_a_later_peer() {
             blocks: vec![],
             children: vec![],
             child_tasks: vec![],
+            asks: vec![],
             history: vec![],
             handles: Default::default(),
         },
@@ -357,6 +361,7 @@ fn lease_without_origin_uses_task_repo_or_single_board_repo() {
             blocks: vec![],
             children: vec![],
             child_tasks: vec![],
+            asks: vec![],
             history: vec![],
             handles: Default::default(),
         },
@@ -376,6 +381,7 @@ fn lease_without_origin_uses_task_repo_or_single_board_repo() {
             blocks: vec![],
             children: vec![],
             child_tasks: vec![],
+            asks: vec![],
             history: vec![],
             handles: Default::default(),
         },
@@ -389,6 +395,7 @@ fn lease_without_origin_uses_task_repo_or_single_board_repo() {
             blocks: vec![],
             children: vec![],
             child_tasks: vec![],
+            asks: vec![],
             history: vec![],
             handles: Default::default(),
         },
@@ -403,6 +410,7 @@ fn lease_without_origin_uses_task_repo_or_single_board_repo() {
             blocks: vec![],
             children: vec![],
             child_tasks: vec![],
+            asks: vec![],
             history: vec![],
             handles: Default::default(),
         },
@@ -511,4 +519,302 @@ fn lease_without_origin_uses_task_repo_or_single_board_repo() {
     let err = stderr(&out);
     assert!(err.contains("database busy"), "{err}");
     assert!(stub.requests_to("POST /v1/leases").is_empty());
+}
+
+#[test]
+fn leases_list_shows_holder_task_glob_and_expiry_and_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start();
+    let home = home_for(dir.path(), &stub.url);
+    let repo = git_repo(dir.path(), "git@github.com:acme/web.git");
+
+    stub.on(
+        &format!("GET /v1/agents/{}", enc(ME)),
+        agent_fixture(ME, DEVICE, AgentState::Running),
+    );
+    let mut peer = agent_fixture(PEER, DEVICE, AgentState::Running);
+    peer.handle = "t3:peer".into();
+    stub.on(&format!("GET /v1/agents/{}", enc(PEER)), peer);
+    let mut task = task_fixture("acme-7", "List test");
+    task.status = TaskStatus::Doing;
+    stub.on(
+        "GET /v1/tasks/acme-7",
+        TaskDetail {
+            task,
+            notes: vec![],
+            evidence: vec![],
+            blocks: vec![],
+            children: vec![],
+            child_tasks: vec![],
+            asks: vec![],
+            history: vec![],
+            handles: Default::default(),
+        },
+    );
+    stub.on(
+        "GET /v1/leases",
+        vec![
+            lease(101, PEER, Some("acme-7"), "src/api.rs"),
+            lease(102, ME, None, "main-merge"),
+        ],
+    );
+
+    let out = board(
+        &home,
+        &repo,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["leases", "--board", "acme"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    assert!(
+        lines[0].starts_with(
+            "lease #101 github.com/acme/web \"src/api.rs\" for acme-7 (doing) by t3:peer expires in "
+        ),
+        "{}",
+        lines[0]
+    );
+    assert!(
+        lines[1].starts_with(
+            "lease #102 github.com/acme/web \"main-merge\" for no task by t3:thre expires in "
+        ),
+        "{}",
+        lines[1]
+    );
+    let q = stub.requests_to("GET /v1/leases")[0].query_pairs();
+    assert_eq!(q["board"], "acme");
+    assert!(!q.contains_key("mine"));
+
+    // --mine and --json forward mine=true and emit the JSON array of leases.
+    stub.clear();
+    let out = board(
+        &home,
+        &repo,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["leases", "--mine", "--task", "acme-7", "--json"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let q = stub.requests_to("GET /v1/leases")[0].query_pairs();
+    assert_eq!(q["mine"], "true");
+    assert_eq!(q["task"], "acme-7");
+    let parsed: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(parsed.as_array().unwrap().len(), 2);
+
+    // Empty lease list prints "no leases".
+    stub.on("GET /v1/leases", Vec::<Lease>::new());
+    let out = board(
+        &home,
+        &repo,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["leases"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "no leases");
+}
+
+#[test]
+fn unlease_and_lease_release_drop_by_id_or_glob() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start();
+    let home = home_for(dir.path(), &stub.url);
+    let repo = git_repo(dir.path(), "git@github.com:acme/web.git");
+
+    stub.on(
+        &format!("GET /v1/agents/{}", enc(ME)),
+        agent_fixture(ME, DEVICE, AgentState::Running),
+    );
+    stub.on_status("DELETE /v1/leases/42", 204, "");
+    stub.on_status("DELETE /v1/leases/43", 204, "");
+
+    // `board unlease 42` and `board lease --release #43` call DELETE directly without listing.
+    let out = board(
+        &home,
+        &repo,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["unlease", "42"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "released lease #42");
+    assert_eq!(stub.requests_to("DELETE /v1/leases/42").len(), 1);
+    assert!(stub.requests_to("GET /v1/leases").is_empty());
+
+    stub.clear();
+    let out = board(
+        &home,
+        &repo,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["lease", "--release", "#43", "--json"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&stdout(&out)).unwrap(),
+        serde_json::json!({ "released": [43] })
+    );
+    assert_eq!(stub.requests_to("DELETE /v1/leases/43").len(), 1);
+
+    // Releasing by glob looks up caller's active leases and deletes the matching id.
+    stub.clear();
+    stub.on("GET /v1/leases", vec![lease(42, ME, None, "main-merge")]);
+    let out = board(
+        &home,
+        &repo,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["unlease", "main-merge"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out).trim(),
+        "released lease #42 github.com/acme/web \"main-merge\""
+    );
+    assert_eq!(
+        stub.requests_to("GET /v1/leases")[0].query_pairs()["mine"],
+        "true"
+    );
+    assert_eq!(stub.requests_to("DELETE /v1/leases/42").len(), 1);
+
+    // Unknown glob errors with an actionable hint and sends no DELETE.
+    stub.clear();
+    let out = board(
+        &home,
+        &repo,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["lease", "--release", "does-not-exist"],
+        "",
+    );
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("no active lease matching \"does-not-exist\"")
+            && err.contains("board leases --mine"),
+        "{err}"
+    );
+    assert!(stub.requests_to("DELETE /v1/leases/42").is_empty());
+
+    // Duplicate glob across two repos is disambiguated by current repo, and refused when outside both.
+    let mut other_repo_lease = lease(43, ME, None, "main-merge");
+    other_repo_lease.repo = "github.com/acme/ops".into();
+    stub.on(
+        "GET /v1/leases",
+        vec![lease(42, ME, None, "main-merge"), other_repo_lease],
+    );
+    stub.clear();
+    let out = board(
+        &home,
+        &repo,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["unlease", "main-merge"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stub.requests_to("DELETE /v1/leases/42").len(), 1);
+
+    let neutral = tempfile::tempdir().unwrap();
+    stub.clear();
+    let out = board(
+        &home,
+        neutral.path(),
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["unlease", "main-merge"],
+        "",
+    );
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("multiple active leases match \"main-merge\"")
+            && err.contains("#42")
+            && err.contains("#43"),
+        "{err}"
+    );
+}
+
+#[test]
+fn lease_refuses_subcommand_word_when_no_path_exists_and_allows_existing_or_force() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start();
+    let home = home_for(dir.path(), &stub.url);
+    let repo = git_repo(dir.path(), "git@github.com:acme/web.git");
+
+    stub.on(
+        &format!("GET /v1/agents/{}", enc(ME)),
+        agent_fixture(ME, DEVICE, AgentState::Running),
+    );
+    stub.on(
+        "POST /v1/leases",
+        LeaseResult {
+            leases: vec![lease(99, ME, None, "list")],
+            conflicts: vec![],
+            later_conflicts: vec![],
+            warning: None,
+        },
+    );
+
+    // Mistyped subcommands like `board lease list agent-board` refuse without creating leases.
+    for word in ["list", "ls", "release", "show", "rm"] {
+        stub.clear();
+        let out = board(
+            &home,
+            &repo,
+            &[("T3CODE_THREAD_ID", "thread-1")],
+            &["lease", word, "agent-board"],
+            "",
+        );
+        assert!(!out.status.success(), "{word} should be refused");
+        let err = stderr(&out);
+        assert!(
+            err.contains("looks like a subcommand")
+                && err.contains("board leases")
+                && err.contains("board unlease")
+                && err.contains("--force"),
+            "{word}: {err}"
+        );
+        assert!(
+            stub.requests_to("POST /v1/leases").is_empty(),
+            "{word} must not create a lease"
+        );
+    }
+
+    // `--force` overrides the guard when genuinely leasing a non-existent path.
+    stub.clear();
+    let out = board(
+        &home,
+        &repo,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["lease", "--force", "list"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stub.requests_to("POST /v1/leases").len(), 1);
+
+    // A non-subcommand sentinel like `main-merge` works without `--force`.
+    stub.clear();
+    let out = board(
+        &home,
+        &repo,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["lease", "main-merge"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stub.requests_to("POST /v1/leases").len(), 1);
+
+    // If a file or directory named `list` actually exists in the checkout, it is allowed.
+    std::fs::write(repo.join("list"), "real file\n").unwrap();
+    stub.clear();
+    let out = board(
+        &home,
+        &repo,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["lease", "list"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stub.requests_to("POST /v1/leases").len(), 1);
 }

@@ -9,6 +9,7 @@ mod health;
 mod ids;
 mod limits;
 mod model;
+mod redact;
 mod repo;
 
 pub use api::*;
@@ -16,6 +17,7 @@ pub use health::*;
 pub use ids::*;
 pub use limits::*;
 pub use model::*;
+pub use redact::{redact_secrets, redact_tail};
 pub use repo::{REPO_KEY_MAX, normalize_repo};
 
 /// Version prefix of every API path.

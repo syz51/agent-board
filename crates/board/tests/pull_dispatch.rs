@@ -182,7 +182,8 @@ impl TestServer {
         let db_path = dir.path().join("board.db");
         let db = Db::open(&db_path).unwrap();
         let clock = ManualClock::new(t0());
-        let config = ServerConfig::new(db_path);
+        let mut config = ServerConfig::new(db_path);
+        config.defaults.sweeper_initial_delay_secs = 0;
         let state = AppState::new(db, &config, Arc::new(clock.clone()));
         let user_dev: DeviceName = "admin-user".parse().unwrap();
         let user_token = state.create_device(&user_dev, true).unwrap();
@@ -423,8 +424,12 @@ async fn make_reviewed_task(
     device_name: &str,
     device_token: &str,
 ) -> TaskId {
-    let worker_id: AgentId = "antigravity:worker-done".parse().unwrap();
-    let reviewer_id: AgentId = "antigravity:reviewer-1".parse().unwrap();
+    let worker_id: AgentId = format!("antigravity:worker-done-{device_name}")
+        .parse()
+        .unwrap();
+    let reviewer_id: AgentId = format!("antigravity:reviewer-1-{device_name}")
+        .parse()
+        .unwrap();
     let worker_client = server.device_client(device_token, Some(worker_id.clone()));
     let reviewer_client = server.device_client(device_token, Some(reviewer_id.clone()));
     let dispatch_agent = AgentId::dispatch(&device_name.parse().unwrap());
@@ -1453,6 +1458,192 @@ async fn sticky_wake_timeout_prevents_duplicate_resend_and_acks_once_verified() 
 }
 
 #[tokio::test]
+async fn expired_unconfirmed_sticky_wake_is_marked_exhausted_and_not_resent() {
+    let server = TestServer::start().await;
+    let board = server.create_autopilot_board("factory", 1).await;
+    let task_id = server
+        .add_ready_task(&board, "Task with unconfirmed expired wake")
+        .await;
+
+    let mut mac_pro = spawn_device_node(&server, "mac-pro", 12, 1, None);
+    mac_pro.daemon.send_heartbeat(server.now()).await.unwrap();
+    mac_pro.daemon.reconcile(server.now()).await.unwrap();
+
+    let managed = mac_pro
+        .daemon
+        .state
+        .managed_runs
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+    let native_id = managed.native_id.clone().unwrap();
+    let agent_id = managed.agent_id.clone().unwrap();
+    let worker_client = server.device_client(&mac_pro.token, Some(agent_id.clone()));
+    worker_client
+        .register(&RegisterAgent {
+            id: agent_id.clone(),
+            runtime: Runtime::Antigravity,
+            device: "mac-pro".parse().unwrap(),
+            role: AgentRole::Worker,
+            title: Some("worker".into()),
+            repo: Some(REPO.into()),
+            branch: None,
+            cwd: None,
+            native_ids: BTreeMap::new(),
+            forked_from: None,
+        })
+        .await
+        .unwrap();
+    let claimed = worker_client.task_action(&task_id, "claim").await.unwrap();
+    let ask = worker_client
+        .create_ask(&CreateAsk {
+            agent: agent_id.clone(),
+            board: board.clone(),
+            task: Some(task_id.clone()),
+            kind: board_proto::AskKind::Decision,
+            question: "Proceed with rollout?".to_owned(),
+            options: vec!["Yes".into(), "No".into()],
+            change: None,
+        })
+        .await
+        .unwrap();
+    worker_client
+        .update_task(
+            &task_id,
+            &UpdateTask {
+                status: Some(TaskStatus::Blocked),
+                blocked_reason: Some(format!("waiting on ask #{}", ask.ask.id)),
+                ..update_task_base(agent_id.clone(), claimed.version)
+            },
+        )
+        .await
+        .unwrap();
+    mac_pro.runner.set_status(
+        &native_id,
+        RunnerStatus {
+            state: RunnerState::Idle,
+            runnable: true,
+            busy: false,
+            runtime: Some(Runtime::Antigravity),
+            workdir: Some(mac_pro.project.clone()),
+            runs: Some(1),
+        },
+    );
+    server.advance(TimeDelta::seconds(30));
+    mac_pro.daemon.send_heartbeat(server.now()).await.unwrap();
+    assert_eq!(
+        server
+            .user_client()
+            .get_run(&managed.run_id)
+            .await
+            .unwrap()
+            .state,
+        RunState::WaitingExternal
+    );
+
+    // User answers ask while send times out without recording delivery, and the runner
+    // reports busy so verification stays Waiting until WAKE_TTL elapses.
+    server
+        .user_client()
+        .answer(ask.ask.id, "Yes, proceed")
+        .await
+        .unwrap();
+    mac_pro.runner.set_time_out_send(Some(false));
+    mac_pro.runner.set_status(
+        &native_id,
+        RunnerStatus {
+            state: RunnerState::WaitingExternal,
+            runnable: true,
+            busy: true,
+            runtime: Some(Runtime::Antigravity),
+            workdir: Some(mac_pro.project.clone()),
+            runs: Some(1),
+        },
+    );
+
+    // Poll 1: send times out; sticky wake is recorded in unsure_wakes.
+    assert_eq!(
+        mac_pro
+            .daemon
+            .poll_sticky_wakes(server.now())
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(mac_pro.runner.sends().len(), 1);
+    assert!(!mac_pro.daemon.state.unsure_wakes.is_empty());
+
+    // After SEND_CHECK_AFTER (still < WAKE_TTL), runner is busy so wake remains unconfirmed.
+    server.advance(TimeDelta::seconds(65));
+    mac_pro.daemon.flush(server.now()).await;
+    assert_eq!(mac_pro.runner.sends().len(), 1);
+    assert!(!mac_pro.daemon.state.unsure_wakes.is_empty());
+
+    // Advance past WAKE_TTL: flush() must prune the expired sticky wake, record an
+    // unsure_wake_expired Trail Rule drop, and mark the wake exhausted.
+    server.advance(board::daemon::WAKE_TTL);
+    mac_pro.daemon.flush(server.now()).await;
+    assert!(
+        mac_pro.daemon.state.unsure_wakes.is_empty(),
+        "expired sticky wake must be pruned from unsure_wakes"
+    );
+    assert_eq!(mac_pro.runner.sends().len(), 1);
+
+    // Even when the runner becomes idle and healthy while the server still lists the
+    // unacked sticky wake for the live run, subsequent flushes and polls must NOT re-send it.
+    mac_pro.runner.set_time_out_send(None);
+    mac_pro.runner.set_status(
+        &native_id,
+        RunnerStatus {
+            state: RunnerState::Idle,
+            runnable: true,
+            busy: false,
+            runtime: Some(Runtime::Antigravity),
+            workdir: Some(mac_pro.project.clone()),
+            runs: Some(1),
+        },
+    );
+    let pending = server
+        .device_client(&mac_pro.token, None)
+        .list_device_wakes(&"mac-pro".parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        pending.len(),
+        1,
+        "expired unconfirmed wake remains unacked on server while run is live"
+    );
+
+    server.advance(TimeDelta::seconds(5));
+    mac_pro.daemon.flush(server.now()).await;
+    assert_eq!(
+        mac_pro
+            .daemon
+            .poll_sticky_wakes(server.now())
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        mac_pro.runner.sends().len(),
+        1,
+        "expired unconfirmed sticky wake must not be re-sent after pruning"
+    );
+
+    let drops_path = mac_pro._dir.path().join("home/state/daemon-drops.jsonl");
+    let drops_raw = std::fs::read_to_string(&drops_path).expect("daemon-drops.jsonl exists");
+    assert!(
+        drops_raw.lines().any(|line| {
+            serde_json::from_str::<serde_json::Value>(line)
+                .ok()
+                .is_some_and(|v| v["kind"] == "unsure_wake_expired")
+        }),
+        "expected unsure_wake_expired Trail Rule record in {drops_raw}"
+    );
+}
+
+#[tokio::test]
 async fn spawn_failure_marks_run_failed_releases_conflict_locks_and_lets_peer_claim() {
     let server = TestServer::start().await;
     let board = server.create_autopilot_board("factory", 1).await;
@@ -2252,7 +2443,7 @@ async fn merge_hol_unclear_and_deferred_do_not_starve_other_merges() {
     );
 
     // Posting a newer `review: pass` note with `pr: none` re-offers unclear_task and finishes it!
-    let reviewer_id: AgentId = "antigravity:reviewer-1".parse().unwrap();
+    let reviewer_id: AgentId = "antigravity:reviewer-1-mac-pro".parse().unwrap();
     let reviewer_client = server.device_client(&mac_pro.token, Some(reviewer_id.clone()));
     reviewer_client
         .add_note(
@@ -3143,6 +3334,17 @@ async fn acp_pull_dispatch_preassigns_agent_id_before_spawn_for_call_one_rights(
         })
         .await
         .unwrap();
+    judge_client
+        .add_note(
+            &proposal.id,
+            &AddNote {
+                agent: preassigned.clone(),
+                kind: NoteKind::Decision,
+                text: "verdict: accept, size S".to_owned(),
+            },
+        )
+        .await
+        .expect("pre-assigned ACP verdict judge must be able to record its verdict note");
     let accepted = judge_client
         .update_task(
             &proposal.id,
@@ -3321,6 +3523,7 @@ async fn reconcile_marks_stale_local_runs_terminal_on_startup_and_server_orphan(
             branch: None,
             cost_units: 1,
             pid: None,
+            process_identity: None,
             state: LocalRunState::Running,
             lease_expires_at: None,
             created_at: now,
@@ -3338,6 +3541,7 @@ async fn reconcile_marks_stale_local_runs_terminal_on_startup_and_server_orphan(
             branch: None,
             cost_units: 1,
             pid: None,
+            process_identity: None,
             state: LocalRunState::Running,
             lease_expires_at: None,
             created_at: now,
@@ -3355,6 +3559,7 @@ async fn reconcile_marks_stale_local_runs_terminal_on_startup_and_server_orphan(
             branch: None,
             cost_units: 2,
             pid: None,
+            process_identity: None,
             state: LocalRunState::Intent,
             lease_expires_at: None,
             created_at: now,
@@ -3372,6 +3577,7 @@ async fn reconcile_marks_stale_local_runs_terminal_on_startup_and_server_orphan(
             branch: None,
             cost_units: 1,
             pid: Some(999_999),
+            process_identity: None,
             state: LocalRunState::Running,
             lease_expires_at: None,
             created_at: now,
@@ -4702,6 +4908,7 @@ async fn reconcile_stale_local_runs_terminates_untracked_server_active_runs_with
             branch: None,
             cost_units: 2,
             pid: None,
+            process_identity: None,
             state: LocalRunState::Failed,
             lease_expires_at: None,
             created_at: now,
@@ -5475,4 +5682,575 @@ async fn legacy_review_skips_judge_on_conflicting_pr_and_reopens_for_rework() {
         "legacy path must not spawn a review judge for a CONFLICTING/DIRTY PR: {:?}",
         runner.spawns()
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reconcile_stale_local_runs_verifies_acp_process_identity_before_signaling() {
+    use board::local_db::LocalRunRecord;
+    use board::process_identity::{ProcessIdentity, capture_process_identity};
+    use std::os::unix::process::CommandExt as _;
+
+    struct SleepGuard(std::process::Child);
+    impl SleepGuard {
+        fn spawn() -> Self {
+            Self(
+                std::process::Command::new("sleep")
+                    .arg("60")
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .process_group(0)
+                    .spawn()
+                    .expect("spawn sleep process group"),
+            )
+        }
+        fn pid(&self) -> u32 {
+            self.0.id()
+        }
+        fn is_running(&mut self) -> bool {
+            self.0.try_wait().unwrap().is_none()
+        }
+    }
+    impl Drop for SleepGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let server = TestServer::start().await;
+    let board = server.create_autopilot_board("ops", 2).await;
+    let mut node = spawn_device_node(&server, "mac-pro", 8, 1, None);
+    node.daemon.send_heartbeat(server.now()).await.unwrap();
+
+    let task = server
+        .user_client()
+        .create_task(&CreateTask {
+            board: board.clone(),
+            title: "ACP process identity reconcile test".to_owned(),
+            body: String::new(),
+            acceptance: String::new(),
+            priority: Priority::P2,
+            blockers: Vec::new(),
+            parent: None,
+            not_before: None,
+            auto: Some(false),
+            rank: None,
+            rank_top: false,
+            before: None,
+            after: None,
+            claim: false,
+            agent: "t3:admin".parse().unwrap(),
+            repo: Some(REPO.to_owned()),
+            weight: None,
+            resource_units: None,
+            requires: Vec::new(),
+            tolerations: Vec::new(),
+            conflict_keys: Vec::new(),
+            affinity: None,
+            preferred_runner: None,
+            origin: None,
+            size: None,
+            expedited: None,
+        })
+        .await
+        .unwrap();
+
+    let now = server.now();
+    let device: DeviceName = "mac-pro".parse().unwrap();
+    let client = server.user_client();
+
+    // 1. Server run is already terminal (cancelled) + local ACP row has MATCHING live PGID
+    //    -> reconcile must verify identity and terminate the detached process group.
+    let srv_match = client
+        .create_run(&CreateRun {
+            task_id: Some(task.id.clone()),
+            board: Some(board.clone()),
+            kind: RunKind::Worker,
+            origin: RunOrigin::Managed,
+            device: device.clone(),
+            runner: "acp".to_owned(),
+            agent_id: None,
+            state: Some(RunState::Running),
+            lease_ttl_secs: Some(60),
+            lease_expires_at: None,
+            worktree_branch: None,
+            cwd: None,
+            title: Some("acp match".to_owned()),
+            attach_hint: None,
+            cost_units: 2,
+            policy_version: None,
+            conflict_keys: Vec::new(),
+        })
+        .await
+        .unwrap();
+    client
+        .update_run(
+            &srv_match.id,
+            &UpdateRun {
+                state: Some(RunState::Cancelled),
+                reason: Some("cancelled on server".to_owned()),
+                ..UpdateRun::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // 2. Server run is already terminal (cancelled) + local ACP row has MISMATCHED boot session
+    //    pointing at an unrelated live PGID -> must NOT signal, must reconcile & write Trail Rule.
+    let srv_mismatch = client
+        .create_run(&CreateRun {
+            task_id: Some(task.id.clone()),
+            board: Some(board.clone()),
+            kind: RunKind::Worker,
+            origin: RunOrigin::Managed,
+            device: device.clone(),
+            runner: "acp".to_owned(),
+            agent_id: None,
+            state: Some(RunState::Running),
+            lease_ttl_secs: Some(60),
+            lease_expires_at: None,
+            worktree_branch: None,
+            cwd: None,
+            title: Some("acp mismatch".to_owned()),
+            attach_hint: None,
+            cost_units: 2,
+            policy_version: None,
+            conflict_keys: Vec::new(),
+        })
+        .await
+        .unwrap();
+    client
+        .update_run(
+            &srv_mismatch.id,
+            &UpdateRun {
+                state: Some(RunState::Cancelled),
+                reason: Some("cancelled before reboot".to_owned()),
+                ..UpdateRun::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // 3. Server run is still live (running) + legacy local ACP row lacks process_identity while
+    //    its PID matches a live unrelated PGID -> must NOT signal, must treat process as gone
+    //    (not wedge reconciliation!), and must write Trail Rule record.
+    let srv_legacy = client
+        .create_run(&CreateRun {
+            task_id: Some(task.id.clone()),
+            board: Some(board.clone()),
+            kind: RunKind::Worker,
+            origin: RunOrigin::Managed,
+            device,
+            runner: "acp".to_owned(),
+            agent_id: None,
+            state: Some(RunState::Running),
+            lease_ttl_secs: Some(300),
+            lease_expires_at: None,
+            worktree_branch: None,
+            cwd: None,
+            title: Some("acp legacy".to_owned()),
+            attach_hint: None,
+            cost_units: 2,
+            policy_version: None,
+            conflict_keys: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let lease_exp = now + chrono::TimeDelta::minutes(5);
+
+    let mut proc_match = SleepGuard::spawn();
+    let mut proc_mismatch = SleepGuard::spawn();
+    let mut proc_legacy = SleepGuard::spawn();
+    let id_match = capture_process_identity(proc_match.pid()).unwrap();
+    let id_mismatch_real = capture_process_identity(proc_mismatch.pid()).unwrap();
+
+    for rec in [
+        LocalRunRecord {
+            run_id: srv_match.id.to_string(),
+            task_id: Some(task.id.clone()),
+            board: board.clone(),
+            kind: "worker".to_owned(),
+            runner: "acp".to_owned(),
+            session_id: Some("sess-match".to_owned()),
+            worktree_path: None,
+            branch: None,
+            cost_units: 2,
+            pid: Some(proc_match.pid()),
+            process_identity: Some(id_match),
+            state: LocalRunState::Running,
+            lease_expires_at: None,
+            created_at: now,
+            updated_at: now,
+            meta_json: None,
+        },
+        LocalRunRecord {
+            run_id: srv_mismatch.id.to_string(),
+            task_id: Some(task.id.clone()),
+            board: board.clone(),
+            kind: "worker".to_owned(),
+            runner: "acp".to_owned(),
+            session_id: Some("sess-mismatch".to_owned()),
+            worktree_path: None,
+            branch: None,
+            cost_units: 2,
+            pid: Some(proc_mismatch.pid()),
+            process_identity: Some(ProcessIdentity {
+                boot_session: "prior-boot-session".to_owned(),
+                ..id_mismatch_real
+            }),
+            state: LocalRunState::Running,
+            lease_expires_at: None,
+            created_at: now,
+            updated_at: now,
+            meta_json: None,
+        },
+        LocalRunRecord {
+            run_id: srv_legacy.id.to_string(),
+            task_id: Some(task.id.clone()),
+            board: board.clone(),
+            kind: "worker".to_owned(),
+            runner: "acp".to_owned(),
+            session_id: Some("sess-legacy".to_owned()),
+            worktree_path: None,
+            branch: None,
+            cost_units: 2,
+            pid: Some(proc_legacy.pid()),
+            process_identity: None,
+            state: LocalRunState::Running,
+            lease_expires_at: Some(lease_exp),
+            created_at: now,
+            updated_at: now,
+            meta_json: None,
+        },
+    ] {
+        node.daemon.db().upsert_local_run(&rec).unwrap();
+    }
+
+    let reconciled = node.daemon.reconcile_stale_local_runs(now).await;
+    assert_eq!(reconciled, 3, "all 3 stale ACP rows should be reconciled");
+    assert!(
+        node.daemon
+            .db()
+            .list_active_local_runs()
+            .unwrap()
+            .is_empty()
+    );
+
+    // 1. Matching PGID was signaled and terminated.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while proc_match.is_running() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !proc_match.is_running(),
+        "matching detached ACP PGID should have been terminated"
+    );
+
+    // 2 & 3. Mismatched and legacy PGIDs were NOT signaled (both unrelated processes stay alive).
+    assert!(
+        proc_mismatch.is_running(),
+        "mismatched boot_session PGID must NOT be signaled"
+    );
+    assert!(
+        proc_legacy.is_running(),
+        "legacy row PGID without process_identity must NOT be signaled"
+    );
+
+    // Legacy live server run was transitioned to Orphaned instead of wedging alive forever.
+    let legacy_srv_after = server.user_client().get_run(&srv_legacy.id).await.unwrap();
+    assert_eq!(legacy_srv_after.state, RunState::Orphaned);
+
+    // Trail Rule records written to state/acp-process-mismatches.jsonl for both refused PGIDs.
+    let mismatch_path = node
+        ._dir
+        .path()
+        .join("home/state/acp-process-mismatches.jsonl");
+    let entries: Vec<serde_json::Value> = std::fs::read_to_string(&mismatch_path)
+        .expect("reconcile_stale_local_runs must write Trail Rule mismatch records")
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(entries.iter().any(|e| {
+        e["run_id"] == srv_mismatch.id.as_str()
+            && e["pgid"] == proc_mismatch.pid()
+            && e["reason"] == "boot_session_mismatch"
+    }));
+    assert!(entries.iter().any(|e| {
+        e["run_id"] == srv_legacy.id.as_str()
+            && e["pgid"] == proc_legacy.pid()
+            && e["reason"] == "missing_process_identity"
+    }));
+    assert!(
+        !entries.iter().any(|e| e["run_id"] == srv_match.id.as_str()),
+        "matching live PGID must not write a mismatch trail entry: {entries:?}"
+    );
+}
+
+#[derive(Clone, Default)]
+struct ToggleT3 {
+    fail_error: Arc<Mutex<Option<String>>>,
+}
+
+impl T3 for ToggleT3 {
+    async fn start_thread(
+        &self,
+        _: &Path,
+        _: &str,
+        _: &str,
+        _: Option<&NewWorktree>,
+        _: Option<&board::config::ThreadModel>,
+    ) -> Result<String> {
+        anyhow::bail!("unexpected start_thread in T3 hold alert test")
+    }
+
+    async fn send(&self, _: &str, _: &str) -> Result<()> {
+        anyhow::bail!("unexpected send in T3 hold alert test")
+    }
+
+    async fn thread_info(&self, _: &str) -> Result<Option<ThreadInfo>> {
+        Ok(None)
+    }
+
+    async fn recent_messages(&self, _: &str) -> Result<Option<RecentMessages>> {
+        Ok(None)
+    }
+
+    async fn thread_link(&self, _: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    async fn threads_titled(&self, _: &Path, _: &str) -> Result<Vec<ListedThread>> {
+        Ok(Vec::new())
+    }
+
+    async fn running_threads(&self, _project: &Path) -> Result<Vec<String>> {
+        if let Some(err) = self.fail_error.lock().unwrap().clone() {
+            anyhow::bail!("{err}");
+        }
+        Ok(Vec::new())
+    }
+}
+
+#[tokio::test]
+async fn t3_list_hold_alerts_telegram_once_across_daemon_and_server_restarts() {
+    use axum::extract::State;
+    use axum::routing::post;
+    use board_server::{TelegramConfig, run_telegram_checks_once};
+
+    // Fake Telegram Bot API capturing every `sendMessage` text.
+    let tg_messages: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let tg_app = axum::Router::new()
+        .route(
+            "/botsecret-test-token/sendMessage",
+            post(
+                |State(msgs): State<Arc<Mutex<Vec<String>>>>,
+                 axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    let text = body["text"].as_str().unwrap_or_default().to_owned();
+                    msgs.lock().unwrap().push(text);
+                    axum::Json(serde_json::json!({
+                        "ok": true,
+                        "result": {
+                            "message_id": 1,
+                            "chat": { "id": 12345, "type": "private" }
+                        }
+                    }))
+                },
+            ),
+        )
+        .with_state(Arc::clone(&tg_messages));
+    let tg_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tg_base = format!("http://{}", tg_listener.local_addr().unwrap());
+    let tg_task = tokio::spawn(async move {
+        let _ = axum::serve(tg_listener, tg_app).await;
+    });
+
+    let mut tg_cfg = TelegramConfig::new(12345);
+    tg_cfg.bot_token = Some("secret-test-token".into());
+    tg_cfg.api_base = tg_base;
+    tg_cfg.stuck_after_secs = 0;
+    tg_cfg.stalled_after_secs = 0;
+    tg_cfg.digest_at = None;
+
+    // Shared on-disk SQLite DB and clock so we can restart the server mid-spell.
+    let srv_dir = tempfile::tempdir().unwrap();
+    let db_path = srv_dir.path().join("board.db");
+    let clock = ManualClock::new(t0());
+    let start_server = |db_path: &PathBuf, clock: &ManualClock| {
+        let db = Db::open(db_path).unwrap();
+        let mut cfg = ServerConfig::new(db_path.clone());
+        cfg.defaults.sweeper_initial_delay_secs = 0;
+        AppState::new(db, &cfg, Arc::new(clock.clone()))
+    };
+
+    let state1 = start_server(&db_path, &clock);
+    let dev_name: DeviceName = "mac-t3".parse().unwrap();
+    let dev_token = state1.create_device(&dev_name, false).unwrap();
+    let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url1 = format!("http://{}", listener1.local_addr().unwrap());
+    let app1 = board_server::app(state1.clone());
+    let srv_task1 = tokio::spawn(async move {
+        let _ = axum::serve(listener1, app1).await;
+    });
+
+    // Shared device home & configured project folder.
+    let dev_dir = tempfile::tempdir().unwrap();
+    let project = dev_dir.path().join("app-repo");
+    std::fs::create_dir_all(&project).unwrap();
+    let home = Home::at(dev_dir.path().join("home"));
+    let t3 = ToggleT3::default();
+
+    let build_daemon = |server_url: &str| {
+        let mut projects = BTreeMap::new();
+        projects.insert(REPO.to_owned(), project.clone());
+        let config = Config {
+            server: Some(server_url.to_owned()),
+            device: Some(dev_name.clone()),
+            weight_units: Some(8),
+            reserve_runs: Some(1),
+            projects,
+            dispatch_mode: DispatchMode::Pull,
+            ..Config::default()
+        };
+        let ctx = Ctx {
+            home: home.clone(),
+            device: dev_name.clone(),
+            client: Client::new(server_url, dev_token.clone(), None, None).unwrap(),
+            config,
+            repo: RepoInfo::default(),
+            known: None,
+        };
+        let clock_ref = clock.clone();
+        let daemon_clock: Arc<dyn Fn() -> Timestamp + Send + Sync> =
+            Arc::new(move || clock_ref.now());
+        let runner = FakeRunner::new("t3")
+            .with_home(home.clone())
+            .with_clock(Arc::clone(&daemon_clock));
+        let registry = RunnerRegistry::new().with_runner(Arc::new(runner));
+        Daemon::new(ctx, t3.clone())
+            .with_runner_registry(registry)
+            .with_clock(daemon_clock)
+    };
+
+    let mut daemon1 = build_daemon(&url1);
+    let project_display = project.display().to_string();
+
+    // 1. Short T3 outage (10 min < 15 min) sends no Telegram message.
+    *t3.fail_error.lock().unwrap() = Some("T3 server unreachable".into());
+    assert!(daemon1.send_heartbeat(clock.now()).await.unwrap());
+    run_telegram_checks_once(&state1, &tg_cfg).await.unwrap();
+    clock.advance(TimeDelta::minutes(10));
+    assert!(daemon1.send_heartbeat(clock.now()).await.unwrap());
+    run_telegram_checks_once(&state1, &tg_cfg).await.unwrap();
+    assert!(
+        tg_messages.lock().unwrap().is_empty(),
+        "short outage must not alert"
+    );
+
+    // T3 recovers before 15 minutes -> clears the spell and device warning.
+    *t3.fail_error.lock().unwrap() = None;
+    assert!(daemon1.send_heartbeat(clock.now()).await.unwrap());
+    assert!(
+        board::state::load_dispatcher_warnings(&home)
+            .device_hold
+            .is_none()
+    );
+    clock.advance(TimeDelta::minutes(20));
+    run_telegram_checks_once(&state1, &tg_cfg).await.unwrap();
+    assert!(tg_messages.lock().unwrap().is_empty());
+
+    // 2. Lasting T3 outage (>= 15 min) sends one Telegram message naming device, project,
+    //    error, and fix, and persists a device hold warning in dispatcher-warnings.json.
+    *t3.fail_error.lock().unwrap() = Some("ECONNREFUSED 127.0.0.1:4100".into());
+    assert!(daemon1.send_heartbeat(clock.now()).await.unwrap());
+    let warn = board::state::load_dispatcher_warnings(&home)
+        .device_hold
+        .expect("active T3 hold should be saved in dispatcher-warnings.json");
+    assert_eq!(warn.kind, "t3_list_hold");
+    assert_eq!(warn.trail_file.as_deref(), Some("state/device-holds.jsonl"));
+    assert!(warn.message.contains(&project_display), "{}", warn.message);
+
+    clock.advance(TimeDelta::minutes(15));
+    assert!(daemon1.send_heartbeat(clock.now()).await.unwrap());
+    run_telegram_checks_once(&state1, &tg_cfg).await.unwrap();
+    {
+        let msgs = tg_messages.lock().unwrap();
+        assert_eq!(msgs.len(), 1, "expected 1 alert: {msgs:?}");
+        assert!(msgs[0].contains("mac-t3"), "{}", msgs[0]);
+        assert!(msgs[0].contains(&project_display), "{}", msgs[0]);
+        assert!(
+            msgs[0].contains("ECONNREFUSED 127.0.0.1:4100"),
+            "{}",
+            msgs[0]
+        );
+        assert!(
+            msgs[0].contains("Fix: start T3, or take this entry out of config.toml."),
+            "{}",
+            msgs[0]
+        );
+    }
+
+    // 3. Daemon restart during the spell sends no second message.
+    drop(daemon1);
+    let mut daemon2 = build_daemon(&url1);
+    clock.advance(TimeDelta::minutes(20));
+    assert!(daemon2.send_heartbeat(clock.now()).await.unwrap());
+    run_telegram_checks_once(&state1, &tg_cfg).await.unwrap();
+    assert_eq!(
+        tg_messages.lock().unwrap().len(),
+        1,
+        "daemon restart during an active spell must not send a second message"
+    );
+
+    // 4. Server restart during the spell (reopening same SQLite file) sends no second message.
+    drop(daemon2);
+    state1.shutdown();
+    srv_task1.abort();
+    drop(state1);
+
+    let state2 = start_server(&db_path, &clock);
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url2 = format!("http://{}", listener2.local_addr().unwrap());
+    let app2 = board_server::app(state2.clone());
+    let srv_task2 = tokio::spawn(async move {
+        let _ = axum::serve(listener2, app2).await;
+    });
+    let mut daemon3 = build_daemon(&url2);
+    clock.advance(TimeDelta::minutes(20));
+    assert!(daemon3.send_heartbeat(clock.now()).await.unwrap());
+    run_telegram_checks_once(&state2, &tg_cfg).await.unwrap();
+    assert_eq!(
+        tg_messages.lock().unwrap().len(),
+        1,
+        "server restart during an active spell must not send a second message"
+    );
+
+    // 5. T3 lists the project again -> ends the spell; a new spell lasting >= 15 min alerts again.
+    *t3.fail_error.lock().unwrap() = None;
+    assert!(daemon3.send_heartbeat(clock.now()).await.unwrap());
+    assert!(
+        board::state::load_dispatcher_warnings(&home)
+            .device_hold
+            .is_none()
+    );
+    run_telegram_checks_once(&state2, &tg_cfg).await.unwrap();
+    assert_eq!(tg_messages.lock().unwrap().len(), 1);
+
+    clock.advance(TimeDelta::minutes(5));
+    *t3.fail_error.lock().unwrap() = Some("timeout listing threads".into());
+    assert!(daemon3.send_heartbeat(clock.now()).await.unwrap());
+    clock.advance(TimeDelta::minutes(15));
+    assert!(daemon3.send_heartbeat(clock.now()).await.unwrap());
+    run_telegram_checks_once(&state2, &tg_cfg).await.unwrap();
+    {
+        let msgs = tg_messages.lock().unwrap();
+        assert_eq!(msgs.len(), 2, "new spell after recovery should alert again");
+        assert!(msgs[1].contains("timeout listing threads"), "{}", msgs[1]);
+    }
+
+    state2.shutdown();
+    srv_task2.abort();
+    tg_task.abort();
 }

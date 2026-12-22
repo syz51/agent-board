@@ -2,6 +2,8 @@
 //! with the caller's agent and the daemon's token, and call the server directly when the
 //! relay is gone, of another build, or on an earlier login.
 
+#![allow(clippy::disallowed_methods)]
+
 mod common;
 
 use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
@@ -619,6 +621,7 @@ async fn relay_passively_accounts_interactive_sessions_in_daemon_db_without_extr
         branch: Some("task/factory-1".to_owned()),
         cost_units: 2,
         pid: None,
+        process_identity: None,
         state: LocalRunState::Running,
         lease_expires_at: None,
         created_at: now,
@@ -768,7 +771,8 @@ async fn relay_drain_endpoint_validates_and_coordinates_with_daemon_control() {
         "drain endpoint must stay local to hook.sock"
     );
 
-    // 2. Invalid requests are rejected with 400 + x-board-relay: refused.
+    // 2. Invalid requests are rejected with 400 + x-board-relay: refused, and oversized bodies
+    // are rejected with 413 + x-board-relay: refused.
     for bad in [
         r#"{"timeout_secs": -1}"#,
         r#"{"timeout_secs": 601}"#,
@@ -785,6 +789,16 @@ async fn relay_drain_endpoint_validates_and_coordinates_with_daemon_control() {
         assert_eq!(resp.status(), 400, "body={bad}");
         assert_eq!(resp.headers()[relay::RELAY_HEADER], "refused");
     }
+    let oversized = format!(r#"{{"reason":"{}"}}"#, "a".repeat(5000));
+    let resp = http
+        .post(url("/relay/drain"))
+        .header("content-type", "application/json")
+        .body(oversized)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 413, "oversized drain body must return 413");
+    assert_eq!(resp.headers()[relay::RELAY_HEADER], "refused");
 
     // 3. Valid POST /relay/drain with an attached daemon wakes it immediately and waits for ack.
     drain.set_attached(true);

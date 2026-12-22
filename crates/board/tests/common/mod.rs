@@ -435,8 +435,8 @@ pub fn home_for(dir: &Path, server: &str) -> PathBuf {
     home
 }
 
-/// Runs the `board` binary with a clean agent environment.
-pub fn board(home: &Path, cwd: &Path, env: &[(&str, &str)], args: &[&str], stdin: &str) -> Output {
+/// Builds a `board` command with a clean agent environment before applying per-test `env`.
+pub fn board_command(home: &Path, cwd: &Path, env: &[(&str, &str)], args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_board"));
     command
         .args(args)
@@ -452,12 +452,20 @@ pub fn board(home: &Path, cwd: &Path, env: &[(&str, &str)], args: &[&str], stdin
         .env_remove("ANTIGRAVITY_APP_DATA_DIR")
         .env_remove("BOARD_AGENT")
         .env_remove("BOARD_LOG")
+        .env_remove("AGENT_BOARD_HOOKS")
+        .env_remove("BOARD_MANAGED")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     for (k, v) in env {
         command.env(k, v);
     }
+    command
+}
+
+/// Runs the `board` binary with a clean agent environment.
+pub fn board(home: &Path, cwd: &Path, env: &[(&str, &str)], args: &[&str], stdin: &str) -> Output {
+    let mut command = board_command(home, cwd, env, args);
     // The T3 identity applies only outside a nested session, which depends on the
     // processes above this test; detached, it depends on nothing else.
     #[cfg(unix)]
@@ -665,6 +673,7 @@ pub fn snapshot_fixture(kind: SnapshotKind, text: &str, seq: i64) -> Snapshot {
         kind,
         text: text.to_owned(),
         seq,
+        #[allow(clippy::disallowed_methods)]
         at: Utc::now(),
         held_by: Vec::new(),
         held_since: None,
@@ -698,6 +707,7 @@ pub fn parent_detail() -> board_proto::TaskDetail {
         blocks: vec![],
         children: child_tasks.iter().map(|c| c.id.clone()).collect(),
         child_tasks,
+        asks: vec![],
         history: vec![],
         handles: Default::default(),
     }

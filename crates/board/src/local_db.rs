@@ -18,13 +18,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Home;
 use crate::daemon::{UnsureMessage, UnsureWakes, Wake, WakeQueue, WatchState};
+pub use crate::process_identity::ProcessIdentity;
 use crate::worktree::{WORKTREES_STATE_NAME, WorktreeRecord, WorktreeStatus, WorktreeStore};
 
 /// Filename of the local daemon SQLite database inside `$BOARD_HOME/state/`.
 pub const DAEMON_DB_NAME: &str = "daemon.db";
 
 /// Current `PRAGMA user_version` of `daemon.db`.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 3;
 
 const LEGACY_WATCH_NAME: &str = "watch";
 const KV_MIGRATED_WATCH: &str = "migrated_watch_json";
@@ -93,11 +94,28 @@ pub struct LocalRunRecord {
     pub branch: Option<String>,
     pub cost_units: u32,
     pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_identity: Option<ProcessIdentity>,
     pub state: LocalRunState,
     pub lease_expires_at: Option<Timestamp>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
     pub meta_json: Option<String>,
+}
+
+/// Computes available weighted units for managed dispatch, treating `reserve_units` as a
+/// floor for interactive headroom rather than subtracting `reserve_units` on top of
+/// already-counted interactive sessions:
+/// `max_units - managed_units - max(interactive_units, reserve_units)` (saturating at 0).
+pub fn compute_free_units(
+    max_units: u32,
+    reserve_units: u32,
+    managed_units: u32,
+    interactive_units: u32,
+) -> u32 {
+    max_units
+        .saturating_sub(managed_units)
+        .saturating_sub(interactive_units.max(reserve_units))
 }
 
 /// Origin of a live entry in `resource_ledger`.
@@ -226,6 +244,7 @@ impl LocalDb {
         Ok(())
     }
 
+    #[allow(clippy::disallowed_methods)] // one-time migration wall-clock timestamp
     fn migrate_watch_json(&self, home: &Home) -> Result<()> {
         let path = home.state_dir().join(format!("{LEGACY_WATCH_NAME}.json"));
         if !path.exists() {
@@ -314,6 +333,7 @@ impl LocalDb {
         Ok(())
     }
 
+    #[allow(clippy::disallowed_methods)] // one-time migration wall-clock timestamp
     fn migrate_worktrees_json(&self, home: &Home) -> Result<()> {
         let path = home
             .state_dir()
@@ -652,17 +672,24 @@ impl LocalDb {
         Ok(())
     }
 
-    /// Updates a `local_runs` row's runtime state, optional `session_id`, and `pid` (`Some(pid)`
-    /// sets the OS pid; `None` clears it when `clear_pid` is true, else preserves the prior pid).
+    /// Updates a `local_runs` row's runtime state, optional `session_id`, `pid`, and
+    /// `process_identity` (`Some(pid)` sets the OS pid and replaces `process_identity_json`
+    /// atomically; `clear_pid = true` clears both `pid` and `process_identity_json`).
+    #[allow(clippy::too_many_arguments)]
     pub fn update_local_run_runtime(
         &self,
         run_id: &str,
         state: LocalRunState,
         session_id: Option<&str>,
         pid: Option<u32>,
+        process_identity: Option<&ProcessIdentity>,
         clear_pid: bool,
         updated_at: Timestamp,
     ) -> Result<()> {
+        let identity_json = process_identity
+            .map(serde_json::to_string)
+            .transpose()
+            .context("serializing process_identity")?;
         let mut conn = self.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
@@ -670,13 +697,19 @@ impl LocalDb {
                 SET state = ?1,
                     session_id = COALESCE(?2, session_id),
                     pid = CASE WHEN ?3 THEN ?4 ELSE COALESCE(?4, pid) END,
-                    updated_at = ?5
-              WHERE run_id = ?6",
+                    process_identity_json = CASE
+                        WHEN ?3 THEN ?5
+                        WHEN ?4 IS NOT NULL THEN ?5
+                        ELSE COALESCE(?5, process_identity_json)
+                    END,
+                    updated_at = ?6
+              WHERE run_id = ?7",
             params![
                 state.as_str(),
                 session_id,
                 clear_pid,
                 pid.map(i64::from),
+                identity_json,
                 ts_ms(updated_at),
                 run_id,
             ],
@@ -775,6 +808,7 @@ impl LocalDb {
             "UPDATE local_runs
                 SET meta_json = ?1,
                     pid = CASE WHEN ?2 THEN NULL ELSE pid END,
+                    process_identity_json = CASE WHEN ?2 THEN NULL ELSE process_identity_json END,
                     updated_at = ?3
               WHERE run_id = ?4",
             params![next_meta, clear_pid, ts_ms(updated_at), run_id],
@@ -791,7 +825,8 @@ impl LocalDb {
         if let Some(direct) = conn
             .query_row(
                 "SELECT run_id, task_id, board, kind, runner, session_id, worktree_path, branch, \
-                        cost_units, pid, state, lease_expires_at, created_at, updated_at, meta_json \
+                        cost_units, pid, state, lease_expires_at, created_at, updated_at, \
+                        meta_json, process_identity_json \
                    FROM local_runs WHERE session_id = ?1 \
                   ORDER BY updated_at DESC, run_id DESC LIMIT 1",
                 [session_id],
@@ -804,7 +839,8 @@ impl LocalDb {
 
         let mut stmt = conn.prepare(
             "SELECT run_id, task_id, board, kind, runner, session_id, worktree_path, branch, \
-                    cost_units, pid, state, lease_expires_at, created_at, updated_at, meta_json \
+                    cost_units, pid, state, lease_expires_at, created_at, updated_at, \
+                    meta_json, process_identity_json \
                FROM local_runs WHERE meta_json IS NOT NULL \
               ORDER BY updated_at DESC, run_id DESC",
         )?;
@@ -893,7 +929,8 @@ impl LocalDb {
         let conn = self.lock();
         conn.query_row(
             "SELECT run_id, task_id, board, kind, runner, session_id, worktree_path, branch, \
-                    cost_units, pid, state, lease_expires_at, created_at, updated_at, meta_json \
+                    cost_units, pid, state, lease_expires_at, created_at, updated_at, \
+                    meta_json, process_identity_json \
                FROM local_runs WHERE run_id = ?1",
             [run_id],
             local_run_from_row,
@@ -908,7 +945,8 @@ impl LocalDb {
         let conn = self.lock();
         let mut stmt = conn.prepare(
             "SELECT run_id, task_id, board, kind, runner, session_id, worktree_path, branch, \
-                    cost_units, pid, state, lease_expires_at, created_at, updated_at, meta_json \
+                    cost_units, pid, state, lease_expires_at, created_at, updated_at, \
+                    meta_json, process_identity_json \
                FROM local_runs \
               WHERE state NOT IN ('finished', 'failed', 'cancelled', 'orphaned') \
               ORDER BY created_at ASC, run_id ASC",
@@ -923,11 +961,30 @@ impl LocalDb {
         let conn = self.lock();
         let mut stmt = conn.prepare(
             "SELECT run_id, task_id, board, kind, runner, session_id, worktree_path, branch, \
-                    cost_units, pid, state, lease_expires_at, created_at, updated_at, meta_json \
+                    cost_units, pid, state, lease_expires_at, created_at, updated_at, \
+                    meta_json, process_identity_json \
                FROM local_runs \
               ORDER BY created_at ASC, run_id ASC",
         )?;
         let rows = stmt.query_map([], local_run_from_row)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    /// Lists `local_runs` rows for `task_id`, newest first (by `updated_at`, then
+    /// `created_at`, then `run_id`), for locating the most recent worker or review build
+    /// output on this device.
+    pub fn list_local_runs_for_task(&self, task_id: &TaskId) -> Result<Vec<LocalRunRecord>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT run_id, task_id, board, kind, runner, session_id, worktree_path, branch, \
+                    cost_units, pid, state, lease_expires_at, created_at, updated_at, \
+                    meta_json, process_identity_json \
+               FROM local_runs \
+              WHERE task_id = ?1 \
+              ORDER BY updated_at DESC, created_at DESC, run_id DESC",
+        )?;
+        let rows = stmt.query_map([task_id.as_str()], local_run_from_row)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(Into::into)
     }
@@ -1085,13 +1142,35 @@ impl LocalDb {
         Ok(u32::try_from(sum.max(0)).unwrap_or(u32::MAX))
     }
 
-    /// Computes available weighted units:
-    /// `max_units.saturating_sub(reserve_units).saturating_sub(active_units)`.
+    /// Weighted units currently active in `resource_ledger`, split into
+    /// `(managed_units, interactive_units)`.
+    pub fn active_units_by_origin(&self) -> Result<(u32, u32)> {
+        let conn = self.lock();
+        let (managed, interactive): (i64, i64) = conn.query_row(
+            "SELECT \
+                 COALESCE(SUM(CASE WHEN origin = 'interactive' THEN 0 ELSE cost_units END), 0), \
+                 COALESCE(SUM(CASE WHEN origin = 'interactive' THEN cost_units ELSE 0 END), 0) \
+             FROM resource_ledger",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((
+            u32::try_from(managed.max(0)).unwrap_or(u32::MAX),
+            u32::try_from(interactive.max(0)).unwrap_or(u32::MAX),
+        ))
+    }
+
+    /// Computes available weighted units for managed dispatch, treating `reserve_units` as an
+    /// interactive headroom floor rather than double-charging already-active interactive turns:
+    /// `max_units.saturating_sub(managed_units).saturating_sub(interactive_units.max(reserve_units))`.
     pub fn free_units(&self, max_units: u32, reserve_units: u32) -> Result<u32> {
-        let active = self.active_units()?;
-        Ok(max_units
-            .saturating_sub(reserve_units)
-            .saturating_sub(active))
+        let (managed, interactive) = self.active_units_by_origin()?;
+        Ok(compute_free_units(
+            max_units,
+            reserve_units,
+            managed,
+            interactive,
+        ))
     }
 
     // -------------------------------------------------------------------------
@@ -1222,7 +1301,8 @@ impl WorktreeStore for SqliteWorktreeStore {
         let conn = self.db.lock();
         let mut stmt = conn.prepare(
             "SELECT id, repo_slug, repo_root, path, branch, base, status, \
-                    created_at, last_used_at, cleanup_note \
+                    created_at, last_used_at, cleanup_note, \
+                    cleanup_attempts, next_cleanup_retry_at, last_cleanup_error \
                FROM worktrees ORDER BY id ASC",
         )?;
         let rows = stmt.query_map([], worktree_from_row)?;
@@ -1234,7 +1314,8 @@ impl WorktreeStore for SqliteWorktreeStore {
         let conn = self.db.lock();
         conn.query_row(
             "SELECT id, repo_slug, repo_root, path, branch, base, status, \
-                    created_at, last_used_at, cleanup_note \
+                    created_at, last_used_at, cleanup_note, \
+                    cleanup_attempts, next_cleanup_retry_at, last_cleanup_error \
                FROM worktrees WHERE id = ?1",
             [id],
             worktree_from_row,
@@ -1283,10 +1364,50 @@ fn configure_and_init(conn: &Connection, disk: bool) -> Result<()> {
     }
 
     let version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version < SCHEMA_VERSION {
+    if version < 1 {
         conn.execute_batch(SCHEMA_V1)
             .context("initializing daemon.db schema v1")?;
+    }
+    if version < 2 {
+        migrate_v1_to_v2(conn).context("migrating daemon.db schema v1 -> v2")?;
+    }
+    if version < 3 {
+        migrate_v2_to_v3(conn).context("migrating daemon.db schema v2 -> v3")?;
+    }
+    if version < SCHEMA_VERSION {
         conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+    }
+    Ok(())
+}
+
+fn migrate_v1_to_v2(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(local_runs)")?;
+    let has_col = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(std::result::Result::ok)
+        .any(|name| name == "process_identity_json");
+    if !has_col {
+        conn.execute_batch("ALTER TABLE local_runs ADD COLUMN process_identity_json TEXT;")?;
+    }
+    Ok(())
+}
+
+fn migrate_v2_to_v3(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(worktrees)")?;
+    let cols: std::collections::BTreeSet<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(std::result::Result::ok)
+        .collect();
+    if !cols.contains("cleanup_attempts") {
+        conn.execute_batch(
+            "ALTER TABLE worktrees ADD COLUMN cleanup_attempts INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    if !cols.contains("next_cleanup_retry_at") {
+        conn.execute_batch("ALTER TABLE worktrees ADD COLUMN next_cleanup_retry_at INTEGER;")?;
+    }
+    if !cols.contains("last_cleanup_error") {
+        conn.execute_batch("ALTER TABLE worktrees ADD COLUMN last_cleanup_error TEXT;")?;
     }
     Ok(())
 }
@@ -1484,6 +1605,7 @@ fn seed_local_runs_from_watch_tx(
                 .cost_units
                 .unwrap_or(crate::daemon::device::STANDARD_RUN_UNITS),
             pid: None,
+            process_identity: None,
             state: if worker.thread.is_some() {
                 LocalRunState::Running
             } else {
@@ -1516,6 +1638,7 @@ fn seed_local_runs_from_watch_tx(
             branch: None,
             cost_units: crate::daemon::device::cost_units_for_judge(judge.kind),
             pid: None,
+            process_identity: None,
             state: if judge.thread.is_some() {
                 LocalRunState::Running
             } else {
@@ -1541,11 +1664,18 @@ fn judge_kind_str(kind: board_proto::JudgeKind) -> &'static str {
 }
 
 fn upsert_local_run_tx(tx: &rusqlite::Transaction<'_>, run: &LocalRunRecord) -> Result<()> {
+    let process_identity_json = run
+        .process_identity
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .context("serializing process_identity")?;
     tx.execute(
         "INSERT INTO local_runs (
             run_id, task_id, board, kind, runner, session_id, worktree_path, branch,
-            cost_units, pid, state, lease_expires_at, created_at, updated_at, meta_json
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+            cost_units, pid, state, lease_expires_at, created_at, updated_at, meta_json,
+            process_identity_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
          ON CONFLICT(run_id) DO UPDATE SET
             task_id = excluded.task_id,
             board = excluded.board,
@@ -1559,7 +1689,8 @@ fn upsert_local_run_tx(tx: &rusqlite::Transaction<'_>, run: &LocalRunRecord) -> 
             state = excluded.state,
             lease_expires_at = excluded.lease_expires_at,
             updated_at = excluded.updated_at,
-            meta_json = excluded.meta_json",
+            meta_json = excluded.meta_json,
+            process_identity_json = excluded.process_identity_json",
         params![
             run.run_id,
             run.task_id.as_ref().map(TaskId::as_str),
@@ -1578,6 +1709,7 @@ fn upsert_local_run_tx(tx: &rusqlite::Transaction<'_>, run: &LocalRunRecord) -> 
             ts_ms(run.created_at),
             ts_ms(run.updated_at),
             run.meta_json,
+            process_identity_json,
         ],
     )?;
     Ok(())
@@ -1593,6 +1725,10 @@ fn local_run_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LocalRunRecord>
     let lease_raw: Option<i64> = r.get(11)?;
     let created_raw: i64 = r.get(12)?;
     let updated_raw: i64 = r.get(13)?;
+    let process_identity_raw: Option<String> = r.get(15)?;
+    let process_identity = process_identity_raw
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<ProcessIdentity>(raw).ok());
 
     let board = board_raw.parse::<BoardSlug>().map_err(|err| {
         rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(err))
@@ -1614,6 +1750,7 @@ fn local_run_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LocalRunRecord>
         branch: r.get(7)?,
         cost_units: u32::try_from(cost_raw.max(0)).unwrap_or(u32::MAX),
         pid: pid_raw.and_then(|p| u32::try_from(p).ok()),
+        process_identity,
         state: LocalRunState::parse(&state_raw),
         lease_expires_at: lease_raw.map(ms_ts),
         created_at: ms_ts(created_raw),
@@ -1626,8 +1763,9 @@ fn upsert_worktree_tx(tx: &rusqlite::Transaction<'_>, record: &WorktreeRecord) -
     tx.execute(
         "INSERT INTO worktrees (
             id, repo_slug, repo_root, path, branch, base, status,
-            created_at, last_used_at, cleanup_note
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            created_at, last_used_at, cleanup_note,
+            cleanup_attempts, next_cleanup_retry_at, last_cleanup_error
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
          ON CONFLICT(id) DO UPDATE SET
             repo_slug = excluded.repo_slug,
             repo_root = excluded.repo_root,
@@ -1637,7 +1775,10 @@ fn upsert_worktree_tx(tx: &rusqlite::Transaction<'_>, record: &WorktreeRecord) -
             status = excluded.status,
             created_at = excluded.created_at,
             last_used_at = excluded.last_used_at,
-            cleanup_note = excluded.cleanup_note",
+            cleanup_note = excluded.cleanup_note,
+            cleanup_attempts = excluded.cleanup_attempts,
+            next_cleanup_retry_at = excluded.next_cleanup_retry_at,
+            last_cleanup_error = excluded.last_cleanup_error",
         params![
             record.id,
             record.repo_slug,
@@ -1649,12 +1790,17 @@ fn upsert_worktree_tx(tx: &rusqlite::Transaction<'_>, record: &WorktreeRecord) -
             ts_ms(record.created_at),
             ts_ms(record.last_used_at),
             record.cleanup_note,
+            i64::from(record.cleanup_attempts),
+            record.next_cleanup_retry_at.map(ts_ms),
+            record.last_cleanup_error,
         ],
     )?;
     Ok(())
 }
 
 fn worktree_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorktreeRecord> {
+    let attempts_raw: i64 = r.get(10)?;
+    let next_retry_raw: Option<i64> = r.get(11)?;
     Ok(WorktreeRecord {
         id: r.get(0)?,
         repo_slug: r.get(1)?,
@@ -1666,6 +1812,9 @@ fn worktree_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorktreeRecord> 
         created_at: ms_ts(r.get(7)?),
         last_used_at: ms_ts(r.get(8)?),
         cleanup_note: r.get(9)?,
+        cleanup_attempts: u32::try_from(attempts_raw.max(0)).unwrap_or(u32::MAX),
+        next_cleanup_retry_at: next_retry_raw.map(ms_ts),
+        last_cleanup_error: r.get(12)?,
     })
 }
 
@@ -1675,6 +1824,7 @@ fn worktree_status_str(status: WorktreeStatus) -> &'static str {
         WorktreeStatus::Released => "released",
         WorktreeStatus::DirtySkipped => "dirty_skipped",
         WorktreeStatus::CleanupError => "cleanup_error",
+        WorktreeStatus::CleanupParked => "cleanup_parked",
         WorktreeStatus::Unknown => "unknown",
     }
 }
@@ -1685,6 +1835,7 @@ fn parse_worktree_status(raw: &str) -> WorktreeStatus {
         "released" => WorktreeStatus::Released,
         "dirty_skipped" => WorktreeStatus::DirtySkipped,
         "cleanup_error" => WorktreeStatus::CleanupError,
+        "cleanup_parked" => WorktreeStatus::CleanupParked,
         _ => WorktreeStatus::Unknown,
     }
 }
@@ -1744,6 +1895,7 @@ fn ts_ms(ts: Timestamp) -> i64 {
     ts.timestamp_millis()
 }
 
+#[allow(clippy::disallowed_methods)] // fallback when stored ms is out of range
 fn ms_ts(ms: i64) -> Timestamp {
     Timestamp::from_timestamp_millis(ms).unwrap_or_else(Utc::now)
 }
@@ -1910,6 +2062,9 @@ mod tests {
             created_at: at(5),
             last_used_at: at(5),
             cleanup_note: None,
+            cleanup_attempts: 0,
+            next_cleanup_retry_at: None,
+            last_cleanup_error: None,
         };
         crate::state::save_named(
             &home,
@@ -2019,15 +2174,95 @@ mod tests {
         .unwrap();
 
         assert_eq!(db.active_units().unwrap(), 7);
-        assert_eq!(db.free_units(12, 2).unwrap(), 3);
-        // Saturates cleanly at 0 when over capacity.
+        assert_eq!(db.active_units_by_origin().unwrap(), (5, 2));
+        // Interactive 2u consumes the 2u interactive headroom floor without double-charging:
+        // 12 - 5 managed - max(2 interactive, 2 reserve) = 5.
+        assert_eq!(db.free_units(12, 2).unwrap(), 5);
+        // Saturates cleanly at 0 when over capacity (6 - 5 - max(2, 2) = 0).
         assert_eq!(db.free_units(6, 2).unwrap(), 0);
 
-        // Replacing interactive entries leaves managed entries untouched.
+        // Adding a second interactive session (total 4u interactive > 2u reserve) reduces free:
+        // 12 - 5 managed - max(4 interactive, 2 reserve) = 3.
+        db.upsert_resource(&ResourceEntry {
+            entry_id: "interactive:t3:user-2".into(),
+            origin: ResourceOrigin::Interactive,
+            agent_id: Some("t3:user-2".into()),
+            run_id: None,
+            cost_units: 2,
+            updated_at: at(4),
+        })
+        .unwrap();
+        assert_eq!(db.active_units().unwrap(), 9);
+        assert_eq!(db.active_units_by_origin().unwrap(), (5, 4));
+        assert_eq!(db.free_units(12, 2).unwrap(), 3);
+
+        // Replacing interactive entries leaves managed entries untouched; the 2u reserve floor
+        // still keeps 12 - 5 - max(0, 2) = 5 free.
         db.replace_resources_by_origin(ResourceOrigin::Interactive, &[])
             .unwrap();
         assert_eq!(db.active_units().unwrap(), 5);
+        assert_eq!(db.active_units_by_origin().unwrap(), (5, 0));
         assert_eq!(db.free_units(12, 2).unwrap(), 5);
+    }
+
+    #[test]
+    fn free_units_treats_reserve_as_interactive_headroom_floor() {
+        let db = LocalDb::open_in_memory().unwrap();
+        let insert = |entry_id: &str, origin: ResourceOrigin, cost_units: u32| {
+            db.upsert_resource(&ResourceEntry {
+                entry_id: entry_id.into(),
+                origin,
+                agent_id: None,
+                run_id: None,
+                cost_units,
+                updated_at: at(1),
+            })
+            .unwrap();
+        };
+
+        // Baseline runner: max_units = 8, reserve_units = 2 (reserve_runs = 1).
+        // 0 managed, 0 interactive => 8 - 0 - max(0, 2) = 6.
+        assert_eq!(db.free_units(8, 2).unwrap(), 6);
+
+        // 1u interactive stays under the 2u floor => still 6 free (remaining 1u held as headroom).
+        insert("interactive:t3:light", ResourceOrigin::Interactive, 1);
+        assert_eq!(db.free_units(8, 2).unwrap(), 6);
+
+        // 2u interactive fills the 2u floor without double-charging => still 6 free.
+        db.replace_resources_by_origin(ResourceOrigin::Interactive, &[])
+            .unwrap();
+        insert("interactive:t3:u1", ResourceOrigin::Interactive, 2);
+        assert_eq!(db.free_units(8, 2).unwrap(), 6);
+
+        // 3 interactive sessions (6u) => 8 - 0 - max(6, 2) = 2 free (NOT 0).
+        insert("interactive:t3:u2", ResourceOrigin::Interactive, 2);
+        insert("interactive:t3:u3", ResourceOrigin::Interactive, 2);
+        assert_eq!(db.free_units(8, 2).unwrap(), 2);
+
+        // 4 interactive sessions (8u) => 0 free.
+        insert("interactive:t3:u4", ResourceOrigin::Interactive, 2);
+        assert_eq!(db.free_units(8, 2).unwrap(), 0);
+
+        // 4u managed + 2u interactive => 8 - 4 - max(2, 2) = 2 free.
+        db.replace_resources_by_origin(ResourceOrigin::Interactive, &[])
+            .unwrap();
+        insert("interactive:t3:u1", ResourceOrigin::Interactive, 2);
+        insert("run:m1", ResourceOrigin::Managed, 4);
+        assert_eq!(db.free_units(8, 2).unwrap(), 2);
+
+        // 6u managed + 0 interactive => 8 - 6 - max(0, 2) = 0 free (interactive floor preserved).
+        db.replace_resources_by_origin(ResourceOrigin::Interactive, &[])
+            .unwrap();
+        insert("run:m2", ResourceOrigin::Managed, 2);
+        assert_eq!(db.free_units(8, 2).unwrap(), 0);
+
+        // reserve_units = 0 disables the floor => 8 - 6 - 0 = 2 free.
+        assert_eq!(db.free_units(8, 0).unwrap(), 2);
+
+        // reserve_units > max_units saturates cleanly at 0.
+        db.replace_resources_by_origin(ResourceOrigin::Managed, &[])
+            .unwrap();
+        assert_eq!(db.free_units(2, 4).unwrap(), 0);
     }
 
     #[test]
@@ -2217,5 +2452,244 @@ mod tests {
                 .payload_json
                 .contains("s3://archive-bucket/runs/b/run-1.jsonl")
         );
+    }
+
+    #[test]
+    fn migrates_v1_daemon_db_to_v2_and_persists_process_identity_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("daemon.db");
+
+        // Build a legacy schema v1 database without `process_identity_json`.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.execute_batch("PRAGMA user_version = 1;").unwrap();
+            conn.execute(
+                "INSERT INTO local_runs (
+                    run_id, task_id, board, kind, runner, session_id, worktree_path, branch,
+                    cost_units, pid, state, lease_expires_at, created_at, updated_at, meta_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                params![
+                    "legacy-run-1",
+                    "factory-1",
+                    "factory",
+                    "worker",
+                    "acp",
+                    "acp-legacy-sess",
+                    "/tmp/wt",
+                    "task/factory-1",
+                    2i64,
+                    4242i64,
+                    "running",
+                    Option::<i64>::None,
+                    ts_ms(at(10)),
+                    ts_ms(at(11)),
+                    Option::<String>::None,
+                ],
+            )
+            .unwrap();
+        }
+
+        // Opening through LocalDb migrates v1 -> v2 cleanly and preserves legacy rows with
+        // `process_identity: None`.
+        let db = LocalDb::open_path(&db_path).unwrap();
+        let (_, version) = db.pragmas().unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+
+        let legacy = db
+            .get_local_run("legacy-run-1")
+            .unwrap()
+            .expect("legacy row preserved");
+        assert_eq!(legacy.pid, Some(4242));
+        assert_eq!(legacy.process_identity, None);
+
+        // Persisting a new process identity alongside pid round-trips cleanly.
+        let id1 = ProcessIdentity {
+            boot_session: "boot-1".to_owned(),
+            start_time: "12345".to_owned(),
+            executable: Some("/usr/local/bin/acp".to_owned()),
+            argv_fingerprint: Some("deadbeef".to_owned()),
+        };
+        db.update_local_run_runtime(
+            "legacy-run-1",
+            LocalRunState::Running,
+            None,
+            Some(5000),
+            Some(&id1),
+            false,
+            at(20),
+        )
+        .unwrap();
+        let updated = db.get_local_run("legacy-run-1").unwrap().unwrap();
+        assert_eq!(updated.pid, Some(5000));
+        assert_eq!(updated.process_identity.as_ref(), Some(&id1));
+
+        // Replacing pid with None identity does NOT keep stale identity from previous pid.
+        db.update_local_run_runtime(
+            "legacy-run-1",
+            LocalRunState::Running,
+            None,
+            Some(5001),
+            None,
+            false,
+            at(25),
+        )
+        .unwrap();
+        let replaced = db.get_local_run("legacy-run-1").unwrap().unwrap();
+        assert_eq!(replaced.pid, Some(5001));
+        assert_eq!(replaced.process_identity, None);
+
+        // Clearing pid also clears process_identity atomically.
+        db.update_local_run_runtime(
+            "legacy-run-1",
+            LocalRunState::Running,
+            None,
+            Some(5002),
+            Some(&id1),
+            false,
+            at(30),
+        )
+        .unwrap();
+        db.update_local_run_runtime(
+            "legacy-run-1",
+            LocalRunState::Finished,
+            None,
+            None,
+            None,
+            true,
+            at(35),
+        )
+        .unwrap();
+        let cleared = db.get_local_run("legacy-run-1").unwrap().unwrap();
+        assert_eq!(cleared.pid, None);
+        assert_eq!(cleared.process_identity, None);
+
+        // record_local_run_pending_terminal_sync with clear_pid=true clears process_identity too.
+        db.update_local_run_runtime(
+            "legacy-run-1",
+            LocalRunState::Running,
+            None,
+            Some(5003),
+            Some(&id1),
+            false,
+            at(40),
+        )
+        .unwrap();
+        assert!(
+            db.record_local_run_pending_terminal_sync(
+                "legacy-run-1",
+                &serde_json::json!({"server_state": "failed"}),
+                true,
+                at(45),
+            )
+            .unwrap()
+        );
+        let synced = db.get_local_run("legacy-run-1").unwrap().unwrap();
+        assert_eq!(synced.pid, None);
+        assert_eq!(synced.process_identity, None);
+    }
+
+    #[test]
+    fn migrates_v2_daemon_db_to_v3_and_persists_worktree_cleanup_retry_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("daemon.db");
+
+        // Build a legacy schema v2 database without the v3 cleanup retry columns.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            migrate_v1_to_v2(&conn).unwrap();
+            conn.execute_batch("PRAGMA user_version = 2;").unwrap();
+            conn.execute(
+                "INSERT INTO worktrees (
+                    id, repo_slug, repo_root, path, branch, base, status,
+                    created_at, last_used_at, cleanup_note
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    "org-repo/run-legacy",
+                    "org-repo",
+                    "/src/repo",
+                    "/tmp/wt/run-legacy",
+                    "review/agent-board-872",
+                    "origin/main",
+                    "cleanup_error",
+                    ts_ms(at(10)),
+                    ts_ms(at(20)),
+                    Some("legacy failure"),
+                ],
+            )
+            .unwrap();
+        }
+
+        // Opening through LocalDb migrates v2 -> v3 and defaults retry columns cleanly.
+        let db = LocalDb::open_path(&db_path).unwrap();
+        let (_, version) = db.pragmas().unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+
+        let store = SqliteWorktreeStore::new(db);
+        let legacy = store
+            .get("org-repo/run-legacy")
+            .unwrap()
+            .expect("legacy worktree row preserved");
+        assert_eq!(legacy.status, WorktreeStatus::CleanupError);
+        assert_eq!(legacy.cleanup_attempts, 0);
+        assert_eq!(legacy.next_cleanup_retry_at, None);
+        assert_eq!(legacy.last_cleanup_error, None);
+
+        // Round-trip transient backoff metadata and terminal CleanupParked status.
+        let mut retrying = legacy.clone();
+        retrying.cleanup_attempts = 2;
+        retrying.next_cleanup_retry_at = Some(at(120));
+        retrying.last_cleanup_error = Some("index.lock busy".to_owned());
+        store.upsert(retrying.clone()).unwrap();
+        assert_eq!(store.get(&retrying.id).unwrap(), Some(retrying.clone()));
+
+        let mut parked = retrying;
+        parked.status = WorktreeStatus::CleanupParked;
+        parked.cleanup_attempts = 5;
+        parked.next_cleanup_retry_at = None;
+        store.upsert(parked.clone()).unwrap();
+        assert_eq!(store.get(&parked.id).unwrap(), Some(parked));
+    }
+
+    #[test]
+    fn list_local_runs_for_task_returns_newest_first_for_matching_task() {
+        let db = LocalDb::open_in_memory().unwrap();
+        let board: BoardSlug = "agent-board".parse().unwrap();
+        let task_a: TaskId = "agent-board-506".parse().unwrap();
+        let task_b: TaskId = "agent-board-999".parse().unwrap();
+
+        let make =
+            |run_id: &str, task: &TaskId, kind: &str, created: i64, updated: i64| LocalRunRecord {
+                run_id: run_id.to_owned(),
+                task_id: Some(task.clone()),
+                board: board.clone(),
+                kind: kind.to_owned(),
+                runner: "acp".to_owned(),
+                session_id: None,
+                worktree_path: Some(PathBuf::from(format!("/wt/{run_id}"))),
+                branch: None,
+                cost_units: 2,
+                pid: None,
+                process_identity: None,
+                state: LocalRunState::Finished,
+                lease_expires_at: None,
+                created_at: at(created),
+                updated_at: at(updated),
+                meta_json: None,
+            };
+
+        db.upsert_local_run(&make("run-w1", &task_a, "worker", 10, 20))
+            .unwrap();
+        db.upsert_local_run(&make("run-other", &task_b, "worker", 15, 99))
+            .unwrap();
+        db.upsert_local_run(&make("run-r1", &task_a, "review", 25, 40))
+            .unwrap();
+        db.upsert_local_run(&make("run-w2", &task_a, "worker", 45, 60))
+            .unwrap();
+
+        let rows = db.list_local_runs_for_task(&task_a).unwrap();
+        let ids: Vec<&str> = rows.iter().map(|r| r.run_id.as_str()).collect();
+        assert_eq!(ids, vec!["run-w2", "run-r1", "run-w1"]);
     }
 }

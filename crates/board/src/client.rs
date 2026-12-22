@@ -6,19 +6,19 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use board_proto::{
     AGENT_HEADER, AddNote, AdminUpdateDevice, Agent, AgentId, AgentStateUpdate, AnswerAsk,
-    ApiError, ApprovedAskAnswer, ApprovedBoardChange, ApprovedTaskTake, ApprovedUsageReserve, Ask,
-    Board, BoardSlug, CancelRunRequest, CancelRunResponse, ClaimCoordinator, ClientError,
-    CreateAsk, CreateBoard, CreateFeedback, CreateLeases, CreateRun, CreateTask, CreatedAsk,
-    DEVICE_RPC_TIMEOUT_SECS_DEFAULT, DeviceEntry, DeviceHeartbeat, DeviceName, DeviceRpcCall,
-    DeviceRpcReply, DeviceRpcRequest, DeviceRpcResponse, DispatchClaimRequest,
-    DispatchClaimResponse, DoneTask, ErrorCode, ErrorLog, EventsPage, FeedbackResult, Handoff,
-    JoinBoard, Judge, LeaseResult, MarkSeen, Note, PushRunEvents, PutHandoff, PutSchedulerPolicy,
-    PutUsageBucket, PutUsageBucketReserve, RegisterAgent, RegisterJudge, ReportUsage,
-    ResolveFeedback, Run, RunEventRecord, RunFilter, RunId, SchedulerPolicy,
-    SchedulerPolicyResponse, SchedulerStats, SeenCursor, Snapshot, SnapshotFormat, SnapshotKind,
-    Stats, SteerRunRequest, SteerRunResponse, StickyWake, Task, TaskAction, TaskDetail, TaskId,
-    TaskStatus, Timestamp, TouchResult, Touches, UpdateBoard, UpdateRun, UpdateTask, Updates,
-    Usage, UsageBucket, UsageReserve,
+    ApiError, ApprovedAskAnswer, ApprovedBoardChange, ApprovedProposalAccept, ApprovedTaskTake,
+    ApprovedUsageReserve, Ask, Board, BoardSlug, CancelRunRequest, CancelRunResponse,
+    ClaimCoordinator, ClaimTask, ClientError, CreateAsk, CreateBoard, CreateFeedback, CreateLeases,
+    CreateRun, CreateTask, CreatedAsk, DEVICE_RPC_TIMEOUT_SECS_DEFAULT, DeviceEntry,
+    DeviceHeartbeat, DeviceName, DeviceRpcCall, DeviceRpcReply, DeviceRpcRequest,
+    DeviceRpcResponse, DispatchClaimRequest, DispatchClaimResponse, DoneTask, ErrorCode, ErrorLog,
+    EventType, EventsPage, FeedbackResult, Handoff, JoinBoard, Judge, Lease, LeaseResult, MarkSeen,
+    Note, PushRunEvents, PutHandoff, PutSchedulerPolicy, PutUsageBucket, PutUsageBucketReserve,
+    RegisterAgent, RegisterJudge, ReportUsage, ResolveFeedback, Run, RunEventRecord, RunFilter,
+    RunId, SchedulerPolicy, SchedulerPolicyResponse, SchedulerStats, SeenCursor, Snapshot,
+    SnapshotFormat, SnapshotKind, Stats, SteerRunRequest, SteerRunResponse, StickyWake, Task,
+    TaskAction, TaskDetail, TaskId, TaskStatus, Timestamp, TouchResult, Touches, UpdateBoard,
+    UpdateRun, UpdateTask, Updates, Usage, UsageBucket, UsageReserve,
 };
 use reqwest::{Method, RequestBuilder, StatusCode};
 use serde::Serialize;
@@ -391,49 +391,212 @@ pub fn is_unreachable(err: &anyhow::Error) -> bool {
     })
 }
 
-/// Query filters for `GET /v1/tasks`.
+/// Query filters for `GET /v1/leases`.
 #[derive(Debug, Clone, Default, Serialize)]
-pub struct TaskQuery {
+pub struct LeaseQuery {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub board: Option<BoardSlug>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub status: Option<TaskStatus>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub owner: Option<AgentId>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ready: Option<bool>,
-    /// Only pending proposals (true), or none of them (false); servers before it ignore it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub proposal: Option<bool>,
+    pub repo: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mine: Option<bool>,
-    /// Only the direct children of this task; servers before it ignore it.
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task: Option<TaskId>,
+}
+
+/// Maximum length of a comma-separated status filter string (all 6 statuses joined with
+/// commas is 38 characters; allow room for spaces or repeated names).
+pub const STATUS_LIST_MAX: usize = 64;
+
+fn task_status_str(status: TaskStatus) -> &'static str {
+    match status {
+        TaskStatus::Open => "open",
+        TaskStatus::Doing => "doing",
+        TaskStatus::Blocked => "blocked",
+        TaskStatus::Review => "review",
+        TaskStatus::Done => "done",
+        TaskStatus::Dropped => "dropped",
+    }
+}
+
+fn parse_task_status(raw: &str) -> Option<TaskStatus> {
+    match raw {
+        "open" => Some(TaskStatus::Open),
+        "doing" => Some(TaskStatus::Doing),
+        "blocked" => Some(TaskStatus::Blocked),
+        "review" => Some(TaskStatus::Review),
+        "done" => Some(TaskStatus::Done),
+        "dropped" => Some(TaskStatus::Dropped),
+        _ => None,
+    }
+}
+
+/// Parses a single status or a comma-separated list of statuses, deduplicating in order.
+pub fn parse_status_list(raw: &str) -> std::result::Result<Vec<TaskStatus>, String> {
+    let mut statuses = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        let status = parse_task_status(trimmed).ok_or_else(|| {
+            format!(
+                "invalid status {trimmed:?}; expected one of open, doing, blocked, review, done, dropped (comma-separated allowed)"
+            )
+        })?;
+        if !statuses.contains(&status) {
+            statuses.push(status);
+        }
+    }
+    Ok(statuses)
+}
+
+/// Deserializes a status filter from `null`/absent, a status or comma-separated status
+/// string (`"open"` or `"open,doing,blocked"`), or a non-empty array of status strings.
+pub fn deserialize_status_list<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<TaskStatus>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct StatusListVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for StatusListVisitor {
+        type Value = Vec<TaskStatus>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(
+                "a status (open, doing, blocked, review, done, dropped), a comma-separated list of statuses, or an array of statuses",
+            )
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+
+        fn visit_some<D: serde::Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> std::result::Result<Self::Value, D::Error> {
+            deserializer.deserialize_any(self)
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+            parse_status_list(v).map_err(E::custom)
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut statuses = Vec::new();
+            let mut saw_any = false;
+            while let Some(item) = seq.next_element::<String>()? {
+                saw_any = true;
+                for status in parse_status_list(&item).map_err(serde::de::Error::custom)? {
+                    if !statuses.contains(&status) {
+                        statuses.push(status);
+                    }
+                }
+            }
+            if !saw_any {
+                return Err(serde::de::Error::custom(
+                    "invalid status: empty list; expected one of open, doing, blocked, review, done, dropped",
+                ));
+            }
+            Ok(statuses)
+        }
+    }
+
+    deserializer.deserialize_option(StatusListVisitor)
+}
+
+/// Query filters for `GET /v1/tasks`.
+#[derive(Debug, Clone, Default)]
+pub struct TaskQuery {
+    pub board: Option<BoardSlug>,
+    pub status: Option<TaskStatus>,
+    /// Multi-status filter (`GET /v1/tasks?status=open,doing,blocked`). Merged with
+    /// `status` when both are set; a single status serializes as `status=<status>` for
+    /// backward compatibility with older servers.
+    pub statuses: Vec<TaskStatus>,
+    pub owner: Option<AgentId>,
+    pub ready: Option<bool>,
+    /// Only pending proposals (true), or none of them (false); servers before it ignore it.
+    pub proposal: Option<bool>,
+    pub mine: Option<bool>,
+    /// Only the direct children of this task; servers before it ignore it.
     pub parent: Option<TaskId>,
     /// Only feedback items that take reports (true), or none of them (false); servers
     /// before it ignore it.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub live: Option<bool>,
     /// Only done and dropped tasks (true), or none of them (false); servers before it
     /// ignore it.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub closed: Option<bool>,
     /// Only cooled Icebox tasks (`Some(true)`), or exclude Icebox (`None | Some(false)`).
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub icebox: Option<bool>,
     /// Only tasks whose id, title, body, acceptance or notes hold every word; servers
     /// before it ignore it.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub q: Option<String>,
     /// Only tasks changed after this event sequence number or RFC 3339 time; servers
     /// before it ignore it.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub since: Option<String>,
     /// Only the tasks that follow this one in list order; servers before it ignore it.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub after: Option<TaskId>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
+}
+
+impl TaskQuery {
+    fn wire_status(&self) -> Option<String> {
+        let mut combined = Vec::new();
+        for status in self.status.into_iter().chain(self.statuses.iter().copied()) {
+            if !combined.contains(&status) {
+                combined.push(status);
+            }
+        }
+        (!combined.is_empty()).then(|| {
+            combined
+                .into_iter()
+                .map(task_status_str)
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+    }
+}
+
+#[derive(Serialize)]
+struct WireTaskQuery<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    board: &'a Option<BoardSlug>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owner: &'a Option<AgentId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ready: &'a Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proposal: &'a Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mine: &'a Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent: &'a Option<TaskId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    live: &'a Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    closed: &'a Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    icebox: &'a Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    q: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    since: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    after: &'a Option<TaskId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limit: &'a Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -889,6 +1052,21 @@ impl Client {
             .await
     }
 
+    /// Accepts/promotes a pending proposal as the user approved in their own words; takes a
+    /// user token.
+    pub async fn approved_accept_task(
+        &self,
+        id: &TaskId,
+        body: &ApprovedProposalAccept,
+    ) -> Result<Task> {
+        self.with_body(
+            Method::POST,
+            &format!("/v1/tasks/{id}/approved-accept"),
+            body,
+        )
+        .await
+    }
+
     /// Reports usage windows for one `(provider, account)` bucket.
     pub async fn put_usage_bucket(
         &self,
@@ -1190,7 +1368,23 @@ impl Client {
     // Tasks
 
     pub async fn tasks(&self, q: &TaskQuery) -> Result<Vec<Task>> {
-        let mut tasks: Vec<Task> = self.get_query("/v1/tasks", q).await?;
+        let wire = WireTaskQuery {
+            board: &q.board,
+            status: q.wire_status(),
+            owner: &q.owner,
+            ready: &q.ready,
+            proposal: &q.proposal,
+            mine: &q.mine,
+            parent: &q.parent,
+            live: &q.live,
+            closed: &q.closed,
+            icebox: &q.icebox,
+            q: &q.q,
+            since: &q.since,
+            after: &q.after,
+            limit: &q.limit,
+        };
+        let mut tasks: Vec<Task> = self.get_query("/v1/tasks", &wire).await?;
         let listed = tasks.len();
         // Servers that predate the `proposal` filter ignore it and return every task.
         if let Some(want) = q.proposal {
@@ -1259,6 +1453,22 @@ impl Client {
             .await
     }
 
+    /// `POST /v1/tasks/{id}/claim`, optionally accepting a pending proposal atomically.
+    pub async fn claim_task(
+        &self,
+        id: &TaskId,
+        accept: bool,
+        verdict: Option<String>,
+    ) -> Result<Task> {
+        let body = ClaimTask {
+            agent: self.require_agent()?.clone(),
+            accept,
+            verdict,
+        };
+        self.with_body(Method::POST, &format!("/v1/tasks/{id}/claim"), &body)
+            .await
+    }
+
     /// `claim`, `release` or `take`.
     pub async fn task_action(&self, id: &TaskId, action: &str) -> Result<Task> {
         let body = TaskAction {
@@ -1292,8 +1502,24 @@ impl Client {
 
     // Leases and touches
 
+    pub async fn leases(&self, q: &LeaseQuery) -> Result<Vec<Lease>> {
+        if q.mine == Some(true) {
+            self.require_agent()?;
+        }
+        self.get_query("/v1/leases", q).await
+    }
+
     pub async fn lease(&self, body: &CreateLeases) -> Result<LeaseResult> {
         self.with_body(Method::POST, "/v1/leases", body).await
+    }
+
+    pub async fn release_lease(&self, id: i64) -> Result<()> {
+        self.require_agent()?;
+        self.send(
+            self.request(Method::DELETE, &format!("/v1/leases/{id}")),
+            Retry::Never,
+        )
+        .await
     }
 
     pub async fn touches(&self, body: &Touches) -> Result<TouchResult> {
@@ -1443,12 +1669,38 @@ impl Client {
         board: Option<&BoardSlug>,
         limit: Option<u32>,
     ) -> Result<EventsPage> {
+        self.events_filtered(since, board, &[], limit).await
+    }
+
+    pub async fn events_filtered(
+        &self,
+        since: Option<i64>,
+        board: Option<&BoardSlug>,
+        types: &[EventType],
+        limit: Option<u32>,
+    ) -> Result<EventsPage> {
         let mut q: Vec<(&str, String)> = Vec::new();
         if let Some(since) = since {
             q.push(("since", since.to_string()));
         }
         if let Some(board) = board {
             q.push(("board", board.to_string()));
+        }
+        if !types.is_empty() {
+            let mut seen = Vec::new();
+            let mut names = Vec::new();
+            for event_type in types {
+                if seen.contains(event_type) {
+                    continue;
+                }
+                seen.push(*event_type);
+                let name = serde_json::to_value(event_type)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .expect("EventType serializes as a string");
+                names.push(name);
+            }
+            q.push(("type", names.join(",")));
         }
         if let Some(limit) = limit {
             q.push(("limit", limit.to_string()));

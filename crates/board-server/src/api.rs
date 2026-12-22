@@ -14,23 +14,23 @@ use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use board_proto::{
     AGENT_HEADER, AddNote, AdminUpdateDevice, Agent, AgentId, AgentState, AgentStateUpdate,
-    AnswerAsk, ApiError, ApprovedAskAnswer, ApprovedBoardChange, ApprovedTaskTake,
-    ApprovedUsageReserve, Ask, AskStatus, Board, BoardSlug, CancelRunRequest, CancelRunResponse,
-    ClaimCoordinator, ClientError, CreateAsk, CreateBoard, CreateDevice, CreateFeedback,
-    CreateLeases, CreateRun, CreateTask, CreatedAsk, DeviceEntry, DeviceHeartbeat, DeviceInfo,
-    DeviceName, DeviceRpcCall, DeviceRpcReply, DeviceRpcRequest, DeviceRpcResponse, DeviceToken,
-    DispatchClaimRequest, DispatchClaimResponse, DoneTask, ErrorCode, ErrorLog, FeedbackResult,
-    Handoff, HealthOverview, HealthRefreshFailure, HealthRefreshResponse, HostHealthAck,
-    HostHealthReport, HostSchedulesAck, Judge, LeaseResult, MarkSeen, Note, PostHostSchedules,
-    PushRunEvents, PutHandoff, PutSchedulerPolicy, PutUsageBucket, PutUsageBucketReserve,
-    RUN_EVENTS_LIMIT_DEFAULT, RUN_EVENTS_LIMIT_MAX, RankTasks, RankedTasks, RegisterAgent,
-    RegisterJudge, ReportUsage, ResolveFeedback, Run, RunEventRecord, RunFilter, RunId, Said,
-    ScheduleCategory, ScheduleHistoryResponse, ScheduleListResponse, ScheduleSource, ScheduleState,
-    SchedulerEvaluation, SchedulerEvaluationsResponse, SchedulerPolicy, SchedulerPolicyResponse,
-    SchedulerStats, SeenCursor, Snapshot, SnapshotFormat, SnapshotKind, Stats, SteerRunRequest,
-    SteerRunResponse, StickyWake, Task, TaskAction, TaskDetail, TaskId, TaskStatus, Timestamp,
-    TouchResult, Touches, UpdateBoard, UpdateRun, UpdateTask, Updates, Usage, UsageBucket,
-    UsageReserve,
+    AnswerAsk, ApiError, ApprovedAskAnswer, ApprovedBoardChange, ApprovedProposalAccept,
+    ApprovedTaskTake, ApprovedUsageReserve, Ask, AskStatus, Board, BoardSlug, CancelRunRequest,
+    CancelRunResponse, ClaimCoordinator, ClaimTask, ClientError, CreateAsk, CreateBoard,
+    CreateDevice, CreateFeedback, CreateLeases, CreateRun, CreateTask, CreatedAsk, DeviceEntry,
+    DeviceHeartbeat, DeviceInfo, DeviceName, DeviceRpcCall, DeviceRpcReply, DeviceRpcRequest,
+    DeviceRpcResponse, DeviceToken, DispatchClaimRequest, DispatchClaimResponse, DoneTask,
+    ErrorCode, ErrorLog, EventType, FeedbackResult, Handoff, HealthOverview, HealthRefreshFailure,
+    HealthRefreshResponse, HostHealthAck, HostHealthReport, HostSchedulesAck, Judge, Lease,
+    LeaseResult, MarkSeen, Note, PostHostSchedules, PushRunEvents, PutHandoff, PutSchedulerPolicy,
+    PutUsageBucket, PutUsageBucketReserve, RUN_EVENTS_LIMIT_DEFAULT, RUN_EVENTS_LIMIT_MAX,
+    RankTasks, RankedTasks, RegisterAgent, RegisterJudge, ReportUsage, ResolveFeedback, Run,
+    RunEventRecord, RunFilter, RunId, Said, ScheduleCategory, ScheduleHistoryResponse,
+    ScheduleListResponse, ScheduleSource, ScheduleState, SchedulerEvaluation,
+    SchedulerEvaluationsResponse, SchedulerPolicy, SchedulerPolicyResponse, SchedulerStats,
+    SeenCursor, Snapshot, SnapshotFormat, SnapshotKind, Stats, SteerRunRequest, SteerRunResponse,
+    StickyWake, Task, TaskAction, TaskDetail, TaskId, Timestamp, TouchResult, Touches, UpdateBoard,
+    UpdateRun, UpdateTask, Updates, Usage, UsageBucket, UsageReserve,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -146,9 +146,10 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/tasks/{id}/release", post(release_task))
         .route("/tasks/{id}/take", post(take_task))
         .route("/tasks/{id}/approved-take", post(approved_take_task))
+        .route("/tasks/{id}/approved-accept", post(approved_accept_task))
         .route("/tasks/{id}/done", post(done_task))
         .route("/tasks/{id}/notes", post(add_note))
-        .route("/leases", post(create_leases))
+        .route("/leases", get(list_leases).post(create_leases))
         .route("/leases/{id}", delete(release_lease))
         .route("/touches", post(touches))
         .route("/feedback", post(create_feedback))
@@ -235,7 +236,8 @@ async fn record_errors(
         None
     };
     let response = next.run(req).await;
-    if let Some(headers) = headers
+    if response.status() != StatusCode::SERVICE_UNAVAILABLE
+        && let Some(headers) = headers
         && let Some(error) = response.extensions().get::<ApiError>()
         && !feedback::is_expected(error.code, &route, &error.message)
         // Only authenticated callers: a request without a valid token never writes.
@@ -299,8 +301,11 @@ async fn register_agent(
     caller.act_as(&req.id)?;
     caller.act_for_device(&req.device)?;
     let reg = agents::validate_register(req)?;
+    let allow_device_move = caller.is_user();
     Ok(Json(
-        state.write(move |cx| agents::register(cx, reg)).await?,
+        state
+            .write(move |cx| agents::register(cx, reg, allow_device_move))
+            .await?,
     ))
 }
 
@@ -941,7 +946,7 @@ async fn report_error(
 #[derive(Deserialize)]
 struct TasksQuery {
     board: Option<BoardSlug>,
-    status: Option<TaskStatus>,
+    status: Option<String>,
     owner: Option<AgentId>,
     ready: Option<bool>,
     proposal: Option<bool>,
@@ -975,7 +980,7 @@ async fn list_tasks(
     };
     let filter = TaskFilter {
         board: q.board,
-        status: q.status,
+        statuses: tasks::parse_statuses(q.status.as_deref())?,
         owner,
         ready: q.ready,
         proposal: q.proposal,
@@ -1056,12 +1061,16 @@ async fn claim_task(
     State(state): State<AppState>,
     caller: Caller,
     Path(id): Path<String>,
-    Body(req): Body<TaskAction>,
+    Body(req): Body<ClaimTask>,
 ) -> Result<Json<Task>> {
     let id = parse_task_id(&id)?;
     caller.act_as(&req.agent)?;
     let (task, agent) = (id.clone(), req.agent.clone());
-    let result = state.write(move |cx| tasks::claim(cx, &task, &agent)).await;
+    let accept = req.accept;
+    let verdict = req.verdict.clone();
+    let result = state
+        .write(move |cx| tasks::claim(cx, &task, &agent, accept, verdict.as_deref()))
+        .await;
     if let Err(error) = &result
         && error.code() == Some(ErrorCode::ClaimRefused)
     {
@@ -1132,6 +1141,36 @@ async fn approved_take_task(
     ))
 }
 
+/// `POST /v1/tasks/{id}/approved-accept`: accepts/promotes a pending proposal (and optionally
+/// sets priority, ranks to top, or claims it) when the user explicitly approved it in their
+/// own words (`board approved accept`).
+async fn approved_accept_task(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(id): Path<String>,
+    Body(req): Body<ApprovedProposalAccept>,
+) -> Result<Json<Task>> {
+    if !caller.is_user() {
+        return Err(forbidden(
+            "only the user's login may apply an approved proposal accept",
+            "run `board approved accept <id> --said \"<their words>\"` where the user home \
+             holds a login with a token created with --user",
+        ));
+    }
+    let id = parse_task_id(&id)?;
+    tasks::validate_approved_accept(&req)?;
+    let agent = caller.agent()?.clone();
+    let device = caller.device().cloned();
+    Ok(Json(
+        state
+            .write(move |cx| {
+                get_agent(cx, &agent)?;
+                tasks::approved_accept(cx, &id, &agent, &req, device.as_ref())
+            })
+            .await?,
+    ))
+}
+
 async fn done_task(
     State(state): State<AppState>,
     caller: Caller,
@@ -1162,6 +1201,46 @@ async fn add_note(
 
 // ---------------------------------------------------------------------------------------
 // Leases and touches
+
+#[derive(Deserialize)]
+struct LeasesQuery {
+    board: Option<BoardSlug>,
+    repo: Option<String>,
+    mine: Option<bool>,
+    agent: Option<AgentId>,
+    task: Option<TaskId>,
+}
+
+async fn list_leases(
+    State(state): State<AppState>,
+    caller: Caller,
+    Q(q): Q<LeasesQuery>,
+) -> Result<Json<Vec<Lease>>> {
+    let agent = if q.mine == Some(true) {
+        let me = caller.agent()?.clone();
+        if q.agent.as_ref().is_some_and(|a| *a != me) {
+            return Err(invalid(
+                "mine=true and agent name different agents",
+                "send either mine=true or agent=<agent id>",
+            ));
+        }
+        Some(me)
+    } else {
+        q.agent
+    };
+    let repo = q
+        .repo
+        .as_deref()
+        .map(crate::text::normalize_repo)
+        .transpose()?;
+    let filter = leases::LeaseFilter {
+        board: q.board,
+        repo,
+        agent,
+        task: q.task,
+    };
+    Ok(Json(state.read(move |cx| leases::list(cx, &filter)).await?))
+}
 
 async fn create_leases(
     State(state): State<AppState>,
@@ -1393,7 +1472,42 @@ async fn show_snapshot(
 struct EventsQuery {
     since: Option<i64>,
     board: Option<BoardSlug>,
+    #[serde(rename = "type")]
+    event_type: Option<String>,
     limit: Option<u32>,
+}
+
+fn parse_event_types(raw: Option<&str>) -> Result<Vec<EventType>> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let mut types = Vec::new();
+    for part in raw.split(',') {
+        let name = part.trim();
+        if name.is_empty() {
+            return Err(invalid(
+                "empty event type in type filter",
+                "send comma-separated event types such as type=board_updated,task_done (see board log --help)",
+            ));
+        }
+        let parsed: EventType =
+            serde_json::from_value(serde_json::Value::String(name.to_owned())).map_err(|_| {
+                invalid(
+                    format!("unknown event type {name:?}"),
+                    "send valid event types (for example board_updated, task_done, ask_created; see board log --help or docs/API.md)",
+                )
+            })?;
+        if parsed == EventType::Unknown {
+            return Err(invalid(
+                format!("unknown event type {name:?}"),
+                "send valid event types (for example board_updated, task_done, ask_created; see board log --help or docs/API.md)",
+            ));
+        }
+        if !types.contains(&parsed) {
+            types.push(parsed);
+        }
+    }
+    Ok(types)
 }
 
 async fn show_events(
@@ -1402,6 +1516,7 @@ async fn show_events(
     headers: HeaderMap,
     Q(q): Q<EventsQuery>,
 ) -> Result<Response> {
+    let types = parse_event_types(q.event_type.as_deref())?;
     let wants_stream = headers
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
@@ -1422,7 +1537,7 @@ async fn show_events(
             })
             .transpose()?;
         let since = resume.or(q.since).unwrap_or(0);
-        return Ok(events::stream(state, since, q.board).into_response());
+        return Ok(events::stream(state, since, q.board, types).into_response());
     }
     let since = q.since.unwrap_or(0);
     let limit = q
@@ -1430,7 +1545,7 @@ async fn show_events(
         .unwrap_or(events::DEFAULT_LIMIT)
         .clamp(1, events::MAX_LIMIT);
     let page = state
-        .read(move |cx| events::page(cx, since, q.board.as_ref(), limit))
+        .read(move |cx| events::page(cx, since, q.board.as_ref(), &types, limit))
         .await?;
     Ok(Json(page).into_response())
 }
@@ -1590,7 +1705,10 @@ async fn dispatch_claim(
     let actor = run_actor(&caller);
     Ok(Json(
         state
-            .write(move |cx| dispatch::claim(cx, &actor, req))
+            .read_then_write(
+                move |cx| dispatch::prepare_claim(cx, req),
+                move |cx, prepared| dispatch::commit_claim(cx, &actor, prepared),
+            )
             .await?,
     ))
 }

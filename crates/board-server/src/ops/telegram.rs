@@ -1,13 +1,15 @@
 //! Telegram state: pairing (one-time codes created on the host, redeemed by `/start <code>`
 //! from a private chat, which then becomes the notifier's chat) and the scheduled alerts.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use board_proto::{Ask, AskStatus, TaskId, Timestamp};
+use board_proto::{
+    Ask, AskStatus, DeviceName, ScheduleCategory, ScheduleSource, ScheduleState, TaskId, Timestamp,
+};
 use rusqlite::{OptionalExtension, named_params, params};
 
 use crate::auth::hash_token;
-use crate::db::{Ctx, parse_id, ready_sql, ts};
+use crate::db::{Ctx, enum_str, parse_id, ready_sql, ts};
 use crate::error::{Result, invalid};
 
 /// How long a pairing code stays valid.
@@ -105,8 +107,11 @@ pub(crate) fn redeem(cx: &mut Ctx<'_>, code: &str, chat_id: i64) -> Result<bool>
     )?;
     cx.db.execute("DELETE FROM telegram_stuck", [])?;
     cx.db.execute("DELETE FROM telegram_digest", [])?;
+    cx.db.execute("DELETE FROM telegram_schedule_alerts", [])?;
     cx.db
         .execute("UPDATE telegram_stalled SET sent_at = NULL", [])?;
+    cx.db
+        .execute("UPDATE telegram_t3_holds SET sent_at = NULL", [])?;
     Ok(true)
 }
 
@@ -402,4 +407,199 @@ pub(crate) fn digest(cx: &Ctx<'_>) -> Result<Digest> {
             .push(ask);
     }
     Ok(digest)
+}
+
+/// An opted-in scheduled job that stayed failing or overdue for at least
+/// `schedule_alert_consecutive` consecutive reports and has not yet been alerted for this
+/// unhealthy episode.
+#[derive(Debug)]
+pub(crate) struct ScheduleAlert {
+    pub job_key: String,
+    pub host: DeviceName,
+    pub source: ScheduleSource,
+    pub name: String,
+    pub category: ScheduleCategory,
+    pub state: ScheduleState,
+    pub unhealthy_reports: u32,
+    pub unhealthy_since: Timestamp,
+    pub last_run_at: Option<Timestamp>,
+    pub next_run_at: Option<Timestamp>,
+    pub last_exit_code: Option<i32>,
+    pub last_error: Option<String>,
+}
+
+/// Returns opted-in scheduled jobs due a Telegram alert: enabled jobs in `categories` with
+/// at least `min_consecutive` consecutive failing or overdue reports and no sent alert for
+/// the current `unhealthy_since` episode. Overdue alerts are suppressed while the host is
+/// stale or asleep.
+pub(crate) fn due_schedule_alerts(
+    cx: &Ctx<'_>,
+    categories: &BTreeSet<ScheduleCategory>,
+    min_consecutive: u32,
+) -> Result<Vec<ScheduleAlert>> {
+    if categories.is_empty() {
+        return Ok(Vec::new());
+    }
+    let category_names: Vec<String> = categories.iter().map(enum_str).collect();
+    let category_json = serde_json::to_string(&category_names).expect("strings serialize");
+    let min_reports = i64::from(min_consecutive.max(1));
+
+    let candidates: HashMap<String, (u32, i64)> = cx
+        .db
+        .prepare_cached(
+            "SELECT j.job_key, j.unhealthy_reports, j.unhealthy_since \
+             FROM scheduled_jobs j \
+             LEFT JOIN telegram_schedule_alerts a \
+               ON a.job_key = j.job_key AND a.unhealthy_since = j.unhealthy_since \
+             WHERE j.enabled != 0 \
+               AND j.unhealthy_reports >= ?1 \
+               AND j.unhealthy_since IS NOT NULL \
+               AND j.category IN (SELECT value FROM json_each(?2)) \
+               AND a.job_key IS NULL",
+        )?
+        .query_map(params![min_reports, &category_json], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                (r.get::<_, i64>(1)?.max(0) as u32, r.get::<_, i64>(2)?),
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut due = Vec::new();
+    for job in crate::ops::health::load_all_schedules(cx)? {
+        let Some(&(unhealthy_reports, unhealthy_since_ms)) = candidates.get(&job.job_key) else {
+            continue;
+        };
+        if !job.enabled || !categories.contains(&job.category) {
+            continue;
+        }
+        let alertable = match job.state {
+            ScheduleState::Failing => true,
+            ScheduleState::Overdue => !job.host_stale && !job.host_asleep,
+            _ => false,
+        };
+        if !alertable {
+            continue;
+        }
+        due.push(ScheduleAlert {
+            job_key: job.job_key,
+            host: job.host,
+            source: job.source,
+            name: job.name,
+            category: job.category,
+            state: job.state,
+            unhealthy_reports,
+            unhealthy_since: ts(unhealthy_since_ms),
+            last_run_at: job.last_run_at,
+            next_run_at: job.next_run_at,
+            last_exit_code: job.last_exit_code,
+            last_error: job.last_error,
+        });
+    }
+    due.sort_by(|a, b| {
+        let rank = |s: ScheduleState| match s {
+            ScheduleState::Failing => 0u8,
+            ScheduleState::Overdue => 1,
+            _ => 2,
+        };
+        rank(a.state)
+            .cmp(&rank(b.state))
+            .then_with(|| a.host.cmp(&b.host))
+            .then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
+            .then_with(|| a.job_key.cmp(&b.job_key))
+    });
+    Ok(due)
+}
+
+/// Records the scheduled-job alerts sent, each against its job's current `unhealthy_since`
+/// episode, so a job is reported again only after it recovers and hits the threshold anew.
+/// Drops stale alert rows whose job has recovered or been disabled.
+pub(crate) fn record_schedule_alerts(cx: &mut Ctx<'_>, sent: &[(String, Timestamp)]) -> Result<()> {
+    cx.db.execute(
+        "DELETE FROM telegram_schedule_alerts \
+         WHERE job_key NOT IN ( \
+             SELECT job_key FROM scheduled_jobs \
+             WHERE enabled != 0 AND unhealthy_since IS NOT NULL \
+         )",
+        [],
+    )?;
+    let now = cx.now_ms();
+    for (job_key, unhealthy_since) in sent {
+        cx.db.execute(
+            "INSERT INTO telegram_schedule_alerts (job_key, unhealthy_since, sent_at) \
+             SELECT job_key, unhealthy_since, ?3 \
+             FROM scheduled_jobs \
+             WHERE job_key = ?1 AND unhealthy_since = ?2 \
+             ON CONFLICT (job_key) DO UPDATE SET \
+                 unhealthy_since = excluded.unhealthy_since, \
+                 sent_at = excluded.sent_at",
+            params![job_key, unhealthy_since.timestamp_millis(), now],
+        )?;
+    }
+    Ok(())
+}
+
+/// A configured T3 project (or the T3 server batch endpoint) that a device daemon has failed
+/// to list for at least `t3_hold_after_secs`, as the T3 hold alert reports it.
+#[derive(Debug)]
+pub(crate) struct T3Hold {
+    pub device: DeviceName,
+    pub project: String,
+    pub error: String,
+    /// When the server first saw this `(device, project)` unlisted in the current spell.
+    pub since: Timestamp,
+}
+
+/// Returns active T3 list holds that have lasted at least `hold_ms` and have not yet been
+/// alerted for their current spell. Sleepable devices currently stale/asleep are suppressed
+/// until they wake and report again; revoked devices are excluded.
+pub(crate) fn due_t3_holds(cx: &Ctx<'_>, hold_ms: i64) -> Result<Vec<T3Hold>> {
+    let now = cx.now_ms();
+    let stale_ms = cx.s.device_stale_ms();
+    Ok(cx
+        .db
+        .prepare_cached(
+            "SELECT h.device, h.project, h.error, h.since \
+             FROM telegram_t3_holds h \
+             JOIN devices d ON d.name = h.device \
+             WHERE d.revoked_at IS NULL \
+               AND h.sent_at IS NULL \
+               AND h.since <= ?1 \
+               AND NOT (d.sleepable != 0 \
+                 AND (d.heartbeat_at IS NULL OR ?2 - d.heartbeat_at > ?3)) \
+             ORDER BY h.device, h.project",
+        )?
+        .query_map(params![now - hold_ms, now, stale_ms], |r| {
+            Ok(T3Hold {
+                device: parse_id(&r.get::<_, String>(0)?)?,
+                project: r.get(1)?,
+                error: r.get(2)?,
+                since: ts(r.get(3)?),
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// Records the T3 list-hold alerts sent, each against its `(device, project, since)` spell,
+/// so daemon or server restarts repeat none and a new spell after recovery may alert again.
+pub(crate) fn record_t3_holds(
+    cx: &mut Ctx<'_>,
+    sent: &[(DeviceName, String, Timestamp)],
+) -> Result<()> {
+    let now = cx.now_ms();
+    for (device, project, since) in sent {
+        cx.db.execute(
+            "UPDATE telegram_t3_holds SET sent_at = ?1 \
+             WHERE device = ?2 AND project = ?3 AND since = ?4",
+            params![now, device.as_str(), project, since.timestamp_millis()],
+        )?;
+    }
+    Ok(())
 }

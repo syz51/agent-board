@@ -768,6 +768,7 @@ fn is_counts_only_delta(text: &str) -> bool {
     saw_open && saw_close && saw_counts
 }
 
+#[allow(clippy::disallowed_methods)] // hook entrypoint wall-clock boundary
 async fn handle(
     event: HookEvent,
     runtime: Runtime,
@@ -3257,6 +3258,7 @@ fn read_log(home: &Home) -> std::process::Stdio {
 /// `board read-thread`: reads `thread` within [`READ_LATER_BUDGET`] and keeps T3's answer,
 /// with the time it asked, for the session's next hooks. Errors go to its log
 /// ([`READ_LOG`]), never to the caller: a later hook reads again.
+#[allow(clippy::disallowed_methods)] // hook entrypoint wall-clock boundary
 pub async fn read_thread(runtime: Runtime, session: &str, thread: &str) {
     let read = async {
         let home = Home::from_env()?;
@@ -6054,6 +6056,7 @@ mod tests {
             branch: None,
             cost_units: 1,
             pid: None,
+            process_identity: None,
             state: crate::local_db::LocalRunState::Running,
             lease_expires_at: None,
             created_at: now,

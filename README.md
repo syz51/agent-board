@@ -6,7 +6,7 @@
 A shared, durable work board for coding-agent threads, and the orchestration that lets them
 work off a backlog without someone watching.
 
-Agent threads (Claude Code, Codex; inside [T3 Code](https://github.com/pingdotgg/t3code) or
+Agent threads (Claude Code, Codex, Antigravity; inside [T3 Code](https://github.com/pingdotgg/t3code) or
 standalone) on several machines read and write one board:
 
 - each thread keeps its working state (its tasks and a handoff note) across context

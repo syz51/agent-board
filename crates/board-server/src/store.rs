@@ -23,7 +23,8 @@ pub(crate) struct Seen {
     pub last_seen: i64,
 }
 
-/// Whether `agent` is live: seen within the stale period, or paused until a time ahead.
+/// Whether `agent` is live: seen within the stale period, or paused/ended while waiting for
+/// a usage-limit reset still ahead.
 pub(crate) fn seen(cx: &Ctx<'_>, agent: &str) -> Result<Option<Seen>> {
     let row = cx
         .db
@@ -46,9 +47,9 @@ pub(crate) fn seen(cx: &Ctx<'_>, agent: &str) -> Result<Option<Seen>> {
 }
 
 /// Whether an agent with these columns is live (see [`seen`]).
-fn live(cx: &Ctx<'_>, last_seen: i64, state: &str, paused_until: Option<i64>) -> bool {
+pub(crate) fn live(cx: &Ctx<'_>, last_seen: i64, state: &str, paused_until: Option<i64>) -> bool {
     last_seen > cx.stale_cutoff()
-        || (state == "paused" && paused_until.is_some_and(|p| p > cx.now_ms()))
+        || (matches!(state, "paused" | "ended") && paused_until.is_some_and(|p| p > cx.now_ms()))
 }
 
 pub(crate) fn is_live(cx: &Ctx<'_>, agent: &str) -> Result<bool> {
@@ -161,39 +162,60 @@ fn task_row(r: &Row<'_>) -> rusqlite::Result<Task> {
 /// control characters.
 const FOUND_START: char = '\u{1}';
 const FOUND_END: char = '\u{2}';
-/// Longest snippet of a search result, in characters.
-const SNIPPET_CHARS_MAX: usize = 200;
+
+fn format_fts_snippet(text: &str) -> Option<String> {
+    if !text.contains(FOUND_START) {
+        return None;
+    }
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut open = false;
+    let mut snippet: String = line
+        .chars()
+        .take(crate::search::SNIPPET_CHARS_MAX)
+        .map(|c| match c {
+            FOUND_START => {
+                open = true;
+                '['
+            }
+            FOUND_END => {
+                open = false;
+                ']'
+            }
+            c => c,
+        })
+        .collect();
+    // The cut fell inside a found word: close its mark.
+    if open {
+        snippet.push(']');
+    }
+    Some(snippet)
+}
 
 /// A search result: the task, with the piece of its own text, or else of its notes, that
 /// holds a found word. Words found only in the id or title need none: the line shows them.
-fn found_task_row(r: &Row<'_>) -> rusqlite::Result<Task> {
+fn found_task_row(r: &Row<'_>, han_terms: &[Vec<char>]) -> rusqlite::Result<Task> {
     let mut task = task_row(r)?;
-    for column in [TASK_COLUMN_COUNT, TASK_COLUMN_COUNT + 1] {
-        let text: String = r.get(column)?;
-        if text.contains(FOUND_START) {
-            let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            let mut open = false;
-            let mut snippet: String = line
-                .chars()
-                .take(SNIPPET_CHARS_MAX)
-                .map(|c| match c {
-                    FOUND_START => {
-                        open = true;
-                        '['
-                    }
-                    FOUND_END => {
-                        open = false;
-                        ']'
-                    }
-                    c => c,
-                })
-                .collect();
-            // The cut fell inside a found word: close its mark.
-            if open {
-                snippet.push(']');
-            }
+    let body_fts: String = r.get(TASK_COLUMN_COUNT)?;
+    if let Some(snippet) = format_fts_snippet(&body_fts) {
+        task.snippet = Some(snippet);
+        return Ok(task);
+    }
+    if !han_terms.is_empty() {
+        let raw_body: String = r.get(TASK_COLUMN_COUNT + 2)?;
+        if let Some(snippet) = crate::search::han_snippet(&raw_body, han_terms) {
             task.snippet = Some(snippet);
-            break;
+            return Ok(task);
+        }
+    }
+    let notes_fts: String = r.get(TASK_COLUMN_COUNT + 1)?;
+    if let Some(snippet) = format_fts_snippet(&notes_fts) {
+        task.snippet = Some(snippet);
+        return Ok(task);
+    }
+    if !han_terms.is_empty() {
+        let raw_notes: String = r.get(TASK_COLUMN_COUNT + 3)?;
+        if let Some(snippet) = crate::search::han_snippet(&raw_notes, han_terms) {
+            task.snippet = Some(snippet);
         }
     }
     Ok(task)
@@ -205,15 +227,17 @@ fn found_task_row(r: &Row<'_>) -> rusqlite::Result<Task> {
 /// the document's length, so a short note would pass a long body. The place of the best
 /// column sets a step (a `bm25` of columns that hold no word is 0, of others below 0), far
 /// larger than any score, and the score orders the tasks of one step.
+///
+/// Columns: `id, title, body, notes, title_han, body_han, notes_han`.
 pub(crate) const SEARCH_RANK: &str = "(CASE \
-     WHEN bm25(task_search, 1.0, 1.0, 0.0, 0.0) < 0 THEN -2000000.0 \
-     WHEN bm25(task_search, 0.0, 0.0, 1.0, 0.0) < 0 THEN -1000000.0 \
+     WHEN bm25(task_search, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0) < 0 THEN -2000000.0 \
+     WHEN bm25(task_search, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0) < 0 THEN -1000000.0 \
      ELSE 0.0 END \
-     + bm25(task_search, 4.0, 4.0, 2.0, 1.0))";
+     + bm25(task_search, 4.0, 4.0, 2.0, 1.0, 4.0, 2.0, 1.0))";
 
 /// The rank among tasks that hold only some of the words: the words a task holds, rare
 /// ones above all, count before the column they are in, so there is no step.
-pub(crate) const SEARCH_RANK_ANY: &str = "bm25(task_search, 4.0, 4.0, 2.0, 1.0)";
+pub(crate) const SEARCH_RANK_ANY: &str = "bm25(task_search, 4.0, 4.0, 2.0, 1.0, 4.0, 2.0, 1.0)";
 
 /// Loads tasks matching `filter` (SQL over alias `t`, may use `:now` and `:cutoff`), in
 /// list order ([`LIST_ORDER`]).
@@ -243,18 +267,26 @@ pub(crate) fn load_tasks_found(
     filter: &str,
     extra: &NamedParams<'_>,
     limit: usize,
+    han_terms: &[Vec<char>],
 ) -> Result<Vec<Task>> {
+    let raw_cols = if han_terms.is_empty() {
+        ""
+    } else {
+        ", task_search.body, task_search.notes"
+    };
     let sql = format!(
         "SELECT {TASK_COLUMNS}, \
                 snippet(task_search, 2, char(1), char(2), '…', 12), \
-                snippet(task_search, 3, char(1), char(2), '…', 12) \
+                snippet(task_search, 3, char(1), char(2), '…', 12){raw_cols} \
          FROM task_search \
          JOIN task_search_docs d ON d.doc = task_search.rowid \
          JOIN tasks t ON t.id = d.task \
          WHERE task_search MATCH :match AND {filter} \
          ORDER BY {rank}, {LIST_ORDER} LIMIT :limit"
     );
-    query_tasks(cx, &sql, filter, extra, Some(limit), found_task_row)
+    query_tasks(cx, &sql, filter, extra, Some(limit), |r| {
+        found_task_row(r, han_terms)
+    })
 }
 
 fn query_tasks(
@@ -263,7 +295,7 @@ fn query_tasks(
     filter: &str,
     extra: &NamedParams<'_>,
     limit: Option<usize>,
-    row: fn(&Row<'_>) -> rusqlite::Result<Task>,
+    row: impl FnMut(&Row<'_>) -> rusqlite::Result<Task>,
 ) -> Result<Vec<Task>> {
     let now = cx.now_ms();
     let cutoff = cx.stale_cutoff();
@@ -410,6 +442,8 @@ fn complete_tasks(cx: &Ctx<'_>, mut tasks: Vec<Task>) -> Result<Vec<Task>> {
         })?
         .collect::<rusqlite::Result<_>>()?;
 
+    let mut feedback_by_task = crate::ops::feedback::load_batch(cx, &with_feedback)?;
+
     for task in &mut tasks {
         task.child_count = child_counts.get(task.id.as_str()).copied().unwrap_or(0);
         task.report_count = report_counts.get(task.id.as_str()).copied().unwrap_or(0);
@@ -451,9 +485,7 @@ fn complete_tasks(cx: &Ctx<'_>, mut tasks: Vec<Task>) -> Result<Vec<Task>> {
             && !owner_live
             && !waiting
             && !task.proposal;
-        if with_feedback.contains(task.id.as_str()) {
-            task.feedback = crate::ops::feedback::load(cx, &task.id)?;
-        }
+        task.feedback = feedback_by_task.remove(task.id.as_str());
     }
     Ok(tasks)
 }
@@ -538,6 +570,8 @@ pub(crate) fn task_detail(cx: &Ctx<'_>, id: &TaskId) -> Result<TaskDetail> {
             owner_stale: t.owner_stale,
         })
         .collect();
+    // Asks on this task, oldest first, so `task_show` shows open asks and user answers.
+    let asks = load_asks(cx, "task = :task", &vec![(":task", &id.as_str())])?;
     // The newest events, oldest first; a cut history no longer starts with task_created.
     let mut history = latest_events(
         cx,
@@ -553,6 +587,7 @@ pub(crate) fn task_detail(cx: &Ctx<'_>, id: &TaskId) -> Result<TaskDetail> {
         .chain([&task.created_by])
         .chain(notes.iter().map(|n| &n.agent))
         .chain(evidence.iter().map(|e| &e.agent))
+        .chain(asks.iter().map(|a| &a.agent))
         .map(AgentId::as_str)
         .chain(history.iter().map(|e| e.actor.as_str()))
         .chain(
@@ -579,6 +614,7 @@ pub(crate) fn task_detail(cx: &Ctx<'_>, id: &TaskId) -> Result<TaskDetail> {
         blocks,
         children,
         child_tasks,
+        asks,
         history,
         handles,
     })
@@ -749,6 +785,18 @@ pub(crate) fn all_ready_counts_sql() -> String {
 /// Every board's open asks.
 pub(crate) const ALL_OPEN_ASKS: &str =
     "SELECT board, COUNT(*) FROM asks WHERE status = 'open' GROUP BY board";
+
+/// Every active board without its task or ask counts (see [`get_board_uncounted`]).
+pub(crate) fn list_active_boards_uncounted(cx: &Ctx<'_>) -> Result<Vec<Board>> {
+    let now_ms = cx.now_ms();
+    Ok(cx
+        .db
+        .prepare_cached(&format!(
+            "SELECT {BOARD_COLUMNS} FROM boards WHERE status = 'active' ORDER BY slug"
+        ))?
+        .query_map([], |r| board_row(r, now_ms))?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
 
 /// Every board with its counts, as [`get_board`] gives each, in four statements however
 /// many boards there are.
@@ -1063,16 +1111,19 @@ pub(crate) fn load_newest_asks(
     Ok(asks)
 }
 
-pub(crate) fn get_ask(cx: &Ctx<'_>, id: i64) -> Result<Ask> {
-    load_asks(cx, "id = :id", &vec![(":id", &id)])?
+pub(crate) fn find_ask(cx: &Ctx<'_>, id: i64) -> Result<Option<Ask>> {
+    Ok(load_asks(cx, "id = :id", &vec![(":id", &id)])?
         .into_iter()
-        .next()
-        .ok_or_else(|| {
-            not_found(
-                format!("ask {id} does not exist"),
-                "check the id; GET /v1/asks lists the asks",
-            )
-        })
+        .next())
+}
+
+pub(crate) fn get_ask(cx: &Ctx<'_>, id: i64) -> Result<Ask> {
+    find_ask(cx, id)?.ok_or_else(|| {
+        not_found(
+            format!("ask {id} does not exist"),
+            "check the id; GET /v1/asks lists the asks",
+        )
+    })
 }
 
 /// The columns [`event_row`] reads, in its order.

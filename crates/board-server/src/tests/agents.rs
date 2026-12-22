@@ -131,10 +131,10 @@ async fn handoffs_are_replaced_whole_with_versions() {
         .await;
     assert_eq!(h["version"], 2);
     assert_eq!(t.ok("GET", &path, None, None).await["now"], "testing");
-    // now takes 800 characters and next/blockers take 600 (ask #216).
+    // Safety ceilings: now takes 4,000 characters and next/blockers take 2,000.
     assert_eq!(
         (defaults().handoff_now_chars, defaults().handoff_field_chars),
-        (800, 600)
+        (4000, 2000)
     );
     let h = t
         .ok(
@@ -142,15 +142,15 @@ async fn handoffs_are_replaced_whole_with_versions() {
             &path,
             Some(a),
             Some(json!({
-                "now": "x".repeat(800),
-                "next": "y".repeat(600),
-                "blockers": "z".repeat(600),
+                "now": "x".repeat(4000),
+                "next": "y".repeat(2000),
+                "blockers": "z".repeat(2000),
                 "version": 2,
             })),
         )
         .await;
     assert_eq!(h["version"], 3);
-    for (field, len) in [("now", 801), ("next", 601), ("blockers", 601)] {
+    for (field, len) in [("now", 4001), ("next", 2001), ("blockers", 2001)] {
         let mut body = json!({ "now": "x", "next": "y", "version": 3 });
         body[field] = json!("x".repeat(len));
         let (s, v) = t.call("PUT", &path, Some(a), Some(body)).await;
@@ -952,4 +952,140 @@ async fn the_sweep_keeps_a_session_that_waits_for_a_reset_works_through_a_delega
     t.exec("UPDATE boards SET coordinator_expires_at = 0 WHERE slug = 'factory'");
     assert_eq!(t.end_unseen(), 1);
     assert_eq!(t.state_of(coordinator), "ended");
+}
+
+#[tokio::test]
+async fn live_and_live_sql_treat_ended_future_paused_until_as_live_with_parity() {
+    use crate::db::live_sql;
+    use crate::store::{is_live, live};
+
+    let t = T::new();
+    t.board("factory", &[REPO]).await;
+    t.advance(TimeDelta::days(10));
+
+    // Exhaustive unit + Rust-vs-SQL parity matrix across states, last_seen, and paused_until.
+    t.state
+        .db()
+        .write(|| t.state.now(), t.state.settings(), |cx| {
+            let now = cx.now_ms();
+            let cutoff = cx.stale_cutoff();
+            let sql = format!("SELECT CASE WHEN {} THEN 1 ELSE 0 END", live_sql(":id"));
+            let mut idx = 0usize;
+            for state in ["running", "idle", "paused", "ended"] {
+                for (seen_label, last_seen) in [
+                    ("stale", cutoff - 1),
+                    ("at_cutoff", cutoff),
+                    ("fresh", cutoff + 1),
+                ] {
+                    for (pause_label, paused_until) in [
+                        ("none", None),
+                        ("past", Some(now - 1)),
+                        ("at_now", Some(now)),
+                        ("future", Some(now + 60_000)),
+                    ] {
+                        idx += 1;
+                        let id = format!("t3:parity-{idx}");
+                        cx.db.execute(
+                            "INSERT INTO agents (id, handle, runtime, device, role, state, paused_until, last_seen, created_at) \
+                             VALUES (?1, ?1, 'claude', 'mac', 'worker', ?2, ?3, ?4, ?4)",
+                            rusqlite::params![id, state, paused_until, last_seen],
+                        )?;
+                        let rust_direct = live(cx, last_seen, state, paused_until);
+                        let rust_seen = is_live(cx, &id)?;
+                        let sql_live: i64 = cx.db.query_row(
+                            &sql,
+                            rusqlite::named_params! {
+                                ":id": id,
+                                ":now": now,
+                                ":cutoff": cutoff,
+                            },
+                            |r| r.get(0),
+                        )?;
+                        let expected = last_seen > cutoff
+                            || (matches!(state, "paused" | "ended")
+                                && paused_until.is_some_and(|p| p > now));
+                        assert_eq!(
+                            rust_direct, expected,
+                            "store::live mismatch for state={state} seen={seen_label} pause={pause_label}"
+                        );
+                        assert_eq!(
+                            rust_seen, rust_direct,
+                            "store::is_live mismatch for state={state} seen={seen_label} pause={pause_label}"
+                        );
+                        assert_eq!(
+                            sql_live == 1,
+                            rust_direct,
+                            "live_sql vs store::live parity mismatch for state={state} seen={seen_label} pause={pause_label}"
+                        );
+                    }
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    // End-to-end flow matching ops/agents.rs set_state/list: quota-paused agent closes
+    // (state = 'ended', preserving future paused_until) and stays live past the 24h stale cutoff.
+    let a = "t3:weekly-quota";
+    t.register(a, Some(REPO), None).await;
+    let task = t.task(a, "factory", "Owned while quota-paused").await;
+    // Assign ownership on an open task so both `owner_stale` (Rust) and `ready` (Rust + SQL)
+    // depend directly on owner liveness.
+    t.exec(&format!(
+        "UPDATE tasks SET owner = '{a}' WHERE id = '{task}'"
+    ));
+    let reset = t.state.now() + TimeDelta::days(5);
+    let state_path = format!("/v1/agents/{a}/state");
+    t.ok(
+        "POST",
+        &state_path,
+        Some(a),
+        Some(json!({ "state": "paused", "paused_until": reset.to_rfc3339() })),
+    )
+    .await;
+    t.advance(TimeDelta::minutes(30));
+    let ended = t
+        .ok(
+            "POST",
+            &state_path,
+            Some(a),
+            Some(json!({ "state": "ended" })),
+        )
+        .await;
+    assert_eq!(ended["state"], "ended");
+    assert!(!ended["paused_until"].is_null());
+
+    // Advance 30 hours: past 24h stale_cutoff, still well before the 5-day weekly reset.
+    t.advance(TimeDelta::hours(30));
+    let got = t.get_task(&task).await;
+    assert_eq!(
+        got["owner_stale"], false,
+        "ended+future paused_until must stay live: {got}"
+    );
+    assert_eq!(
+        got["ready"], false,
+        "open task owned by live ended+paused_until agent must not be ready: {got}"
+    );
+    let ready_list = t
+        .ok("GET", "/v1/tasks?board=factory&ready=true", None, None)
+        .await;
+    assert!(
+        ready_list.as_array().unwrap().is_empty(),
+        "SQL ready filter must agree that ended+future paused_until owner is live: {ready_list}"
+    );
+    let board = t.ok("GET", "/v1/boards/factory", None, None).await;
+    assert_eq!(board["counts"]["ready"], 0, "{board}");
+
+    // Once the reset passes, both Rust and SQL treat the ended agent as stale/not-live.
+    t.advance(TimeDelta::days(5));
+    let got_after = t.get_task(&task).await;
+    assert_eq!(got_after["owner_stale"], true, "{got_after}");
+    assert_eq!(got_after["ready"], true, "{got_after}");
+    let ready_after = t
+        .ok("GET", "/v1/tasks?board=factory&ready=true", None, None)
+        .await;
+    assert_eq!(ready_after.as_array().unwrap().len(), 1, "{ready_after}");
+    assert_eq!(ready_after[0]["id"], task.as_str());
+    let board_after = t.ok("GET", "/v1/boards/factory", None, None).await;
+    assert_eq!(board_after["counts"]["ready"], 1, "{board_after}");
 }

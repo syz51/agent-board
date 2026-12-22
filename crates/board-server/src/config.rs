@@ -2,7 +2,7 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use board_proto::{AutotuneMode, BoardSlug};
+use board_proto::{AutotuneMode, BoardSlug, ScheduleCategory};
 use chrono::{FixedOffset, NaiveTime};
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -23,8 +23,11 @@ pub const TELEGRAM_TOKEN_ENV: &str = "BOARD_TELEGRAM_TOKEN";
 /// chat_id = 123456789          # optional; else paired with `board admin telegram-pair`
 /// stuck_after_secs = 14400      # 0 turns the stuck-task alert off
 /// stalled_after_secs = 7200     # 0 turns the stalled-board alert off
+/// t3_hold_after_secs = 900      # 0 turns the sustained T3 list-hold alert off
 /// digest_at = "09:00"           # daily Needs you digest, local time; "off" turns it off
 /// utc_offset = "+00:00"         # the local time's offset from UTC
+/// schedule_alert_categories = ["backup", "security"] # opt-in; empty turns it off
+/// schedule_alert_consecutive = 2                     # consecutive failing/overdue reports
 ///
 /// [defaults]
 /// owner_stale_after_secs = 86400
@@ -123,13 +126,8 @@ impl ServerConfig {
                 "public_url must start with http:// or https://".into(),
             ));
         }
-        if let Some(telegram) = &self.telegram
-            && !(telegram.api_base.starts_with("http://")
-                || telegram.api_base.starts_with("https://"))
-        {
-            return Err(Error::Config(
-                "telegram.api_base must start with http:// or https://".into(),
-            ));
+        if let Some(telegram) = &self.telegram {
+            telegram.check()?;
         }
         self.scheduler.check()?;
         self.defaults.check()
@@ -315,6 +313,11 @@ pub struct TelegramConfig {
     /// move. 0 turns the alert off. Default 2 hours.
     #[serde(default = "default_stalled_after")]
     pub stalled_after_secs: u64,
+    /// A configured project that T3 cannot list on a device for this long is reported once
+    /// per hold spell, and again only after T3 lists it (or it is removed from
+    /// `config.toml`) and fails anew. 0 turns the alert off. Default 15 minutes.
+    #[serde(default = "default_t3_hold_after")]
+    pub t3_hold_after_secs: u64,
     /// Local time of the daily Needs you digest (`HH:MM`, at `utc_offset`); `None`
     /// (`"off"` in the file) sends none. Default 09:00.
     #[serde(default = "default_digest_at", deserialize_with = "digest_time")]
@@ -323,6 +326,19 @@ pub struct TelegramConfig {
     /// moves the digest by an hour. Default `+00:00`.
     #[serde(default = "utc", deserialize_with = "utc_offset")]
     pub utc_offset: FixedOffset,
+    /// Opt-in scheduled-job categories that send a deduplicated Telegram alert after
+    /// `schedule_alert_consecutive` consecutive failing or overdue reports. Empty (off) by
+    /// default.
+    #[serde(default)]
+    pub schedule_alert_categories: Vec<ScheduleCategory>,
+    /// Consecutive failing or overdue reports required before an opted-in scheduled job
+    /// triggers a Telegram alert. Default 2 (must be >= 1).
+    #[serde(default = "default_schedule_alert_consecutive")]
+    pub schedule_alert_consecutive: u32,
+}
+
+fn default_schedule_alert_consecutive() -> u32 {
+    2
 }
 
 fn default_stuck_after() -> u64 {
@@ -331,6 +347,10 @@ fn default_stuck_after() -> u64 {
 
 fn default_stalled_after() -> u64 {
     2 * 3600
+}
+
+fn default_t3_hold_after() -> u64 {
+    15 * 60
 }
 
 fn default_digest_at() -> Option<NaiveTime> {
@@ -375,13 +395,41 @@ impl Default for TelegramConfig {
             api_base: default_telegram_api(),
             stuck_after_secs: default_stuck_after(),
             stalled_after_secs: default_stalled_after(),
+            t3_hold_after_secs: default_t3_hold_after(),
             digest_at: default_digest_at(),
             utc_offset: utc(),
+            schedule_alert_categories: Vec::new(),
+            schedule_alert_consecutive: default_schedule_alert_consecutive(),
         }
     }
 }
 
 impl TelegramConfig {
+    pub(crate) fn check(&self) -> Result<(), Error> {
+        if !(self.api_base.starts_with("http://") || self.api_base.starts_with("https://")) {
+            return Err(Error::Config(
+                "telegram.api_base must start with http:// or https://".into(),
+            ));
+        }
+        if self.schedule_alert_consecutive == 0 {
+            return Err(Error::Config(
+                "telegram.schedule_alert_consecutive must be at least 1".into(),
+            ));
+        }
+        if self
+            .schedule_alert_categories
+            .contains(&ScheduleCategory::Unknown)
+        {
+            return Err(Error::Config(
+                "telegram.schedule_alert_categories contains an unknown category; \
+                 valid values: backup, monitoring, agent_ops, sync, security, \
+                 maintenance, research, app, os, other"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Settings with a configured chat.
     pub fn new(chat_id: i64) -> Self {
         Self {
@@ -407,8 +455,14 @@ impl fmt::Debug for TelegramConfig {
             .field("api_base", &self.api_base)
             .field("stuck_after_secs", &self.stuck_after_secs)
             .field("stalled_after_secs", &self.stalled_after_secs)
+            .field("t3_hold_after_secs", &self.t3_hold_after_secs)
             .field("digest_at", &self.digest_at)
             .field("utc_offset", &self.utc_offset)
+            .field("schedule_alert_categories", &self.schedule_alert_categories)
+            .field(
+                "schedule_alert_consecutive",
+                &self.schedule_alert_consecutive,
+            )
             .finish()
     }
 }
@@ -522,6 +576,39 @@ pub struct Settings {
     /// Optional server-wide fallback cooldown in seconds between `RunKind::Goal` reviews on
     /// active project boards whose own `goal_review_every_secs` is unset (`None`).
     pub default_goal_review_every_secs: Option<u64>,
+    /// SQLite `PRAGMA cache_size` for the single writer connection, in KiB (passed as
+    /// negative KiB to SQLite; default 32,768 = 32 MiB instead of SQLite's 2 MiB default).
+    pub sqlite_writer_cache_kib: u32,
+    /// SQLite `PRAGMA cache_size` per read-only pool connection, in KiB (default 8,192 =
+    /// 8 MiB; 4 readers + 1 writer = 64 MiB total max cache).
+    pub sqlite_reader_cache_kib: u32,
+    /// Maximum async write requests allowed to wait behind the active writer before
+    /// `AppState::write` sheds load with `503 Service Unavailable` and `Retry-After`
+    /// without spawning blocking threads (default 64; `0` allows 1 active write and 0 queued).
+    pub max_write_waiters: usize,
+    /// Maximum seconds a queued write waits to acquire the writer turn before failing fast
+    /// with `503 Service Unavailable` and `Retry-After` (default 15; `0` disables timeout).
+    pub write_queue_timeout_secs: u64,
+    /// Delay in seconds before the background sweeper runs its first tick after startup,
+    /// preventing immediate `t=0` write-lock contention with reconnecting heartbeats
+    /// (default 15; `0` runs the first tick immediately).
+    pub sweeper_initial_delay_secs: u64,
+    /// Opt-in policy to auto-file deduplicated `signal` items on `feedback_board` for
+    /// repeated non-OS scheduled-job failures / online overdue jobs (`schedule:<job_key>`)
+    /// and non-Watchdog external alerts continuously firing past `alert_firing_after_secs`
+    /// (`alert:<alertname>:<host>`). Default `false`.
+    pub health_feedback_enabled: bool,
+    /// Consecutive failures of a non-OS scheduled job required before auto-filing
+    /// `schedule:<job_key>` feedback when `health_feedback_enabled` is true (default 2).
+    pub schedule_failure_threshold: u32,
+    /// Whether non-OS scheduled jobs that stay `overdue` while their host is online and
+    /// reporting (never while asleep or stale) also auto-file `schedule:<job_key>` feedback
+    /// when `health_feedback_enabled` is true (default `true`).
+    pub schedule_overdue_feedback: bool,
+    /// Continuous `'firing'` persistence window in seconds (ignoring `'pending'` and
+    /// `Watchdog`) before auto-filing `alert:<alertname>:<host>` feedback when
+    /// `health_feedback_enabled` is true (default 600s / 10m).
+    pub alert_firing_after_secs: u64,
     /// Automated scheduler evaluation and self-tuning settings loaded from
     /// `[scheduler.autotune]` (not `[defaults]`).
     #[serde(skip)]
@@ -545,12 +632,12 @@ impl Default for Settings {
             snapshot_ready_items: 3,
             snapshot_recent_items: 3,
             snapshot_peer_items: 8,
-            title_chars: 120,
-            note_chars: 1500,
-            handoff_field_chars: 600,
-            handoff_now_chars: 800,
+            title_chars: 300,
+            note_chars: 16000,
+            handoff_field_chars: 2000,
+            handoff_now_chars: 4000,
             question_chars: 1500,
-            body_chars: 6000,
+            body_chars: 32000,
             feedback_board: "board-feedback".parse().expect("a valid slug"),
             signal_min_reports: 3,
             signal_min_agents: 2,
@@ -575,8 +662,17 @@ impl Default for Settings {
             judge_batch_min_size: 3,
             deploy_batch_debounce_secs: 300,
             deploy_batch_max_wait_secs: 1500,
-            deploy_batch_max_size: 5,
+            deploy_batch_max_size: 10,
             default_goal_review_every_secs: None,
+            sqlite_writer_cache_kib: crate::db::DEFAULT_WRITER_CACHE_KIB,
+            sqlite_reader_cache_kib: crate::db::DEFAULT_READER_CACHE_KIB,
+            max_write_waiters: 64,
+            write_queue_timeout_secs: 15,
+            sweeper_initial_delay_secs: 15,
+            health_feedback_enabled: false,
+            schedule_failure_threshold: 2,
+            schedule_overdue_feedback: true,
+            alert_firing_after_secs: 600,
             scheduler_autotune: AutotuneConfig::default(),
         }
     }
@@ -632,6 +728,19 @@ impl Settings {
             ("orphan_storm_count", u64::from(self.orphan_storm_count)),
             ("conflict_hot_percent", u64::from(self.conflict_hot_percent)),
             ("spawn_fail_count", u64::from(self.spawn_fail_count)),
+            (
+                "sqlite_writer_cache_kib",
+                u64::from(self.sqlite_writer_cache_kib),
+            ),
+            (
+                "sqlite_reader_cache_kib",
+                u64::from(self.sqlite_reader_cache_kib),
+            ),
+            (
+                "schedule_failure_threshold",
+                u64::from(self.schedule_failure_threshold),
+            ),
+            ("alert_firing_after_secs", self.alert_firing_after_secs),
         ];
         if let Some((name, _)) = positive.iter().find(|(_, v)| *v == 0) {
             return Err(Error::Config(format!("defaults.{name} must be positive")));
@@ -774,6 +883,10 @@ impl Settings {
     pub(crate) fn effective_judge_batch_min_size(&self) -> usize {
         self.judge_batch_min_size.max(1)
     }
+
+    pub(crate) fn alert_firing_after_ms(&self) -> i64 {
+        secs_ms(self.alert_firing_after_secs)
+    }
 }
 
 fn secs_ms(secs: u64) -> i64 {
@@ -822,11 +935,12 @@ mod tests {
         assert_eq!(paired.chat_id, None);
         assert_eq!(paired.stuck_after_secs, 4 * 3600);
         assert_eq!(paired.stalled_after_secs, 2 * 3600);
+        assert_eq!(paired.t3_hold_after_secs, 15 * 60);
         assert_eq!(paired.digest_at, NaiveTime::from_hms_opt(9, 0, 0));
         assert_eq!(paired.utc_offset, FixedOffset::east_opt(0).unwrap());
         let alerts = ServerConfig::from_toml(
             "db = \"b\"\n[telegram]\nstuck_after_secs = 0\nstalled_after_secs = 0\n\
-             digest_at = \"off\"\nutc_offset = \"+08:00\"",
+             t3_hold_after_secs = 0\ndigest_at = \"off\"\nutc_offset = \"+08:00\"",
         )
         .unwrap()
         .telegram
@@ -835,10 +949,11 @@ mod tests {
             (
                 alerts.stuck_after_secs,
                 alerts.stalled_after_secs,
+                alerts.t3_hold_after_secs,
                 alerts.digest_at,
                 alerts.utc_offset
             ),
-            (0, 0, None, FixedOffset::east_opt(8 * 3600).unwrap())
+            (0, 0, 0, None, FixedOffset::east_opt(8 * 3600).unwrap())
         );
         let at = ServerConfig::from_toml("db = \"b\"\n[telegram]\ndigest_at = \"18:30\"").unwrap();
         assert_eq!(
@@ -882,6 +997,10 @@ mod tests {
             "declined_reopen_agents",
             "duplicate_ask_window_secs",
             "handoff_now_chars",
+            "sqlite_writer_cache_kib",
+            "sqlite_reader_cache_kib",
+            "schedule_failure_threshold",
+            "alert_firing_after_secs",
         ] {
             assert!(
                 ServerConfig::from_toml(&format!("db = \"b\"\n[defaults]\n{name} = 0")).is_err(),
@@ -905,17 +1024,17 @@ mod tests {
                 d.question_chars,
                 d.body_chars,
             ),
-            (120, 1500, 800, 600, 1500, 6000)
+            (300, 16000, 4000, 2000, 1500, 32000)
         );
-        assert_eq!(d.handoff_now_max(), 800);
+        assert_eq!(d.handoff_now_max(), 4000);
         let raised =
-            ServerConfig::from_toml("db = \"b\"\n[defaults]\nhandoff_field_chars = 1000").unwrap();
-        assert_eq!(raised.defaults.handoff_now_max(), 1000);
+            ServerConfig::from_toml("db = \"b\"\n[defaults]\nhandoff_field_chars = 5000").unwrap();
+        assert_eq!(raised.defaults.handoff_now_max(), 5000);
         let own = ServerConfig::from_toml(
-            "db = \"b\"\n[defaults]\nhandoff_field_chars = 400\nhandoff_now_chars = 900",
+            "db = \"b\"\n[defaults]\nhandoff_field_chars = 1500\nhandoff_now_chars = 4500",
         )
         .unwrap();
-        assert_eq!(own.defaults.handoff_now_max(), 900);
+        assert_eq!(own.defaults.handoff_now_max(), 4500);
     }
 
     #[test]
@@ -994,5 +1113,97 @@ mod tests {
         assert_eq!(custom.defaults.judge_batch_debounce_secs, 0);
         assert_eq!(custom.defaults.judge_batch_debounce_ms(), 0);
         assert_eq!(custom.defaults.effective_judge_batch_min_size(), 1);
+    }
+
+    #[test]
+    fn parses_sqlite_cache_and_write_queue_defaults() {
+        let minimal = ServerConfig::from_toml("db = \"board.db\"").unwrap();
+        assert_eq!(minimal.defaults.sqlite_writer_cache_kib, 32_768);
+        assert_eq!(minimal.defaults.sqlite_reader_cache_kib, 8_192);
+        assert_eq!(minimal.defaults.max_write_waiters, 64);
+        assert_eq!(minimal.defaults.write_queue_timeout_secs, 15);
+        assert_eq!(minimal.defaults.sweeper_initial_delay_secs, 15);
+
+        let custom = ServerConfig::from_toml(
+            r#"
+            db = "board.db"
+            [defaults]
+            sqlite_writer_cache_kib = 16384
+            sqlite_reader_cache_kib = 4096
+            max_write_waiters = 0
+            write_queue_timeout_secs = 0
+            sweeper_initial_delay_secs = 0
+            "#,
+        )
+        .unwrap();
+        assert_eq!(custom.defaults.sqlite_writer_cache_kib, 16_384);
+        assert_eq!(custom.defaults.sqlite_reader_cache_kib, 4_096);
+        assert_eq!(custom.defaults.max_write_waiters, 0);
+        assert_eq!(custom.defaults.write_queue_timeout_secs, 0);
+        assert_eq!(custom.defaults.sweeper_initial_delay_secs, 0);
+    }
+
+    #[test]
+    fn parses_health_feedback_defaults_opt_in() {
+        let minimal = ServerConfig::from_toml("db = \"board.db\"").unwrap();
+        assert!(!minimal.defaults.health_feedback_enabled);
+        assert_eq!(minimal.defaults.schedule_failure_threshold, 2);
+        assert!(minimal.defaults.schedule_overdue_feedback);
+        assert_eq!(minimal.defaults.alert_firing_after_secs, 600);
+        assert_eq!(minimal.defaults.alert_firing_after_ms(), 600_000);
+
+        let custom = ServerConfig::from_toml(
+            r#"
+            db = "board.db"
+            [defaults]
+            health_feedback_enabled = true
+            schedule_failure_threshold = 3
+            schedule_overdue_feedback = false
+            alert_firing_after_secs = 900
+            "#,
+        )
+        .unwrap();
+        assert!(custom.defaults.health_feedback_enabled);
+        assert_eq!(custom.defaults.schedule_failure_threshold, 3);
+        assert!(!custom.defaults.schedule_overdue_feedback);
+        assert_eq!(custom.defaults.alert_firing_after_secs, 900);
+        assert_eq!(custom.defaults.alert_firing_after_ms(), 900_000);
+    }
+
+    #[test]
+    fn parses_and_validates_telegram_schedule_alerts() {
+        let minimal = ServerConfig::from_toml("db = \"b\"\n[telegram]\n")
+            .unwrap()
+            .telegram
+            .unwrap();
+        assert!(minimal.schedule_alert_categories.is_empty());
+        assert_eq!(minimal.schedule_alert_consecutive, 2);
+
+        let custom = ServerConfig::from_toml(
+            r#"
+            db = "b"
+            [telegram]
+            schedule_alert_categories = ["backup", "security"]
+            schedule_alert_consecutive = 3
+            "#,
+        )
+        .unwrap()
+        .telegram
+        .unwrap();
+        assert_eq!(
+            custom.schedule_alert_categories,
+            vec![ScheduleCategory::Backup, ScheduleCategory::Security]
+        );
+        assert_eq!(custom.schedule_alert_consecutive, 3);
+
+        for bad in [
+            "schedule_alert_categories = [\"not_a_category\"]",
+            "schedule_alert_consecutive = 0",
+        ] {
+            assert!(
+                ServerConfig::from_toml(&format!("db = \"b\"\n[telegram]\n{bad}")).is_err(),
+                "{bad}"
+            );
+        }
     }
 }

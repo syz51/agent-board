@@ -290,6 +290,11 @@ pub struct ExternalAlert {
     pub name: String,
     #[serde(default)]
     pub severity: AlertSeverity,
+    /// Optional alert lifecycle state (e.g. `"firing"`, `"pending"`). When omitted,
+    /// treated as `"firing"` for backward compatibility with collectors that only push
+    /// firing alerts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
     pub summary: String,

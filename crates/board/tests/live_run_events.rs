@@ -853,3 +853,104 @@ async fn sync_resource_ledger_preserves_passive_hook_rows_for_t3_and_non_t3_daem
         ]
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn archive_command_ignores_human_status_stdout_and_records_default_uri() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let srv = TestServer::start().await;
+    let token = srv.create_device("mac-air");
+    let home_dir = tempfile::tempdir().unwrap();
+    let project_dir = tempfile::tempdir().unwrap();
+    let home = Home::at(home_dir.path().to_path_buf());
+
+    let board = srv.create_autopilot_board("delta").await;
+
+    // Mimic `storagectl put {file} {uri}`, which prints `sent <file> to <uri>` on stdout.
+    let script_path = home_dir.path().join("fake-storagectl.sh");
+    std::fs::write(
+        &script_path,
+        "#!/bin/sh\n\
+         if [ \"$1\" != \"put\" ] || [ ! -f \"$2\" ]; then exit 2; fi\n\
+         echo \"sent $2 to $3\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let archive_cfg = ArchiveConfig {
+        enabled: true,
+        command: Some(vec![
+            script_path.to_string_lossy().into_owned(),
+            "put".into(),
+            "{file}".into(),
+            "{uri}".into(),
+        ]),
+        uri_prefix: Some("cloud:archive/agent-board/runs".into()),
+    };
+
+    let clock_ref = srv.clock.clone();
+    let runner = FakeRunner::new("acp")
+        .with_home(home.clone())
+        .with_clock(Arc::new(move || clock_ref.now()));
+    let mut daemon = make_daemon(
+        &srv,
+        home_dir.path(),
+        project_dir.path(),
+        "mac-air",
+        &token,
+        runner,
+        Some(archive_cfg),
+    );
+
+    let user = srv.user_client();
+    let run = user
+        .create_run(&CreateRun {
+            board: Some(board.clone()),
+            task_id: None,
+            kind: RunKind::Review,
+            origin: RunOrigin::Managed,
+            device: "mac-air".parse().unwrap(),
+            runner: "acp".into(),
+            agent_id: None,
+            worktree_branch: None,
+            cwd: None,
+            title: Some("review delta-1".into()),
+            attach_hint: None,
+            cost_units: 1,
+            state: Some(RunState::Running),
+            policy_version: None,
+            lease_ttl_secs: None,
+            lease_expires_at: None,
+            conflict_keys: Vec::new(),
+        })
+        .await
+        .unwrap();
+    user.update_run(
+        &run.id,
+        &UpdateRun {
+            state: Some(RunState::Succeeded),
+            ..UpdateRun::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let transcript_file = board::state::transcript_path(&home, run.id.as_str());
+    std::fs::create_dir_all(transcript_file.parent().unwrap()).unwrap();
+    std::fs::write(
+        &transcript_file,
+        b"{\"at\":\"2026-12-22T18:00:00Z\",\"dir\":\"runner\",\"payload\":{\"event\":\"done\"}}\n",
+    )
+    .unwrap();
+
+    assert_eq!(daemon.reconcile_orphaned_transcripts(srv.now()).await, 1);
+    assert_eq!(daemon.flush_telemetry_outbox(srv.now()).await.unwrap(), 1);
+
+    let updated = user.get_run(&run.id).await.unwrap();
+    assert_eq!(
+        updated.transcript_uri.as_deref(),
+        Some(format!("cloud:archive/agent-board/runs/delta/{}.jsonl", run.id).as_str())
+    );
+    assert!(updated.transcript_sha256.is_some());
+}

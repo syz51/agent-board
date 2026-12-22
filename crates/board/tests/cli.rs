@@ -1,9 +1,12 @@
 //! The CLI's requests and output, against a stub server.
 
+#![allow(clippy::disallowed_methods)]
+
 mod common;
 
 use board_proto::{
-    Ask, AskKind, AskStatus, EventsPage, Handoff, Note, NoteKind, SnapshotKind, TaskDetail,
+    Ask, AskKind, AskStatus, Event, EventType, EventsPage, Handoff, Note, NoteKind, SnapshotKind,
+    TaskDetail,
 };
 use common::*;
 use serde_json::{Value, json};
@@ -335,6 +338,7 @@ fn done_reads_the_version_and_sends_paired_evidence() {
         blocks: vec![],
         children: vec![],
         child_tasks: vec![],
+        asks: vec![],
         history: vec![],
         handles: Default::default(),
     };
@@ -415,6 +419,7 @@ fn show_frames_peer_text_and_escapes_tags() {
         blocks: vec![],
         children: vec![],
         child_tasks: vec![],
+        asks: vec![],
         history: vec![],
         handles: Default::default(),
     };
@@ -437,6 +442,7 @@ fn show_reads_resolution_kinds_from_newer_servers() {
         blocks: vec![],
         children: vec![],
         child_tasks: vec![],
+        asks: vec![],
         history: vec![],
         handles: Default::default(),
     };
@@ -1436,6 +1442,7 @@ fn update_says_when_nothing_changed_and_when_the_task_is_closed() {
         blocks: vec![],
         children: vec![],
         child_tasks: vec![],
+        asks: vec![],
         history: vec![],
         handles: Default::default(),
     };
@@ -1510,6 +1517,7 @@ fn update_owner_hands_the_task_over_and_catches_an_old_server() {
             blocks: vec![],
             children: vec![],
             child_tasks: vec![],
+            asks: vec![],
             history: vec![],
             handles: Default::default(),
         },
@@ -1536,6 +1544,7 @@ fn update_owner_hands_the_task_over_and_catches_an_old_server() {
             blocks: vec![],
             children: vec![],
             child_tasks: vec![],
+            asks: vec![],
             history: vec![],
             handles: [(full.to_owned(), "t3:01ab".to_owned())].into(),
         },
@@ -1615,6 +1624,7 @@ fn not_before_takes_a_date_or_a_time_and_none_clears_it() {
             blocks: vec![],
             children: vec![],
             child_tasks: vec![],
+            asks: vec![],
             history: vec![],
             handles: Default::default(),
         },
@@ -1660,73 +1670,8 @@ fn not_before_takes_a_date_or_a_time_and_none_clears_it() {
 #[test]
 fn over_long_text_fails_before_any_request() {
     let e = env();
-    let cases: [(Vec<String>, &str); 11] = [
-        (
-            vec!["note".into(), "factory-12".into(), "x".repeat(1501)],
-            "text is 1501 characters; the limit is 1500 (not sent)",
-        ),
-        (
-            vec!["add".into(), "x".repeat(121)],
-            "title is 121 characters; the limit is 120 (not sent)",
-        ),
-        (
-            vec!["add".into(), "t".into(), "--body".into(), "x".repeat(6001)],
-            "body is 6001 characters; the limit is 6000 (not sent)",
-        ),
-        (
-            vec![
-                "update".into(),
-                "factory-12".into(),
-                "--title".into(),
-                "x".repeat(121),
-            ],
-            "title is 121 characters; the limit is 120 (not sent)",
-        ),
-        (
-            vec![
-                "update".into(),
-                "factory-12".into(),
-                "--body".into(),
-                "x".repeat(6001),
-            ],
-            "body is 6001 characters; the limit is 6000 (not sent)",
-        ),
-        (
-            vec![
-                "handoff".into(),
-                "--now".into(),
-                "x".repeat(801),
-                "--next".into(),
-                "x".into(),
-            ],
-            "now is 801 characters; the limit is 800 (not sent)",
-        ),
-        (
-            vec![
-                "handoff".into(),
-                "--now".into(),
-                "x".into(),
-                "--next".into(),
-                "x".repeat(601),
-            ],
-            "next is 601 characters; the limit is 600 (not sent)",
-        ),
-        (
-            vec![
-                "handoff".into(),
-                "--now".into(),
-                "x".into(),
-                "--next".into(),
-                "x".into(),
-                "--blockers".into(),
-                "x".repeat(601),
-            ],
-            "blockers is 601 characters; the limit is 600 (not sent)",
-        ),
-        (
-            vec!["ask".into(), "x".repeat(1501)],
-            "question is 1501 characters; the limit is 1500 (not sent)",
-        ),
+    // Protocol-fixed limits are still rejected client-side before sending.
+    let cases: [(Vec<String>, &str); 3] = [
         (
             vec![
                 "done".into(),
@@ -1734,9 +1679,9 @@ fn over_long_text_fails_before_any_request() {
                 "--pr".into(),
                 "x".into(),
                 "--summary".into(),
-                "x".repeat(1501),
+                "x".repeat(16001),
             ],
-            "summary is 1501 characters; the limit is 1500 (not sent)",
+            "summary is 16001 characters; the limit is 16000 (not sent)",
         ),
         (
             vec![
@@ -1746,6 +1691,15 @@ fn over_long_text_fails_before_any_request() {
                 "x".repeat(61),
             ],
             "option is 61 characters; the limit is 60 (not sent)",
+        ),
+        (
+            vec![
+                "resolve".into(),
+                "board-feedback-1".into(),
+                "--declined".into(),
+                "x".repeat(2001),
+            ],
+            "reason is 2001 characters; the limit is 2000 (not sent)",
         ),
     ];
     for (args, message) in cases {
@@ -1758,52 +1712,60 @@ fn over_long_text_fails_before_any_request() {
         assert_only_the_refusal_was_sent(&e, &args);
     }
 
-    let at_limit: [Vec<String>; 8] = [
-        vec!["note".into(), "factory-12".into(), "x".repeat(1500)],
-        vec!["add".into(), "x".repeat(120)],
-        vec!["add".into(), "t".into(), "--body".into(), "x".repeat(6000)],
+    // Server-configurable [defaults] fields are NOT pre-rejected by CLI, even above
+    // compiled-in defaults, so server `[defaults]` overrides govern writes directly.
+    let sent_to_server: [Vec<String>; 10] = [
+        vec!["note".into(), "factory-12".into(), "x".repeat(16001)],
+        vec!["add".into(), "x".repeat(301)],
+        vec!["add".into(), "t".into(), "--body".into(), "x".repeat(32001)],
         vec![
             "update".into(),
             "factory-12".into(),
             "--title".into(),
-            "x".repeat(120),
+            "x".repeat(301),
         ],
         vec![
             "update".into(),
             "factory-12".into(),
             "--body".into(),
-            "x".repeat(6000),
+            "x".repeat(32001),
         ],
         vec![
             "handoff".into(),
             "--now".into(),
-            "x".repeat(800),
+            "x".repeat(4001),
             "--next".into(),
-            "x".repeat(600),
+            "x".repeat(2001),
             "--blockers".into(),
-            "x".repeat(600),
+            "x".repeat(2001),
         ],
-        vec!["ask".into(), "x".repeat(1500)],
+        vec!["ask".into(), "x".repeat(1501)],
         vec![
             "done".into(),
             "factory-12".into(),
             "--pr".into(),
             "x".into(),
             "--summary".into(),
-            "x".repeat(1500),
+            "x".repeat(16000),
+        ],
+        vec!["feedback".into(), "x".repeat(32001)],
+        vec![
+            "board".into(),
+            "create".into(),
+            "factory".into(),
+            "--title".into(),
+            "x".repeat(301),
         ],
     ];
-    for args in at_limit {
+    for args in sent_to_server {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let out = e.run(&args);
         assert!(
             !stderr(&out).contains("(not sent)"),
-            "{:?} is within the limit: {}",
+            "{:?} must not be pre-rejected by CLI: {}",
             &args[..2],
             stderr(&out)
         );
-        // It went on to the server, and no refusal was recorded. `add` resolves the board
-        // first, which the stub does not answer, so only some commands reach their POST.
         let sent = e.stub.requests();
         assert!(!sent.is_empty(), "{:?}: nothing was sent", &args[..2]);
         assert!(
@@ -1820,22 +1782,22 @@ fn help_states_text_limits_and_enum_values() {
     let e = env();
     let help = |args: &[&str]| stdout(&e.run(args));
     let add = help(&["add", "--help"]);
-    assert!(add.contains("At most 120 characters"), "{add}");
+    assert!(add.contains("At most 300 characters"), "{add}");
     assert!(add.contains("[possible values: p1, p2, p3]"), "{add}");
     assert!(add.contains("Aim for about 60 characters"), "{add}");
     let add_words = add.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
-        add_words.contains("Aim for about 3000 characters. At most 6000 characters"),
+        add_words.contains("Aim for about 3000 characters. At most 32000 characters"),
         "{add}"
     );
     let update = help(&["update", "--help"]);
     assert!(
-        update.contains("Aim for about 60 characters. At most 120 characters"),
+        update.contains("Aim for about 60 characters. At most 300 characters"),
         "{update}"
     );
     let update_words = update.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
-        update_words.contains("Aim for about 3000 characters. At most 6000 characters"),
+        update_words.contains("Aim for about 3000 characters. At most 32000 characters"),
         "{update}"
     );
     // Agents sent a blocked reason with other statuses and were refused: the help says when
@@ -1849,7 +1811,7 @@ fn help_states_text_limits_and_enum_values() {
         "{update}"
     );
     let note = help(&["note", "--help"]);
-    assert!(note.contains("At most 1500 characters"), "{note}");
+    assert!(note.contains("At most 16000 characters"), "{note}");
     assert!(note.contains("Aim for about 800 characters"), "{note}");
     assert!(
         note.contains("[possible values: note, finding, decision]"),
@@ -1857,7 +1819,7 @@ fn help_states_text_limits_and_enum_values() {
     );
     let handoff = help(&["handoff", "--help"]);
     assert_eq!(
-        handoff.matches("At most 800 characters").count(),
+        handoff.matches("At most 4000 characters").count(),
         1,
         "{handoff}"
     );
@@ -1867,7 +1829,7 @@ fn help_states_text_limits_and_enum_values() {
         "{handoff}"
     );
     assert_eq!(
-        handoff.matches("At most 600 characters").count(),
+        handoff.matches("At most 2000 characters").count(),
         2,
         "{handoff}"
     );
@@ -1879,7 +1841,7 @@ fn help_states_text_limits_and_enum_values() {
     let ask = help(&["ask", "--help"]);
     assert!(ask.contains("At most 1500 characters"), "{ask}");
     let done = help(&["done", "--help"]);
-    assert!(done.contains("At most 1500 characters"), "{done}");
+    assert!(done.contains("At most 16000 characters"), "{done}");
     assert!(done.contains("Aim for about 800 characters"), "{done}");
     assert!(ask.contains("At most 60 characters"), "{ask}");
 }
@@ -1933,59 +1895,26 @@ fn an_unknown_enum_value_lists_the_accepted_ones() {
 fn other_over_long_text_fails_before_any_request() {
     let e = env();
     let long = |n: usize| "x".repeat(n);
-    let cases: [(Vec<String>, &str, &str); 6] = [
+    let cases: [(Vec<String>, &str, &str); 2] = [
         (
-            vec!["done".into(), "factory-12".into(), "--pr".into(), long(501)],
-            "evidence value is 501 characters; the limit is 500",
+            vec![
+                "done".into(),
+                "factory-12".into(),
+                "--pr".into(),
+                long(2101),
+            ],
+            "evidence value is 2101 characters; the limit is 2100",
             "link to the log or artifact instead",
-        ),
-        (
-            vec![
-                "update".into(),
-                "factory-12".into(),
-                "--reason".into(),
-                long(1501),
-            ],
-            "blocked_reason is 1501 characters; the limit is 1500",
-            "split it across notes",
-        ),
-        (
-            vec![
-                "update".into(),
-                "factory-12".into(),
-                "--status".into(),
-                "dropped".into(),
-                "--reason".into(),
-                long(1501),
-            ],
-            "reason is 1501 characters; the limit is 1500",
-            "put the detail in a note",
-        ),
-        (
-            vec!["feedback".into(), long(6001)],
-            "text is 6001 characters; the limit is 6000",
-            "keep to what happened and what it cost",
         ),
         (
             vec![
                 "resolve".into(),
                 "board-feedback-1".into(),
                 "--declined".into(),
-                long(281),
+                long(2001),
             ],
-            "reason is 281 characters; the limit is 280",
+            "reason is 2001 characters; the limit is 2000",
             "put the detail in a note on the item",
-        ),
-        (
-            vec![
-                "board".into(),
-                "create".into(),
-                "factory".into(),
-                "--title".into(),
-                long(121),
-            ],
-            "title is 121 characters; the limit is 120",
-            "put the detail in the goal",
         ),
     ];
     for (args, message, goes) in cases {
@@ -2010,31 +1939,26 @@ fn assert_only_the_refusal_was_sent(e: &Env, args: &[&str]) {
     e.stub.clear();
 }
 
-const REFUSED_NOTE: &str = "board: text is 1501 characters; the limit is 1500 (not sent)\n\
-    next: shorten text to at most 1500 characters, or split it across notes and put the \
-    detail in the task body or task_done evidence\n";
+const REFUSED_OPTION: &str = "board: option is 61 characters; the limit is 60 (not sent)\n\
+    next: shorten option to at most 60 characters, or explain the options in the question\n";
 
 #[test]
-fn a_refused_note_is_recorded_on_the_server_and_never_sent() {
+fn a_refused_protocol_cap_is_recorded_on_the_server_and_never_sent() {
     let e = env();
     e.stub.on_status("POST /v1/errors", 204, ());
-    let out = e.run(&["note", "factory-12", &"x".repeat(1501)]);
+    let out = e.run(&["ask", "Which?", "--option", &"x".repeat(61)]);
     assert_eq!(out.status.code(), Some(1));
-    assert_eq!(stderr(&out), REFUSED_NOTE);
+    assert_eq!(stderr(&out), REFUSED_OPTION);
     assert!(stdout(&out).is_empty());
-    assert!(
-        e.stub
-            .requests_to("POST /v1/tasks/factory-12/notes")
-            .is_empty()
-    );
+    assert!(e.stub.requests_to("POST /v1/asks").is_empty());
     let sent = e.stub.requests_to("POST /v1/errors");
     assert_eq!(sent.len(), 1);
     assert_eq!(
         sent[0].body,
         json!({
             "code": "invalid",
-            "route": "POST /v1/tasks/{id}/notes",
-            "message": "text is 1501 characters; the limit is 1500",
+            "route": "POST /v1/asks",
+            "message": "option is 61 characters; the limit is 60",
         })
     );
     assert_eq!(sent[0].agent.as_deref(), Some(ME));
@@ -2046,8 +1970,8 @@ fn a_refused_note_is_recorded_on_the_server_and_never_sent() {
 
 #[test]
 fn a_refusal_prints_the_same_whether_or_not_the_server_records_it() {
-    let note = "x".repeat(1501);
-    let args = ["note", "factory-12", note.as_str()];
+    let opt = "x".repeat(61);
+    let args = ["ask", "Which?", "--option", opt.as_str()];
 
     // A server of another build: its build headers add no warning.
     let e = env();
@@ -2056,7 +1980,7 @@ fn a_refusal_prints_the_same_whether_or_not_the_server_records_it() {
     let out = e.run(&args);
     assert_eq!(
         (out.status.code(), stderr(&out)),
-        (Some(1), REFUSED_NOTE.into())
+        (Some(1), REFUSED_OPTION.into())
     );
     assert_eq!(e.stub.requests_to("POST /v1/errors").len(), 1);
 
@@ -2067,7 +1991,7 @@ fn a_refusal_prints_the_same_whether_or_not_the_server_records_it() {
     let out = e.run(&args);
     assert_eq!(
         (out.status.code(), stderr(&out)),
-        (Some(1), REFUSED_NOTE.into())
+        (Some(1), REFUSED_OPTION.into())
     );
 
     // An unreachable server: nothing listens on the port.
@@ -2087,7 +2011,7 @@ fn a_refusal_prints_the_same_whether_or_not_the_server_records_it() {
     );
     assert_eq!(
         (out.status.code(), stderr(&out)),
-        (Some(1), REFUSED_NOTE.into())
+        (Some(1), REFUSED_OPTION.into())
     );
     assert!(stdout(&out).is_empty());
 
@@ -2103,7 +2027,7 @@ fn a_refusal_prints_the_same_whether_or_not_the_server_records_it() {
     );
     assert_eq!(
         (out.status.code(), stderr(&out)),
-        (Some(1), REFUSED_NOTE.into())
+        (Some(1), REFUSED_OPTION.into())
     );
 }
 
@@ -2363,7 +2287,7 @@ fn ls_proposals_filters_and_marks_by_the_shared_rule() {
     );
     assert_eq!(
         stdout(&out).trim(),
-        "factory-12 open p1 \"Cache builds\" proposal"
+        "factory-12 open p1 \"Cache builds\" [unaccepted proposal — accept before claiming]"
     );
 
     // Filing one prints that it is not ready work.
@@ -2379,7 +2303,9 @@ fn ls_proposals_filters_and_marks_by_the_shared_rule() {
     assert!(out.status.success(), "{}", stderr(&out));
     let text = stdout(&out);
     assert!(
-        text.contains("added factory-12 open p1 \"Cache builds\" proposal"),
+        text.contains(
+            "added factory-12 open p1 \"Cache builds\" [unaccepted proposal — accept before claiming]"
+        ),
         "{text}"
     );
     assert!(text.contains("pending proposal: not ready work."), "{text}");
@@ -2395,7 +2321,15 @@ fn help_names_the_json_shape_and_sends_nothing() {
         ),
         (
             &["log", "--help"],
-            "Print JSON instead of text: {events: [...], next_since}",
+            "Print JSON instead of text: {events: [{seq, at, actor, board, task, type, payload}], next_since}",
+        ),
+        (
+            &["ls", "--help"],
+            "Print JSON instead of text: a JSON array of task objects [{id, board, title, status, priority, owner, ready, ...}]",
+        ),
+        (
+            &["show", "--help"],
+            "Print JSON instead of text: {task: {id, title, status, ...}, notes, evidence, blocks, children, child_tasks?, history, handles?}",
         ),
         (
             &["--json", "errors", "--help"],
@@ -4623,6 +4557,93 @@ fn approved_answer_and_take_use_user_login_and_quote_words() {
     );
     assert_eq!(sent.auth.as_deref(), Some("Bearer user-token"));
     assert_eq!(sent.agent.as_deref(), Some(ME));
+
+    // `board approved accept` uses the user login (ignoring BOARD_TOKEN) and passes
+    // optional `--priority`, `--rank-top`, and `--claim`.
+    let mut accepted = task_fixture("factory-2", "Proposal: add accept route");
+    accepted.auto = true;
+    accepted.priority = board_proto::Priority::P1;
+    accepted.rank = Some(1);
+    accepted.status = board_proto::TaskStatus::Doing;
+    accepted.owner = Some(ME.parse().unwrap());
+    e.stub
+        .on("POST /v1/tasks/factory-2/approved-accept", &accepted);
+
+    let out = board(
+        &e.home,
+        &e.cwd,
+        &[
+            ("T3CODE_THREAD_ID", "thread-1"),
+            ("BOARD_USER_HOME", home.to_str().unwrap()),
+            ("BOARD_TOKEN", "session-device-token-must-be-ignored"),
+        ],
+        &[
+            "approved",
+            "accept",
+            "factory-2",
+            "--said",
+            "promote to p1 and fix it now",
+            "--priority",
+            "p1",
+            "--rank-top",
+            "--claim",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("accepted and claimed proposal factory-2 as the user approved"),
+        "{}",
+        stdout(&out)
+    );
+    let sent = &e
+        .stub
+        .requests_to("POST /v1/tasks/factory-2/approved-accept")[0];
+    assert_eq!(
+        sent.body,
+        json!({
+            "said": "promote to p1 and fix it now",
+            "priority": "p1",
+            "rank_top": true,
+            "claim": true,
+        })
+    );
+    assert_eq!(sent.auth.as_deref(), Some("Bearer user-token"));
+    assert_eq!(sent.agent.as_deref(), Some(ME));
+
+    // Minimal `board approved accept` without optional flags omits them from the JSON body.
+    let mut accepted_only = task_fixture("factory-3", "Proposal: queue for later");
+    accepted_only.auto = true;
+    e.stub
+        .on("POST /v1/tasks/factory-3/approved-accept", &accepted_only);
+    let out = board(
+        &e.home,
+        &e.cwd,
+        &[
+            ("T3CODE_THREAD_ID", "thread-1"),
+            ("BOARD_USER_HOME", home.to_str().unwrap()),
+        ],
+        &[
+            "approved",
+            "accept",
+            "factory-3",
+            "--said",
+            "yes accept that proposal",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("accepted proposal factory-3 as the user approved"),
+        "{}",
+        stdout(&out)
+    );
+    let sent = &e
+        .stub
+        .requests_to("POST /v1/tasks/factory-3/approved-accept")[0];
+    assert_eq!(sent.body, json!({ "said": "yes accept that proposal" }));
+    assert_eq!(sent.auth.as_deref(), Some("Bearer user-token"));
+    assert_eq!(sent.agent.as_deref(), Some(ME));
 }
 
 #[test]
@@ -4934,6 +4955,7 @@ fn v2_cli_flags_send_rank_size_icebox_and_board_kind_cadences() {
         blocks: vec![],
         children: vec![],
         child_tasks: vec![],
+        asks: vec![],
         history: vec![],
         handles: Default::default(),
     };
@@ -5048,6 +5070,7 @@ fn add_show_and_update_set_display_and_clear_task_requires() {
         blocks: vec![],
         children: vec![],
         child_tasks: vec![],
+        asks: vec![],
         history: vec![],
         handles: Default::default(),
     };
@@ -5129,6 +5152,7 @@ fn add_show_and_update_set_display_and_clear_task_requires() {
         blocks: vec![],
         children: vec![],
         child_tasks: vec![],
+        asks: vec![],
         history: vec![],
         handles: Default::default(),
     };
@@ -5339,6 +5363,7 @@ fn cli_aliases_list_lease_paths_acceptance_and_numeric_priority_work() {
             blocks: vec![],
             children: vec![],
             child_tasks: vec![],
+            asks: vec![],
             history: vec![],
             handles: Default::default(),
         },
@@ -5623,6 +5648,7 @@ fn done_accepts_positional_summary_and_note_alias_and_rejects_duplicates() {
         blocks: vec![],
         children: vec![],
         child_tasks: vec![],
+        asks: vec![],
         history: vec![],
         handles: Default::default(),
     };
@@ -5731,11 +5757,11 @@ fn done_accepts_positional_summary_and_note_alias_and_rejects_duplicates() {
     );
 
     // Over-long positional summary is refused before sending and reported like `--summary`.
-    let out = e.run(&["done", "factory-12", &"x".repeat(1501), "--pr", "x"]);
+    let out = e.run(&["done", "factory-12", &"x".repeat(16001), "--pr", "x"]);
     assert_eq!(out.status.code(), Some(1));
     let err = stderr(&out);
     assert!(
-        err.contains("summary is 1501 characters; the limit is 1500 (not sent)"),
+        err.contains("summary is 16001 characters; the limit is 16000 (not sent)"),
         "{err}"
     );
     assert_only_the_refusal_was_sent(&e, &["done", "factory-12", "<long>", "--pr", "x"]);
@@ -5826,5 +5852,803 @@ fn claim_take_and_add_claim_remind_that_a_handoff_is_due() {
         text.trim_end().lines().last(),
         Some(EXPECTED_REMINDER),
         "{text}"
+    );
+}
+
+#[test]
+fn ls_status_accepts_comma_separated_and_repeated_flags_with_pagination() {
+    let e = env();
+    let mut doing = task_fixture("factory-13", "Second task");
+    doing.status = board_proto::TaskStatus::Doing;
+    let mut blocked = task_fixture("factory-14", "Third task");
+    blocked.status = board_proto::TaskStatus::Blocked;
+    e.stub.on(
+        "GET /v1/tasks",
+        [task_fixture("factory-12", "First task"), doing, blocked],
+    );
+
+    // Comma-separated list.
+    let out = e.run(&["ls", "--board", "factory", "--status", "open,doing,blocked"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let q = e
+        .stub
+        .requests_to("GET /v1/tasks")
+        .last()
+        .unwrap()
+        .query_pairs();
+    assert_eq!(
+        q.get("status").map(String::as_str),
+        Some("open,doing,blocked")
+    );
+
+    // Repeated --status flags.
+    let out = e.run(&[
+        "ls", "--board", "factory", "--status", "open", "--status", "doing",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let q = e
+        .stub
+        .requests_to("GET /v1/tasks")
+        .last()
+        .unwrap()
+        .query_pairs();
+    assert_eq!(q.get("status").map(String::as_str), Some("open,doing"));
+
+    // Mixed comma-separated + repeated flags deduplicate while preserving order.
+    let out = e.run(&["ls", "--status", "open,doing", "--status", "blocked,open"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let q = e
+        .stub
+        .requests_to("GET /v1/tasks")
+        .last()
+        .unwrap()
+        .query_pairs();
+    assert_eq!(
+        q.get("status").map(String::as_str),
+        Some("open,doing,blocked")
+    );
+
+    // Duplicate single status collapses to a single wire value for older-server compatibility.
+    let out = e.run(&["ls", "--status", "open,open"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let q = e
+        .stub
+        .requests_to("GET /v1/tasks")
+        .last()
+        .unwrap()
+        .query_pairs();
+    assert_eq!(q.get("status").map(String::as_str), Some("open"));
+
+    // Accurate --limit / --after pagination with multi-status filtering.
+    let out = e.run(&[
+        "ls",
+        "--board",
+        "factory",
+        "--status",
+        "open,doing,blocked",
+        "--limit",
+        "2",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains("factory-12")
+            && text.contains("factory-13")
+            && !text.contains("factory-14")
+            && text.contains("listed the first 2; more match: list the next with after factory-13"),
+        "{text}"
+    );
+    let q = e
+        .stub
+        .requests_to("GET /v1/tasks")
+        .last()
+        .unwrap()
+        .query_pairs();
+    assert_eq!(
+        q.get("status").map(String::as_str),
+        Some("open,doing,blocked")
+    );
+    assert_eq!(q.get("limit").map(String::as_str), Some("3"));
+
+    let mut blocked_page2 = task_fixture("factory-14", "Third task");
+    blocked_page2.status = board_proto::TaskStatus::Blocked;
+    e.stub.on("GET /v1/tasks", [blocked_page2]);
+    let out = e.run(&[
+        "ls",
+        "--board",
+        "factory",
+        "--status",
+        "open,doing,blocked",
+        "--limit",
+        "2",
+        "--after",
+        "factory-13",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains("factory-14") && !text.contains("more match"),
+        "{text}"
+    );
+    let q = e
+        .stub
+        .requests_to("GET /v1/tasks")
+        .last()
+        .unwrap()
+        .query_pairs();
+    assert_eq!(
+        q.get("status").map(String::as_str),
+        Some("open,doing,blocked")
+    );
+    assert_eq!(q.get("after").map(String::as_str), Some("factory-13"));
+    assert_eq!(q.get("limit").map(String::as_str), Some("3"));
+
+    // Invalid entries fail before any HTTP request with a clear validation error.
+    let before = e.stub.requests().len();
+    for (args, expected_err) in [
+        (
+            vec!["ls", "--status", "open,bogus"],
+            "invalid value 'bogus' for '--status <STATUS>'",
+        ),
+        (
+            vec!["ls", "--status", "open", "--status", "bogus"],
+            "invalid value 'bogus' for '--status <STATUS>'",
+        ),
+        (
+            vec!["ls", "--status", "open,"],
+            "a value is required for '--status <STATUS>'",
+        ),
+        (
+            vec!["ls", "--status", ""],
+            "a value is required for '--status <STATUS>'",
+        ),
+    ] {
+        let out = e.run(&args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", stdout(&out));
+        let err = stderr(&out);
+        assert!(
+            err.contains(expected_err)
+                && err.contains("[possible values: open, doing, blocked, review, done, dropped]"),
+            "{args:?}: {err}"
+        );
+    }
+    let out = e.run(&["ls", "--open", "--status", "open,doing"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
+    assert_eq!(e.stub.requests().len(), before);
+
+    // Help documents comma-separated lists, repeated flags, and --open.
+    let help = stdout(&e.run(&["ls", "--help"]));
+    let words = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        words.contains("comma-separated")
+            && words.contains("repeated")
+            && words.contains("--open")
+            && help.contains("[possible values: open, doing, blocked, review, done, dropped]"),
+        "{help}"
+    );
+}
+
+#[test]
+fn log_help_names_event_fields_types_and_flags_and_type_filters_events() {
+    let e = env();
+
+    // `board log --help` documents every event field, where to find event types, and every flag.
+    let help_out = e.run(&["log", "--help"]);
+    assert!(help_out.status.success(), "{}", stderr(&help_out));
+    let help = stdout(&help_out);
+    for expected in [
+        "{events: [{seq, at, actor, board, task, type, payload}], next_since}",
+        "see --type for event types and docs/API.md for payloads",
+        "--board <BOARD>",
+        "Only events for this board",
+        "--since <SINCE>",
+        "Only events with sequence number greater than this",
+        "--type <TYPE>",
+        "board_updated",
+        "task_done",
+        "ask_created",
+        "--limit <LIMIT>",
+        "Maximum number of events to return",
+    ] {
+        assert!(help.contains(expected), "missing {expected:?} in:\n{help}");
+    }
+    assert!(e.stub.requests().is_empty(), "help sent a request");
+
+    // Stub returns mixed events (like an older server that ignores `type=`).
+    let mixed = EventsPage {
+        events: vec![
+            Event {
+                seq: 10,
+                at: at(),
+                board: Some("factory".parse().unwrap()),
+                actor: "user".into(),
+                event_type: EventType::BoardUpdated,
+                task: None,
+                payload: json!({"fields": ["status"], "status": "paused"}),
+            },
+            Event {
+                seq: 11,
+                at: at(),
+                board: Some("factory".parse().unwrap()),
+                actor: ME.into(),
+                event_type: EventType::TaskCreated,
+                task: Some("factory-1".parse().unwrap()),
+                payload: json!({"title": "Noise"}),
+            },
+            Event {
+                seq: 12,
+                at: at(),
+                board: Some("factory".parse().unwrap()),
+                actor: ME.into(),
+                event_type: EventType::TaskDone,
+                task: Some("factory-1".parse().unwrap()),
+                payload: json!({}),
+            },
+        ],
+        next_since: 12,
+    };
+    e.stub.on("GET /v1/events", &mixed);
+
+    // Single --type sends type=board_updated and returns only board_updated in JSON and text.
+    let out = e.run(&[
+        "log",
+        "--board",
+        "factory",
+        "--type",
+        "board_updated",
+        "--json",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let page: EventsPage = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(page.next_since, 12);
+    assert_eq!(page.events.len(), 1);
+    assert_eq!(page.events[0].seq, 10);
+    assert_eq!(page.events[0].event_type, EventType::BoardUpdated);
+    let q = e.stub.requests_to("GET /v1/events")[0].query_pairs();
+    assert_eq!(q["board"], "factory");
+    assert_eq!(q["type"], "board_updated");
+
+    let text_out = e.run(&["log", "--type", "board_updated"]);
+    assert!(text_out.status.success(), "{}", stderr(&text_out));
+    let text = stdout(&text_out);
+    assert!(text.contains("board_updated"), "{text}");
+    assert!(!text.contains("task_created"), "{text}");
+    assert!(!text.contains("task_done"), "{text}");
+
+    // Repeatable and comma-separated --type values are deduplicated and return all matching types.
+    let out = e.run(&[
+        "log",
+        "--type",
+        "board_updated",
+        "--type",
+        "task_done,board_updated",
+        "--json",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let page: EventsPage = serde_json::from_str(&stdout(&out)).unwrap();
+    let types: Vec<EventType> = page.events.iter().map(|ev| ev.event_type).collect();
+    assert_eq!(types, [EventType::BoardUpdated, EventType::TaskDone]);
+    let q = e.stub.requests_to("GET /v1/events")[2].query_pairs();
+    assert_eq!(q["type"], "board_updated,task_done");
+
+    // Invalid and `unknown` types are rejected locally with possible values before any request.
+    let before = e.stub.requests().len();
+    for bad in ["bogus", "unknown"] {
+        let out = e.run(&["log", "--type", bad]);
+        assert!(!out.status.success(), "{bad} should fail");
+        let err = stderr(&out);
+        assert!(err.contains("board_updated"), "{bad}: {err}");
+        assert!(err.contains("task_done"), "{bad}: {err}");
+    }
+    assert_eq!(e.stub.requests().len(), before);
+}
+
+#[test]
+fn board_update_autopilot_and_status_warn_on_missing_project_and_stay_quiet_when_present() {
+    let e = env();
+    let config_path = e.home.join("config.toml");
+    let config_display = config_path.display().to_string();
+
+    let mut guwen = board_fixture("guwen", &[]);
+    guwen.repos = vec!["github.com/syz51/guwen".into()];
+    guwen.autopilot = true;
+    guwen.home_devices = vec!["mac".parse().unwrap()];
+
+    e.stub.on("PATCH /v1/boards/guwen", &guwen);
+    e.stub.on("GET /v1/boards/guwen", &guwen);
+    e.stub.on("GET /v1/boards", [&guwen]);
+    e.stub.on("GET /v1/agents", json!([]));
+
+    // 1. Turning autopilot on without [projects] or [board_projects] prints a warning naming
+    //    the repository and the config.toml file path.
+    let out = e.run(&["board", "update", "guwen", "--autopilot", "true"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains("warning: no T3 project for github.com/syz51/guwen")
+            && text.contains("[projects]")
+            && text.contains("[board_projects]")
+            && text.contains(&config_display),
+        "{text}"
+    );
+
+    // Turning autopilot off does not print the missing-project warning.
+    let mut guwen_off = guwen.clone();
+    guwen_off.autopilot = false;
+    e.stub.on("PATCH /v1/boards/guwen", &guwen_off);
+    let out = e.run(&["board", "update", "guwen", "--autopilot", "false"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!stdout(&out).contains("no T3 project"), "{}", stdout(&out));
+    e.stub.on("PATCH /v1/boards/guwen", &guwen);
+
+    // 2. When the dispatcher persisted an active warning in state/dispatcher-warnings.json,
+    //    `board status --board guwen` (text + JSON) and `board status` show it.
+    let state_dir = e.home.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::write(
+        state_dir.join("dispatcher-warnings.json"),
+        serde_json::to_string(&json!({
+            "boards": {
+                "guwen": {
+                    "at": "2026-12-22T10:00:00Z",
+                    "device": "mac",
+                    "kind": "missing_project",
+                    "message": format!("no T3 project for github.com/syz51/guwen on this device: add it under [projects] (or the board under [board_projects]) in {config_display}; board watch reads it within a minute"),
+                    "trail_file": "state/device-holds.jsonl"
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let status_out = e.run(&["status", "--board", "guwen"]);
+    assert!(status_out.status.success(), "{}", stderr(&status_out));
+    let status_text = stdout(&status_out);
+    assert!(
+        status_text.contains("dispatcher warning:")
+            && status_text.contains("github.com/syz51/guwen")
+            && status_text.contains(&config_display)
+            && status_text.contains("since 2026-12-22T10:00:00+00:00")
+            && status_text.contains("trail: state/device-holds.jsonl"),
+        "{status_text}"
+    );
+    let status_json: Value =
+        serde_json::from_str(&stdout(&e.run(&["status", "--board", "guwen", "--json"]))).unwrap();
+    assert_eq!(status_json["dispatcher_warning"]["kind"], "missing_project");
+    assert_eq!(
+        status_json["dispatcher_warning"]["trail_file"],
+        "state/device-holds.jsonl"
+    );
+
+    // 3. With a valid [projects] path present on disk, neither command prints a warning.
+    let proj_dir = e.cwd.join("guwen-checkout");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let base_config = std::fs::read_to_string(&config_path).unwrap();
+    std::fs::write(
+        &config_path,
+        format!(
+            "{base_config}\n[projects]\n\"github.com/syz51/guwen\" = {:?}\n",
+            proj_dir
+        ),
+    )
+    .unwrap();
+
+    let out = e.run(&["board", "update", "guwen", "--autopilot", "true"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        !stdout(&out).contains("warning:") && !stdout(&out).contains("no T3 project"),
+        "{}",
+        stdout(&out)
+    );
+    let status_out = e.run(&["status", "--board", "guwen"]);
+    assert!(status_out.status.success(), "{}", stderr(&status_out));
+    assert!(
+        !stdout(&status_out).contains("dispatcher warning"),
+        "{}",
+        stdout(&status_out)
+    );
+    let status_json: Value =
+        serde_json::from_str(&stdout(&e.run(&["status", "--board", "guwen", "--json"]))).unwrap();
+    assert!(status_json.get("dispatcher_warning").is_none());
+
+    // 4. With [board_projects] present on disk instead of [projects], neither command warns.
+    std::fs::write(
+        &config_path,
+        format!("{base_config}\n[board_projects]\nguwen = {:?}\n", proj_dir),
+    )
+    .unwrap();
+    let out = e.run(&["board", "update", "guwen", "--autopilot", "true"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!stdout(&out).contains("warning:"), "{}", stdout(&out));
+    let status_out = e.run(&["status", "--board", "guwen"]);
+    assert!(status_out.status.success(), "{}", stderr(&status_out));
+    assert!(
+        !stdout(&status_out).contains("dispatcher warning"),
+        "{}",
+        stdout(&status_out)
+    );
+
+    // 5. When [projects] points at a folder that does not exist on disk, `--autopilot true` warns.
+    let missing_dir = e.cwd.join("deleted-guwen");
+    std::fs::write(
+        &config_path,
+        format!(
+            "{base_config}\n[projects]\n\"github.com/syz51/guwen\" = {:?}\n",
+            missing_dir
+        ),
+    )
+    .unwrap();
+    let out = e.run(&["board", "update", "guwen", "--autopilot", "true"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains("warning: the project folder")
+            && text.contains("deleted-guwen")
+            && text.contains(&config_display),
+        "{text}"
+    );
+
+    // 6. A repo-less board warns about [board_projects] when absent and stays quiet when present.
+    let mut feedback = board_fixture("board-feedback", &[]);
+    feedback.autopilot = true;
+    feedback.home_devices = vec!["mac".parse().unwrap()];
+    e.stub.on("PATCH /v1/boards/board-feedback", &feedback);
+    std::fs::write(&config_path, &base_config).unwrap();
+    let out = e.run(&["board", "update", "board-feedback", "--autopilot", "true"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains("warning: no T3 project for board board-feedback")
+            && text.contains("[board_projects]")
+            && text.contains(&config_display),
+        "{text}"
+    );
+    std::fs::write(
+        &config_path,
+        format!(
+            "{base_config}\n[board_projects]\nboard-feedback = {:?}\n",
+            proj_dir
+        ),
+    )
+    .unwrap();
+    let out = e.run(&["board", "update", "board-feedback", "--autopilot", "true"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!stdout(&out).contains("warning:"), "{}", stdout(&out));
+}
+
+#[test]
+fn custom_server_defaults_govern_cli_writes_and_soft_aim_nudges_leave_zero_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("board.db");
+    let db = board_server::Db::open(&db_path).unwrap();
+    let user_token =
+        board_server::create_device(&db_path, &"admin".parse().unwrap(), true).unwrap();
+    let dev_token = board_server::create_device(&db_path, &"mac".parse().unwrap(), false).unwrap();
+
+    // Custom [defaults] higher than compiled-in defaults (title_chars 400 vs 300, note_chars 20000 vs 16000).
+    let mut cfg = board_server::ServerConfig::new(&db_path);
+    cfg.defaults.title_chars = 400;
+    cfg.defaults.note_chars = 20_000;
+    let clock = std::sync::Arc::new(board_server::SystemClock);
+    let state = board_server::AppState::new(db, &cfg, clock);
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (server_url, _server) = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, board_server::app(state)).await;
+        });
+        (format!("http://{addr}"), handle)
+    });
+
+    // Seed board + agent on the live server.
+    rt.block_on(async {
+        let http = reqwest::Client::new();
+        let r = http
+            .post(format!("{server_url}/v1/boards"))
+            .bearer_auth(&user_token)
+            .json(&json!({ "slug": "factory", "title": "Factory", "repos": [] }))
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success());
+        let r = http
+            .post(format!("{server_url}/v1/agents"))
+            .bearer_auth(&dev_token)
+            .header("X-Board-Agent", ME)
+            .json(&json!({ "id": ME, "runtime": "claude", "device": "mac" }))
+            .send()
+            .await
+            .unwrap();
+        let status = r.status();
+        let body = r.text().await.unwrap();
+        assert!(status.is_success(), "{status}: {body}");
+    });
+
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.join("config.toml"),
+        format!("server = \"{server_url}\"\ndevice = \"mac\"\n"),
+    )
+    .unwrap();
+    let env_vars = [
+        ("T3CODE_THREAD_ID", "thread-1"),
+        ("BOARD_TOKEN", dev_token.as_str()),
+    ];
+
+    // 1. 350-char title exceeds compiled-in 300 default, succeeds under custom server title_chars=400,
+    //    and emits a single-line non-blocking advisory nudge.
+    let long_title = "t".repeat(350);
+    let out = board(
+        &home,
+        dir.path(),
+        &env_vars,
+        &["add", &long_title, "--board", "factory"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out_text = stdout(&out);
+    assert!(
+        out_text.contains("hint: saved in full, but title (350 chars; aim ~60) ran long"),
+        "{out_text}"
+    );
+
+    // 2. --json keeps the wire JSON response shape completely unchanged (no hint injected in JSON).
+    let out = board(
+        &home,
+        dir.path(),
+        &env_vars,
+        &["add", &long_title, "--board", "factory", "--json"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let parsed: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(parsed["title"].as_str().unwrap().chars().count(), 350);
+
+    // 3. 17,000-char note exceeds compiled-in 16,000 default, succeeds under custom server note_chars=20000,
+    //    emits a single-line advisory nudge, and leaves ZERO api_errors.
+    let note_tail = "END_OF_17K_NOTE";
+    let long_note = format!("{}{note_tail}", "n".repeat(17_000 - note_tail.len()));
+    let out = board(
+        &home,
+        dir.path(),
+        &env_vars,
+        &["note", "factory-1", &long_note],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out_text = stdout(&out);
+    assert!(
+        out_text.contains("hint: saved in full, but text (17000 chars; aim ~800) ran long"),
+        "{out_text}"
+    );
+
+    // Verify ZERO api_errors recorded for all soft-nudge writes.
+    let errors_before: board_proto::ErrorLog = rt.block_on(async {
+        reqwest::Client::new()
+            .get(format!("{server_url}/v1/errors"))
+            .bearer_auth(&dev_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    });
+    assert!(
+        errors_before.signatures.is_empty(),
+        "soft-nudge writes must record zero api_errors: {errors_before:?}"
+    );
+
+    // 4. Compact `board show` clips the 17,000-char note with a --detailed pointer, while
+    //    `board show --detailed` returns the full note losslessly.
+    let compact = board(&home, dir.path(), &env_vars, &["show", "factory-1"], "");
+    assert!(compact.status.success(), "{}", stderr(&compact));
+    let compact_text = stdout(&compact);
+    assert!(!compact_text.contains(note_tail), "{compact_text}");
+    assert!(compact_text.contains("--detailed"), "{compact_text}");
+
+    let detailed = board(
+        &home,
+        dir.path(),
+        &env_vars,
+        &["show", "factory-1", "--detailed"],
+        "",
+    );
+    assert!(detailed.status.success(), "{}", stderr(&detailed));
+    assert!(stdout(&detailed).contains(note_tail));
+
+    // 5. Exceeding the server's custom ceiling (20,001 > 20,000) is rejected by the server
+    //    and automatically recorded in api_errors by server-side middleware.
+    let too_long_note = "n".repeat(20_001);
+    let out = board(
+        &home,
+        dir.path(),
+        &env_vars,
+        &["note", "factory-1", &too_long_note],
+        "",
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("text is 20001 characters; the limit is 20000"),
+        "{}",
+        stderr(&out)
+    );
+    let errors_after: board_proto::ErrorLog = rt.block_on(async {
+        reqwest::Client::new()
+            .get(format!("{server_url}/v1/errors"))
+            .bearer_auth(&dev_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    });
+    assert_eq!(errors_after.signatures.len(), 1, "{errors_after:?}");
+    assert_eq!(
+        errors_after.signatures[0].route,
+        "POST /v1/tasks/{id}/notes"
+    );
+    assert_eq!(errors_after.signatures[0].count, 1);
+    assert_eq!(
+        errors_after.signatures[0].template,
+        "text is N characters; the limit is N"
+    );
+}
+
+#[test]
+fn status_shows_goal_with_bounded_agents_and_prompts_drop_detailed() {
+    let e = env();
+    let mut board = board_fixture("factory", &["github.com/o/dotfiles"]);
+    board.goal = "Keep dotfiles reproducible and fast across hosts.".into();
+    board.home_devices = vec!["mac".parse().unwrap()];
+    e.stub.on("GET /v1/boards/factory", &board);
+    let agents: Vec<board_proto::Agent> = (0..200)
+        .map(|i| {
+            let state = if i < 198 {
+                board_proto::AgentState::Ended
+            } else {
+                board_proto::AgentState::Idle
+            };
+            let mut agent = agent_fixture(&format!("t3:a{i:03}"), "mac", state);
+            agent.last_seen = at() - chrono::TimeDelta::minutes(i);
+            agent
+        })
+        .collect();
+    e.stub.on("GET /v1/agents", &agents);
+
+    let text = stdout(&e.run(&["status", "--board", "factory"]));
+    assert!(
+        text.contains(board::render::PEER_HEADER)
+            && text.contains("\"field\":\"goal\"")
+            && text.contains("Keep dotfiles reproducible and fast across hosts."),
+        "plain board status must show the board goal: {text}"
+    );
+    assert!(
+        text.lines().count() < 30,
+        "plain board status with 200 agents must stay under 30 lines (got {}):\n{text}",
+        text.lines().count()
+    );
+    assert!(
+        text.contains("t3:a000")
+            && text.contains("t3:a017")
+            && !text.contains("t3:a018")
+            && !text.contains("t3:a197")
+            && text.contains("t3:a198")
+            && text.contains("t3:a199"),
+        "{text}"
+    );
+    assert!(
+        text.ends_with(
+            "left out 180 ended agents, seen before the ones listed: detailed lists every one\n"
+        ),
+        "{text}"
+    );
+
+    let detailed = stdout(&e.run(&["status", "--board", "factory", "--detailed"]));
+    assert!(
+        detailed.contains("Keep dotfiles reproducible and fast across hosts.")
+            && detailed.contains("t3:a197")
+            && !detailed.contains("left out"),
+        "{detailed}"
+    );
+
+    for (name, prompt) in [
+        ("goal", board::brief::GOAL_PROMPT),
+        ("verdict", board::brief::VERDICT_PROMPT),
+        ("review", board::brief::REVIEW_PROMPT),
+        ("triage", board::brief::TRIAGE_JUDGE_PROMPT),
+        ("curate", board::brief::CURATE_PROMPT),
+        ("after_merge", board::brief::AFTER_MERGE_PROMPT),
+        ("judge_shared", board::brief::JUDGE_SHARED_PROMPT),
+        ("worker", board::brief::WORKER_PROMPT),
+        ("worker_climbs", board::brief::WORKER_CLIMBS_PROMPT),
+        ("worker_revisits", board::brief::WORKER_REVISITS_PROMPT),
+    ] {
+        assert!(
+            !prompt.contains("board_status` with `detailed`")
+                && !prompt.contains("board_status detailed")
+                && !prompt.contains("board status --detailed"),
+            "prompt `{name}` must not tell agents to use detailed board_status for the goal"
+        );
+    }
+}
+
+#[test]
+fn claim_with_accept_sends_verdict_and_show_renders_unaccepted_proposal_banner() {
+    let e = env();
+    let mut proposal = task_fixture("factory-41", "Highlight proposals");
+    proposal.body = "Proposal: highlight unaccepted proposals.".into();
+    proposal.auto = false;
+    proposal.ready = false;
+
+    // `board show` clearly labels an unaccepted proposal with actionable accept commands.
+    let detail = TaskDetail {
+        task: proposal.clone(),
+        notes: vec![],
+        evidence: vec![],
+        asks: vec![],
+        blocks: vec![],
+        children: vec![],
+        child_tasks: vec![],
+        history: vec![],
+        handles: Default::default(),
+    };
+    e.stub.on("GET /v1/tasks/factory-41", &detail);
+    let out = e.run(&["show", "factory-41"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let shown = stdout(&out);
+    assert!(
+        shown.contains("[unaccepted proposal — accept before claiming]"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("board claim factory-41 --accept --verdict"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("board approved accept factory-41 --said"),
+        "{shown}"
+    );
+
+    // `board claim --accept` without `--verdict` is rejected by CLI argument validation.
+    let missing_verdict = e.run(&["claim", "factory-41", "--accept"]);
+    assert!(!missing_verdict.status.success());
+    assert!(
+        stderr(&missing_verdict).contains("--verdict"),
+        "{}",
+        stderr(&missing_verdict)
+    );
+
+    // `board claim --accept --verdict` sends `accept: true` and `verdict` on `/claim`.
+    let mut claimed = proposal;
+    claimed.auto = true;
+    claimed.status = board_proto::TaskStatus::Doing;
+    claimed.owner = Some(ME.parse().unwrap());
+    e.stub.on("POST /v1/tasks/factory-41/claim", &claimed);
+    let out = e.run(&[
+        "claim",
+        "factory-41",
+        "--accept",
+        "--verdict",
+        "confirmed on main, size S",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).starts_with("accepted and claimed factory-41 doing"),
+        "{}",
+        stdout(&out)
+    );
+    assert_eq!(
+        e.stub.requests_to("POST /v1/tasks/factory-41/claim")[0].body,
+        json!({
+            "agent": ME,
+            "accept": true,
+            "verdict": "confirmed on main, size S",
+        })
     );
 }

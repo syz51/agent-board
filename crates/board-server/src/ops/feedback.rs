@@ -339,10 +339,14 @@ fn find_zero_llm_match(
     title: &str,
     signature: &str,
 ) -> Result<Option<ZeroLlmMatch>> {
-    // 1. Exact token-bounded `signal:*` key match against any non-closed (including Icebox)
-    //    non-feedback task on a non-closed board. Distinct `signal:*` items carry deterministic
-    //    keys and must never be merged by fuzzy title overlap.
-    if signature.starts_with("signal:") {
+    // 1. Exact token-bounded deterministic signal key (`signal:*`, `schedule:*`, `alert:*`)
+    //    match against any non-closed (including Icebox) non-feedback task on a non-closed
+    //    board. Distinct server-emitted signals carry deterministic keys and must never be
+    //    merged by fuzzy title overlap across hosts or jobs.
+    if signature.starts_with("signal:")
+        || signature.starts_with("schedule:")
+        || signature.starts_with("alert:")
+    {
         let candidates: Vec<(String, String, String)> = cx
             .db
             .prepare_cached(
@@ -1262,6 +1266,39 @@ fn reopen_declined(cx: &mut Ctx<'_>, item: &TaskId, reporter: &AgentId, actor: &
     Ok(())
 }
 
+fn feedback_from_row(r: &rusqlite::Row<'_>, col: usize) -> rusqlite::Result<Feedback> {
+    let resolution = match r.get::<_, Option<String>>(col + 7)? {
+        Some(kind) => Some(FeedbackResolution {
+            kind: parse_enum(&kind)?,
+            task: r
+                .get::<_, Option<String>>(col + 8)?
+                .map(|t| parse_id(&t))
+                .transpose()?,
+            reason: r.get(col + 9)?,
+            at: ts(r.get(col + 10)?),
+            by: r.get(col + 11)?,
+        }),
+        None => None,
+    };
+    Ok(Feedback {
+        about: r.get(col)?,
+        activity: r
+            .get::<_, Option<String>>(col + 1)?
+            .map(|a| parse_enum(&a))
+            .transpose()?,
+        source: parse_enum(&r.get::<_, String>(col + 2)?)?,
+        signature: r.get(col + 3)?,
+        reports: r.get(col + 4)?,
+        reporters: parse_json(&r.get::<_, String>(col + 5)?)?,
+        last_reported_at: ts(r.get(col + 6)?),
+        resolution,
+        recurs: r
+            .get::<_, Option<String>>(col + 12)?
+            .map(|t| parse_id(&t))
+            .transpose()?,
+    })
+}
+
 /// The feedback part of task `id`, if it is a feedback item. Its `reports`, `reporters`
 /// and `last_reported_at` include those of the items resolved as its duplicates, and
 /// theirs: counted when read, never copied, so each report keeps one row (the stats count
@@ -1271,39 +1308,7 @@ pub(crate) fn load(cx: &Ctx<'_>, id: &TaskId) -> Result<Option<Feedback>> {
         .db
         .prepare_cached(CLUSTER)?
         .query_map(params![id.as_str(), DUPLICATE_DEPTH_MAX as i64], |r| {
-            let resolution = match r.get::<_, Option<String>>(8)? {
-                Some(kind) => Some(FeedbackResolution {
-                    kind: parse_enum(&kind)?,
-                    task: r
-                        .get::<_, Option<String>>(9)?
-                        .map(|t| parse_id(&t))
-                        .transpose()?,
-                    reason: r.get(10)?,
-                    at: ts(r.get(11)?),
-                    by: r.get(12)?,
-                }),
-                None => None,
-            };
-            Ok((
-                r.get::<_, String>(0)?,
-                Feedback {
-                    about: r.get(1)?,
-                    activity: r
-                        .get::<_, Option<String>>(2)?
-                        .map(|a| parse_enum(&a))
-                        .transpose()?,
-                    source: parse_enum(&r.get::<_, String>(3)?)?,
-                    signature: r.get(4)?,
-                    reports: r.get(5)?,
-                    reporters: parse_json(&r.get::<_, String>(6)?)?,
-                    last_reported_at: ts(r.get(7)?),
-                    resolution,
-                    recurs: r
-                        .get::<_, Option<String>>(13)?
-                        .map(|t| parse_id(&t))
-                        .transpose()?,
-                },
-            ))
+            Ok((r.get::<_, String>(0)?, feedback_from_row(r, 1)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let merged = rows.len() > 1;
@@ -1348,6 +1353,121 @@ pub(crate) fn load(cx: &Ctx<'_>, id: &TaskId) -> Result<Option<Feedback>> {
     Ok(Some(feedback))
 }
 
+/// Loads the [`Feedback`] part of every task in `ids` in at most two statements (one
+/// recursive CTE for all duplicate clusters and, when any cluster merges duplicates, one
+/// batched query over `feedback_reports`), producing the exact same result per task as
+/// [`load`].
+pub(crate) fn load_batch(
+    cx: &Ctx<'_>,
+    ids: &std::collections::HashSet<String>,
+) -> Result<std::collections::HashMap<String, Feedback>> {
+    use std::collections::{HashMap, HashSet};
+
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let json = crate::store::json_ids(ids.iter().map(String::as_str));
+
+    struct ClusterAcc {
+        own: Option<Feedback>,
+        members: Vec<String>,
+        reports: u32,
+        listed: Vec<AgentId>,
+        last_reported_at: Option<Timestamp>,
+    }
+
+    let mut clusters: HashMap<String, ClusterAcc> = HashMap::with_capacity(ids.len());
+    {
+        let mut stmt = cx.db.prepare_cached(BATCH_CLUSTER)?;
+        let mut rows = stmt.query(params![&json, DUPLICATE_DEPTH_MAX as i64])?;
+        while let Some(r) = rows.next()? {
+            let root: String = r.get(0)?;
+            let task: String = r.get(1)?;
+            let mut feedback = feedback_from_row(r, 2)?;
+            let acc = clusters.entry(root.clone()).or_insert_with(|| ClusterAcc {
+                own: None,
+                members: Vec::new(),
+                reports: 0,
+                listed: Vec::new(),
+                last_reported_at: None,
+            });
+            acc.reports = acc.reports.saturating_add(feedback.reports);
+            acc.listed.extend(std::mem::take(&mut feedback.reporters));
+            acc.last_reported_at = acc.last_reported_at.max(Some(feedback.last_reported_at));
+            if task == root {
+                acc.own = Some(feedback);
+            }
+            acc.members.push(task);
+        }
+    }
+
+    let mut merged_members: HashSet<&str> = HashSet::new();
+    for acc in clusters.values() {
+        if acc.own.is_some() && acc.members.len() > 1 {
+            for m in &acc.members {
+                merged_members.insert(m.as_str());
+            }
+        }
+    }
+
+    let mut report_agents_by_task: HashMap<String, Vec<(AgentId, i64)>> = HashMap::new();
+    if !merged_members.is_empty() {
+        let member_json = crate::store::json_ids(merged_members.into_iter());
+        let mut stmt = cx.db.prepare_cached(BATCH_FEEDBACK_REPORT_AGENTS)?;
+        let mut rows = stmt.query([&member_json])?;
+        while let Some(r) = rows.next()? {
+            let task: String = r.get(0)?;
+            let agent: AgentId = parse_id(&r.get::<_, String>(1)?)?;
+            let max_id: i64 = r.get(2)?;
+            report_agents_by_task
+                .entry(task)
+                .or_default()
+                .push((agent, max_id));
+        }
+    }
+
+    let mut out: HashMap<String, Feedback> = HashMap::with_capacity(clusters.len());
+    for (root, acc) in clusters {
+        let Some(mut feedback) = acc.own else {
+            continue;
+        };
+        let last_reported_at = acc.last_reported_at.unwrap_or(feedback.last_reported_at);
+        if acc.members.len() <= 1 {
+            feedback.reporters = acc.listed;
+            out.insert(root, feedback);
+            continue;
+        }
+        let mut max_id_by_agent: HashMap<AgentId, i64> = HashMap::new();
+        for member in &acc.members {
+            if let Some(entries) = report_agents_by_task.get(member) {
+                for (agent, max_id) in entries {
+                    max_id_by_agent
+                        .entry(agent.clone())
+                        .and_modify(|cur| *cur = (*cur).max(*max_id))
+                        .or_insert(*max_id);
+                }
+            }
+        }
+        let mut by_row: Vec<(AgentId, i64)> = max_id_by_agent.into_iter().collect();
+        by_row.sort_by_key(|(_, max_id)| *max_id);
+        let by_row: Vec<AgentId> = by_row.into_iter().map(|(a, _)| a).collect();
+        let listed_only: Vec<AgentId> = acc
+            .listed
+            .into_iter()
+            .filter(|a| !by_row.contains(a))
+            .collect();
+        let mut reporters = Vec::new();
+        for agent in listed_only.into_iter().chain(by_row) {
+            push_reporter(&mut reporters, agent);
+        }
+        feedback.reports = acc.reports;
+        feedback.reporters = reporters;
+        feedback.last_reported_at = last_reported_at;
+        out.insert(root, feedback);
+    }
+    Ok(out)
+}
+
 /// Adds `agent` as the newest of `reporters`, keeping the latest [`REPORTERS_MAX`].
 fn push_reporter(reporters: &mut Vec<AgentId>, agent: AgentId) {
     reporters.retain(|a| a != &agent);
@@ -1373,6 +1493,33 @@ pub(crate) const CLUSTER: &str = concat!(
      resolution, resolution_task, resolution_reason, resolved_at, resolved_by, recurs \
      FROM feedback WHERE task IN (SELECT task FROM cluster) ORDER BY last_reported_at, rowid"
 );
+
+/// The items of the duplicate clusters for every feedback task id in JSON array `?1`
+/// (up to `?2` duplicate links deep), ordered per root by oldest last report first.
+pub(crate) const BATCH_CLUSTER: &str = "\
+    WITH RECURSIVE cluster (root, task, depth) AS ( \
+        SELECT j.value, j.value, 0 FROM json_each(?1) j \
+        UNION \
+        SELECT c.root, f.task, c.depth + 1 \
+        FROM cluster c \
+        JOIN feedback f ON f.resolution_task = c.task AND f.resolution = 'duplicate' \
+        WHERE c.depth < ?2 \
+    ) \
+    SELECT c.root, f.task, f.about, f.activity, f.source, f.signature, f.reports, f.reporters, \
+           f.last_reported_at, f.resolution, f.resolution_task, f.resolution_reason, \
+           f.resolved_at, f.resolved_by, f.recurs \
+    FROM (SELECT DISTINCT root, task FROM cluster) c \
+    JOIN feedback f ON f.task = c.task \
+    ORDER BY c.root, f.last_reported_at, f.rowid";
+
+/// Each reporter's newest `feedback_reports.id` per feedback task in JSON array `?1`,
+/// along `feedback_reports_task`. Used by [`load_batch`] to merge reporter order across
+/// duplicate clusters without running a second recursive CTE per root.
+pub(crate) const BATCH_FEEDBACK_REPORT_AGENTS: &str = "\
+    SELECT task, agent, MAX(id) \
+    FROM feedback_reports \
+    WHERE task IN (SELECT value FROM json_each(?1)) \
+    GROUP BY task, agent";
 
 /// The agents that reported the cluster, by their newest report, oldest first.
 pub(crate) const CLUSTER_REPORTERS: &str = concat!(
@@ -1477,8 +1624,64 @@ fn needs_reason(req: &ResolveFeedback, hint: &str) -> Result<()> {
     Ok(())
 }
 
+/// Short summary of an existing resolution, with any free-form reason quoted so
+/// [`normalize`] folds different reasons into one signal template.
+fn describe_resolution(res: &FeedbackResolution) -> String {
+    let kind = enum_str(&res.kind);
+    let detail = match (&res.task, &res.reason) {
+        (Some(task), Some(reason)) => format!("{kind} to {task}: {}", quote(reason)),
+        (Some(task), None) => format!("{kind} to {task}"),
+        (None, Some(reason)) => format!("{kind}: {}", quote(reason)),
+        (None, None) => kind.to_owned(),
+    };
+    format!("{detail} by {}", res.by)
+}
+
+/// Resolution kinds on a `done` feedback item that may be re-resolved in one call without
+/// reopening (`docs/API.md`, "Feedback").
+fn can_re_resolve_kind(kind: ResolutionKind) -> bool {
+    matches!(
+        kind,
+        ResolutionKind::Routed | ResolutionKind::Duplicate | ResolutionKind::Declined
+    )
+}
+
+/// Whether the caller may re-resolve a `done` feedback item in one call: the user, the
+/// item's current resolver, a coordinator or live judge of the item's board, or a
+/// coordinator or live judge of the currently routed task's board (such as a verdict judge
+/// merging a proposal and re-routing the feedback item onto the merge target).
+fn can_re_resolve_caller(
+    cx: &Ctx<'_>,
+    task: &Task,
+    existing: &FeedbackResolution,
+    agent: Option<&AgentId>,
+    by_user: bool,
+) -> Result<bool> {
+    if by_user {
+        return Ok(true);
+    }
+    let Some(me) = agent else {
+        return Ok(false);
+    };
+    if existing.by == me.as_str() {
+        return Ok(true);
+    }
+    if crate::ops::judges::has_coordinator_rights(cx, &task.board, me)? {
+        return Ok(true);
+    }
+    if let Some(target) = routed_task(cx, &task.id)?
+        && crate::ops::judges::has_coordinator_rights(cx, &target.board(), me)?
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 /// Resolves a feedback item: it moves to done with the resolution recorded and artifact
-/// evidence naming it. Only its owner or the user may.
+/// evidence naming it. Only its owner or the user may (an open, unowned item is claimed in
+/// the same transaction). A `done` item resolved as `routed`, `duplicate` or `declined`
+/// may be re-resolved in one call without reopening by its resolver, a coordinator/judge of
+/// the feedback board or currently routed task's board, or the user.
 pub(crate) fn resolve(
     cx: &mut Ctx<'_>,
     id: &TaskId,
@@ -1496,13 +1699,52 @@ pub(crate) fn resolve(
             format!("mark it done with task_done {id} and evidence"),
         ));
     }
-    if task.status.is_closed() {
-        return Err(bad_transition(
-            format!("{id} is {}", status_str(task.status)),
-            format!("reopen it first (task_update {id} status=open) to resolve it again"),
-        ));
-    }
-    if !by_user {
+    let previous_resolution = if task.status.is_closed() {
+        if task.status != TaskStatus::Done {
+            return Err(bad_transition(
+                format!("{id} is {}", status_str(task.status)),
+                format!("reopen it first (task_update {id} status=open) to resolve it again"),
+            ));
+        }
+        let existing = task
+            .feedback
+            .as_ref()
+            .and_then(|f| f.resolution.as_ref())
+            .cloned();
+        match existing {
+            Some(res) if can_re_resolve_kind(res.kind) => {
+                if !can_re_resolve_caller(cx, &task, &res, agent.as_ref(), by_user)? {
+                    return Err(forbidden(
+                        format!(
+                            "{id} is done ({}); only its resolver, the board's coordinator or \
+                             the user may re-resolve it",
+                            describe_resolution(&res)
+                        ),
+                        format!(
+                            "add a note instead (task_note {id}), or ask its resolver, the \
+                             board's coordinator or the user"
+                        ),
+                    ));
+                }
+                Some(res)
+            }
+            Some(res) => {
+                return Err(bad_transition(
+                    format!("{id} is done ({})", describe_resolution(&res)),
+                    format!("reopen it first (task_update {id} status=open) to resolve it again"),
+                ));
+            }
+            None => {
+                return Err(bad_transition(
+                    format!("{id} is done"),
+                    format!("reopen it first (task_update {id} status=open) to resolve it again"),
+                ));
+            }
+        }
+    } else {
+        None
+    };
+    if !by_user && previous_resolution.is_none() {
         match (&task.owner, &agent) {
             (Some(owner), Some(me)) if owner == me => {}
             (Some(owner), _) => {
@@ -1555,11 +1797,15 @@ pub(crate) fn resolve(
         .as_ref()
         .map_or_else(|| "user".to_owned(), ToString::to_string);
     let kind = enum_str(&req.kind);
-    let value = match (&req.task, &req.reason) {
+    let base_value = match (&req.task, &req.reason) {
         (Some(task), Some(reason)) => format!("feedback {kind} to {task}: {reason}"),
         (Some(task), None) => format!("feedback {kind} to {task}"),
         (None, Some(reason)) => format!("feedback {kind}: {reason}"),
         (None, None) => format!("feedback {kind}"),
+    };
+    let value = match &previous_resolution {
+        Some(prev) => format!("{base_value} (was {})", describe_resolution(prev)),
+        None => base_value,
     };
     let evidence = NewEvidence {
         kind: EvidenceKind::Artifact,
@@ -1593,15 +1839,31 @@ pub(crate) fn resolve(
          VALUES (?1, 'artifact', ?2, NULL, ?3, ?4)",
         params![id.as_str(), evidence.value, credited.as_str(), now],
     )?;
-    cx.db.execute(
-        "UPDATE tasks SET status = 'done', done_at = ?2, blocked_reason = NULL, rank = NULL, \
-         cooled_at = NULL, ready_at = NULL, expedited = 0, version = version + 1, updated_at = ?2 \
-         WHERE id = ?1",
-        params![id.as_str(), now],
-    )?;
-    // The checks above see `id` still open. Once it is resolved, a chain of duplicates that
-    // leads back to it (or runs past the depth limit) leaves it taking no reports; the
-    // error rolls the resolution back.
+    if previous_resolution.is_some() {
+        // Stay done without passing through open, keeping the original `done_at`.
+        if let Some(ref resolver) = agent {
+            cx.db.execute(
+                "UPDATE tasks SET owner = ?2, version = version + 1, updated_at = ?3 \
+                 WHERE id = ?1",
+                params![id.as_str(), resolver.as_str(), now],
+            )?;
+        } else {
+            cx.db.execute(
+                "UPDATE tasks SET version = version + 1, updated_at = ?2 WHERE id = ?1",
+                params![id.as_str(), now],
+            )?;
+        }
+    } else {
+        cx.db.execute(
+            "UPDATE tasks SET status = 'done', done_at = ?2, blocked_reason = NULL, rank = NULL, \
+             cooled_at = NULL, ready_at = NULL, expedited = 0, version = version + 1, updated_at = ?2 \
+             WHERE id = ?1",
+            params![id.as_str(), now],
+        )?;
+    }
+    // The checks above see `id` still open (or with its old resolution). Once it is
+    // resolved, a chain of duplicates that leads back to it (or runs past the depth limit)
+    // leaves it taking no reports; the error rolls the resolution back.
     let mut takes_reports = None;
     if req.kind == ResolutionKind::Duplicate
         && let Some(original) = &req.task
@@ -1621,47 +1883,79 @@ pub(crate) fn resolve(
         // A duplicate of a plain task keeps its own reports.
         takes_reports = (&live != id).then_some(live);
     }
-    crate::ops::leases::release_for_task(cx, id, &task.board, &by)?;
-    if let Some(ref resolver) = agent {
-        crate::ops::runs::sync_agent_doing_task(cx, resolver)?;
-    }
-    if let Some(ref prev_owner) = task.owner
-        && task.owner.as_ref() != agent.as_ref()
-    {
-        crate::ops::runs::sync_agent_doing_task(cx, prev_owner)?;
-    }
-    let propagated_to = if task.expedited
-        && req.kind == ResolutionKind::Routed
-        && let Some(ref target) = req.task
-        && propagate_expedited(cx, target, &by, id)?
-    {
-        Some(target.as_str().to_owned())
-    } else {
-        None
-    };
-    let doing_since: Option<i64> = cx.db.query_row(
-        "SELECT doing_since FROM tasks WHERE id = ?1",
-        [id.as_str()],
-        |r| r.get(0),
-    )?;
-    let mut done_payload = serde_json::json!({
-        "evidence": [evidence],
-        "doing_ms": doing_since.map(|d| now - d),
-        "resolution": { "kind": req.kind, "task": req.task, "reason": req.reason },
-    });
-    if task.expedited {
-        done_payload["expedited_cleared"] = serde_json::json!(true);
-        if let Some(ref target) = propagated_to {
-            done_payload["expedited_propagated_to"] = serde_json::json!(target);
+    if let Some(prev) = previous_resolution {
+        let mut fields = vec!["feedback"];
+        if req.reason.is_some() {
+            fields.push("resolution_reason");
         }
+        let mut payload = serde_json::json!({
+            "fields": fields,
+            "re_resolved": true,
+            "previous_resolution": {
+                "kind": prev.kind,
+                "task": prev.task,
+                "reason": prev.reason,
+                "by": prev.by,
+                "at": prev.at,
+            },
+            "resolution": { "kind": req.kind, "task": req.task, "reason": req.reason },
+            "evidence": [evidence],
+        });
+        if let Some(ref resolver) = agent
+            && task.owner.as_ref() != Some(resolver)
+        {
+            payload["previous_owner"] = serde_json::json!(task.owner);
+        }
+        cx.emit(
+            Some(&task.board),
+            &by,
+            EventType::TaskUpdated,
+            Some(id),
+            payload,
+        )?;
+    } else {
+        crate::ops::leases::release_for_task(cx, id, &task.board, &by)?;
+        if let Some(ref resolver) = agent {
+            crate::ops::runs::sync_agent_doing_task(cx, resolver)?;
+        }
+        if let Some(ref prev_owner) = task.owner
+            && task.owner.as_ref() != agent.as_ref()
+        {
+            crate::ops::runs::sync_agent_doing_task(cx, prev_owner)?;
+        }
+        let propagated_to = if task.expedited
+            && req.kind == ResolutionKind::Routed
+            && let Some(ref target) = req.task
+            && propagate_expedited(cx, target, &by, id)?
+        {
+            Some(target.as_str().to_owned())
+        } else {
+            None
+        };
+        let doing_since: Option<i64> = cx.db.query_row(
+            "SELECT doing_since FROM tasks WHERE id = ?1",
+            [id.as_str()],
+            |r| r.get(0),
+        )?;
+        let mut done_payload = serde_json::json!({
+            "evidence": [evidence],
+            "doing_ms": doing_since.map(|d| now - d),
+            "resolution": { "kind": req.kind, "task": req.task, "reason": req.reason },
+        });
+        if task.expedited {
+            done_payload["expedited_cleared"] = serde_json::json!(true);
+            if let Some(ref target) = propagated_to {
+                done_payload["expedited_propagated_to"] = serde_json::json!(target);
+            }
+        }
+        cx.emit(
+            Some(&task.board),
+            &by,
+            EventType::TaskDone,
+            Some(id),
+            done_payload,
+        )?;
     }
-    cx.emit(
-        Some(&task.board),
-        &by,
-        EventType::TaskDone,
-        Some(id),
-        done_payload,
-    )?;
     // The item's reports now count on the original, which announces them as a repeat
     // report does, crediting the item's latest reporter and quoting its title.
     if let Some(live) = takes_reports {

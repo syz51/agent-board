@@ -138,6 +138,7 @@ fn tools_are_listed_and_called_with_framed_peer_text() {
         blocks: vec![],
         children: vec![],
         child_tasks: vec![],
+        asks: vec![],
         history: vec![],
         handles: Default::default(),
     };
@@ -201,6 +202,8 @@ fn tools_are_listed_and_called_with_framed_peer_text() {
             "task_note",
             "handoff_set",
             "lease_paths",
+            "lease_list",
+            "lease_release",
             "ask_user",
             "ask_withdraw",
             "feedback",
@@ -768,6 +771,7 @@ fn a_server_on_another_build_adds_one_warning_to_a_tool_result() {
         blocks: vec![],
         children: vec![],
         child_tasks: vec![],
+        asks: vec![],
         history: vec![],
         handles: Default::default(),
     };
@@ -962,7 +966,7 @@ fn an_unknown_argument_is_refused_before_anything_is_sent() {
 
     let listed = mcp.request(2, "tools/list", json!({}));
     let tools = listed["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 17);
+    assert_eq!(tools.len(), 19);
     for (n, tool) in (3..).zip(tools) {
         let name = tool["name"].as_str().unwrap();
         assert_eq!(tool["inputSchema"]["additionalProperties"], false, "{name}");
@@ -1386,6 +1390,115 @@ fn task_show_takes_more_ids_and_task_list_takes_since_and_after() {
 }
 
 #[test]
+fn task_show_accepts_ids_without_id_and_refuses_neither() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start();
+    stub.on(
+        &format!("GET /v1/agents/{}", enc("t3:thread-1")),
+        agent_fixture("t3:thread-1", DEVICE, board_proto::AgentState::Running),
+    );
+    let home = home_for(dir.path(), &stub.url);
+    let cwd = dir.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let detail = |id: &str, title: &str| {
+        json!({
+            "task": task_fixture(id, title),
+            "notes": [], "evidence": [], "blocks": [], "children": [], "history": [],
+        })
+    };
+    stub.on("GET /v1/tasks/factory-12", detail("factory-12", "First"));
+    stub.on("GET /v1/tasks/factory-13", detail("factory-13", "Second"));
+    stub.on("GET /v1/tasks/factory-14", detail("factory-14", "Third"));
+
+    let mut mcp = Mcp::start(&home, &cwd);
+    mcp.request(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}),
+    );
+    mcp.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    // Schema marks id optional.
+    let listed = mcp.request(2, "tools/list", json!({}));
+    let show_tool = listed["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "task_show")
+        .unwrap();
+    let required = show_tool["inputSchema"]["required"].as_array().unwrap();
+    assert!(
+        !required.iter().any(|r| r == "id"),
+        "task_show schema must not require id: {show_tool}"
+    );
+
+    // ids alone (two or more tasks) returns every task named, in order.
+    let ids_only = mcp.call(
+        3,
+        "task_show",
+        json!({"ids": ["factory-14", "factory-12", "factory-13"]}),
+    );
+    assert_ne!(ids_only["isError"], true, "{ids_only}");
+    let out = text(&ids_only);
+    let pos_14 = out.find("factory-14 open").expect(out);
+    let pos_12 = out.find("factory-12 open").expect(out);
+    let pos_13 = out.find("factory-13 open").expect(out);
+    assert!(
+        pos_14 < pos_12 && pos_12 < pos_13,
+        "tasks must appear in requested order: {out}"
+    );
+
+    // Single task via ids alone also works.
+    let one_in_ids = mcp.call(4, "task_show", json!({"ids": ["factory-12"]}));
+    assert_ne!(one_in_ids["isError"], true, "{one_in_ids}");
+    assert!(
+        text(&one_in_ids).starts_with("factory-12 open"),
+        "{one_in_ids}"
+    );
+
+    // id plus ids still returns every task named, in order.
+    let both = mcp.call(
+        5,
+        "task_show",
+        json!({"id": "factory-12", "ids": ["factory-14", "factory-13"]}),
+    );
+    assert_ne!(both["isError"], true, "{both}");
+    let out = text(&both);
+    let pos_12 = out.find("factory-12 open").expect(out);
+    let pos_14 = out.find("factory-14 open").expect(out);
+    let pos_13 = out.find("factory-13 open").expect(out);
+    assert!(
+        pos_12 < pos_14 && pos_14 < pos_13,
+        "id + ids must preserve order: {out}"
+    );
+
+    // Neither id nor ids fails with a message naming both fields.
+    for (req_id, args) in [(6, json!({})), (7, json!({"ids": []}))] {
+        let missing = mcp.call(req_id, "task_show", args);
+        assert_eq!(missing["isError"], true, "{missing}");
+        let err = text(&missing);
+        assert!(
+            err.contains("id") && err.contains("ids"),
+            "error must name both id and ids: {err}"
+        );
+    }
+
+    // Multi-id limits still apply to ids-only calls.
+    let refused_detailed = mcp.call(
+        8,
+        "task_show",
+        json!({"ids": ["factory-12", "factory-13"], "detailed": true}),
+    );
+    assert_eq!(refused_detailed["isError"], true, "{refused_detailed}");
+    let refused_since = mcp.call(
+        9,
+        "task_show",
+        json!({"ids": ["factory-12", "factory-13"], "since": "7"}),
+    );
+    assert_eq!(refused_since["isError"], true, "{refused_since}");
+}
+
+#[test]
 fn pre_init_notification_between_discover_and_list_tools_is_ignored() {
     let dir = tempfile::tempdir().unwrap();
     let stub = Stub::start();
@@ -1643,6 +1756,7 @@ fn mcp_task_add_show_and_update_roundtrip_requires() {
         blocks: vec![],
         children: vec![],
         child_tasks: vec![],
+        asks: vec![],
         history: vec![],
         handles: Default::default(),
     };
@@ -1756,6 +1870,7 @@ fn mcp_task_add_show_and_update_roundtrip_requires() {
         blocks: vec![],
         children: vec![],
         child_tasks: vec![],
+        asks: vec![],
         history: vec![],
         handles: Default::default(),
     };
@@ -1816,10 +1931,62 @@ fn task_claim_describes_pending_proposals_and_task_update_auto_true_sends_auto()
     assert!(claim_desc.contains("Pending proposals"), "{claim_desc}");
     assert!(claim_desc.contains("proposals to review"), "{claim_desc}");
     assert!(claim_desc.contains("cannot be claimed"), "{claim_desc}");
+    assert!(claim_desc.contains("accept=true"), "{claim_desc}");
+    assert!(claim_desc.contains("two-judge"), "{claim_desc}");
     assert!(claim_desc.contains("verdict:"), "{claim_desc}");
     assert!(claim_desc.contains("auto=true"), "{claim_desc}");
 
-    let updated = mcp.call(3, "task_update", json!({"id": "factory-20", "auto": true}));
+    // `task_show` clearly labels unaccepted proposals with actionable banner text.
+    let show_res = mcp.call(3, "task_show", json!({"id": "factory-20"}));
+    assert_ne!(show_res["isError"], true, "{show_res}");
+    let shown = text(&show_res);
+    assert!(
+        shown.contains("[unaccepted proposal — accept before claiming]"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("task_claim factory-20 accept=true"),
+        "{shown}"
+    );
+
+    // Combining take=true with accept=true is rejected before sending.
+    let bad_combo = mcp.call(
+        4,
+        "task_claim",
+        json!({"id": "factory-20", "take": true, "accept": true, "verdict": "ok"}),
+    );
+    assert_eq!(bad_combo["isError"], true, "{bad_combo}");
+    assert!(
+        text(&bad_combo).contains("take=true cannot be combined with accept=true"),
+        "{bad_combo}"
+    );
+
+    // `task_claim accept=true` sends accept and verdict to `/v1/tasks/{id}/claim`.
+    let accept_claim = mcp.call(
+        5,
+        "task_claim",
+        json!({"id": "factory-20", "accept": true, "verdict": "verified on main, size S"}),
+    );
+    assert_ne!(accept_claim["isError"], true, "{accept_claim}");
+    assert!(
+        text(&accept_claim).starts_with("accepted and claimed factory-20"),
+        "{accept_claim}"
+    );
+    let claim_body = stub
+        .requests_to("POST /v1/tasks/factory-20/claim")
+        .pop()
+        .unwrap()
+        .body;
+    assert_eq!(
+        claim_body,
+        json!({
+            "agent": "t3:thread-1",
+            "accept": true,
+            "verdict": "verified on main, size S",
+        })
+    );
+
+    let updated = mcp.call(6, "task_update", json!({"id": "factory-20", "auto": true}));
     assert_ne!(updated["isError"], true, "{updated}");
     let patch_body = stub
         .requests_to("PATCH /v1/tasks/factory-20")
@@ -1828,7 +1995,7 @@ fn task_claim_describes_pending_proposals_and_task_update_auto_true_sends_auto()
         .body;
     assert_eq!(patch_body["auto"], json!(true), "{patch_body}");
 
-    let claim_res = mcp.call(4, "task_claim", json!({"id": "factory-20"}));
+    let claim_res = mcp.call(7, "task_claim", json!({"id": "factory-20"}));
     assert_ne!(claim_res["isError"], true, "{claim_res}");
     assert!(
         text(&claim_res).starts_with("claimed factory-20"),
@@ -1923,5 +2090,609 @@ fn task_claim_and_task_add_claim_remind_that_a_handoff_is_due() {
     assert!(
         !text(&added_open).contains("handoff_set") && !text(&added_open).contains("Handoff due"),
         "{added_open}"
+    );
+}
+
+#[test]
+fn lease_paths_accepts_paths_and_id_aliases_while_rejecting_unknown_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start();
+    stub.on(
+        &format!("GET /v1/agents/{}", enc("t3:thread-1")),
+        agent_fixture("t3:thread-1", DEVICE, board_proto::AgentState::Running),
+    );
+    let lease = board_proto::Lease {
+        id: 11,
+        agent: "t3:thread-1".parse().unwrap(),
+        task: Some("factory-12".parse().unwrap()),
+        repo: "github.com/acme/dotfiles".to_owned(),
+        glob: "crates/board/src/mcp.rs".into(),
+        expires_at: at(),
+        created_at: None,
+    };
+    stub.on(
+        "POST /v1/leases",
+        json!({"leases": [lease], "conflicts": []}),
+    );
+
+    let home = home_for(dir.path(), &stub.url);
+    let cwd = git_repo(dir.path(), "git@github.com:acme/dotfiles.git");
+    let mut mcp = Mcp::start(&home, &cwd);
+    mcp.request(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}),
+    );
+    mcp.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    // Canonical schema names remain `globs` and `task`; aliases are not advertised.
+    let list = mcp.request(2, "tools/list", json!({}));
+    let lease_tool = list["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "lease_paths")
+        .unwrap();
+    let props = &lease_tool["inputSchema"]["properties"];
+    assert!(props["globs"].is_object());
+    assert!(props["task"].is_object());
+    assert!(props["paths"].is_null());
+    assert!(props["id"].is_null());
+    assert_eq!(lease_tool["inputSchema"]["additionalProperties"], false);
+    assert_eq!(lease_tool["inputSchema"]["required"], json!(["globs"]));
+
+    // `paths` aliases `globs` (without task).
+    let by_paths = mcp.call(
+        3,
+        "lease_paths",
+        json!({"paths": ["crates/board/src/mcp.rs"]}),
+    );
+    assert_ne!(by_paths["isError"], true, "{by_paths}");
+    let req = stub.requests_to("POST /v1/leases").pop().unwrap();
+    assert_eq!(req.body["globs"], json!(["crates/board/src/mcp.rs"]));
+    assert!(req.body.get("task").is_none() || req.body["task"].is_null());
+
+    // `paths` + `id` both map to canonical `globs` + `task`.
+    let by_both = mcp.call(
+        4,
+        "lease_paths",
+        json!({"paths": ["crates/board/src/mcp.rs"], "id": "factory-12"}),
+    );
+    assert_ne!(by_both["isError"], true, "{by_both}");
+    let req = stub.requests_to("POST /v1/leases").pop().unwrap();
+    assert_eq!(req.body["globs"], json!(["crates/board/src/mcp.rs"]));
+    assert_eq!(req.body["task"], json!("factory-12"));
+
+    // Canonical `globs` + alias `id`.
+    let by_id = mcp.call(
+        5,
+        "lease_paths",
+        json!({"globs": ["crates/board/tests/mcp.rs"], "id": "factory-12"}),
+    );
+    assert_ne!(by_id["isError"], true, "{by_id}");
+    let req = stub.requests_to("POST /v1/leases").pop().unwrap();
+    assert_eq!(req.body["globs"], json!(["crates/board/tests/mcp.rs"]));
+    assert_eq!(req.body["task"], json!("factory-12"));
+
+    // Alias `paths` + canonical `task`.
+    let by_paths_task = mcp.call(
+        6,
+        "lease_paths",
+        json!({"paths": ["crates/board/src/mcp.rs"], "task": "factory-12"}),
+    );
+    assert_ne!(by_paths_task["isError"], true, "{by_paths_task}");
+    let req = stub.requests_to("POST /v1/leases").pop().unwrap();
+    assert_eq!(req.body["globs"], json!(["crates/board/src/mcp.rs"]));
+    assert_eq!(req.body["task"], json!("factory-12"));
+
+    let sent_before_errors = stub.requests_to("POST /v1/leases").len();
+    assert_eq!(sent_before_errors, 4);
+
+    // Passing both canonical and alias for the same field is rejected.
+    let dup_globs = mcp.call(7, "lease_paths", json!({"globs": ["a"], "paths": ["b"]}));
+    assert_eq!(dup_globs["isError"], true, "{dup_globs}");
+    assert!(text(&dup_globs).contains("duplicate field"), "{dup_globs}");
+
+    let dup_task = mcp.call(
+        8,
+        "lease_paths",
+        json!({"globs": ["a"], "task": "factory-12", "id": "factory-13"}),
+    );
+    assert_eq!(dup_task["isError"], true, "{dup_task}");
+    assert!(text(&dup_task).contains("duplicate field"), "{dup_task}");
+
+    // Invalid task id via alias `id` still fails TaskId validation.
+    let bad_id = mcp.call(9, "lease_paths", json!({"paths": ["a"], "id": "not an id"}));
+    assert_eq!(bad_id["isError"], true, "{bad_id}");
+    assert!(
+        text(&bad_id).starts_with("error: invalid arguments:"),
+        "{bad_id}"
+    );
+
+    // Other unknown fields are still refused before hitting the server, listing canonical args.
+    for (req_id, args, bad_key) in [
+        (10, json!({"paths": ["a"], "bogus": true}), "bogus"),
+        (
+            11,
+            json!({"globs": ["a"], "task_id": "factory-12"}),
+            "task_id",
+        ),
+    ] {
+        let refused = mcp.call(req_id, "lease_paths", args);
+        assert_eq!(refused["isError"], true, "{refused}");
+        let msg = text(&refused);
+        assert!(
+            msg.contains(&format!("lease_paths has no argument `{bad_key}`")),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("it accepts globs, task, dir, ttl_secs, agent."),
+            "{msg}"
+        );
+    }
+    assert_eq!(
+        stub.requests_to("POST /v1/leases").len(),
+        sent_before_errors
+    );
+}
+
+#[test]
+fn handoff_set_ignores_optional_task_id_aliases_while_rejecting_unknown_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start();
+    let agent_path = enc("t3:thread-1");
+    stub.on(
+        &format!("GET /v1/agents/{agent_path}"),
+        agent_fixture("t3:thread-1", DEVICE, board_proto::AgentState::Running),
+    );
+    stub.on_status(
+        &format!("GET /v1/agents/{agent_path}/handoff"),
+        404,
+        json!({"code": "not_found", "message": "no handoff", "next": "set one"}),
+    );
+    let saved = board_proto::Handoff {
+        agent: "t3:thread-1".parse().unwrap(),
+        now: "working".into(),
+        next: "run tests".into(),
+        blockers: String::new(),
+        version: 1,
+        updated_at: at(),
+        last_change_at: None,
+    };
+    stub.on(&format!("PUT /v1/agents/{agent_path}/handoff"), &saved);
+
+    let home = home_for(dir.path(), &stub.url);
+    let cwd = dir.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let mut mcp = Mcp::start(&home, &cwd);
+    mcp.request(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}),
+    );
+    mcp.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    // Canonical schema names remain `now`, `next`, `blockers`; ignored keys are not advertised.
+    let list = mcp.request(2, "tools/list", json!({}));
+    let handoff_tool = list["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "handoff_set")
+        .unwrap();
+    let props = &handoff_tool["inputSchema"]["properties"];
+    assert!(props["now"].is_object());
+    assert!(props["next"].is_object());
+    assert!(props["blockers"].is_object());
+    assert!(props["task"].is_null());
+    assert!(props["id"].is_null());
+    assert!(props["task_id"].is_null());
+    assert_eq!(handoff_tool["inputSchema"]["additionalProperties"], false);
+    assert_eq!(
+        handoff_tool["inputSchema"]["required"],
+        json!(["now", "next"])
+    );
+
+    // Optional `task`, `id`, and `task_id` are accepted and ignored.
+    let cases = [
+        (
+            3,
+            json!({"now": "working", "next": "run tests", "task": "factory-12"}),
+        ),
+        (
+            4,
+            json!({"now": "working", "next": "run tests", "id": "factory-12"}),
+        ),
+        (
+            5,
+            json!({"now": "working", "next": "run tests", "task_id": "factory-12"}),
+        ),
+        (
+            6,
+            json!({
+                "now": "working",
+                "next": "run tests",
+                "blockers": "waiting on CI",
+                "task": "factory-12",
+                "id": null,
+                "task_id": 42,
+            }),
+        ),
+    ];
+    let put_route = format!("PUT /v1/agents/{agent_path}/handoff");
+    for (req_id, args) in cases {
+        let res = mcp.call(req_id, "handoff_set", args);
+        assert_ne!(res["isError"], true, "{res}");
+        assert!(text(&res).contains("handoff saved (version 1)"), "{res}");
+        let req = stub.requests_to(&put_route).pop().unwrap();
+        assert_eq!(req.body["now"], json!("working"));
+        assert_eq!(req.body["next"], json!("run tests"));
+        assert!(req.body.get("task").is_none());
+        assert!(req.body.get("id").is_none());
+        assert!(req.body.get("task_id").is_none());
+    }
+    let puts_before_errors = stub.requests_to(&put_route).len();
+    assert_eq!(puts_before_errors, 4);
+
+    // Other unknown fields are still refused before hitting the server, listing canonical args.
+    for (req_id, args, bad_key) in [
+        (
+            7,
+            json!({"now": "working", "next": "run tests", "task_id": "factory-12", "bogus": true}),
+            "bogus",
+        ),
+        (
+            8,
+            json!({"now": "working", "next": "run tests", "paths": ["src/lib.rs"]}),
+            "paths",
+        ),
+    ] {
+        let refused = mcp.call(req_id, "handoff_set", args);
+        assert_eq!(refused["isError"], true, "{refused}");
+        let msg = text(&refused);
+        assert!(
+            msg.contains(&format!("handoff_set has no argument `{bad_key}`")),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("it accepts now, next, blockers, agent."),
+            "{msg}"
+        );
+    }
+    assert_eq!(stub.requests_to(&put_route).len(), puts_before_errors);
+}
+
+#[test]
+fn task_list_accepts_comma_separated_and_array_statuses_and_validates_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start();
+    let mut me = agent_fixture("t3:thread-1", DEVICE, board_proto::AgentState::Running);
+    me.boards = vec!["factory".parse().unwrap()];
+    stub.on(&format!("GET /v1/agents/{}", enc("t3:thread-1")), me);
+    stub.on("GET /v1/boards", [board_fixture("factory", &[])]);
+    let mut doing = task_fixture("factory-13", "Second task");
+    doing.status = board_proto::TaskStatus::Doing;
+    stub.on(
+        "GET /v1/tasks",
+        [task_fixture("factory-12", "First task"), doing],
+    );
+
+    let home = home_for(dir.path(), &stub.url);
+    let cwd = dir.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let mut mcp = Mcp::start(&home, &cwd);
+    mcp.request(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}),
+    );
+    mcp.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    // Schema documents comma-separated multi-status filtering and --open.
+    let list = mcp.request(2, "tools/list", json!({}));
+    let task_list = list["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "task_list")
+        .unwrap();
+    let status_schema = &task_list["inputSchema"]["properties"]["status"];
+    assert_eq!(status_schema["type"], "string", "{status_schema}");
+    assert!(
+        status_schema["maxLength"].as_u64().is_some_and(|n| n >= 38),
+        "{status_schema}"
+    );
+    let desc = status_schema["description"].as_str().unwrap_or_default();
+    assert!(
+        desc.contains("comma-separated")
+            && desc.contains("open, doing, blocked, review, done, dropped")
+            && desc.contains("--open"),
+        "{desc}"
+    );
+
+    // Comma-separated statuses send status=open,doing,blocked and omit closed=false.
+    let res = mcp.call(3, "task_list", json!({"status": "open,doing,blocked"}));
+    assert_ne!(res["isError"], true, "{res}");
+    let q = stub
+        .requests_to("GET /v1/tasks")
+        .last()
+        .unwrap()
+        .query_pairs();
+    assert_eq!(
+        q.get("status").map(String::as_str),
+        Some("open,doing,blocked")
+    );
+    assert_eq!(q.get("closed"), None);
+
+    // Spaces around commas and duplicates are normalized.
+    let res = mcp.call(4, "task_list", json!({"status": "open, doing, open"}));
+    assert_ne!(res["isError"], true, "{res}");
+    let q = stub
+        .requests_to("GET /v1/tasks")
+        .last()
+        .unwrap()
+        .query_pairs();
+    assert_eq!(q.get("status").map(String::as_str), Some("open,doing"));
+
+    // Array of statuses also works, alongside pagination params.
+    let res = mcp.call(
+        5,
+        "task_list",
+        json!({"status": ["open", "blocked"], "limit": 2, "after": "factory-11"}),
+    );
+    assert_ne!(res["isError"], true, "{res}");
+    let q = stub
+        .requests_to("GET /v1/tasks")
+        .last()
+        .unwrap()
+        .query_pairs();
+    assert_eq!(q.get("status").map(String::as_str), Some("open,blocked"));
+    assert_eq!(q.get("after").map(String::as_str), Some("factory-11"));
+    assert_eq!(q.get("limit").map(String::as_str), Some("3"));
+    assert_eq!(q.get("closed"), None);
+
+    // Invalid entries fail before sending any HTTP request.
+    let before = stub.requests_to("GET /v1/tasks").len();
+    for (id, bad_args, needle) in [
+        (6, json!({"status": "open,bogus"}), "bogus"),
+        (7, json!({"status": ""}), "invalid status"),
+        (8, json!({"status": "open,"}), "invalid status"),
+        (9, json!({"status": []}), "empty list"),
+        (10, json!({"status": ["open", "bogus"]}), "bogus"),
+    ] {
+        let err = mcp.call(id, "task_list", bad_args.clone());
+        assert_eq!(err["isError"], true, "{bad_args}: {err}");
+        let msg = text(&err);
+        assert!(
+            msg.contains(needle) && msg.contains("open, doing, blocked, review, done, dropped"),
+            "{bad_args}: {msg}"
+        );
+    }
+    assert_eq!(stub.requests_to("GET /v1/tasks").len(), before);
+}
+
+#[test]
+fn task_show_displays_answered_asks_and_handles_missing_asks_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start();
+    stub.on(
+        &format!("GET /v1/agents/{}", enc("t3:thread-1")),
+        agent_fixture("t3:thread-1", DEVICE, board_proto::AgentState::Running),
+    );
+    let mut detail = TaskDetail {
+        task: task_fixture("factory-77", "Check answered ask"),
+        notes: vec![],
+        evidence: vec![],
+        blocks: vec![],
+        children: vec![],
+        child_tasks: vec![],
+        asks: vec![board_proto::Ask {
+            id: 42,
+            board: "factory".parse().unwrap(),
+            task: Some("factory-77".parse().unwrap()),
+            agent: "t3:thread-1".parse().unwrap(),
+            kind: board_proto::AskKind::Decision,
+            question: "Which branch?".into(),
+            options: vec!["main".into(), "release".into()],
+            status: board_proto::AskStatus::Answered,
+            answer: Some("Use main".into()),
+            answered_via: Some("telegram".into()),
+            created_at: at(),
+            answered_at: Some(at()),
+            change: None,
+        }],
+        history: vec![],
+        handles: Default::default(),
+    };
+    detail.task.status = board_proto::TaskStatus::Blocked;
+    stub.on("GET /v1/tasks/factory-77", &detail);
+
+    // Older server response without an `asks` field still decodes and renders.
+    stub.on(
+        "GET /v1/tasks/factory-78",
+        json!({
+            "task": task_fixture("factory-78", "Legacy server task"),
+            "notes": [],
+            "evidence": [],
+            "blocks": [],
+            "children": [],
+            "history": [],
+        }),
+    );
+
+    let home = home_for(dir.path(), &stub.url);
+    let cwd = dir.path().join("repo");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let mut mcp = Mcp::start(&home, &cwd);
+    mcp.request(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}),
+    );
+    mcp.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    let res = mcp.call(2, "task_show", json!({"id": "factory-77"}));
+    assert_ne!(res["isError"], true, "{res}");
+    let out = text(&res);
+    assert!(out.contains("ask #42 decision answered"), "{out}");
+    assert!(out.contains("via telegram"), "{out}");
+    assert!(out.contains("\"question\":\"Which branch?\""), "{out}");
+    assert!(out.contains("\"answer\":\"Use main\""), "{out}");
+
+    let legacy = mcp.call(3, "task_show", json!({"id": "factory-78"}));
+    assert_ne!(legacy["isError"], true, "{legacy}");
+    assert!(text(&legacy).contains("factory-78"), "{legacy}");
+}
+
+#[test]
+fn lease_list_and_lease_release_work_over_mcp() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start();
+    let home = home_for(dir.path(), &stub.url);
+    let repo = git_repo(dir.path(), "git@github.com:acme/web.git");
+
+    stub.on(
+        &format!("GET /v1/agents/{}", enc("t3:thread-1")),
+        agent_fixture("t3:thread-1", DEVICE, board_proto::AgentState::Running),
+    );
+    let lease = board_proto::Lease {
+        id: 77,
+        agent: "t3:thread-1".parse().unwrap(),
+        task: None,
+        repo: "github.com/acme/web".into(),
+        glob: "main-merge".into(),
+        expires_at: at() + chrono::TimeDelta::minutes(30),
+        created_at: Some(at()),
+    };
+    stub.on("GET /v1/leases", vec![lease]);
+    stub.on_status("DELETE /v1/leases/77", 204, "");
+
+    let mut mcp = Mcp::start(&home, &repo);
+    mcp.request(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}),
+    );
+    mcp.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    // lease_list forwards board/mine filters and formats the active leases.
+    let listed = mcp.call(2, "lease_list", json!({"board": "acme", "mine": true}));
+    assert_ne!(listed["isError"], true, "{listed}");
+    let out = text(&listed);
+    assert!(
+        out.contains("lease #77 github.com/acme/web \"main-merge\""),
+        "{out}"
+    );
+    let q = stub.requests_to("GET /v1/leases")[0].query_pairs();
+    assert_eq!(q["board"], "acme");
+    assert_eq!(q["mine"], "true");
+
+    // lease_release by id deletes directly.
+    stub.clear();
+    let rel_id = mcp.call(3, "lease_release", json!({"id": 77}));
+    assert_ne!(rel_id["isError"], true, "{rel_id}");
+    assert_eq!(text(&rel_id).trim(), "released lease #77");
+    assert_eq!(stub.requests_to("DELETE /v1/leases/77").len(), 1);
+    assert!(stub.requests_to("GET /v1/leases").is_empty());
+
+    // lease_release by glob resolves caller's lease and deletes it.
+    stub.clear();
+    let rel_glob = mcp.call(4, "lease_release", json!({"glob": "main-merge"}));
+    assert_ne!(rel_glob["isError"], true, "{rel_glob}");
+    assert!(
+        text(&rel_glob).contains("released lease #77 github.com/acme/web \"main-merge\""),
+        "{rel_glob}"
+    );
+    assert_eq!(stub.requests_to("DELETE /v1/leases/77").len(), 1);
+
+    // Passing neither or both id and glob returns an error.
+    let neither = mcp.call(5, "lease_release", json!({}));
+    assert_eq!(neither["isError"], true, "{neither}");
+    let both = mcp.call(6, "lease_release", json!({"id": 77, "glob": "main-merge"}));
+    assert_eq!(both["isError"], true, "{both}");
+}
+
+#[test]
+fn board_status_shows_goal_without_full_7d_agent_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start();
+    stub.on(
+        "POST /v1/agents",
+        agent_fixture("t3:thread-1", DEVICE, board_proto::AgentState::Running),
+    );
+    let mut board = board_fixture("factory", &["github.com/o/r"]);
+    board.goal = "Ship clean board status output.".into();
+    board.home_devices = vec!["mac".parse().unwrap()];
+    stub.on("GET /v1/boards/factory", &board);
+    let agents: Vec<board_proto::Agent> = (0..200)
+        .map(|i| {
+            let state = if i < 198 {
+                board_proto::AgentState::Ended
+            } else {
+                board_proto::AgentState::Idle
+            };
+            let mut agent = agent_fixture(&format!("t3:a{i:03}"), "mac", state);
+            agent.last_seen = at() - chrono::TimeDelta::minutes(i);
+            agent
+        })
+        .collect();
+    stub.on("GET /v1/agents", &agents);
+
+    let home = home_for(dir.path(), &stub.url);
+    let cwd = dir.path().join("repo");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let mut mcp = Mcp::start(&home, &cwd);
+    mcp.request(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}),
+    );
+    mcp.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    let plain = mcp.call(2, "board_status", json!({"board": "factory"}));
+    assert_ne!(plain["isError"], true, "{plain}");
+    let plain_text = text(&plain);
+    assert!(
+        plain_text.contains(board::render::PEER_HEADER),
+        "plain board_status must frame goal in peer block: {plain_text}"
+    );
+    assert!(
+        plain_text.contains("\"field\":\"goal\"")
+            && plain_text.contains("Ship clean board status output."),
+        "plain board_status must show the board goal: {plain_text}"
+    );
+    assert!(
+        plain_text.lines().count() < 30,
+        "plain board_status with 200 agents must stay under 30 lines (got {}):\n{plain_text}",
+        plain_text.lines().count()
+    );
+    assert!(
+        plain_text.contains("t3:a000")
+            && plain_text.contains("t3:a017")
+            && !plain_text.contains("t3:a018")
+            && !plain_text.contains("t3:a197")
+            && plain_text.contains("t3:a198")
+            && plain_text.contains("t3:a199"),
+        "plain board_status must bound ended agents while keeping live ones: {plain_text}"
+    );
+    assert!(
+        plain_text.contains(
+            "left out 180 ended agents, seen before the ones listed: detailed lists every one"
+        ),
+        "{plain_text}"
+    );
+
+    let detailed = mcp.call(
+        3,
+        "board_status",
+        json!({"board": "factory", "detailed": true}),
+    );
+    assert_ne!(detailed["isError"], true, "{detailed}");
+    let detailed_text = text(&detailed);
+    assert!(
+        detailed_text.contains("Ship clean board status output.")
+            && detailed_text.contains("t3:a197")
+            && !detailed_text.contains("left out"),
+        "{detailed_text}"
     );
 }

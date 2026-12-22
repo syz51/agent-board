@@ -1,6 +1,8 @@
 //! `board hook` with recorded Claude Code payloads (shapes from
 //! code.claude.com/docs/en/hooks) and Codex payloads (learn.chatgpt.com/docs/hooks.md).
 
+#![allow(clippy::disallowed_methods)]
+
 mod common;
 
 use std::path::PathBuf;
@@ -2809,6 +2811,7 @@ fn mark_done(e: &Env, id: &str, agent: Option<&str>) -> String {
         blocks: vec![],
         children: vec![],
         child_tasks: vec![],
+        asks: vec![],
         history: vec![],
         handles: Default::default(),
     };
@@ -2945,6 +2948,7 @@ fn change_task(
         blocks: vec![],
         children: vec![],
         child_tasks: vec![],
+        asks: vec![],
         history: vec![],
         handles: Default::default(),
     };
@@ -4797,12 +4801,8 @@ fn antigravity_t3_thread_launch_recovers_parent_from_transcript_and_delayed_flus
     );
 }
 
-/// Runs a hook two `claude` processes deep, as a `claude -p` started from a T3 thread's
-/// shell runs it: board <- claude <- claude <- this test. Both `claude`s are bash under
-/// that name, so the real process table shows the chain.
 #[cfg(unix)]
-fn nested_hook(e: &Env, thread: &str, event: &str, payload: &Value) -> String {
-    use std::io::Write as _;
+fn nested_hook_command(e: &Env, thread: &str, event: &str) -> std::process::Command {
     let bin = e.home.parent().unwrap().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let claude = bin.join("claude");
@@ -4811,7 +4811,8 @@ fn nested_hook(e: &Env, thread: &str, event: &str, payload: &Value) -> String {
     }
     // `; exit $?` keeps bash from replacing itself with the last command.
     let inner = r#""$BOARD_BIN" hook "$EVENT" --runtime claude; exit $?"#;
-    let mut child = std::process::Command::new(&claude)
+    let mut command = std::process::Command::new(&claude);
+    command
         .args(["-c", r#""$CLAUDE_BIN" -c "$INNER"; exit $?"#])
         .current_dir(&e.repo)
         .env("CLAUDE_BIN", &claude)
@@ -4825,13 +4826,23 @@ fn nested_hook(e: &Env, thread: &str, event: &str, payload: &Value) -> String {
         .env(T3_SHARE.0, T3_SHARE.1)
         .env_remove("CLAUDE_CODE_SESSION_ID")
         .env_remove("OPENCODE_SESSION_ID")
+        .env_remove("AGENT_BOARD_HOOKS")
+        .env_remove("BOARD_MANAGED")
         .env("BOARD_LOG", "board=debug")
         .env("NO_COLOR", "1")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
+        .stderr(std::process::Stdio::piped());
+    command
+}
+
+/// Runs a hook two `claude` processes deep, as a `claude -p` started from a T3 thread's
+/// shell runs it: board <- claude <- claude <- this test. Both `claude`s are bash under
+/// that name, so the real process table shows the chain.
+#[cfg(unix)]
+fn nested_hook(e: &Env, thread: &str, event: &str, payload: &Value) -> String {
+    use std::io::Write as _;
+    let mut child = nested_hook_command(e, thread, event).spawn().unwrap();
     child
         .stdin
         .take()
@@ -6828,6 +6839,7 @@ fn managed_runs_suppress_board_hooks_via_env_and_local_db() {
         branch: Some("task/factory-7".into()),
         cost_units: 2,
         pid: None,
+        process_identity: None,
         state: board::local_db::LocalRunState::Running,
         lease_expires_at: None,
         created_at: now,
@@ -9160,4 +9172,65 @@ fn post_tool_use_t3_thread_interrupt_uses_t3_bin_fallback_when_configured() {
     let posts = e.stub.requests_to(&child_state);
     assert_eq!(posts.len(), 1, "expected 1 POST /state: {posts:?}");
     assert_eq!(posts[0].body["state"], "idle");
+}
+
+#[test]
+fn board_and_nested_hook_helpers_clear_managed_hook_env_by_default() {
+    use std::ffi::OsStr;
+
+    let e = env();
+    let env_entry = |cmd: &std::process::Command, key: &str| {
+        cmd.get_envs()
+            .find(|(k, _)| *k == OsStr::new(key))
+            .map(|(_, v)| v.map(|s| s.to_os_string()))
+    };
+
+    let clean = board_command(
+        &e.home,
+        &e.repo,
+        &[],
+        &["hook", "session-start", "--runtime", "claude"],
+    );
+    assert_eq!(
+        env_entry(&clean, "AGENT_BOARD_HOOKS"),
+        Some(None),
+        "board_command must clear inherited AGENT_BOARD_HOOKS"
+    );
+    assert_eq!(
+        env_entry(&clean, "BOARD_MANAGED"),
+        Some(None),
+        "board_command must clear inherited BOARD_MANAGED"
+    );
+
+    let overridden = board_command(
+        &e.home,
+        &e.repo,
+        &[("AGENT_BOARD_HOOKS", "off"), ("BOARD_MANAGED", "1")],
+        &["hook", "session-start", "--runtime", "claude"],
+    );
+    assert_eq!(
+        env_entry(&overridden, "AGENT_BOARD_HOOKS"),
+        Some(Some("off".into())),
+        "per-test AGENT_BOARD_HOOKS override must win after clearing inherited env"
+    );
+    assert_eq!(
+        env_entry(&overridden, "BOARD_MANAGED"),
+        Some(Some("1".into())),
+        "per-test BOARD_MANAGED override must win after clearing inherited env"
+    );
+
+    #[cfg(unix)]
+    {
+        let nested = nested_hook_command(&e, "thread-7", "session-start");
+        assert_eq!(
+            env_entry(&nested, "AGENT_BOARD_HOOKS"),
+            Some(None),
+            "nested_hook_command must clear inherited AGENT_BOARD_HOOKS"
+        );
+        assert_eq!(
+            env_entry(&nested, "BOARD_MANAGED"),
+            Some(None),
+            "nested_hook_command must clear inherited BOARD_MANAGED"
+        );
+    }
 }

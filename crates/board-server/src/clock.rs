@@ -13,6 +13,7 @@ pub trait Clock: Send + Sync + 'static {
 pub struct SystemClock;
 
 impl Clock for SystemClock {
+    #[allow(clippy::disallowed_methods)] // sole wall-clock boundary in board-server
     fn now(&self) -> Timestamp {
         Utc::now()
     }

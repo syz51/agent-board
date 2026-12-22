@@ -1,11 +1,11 @@
 use std::collections::{HashSet, VecDeque};
 
 use board_proto::{
-    AddNote, AgentId, AgentState, ApprovedTaskTake, Board, BoardSlug, BoardStatus, ConflictKeySpec,
-    CreateTask, DeviceName, DoneTask, EVIDENCE_ITEMS_MAX, ErrorCode, EventType, EvidenceKind, Note,
-    NoteKind, Priority, RankTasks, RankedTasks, ResourceWeight, SUMMARY_CHARS_MAX,
-    TASKS_Q_CHARS_MAX, TASKS_Q_WORDS_MAX, TaintEffect, TaintToleration, Task, TaskAffinity, TaskId,
-    TaskOrigin, TaskSize, TaskStatus, Timestamp, UpdateTask,
+    AddNote, AgentId, AgentState, ApprovedProposalAccept, ApprovedTaskTake, Board, BoardSlug,
+    BoardStatus, ConflictKeySpec, CreateTask, DeviceName, DoneTask, EVIDENCE_ITEMS_MAX, ErrorCode,
+    EventType, EvidenceKind, Note, NoteKind, Priority, RankTasks, RankedTasks, ResourceWeight,
+    SUMMARY_CHARS_MAX, TASKS_Q_CHARS_MAX, TASKS_Q_WORDS_MAX, TaintEffect, TaintToleration, Task,
+    TaskAffinity, TaskId, TaskOrigin, TaskSize, TaskStatus, Timestamp, UpdateTask,
 };
 use chrono::{DateTime, TimeDelta};
 use rusqlite::{OptionalExtension, params};
@@ -56,6 +56,42 @@ pub(crate) fn status_str(status: TaskStatus) -> &'static str {
         TaskStatus::Done => "done",
         TaskStatus::Dropped => "dropped",
     }
+}
+
+fn parse_status_str(raw: &str) -> Option<TaskStatus> {
+    match raw {
+        "open" => Some(TaskStatus::Open),
+        "doing" => Some(TaskStatus::Doing),
+        "blocked" => Some(TaskStatus::Blocked),
+        "review" => Some(TaskStatus::Review),
+        "done" => Some(TaskStatus::Done),
+        "dropped" => Some(TaskStatus::Dropped),
+        _ => None,
+    }
+}
+
+/// Parses `status` from `GET /v1/tasks`: a single status or a comma-separated list of
+/// statuses, deduplicated in order. Empty or unknown entries fail with `400 invalid`.
+pub(crate) fn parse_statuses(raw: Option<&str>) -> Result<Vec<TaskStatus>> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    let mut statuses = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        let status = parse_status_str(trimmed).ok_or_else(|| {
+            invalid(
+                format!(
+                    "invalid status {trimmed:?}; expected one of open, doing, blocked, review, done, dropped"
+                ),
+                "send status=<status> or a comma-separated list such as status=open,doing,blocked",
+            )
+        })?;
+        if !statuses.contains(&status) {
+            statuses.push(status);
+        }
+    }
+    Ok(statuses)
 }
 
 pub(crate) fn priority_str(priority: Priority) -> &'static str {
@@ -1300,7 +1336,7 @@ fn to_millis(at: Timestamp) -> Timestamp {
 #[derive(Debug, Default)]
 pub(crate) struct TaskFilter {
     pub board: Option<BoardSlug>,
-    pub status: Option<TaskStatus>,
+    pub statuses: Vec<TaskStatus>,
     pub owner: Option<AgentId>,
     pub ready: Option<bool>,
     /// Only pending proposals (true), or none of them (false).
@@ -1371,32 +1407,20 @@ pub(crate) fn search_words(q: Option<&str>) -> Result<Vec<String>> {
     Ok(words)
 }
 
-/// The FTS5 query of search words: each word is a phrase (its parts in a row, such as
-/// `mcp` and `rs` of `mcp.rs`) that may go on (`snap` finds `snapshot`), and the index
-/// stems both sides. Every word must match, or with `any` at least one.
-/// A task id is searched whole and in the id column too: `factory-12` does not find
-/// `factory-120`. Other words skip the id column, where a board's slug would match each
-/// of its tasks.
-/// A word without a letter or digit holds nothing the index stores: it is left out, and
-/// a search of such words alone is None, which finds nothing.
+/// Builds the FTS5 query for search words; see [`crate::search::search_query`].
 fn search_query(words: &[String], any: bool) -> Option<String> {
-    let terms: Vec<String> = words
-        .iter()
-        .filter(|w| w.chars().any(char::is_alphanumeric))
-        .map(|w| {
-            if w.parse::<TaskId>().is_ok() {
-                format!("\"{w}\"")
-            } else {
-                format!("{{title body notes}} : \"{}\"*", w.replace('"', "\"\""))
-            }
-        })
-        .collect();
-    (!terms.is_empty()).then(|| terms.join(if any { " OR " } else { " AND " }))
+    crate::search::search_query(words, any)
 }
 
 pub(crate) fn list(cx: &Ctx<'_>, filter: TaskFilter) -> Result<Vec<Task>> {
     let board = filter.board.as_ref().map(|b| b.as_str().to_owned());
-    let status = filter.status.map(status_str);
+    let mut status_vals: Vec<&'static str> = Vec::new();
+    for status in filter.statuses {
+        let s = status_str(status);
+        if !status_vals.contains(&s) {
+            status_vals.push(s);
+        }
+    }
     let owner = filter
         .owner
         .as_ref()
@@ -1409,9 +1433,32 @@ pub(crate) fn list(cx: &Ctx<'_>, filter: TaskFilter) -> Result<Vec<Task>> {
         clauses.push("t.board = :board");
         params.push((":board", board));
     }
-    if let Some(status) = &status {
-        clauses.push("t.status = :status");
-        params.push((":status", status));
+    const STATUS_PARAMS: [&str; 6] = [
+        ":status_0",
+        ":status_1",
+        ":status_2",
+        ":status_3",
+        ":status_4",
+        ":status_5",
+    ];
+    let status_clause = match status_vals.len() {
+        0 => None,
+        1 => Some("t.status = :status".to_owned()),
+        n => {
+            debug_assert!(n <= STATUS_PARAMS.len());
+            let placeholders = STATUS_PARAMS[..n].join(", ");
+            Some(format!("t.status IN ({placeholders})"))
+        }
+    };
+    if let Some(clause) = &status_clause {
+        clauses.push(clause);
+        if status_vals.len() == 1 {
+            params.push((":status", &status_vals[0]));
+        } else {
+            for (name, val) in STATUS_PARAMS.iter().zip(status_vals.iter()) {
+                params.push((*name, val));
+            }
+        }
     }
     if let Some(owner) = &owner {
         clauses.push("t.owner = :owner");
@@ -1522,8 +1569,9 @@ pub(crate) fn list(cx: &Ctx<'_>, filter: TaskFilter) -> Result<Vec<Task>> {
     ) else {
         return Ok(Vec::new());
     };
+    let han_terms = crate::search::han_highlight_terms(&filter.words);
     let found = |query: &str, rank: &str, after: Option<&str>, limit: usize| {
-        found_page(cx, &clauses, &params, query, rank, after, limit)
+        found_page(cx, &clauses, &params, query, rank, after, limit, &han_terms)
     };
     let not_listed = || {
         invalid(
@@ -1560,6 +1608,7 @@ const AFTER_IN_LIST_ORDER: &str = "(t.priority, t.rank IS NULL, COALESCE(t.rank,
 
 /// One page of a search with the FTS5 query `query`, after the task `after` when given.
 /// None when the search does not list that task: its place is its rank by `rank_sql`.
+#[allow(clippy::too_many_arguments)]
 fn found_page(
     cx: &Ctx<'_>,
     clauses: &[&str],
@@ -1568,6 +1617,7 @@ fn found_page(
     rank_sql: &str,
     after: Option<&str>,
     limit: usize,
+    han_terms: &[Vec<char>],
 ) -> Result<Option<Vec<Task>>> {
     let mut clauses = clauses.to_vec();
     let mut params = params.clone();
@@ -1595,7 +1645,15 @@ fn found_page(
         params.push((":rank", rank));
         params.push((":after", after));
     }
-    load_tasks_found(cx, rank_sql, &clauses.join(" AND "), &params, limit).map(Some)
+    load_tasks_found(
+        cx,
+        rank_sql,
+        &clauses.join(" AND "),
+        &params,
+        limit,
+        han_terms,
+    )
+    .map(Some)
 }
 
 /// The tasks the agent has in `doing`, other than `except`.
@@ -1721,11 +1779,189 @@ fn holding_blockers(
     Ok(waiting)
 }
 
+/// Validates and formats the `verdict` text for `POST /v1/tasks/{id}/claim` with
+/// `accept = true`, guaranteeing the stored `decision` note satisfies
+/// [`is_verdict_accept_note`] and fits `note_limit`.
+fn format_accept_verdict(raw: Option<&str>, id: &TaskId, note_limit: usize) -> Result<String> {
+    let trimmed = raw.map(str::trim).unwrap_or("");
+    if trimmed.is_empty() {
+        return Err(invalid(
+            "accept=true requires a non-empty verdict",
+            format!(
+                "pass verdict text explaining why {id} is accepted (CLI: board claim {id} \
+                 --accept --verdict \"<reason>\"; MCP: task_claim {id} accept=true \
+                 verdict=\"<reason>\")"
+            ),
+        ));
+    }
+    let note = if is_verdict_accept_note(trimmed) {
+        trimmed.to_owned()
+    } else if trimmed
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("verdict:"))
+    {
+        return Err(invalid(
+            "accept=true verdict must be an accept verdict, not another verdict kind",
+            format!(
+                "omit the `verdict:` prefix or start with `verdict: accept` when accepting {id} \
+                 on claim"
+            ),
+        ));
+    } else {
+        format!("verdict: accept — {trimmed}")
+    };
+    check_text("verdict", &note, note_limit)?;
+    Ok(note)
+}
+
 /// Claims an open task: one conditional update, so concurrent claims have one winner. A
-/// parked task (review or blocked) that is the caller's or nobody's resumes instead.
-pub(crate) fn claim(cx: &mut Ctx<'_>, id: &TaskId, agent: &AgentId) -> Result<Task> {
+/// parked task (review or blocked) that is the caller's or nobody's resumes instead. When
+/// `accept` is true, atomically writes a `verdict: accept` decision note, sets `auto = true`,
+/// and claims a pending proposal for a non-proposer in one transaction.
+pub(crate) fn claim(
+    cx: &mut Ctx<'_>,
+    id: &TaskId,
+    agent: &AgentId,
+    accept: bool,
+    verdict: Option<&str>,
+) -> Result<Task> {
+    if !accept && verdict.is_some() {
+        return Err(invalid(
+            "verdict requires accept=true",
+            format!(
+                "pass accept=true (CLI: board claim {id} --accept --verdict \"<reason>\") to \
+                 accept and claim a pending proposal, or omit verdict for an ordinary claim"
+            ),
+        ));
+    }
     touch_agent(cx, agent)?;
     let task = get_task(cx, id)?;
+    if accept {
+        if !task.proposal {
+            if task.status.is_closed() {
+                return Err(bad_transition(
+                    format!(
+                        "{id} is {}, not a pending proposal",
+                        status_str(task.status)
+                    ),
+                    format!("reopen it first (task_update {id} status=open) if it needs more work"),
+                ));
+            }
+            if board_proto::is_proposal_body(&task.body) && task.feedback.is_none() && task.auto {
+                return Err(bad_transition(
+                    format!("{id} is already accepted (auto=true), not a pending proposal"),
+                    format!("claim it without accept (task_claim {id}; CLI: board claim {id})"),
+                ));
+            }
+            if task.status != TaskStatus::Open {
+                return Err(bad_transition(
+                    format!(
+                        "{id} is {}, not an open pending proposal",
+                        status_str(task.status)
+                    ),
+                    format!(
+                        "move it to open first (task_update {id} status=open) if it is an \
+                         unaccepted proposal, or claim it without accept"
+                    ),
+                ));
+            }
+            return Err(bad_transition(
+                format!("{id} is not a pending proposal"),
+                format!("claim it without accept (task_claim {id}; CLI: board claim {id})"),
+            ));
+        }
+        if agent == &task.created_by {
+            return Err(forbidden(
+                format!("the proposer ({agent}) cannot accept their own proposal {id}"),
+                format!(
+                    "wait for a verdict judge or another agent to accept {id}; if the user \
+                     explicitly approved it in chat, run `board approved accept {id} --said \
+                     \"<their words>\" --claim` (or file it as a normal task and drop {id} as \
+                     superseded)"
+                ),
+            ));
+        }
+        let verdict_note = format_accept_verdict(verdict, id, cx.s.note_chars)?;
+        if let Some(owner) = task.owner.as_ref().filter(|o| *o != agent)
+            && !task.owner_stale
+        {
+            return Err(refused(
+                format!("claim refused: {} owns {id}", owner_desc(cx, owner)?),
+                if left_unrun(cx, &task, owner, agent)? {
+                    format!(
+                        "pick another task from ready (task_list ready=true); {}",
+                        left_owner_hint(id)
+                    )
+                } else {
+                    "pick another task from ready (task_list ready=true)".to_owned()
+                },
+            ));
+        }
+        if let Some(ask) = open_ask(cx, id)? {
+            return Err(bad_transition(
+                format!("{id} waits on ask #{ask}, so claiming does not accept or start it"),
+                format!(
+                    "wait for the user's answer to ask #{ask}, or {}; then accept and claim it \
+                     again",
+                    withdraw_hint(ask)
+                ),
+            ));
+        }
+        check_blockers_done(cx, &task, agent)?;
+        check_not_before(cx, &task)?;
+        check_doing_limit(cx, agent, id)?;
+        let now = cx.now_ms();
+        let previous = task.owner.clone();
+        let updated = cx.db.execute(
+            "UPDATE tasks SET auto = 1, status = 'doing', owner = ?2, doing_since = ?3, \
+             cooled_at = NULL, ready_at = NULL, version = version + 1, updated_at = ?3 \
+             WHERE id = ?1 AND status = 'open' AND auto = 0 AND version = ?4",
+            params![id.as_str(), agent.as_str(), now, task.version],
+        )?;
+        if updated != 1 {
+            return Err(refused(
+                format!("claim refused: {id} changed while claiming"),
+                "re-read it and pick another task from ready",
+            ));
+        }
+        let note = insert_note(cx, &task.board, id, agent, NoteKind::Decision, verdict_note)?;
+        if let Some(prev) = previous.as_ref().filter(|o| *o != agent) {
+            crate::ops::leases::release_for_task_owner(cx, id, &task.board, prev, agent.as_str())?;
+        }
+        join_board(cx, &task.board, agent)?;
+        let mut fields = vec!["auto"];
+        if task.cooled_at.is_some() {
+            fields.push("cooled_at");
+        }
+        cx.emit(
+            Some(&task.board),
+            agent.as_str(),
+            EventType::TaskUpdated,
+            Some(id),
+            serde_json::json!({
+                "fields": fields,
+                "auto": true,
+                "claimed": true,
+                "verdict_note": note.id,
+            }),
+        )?;
+        cx.emit(
+            Some(&task.board),
+            agent.as_str(),
+            EventType::TaskClaimed,
+            Some(id),
+            serde_json::json!({
+                "previous_owner": previous,
+                "accepted": true,
+                "verdict_note": note.id,
+            }),
+        )?;
+        crate::ops::runs::sync_agent_doing_task(cx, agent)?;
+        if let Some(prev) = previous.as_ref().filter(|o| *o != agent) {
+            crate::ops::runs::sync_agent_doing_task(cx, prev)?;
+        }
+        return get_task(cx, id);
+    }
     let owned_by_me = task.owner.as_ref() == Some(agent);
     if owned_by_me && task.status == TaskStatus::Doing {
         return Ok(task);
@@ -1880,15 +2116,15 @@ fn withdraw_hint(ask: i64) -> String {
 /// `claim`: a claim's checks, then `update` with `status: doing`, so the change and its
 /// event are the same as `task_update status=doing` and stats do not count it as a claim
 /// from ready. An open ask on the task refuses it: it waits on the user. So does a
-/// `blocked_reason` that someone else set, which may name such a wait. The reason the
-/// caller set on its own task is its own to judge, so its claim clears it, as
-/// `status: doing` does.
+/// `blocked_reason` that someone else set, which may name such a wait. A `blocked_reason`
+/// the caller itself set (on its own task or on nobody's task) is its own to judge, so
+/// its claim clears it, as `status: doing` does.
 fn resume(cx: &mut Ctx<'_>, task: &Task, agent: &AgentId) -> Result<Task> {
     let id = &task.id;
     let owned = task.owner.as_ref() == Some(agent);
     // Stored only on blocked tasks and only when not blank.
     if let Some(reason) = &task.blocked_reason
-        && !(owned && reason_set_by(cx, id)?.as_deref() == Some(agent.as_str()))
+        && reason_set_by(cx, id)?.as_deref() != Some(agent.as_str())
     {
         return Err(bad_transition(
             format!("{id} is blocked for \"{reason}\", so claiming does not resume it"),
@@ -1980,7 +2216,7 @@ pub(crate) fn take(cx: &mut Ctx<'_>, id: &TaskId, agent: &AgentId) -> Result<Tas
     touch_agent(cx, agent)?;
     let task = get_task(cx, id)?;
     let Some(owner) = task.owner.clone() else {
-        return claim(cx, id, agent);
+        return claim(cx, id, agent, false, None);
     };
     if owner == *agent {
         return Ok(task);
@@ -2228,6 +2464,210 @@ pub(crate) fn approved_take(
             agent.as_str(),
             &format!("task {id} was taken into doing"),
         )?;
+    }
+    get_task(cx, id)
+}
+
+/// Checks the user's quoted words on an approved proposal accept.
+pub(crate) fn validate_approved_accept(req: &ApprovedProposalAccept) -> Result<()> {
+    if req.said.trim().is_empty() {
+        return Err(invalid(
+            "said is empty",
+            "quote the user's words that approve accepting this proposal",
+        ));
+    }
+    check_text("said", &req.said, board_proto::APPROVAL_SAID_CHARS_MAX)
+}
+
+/// Accepts/promotes a pending proposal for `agent` when the user explicitly approved it in
+/// their own words (`POST /v1/tasks/{id}/approved-accept`). Refuses tasks that are not pending
+/// proposals (already accepted, non-proposal, or closed). When `req.claim` is set, enforces
+/// all standard claim checks (live owner, open ask, blockers, `not_before`, doing limit)
+/// atomically in the same transaction before writing any state so a refused claim leaves
+/// `auto`, `priority`, and `rank` unchanged. Records an immutable `task_updated` event (and
+/// `task_claimed` when claimed) carrying `approved: "said"`, `said`, `actor = agent`, and
+/// `device`.
+pub(crate) fn approved_accept(
+    cx: &mut Ctx<'_>,
+    id: &TaskId,
+    agent: &AgentId,
+    req: &ApprovedProposalAccept,
+    device: Option<&DeviceName>,
+) -> Result<Task> {
+    touch_agent(cx, agent)?;
+    let task = get_task(cx, id)?;
+    if !task.proposal {
+        if task.status.is_closed() {
+            return Err(bad_transition(
+                format!(
+                    "{id} is {}, not a pending proposal",
+                    status_str(task.status)
+                ),
+                format!("reopen it first (task_update {id} status=open) if it needs more work"),
+            ));
+        }
+        if board_proto::is_proposal_body(&task.body) && task.feedback.is_none() && task.auto {
+            return Err(bad_transition(
+                format!("{id} is already accepted (auto=true), not a pending proposal"),
+                format!("use task_claim {id} or task_update {id} directly instead"),
+            ));
+        }
+        if task.status != TaskStatus::Open {
+            return Err(bad_transition(
+                format!(
+                    "{id} is {}, not an open pending proposal",
+                    status_str(task.status)
+                ),
+                format!(
+                    "move it to open first (task_update {id} status=open) if it is an unaccepted \
+                     proposal, or use `board approved take {id}` to take over a parked task"
+                ),
+            ));
+        }
+        return Err(bad_transition(
+            format!("{id} is not a pending proposal"),
+            format!("use task_update {id} or task_claim {id} directly for ordinary tasks"),
+        ));
+    }
+
+    if req.claim {
+        if let Some(owner) = task.owner.as_ref().filter(|o| *o != agent)
+            && !task.owner_stale
+        {
+            return Err(refused(
+                format!("claim refused: {} owns {id}", owner_desc(cx, owner)?),
+                "pick another task from ready (task_list ready=true)".to_owned(),
+            ));
+        }
+        if let Some(ask) = open_ask(cx, id)? {
+            return Err(bad_transition(
+                format!("{id} still waits on open ask #{ask}"),
+                format!(
+                    "answer ask #{ask} first with `board approved answer {ask} \"<answer>\" \
+                     --said \"<their words>\"`, then accept and claim {id}"
+                ),
+            ));
+        }
+        check_blockers_done(cx, &task, agent)?;
+        check_not_before(cx, &task)?;
+        check_doing_limit(cx, agent, id)?;
+    }
+
+    let priority = req.priority.unwrap_or(task.priority);
+    let rank = if req.rank_top {
+        let occupied_by_other: bool = cx.db.query_row(
+            "SELECT EXISTS ( \
+                 SELECT 1 FROM tasks \
+                 WHERE board = ?1 AND priority = ?2 AND status NOT IN ('done', 'dropped') \
+                   AND rank = 1 AND id IS NOT ?3 \
+             )",
+            params![task.board.as_str(), priority_str(priority), id.as_str()],
+            |r| r.get(0),
+        )?;
+        if occupied_by_other {
+            shift_ranks_from(cx, &task.board, priority, 1, Some(id), agent.as_str())?;
+        }
+        Some(1)
+    } else if priority != task.priority {
+        None
+    } else {
+        task.rank
+    };
+
+    let now = cx.now_ms();
+    let previous_owner = task.owner.clone();
+    let mut fields = vec!["auto"];
+    if priority != task.priority {
+        fields.push("priority");
+    }
+    if rank != task.rank {
+        fields.push("rank");
+    }
+    if task.cooled_at.is_some() {
+        fields.push("cooled_at");
+    }
+
+    if req.claim {
+        cx.db.execute(
+            "UPDATE tasks SET auto = 1, priority = ?2, rank = ?3, status = 'doing', \
+             owner = ?4, blocked_reason = NULL, cooled_at = NULL, ready_at = NULL, \
+             doing_since = ?5, version = version + 1, updated_at = ?5 WHERE id = ?1",
+            params![
+                id.as_str(),
+                priority_str(priority),
+                rank,
+                agent.as_str(),
+                now
+            ],
+        )?;
+        if let Some(prev) = previous_owner.as_ref().filter(|o| *o != agent) {
+            crate::ops::leases::release_for_task_owner(cx, id, &task.board, prev, agent.as_str())?;
+        }
+        join_board(cx, &task.board, agent)?;
+    } else {
+        let unblocked_open = undone_blockers(cx, &task.blockers)?.is_empty();
+        let ready_at_ms: Option<i64> = if unblocked_open {
+            if let Some(nb) = task.not_before.filter(|&nb| nb.timestamp_millis() > now) {
+                Some(nb.timestamp_millis())
+            } else {
+                Some(now)
+            }
+        } else {
+            None
+        };
+        cx.db.execute(
+            "UPDATE tasks SET auto = 1, priority = ?2, rank = ?3, cooled_at = NULL, \
+             ready_at = ?4, version = version + 1, updated_at = ?5 WHERE id = ?1",
+            params![id.as_str(), priority_str(priority), rank, ready_at_ms, now],
+        )?;
+    }
+
+    let mut payload = serde_json::json!({
+        "fields": fields,
+        "auto": true,
+        "approved": "said",
+        "said": req.said,
+    });
+    if priority != task.priority {
+        payload["priority"] = serde_json::json!(priority);
+    }
+    if rank != task.rank {
+        payload["rank"] = serde_json::json!(rank);
+    }
+    if req.claim {
+        payload["claimed"] = serde_json::json!(true);
+    }
+    if let Some(device) = device {
+        payload["device"] = device.as_str().into();
+    }
+    cx.emit(
+        Some(&task.board),
+        agent.as_str(),
+        EventType::TaskUpdated,
+        Some(id),
+        payload,
+    )?;
+
+    if req.claim {
+        let mut claim_payload = serde_json::json!({
+            "previous_owner": previous_owner,
+            "approved": "said",
+            "said": req.said,
+        });
+        if let Some(device) = device {
+            claim_payload["device"] = device.as_str().into();
+        }
+        cx.emit(
+            Some(&task.board),
+            agent.as_str(),
+            EventType::TaskClaimed,
+            Some(id),
+            claim_payload,
+        )?;
+        crate::ops::runs::sync_agent_doing_task(cx, agent)?;
+        if let Some(prev) = previous_owner.as_ref().filter(|o| *o != agent) {
+            crate::ops::runs::sync_agent_doing_task(cx, prev)?;
+        }
     }
     get_task(cx, id)
 }
@@ -2693,18 +3133,120 @@ fn check_handover(
 }
 
 /// The refusal of an unaccepted proposal moving to doing. The hint keeps the proposer
-/// from accepting it itself while naming the exact accept call for a reviewer.
+/// from accepting it itself while naming the exact accept calls for a reviewer or user.
 pub(crate) fn unaccepted_proposal(id: &TaskId) -> Error {
     bad_transition(
         format!(
             "{id} is a proposal not yet accepted: it becomes work only once another agent accepts it"
         ),
         format!(
-            "pick other ready work (task_list ready=true); an agent that did not file it \
-             reviews it with a `verdict:` decision note, then accepts with \
-             task_update {id} auto=true (or board update {id} --auto true) before claiming"
+            "pick other ready work (task_list ready=true); an agent that did not file it may \
+             accept and claim a single-judge proposal in one call with `board claim {id} \
+             --accept --verdict \"<reason>\"` (MCP: task_claim {id} accept=true \
+             verdict=\"<reason>\"), or review it with a `verdict:` decision note and accept with \
+             task_update {id} auto=true (or board update {id} --auto true) before claiming; \
+             if the user explicitly approved it in chat, run \
+             `board approved accept {id} --said \"<their words>\" --claim`"
         ),
     )
+}
+
+/// Whether `text` is a `verdict:` accept decision note (leading whitespace ignored,
+/// `"verdict:"` followed by optional whitespace and `"accept"` or `"accepted"` at a word
+/// boundary, case-insensitive).
+pub(crate) fn is_verdict_accept_note(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    let Some(prefix) = trimmed.get(..8) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case("verdict:") {
+        return false;
+    }
+    let after = trimmed[8..].trim_start();
+    let Some(word) = after.get(..6) else {
+        return false;
+    };
+    if !word.eq_ignore_ascii_case("accept") {
+        return false;
+    }
+    match after.as_bytes().get(6) {
+        None => true,
+        Some(&b) if !b.is_ascii_alphanumeric() => true,
+        Some(_) => {
+            after[6..]
+                .get(..2)
+                .is_some_and(|s| s.eq_ignore_ascii_case("ed"))
+                && after
+                    .as_bytes()
+                    .get(8)
+                    .is_none_or(|b| !b.is_ascii_alphanumeric())
+        }
+    }
+}
+
+/// Whether a `decision` note starting `"verdict:"` with `"accept"` (case-insensitive)
+/// written by a non-proposer (`agent != task.created_by`) exists on `task`.
+fn has_non_proposer_verdict_accept(cx: &Ctx<'_>, task: &Task) -> Result<bool> {
+    let mut stmt = cx.db.prepare_cached(
+        "SELECT text FROM notes \
+         WHERE task = ?1 AND kind = 'decision' AND agent != ?2",
+    )?;
+    let mut rows = stmt.query(params![task.id.as_str(), task.created_by.as_str()])?;
+    while let Some(row) = rows.next()? {
+        let text: String = row.get(0)?;
+        if is_verdict_accept_note(&text) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Guards non-user `task_update` flipping an unaccepted proposal (`is_unaccepted_proposal`)
+/// from `auto=false` to `auto=true`: refuses when the caller is the proposer (`created_by`)
+/// or when no `verdict:` accept decision note by a non-proposer exists.
+fn check_proposal_auto_accept(
+    cx: &Ctx<'_>,
+    task: &Task,
+    actor_agent: Option<&AgentId>,
+    by_user: bool,
+) -> Result<()> {
+    if by_user
+        || !board_proto::is_unaccepted_proposal(task.auto, &task.body, task.feedback.is_some())
+    {
+        return Ok(());
+    }
+    let id = &task.id;
+    let Some(agent) = actor_agent else {
+        return Err(forbidden(
+            format!("accepting proposal {id} requires a non-proposer agent or user session"),
+            "send your agent id in X-Board-Agent and in the body, or use a user session",
+        ));
+    };
+    if agent == &task.created_by {
+        return Err(forbidden(
+            format!("the proposer ({agent}) cannot accept their own proposal {id}"),
+            format!(
+                "wait for a verdict judge or another agent to record a `verdict:` accept \
+                 decision note and accept {id}; if the user explicitly approved it in chat, \
+                 run `board approved accept {id} --said \"<their words>\"`"
+            ),
+        ));
+    }
+    if !has_non_proposer_verdict_accept(cx, task)? {
+        return Err(bad_transition(
+            format!(
+                "{id} is an unaccepted proposal without a `verdict:` accept decision note by \
+                 a non-proposer"
+            ),
+            format!(
+                "wait for a verdict judge, or if you are reviewing {id}, record a decision \
+                 note starting `verdict: accept` (task_note {id} kind=decision) before \
+                 setting auto=true; if the user explicitly approved it in chat, run \
+                 `board approved accept {id} --said \"<their words>\"`"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// How to take a stale owner's task, through MCP or the CLI.
@@ -2876,6 +3418,9 @@ pub(crate) fn update(
                  in the web view)"
             ),
         ));
+    }
+    if req.auto == Some(true) {
+        check_proposal_auto_accept(cx, &task, actor_agent, by_user)?;
     }
     let actor = actor_agent.map_or("user", AgentId::as_str);
     let from = task.status;
@@ -3752,6 +4297,65 @@ fn done_take(
     Ok(Some((owner.clone(), None)))
 }
 
+/// Checks that an unowned `task` can be claimed by `agent` as part of `done`: the same
+/// guards as [`claim`] / [`resume`], minus the `doing` limit since `done` leaves `doing`
+/// at once. Closed tasks and unclaimable states are refused with `400 invalid_transition`.
+fn check_claimable_for_done(cx: &Ctx<'_>, task: &Task, agent: &AgentId) -> Result<()> {
+    let id = &task.id;
+    if task.status.is_closed() {
+        return Err(bad_transition(
+            format!(
+                "{id} is {}; only doing, review or blocked tasks can be done",
+                status_str(task.status)
+            ),
+            format!(
+                "it is closed already; reopen it (task_update {id} status=open) if it needs more \
+                 work"
+            ),
+        ));
+    }
+    if !matches!(
+        task.status,
+        TaskStatus::Open | TaskStatus::Review | TaskStatus::Blocked
+    ) {
+        return Err(bad_transition(
+            format!(
+                "{id} is {}; only open, review or blocked unowned tasks can be claimed and done",
+                status_str(task.status)
+            ),
+            format!("re-read {id} (task_show {id})"),
+        ));
+    }
+    if matches!(task.status, TaskStatus::Review | TaskStatus::Blocked) {
+        if let Some(reason) = &task.blocked_reason {
+            return Err(bad_transition(
+                format!("{id} is blocked for \"{reason}\", so claiming does not resume it"),
+                format!(
+                    "once \"{reason}\" no longer holds, clear the reason with task_update {id} \
+                     status=open, then mark it done (task_done {id})"
+                ),
+            ));
+        }
+        if let Some(ask) = open_ask(cx, id)? {
+            return Err(bad_transition(
+                format!("{id} waits on ask #{ask}, so it cannot be done yet"),
+                format!(
+                    "wait for the user's answer to ask #{ask}, or {}; then mark it done",
+                    withdraw_hint(ask)
+                ),
+            ));
+        }
+    }
+    if board_proto::is_unaccepted_proposal(task.auto, &task.body, task.feedback.is_some()) {
+        return Err(unaccepted_proposal(id));
+    }
+    if task.status != TaskStatus::Blocked {
+        check_blockers_done(cx, task, agent)?;
+    }
+    check_not_before(cx, task)?;
+    Ok(())
+}
+
 pub(crate) fn done(cx: &mut Ctx<'_>, id: &TaskId, req: DoneTask) -> Result<Task> {
     touch_agent(cx, &req.agent)?;
     let task = get_task(cx, id)?;
@@ -3763,13 +4367,21 @@ pub(crate) fn done(cx: &mut Ctx<'_>, id: &TaskId, req: DoneTask) -> Result<Task>
     } else {
         None
     };
-    if taken_from.is_none() {
+    let claimed = if taken_from.is_none() && task.owner.is_none() {
+        check_claimable_for_done(cx, &task, &req.agent)?;
+        true
+    } else {
+        false
+    };
+    if taken_from.is_none() && !claimed {
         require_owner(cx, &task, &req.agent, "complete")?;
-    } else if !req.evidence.iter().any(|e| match e.kind {
-        EvidenceKind::Pr => true,
-        EvidenceKind::Check => e.exit_code == Some(0),
-        _ => false,
-    }) {
+    } else if taken_from.is_some()
+        && !req.evidence.iter().any(|e| match e.kind {
+            EvidenceKind::Pr => true,
+            EvidenceKind::Check => e.exit_code == Some(0),
+            _ => false,
+        })
+    {
         // The closer did not do the work, so it shows that the work landed.
         return Err(Error::api(
             ErrorCode::EvidenceRequired,
@@ -3779,10 +4391,12 @@ pub(crate) fn done(cx: &mut Ctx<'_>, id: &TaskId, req: DoneTask) -> Result<Task>
     }
     // The owner closes its blocked task directly: the wait often ends off the board, and
     // resuming it first would hit the doing limit. Done clears `blocked_reason`.
-    if !matches!(
-        task.status,
-        TaskStatus::Doing | TaskStatus::Review | TaskStatus::Blocked
-    ) {
+    if !claimed
+        && !matches!(
+            task.status,
+            TaskStatus::Doing | TaskStatus::Review | TaskStatus::Blocked
+        )
+    {
         return Err(bad_transition(
             format!(
                 "{id} is {}; only doing, review or blocked tasks can be done",
@@ -3862,21 +4476,33 @@ pub(crate) fn done(cx: &mut Ctx<'_>, id: &TaskId, req: DoneTask) -> Result<Task>
             Some(id),
             payload,
         )?;
+    } else if claimed {
+        join_board(cx, &task.board, &req.agent)?;
+        cx.emit(
+            Some(&task.board),
+            req.agent.as_str(),
+            EventType::TaskClaimed,
+            Some(id),
+            serde_json::json!({ "previous_owner": null }),
+        )?;
     }
-    let new_owner = if taken_from.is_some() {
+    let new_owner = if taken_from.is_some() || claimed {
         Some(&req.agent)
     } else {
         task.owner.as_ref()
     };
+    let claim_doing_since = claimed.then_some(now);
     cx.db.execute(
         "UPDATE tasks SET status = 'done', done_at = ?2, blocked_reason = NULL, summary = ?3, \
          rank = NULL, cooled_at = NULL, ready_at = NULL, expedited = 0, owner = ?4, \
+         doing_since = COALESCE(doing_since, ?5), \
          version = version + 1, updated_at = ?2 WHERE id = ?1",
         params![
             id.as_str(),
             now,
             req.summary,
-            new_owner.map(AgentId::as_str)
+            new_owner.map(AgentId::as_str),
+            claim_doing_since,
         ],
     )?;
     // Refresh `ready_at` on open non-cooled dependents whose last blocker just completed.

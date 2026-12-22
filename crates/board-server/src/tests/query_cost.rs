@@ -676,3 +676,409 @@ async fn stats_scan_lease_events_once_for_every_board() {
     );
     assert!(!p.contains("SCAN events"), "{p}");
 }
+
+/// `latest_board_goal_review_times`, `task_has_goal_review_note_since`, and
+/// `prune_run_events` use targeted partial/composite/PK indexes instead of scanning
+/// `events_type`, `notes_kind_at`, or the full `runs` table.
+#[tokio::test]
+async fn goal_review_times_and_prune_run_events_use_targeted_indexes() {
+    use crate::ops::dispatch::{
+        GOAL_REVIEW_EVENT_TIME_SQL, GOAL_REVIEW_NOTE_TIME_SQL, LATEST_BOARD_GOAL_REVIEW_TIMES_SQL,
+        TASK_HAS_GOAL_REVIEW_NOTE_SINCE_SQL,
+    };
+    use crate::ops::runs::PRUNE_RUN_EVENTS_SQL;
+
+    let t = T::new();
+    big_board(&t, 60, 200).await;
+    let now = t.state.now().timestamp_millis();
+
+    // Populate non-goal and goal `board_updated` events, decision notes, and runs so the
+    // query planner sees realistic table statistics and we can also verify exact results.
+    t.exec(&format!(
+        "INSERT INTO events (at, board, actor, type, payload) VALUES \
+         ({now} - 5000, 'app', '{ME}', 'board_updated', '{{\"fields\":[\"goal\"]}}'), \
+         ({now} - 4000, 'app', '{ME}', 'board_updated', '{{\"kind\":\"goal\"}}'), \
+         ({now} - 2000, 'app', '{ME}', 'board_updated', '{{\"kind\":\"goal\"}}'), \
+         ({now} - 1000, 'other', '{ME}', 'board_updated', '{{\"kind\":\"goal\"}}'); \
+         INSERT INTO notes (task, agent, kind, text, at) VALUES \
+         ('app-1', '{ME}', 'decision', 'review: pass', {now} - 100), \
+         ('app-2', '{ME}', 'decision', '  Goal Review: all done', {now} - 3000), \
+         ('app-3', '{ME}', 'decision', 'goal review: newer', {now} - 1500), \
+         ('other-1', '{ME}', 'decision', 'goal review: other board', {now} - 500);"
+    ));
+
+    let p = plan(&t, GOAL_REVIEW_EVENT_TIME_SQL);
+    assert!(
+        p.contains("USING COVERING INDEX events_board_goal_updated"),
+        "expected covering partial index for goal board_updated events:\n{p}"
+    );
+    assert!(!p.contains("events_type"), "{p}");
+    assert!(!p.contains("SCAN events"), "{p}");
+
+    let p = plan(&t, GOAL_REVIEW_NOTE_TIME_SQL);
+    assert!(
+        p.contains("USING COVERING INDEX notes_goal_review_kind_at"),
+        "expected covering partial index for goal review decision notes:\n{p}"
+    );
+    assert!(!p.contains("notes_kind_at"), "{p}");
+
+    let p = plan(&t, TASK_HAS_GOAL_REVIEW_NOTE_SINCE_SQL);
+    assert!(
+        p.contains("USING COVERING INDEX notes_goal_review_kind_at"),
+        "expected covering partial index for task_has_goal_review_note_since:\n{p}"
+    );
+
+    let p = plan(&t, LATEST_BOARD_GOAL_REVIEW_TIMES_SQL);
+    assert!(
+        p.contains("USING INDEX runs_board_kind_state_ended"),
+        "expected composite index for goal runs:\n{p}"
+    );
+    assert!(!p.contains("SCAN runs"), "{p}");
+
+    let p = plan(&t, PRUNE_RUN_EVENTS_SQL);
+    assert!(
+        p.contains("SEARCH r USING INDEX sqlite_autoindex_runs_1 (id=?)"),
+        "expected prune_run_events to probe runs by PK instead of scanning runs:\n{p}"
+    );
+    assert!(!p.contains("SCAN runs"), "{p}");
+    assert!(!p.contains("SCAN r "), "{p}");
+
+    // Verify the indexed queries return the exact expected timestamps.
+    let (event_at, note_at, has_note): (Option<i64>, Option<i64>, bool) = t
+        .state
+        .read(move |cx| {
+            let ev = cx
+                .db
+                .query_row(GOAL_REVIEW_EVENT_TIME_SQL, ["app"], |r| r.get(0))?;
+            let note = cx
+                .db
+                .query_row(GOAL_REVIEW_NOTE_TIME_SQL, ["app"], |r| r.get(0))?;
+            let has = cx.db.query_row(
+                TASK_HAS_GOAL_REVIEW_NOTE_SINCE_SQL,
+                rusqlite::params!["app-2", now - 3500],
+                |r| r.get(0),
+            )?;
+            Ok((ev, note, has))
+        })
+        .await
+        .unwrap();
+    assert_eq!(event_at, Some(now - 2000));
+    assert_eq!(note_at, Some(now - 1500));
+    assert!(has_note);
+}
+
+/// Migration 0045 indexes: `events_run_id` covers `resumed_after_terminal_run` without scanning
+/// `events`, and `runs_board_kind_state_ended` covers board-scoped run history queries in
+/// `ops/dispatch.rs` without scanning `runs`.
+#[tokio::test]
+async fn dispatch_and_terminal_run_queries_use_migration_0045_indexes() {
+    use crate::ops::dispatch::{
+        LATEST_BOARD_CURATE_TIMES_SQL, LATEST_BOARD_GOAL_REVIEW_TIMES_SQL,
+        LATEST_BOARD_SUCCEEDED_RUN_SQL,
+    };
+    use crate::ops::runs::TERMINAL_RUN_EVENT_SEQ_SQL;
+
+    let t = T::new();
+    big_board(&t, 100, 1_000).await;
+    let now = t.state.now().timestamp_millis();
+    t.exec(&format!(
+        "INSERT INTO events (at, board, actor, type, task, payload) \
+         VALUES ({now}, 'app', '{ME}', 'run_updated', 'app-1', \
+                 json_object('run_id', 'run-001', 'to', 'succeeded')); \
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200) \
+         INSERT INTO runs (id, board, kind, origin, device, runner, state, cost_units, \
+                           created_at, started_at, ended_at, updated_at) \
+         SELECT 'run-' || i, \
+                CASE i % 2 WHEN 0 THEN 'app' ELSE 'other' END, \
+                CASE i % 4 WHEN 0 THEN 'worker' WHEN 1 THEN 'goal' \
+                           WHEN 2 THEN 'curate' ELSE 'review' END, \
+                'managed', 'mac', 'acp', \
+                CASE i % 3 WHEN 0 THEN 'succeeded' WHEN 1 THEN 'failed' ELSE 'cancelled' END, \
+                1, {now} - i * 1000, {now} - i * 1000, {now} - i * 500, {now} - i * 500 \
+         FROM n;"
+    ));
+
+    let p = plan(&t, TERMINAL_RUN_EVENT_SEQ_SQL);
+    assert!(p.contains("USING INDEX events_run_id"), "{p}");
+    assert!(!p.contains("SCAN events"), "{p}");
+
+    for sql in [
+        LATEST_BOARD_CURATE_TIMES_SQL,
+        LATEST_BOARD_GOAL_REVIEW_TIMES_SQL,
+        LATEST_BOARD_SUCCEEDED_RUN_SQL,
+    ] {
+        let p = plan(&t, sql);
+        assert!(
+            p.contains("USING INDEX runs_board_kind_state_ended"),
+            "{sql}:\n{p}"
+        );
+        assert!(!p.contains("SCAN runs"), "{sql}:\n{p}");
+    }
+
+    let ordered = plan(
+        &t,
+        "SELECT id FROM runs \
+         WHERE board = ?1 AND kind = ?2 AND state = ?3 \
+         ORDER BY ended_at DESC LIMIT 1",
+    );
+    assert!(ordered.contains("runs_board_kind_state_ended"), "{ordered}");
+    assert!(!ordered.contains("SCAN runs"), "{ordered}");
+    assert!(!ordered.contains("TEMP B-TREE"), "{ordered}");
+}
+
+/// `standing_review_pass_for_task` reuses an already-loaded `Task` without issuing a redundant
+/// `get_task` query, while matching `standing_review_pass` exactly.
+#[tokio::test]
+async fn standing_review_pass_for_task_avoids_redundant_get_task() {
+    use crate::ops::runs::{standing_review_pass, standing_review_pass_for_task};
+    use crate::store::get_task;
+    use board_proto::TaskId;
+
+    let t = T::new();
+    t.board("app", &[REPO]).await;
+    let worker = "t3:worker";
+    let reviewer = "t3:reviewer";
+    t.register(worker, Some(REPO), Some("task/app-1")).await;
+    t.register(reviewer, Some(REPO), Some("main")).await;
+
+    let pass_task = t.task(worker, "app", "Task with standing pass").await;
+    assert_eq!(t.claim(worker, &pass_task).await.0, 200);
+    assert_eq!(
+        t.patch(worker, &pass_task, json!({ "status": "review" }))
+            .await
+            .0,
+        200
+    );
+    t.ok(
+        "POST",
+        "/v1/runs",
+        Some("dispatch:mac"),
+        Some(json!({
+            "task_id": pass_task,
+            "kind": "review",
+            "origin": "managed",
+            "device": "mac",
+            "runner": "acp",
+            "agent_id": reviewer,
+            "state": "running"
+        })),
+    )
+    .await;
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{pass_task}/notes"),
+        Some(reviewer),
+        Some(json!({ "agent": reviewer, "kind": "decision", "text": "review: pass" })),
+    )
+    .await;
+
+    let task_id: TaskId = pass_task.parse().unwrap();
+    let loaded = t
+        .state
+        .db()
+        .read(t.state.now(), t.state.settings(), |cx| {
+            get_task(cx, &task_id)
+        })
+        .unwrap();
+
+    t.state.db().record_statements();
+    let via_id = t
+        .state
+        .db()
+        .read(t.state.now(), t.state.settings(), |cx| {
+            standing_review_pass(cx, &task_id)
+        })
+        .unwrap();
+    let via_id_stmts = t.state.db().recorded_statements();
+
+    t.state.db().record_statements();
+    let via_task = t
+        .state
+        .db()
+        .read(t.state.now(), t.state.settings(), |cx| {
+            standing_review_pass_for_task(cx, &loaded)
+        })
+        .unwrap();
+    let via_task_stmts = t.state.db().recorded_statements();
+
+    assert!(via_id.is_some());
+    assert_eq!(via_task, via_id);
+    assert_eq!(
+        running(&via_id_stmts, "FROM tasks t WHERE t.id = :id"),
+        1,
+        "{via_id_stmts:#?}"
+    );
+    assert_eq!(
+        running(&via_task_stmts, "FROM tasks t WHERE t.id = :id"),
+        0,
+        "{via_task_stmts:#?}"
+    );
+    assert_eq!(
+        running(&via_task_stmts, "WITH RECURSIVE"),
+        0,
+        "{via_task_stmts:#?}"
+    );
+
+    // Calling `count_review_and_deploy_backlogs` in `ops/dispatch.rs` with already-loaded
+    // review tasks also issues zero `get_task` queries.
+    t.state.db().record_statements();
+    let (pre_merge, post_merge) = t
+        .state
+        .db()
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::count_review_and_deploy_backlogs(
+                cx,
+                std::slice::from_ref(&loaded),
+            )
+        })
+        .unwrap();
+    let backlog_stmts = t.state.db().recorded_statements();
+    assert_eq!(pre_merge.get(&loaded.board).copied().unwrap_or(0), 1);
+    assert_eq!(post_merge.get(&loaded.board).copied().unwrap_or(0), 0);
+    assert_eq!(
+        running(&backlog_stmts, "FROM tasks t WHERE t.id = :id"),
+        0,
+        "{backlog_stmts:#?}"
+    );
+}
+
+/// `load_tasks` batches feedback cluster loading via `BATCH_CLUSTER` +
+/// `BATCH_FEEDBACK_REPORT_AGENTS` instead of calling `ops::feedback::load` per row, matching
+/// single-item `load` identically across standalone items and multi-level duplicate chains.
+#[tokio::test]
+async fn load_tasks_batches_feedback_clusters_and_matches_single_load() {
+    use crate::ops::feedback::{BATCH_CLUSTER, BATCH_FEEDBACK_REPORT_AGENTS, load};
+    use crate::store::load_tasks;
+
+    let t = T::new();
+    t.board("app", &[REPO]).await;
+    let agents = ["t3:fb1", "t3:fb2", "t3:fb3", "t3:fb4"];
+    for a in agents {
+        t.register(a, Some(REPO), Some("main")).await;
+    }
+    t.task("t3:fb1", "app", "Plain task without feedback").await;
+
+    // Verify query plans use the existing partial/task indexes without full table scans.
+    let p_cluster = plan(&t, BATCH_CLUSTER);
+    assert!(
+        p_cluster.contains("USING INDEX feedback_duplicates"),
+        "{p_cluster}"
+    );
+    assert!(
+        !p_cluster.contains("SCAN f\n") && !p_cluster.ends_with("SCAN f"),
+        "{p_cluster}"
+    );
+    let p_reports = plan(&t, BATCH_FEEDBACK_REPORT_AGENTS);
+    assert!(
+        p_reports.contains("USING INDEX feedback_reports_task"),
+        "{p_reports}"
+    );
+    assert!(!p_reports.contains("SCAN feedback_reports"), "{p_reports}");
+
+    // File 8 distinct feedback items across 4 reporters, then link two duplicate clusters
+    // (a 2-level chain fb3 -> fb2 -> fb1 and a 1-level cluster fb5 -> fb4) alongside
+    // 3 standalone items.
+    let mut ids = Vec::new();
+    for i in 0..8 {
+        let reporter = agents[i % agents.len()];
+        let resp = t
+            .ok(
+                "POST",
+                "/v1/feedback",
+                Some(reporter),
+                Some(json!({
+                    "about": format!("setup-{i}"),
+                    "text": format!("Distinct feedback issue number {i} with unique symptom {i}"),
+                    "signature": format!("sig:batch:{i}"),
+                })),
+            )
+            .await;
+        ids.push(resp["task"]["id"].as_str().unwrap().to_owned());
+        t.advance(chrono::TimeDelta::seconds(5));
+    }
+    // Add a repeat report on fb3 so report ordering spans multiple timestamps.
+    t.ok(
+        "POST",
+        "/v1/feedback",
+        Some("t3:fb4"),
+        Some(json!({
+            "about": "setup-2",
+            "text": "Repeat on issue 2",
+            "signature": "sig:batch:2",
+        })),
+    )
+    .await;
+
+    // Link fb2 -> duplicate of fb1, fb3 -> duplicate of fb2, and fb5 -> duplicate of fb4.
+    for (dup, target) in [(&ids[1], &ids[0]), (&ids[2], &ids[1]), (&ids[4], &ids[3])] {
+        let (status, body) = t
+            .as_user(
+                "POST",
+                &format!("/v1/feedback/{dup}/resolve"),
+                Some(json!({ "kind": "duplicate", "task": target })),
+            )
+            .await;
+        assert!(status.is_success(), "{status} {body}");
+    }
+
+    // Loading all 8 feedback items executes `WITH RECURSIVE cluster` ONCE (not 8 times) and
+    // `feedback_reports` ONCE (not once per merged root).
+    let (loaded, stmts) = statements(
+        &t,
+        t.state
+            .read(|cx| load_tasks(cx, "t.board = 'board-feedback'", &Vec::new())),
+    )
+    .await;
+    let loaded = loaded.unwrap();
+    assert_eq!(loaded.len(), 8);
+    assert_eq!(
+        running(&stmts, "WITH RECURSIVE cluster"),
+        1,
+        "expected exactly 1 batched cluster CTE across 8 feedback rows:\n{stmts:#?}"
+    );
+    assert_eq!(
+        running(&stmts, "FROM feedback_reports"),
+        1,
+        "expected exactly 1 batched feedback_reports query across merged clusters:\n{stmts:#?}"
+    );
+
+    // Every batched `task.feedback` matches single-item `ops::feedback::load` identically.
+    let single_by_id: std::collections::HashMap<
+        board_proto::TaskId,
+        Option<board_proto::Feedback>,
+    > = t
+        .state
+        .read({
+            let task_ids: Vec<board_proto::TaskId> =
+                loaded.iter().map(|task| task.id.clone()).collect();
+            move |cx| {
+                let mut map = std::collections::HashMap::new();
+                for tid in task_ids {
+                    map.insert(tid.clone(), load(cx, &tid)?);
+                }
+                Ok(map)
+            }
+        })
+        .await
+        .unwrap();
+    for task in &loaded {
+        assert_eq!(
+            task.feedback, single_by_id[&task.id],
+            "batched feedback mismatch for {}",
+            task.id
+        );
+    }
+    let root1 = loaded.iter().find(|t| t.id.as_str() == ids[0]).unwrap();
+    let fb1 = root1.feedback.as_ref().unwrap();
+    assert_eq!(fb1.reports, 4, "fb1 + fb2 + fb3 (2 reports) = 4: {fb1:?}");
+
+    // Loading non-feedback tasks runs zero feedback cluster CTEs.
+    let (plain, plain_stmts) = statements(
+        &t,
+        t.state
+            .read(|cx| load_tasks(cx, "t.board = 'app'", &Vec::new())),
+    )
+    .await;
+    assert_eq!(plain.unwrap().len(), 1);
+    assert_eq!(running(&plain_stmts, "WITH RECURSIVE cluster"), 0);
+}

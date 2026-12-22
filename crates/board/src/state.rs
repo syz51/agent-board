@@ -1,9 +1,10 @@
 //! Small JSON files in `$BOARD_HOME/state` and `$BOARD_HOME/cache`.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use board_proto::{AgentId, Overlap, Runtime, Snapshot, Timestamp};
+use board_proto::{AgentId, BoardSlug, DeviceName, Overlap, Runtime, Snapshot, Timestamp};
 use chrono::TimeDelta;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -520,6 +521,13 @@ pub fn append_acp_drop<T: Serialize>(home: &Home, record: &T) -> Result<PathBuf>
     append_line(home, "acp-dropped-prompts.jsonl", record)
 }
 
+/// Adds `record` as one line to `acp-process-mismatches.jsonl` in the state directory, and gives
+/// its path: the Trail Rule record when a persisted ACP PGID fails boot-session or live-process
+/// identity verification and signaling is refused. Nothing prunes it.
+pub fn append_acp_process_mismatch<T: Serialize>(home: &Home, record: &T) -> Result<PathBuf> {
+    append_line(home, "acp-process-mismatches.jsonl", record)
+}
+
 /// Path to the local raw JSONL transcript for `run_id` under
 /// `$BOARD_HOME/state/transcripts/<run-id>.jsonl`.
 pub fn transcript_path(home: &Home, run_id: &str) -> PathBuf {
@@ -797,6 +805,7 @@ fn read_dir_if_exists(dir: &Path) -> Result<Option<std::fs::ReadDir>> {
 }
 
 /// True when `path` was last modified more than `age` ago; false when it is gone.
+#[allow(clippy::disallowed_methods)] // filesystem mtime wall-clock boundary
 fn older_than(path: &Path, age: std::time::Duration) -> Result<bool> {
     let modified = match std::fs::metadata(path) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -815,6 +824,7 @@ pub fn load_named<T: DeserializeOwned + Default>(home: &Home, name: &str) -> T {
 /// Like [`load_named`], for state that must not vanish unnoticed: a file that exists but
 /// cannot be read is copied to `<name>.json.unreadable-<time>` with a warning, and the
 /// state starts fresh.
+#[allow(clippy::disallowed_methods)] // unreadable-file backup timestamp wall-clock boundary
 pub fn load_named_keeping_unreadable<T: DeserializeOwned + Default>(home: &Home, name: &str) -> T {
     let path = home.state_dir().join(format!("{name}.json"));
     let read = std::fs::read(&path)
@@ -846,6 +856,42 @@ pub fn load_named_keeping_unreadable<T: DeserializeOwned + Default>(home: &Home,
             T::default()
         }
     }
+}
+
+/// Name of the active per-board dispatcher warnings file (`$BOARD_HOME/state/dispatcher-warnings.json`).
+pub const DISPATCHER_WARNINGS_STATE: &str = "dispatcher-warnings";
+
+/// An active dispatcher warning held for a board on this device, persisted by `board watch`
+/// alongside its append-only Trail Rule record and cleared once the condition resolves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatcherWarning {
+    pub at: Timestamp,
+    pub device: DeviceName,
+    pub kind: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trail_file: Option<String>,
+}
+
+/// Active per-board and device-wide dispatcher warnings on this device.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatcherWarnings {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub boards: BTreeMap<BoardSlug, DispatcherWarning>,
+    /// Active device-wide dispatcher hold (such as a T3 list failure holding all LLM
+    /// dispatch on this device; `agent-board-582` / `agent-board-588`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_hold: Option<DispatcherWarning>,
+}
+
+/// Loads the active per-board dispatcher warnings for this device (`$BOARD_HOME/state/dispatcher-warnings.json`).
+pub fn load_dispatcher_warnings(home: &Home) -> DispatcherWarnings {
+    load_named(home, DISPATCHER_WARNINGS_STATE)
+}
+
+/// Saves the active per-board dispatcher warnings atomically (`$BOARD_HOME/state/dispatcher-warnings.json`).
+pub fn save_dispatcher_warnings(home: &Home, warnings: &DispatcherWarnings) -> Result<()> {
+    save_named(home, DISPATCHER_WARNINGS_STATE, warnings)
 }
 
 pub fn save_named<T: Serialize>(home: &Home, name: &str, value: &T) -> Result<()> {

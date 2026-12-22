@@ -7,13 +7,13 @@
    diff without re-running the entire CI test suite locally—run targeted checks for gaps
    (or if CI is `none`/pending/failed or `headRefOid` differs). Post-merge checks
    (deploy/install) are not failures: add `after merge: <check>` each (batched into a
-   deploy train). For `agent-board` code/prompt/web PRs, write
-   `after merge: deploy/upgrade.sh --yes` (omit on docs-/test-only PRs). Never emit
-   `after merge:` for work already delegated to a blocked child task (deadlocks
-   parent/child—pass to unblock), routine automatic `dotfiles` / `config-sync` pulls
-   (scheduled `git pull --ff-only`; omit unless an install/reload/live check is needed),
-   or disruptive actions requiring quitting/restarting T3 Code while unrelated threads are
-   active (track separately).
+   deploy train). Never emit `after merge:` for work already delegated to a blocked child
+   task (deadlocks parent/child—pass to unblock), routine `agent-board` fleet deploys
+   (batched explicitly via `deploy/upgrade.sh --yes --ci main`; tasks close on PR merge
+   unless the task explicitly asks for a live post-deploy check), routine automatic
+   `dotfiles` / `config-sync` pulls (scheduled `git pull --ff-only`; omit unless an
+   install/reload/live check is needed), or disruptive actions requiring
+   quitting/restarting T3 Code while unrelated threads are active (track separately).
 3. Each noted finding must be covered, done, or declined with a reason; a missed one fails
    review. Verdict-cut parts need a holding task or drop: file a part with neither yourself
    without failing; contest a mistaken drop with an atomic proposal + proof. A result that

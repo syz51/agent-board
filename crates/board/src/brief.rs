@@ -321,6 +321,39 @@ pub fn review_default_base_note(base: &str, no_code: bool) -> String {
     }
 }
 
+/// Optional build-cache seeding hint appended ONLY for legacy T3-managed review worktrees
+/// (where `t3 thread start` creates the worktree and launches the turn simultaneously, so the
+/// daemon cannot seed `target/` beforehand without racing the judge's first build).
+///
+/// Daemon-managed worktrees (`WorktreeManager` / ACP) are seeded directly by the daemon
+/// before spawning the runner and do not emit this hint.
+pub fn review_build_cache_note(source_target: &std::path::Path) -> String {
+    let quoted = shell_single_quote(&source_target.to_string_lossy());
+    if cfg!(target_os = "macos") {
+        format!(
+            "Build cache: before running Cargo checks, if `./target` does not exist yet and {quoted} exists on the same APFS volume, seed it with a copy-on-write clone only (`cp -c -a -- {quoted} ./target || rm -rf ./target`). Never share a mutable `target/` or copy source files from another worktree."
+        )
+    } else {
+        format!(
+            "Build cache: before running Cargo checks, if `./target` does not exist yet and {quoted} exists on a reflink-capable filesystem, seed it with a copy-on-write clone only (`cp --reflink=always -a -- {quoted} ./target || rm -rf ./target`). Never share a mutable `target/` or copy source files from another worktree."
+        )
+    }
+}
+
+fn shell_single_quote(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('\'');
+    for ch in raw.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
 /// The brief of a `kind` judge of `board`, for `tasks`: the shared rules, then the kind's
 /// section, then per-run dynamic assignment at the tail. A goal judge optionally names the
 /// last finished task that made the review due; a curate judge names no tasks.
@@ -668,7 +701,10 @@ mod tests {
         assert!(
             flat(&verdict).contains("Verify each distinct claim or clause independently")
                 && flat(&verdict).contains("Two declines / cut-drops")
-                && flat(&verdict).contains("--cool"),
+                && flat(&verdict).contains("--cool")
+                && flat(&verdict).contains(
+                    "re-route each feedback item routed to the dropped proposal onto the merge target"
+                ),
             "{verdict}"
         );
         let curate = judge_brief(JudgeKind::Curate, &board(), &[task(7)]);
@@ -850,12 +886,14 @@ mod tests {
         let review = flat(&judge_brief(JudgeKind::Review, &board(), &[task(1000)]));
         assert!(review.contains("`after merge: <check>`"), "{review}");
         assert!(
-            review.contains("after merge: deploy/upgrade.sh --yes"),
-            "review prompt must name canonical zero-LLM deploy check: {review}"
+            review.contains("routine `agent-board` fleet deploys")
+                && review.contains("deploy/upgrade.sh --yes --ci main"),
+            "review prompt must decouple routine agent-board deploys from PR merge: {review}"
         );
+        let l = crate::ops::limits();
         assert!(
-            review.contains("title <= 120 chars")
-                && review.contains("note <= 1500 chars")
+            review.contains(&format!("title <= {} chars", l.title_chars))
+                && review.contains(&format!("note <= {} chars", l.note_chars))
                 && review.contains(&format!(
                     "resolve reason <= {} chars",
                     board_proto::RESOLUTION_REASON_CHARS_MAX
@@ -864,13 +902,15 @@ mod tests {
         );
         assert!(
             after_merge.contains("deploy train")
-                && after_merge.contains("pulling GHCR")
+                && after_merge.contains("--ci --at-least")
+                && after_merge.contains("pulls GHCR")
                 && after_merge.contains("--no-restart-local"),
-            "after-merge prompt must cover deploy trains, GHCR default, and --no-restart-local: {after_merge}"
+            "after-merge prompt must cover deploy trains, --ci --at-least GHCR dispatch, and --no-restart-local: {after_merge}"
         );
         let worker = flat(&worker_brief(&board(), &task(1000), ""));
         assert!(
-            worker.contains("title <= 120 chars") && worker.contains("note <= 1500 chars"),
+            worker.contains(&format!("title <= {} chars", l.title_chars))
+                && worker.contains(&format!("note <= {} chars", l.note_chars)),
             "worker prompt must state title and note limits: {worker}"
         );
     }
@@ -1096,5 +1136,37 @@ mod tests {
             !without_base.contains("Base branch:"),
             "unexpected base branch line when unset or empty after prefix strip: {without_base}"
         );
+    }
+
+    #[test]
+    fn verdict_brief_requires_command_for_measurements_and_forbids_unverified_checks() {
+        let verdict = flat(&judge_brief(JudgeKind::Verdict, &board(), &[task(7)]));
+        for rule in [
+            "For any measured number you quote (baseline, count, rate), name the command you ran and the commit or data it ran on",
+            "if you cannot run the measurement, mark the number unverified and never build an exact acceptance check from it",
+        ] {
+            assert!(verdict.contains(rule), "missing {rule:?} in {verdict}");
+        }
+    }
+
+    #[test]
+    fn review_build_cache_note_quotes_path_and_enforces_cow_only() {
+        let note = review_build_cache_note(std::path::Path::new("/tmp/o'hara/wt/target"));
+        assert!(
+            note.contains("'/tmp/o'\\''hara/wt/target'"),
+            "expected shell-quoted source path in note: {note}"
+        );
+        assert!(
+            note.contains("Never share a mutable `target/`"),
+            "expected mutable target guardrail in note: {note}"
+        );
+        if cfg!(target_os = "macos") {
+            assert!(note.contains("cp -c -a --"), "expected macOS cp -c: {note}");
+        } else {
+            assert!(
+                note.contains("cp --reflink=always -a --"),
+                "expected Linux reflink-always: {note}"
+            );
+        }
     }
 }

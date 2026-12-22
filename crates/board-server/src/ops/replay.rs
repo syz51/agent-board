@@ -20,6 +20,7 @@ use crate::db::{open_read_only, parse_enum, parse_id, parse_json, ts};
 use crate::error::{Error, Result};
 use crate::ops::dispatch::{
     ScoreInputs, effective_device_taints, is_tolerated, merge_conflict_keys, score_candidate_base,
+    weight_label,
 };
 use crate::ops::policy::validate_weights;
 use crate::ops::stats::median_of;
@@ -832,6 +833,28 @@ struct ActiveSimRun {
     conflict_keys: Vec<ConflictKeySpec>,
 }
 
+fn sim_untolerated_soft_taints(dev: &SimDevice, item: &SimItem) -> usize {
+    let item_weight = weight_label(item.weight_tier);
+    dev.taints
+        .iter()
+        .filter(|t| {
+            if t.effect != TaintEffect::PreferNoSchedule {
+                return false;
+            }
+            if is_tolerated(t, &item.tolerations) {
+                return false;
+            }
+            if t.key == "weight"
+                && let Some(ref val) = t.value
+                && val != item_weight
+            {
+                return false;
+            }
+            true
+        })
+        .count()
+}
+
 fn simulate(
     items: &[SimItem],
     boards: &BTreeMap<BoardSlug, SimBoard>,
@@ -847,6 +870,8 @@ fn simulate(
             p50_wait_secs: None,
             p90_wait_secs: None,
             fair_share_gini: 0.0,
+            device_utilization_gini: 0.0,
+            device_runs: BTreeMap::new(),
             conflict_blocks: 0,
             backfill_count: 0,
             locality_hits: 0,
@@ -869,6 +894,20 @@ fn simulate(
     for item in items {
         if item.ready_at_ms <= until_ms {
             board_wum.entry(item.board.clone()).or_insert(0.0);
+        }
+    }
+    // Include every non-draining device eligible for at least one arriving item so idle runners
+    // count as 0.0 utilization in `device_utilization_gini` and `device_runs`.
+    let mut device_wum: BTreeMap<DeviceName, f64> = BTreeMap::new();
+    let mut device_runs: BTreeMap<DeviceName, u32> = BTreeMap::new();
+    for dev in devices {
+        if !dev.drain
+            && items
+                .iter()
+                .any(|item| item.ready_at_ms <= until_ms && device_can_run(dev, item))
+        {
+            device_wum.insert(dev.name.clone(), 0.0);
+            device_runs.insert(dev.name.clone(), 0);
         }
     }
     let mut conflict_blocks: u32 = 0;
@@ -914,12 +953,15 @@ fn simulate(
         let fair_cutoff = sim_time.saturating_sub(FAIR_SHARE_WINDOW_MS);
         consumption.retain(|(at, _, _)| *at >= fair_cutoff);
 
-        // 3. Schedule greedily across available devices until no device can claim another item.
+        // 3. Schedule across available devices by highest free-capacity ratio (matching live
+        //    `POST /v1/dispatch/claim` load spreading), re-evaluating after each grant so one
+        //    runner never vacuums the queue while an eligible peer has more free ratio.
         let mut conflict_blocked_this_tick: BTreeSet<usize> = BTreeSet::new();
         loop {
             let mut scheduled_any = false;
 
-            // Deterministic device order: highest free units, highest preference, then name.
+            // Deterministic device order: highest free-capacity ratio, highest free units,
+            // highest preference, then name.
             let mut dev_order: Vec<usize> = (0..devices.len())
                 .filter(|&i| {
                     !devices[i].drain
@@ -936,8 +978,11 @@ fn simulate(
                 let fb = devices[b]
                     .capacity_units
                     .saturating_sub(used_units.get(&devices[b].name).copied().unwrap_or(0));
-                fb.cmp(&fa)
+                let ra = f64::from(fa) / f64::from(devices[a].capacity_units.max(1));
+                let rb = f64::from(fb) / f64::from(devices[b].capacity_units.max(1));
+                rb.total_cmp(&ra)
                     .then_with(|| devices[b].preference.cmp(&devices[a].preference))
+                    .then_with(|| fb.cmp(&fa))
                     .then_with(|| devices[a].name.cmp(&devices[b].name))
             });
 
@@ -949,7 +994,7 @@ fn simulate(
                 total_recent_units += u64::from(*u);
             }
 
-            for dev_idx in dev_order {
+            for &dev_idx in &dev_order {
                 let dev = &devices[dev_idx];
                 let free = dev
                     .capacity_units
@@ -982,6 +1027,36 @@ fn simulate(
                         continue;
                     }
                     if !device_can_run(dev, item) {
+                        continue;
+                    }
+                    // Mirror live `dispatch/claim` affinity and soft-taint preference: do not
+                    // pull an item onto a soft-tainted or non-preferred runner when an untainted
+                    // or explicitly preferred peer can fit it right now. When `dev` itself is
+                    // `affinity.prefer_device`, never yield to a peer (matches live
+                    // `should_yield_to_peer` and prevents mutual skipping when the preferred
+                    // device carries an untolerated soft taint).
+                    let prefer_device = item
+                        .affinity
+                        .as_ref()
+                        .and_then(|a| a.prefer_device.as_ref());
+                    let dev_is_preferred = prefer_device == Some(&dev.name);
+                    let dev_soft_taints = sim_untolerated_soft_taints(dev, item);
+                    let better_peer_available = !dev_is_preferred
+                        && dev_order.iter().any(|&other_idx| {
+                            if other_idx == dev_idx {
+                                return false;
+                            }
+                            let other = &devices[other_idx];
+                            let other_free = other
+                                .capacity_units
+                                .saturating_sub(used_units.get(&other.name).copied().unwrap_or(0));
+                            if other_free < item.cost_units || !device_can_run(other, item) {
+                                return false;
+                            }
+                            prefer_device == Some(&other.name)
+                                || sim_untolerated_soft_taints(other, item) < dev_soft_taints
+                        });
+                    if better_peer_available {
                         continue;
                     }
                     let board_recent = recent_board_units.get(&item.board).copied().unwrap_or(0);
@@ -1061,9 +1136,6 @@ fn simulate(
                     entry.1 = entry.1.min(spec.max);
                 }
                 consumption.push((sim_time, item.board.clone(), item.cost_units));
-                *recent_board_units.entry(item.board.clone()).or_insert(0) +=
-                    u64::from(item.cost_units);
-                total_recent_units += u64::from(item.cost_units);
 
                 let wait_s = (sim_time - item.ready_at_ms).max(0) as f64 / 1000.0;
                 let wait_weight = match item.priority {
@@ -1076,6 +1148,8 @@ fn simulate(
                 weighted_waits.push((wait_s, wait_weight));
                 let wum = f64::from(item.cost_units) * (item.duration_ms as f64 / 60_000.0);
                 *board_wum.entry(item.board.clone()).or_insert(0.0) += wum;
+                *device_wum.entry(dev.name.clone()).or_insert(0.0) += wum;
+                *device_runs.entry(dev.name.clone()).or_insert(0) += 1;
                 if breakdown.backfill > 0.0 {
                     backfill_count += 1;
                 }
@@ -1091,6 +1165,9 @@ fn simulate(
                     conflict_keys: item.conflict_keys.clone(),
                 });
                 scheduled_any = true;
+                // Re-sort `dev_order` after each grant so the next claim picks whichever
+                // eligible runner now has the highest free-capacity ratio.
+                break;
             }
 
             if !scheduled_any {
@@ -1116,12 +1193,22 @@ fn simulate(
     }
 
     let gini_values: Vec<f64> = board_wum.values().copied().collect();
+    let device_util_values: Vec<f64> = devices
+        .iter()
+        .filter_map(|dev| {
+            device_wum
+                .get(&dev.name)
+                .map(|&wum| wum / f64::from(dev.capacity_units.max(1)))
+        })
+        .collect();
     ReplayMetrics {
         policy_version: policy_version.to_owned(),
         tasks_scheduled: waits_secs.len() as u32,
         p50_wait_secs: median_of(waits_secs),
         p90_wait_secs: weighted_percentile_of(weighted_waits, 0.9),
         fair_share_gini: gini_coefficient(&gini_values),
+        device_utilization_gini: gini_coefficient(&device_util_values),
+        device_runs,
         conflict_blocks,
         backfill_count,
         locality_hits,
@@ -1168,7 +1255,7 @@ fn gini_coefficient(values: &[f64]) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::gini_coefficient;
+    use super::*;
 
     #[test]
     fn gini_coefficient_bounds() {
@@ -1176,5 +1263,113 @@ mod tests {
         assert_eq!(gini_coefficient(&[10.0]), 0.0);
         assert!((gini_coefficient(&[10.0, 10.0, 10.0]) - 0.0).abs() < 1e-9);
         assert!((gini_coefficient(&[0.0, 0.0, 10.0]) - (2.0 / 3.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn simulate_does_not_strand_prefer_device_on_soft_tainted_runner() {
+        let board: BoardSlug = "fleet".parse().unwrap();
+        let dev_a: DeviceName = "runner-a".parse().unwrap();
+        let dev_b: DeviceName = "runner-b".parse().unwrap();
+        let repo = "github.com/example/app".to_owned();
+
+        let mut boards = BTreeMap::new();
+        boards.insert(
+            board.clone(),
+            SimBoard {
+                repos: vec![repo.clone()],
+                parallel_tasks: 4,
+                home_devices: vec![],
+            },
+        );
+
+        let devices = vec![
+            SimDevice {
+                name: dev_a.clone(),
+                capacity_units: 4,
+                capabilities: vec![],
+                protocol_features: vec![],
+                runners: vec!["acp".to_owned()],
+                repos: vec![repo.clone()],
+                taints: vec![Taint {
+                    key: "weight".to_owned(),
+                    value: Some("heavy".to_owned()),
+                    effect: TaintEffect::PreferNoSchedule,
+                }],
+                preference: 10,
+                drain: false,
+            },
+            SimDevice {
+                name: dev_b.clone(),
+                capacity_units: 8,
+                capabilities: vec![],
+                protocol_features: vec![],
+                runners: vec!["acp".to_owned()],
+                repos: vec![repo.clone()],
+                taints: vec![],
+                preference: 5,
+                drain: false,
+            },
+        ];
+
+        let make_heavy = |key: &str, ready_at_ms: i64, prefer: Option<DeviceName>| SimItem {
+            key: key.to_owned(),
+            board: board.clone(),
+            kind: RunKind::Worker,
+            priority: Priority::P2,
+            rank: None,
+            size: None,
+            report_count: 0,
+            blocker_fanout: 0,
+            ready_at_ms,
+            duration_ms: 60_000,
+            cost_units: 4,
+            weight_tier: ResourceWeight::Heavy,
+            repo: Some(repo.clone()),
+            needs_local_repo: true,
+            requires: vec![],
+            tolerations: vec![],
+            affinity: prefer.map(|d| TaskAffinity {
+                prefer_device: Some(d),
+                preferred_devices: vec![],
+                prefer_warm_repo: false,
+            }),
+            preferred_runner: Some("acp".to_owned()),
+            conflict_keys: vec![],
+        };
+
+        // 1. Item explicitly preferring soft-tainted runner-a must schedule on runner-a instead
+        //    of being stranded by mutual skipping with untainted runner-b.
+        let items = vec![make_heavy("item-pref-a", 1_000, Some(dev_a.clone()))];
+        let m = simulate(
+            &items,
+            &boards,
+            &devices,
+            "v1-default",
+            &SchedulerWeights::default(),
+            600_000,
+        );
+        assert_eq!(m.tasks_scheduled, 1, "preferred soft-tainted item stranded");
+        assert_eq!(m.device_runs.get(&dev_a), Some(&1));
+        assert_eq!(m.device_runs.get(&dev_b), Some(&0));
+
+        // 2. Two simultaneous heavy items preferring runner-a (cap 4u) plus one unpinned heavy
+        //    item: runner-a takes one preferred item, untainted runner-b takes the overflow
+        //    preferred item and the unpinned heavy item (all 3 scheduled, zero stranding).
+        let items2 = vec![
+            make_heavy("item-pref-a-1", 1_000, Some(dev_a.clone())),
+            make_heavy("item-pref-a-2", 1_000, Some(dev_a.clone())),
+            make_heavy("item-unpinned", 1_000, None),
+        ];
+        let m2 = simulate(
+            &items2,
+            &boards,
+            &devices,
+            "v1-default",
+            &SchedulerWeights::default(),
+            600_000,
+        );
+        assert_eq!(m2.tasks_scheduled, 3, "no heavy items should be stranded");
+        assert_eq!(m2.device_runs.get(&dev_a), Some(&1));
+        assert_eq!(m2.device_runs.get(&dev_b), Some(&2));
     }
 }

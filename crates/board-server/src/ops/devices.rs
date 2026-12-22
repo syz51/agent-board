@@ -1,6 +1,6 @@
 use board_proto::{
     AdminUpdateDevice, DeviceCapacity, DeviceEntry, DeviceHeartbeat, DeviceName, DeviceRole,
-    DeviceStatus, DeviceToken, EventType, Taint, TaintEffect,
+    DeviceStatus, DeviceToken, EventType, T3ListHold, Taint, TaintEffect,
 };
 use rusqlite::{OptionalExtension, Row, params};
 
@@ -21,6 +21,12 @@ const DEVICE_RUNNERS_MAX: usize = 32;
 const DEVICE_REPOS_MAX: usize = 200;
 /// Most protocol features one device heartbeat may advertise.
 const DEVICE_FEATURES_MAX: usize = 32;
+/// Most T3 list-hold entries one device heartbeat may report.
+const DEVICE_T3_HOLDS_MAX: usize = 200;
+/// Maximum characters for a T3 list-hold project name/path.
+const DEVICE_T3_HOLD_PROJECT_MAX: usize = 512;
+/// Maximum characters for a T3 list-hold error message.
+const DEVICE_T3_HOLD_ERROR_MAX: usize = 1024;
 /// Bounds on `DeviceCapacity::weight_units` and `free_units`.
 const DEVICE_UNITS_MAX: u32 = 10_000;
 /// Bounds on `DeviceEntry::preference`.
@@ -183,6 +189,30 @@ pub(crate) fn validate_admin_update(mut req: AdminUpdateDevice) -> Result<AdminU
     Ok(req)
 }
 
+/// Checks a single-line non-empty text field (spaces allowed, no control chars, 1..=`max` chars).
+fn check_t3_hold_text(field: &str, value: &str, max: usize) -> Result<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(invalid(
+            format!("{field} is empty"),
+            format!("send a non-empty {field}"),
+        ));
+    }
+    if trimmed.chars().count() > max {
+        return Err(invalid(
+            format!("{field} is too long (limit {max} characters)"),
+            format!("shorten {field} to at most {max} characters"),
+        ));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(invalid(
+            format!("{field} contains control characters"),
+            format!("send {field} on a single line without control characters"),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
 /// Validates a device heartbeat (`PUT /v1/devices/{name}/heartbeat`).
 pub(crate) fn validate_heartbeat(mut req: DeviceHeartbeat) -> Result<DeviceHeartbeat> {
     req.os = req.os.map(|v| check_token("os", &v, 40)).transpose()?;
@@ -250,6 +280,30 @@ pub(crate) fn validate_heartbeat(mut req: DeviceHeartbeat) -> Result<DeviceHeart
         DEVICE_FEATURES_MAX,
         64,
     )?;
+    if let Some(holds) = req.t3_list_holds.take() {
+        if holds.len() > DEVICE_T3_HOLDS_MAX {
+            return Err(invalid(
+                format!("a device may report at most {DEVICE_T3_HOLDS_MAX} t3_list_holds"),
+                format!("send at most {DEVICE_T3_HOLDS_MAX} t3_list_holds entries"),
+            ));
+        }
+        let mut clean: Vec<T3ListHold> = Vec::with_capacity(holds.len());
+        for hold in holds {
+            let project = check_t3_hold_text(
+                "t3_list_holds.project",
+                &hold.project,
+                DEVICE_T3_HOLD_PROJECT_MAX,
+            )?;
+            let error =
+                check_t3_hold_text("t3_list_holds.error", &hold.error, DEVICE_T3_HOLD_ERROR_MAX)?;
+            if let Some(existing) = clean.iter_mut().find(|h| h.project == project) {
+                existing.error = error;
+            } else {
+                clean.push(T3ListHold { project, error });
+            }
+        }
+        req.t3_list_holds = Some(clean);
+    }
     Ok(req)
 }
 
@@ -276,8 +330,12 @@ pub(crate) fn create(cx: &mut Ctx<'_>, name: &DeviceName, user: bool) -> Result<
          revoked_at = NULL, role = 'runner', os = NULL, arch = NULL, capacity_json = NULL, \
          free_units = NULL, capabilities_json = '[]', runners_json = '[]', repos_json = '[]', \
          taints_json = '[]', preference = 0, protocol_features_json = '[]', drain = 0, \
-         sleepable = 0, heartbeat_at = NULL",
+         sleepable = 0, heartbeat_at = NULL, free_units_updated_at = NULL",
         params![name.as_str(), hash_token(&token), user, cx.now_ms()],
+    )?;
+    cx.db.execute(
+        "DELETE FROM telegram_t3_holds WHERE device = ?1",
+        [name.as_str()],
     )?;
     Ok(DeviceToken {
         name: name.clone(),
@@ -314,6 +372,25 @@ pub(crate) fn list_entries(cx: &Ctx<'_>) -> Result<Vec<DeviceEntry>> {
         .collect::<rusqlite::Result<_>>()?)
 }
 
+/// Lists all non-revoked devices alongside each device's internal `free_units_updated_at`
+/// timestamp (used by pull-dispatch load spreading to avoid double-subtracting claims).
+pub(crate) fn list_entries_with_free_updated(
+    cx: &Ctx<'_>,
+) -> Result<Vec<(DeviceEntry, Option<i64>)>> {
+    let now_ms = cx.now_ms();
+    let stale_ms = cx.s.device_stale_ms();
+    Ok(cx
+        .db
+        .prepare_cached(&format!(
+            "SELECT {DEVICE_ENTRY_COLUMNS}, free_units_updated_at \
+             FROM devices WHERE revoked_at IS NULL ORDER BY name"
+        ))?
+        .query_map([], |r| {
+            Ok((device_entry_row(r, now_ms, stale_ms)?, r.get(15)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 /// Updates only live heartbeat fields for `name` (`PUT /v1/devices/{name}/heartbeat`).
 /// Never touches admin governance fields (`role`, `taints`, `preference`, `drain`).
 pub(crate) fn heartbeat(
@@ -331,7 +408,8 @@ pub(crate) fn heartbeat(
     let updated = cx.db.execute(
         "UPDATE devices SET os = ?2, arch = ?3, capacity_json = ?4, free_units = ?5, \
          capabilities_json = ?6, runners_json = ?7, repos_json = ?8, \
-         protocol_features_json = ?9, heartbeat_at = ?10 \
+         protocol_features_json = ?9, heartbeat_at = ?10, \
+         free_units_updated_at = CASE WHEN ?5 IS NULL THEN NULL ELSE ?10 END \
          WHERE name = ?1 AND revoked_at IS NULL",
         params![
             name.as_str(),
@@ -351,6 +429,28 @@ pub(crate) fn heartbeat(
             format!("no active device named {name}"),
             "GET /v1/devices lists the active devices",
         ));
+    }
+    if let Some(holds) = req.t3_list_holds {
+        let now = cx.now_ms();
+        for hold in &holds {
+            cx.db.execute(
+                "INSERT INTO telegram_t3_holds (device, project, error, since, last_seen, sent_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?4, NULL) \
+                 ON CONFLICT (device, project) DO UPDATE SET \
+                   error = excluded.error, \
+                   last_seen = excluded.last_seen",
+                params![name.as_str(), hold.project, hold.error, now],
+            )?;
+        }
+        let kept: Vec<&str> = holds.iter().map(|h| h.project.as_str()).collect();
+        cx.db.execute(
+            "DELETE FROM telegram_t3_holds WHERE device = ?1 \
+             AND project NOT IN (SELECT value FROM json_each(?2))",
+            params![
+                name.as_str(),
+                serde_json::to_string(&kept).expect("strings serialize")
+            ],
+        )?;
     }
     get_active_entry(cx, name)
 }
@@ -446,5 +546,9 @@ pub(crate) fn revoke(cx: &mut Ctx<'_>, name: &DeviceName) -> Result<()> {
             "GET /v1/admin/devices lists the devices",
         ));
     }
+    cx.db.execute(
+        "DELETE FROM telegram_t3_holds WHERE device = ?1",
+        [name.as_str()],
+    )?;
     Ok(())
 }

@@ -7,11 +7,11 @@ use anyhow::{Context, Result, bail};
 use board_proto::{
     ASK_OPTION_CHARS_MAX, AdminUpdateDevice, AskKind, BoardSlug, BoardStatus, CreateBoard,
     CreateFeedback, DeviceName, DeviceRole, EVIDENCE_ITEMS_MAX, EVIDENCE_VALUE_CHARS_MAX,
-    FEEDBACK_ABOUT_MAX, FEEDBACK_SIGNATURE_MAX, FeedbackActivity, FeedbackSource, NoteKind,
-    Priority, RESOLUTION_REASON_CHARS_MAX, RUN_CANCEL_REASON_CHARS_MAX, RUN_EVENTS_LIMIT_MAX,
-    RUN_STEER_MESSAGE_CHARS_MAX, RUNS_LIMIT_MAX, ResolutionKind, ResolveFeedback, RunFilter, RunId,
-    RunKind, RunOrigin, RunState, SUMMARY_CHARS_MAX, SnapshotFormat, SnapshotKind, Taint,
-    TaintEffect, TaskId, TaskStatus, UpdateBoard,
+    EventType, FEEDBACK_ABOUT_MAX, FEEDBACK_SIGNATURE_MAX, FeedbackActivity, FeedbackSource,
+    NoteKind, Priority, RESOLUTION_REASON_CHARS_MAX, RUN_CANCEL_REASON_CHARS_MAX,
+    RUN_EVENTS_LIMIT_MAX, RUN_STEER_MESSAGE_CHARS_MAX, RUNS_LIMIT_MAX, ResolutionKind,
+    ResolveFeedback, RunFilter, RunId, RunKind, RunOrigin, RunState, SUMMARY_CHARS_MAX,
+    SnapshotFormat, SnapshotKind, Taint, TaintEffect, TaskId, TaskStatus, UpdateBoard,
 };
 use clap::builder::TypedValueParser as _;
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -55,10 +55,13 @@ const JSON_SHAPES: &[(&str, &str)] = &[
         "status",
         "{board, agents} for a board, or {boards: [...]} when none resolves",
     ),
-    ("ls", "a JSON array of tasks"),
+    (
+        "ls",
+        "a JSON array of task objects [{id, board, title, status, priority, owner, ready, ...}] (optional/zero fields like child_count, rank, summary are omitted unless set)",
+    ),
     (
         "show",
-        "{task, notes, evidence, blocks, children, child_tasks?, history}",
+        "{task: {id, title, status, ...}, notes, evidence, blocks, children, child_tasks?, history, handles?} (task fields are under .task; multiple ids print {tasks, not_shown})",
     ),
     ("add", "the task object {id, status, owner, ...}"),
     ("claim", "the task object {id, status, owner, ...}"),
@@ -75,7 +78,15 @@ const JSON_SHAPES: &[(&str, &str)] = &[
         "handoff",
         "the handoff object {agent, now, next, blockers, version, ...}, or null when there is none",
     ),
-    ("lease", "{leases: [...], conflicts: [...], warning?}"),
+    (
+        "lease",
+        "{leases: [...], conflicts: [...], warning?}, or {released: [...]} with --release",
+    ),
+    (
+        "leases",
+        "a JSON array of active lease objects [{id, agent, task, repo, glob, expires_at, created_at?}]",
+    ),
+    ("unlease", "{released: [...]}"),
     (
         "ask",
         "the ask object {id, status, question, ..., warning?}",
@@ -142,7 +153,14 @@ const JSON_SHAPES: &[(&str, &str)] = &[
         "the ask object {id, status, answer, ...}",
     ),
     ("approved take", "the task object {id, status, owner, ...}"),
-    ("log", "{events: [...], next_since}"),
+    (
+        "approved accept",
+        "the task object {id, status, priority, auto, ...}",
+    ),
+    (
+        "log",
+        "{events: [{seq, at, actor, board, task, type, payload}], next_since} (see --type for event types and docs/API.md for payloads)",
+    ),
     (
         "stats",
         "{days, tasks_created, tasks_done, ..., boards: [...]} (or SchedulerStats with --scheduler)",
@@ -241,7 +259,7 @@ pub enum Command {
     Status {
         #[arg(long)]
         board: Option<BoardSlug>,
-        /// Also the goal, and every ended agent of the last 7 days instead of the ones seen last.
+        /// Every ended agent of the last 7 days instead of the ones seen last.
         #[arg(long)]
         detailed: bool,
     },
@@ -269,12 +287,25 @@ pub enum Command {
     /// Claim a task: it moves to doing with you as owner. Hold at most your doing limit
     /// (default 1 task in doing at a time): finish, resolve, or park (`review`, `blocked`)
     /// the current doing task before claiming another, and claim one at a time (never batch
-    /// or chain claims). Also resumes your own, or nobody's, task in review or blocked,
-    /// unless an open ask, or a blocked reason someone else set, holds it. Pending proposals
-    /// (the snapshot's "proposals to review") are not work and cannot be claimed: a reviewer
-    /// (not the proposer) writes a `verdict:` decision note and sets `--auto true`
-    /// (`board update <id> --auto true`) first.
-    Claim { id: TaskId },
+    /// or chain claims). Also resumes your own or nobody's task in review or blocked,
+    /// clearing a blocked_reason you set, unless an open ask or another's holds it. Pending
+    /// proposals (the snapshot's "proposals to review") are not work and cannot be claimed
+    /// directly: a reviewer (not the proposer) can accept and claim a single-judge proposal in
+    /// one call with `--accept --verdict "<reason>"` (records one accept; proposals needing
+    /// two judges must not use it), or write a `verdict:` decision note and set `--auto true`
+    /// (`board update <id> --auto true`) first. If the user explicitly approved a proposal in
+    /// chat, run `board approved accept <id> --said "<their words>" --claim`.
+    Claim {
+        id: TaskId,
+        /// Accept a pending proposal and claim it in one transaction (non-proposers only;
+        /// requires --verdict; records one accept, so proposals needing two judges must not
+        /// use it).
+        #[arg(long, requires = "verdict")]
+        accept: bool,
+        /// Verdict reasoning for --accept (stored as a `verdict: accept` decision note).
+        #[arg(long, requires = "accept")]
+        verdict: Option<String>,
+    },
     /// Release a task you own back to open. First add a note that says which steps are
     /// done, and file what is not in the task (follow-up tasks, proposals).
     Release { id: TaskId },
@@ -339,19 +370,56 @@ pub enum Command {
         #[arg(long, conflicts_with = "now")]
         of: Option<board_proto::AgentId>,
     },
-    /// Lease files (globs relative to the repo root) to warn peers.
+    /// Lease files (globs relative to the repo root) to warn peers, or release your own
+    /// leases with `--release`.
     #[command(visible_alias = "lease-paths")]
     Lease {
-        #[arg(required = true)]
+        #[arg(required_unless_present = "release")]
         globs: Vec<String>,
         /// The task the work is for; the leases end when it moves to done, dropped or open.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "release")]
         task: Option<TaskId>,
-        /// Directory in the git checkout to lease in; defaults to the current checkout.
+        /// Directory in the git checkout to lease in (or disambiguate a glob on `--release`);
+        /// defaults to the current checkout.
         #[arg(long)]
         dir: Option<std::path::PathBuf>,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "release")]
         ttl_secs: Option<u32>,
+        /// Release your own active lease(s) by id (e.g. 42 or #42) or glob.
+        #[arg(
+            long,
+            num_args = 1..,
+            value_name = "ID_OR_GLOB",
+            conflicts_with_all = ["globs", "task", "ttl_secs", "force"]
+        )]
+        release: Vec<String>,
+        /// Allow leasing a glob that looks like a subcommand word (e.g. `list`, `release`)
+        /// even when no matching path exists in the checkout.
+        #[arg(long)]
+        force: bool,
+    },
+    /// List active file leases, with holder, task, glob and expiry.
+    Leases {
+        /// Filter to leases on this board (by its repos or tasks).
+        #[arg(long)]
+        board: Option<BoardSlug>,
+        /// Only leases held by you.
+        #[arg(long)]
+        mine: bool,
+        /// Filter to leases naming this task.
+        #[arg(long)]
+        task: Option<TaskId>,
+        /// Filter to leases in this repository (URL or key such as github.com/owner/name).
+        #[arg(long)]
+        repo: Option<String>,
+    },
+    /// Release one or more of your own active leases by id (e.g. 42 or #42) or glob.
+    Unlease {
+        #[arg(required = true, value_name = "ID_OR_GLOB")]
+        targets: Vec<String>,
+        /// Checkout directory to disambiguate a glob held in multiple repos; defaults to cwd.
+        #[arg(long)]
+        dir: Option<std::path::PathBuf>,
     },
     /// Ask the user for a decision or an action.
     Ask {
@@ -485,10 +553,22 @@ pub enum Command {
     },
     /// Show the event log.
     Log {
+        /// Only events for this board (omit for events across all boards).
         #[arg(long)]
         board: Option<BoardSlug>,
+        /// Only events with sequence number greater than this (`next_since` from an earlier page).
         #[arg(long)]
         since: Option<i64>,
+        /// Only events of this type; repeat or comma-separate for several (e.g. `board_updated`
+        /// for board pause/resume changes).
+        #[arg(
+            long = "type",
+            value_name = "TYPE",
+            value_delimiter = ',',
+            value_parser = enum_arg_excluding::<EventType>(&["unknown"]),
+        )]
+        types: Vec<EventType>,
+        /// Maximum number of events to return (server max 1000).
         #[arg(long, default_value_t = 50)]
         limit: u32,
     },
@@ -565,7 +645,7 @@ pub enum Command {
         #[arg(help = at_most("The first line becomes the title", limits().body_chars))]
         text: String,
     },
-    /// Resolve a feedback item you own or an open one nobody owns (or as the user); it moves to done.
+    /// Resolve a feedback item you own or an open one nobody owns, or re-resolve a done routed/duplicate/declined item in one call.
     #[command(group(clap::ArgGroup::new("resolution").required(true)))]
     Resolve {
         id: TaskId,
@@ -846,17 +926,28 @@ pub struct RunsArgs {
 
 #[derive(Debug, Args)]
 pub struct LogsArgs {
-    /// Run id whose structured events to read.
+    /// Run id whose structured events or transcript to read.
     id: RunId,
     /// Tail live events over SSE until Ctrl-C or the run finishes.
-    #[arg(short = 'f', long)]
+    #[arg(short = 'f', long, conflicts_with_all = ["transcript", "entry", "raw"])]
     follow: bool,
     /// Return only events with `seq` strictly greater than this value.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["transcript", "entry", "raw"])]
     after_seq: Option<i64>,
     /// Maximum events to return in non-follow mode (1 to 200).
-    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=i64::from(RUN_EVENTS_LIMIT_MAX)))]
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=i64::from(RUN_EVENTS_LIMIT_MAX)), conflicts_with_all = ["transcript", "entry", "raw"])]
     limit: Option<u32>,
+    /// Read the ACP run transcript coalesced into numbered bounded entries (fetches archived
+    /// `transcript_uri` via `storagectl get` when absent locally).
+    #[arg(long)]
+    transcript: bool,
+    /// Print one coalesced transcript entry (`#N`, 1-based) completely unclipped (implies
+    /// `--transcript`).
+    #[arg(long, value_name = "N", conflicts_with = "raw")]
+    entry: Option<std::num::NonZeroUsize>,
+    /// Print the raw JSONL transcript verbatim (implies `--transcript`).
+    #[arg(long, conflicts_with = "entry")]
+    raw: bool,
 }
 
 /// The briefs `board brief` prints.
@@ -945,8 +1036,10 @@ pub struct LsArgs {
     proposals: bool,
     #[arg(long)]
     board: Option<BoardSlug>,
-    #[arg(long, value_parser = enum_arg::<TaskStatus>())]
-    status: Option<TaskStatus>,
+    /// Only tasks with one of these statuses. Accepts comma-separated lists or repeated
+    /// flags (`--status open,doing,blocked`); use `--open` to list all non-closed statuses.
+    #[arg(long, value_delimiter = ',', value_parser = enum_arg::<TaskStatus>())]
+    status: Vec<TaskStatus>,
     #[arg(long)]
     owner: Option<board_proto::AgentId>,
     /// Only the direct children of this task.
@@ -1343,6 +1436,24 @@ pub enum ApprovedCommand {
         ))]
         said: String,
     },
+    /// Accept/promote a pending proposal as the user approved, quoting the user's words.
+    Accept {
+        id: TaskId,
+        /// Priority to set when promoting the proposal (also accepts 1, 2, 3).
+        #[arg(long, value_parser = priority_arg())]
+        priority: Option<Priority>,
+        /// Place at rank 1 inside its priority level, shifting existing ranked tasks down.
+        #[arg(long)]
+        rank_top: bool,
+        /// Atomically claim the accepted proposal into doing.
+        #[arg(long)]
+        claim: bool,
+        #[arg(long, help = at_most(
+            "The user's words that approve accepting this proposal, quoted",
+            board_proto::APPROVAL_SAID_CHARS_MAX,
+        ))]
+        said: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1411,6 +1522,10 @@ pub enum AdminCommand {
         /// The copy to write; must not exist.
         #[arg(long)]
         out: std::path::PathBuf,
+        /// How long to wait if another backup holds the lock beside the database: seconds
+        /// such as 300, or a duration such as 30s or 5m (0 fails immediately without waiting).
+        #[arg(long, default_value = "300", value_parser = parse_timeout)]
+        lock_timeout: std::time::Duration,
     },
     /// Update a device's plane governance metadata over HTTP (requires a --user token).
     DeviceUpdate {
@@ -1488,6 +1603,7 @@ async fn serve(path: &std::path::Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[allow(clippy::disallowed_methods)] // CLI wall-clock boundary
 fn admin(cmd: AdminCommand, json: bool) -> anyhow::Result<()> {
     match cmd {
         AdminCommand::Device { name, user, db } => {
@@ -1506,8 +1622,12 @@ fn admin(cmd: AdminCommand, json: bool) -> anyhow::Result<()> {
                  open a private chat with your bot and send: /start {code}"
             );
         }
-        AdminCommand::Backup { db, out } => {
-            board_server::backup(&db, &out)?;
+        AdminCommand::Backup {
+            db,
+            out,
+            lock_timeout,
+        } => {
+            board_server::backup_with_timeout(&db, &out, lock_timeout)?;
             eprintln!("board: wrote {}", out.display());
         }
         AdminCommand::ReplaySchedule {
@@ -1538,6 +1658,40 @@ fn admin(cmd: AdminCommand, json: bool) -> anyhow::Result<()> {
                 println!("{}", serde_json::to_string_pretty(&cmp)?);
             } else {
                 println!("{}", ops::render_replay_comparison(&cmp));
+                let fmt_runs = |runs: &std::collections::BTreeMap<board_proto::DeviceName, u32>| {
+                    runs.iter()
+                        .map(|(d, n)| format!("{d}={n}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                if let Some(ref c) = cmp.candidate {
+                    println!(
+                        "device_util_gini:  {:>16.4} {:>16.4} {:>+12.4}",
+                        cmp.baseline.device_utilization_gini,
+                        c.device_utilization_gini,
+                        c.device_utilization_gini - cmp.baseline.device_utilization_gini
+                    );
+                    if !cmp.baseline.device_runs.is_empty() || !c.device_runs.is_empty() {
+                        println!(
+                            "device_runs ({}): {}",
+                            cmp.baseline.policy_version,
+                            fmt_runs(&cmp.baseline.device_runs)
+                        );
+                        println!(
+                            "device_runs ({}): {}",
+                            c.policy_version,
+                            fmt_runs(&c.device_runs)
+                        );
+                    }
+                } else {
+                    println!(
+                        "  device_util_gini: {:.4}",
+                        cmp.baseline.device_utilization_gini
+                    );
+                    if !cmp.baseline.device_runs.is_empty() {
+                        println!("  device_runs:     {}", fmt_runs(&cmp.baseline.device_runs));
+                    }
+                }
             }
         }
         AdminCommand::DeviceUpdate { .. } => {
@@ -1548,17 +1702,13 @@ fn admin(cmd: AdminCommand, json: bool) -> anyhow::Result<()> {
 }
 
 impl Command {
-    /// Refuses text over the server's limits before any request is sent.
+    /// Refuses text over fixed protocol-level limits before any request is sent.
+    ///
+    /// Server-configurable `[defaults]` text fields (`title_chars`, `body_chars`, `note_chars`,
+    /// `handoff_now_chars`, `handoff_field_chars`, `question_chars`) are NOT pre-rejected here:
+    /// the server is the single source of truth so `[defaults]` overrides take effect without
+    /// rebuilding clients, and server-side `record_errors` middleware records violations.
     fn check_text_limits(&self) -> Result<()> {
-        let l = limits();
-        let check_board_title = |title: &str| {
-            ops::check_chars_or(
-                "title",
-                title,
-                l.title_chars,
-                Some(board_proto::BOARD_TITLE_LONGER_TEXT_GOES),
-            )
-        };
         let check_all = |field, values: &[String], max| {
             values
                 .iter()
@@ -1570,23 +1720,6 @@ impl Command {
                 .map_or(Ok(()), |value| check_chars(field, value, max))
         };
         match self {
-            Self::Add(a) => {
-                check_chars("title", &a.title, l.title_chars)?;
-                check_chars("body", &a.body, l.body_chars)?;
-                check_chars("acceptance", &a.acceptance, l.body_chars)?;
-            }
-            Self::Update(a) => {
-                check_opt("title", &a.title, l.title_chars)?;
-                check_opt("body", &a.body, l.body_chars)?;
-                check_opt("acceptance", &a.acceptance, l.body_chars)?;
-                // Named as sent: a drop's reason, otherwise the blocked reason.
-                let reason = if a.status == Some(TaskStatus::Dropped) {
-                    "reason"
-                } else {
-                    "blocked_reason"
-                };
-                check_opt(reason, &a.reason, l.note_chars)?;
-            }
             Self::Done(a) => {
                 for values in [&a.checks, &a.commits, &a.prs, &a.artifacts] {
                     check_all("evidence value", values, EVIDENCE_VALUE_CHARS_MAX)?;
@@ -1595,31 +1728,13 @@ impl Command {
                     check_chars("summary", summary, SUMMARY_CHARS_MAX)?;
                 }
             }
-            Self::Note { text, .. } => check_chars("text", text, l.note_chars)?,
-            Self::Handoff {
-                now,
-                next,
-                blockers,
-                ..
-            } => {
-                check_opt("now", now, l.handoff_now_max())?;
-                check_opt("next", next, l.handoff_field_chars)?;
-                check_chars("blockers", blockers, l.handoff_field_chars)?;
-            }
-            Self::Ask {
-                question, options, ..
-            } => {
-                check_chars("question", question, l.question_chars)?;
+            Self::Ask { options, .. } => {
                 check_all("option", options, ASK_OPTION_CHARS_MAX)?;
             }
-            Self::Answer { answer, .. } => check_chars("answer", answer, l.question_chars)?,
             Self::Errors { grep, .. } => check_opt("q", grep, board_proto::ERRORS_Q_CHARS_MAX)?,
             Self::Ls(a) => check_opt("q", &a.search, board_proto::TASKS_Q_CHARS_MAX)?,
             Self::Feedback {
-                about,
-                signature,
-                text,
-                ..
+                about, signature, ..
             } => {
                 // A plain error, not reported: the server answers an over-long about
                 // with `about "…" is not a setup name`, under another signature.
@@ -1628,12 +1743,6 @@ impl Command {
                         .map_err(|err| anyhow::anyhow!("{err}"))?;
                 }
                 check_opt("signature", signature, FEEDBACK_SIGNATURE_MAX)?;
-                ops::check_chars_or(
-                    "text",
-                    text.trim(),
-                    l.body_chars,
-                    Some(board_proto::FEEDBACK_LONGER_TEXT_GOES),
-                )?;
             }
             Self::Resolve {
                 forwarded,
@@ -1644,16 +1753,6 @@ impl Command {
                 check_opt("reason", forwarded, RESOLUTION_REASON_CHARS_MAX)?;
                 check_opt("reason", declined, RESOLUTION_REASON_CHARS_MAX)?;
                 check_opt("reason", fixed, RESOLUTION_REASON_CHARS_MAX)?;
-            }
-            Self::Board(BoardCommand::Create { title, goal, .. }) => {
-                check_board_title(title)?;
-                check_chars("goal", goal, l.body_chars)?;
-            }
-            Self::Board(BoardCommand::Update { title, goal, .. }) => {
-                if let Some(title) = title {
-                    check_board_title(title)?;
-                }
-                check_opt("goal", goal, l.body_chars)?;
             }
             Self::Steer { message, .. } => {
                 check_chars(
@@ -1681,23 +1780,11 @@ impl Command {
     /// the server records its errors.
     fn checked_route(&self) -> Option<&'static str> {
         Some(match self {
-            Self::Add(_) => "POST /v1/tasks",
-            Self::Update(_) => "PATCH /v1/tasks/{id}",
             Self::Done(_) => "POST /v1/tasks/{id}/done",
-            Self::Note { .. } => "POST /v1/tasks/{id}/notes",
-            // Without both, it shows the handoff and sends no text.
-            Self::Handoff {
-                now: Some(_),
-                next: Some(_),
-                ..
-            } => "PUT /v1/agents/{id}/handoff",
             Self::Ask { .. } => "POST /v1/asks",
-            Self::Answer { .. } => "POST /v1/asks/{id}/answer",
             Self::Errors { .. } => "GET /v1/errors",
             Self::Feedback { .. } => "POST /v1/feedback",
             Self::Resolve { .. } => "POST /v1/feedback/{id}/resolve",
-            Self::Board(BoardCommand::Create { .. }) => "POST /v1/boards",
-            Self::Board(BoardCommand::Update { .. }) => "PATCH /v1/boards/{slug}",
             Self::Steer { .. } => "POST /v1/runs/{id}/steer",
             Self::Cancel { .. } => "POST /v1/runs/{id}/cancel",
             _ => return None,
@@ -1746,6 +1833,8 @@ impl Command {
                 | Self::Note { .. }
                 | Self::Handoff { .. }
                 | Self::Lease { .. }
+                | Self::Leases { mine: true, .. }
+                | Self::Unlease { .. }
                 | Self::Ask { .. }
                 | Self::Join { .. }
                 | Self::Snapshot { .. }
@@ -1822,6 +1911,7 @@ async fn report_refusal(ctx: &Ctx, route: &str, refused: &ops::Refused) {
     }
 }
 
+#[allow(clippy::disallowed_methods)] // CLI wall-clock boundary
 async fn dispatch(cli: Cli) -> Result<()> {
     let home = Home::from_env()?;
     let json = cli.json;
@@ -1911,10 +2001,17 @@ async fn dispatch(cli: Cli) -> Result<()> {
             ops::runs(&ctx()?, &filter, chrono::Utc::now()).await?
         }
         Command::Logs(a) => {
-            if a.follow {
-                return ops::run_logs_follow(&ctx()?, &a.id, a.after_seq, a.limit, json).await;
+            if a.raw {
+                return ops::run_logs_transcript_raw(&ctx()?, &a.id).await;
             }
-            ops::run_logs(&ctx()?, &a.id, a.after_seq, a.limit).await?
+            if a.transcript || a.entry.is_some() {
+                ops::run_logs_transcript(&ctx()?, &a.id, a.entry.map(std::num::NonZeroUsize::get))
+                    .await?
+            } else if a.follow {
+                return ops::run_logs_follow(&ctx()?, &a.id, a.after_seq, a.limit, json).await;
+            } else {
+                ops::run_logs(&ctx()?, &a.id, a.after_seq, a.limit).await?
+            }
         }
         Command::Steer { id, message } => ops::steer_run(&ctx()?, &id, message).await?,
         Command::Cancel { id, reason } => ops::cancel_run(&ctx()?, &id, reason).await?,
@@ -1948,7 +2045,8 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Command::Ls(a) => {
             let query = TaskQuery {
                 board: a.board,
-                status: a.status,
+                status: None,
+                statuses: a.status,
                 owner: a.owner,
                 ready: a.ready.then_some(true),
                 proposal: a.proposals.then_some(true),
@@ -2009,7 +2107,11 @@ async fn dispatch(cli: Cli) -> Result<()> {
             };
             ops::task_add(&ctx()?, new).await?
         }
-        Command::Claim { id } => ops::task_action(&ctx()?, &id, "claim").await?,
+        Command::Claim {
+            id,
+            accept,
+            verdict,
+        } => ops::task_claim(&ctx()?, &id, accept, verdict).await?,
         Command::Release { id } => ops::task_action(&ctx()?, &id, "release").await?,
         Command::Take { id } => ops::task_action(&ctx()?, &id, "take").await?,
         Command::Update(a) => {
@@ -2102,7 +2204,32 @@ async fn dispatch(cli: Cli) -> Result<()> {
             task,
             dir,
             ttl_secs,
-        } => ops::lease_paths(&ctx()?, globs, task, dir, ttl_secs).await?,
+            release,
+            force,
+        } => {
+            if !release.is_empty() {
+                let targets = release
+                    .iter()
+                    .map(|raw| ops::LeaseReleaseTarget::parse_cli(raw))
+                    .collect();
+                ops::release_leases(&ctx()?, targets, dir).await?
+            } else {
+                ops::lease_paths(&ctx()?, globs, task, dir, ttl_secs, force).await?
+            }
+        }
+        Command::Leases {
+            board,
+            mine,
+            task,
+            repo,
+        } => ops::leases(&ctx()?, board, mine, task, repo).await?,
+        Command::Unlease { targets, dir } => {
+            let targets = targets
+                .iter()
+                .map(|raw| ops::LeaseReleaseTarget::parse_cli(raw))
+                .collect();
+            ops::release_leases(&ctx()?, targets, dir).await?
+        }
         Command::Ask {
             question,
             board,
@@ -2293,11 +2420,23 @@ async fn dispatch(cli: Cli) -> Result<()> {
             let ctx = Ctx::load_user_login(agent()?)?;
             ops::task_approved_take(&ctx, &id, said).await?
         }
+        Command::Approved(ApprovedCommand::Accept {
+            id,
+            priority,
+            rank_top,
+            claim,
+            said,
+        }) => {
+            // The user's login, not the session's device token; the agent is recorded.
+            let ctx = Ctx::load_user_login(agent()?)?;
+            ops::task_approved_accept(&ctx, &id, priority, rank_top, claim, said).await?
+        }
         Command::Log {
             board,
             since,
+            types,
             limit,
-        } => ops::log(&ctx()?, since, board.as_ref(), Some(limit)).await?,
+        } => ops::log(&ctx()?, since, board.as_ref(), &types, Some(limit)).await?,
         Command::Snapshot {
             kind,
             format,
@@ -2569,8 +2708,12 @@ mod tests {
         assert!(help.contains("Pending proposals"), "{help}");
         assert!(help.contains("proposals to review"), "{help}");
         assert!(help.contains("cannot be claimed"), "{help}");
+        assert!(help.contains("--accept"), "{help}");
+        assert!(help.contains("--verdict"), "{help}");
+        assert!(help.contains("two judges"), "{help}");
         assert!(help.contains("verdict:"), "{help}");
         assert!(help.contains("board update <id> --auto true"), "{help}");
+        assert!(help.contains("board approved accept"), "{help}");
     }
 
     #[test]
@@ -2615,7 +2758,10 @@ mod tests {
         let mut cmd = command();
         for (args, shape) in [
             (&["asks"][..], "a JSON array of asks"),
-            (&["log"], "{events: [...], next_since}"),
+            (
+                &["log"],
+                "{events: [{seq, at, actor, board, task, type, payload}], next_since}",
+            ),
             (&["board", "delete"], "{deleted: slug}"),
         ] {
             let err = cmd
@@ -2630,24 +2776,15 @@ mod tests {
     fn every_refusal_names_a_route_the_server_records() {
         let long = "x".repeat(limits().body_chars + 1);
         let long = long.as_str();
+        // Fixed protocol-level limits are still checked before sending and name a route.
         let cases: &[&[&str]] = &[
-            &["add", long],
-            &["add", "t", "--body", long],
-            &["update", "factory-1", "--title", long],
-            &["update", "factory-1", "--body", long],
             &["done", "factory-1", "--pr", long],
             &["done", "factory-1", "--pr", "x", "--summary", long],
             &["done", "factory-1", long, "--pr", "x"],
-            &["note", "factory-1", long],
-            &["handoff", "--now", long, "--next", "x"],
-            &["handoff", "set", "--now", long, "--next", "x"],
-            &["ask", long],
-            &["answer", "7", long],
+            &["ask", "Which?", "--option", long],
             &["errors", "--grep", long],
-            &["feedback", long],
+            &["feedback", "--signature", long, "x"],
             &["resolve", "board-feedback-1", "--declined", long],
-            &["board", "create", "factory", "--title", long],
-            &["board", "update", "factory", "--goal", long],
         ];
         let parse = |args: &[&str]| Cli::try_parse_from([&["board"][..], args].concat()).unwrap();
         for args in cases {
@@ -2665,11 +2802,33 @@ mod tests {
             );
         }
 
-        // Not reported: a handoff that only shows, and an about the server refuses with
-        // another message.
-        let show = parse(&["handoff", "--blockers", long]);
-        assert!(show.command.check_text_limits().is_err());
-        assert_eq!(show.command.checked_route(), None);
+        // Server-configurable [defaults] fields are NOT pre-rejected by the CLI, so a server
+        // with custom [defaults] limits governs writes directly without rebuilding clients.
+        let server_governed: &[&[&str]] = &[
+            &["add", long],
+            &["add", "t", "--body", long],
+            &["update", "factory-1", "--title", long],
+            &["update", "factory-1", "--body", long],
+            &["update", "factory-1", "--reason", long],
+            &["note", "factory-1", long],
+            &["handoff", "--now", long, "--next", "x"],
+            &["handoff", "set", "--now", "x", "--next", long],
+            &["handoff", "--blockers", long],
+            &["ask", long],
+            &["answer", "7", long],
+            &["feedback", long],
+            &["board", "create", "factory", "--title", long],
+            &["board", "update", "factory", "--goal", long],
+        ];
+        for args in server_governed {
+            let cli = parse(args);
+            assert!(
+                cli.command.check_text_limits().is_ok(),
+                "{args:?}: server-configurable field must not be pre-rejected by CLI"
+            );
+        }
+
+        // Not reported: an over-long `about` (server refuses it with a different message).
         let about = parse(&["feedback", "--about", long, "x"]);
         let err = about.command.check_text_limits().unwrap_err();
         assert!(err.downcast_ref::<ops::Refused>().is_none(), "{err}");
@@ -2950,6 +3109,51 @@ mod tests {
         assert!(logs.follow);
         assert_eq!(logs.after_seq, Some(5));
         assert_eq!(logs.limit, Some(100));
+        assert!(!logs.transcript);
+        assert_eq!(logs.entry, None);
+        assert!(!logs.raw);
+
+        let cli = Cli::try_parse_from([
+            "board",
+            "logs",
+            "run-01a2b3",
+            "--transcript",
+            "--entry",
+            "3",
+        ])
+        .unwrap();
+        let Command::Logs(logs) = cli.command else {
+            panic!("expected logs");
+        };
+        assert!(logs.transcript);
+        assert_eq!(logs.entry.map(std::num::NonZeroUsize::get), Some(3));
+        assert!(!logs.raw);
+
+        let cli =
+            Cli::try_parse_from(["board", "logs", "run-01a2b3", "--transcript", "--raw"]).unwrap();
+        let Command::Logs(logs) = cli.command else {
+            panic!("expected logs");
+        };
+        assert!(logs.transcript);
+        assert!(logs.raw);
+
+        assert!(
+            Cli::try_parse_from([
+                "board",
+                "logs",
+                "run-01a2b3",
+                "--transcript",
+                "--entry",
+                "0"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["board", "logs", "run-01a2b3", "-f", "--transcript"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["board", "logs", "run-01a2b3", "--entry", "1", "--raw"]).is_err()
+        );
 
         let cli = Cli::try_parse_from(["board", "steer", "run-01a2b3", "focus on tests"]).unwrap();
         assert!(matches!(cli.command, Command::Steer { .. }));
@@ -3021,6 +3225,68 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn cli_parses_leases_unlease_and_lease_release_and_force_flags() {
+        let cli = Cli::try_parse_from([
+            "board",
+            "leases",
+            "--board",
+            "agent-board",
+            "--mine",
+            "--task",
+            "agent-board-366",
+            "--repo",
+            "github.com/syz51/agent-board",
+        ])
+        .unwrap();
+        let Command::Leases {
+            board,
+            mine,
+            task,
+            repo,
+        } = cli.command
+        else {
+            panic!("expected leases");
+        };
+        assert_eq!(board.unwrap().as_str(), "agent-board");
+        assert!(mine);
+        assert_eq!(task.unwrap().as_str(), "agent-board-366");
+        assert_eq!(repo.as_deref(), Some("github.com/syz51/agent-board"));
+
+        let cli = Cli::try_parse_from(["board", "unlease", "42", "main-merge"]).unwrap();
+        let Command::Unlease { targets, dir } = cli.command else {
+            panic!("expected unlease");
+        };
+        assert_eq!(targets, vec!["42", "main-merge"]);
+        assert!(dir.is_none());
+
+        let cli =
+            Cli::try_parse_from(["board", "lease", "--release", "#42", "main-merge"]).unwrap();
+        let Command::Lease {
+            globs,
+            release,
+            force,
+            ..
+        } = cli.command
+        else {
+            panic!("expected lease");
+        };
+        assert!(globs.is_empty());
+        assert_eq!(release, vec!["#42", "main-merge"]);
+        assert!(!force);
+
+        let cli = Cli::try_parse_from(["board", "lease", "--force", "list"]).unwrap();
+        let Command::Lease { globs, force, .. } = cli.command else {
+            panic!("expected lease");
+        };
+        assert_eq!(globs, vec!["list"]);
+        assert!(force);
+
+        assert!(Cli::try_parse_from(["board", "lease"]).is_err());
+        assert!(Cli::try_parse_from(["board", "lease", "src/**", "--release", "42"]).is_err());
+        assert!(Cli::try_parse_from(["board", "lease", "--release", "42", "--force"]).is_err());
     }
 
     #[test]
@@ -3133,8 +3399,14 @@ mod tests {
         // Alias subcommand help keeps its `--json` shape.
         let mut cmd = command();
         for (alias, shape) in [
-            ("list", "a JSON array of tasks"),
-            ("lease-paths", "{leases: [...], conflicts: [...], warning?}"),
+            (
+                "list",
+                "a JSON array of task objects [{id, board, title, status, priority, owner, ready, ...}]",
+            ),
+            (
+                "lease-paths",
+                "{leases: [...], conflicts: [...], warning?}, or {released: [...]} with --release",
+            ),
         ] {
             let err = cmd
                 .try_get_matches_from_mut(["board", alias, "--help"])

@@ -28,7 +28,8 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context as _, Result};
 use axum::body::{Body, Bytes};
-use axum::extract::{Request, State};
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse as _, Response};
 use board_proto::{
@@ -568,7 +569,9 @@ pub fn start_with_drain(
         .route(STATUS_PATH, axum::routing::get(status))
         .route(
             DRAIN_PATH,
-            axum::routing::get(drain_status).post(request_drain),
+            axum::routing::get(drain_status)
+                .post(request_drain)
+                .layer(DefaultBodyLimit::max(DRAIN_BODY_MAX)),
         )
         .fallback(relay)
         .with_state(upstream);
@@ -745,6 +748,7 @@ impl Upstream {
 
     /// Asks for the server's health on two connections at once, opening or keeping them, and
     /// prunes stale interactive `resource_ledger` entries left by crashed sessions.
+    #[allow(clippy::disallowed_methods)] // relay warm-up wall-clock boundary
     async fn warm(&self) {
         if let Some(db) = self.db.clone() {
             let now = Utc::now();
@@ -799,6 +803,7 @@ fn validate_drain_request(req: &DrainRequest) -> std::result::Result<(), &'stati
 }
 
 /// `GET /relay/drain`: returns the daemon's current external drain status.
+#[allow(clippy::disallowed_methods)] // HTTP relay drain status wall-clock boundary
 async fn drain_status(State(up): State<Arc<Upstream>>) -> Response {
     axum::Json(up.drain.status(Utc::now())).into_response()
 }
@@ -806,24 +811,24 @@ async fn drain_status(State(up): State<Arc<Upstream>>) -> Response {
 /// `POST /relay/drain`: requests bounded graceful ACP drain before restarting `board watch`.
 /// Pauses new pull claims immediately, wakes the daemon loop to evaluate active ACP runs and
 /// write Trail Rule records, waits briefly for acknowledgement, and returns [`DrainStatus`].
-async fn request_drain(State(up): State<Arc<Upstream>>, body: Bytes) -> Response {
-    if body.len() > DRAIN_BODY_MAX {
-        return refuse(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "drain request body must be at most 4 KiB",
-        );
-    }
-    let req: DrainRequest = if body.iter().all(u8::is_ascii_whitespace) {
-        DrainRequest::default()
-    } else {
-        match serde_json::from_slice(&body) {
-            Ok(req) => req,
-            Err(_) => {
-                return refuse(
-                    StatusCode::BAD_REQUEST,
-                    "drain request must be JSON with optional timeout_secs, target_commit, and reason",
-                );
-            }
+#[allow(clippy::disallowed_methods)] // HTTP relay drain request wall-clock boundary
+async fn request_drain(
+    State(up): State<Arc<Upstream>>,
+    payload: std::result::Result<axum::Json<DrainRequest>, JsonRejection>,
+) -> Response {
+    let axum::Json(req) = match payload {
+        Ok(json) => json,
+        Err(err) if err.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return refuse(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "drain request body must be at most 4 KiB",
+            );
+        }
+        Err(_) => {
+            return refuse(
+                StatusCode::BAD_REQUEST,
+                "drain request must be JSON with optional timeout_secs, target_commit, and reason",
+            );
         }
     };
     if let Err(msg) = validate_drain_request(&req) {
@@ -969,6 +974,7 @@ fn apply_ledger_action(
 
 /// Forwards one hook request: the route and query, the caller's agent and the JSON body,
 /// with the device token; nothing else the caller sent.
+#[allow(clippy::disallowed_methods)] // HTTP relay request wall-clock boundary
 async fn relay(State(up): State<Arc<Upstream>>, req: Request) -> Response {
     let (parts, body) = req.into_parts();
     let agent = parts

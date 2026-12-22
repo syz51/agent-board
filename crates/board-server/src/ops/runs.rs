@@ -1843,12 +1843,24 @@ impl ManagedTerminalState {
     }
 }
 
+/// Latest terminal event sequence for a managed run, excluding live `cancel_requested`
+/// events emitted while the run is still active.
+pub(crate) const TERMINAL_RUN_EVENT_SEQ_SQL: &str = "\
+    SELECT MAX(seq) FROM events \
+    WHERE json_extract(payload, '$.run_id') = ?1 \
+      AND ( \
+          (type = 'run_cancelled' \
+           AND COALESCE(json_extract(payload, '$.status'), '') != 'cancel_requested') \
+          OR (type = 'run_updated' \
+              AND json_extract(payload, '$.to') IN ('succeeded', 'failed', 'preempted', 'cancelled')) \
+      )";
+
 /// Returns `true` when `agent` has shown newer activity or an explicit `running` state
 /// transition after `run_id` reached its terminal state (e.g. an interactive resume of a
 /// previously managed T3 thread), so background reconciliation and review-readiness checks
 /// leave `running` intact. Post-terminal metadata patches (e.g. `transcript_uri`/`outcome`)
-/// do not advance `terminal_seq`.
-fn resumed_after_terminal_run(
+/// and live `cancel_requested` events do not advance `terminal_seq`.
+pub(crate) fn resumed_after_terminal_run(
     cx: &Ctx<'_>,
     agent: &AgentId,
     run_id: &RunId,
@@ -1860,13 +1872,7 @@ fn resumed_after_terminal_run(
     }
     let terminal_seq: Option<i64> = cx
         .db
-        .prepare_cached(
-            "SELECT MAX(seq) FROM events \
-             WHERE (type = 'run_cancelled' \
-                    OR (type = 'run_updated' \
-                        AND json_extract(payload, '$.to') IN ('succeeded', 'failed', 'preempted', 'cancelled'))) \
-               AND json_extract(payload, '$.run_id') = ?1",
-        )?
+        .prepare_cached(TERMINAL_RUN_EVENT_SEQ_SQL)?
         .query_row([run_id.as_str()], |r| r.get(0))?;
     let Some(terminal_seq) = terminal_seq else {
         return Ok(false);
@@ -2566,17 +2572,28 @@ fn is_registered_reviewer(
 ///
 /// Returns `Ok(Some(note))` if and only if:
 /// 1. The task is currently in `review`.
-/// 2. Its newest `decision` note carrying a `review:` verdict was written **after** the
-///    task's latest move to `review`.
-/// 3. That verdict is `review: pass` (a `review: fail` or `review: void`—even from a run
-///    that exited `succeeded`—never counts as a standing pass).
+/// 2. Its newest `decision` note carrying an authoritative `review:` verdict was written
+///    **after** the task's latest move to `review` (non-dispatcher `review: void` notes are
+///    ignored because only `dispatch:<device>` may void a review pass).
+/// 3. That verdict is `review: pass` (a `review: fail` or a dispatcher `review: void`—even
+///    from a run that exited `succeeded`—never counts as a standing pass).
 /// 4. The note's author is not the task's owner and matches either a registered `review`
 ///    [`Run`] for `task_id` (on any device) or a legacy registered review judge.
 pub(crate) fn standing_review_pass(cx: &Ctx<'_>, task_id: &TaskId) -> Result<Option<Note>> {
     let task = get_task(cx, task_id)?;
+    standing_review_pass_for_task(cx, &task)
+}
+
+/// Like [`standing_review_pass`], using an already-loaded [`Task`] instead of re-fetching it
+/// from SQLite.
+pub(crate) fn standing_review_pass_for_task(
+    cx: &Ctx<'_>,
+    task: &board_proto::Task,
+) -> Result<Option<Note>> {
     if task.status != TaskStatus::Review {
         return Ok(None);
     }
+    let task_id = &task.id;
     let latest_review: Option<(i64, i64)> = cx
         .db
         .prepare_cached(
@@ -2626,6 +2643,9 @@ pub(crate) fn standing_review_pass(cx: &Ctx<'_>, task_id: &TaskId) -> Result<Opt
 
     let Some((note, note_seq, verdict)) = decision_notes.into_iter().find_map(|(note, seq)| {
         let verdict = review_verdict(&note.text)?;
+        if verdict == ReviewVerdict::Void && note.agent.source() != AgentSource::Dispatch {
+            return None;
+        }
         Some((note, seq, verdict))
     }) else {
         return Ok(None);
@@ -3947,23 +3967,31 @@ pub(crate) fn cancel(
     })
 }
 
+/// SQL for [`prune_run_events`]: drives from distinct `run_id` values still present in
+/// `run_events` (covering PK scan) and probes `runs` by primary key instead of scanning
+/// the entire `runs` table every minute.
+pub(crate) const PRUNE_RUN_EVENTS_SQL: &str = "\
+    DELETE FROM run_events \
+    WHERE run_id IN ( \
+        SELECT re.run_id \
+        FROM (SELECT DISTINCT run_id FROM run_events) re \
+        JOIN runs r ON r.id = re.run_id \
+        WHERE r.state IN ('succeeded', 'failed', 'preempted', 'orphaned', 'cancelled') \
+          AND ( \
+              (r.transcript_uri IS NOT NULL AND COALESCE(r.updated_at, r.ended_at, r.created_at) <= ?1) \
+              OR COALESCE(r.ended_at, r.updated_at, r.created_at) <= ?2 \
+          ) \
+    )";
+
 /// Prunes `run_events` for terminal runs older than retention (7 days after `ended_at`), or
 /// once `transcript_uri` has been recorded and the 1-hour grace period has elapsed.
 pub(crate) fn prune_run_events(cx: &Ctx<'_>) -> Result<usize> {
     let now = cx.now_ms();
     let archived_cutoff = now.saturating_sub(RUN_EVENTS_ARCHIVED_GRACE_MS);
     let retention_cutoff = now.saturating_sub(RUN_EVENTS_RETENTION_MS);
-    let removed = cx.db.execute(
-        "DELETE FROM run_events \
-         WHERE run_id IN ( \
-             SELECT id FROM runs \
-             WHERE state IN ('succeeded', 'failed', 'preempted', 'orphaned', 'cancelled') \
-               AND ( \
-                   (transcript_uri IS NOT NULL AND COALESCE(updated_at, ended_at, created_at) <= ?1) \
-                   OR COALESCE(ended_at, updated_at, created_at) <= ?2 \
-               ) \
-         )",
-        params![archived_cutoff, retention_cutoff],
-    )?;
+    let removed = cx
+        .db
+        .prepare_cached(PRUNE_RUN_EVENTS_SQL)?
+        .execute(params![archived_cutoff, retention_cutoff])?;
     Ok(removed)
 }

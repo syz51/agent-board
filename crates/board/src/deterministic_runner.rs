@@ -21,12 +21,12 @@ use serde_json::{Value, json};
 
 use crate::client::{Client, error_code};
 use crate::daemon::judges::{
-    AFTER_MERGE_READY_NOTE, AdvanceOutcome, DispatchAskOutcome, JUDGE_NOTE, Merge, PR_HOLD_WAIT,
-    PassedPr, ReviewVerdict, advance_pr, after_merge_checks, after_merge_loop_detected,
+    AFTER_MERGE_READY_NOTE, AdvanceOutcome, DispatchAskOutcome, JUDGE_NOTE, Merge, PassedPr,
+    ReviewVerdict, advance_pr, after_merge_checks, after_merge_loop_detected,
     after_merge_ready_info, check_shared_pr_merge_gate, collect_pass_checks,
-    format_after_merge_ready_note, handle_dispatch_ask_answer, has_after_merge_ready_note_after,
-    invalidates_review_pass, parked_in_review_at, passed_pr, passed_summary, reopen_passed_task,
-    review_verdict,
+    decision_review_verdict, format_after_merge_ready_note, handle_dispatch_ask_answer,
+    has_after_merge_ready_note_after, invalidates_review_pass, parked_in_review_at, passed_pr,
+    passed_summary, reopen_passed_task,
 };
 use crate::daemon::{Worker, add_note, clip_note, reopen_held_task};
 use crate::gh::{Checks, Gh, PrState, PullRequest};
@@ -50,12 +50,38 @@ pub const DET_AFTER_MERGE_FALLBACK_PREFIX: &str =
 pub const DET_AFTER_MERGE_SKIPPED_PREFIX: &str =
     "note: deterministic after-merge deploy skipped unreachable device(s)";
 
+/// Trail Rule `note` prefix posted once per `review: pass` when deterministic after-merge
+/// deploy waits passively for a manual `workflow_dispatch` `main` CI `image` check because
+/// the repository's `ci.yml` has no automatic `push`/`schedule` trigger on `main`.
+pub const DET_AFTER_MERGE_PASSIVE_WAIT_PREFIX: &str =
+    "note: deterministic after-merge deploy waiting passively for manual main CI image";
+
+/// Trail Rule `note` prefix posted once per `review: pass` when deterministic after-merge
+/// deploy defers on transient server upgrade lock contention (such as a concurrent manual
+/// `deploy/upgrade.sh --yes --ci main` rollout).
+pub const DET_AFTER_MERGE_LOCK_WAIT_PREFIX: &str =
+    "note: deterministic after-merge deploy waiting for server upgrade lock";
+
 /// Line prefix printed by `deploy/upgrade.sh --skip-unreachable` on stdout when one or more
 /// non-server devices could not be reached over SSH (exit 3).
 const SKIPPED_SUMMARY_PREFIX: &str = "left out because ssh could not connect:";
 
 /// Maximum wall-clock timeout for a deterministic `deploy/upgrade.sh --yes <sha>` execution.
 const DEPLOY_UPGRADE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// How long deterministic after-merge deploy waits for a green `main` CI `image` check
+/// before falling back to an LLM `AfterMerge` judge when a repository's `ci.yml` has
+/// automatic `main` triggers (`push` or `schedule`). Repositories with manual-only
+/// `workflow_dispatch` `main` CI wait passively without falling back on this timer.
+pub const DEPLOY_IMAGE_WAIT: chrono::TimeDelta = chrono::TimeDelta::minutes(90);
+
+/// How long deterministic after-merge deploy retries transient server upgrade lock
+/// contention (measured from the first lock-contention hit after `review: pass`) before
+/// falling back to an LLM `AfterMerge` judge. Measuring from first lock contention rather
+/// than from merge time keeps a task that waited hours passively for a manual batch deploy
+/// from falsely falling back if it polls while `deploy/upgrade.sh --yes --ci main` is still
+/// finishing its rollout.
+pub const DEPLOY_LOCK_WAIT: chrono::TimeDelta = chrono::TimeDelta::minutes(30);
 
 /// Grace period after sending `SIGTERM` to `deploy/upgrade.sh`'s process group on timeout so
 /// its `EXIT`/`TERM` trap can release the server upgrade lock before falling back to `SIGKILL`.
@@ -90,6 +116,411 @@ pub(crate) fn has_det_after_merge_fallback_note_after(detail: &TaskDetail, pass_
             && n.agent.source() == AgentSource::Dispatch
             && n.text.starts_with(DET_AFTER_MERGE_FALLBACK_PREFIX)
     })
+}
+
+/// Whether a dispatcher (`dispatch:*`) has already posted a deterministic after-merge
+/// passive-wait Trail Rule note on `detail` after `pass_id`.
+fn has_passive_deploy_wait_note_after(detail: &TaskDetail, pass_id: i64) -> bool {
+    detail.notes.iter().any(|n| {
+        n.id > pass_id
+            && n.agent.source() == AgentSource::Dispatch
+            && n.text.starts_with(DET_AFTER_MERGE_PASSIVE_WAIT_PREFIX)
+    })
+}
+
+/// Timestamp of the first deterministic after-merge lock-wait Trail Rule note posted by a
+/// dispatcher (`dispatch:*`) on `detail` after `pass_id`, if any.
+fn first_lock_wait_note_after(detail: &TaskDetail, pass_id: i64) -> Option<Timestamp> {
+    detail
+        .notes
+        .iter()
+        .find(|n| {
+            n.id > pass_id
+                && n.agent.source() == AgentSource::Dispatch
+                && n.text.starts_with(DET_AFTER_MERGE_LOCK_WAIT_PREFIX)
+        })
+        .map(|n| n.at)
+}
+
+/// How the target repository triggers `main` builds of `.github/workflows/ci.yml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MainCiTriggerMode {
+    /// `ci.yml` declares an automatic `main` trigger (`push` or `schedule`), or could not be
+    /// inspected; pending `image` checks fall back to the LLM `AfterMerge` judge after
+    /// `DEPLOY_IMAGE_WAIT` (90m single / 180m train).
+    Automatic,
+    /// `ci.yml` declares `workflow_dispatch` (or `repository_dispatch`) with no `push` or
+    /// `schedule` trigger; pending `image` checks wait passively for a manual batch deploy
+    /// without timing out into an LLM `AfterMerge` fallback.
+    ManualOnly,
+}
+
+fn strip_yaml_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+        } else if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else {
+            match b {
+                b'\'' => in_single = true,
+                b'"' => in_double = true,
+                b'#' if i == 0 || matches!(bytes[i - 1], b' ' | b'\t') => {
+                    return &line[..i];
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    line
+}
+
+fn unquote_yaml_token(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('\'') && trimmed.ends_with('\''))
+            || (trimmed.starts_with('"') && trimmed.ends_with('"')))
+    {
+        trimmed[1..trimmed.len() - 1].trim()
+    } else {
+        trimmed
+    }
+}
+
+fn flow_delimiters_balanced(text: &str, open: u8, close: u8) -> bool {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut seen_open = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+        } else if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else if b == b'\'' {
+            in_single = true;
+        } else if b == b'"' {
+            in_double = true;
+        } else if b == open {
+            seen_open = true;
+            depth += 1;
+        } else if b == close {
+            depth = depth.saturating_sub(1);
+            if seen_open && depth == 0 {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn parse_flow_mapping_keys(flow: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut depth = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut key_start: Option<usize> = None;
+    let bytes = flow.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b'{' => {
+                depth += 1;
+                if depth == 1 {
+                    key_start = Some(i + 1);
+                }
+            }
+            b'[' => depth += 1,
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    break;
+                }
+            }
+            b':' if depth == 1 => {
+                if let Some(start) = key_start.take() {
+                    let key = unquote_yaml_token(&flow[start..i]);
+                    if !key.is_empty() {
+                        keys.push(key.to_ascii_lowercase());
+                    }
+                }
+            }
+            b',' if depth == 1 => {
+                key_start = Some(i + 1);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    keys
+}
+
+/// Classifies a GitHub Actions workflow YAML (`ci.yml`) by its top-level `on:` triggers.
+/// Returns [`MainCiTriggerMode::ManualOnly`] when `on:` declares manual dispatch
+/// (`workflow_dispatch` or `repository_dispatch`) and neither `push` nor `schedule`.
+fn classify_workflow_main_ci_mode(yaml: &str) -> MainCiTriggerMode {
+    let lines: Vec<&str> = yaml.lines().collect();
+    let mut triggers: Vec<String> = Vec::new();
+    let mut idx = 0usize;
+    while idx < lines.len() {
+        let cleaned = strip_yaml_comment(lines[idx]);
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() || trimmed == "---" || trimmed == "..." {
+            idx += 1;
+            continue;
+        }
+        let indent = cleaned.bytes().take_while(|&b| b == b' ').count();
+        if indent != 0 {
+            idx += 1;
+            continue;
+        }
+        let Some((raw_key, rest)) = cleaned.split_once(':') else {
+            idx += 1;
+            continue;
+        };
+        if !unquote_yaml_token(raw_key).eq_ignore_ascii_case("on") {
+            idx += 1;
+            continue;
+        }
+        let rest = rest.trim();
+        if !rest.is_empty() {
+            if rest.starts_with('[') {
+                let mut combined = rest.to_owned();
+                let mut j = idx + 1;
+                while !flow_delimiters_balanced(&combined, b'[', b']') && j < lines.len() {
+                    combined.push(' ');
+                    combined.push_str(strip_yaml_comment(lines[j]).trim());
+                    j += 1;
+                }
+                if let Some(end) = combined.rfind(']') {
+                    for item in combined[1..end].split(',') {
+                        let tok = unquote_yaml_token(item);
+                        if !tok.is_empty() {
+                            triggers.push(tok.to_ascii_lowercase());
+                        }
+                    }
+                }
+            } else if rest.starts_with('{') {
+                let mut combined = rest.to_owned();
+                let mut j = idx + 1;
+                while !flow_delimiters_balanced(&combined, b'{', b'}') && j < lines.len() {
+                    combined.push(' ');
+                    combined.push_str(strip_yaml_comment(lines[j]).trim());
+                    j += 1;
+                }
+                triggers.extend(parse_flow_mapping_keys(&combined));
+            } else {
+                let tok = unquote_yaml_token(rest);
+                if !tok.is_empty() {
+                    triggers.push(tok.to_ascii_lowercase());
+                }
+            }
+        } else {
+            let mut child_indent: Option<usize> = None;
+            for line in &lines[idx + 1..] {
+                let c = strip_yaml_comment(line);
+                let t = c.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if t == "---" || t == "..." {
+                    break;
+                }
+                let ind = c.bytes().take_while(|&b| b == b' ').count();
+                let is_seq_item = t.starts_with("- ") || t == "-";
+                match child_indent {
+                    None => {
+                        if ind == 0 && !is_seq_item {
+                            break;
+                        }
+                        child_indent = Some(ind);
+                    }
+                    Some(ci) => {
+                        if ind < ci || (ind == 0 && !is_seq_item) {
+                            break;
+                        }
+                        if ind > ci {
+                            continue;
+                        }
+                    }
+                }
+                if let Some(item) = t.strip_prefix("- ") {
+                    let item = item.trim();
+                    let tok = item.split_once(':').map_or(item, |(k, _)| k);
+                    let tok = unquote_yaml_token(tok);
+                    if !tok.is_empty() {
+                        triggers.push(tok.to_ascii_lowercase());
+                    }
+                } else if let Some((k, _)) = t.split_once(':') {
+                    let tok = unquote_yaml_token(k);
+                    if !tok.is_empty() {
+                        triggers.push(tok.to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+        break;
+    }
+
+    if triggers.is_empty() {
+        return MainCiTriggerMode::Automatic;
+    }
+    if triggers.iter().any(|t| t == "push" || t == "schedule") {
+        return MainCiTriggerMode::Automatic;
+    }
+    if triggers
+        .iter()
+        .any(|t| t == "workflow_dispatch" || t == "repository_dispatch")
+    {
+        MainCiTriggerMode::ManualOnly
+    } else {
+        MainCiTriggerMode::Automatic
+    }
+}
+
+/// Reads `.github/workflows/ci.yml` (preferring `origin/main` in git checkouts after fetch,
+/// falling back to the local working tree) and classifies whether `main` CI is automatic or
+/// manual-only (`workflow_dispatch`).
+async fn detect_main_ci_trigger_mode(project: &Path, is_git_repo: bool) -> MainCiTriggerMode {
+    const WORKFLOW_PATHS: [&str; 2] = [".github/workflows/ci.yml", ".github/workflows/ci.yaml"];
+    if is_git_repo {
+        for rel in WORKFLOW_PATHS {
+            let spec = format!("origin/main:{rel}");
+            if let Ok(out) = tokio::process::Command::new("git")
+                .args(["show", &spec])
+                .current_dir(project)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .output()
+                .await
+                && out.status.success()
+            {
+                let yaml = String::from_utf8_lossy(&out.stdout);
+                return classify_workflow_main_ci_mode(&yaml);
+            }
+        }
+    }
+    for rel in WORKFLOW_PATHS {
+        if let Ok(yaml) = tokio::fs::read_to_string(project.join(rel)).await {
+            return classify_workflow_main_ci_mode(&yaml);
+        }
+    }
+    MainCiTriggerMode::Automatic
+}
+
+fn format_passive_deploy_wait_note(
+    now: Timestamp,
+    agent: &AgentId,
+    sha: &str,
+    ready_at: Timestamp,
+    left_checks: &[String],
+) -> String {
+    let waited_mins = (now - ready_at).num_minutes().max(0);
+    let checks = if left_checks.is_empty() {
+        "deploy/upgrade.sh --yes".to_owned()
+    } else {
+        left_checks.join("; ")
+    };
+    clip_note(format!(
+        "{DET_AFTER_MERGE_PASSIVE_WAIT_PREFIX} covering {sha} at {} by {agent} \
+         (waited {waited_mins}m; `.github/workflows/ci.yml` has no automatic `push`/`schedule` \
+         trigger on `main`; left: {checks}). Run `deploy/upgrade.sh --yes --ci main` when ready \
+         for a batch deploy; the next poll will verify `--at-least` and close this task without \
+         LLM fallback.",
+        now.to_rfc3339()
+    ))
+}
+
+fn format_lock_wait_note(
+    now: Timestamp,
+    agent: &AgentId,
+    sha: &str,
+    check_cmd: &str,
+    tail: &str,
+) -> String {
+    clip_note(format!(
+        "{DET_AFTER_MERGE_LOCK_WAIT_PREFIX} at {} by {agent} for {sha} \
+         (command: `{check_cmd}`; retrying up to {}m before LLM fallback): {tail}",
+        now.to_rfc3339(),
+        DEPLOY_LOCK_WAIT.num_minutes()
+    ))
+}
+
+fn image_wait_deferred_reason(mode: MainCiTriggerMode, sha: &str, is_train: bool) -> String {
+    match (mode, is_train) {
+        (MainCiTriggerMode::ManualOnly, true) => format!(
+            "waiting passively for manual main CI `image` job on deploy train tip {sha} (ci.yml has no automatic main trigger)"
+        ),
+        (MainCiTriggerMode::ManualOnly, false) => format!(
+            "waiting passively for manual main CI `image` job on {sha} (ci.yml has no automatic main trigger)"
+        ),
+        (MainCiTriggerMode::Automatic, true) => {
+            format!("waiting for main CI `image` job on deploy train tip {sha}")
+        }
+        (MainCiTriggerMode::Automatic, false) => {
+            format!("waiting for main CI `image` job on {sha}")
+        }
+    }
 }
 
 /// Output of one deterministic `deploy/upgrade.sh --yes <sha>` execution.
@@ -629,6 +1060,156 @@ async fn git_is_ancestor(project: &Path, ancestor: &str, descendant: &str) -> bo
         .is_ok_and(|s| s.success())
 }
 
+async fn git_rev_parse_ref(project: &Path, reference: &str) -> Option<String> {
+    let out = tokio::process::Command::new("git")
+        .args(["rev-parse", "--verify", "--quiet", reference])
+        .current_dir(project)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .to_ascii_lowercase();
+    is_full_hex_sha(&sha).then_some(sha)
+}
+
+fn is_only_cancelled_or_skipped(names: &[String]) -> bool {
+    !names.is_empty()
+        && names.iter().all(|n| {
+            let lower = n.to_ascii_lowercase();
+            lower.ends_with("(cancelled)") || lower.ends_with("(skipped)")
+        })
+}
+
+enum ImageCheckOutcome {
+    /// A verified green `image` check exists on the returned commit SHA (either `target_sha`
+    /// itself or a strict descendant on `origin/main`).
+    Ready(String),
+    /// Waiting for `main` CI `image` on `target_sha` or a newer scheduled `origin/main` build.
+    Pending,
+    /// `main` CI `image` failed on `target_sha` with no green descendant on `origin/main`.
+    Failed(Vec<String>),
+    /// Reading `image` status from GitHub failed.
+    Error(anyhow::Error),
+}
+
+/// Per-poll cache for resolving deployable green `image` commits across a deploy train so
+/// `recent_successful_workflow_shas`, `origin/main`, and each unique SHA's `commit_check_status`
+/// are queried at most once per poll even on 10-task trains.
+struct DeployImageResolver<'a> {
+    gh: &'a dyn Gh,
+    project: &'a Path,
+    is_git_repo: bool,
+    workflow_candidates: Option<Vec<String>>,
+    origin_main: Option<Option<String>>,
+    status_cache: BTreeMap<String, Checks>,
+}
+
+impl<'a> DeployImageResolver<'a> {
+    fn new(gh: &'a dyn Gh, project: &'a Path, is_git_repo: bool) -> Self {
+        Self {
+            gh,
+            project,
+            is_git_repo,
+            workflow_candidates: None,
+            origin_main: None,
+            status_cache: BTreeMap::new(),
+        }
+    }
+
+    async fn check_status(&mut self, pr_url: Option<&str>, sha: &str) -> Result<Checks> {
+        if let Some(cached) = self.status_cache.get(sha) {
+            return Ok(cached.clone());
+        }
+        let status = self
+            .gh
+            .commit_check_status(self.project, pr_url, sha, "image")
+            .await?;
+        self.status_cache.insert(sha.to_owned(), status.clone());
+        Ok(status)
+    }
+
+    async fn load_main_candidates(&mut self, pr_url: Option<&str>) -> (&[String], Option<&str>) {
+        if self.origin_main.is_none() {
+            let head = git_rev_parse_ref(self.project, "origin/main").await;
+            self.origin_main = Some(head);
+        }
+        if self.workflow_candidates.is_none() {
+            let mut candidates = self
+                .gh
+                .recent_successful_workflow_shas(self.project, pr_url, "ci.yml", "main")
+                .await
+                .unwrap_or_default();
+            if let Some(Some(ref head)) = self.origin_main
+                && !candidates.iter().any(|s| s == head)
+            {
+                candidates.push(head.clone());
+            }
+            self.workflow_candidates = Some(candidates);
+        }
+        let candidates = self.workflow_candidates.as_deref().unwrap_or(&[]);
+        let head = self.origin_main.as_ref().and_then(|o| o.as_deref());
+        (candidates, head)
+    }
+
+    /// Checks whether `target_sha` (or, when `is_git_repo`, a newer strict descendant on
+    /// `origin/main` from scheduled/dispatched `ci.yml` runs) already has a passing `image` check.
+    ///
+    /// When `target_sha` itself was superseded on `origin/main` and its check runs were only
+    /// `cancelled`/`skipped`, treats it as [`ImageCheckOutcome::Pending`] so the deploy train
+    /// waits for the newer `origin/main` scheduled image instead of falsely falling back to an
+    /// LLM judge.
+    async fn resolve(&mut self, pr_url: Option<&str>, target_sha: &str) -> ImageCheckOutcome {
+        let direct = self.check_status(pr_url, target_sha).await;
+        if matches!(direct, Ok(Checks::Passed)) {
+            return ImageCheckOutcome::Ready(target_sha.to_owned());
+        }
+
+        let mut origin_main: Option<String> = None;
+        if self.is_git_repo {
+            let (candidates_slice, head_opt) = self.load_main_candidates(pr_url).await;
+            let candidates: Vec<String> = candidates_slice.to_vec();
+            origin_main = head_opt.map(str::to_owned);
+            for candidate in candidates {
+                if candidate == target_sha || !is_full_hex_sha(&candidate) {
+                    continue;
+                }
+                if !git_is_ancestor(self.project, target_sha, &candidate).await {
+                    continue;
+                }
+                if matches!(
+                    self.check_status(pr_url, &candidate).await,
+                    Ok(Checks::Passed)
+                ) {
+                    return ImageCheckOutcome::Ready(candidate);
+                }
+            }
+        }
+
+        match direct {
+            Ok(Checks::Passed) => unreachable!("returned above"),
+            Ok(Checks::Pending) => ImageCheckOutcome::Pending,
+            Ok(Checks::Failed(names)) => {
+                if is_only_cancelled_or_skipped(&names)
+                    && let Some(ref head) = origin_main
+                    && head != target_sha
+                    && git_is_ancestor(self.project, target_sha, head).await
+                {
+                    return ImageCheckOutcome::Pending;
+                }
+                ImageCheckOutcome::Failed(names)
+            }
+            Err(err) => ImageCheckOutcome::Error(err),
+        }
+    }
+}
+
 /// Picks the index of the newest descendant commit in `shas` (ordered oldest-to-newest by
 /// `ready_at`). When multiple entries share the tip SHA, keeps the highest-index (newest)
 /// entry so its `pr_url` is preserved.
@@ -828,18 +1409,43 @@ impl MergeOutcome {
             .and_then(|v| v.get("first_deferred_at"))
             .and_then(Value::as_str);
 
-        if let Self::Deferred { pr_head_sha, .. } = self {
+        if let Self::Deferred {
+            reason,
+            pr_head_sha,
+        } = self
+        {
+            let just_updated_branch = reason == "updated PR branch from base; waiting for checks";
+            let prev_branch_updated = prev_outcome
+                .and_then(|v| v.get("branch_updated"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || prev_outcome
+                    .and_then(|v| v.get("reason"))
+                    .and_then(Value::as_str)
+                    == Some("updated PR branch from base; waiting for checks");
+            let branch_updated = just_updated_branch
+                || (prev_branch_updated
+                    && matches!(
+                        reason.as_str(),
+                        "checks still pending"
+                            | "merge submitted; waiting for GitHub to report merged state"
+                    ));
             let sha_changed = match (prev_sha, pr_head_sha.as_deref()) {
                 (Some(old), Some(new)) => old != new,
                 _ => false,
             };
-            let poll_count = if sha_changed {
+            // Reset `poll_count` and `first_deferred_at` when `pr_head_sha` advances OR when
+            // `gh pr update-branch` just ran (which returns the pre-update `head_oid` before
+            // GitHub's merge commit is read), so the 25m active-head serialization window and
+            // fast 60s poll start cleanly from the branch update.
+            let reset_window = sha_changed || just_updated_branch;
+            let poll_count = if reset_window {
                 1
             } else {
                 prev_poll_count.saturating_add(1)
             };
             let now_rfc3339 = now.to_rfc3339();
-            let first_deferred_at = if sha_changed {
+            let first_deferred_at = if reset_window {
                 now_rfc3339.clone()
             } else {
                 prev_first
@@ -849,6 +1455,9 @@ impl MergeOutcome {
             out["poll_count"] = json!(poll_count);
             out["first_deferred_at"] = json!(first_deferred_at);
             out["last_polled_at"] = json!(now_rfc3339);
+            if branch_updated {
+                out["branch_updated"] = json!(true);
+            }
             if sha_changed && let Some(old) = prev_sha {
                 out["prev_pr_head_sha"] = json!(old);
             }
@@ -914,18 +1523,21 @@ pub(crate) enum StandingReview<'a> {
 /// - a registered managed `review` [`Run`] for this task (on any device), or
 /// - a legacy review judge noted by any device's `dispatch:<device>` agent.
 ///
+/// Only a dispatcher (`dispatch:<device>`) may author `review: void`; a `review: void`
+/// decision note from any other agent is ignored so it neither withdraws a standing pass
+/// nor reopens a task in `review`.
+///
 /// Mirrors `board-server`'s `ops::runs::standing_review_pass` so cross-device handoffs
 /// between worker, reviewer, and merger work seamlessly without trusting unverified notes.
 pub(crate) fn standing_review<'a>(
     detail: &'a TaskDetail,
     review_runs: &[Run],
 ) -> StandingReview<'a> {
-    let newest = detail.notes.iter().rev().find_map(|n| {
-        (n.kind == NoteKind::Decision)
-            .then(|| review_verdict(&n.text))
-            .flatten()
-            .map(|verdict| (n, verdict))
-    });
+    let newest = detail
+        .notes
+        .iter()
+        .rev()
+        .find_map(|n| decision_review_verdict(n).map(|verdict| (n, verdict)));
     let Some((note, verdict)) = newest else {
         return StandingReview::Waits;
     };
@@ -1292,22 +1904,40 @@ impl DeterministicRunner {
         };
         let oldest_ready_at = covered.iter().map(|m| m.ready_at).min().unwrap_or(now);
 
-        // Wait for `main` CI `image` job on `tip_sha` before deploying. Measure `tip_sha`'s
-        // pending timeout from `tip_sha`'s own `ready_at` (not `oldest_ready_at`, which would
-        // falsely time out a freshly merged tip when an older train member waited >30m). If an
-        // older train member has waited past `PR_HOLD_WAIT` while `tip_sha` is still legitimately
-        // building, deploy the newest earlier commit in the train whose `image` check is already
-        // green so older tasks never starve behind continuous merges (`agent-board-904`).
-        match gh
-            .commit_check_status(&proj, tip_pr_url.as_deref(), &tip_sha, "image")
+        // Wait for `main` CI `image` job on `tip_sha` (or a newer strict descendant on
+        // `origin/main` published by scheduled or manual `main` CI) before deploying.
+        // When `.github/workflows/ci.yml` has automatic `main` triggers (`push`/`schedule`),
+        // measure `tip_sha`'s pending timeout from `tip_sha`'s own `ready_at` (not
+        // `oldest_ready_at`, which would falsely time out a freshly merged tip when an older
+        // train member waited past `DEPLOY_IMAGE_WAIT`). If an older train member has waited
+        // past `DEPLOY_IMAGE_WAIT` (or immediately when `ci.yml` is manual-only) while `tip_sha`
+        // is still pending, deploy the newest earlier commit (or its green descendant on
+        // `origin/main`) whose `image` check is already green so older tasks never starve behind
+        // continuous merges (`agent-board-904`). When `ci.yml` is manual-only (`workflow_dispatch`
+        // without `push`/`schedule`), wait passively with a deduplicated Trail Rule note instead
+        // of timing out into a spurious 90m/180m LLM `AfterMerge` fallback (`agent-board-935`).
+        let main_ci_mode = detect_main_ci_trigger_mode(&proj, is_git_repo).await;
+        let mut image_resolver = DeployImageResolver::new(gh, &proj, is_git_repo);
+        match image_resolver
+            .resolve(tip_pr_url.as_deref(), &tip_sha)
             .await
         {
-            Ok(Checks::Passed) => {}
-            Ok(Checks::Pending) => {
-                if now - tip_ready_at >= PR_HOLD_WAIT {
+            ImageCheckOutcome::Ready(deploy_sha) => {
+                if deploy_sha != tip_sha {
+                    tracing::info!(
+                        "deploy train tip {tip_sha} has no green image yet; deploying green main descendant {deploy_sha} covering {} task(s)",
+                        covered.len()
+                    );
+                    tip_sha = deploy_sha;
+                }
+            }
+            ImageCheckOutcome::Pending => {
+                if main_ci_mode == MainCiTriggerMode::Automatic
+                    && now - tip_ready_at >= DEPLOY_IMAGE_WAIT
+                {
                     let reason = format!(
                         "main CI `image` check on {tip_sha} stayed pending past {}m",
-                        PR_HOLD_WAIT.num_minutes()
+                        DEPLOY_IMAGE_WAIT.num_minutes()
                     );
                     let text = clip_note(format!(
                         "{DET_AFTER_MERGE_FALLBACK_PREFIX} ({reason}). Falling back to LLM after-merge review judge."
@@ -1325,24 +1955,21 @@ impl DeterministicRunner {
                     return Ok(MergeOutcome::FallbackToAfterMergeJudge { reason });
                 }
                 let mut green_candidates: Vec<(String, Option<String>)> = Vec::new();
-                if now - oldest_ready_at >= PR_HOLD_WAIT {
+                if main_ci_mode == MainCiTriggerMode::ManualOnly
+                    || now - oldest_ready_at >= DEPLOY_IMAGE_WAIT
+                {
                     let mut checked_shas: BTreeSet<String> = BTreeSet::new();
                     checked_shas.insert(tip_sha.clone());
                     for member in covered.iter().rev() {
                         if !checked_shas.insert(member.sha.clone()) {
                             continue;
                         }
-                        if matches!(
-                            gh.commit_check_status(
-                                &proj,
-                                member.pr_url.as_deref(),
-                                &member.sha,
-                                "image",
-                            )
-                            .await,
-                            Ok(Checks::Passed)
-                        ) {
-                            green_candidates.push((member.sha.clone(), member.pr_url.clone()));
+                        if let ImageCheckOutcome::Ready(green_sha) = image_resolver
+                            .resolve(member.pr_url.as_deref(), &member.sha)
+                            .await
+                            && !green_candidates.iter().any(|(s, _)| s == &green_sha)
+                        {
+                            green_candidates.push((green_sha, member.pr_url.clone()));
                         }
                     }
                 }
@@ -1361,42 +1988,64 @@ impl DeterministicRunner {
                         .iter()
                         .rposition(|m| m.sha == green_sha)
                         .unwrap_or(0);
-                    let narrowed: Vec<TrainMember> = if !is_git_repo {
-                        covered.into_iter().take(green_idx_cutoff + 1).collect()
+                    let keep: Vec<bool> = if !is_git_repo {
+                        (0..covered.len()).map(|i| i <= green_idx_cutoff).collect()
                     } else {
                         let proj_ref = proj.as_path();
                         let green_ref = green_sha.as_str();
-                        join_all(covered.into_iter().map(|m| async move {
-                            let ok = m.sha == green_ref
-                                || git_is_ancestor(proj_ref, &m.sha, green_ref).await;
-                            (ok, m)
+                        join_all(covered.iter().map(|m| async move {
+                            m.sha == green_ref || git_is_ancestor(proj_ref, &m.sha, green_ref).await
                         }))
                         .await
-                        .into_iter()
-                        .filter_map(|(ok, m)| ok.then_some(m))
-                        .collect()
                     };
-                    if !narrowed.is_empty() {
+                    if keep.iter().any(|&ok| ok) {
+                        let narrowed: Vec<TrainMember> = covered
+                            .into_iter()
+                            .zip(keep)
+                            .filter_map(|(m, ok)| ok.then_some(m))
+                            .collect();
                         tracing::info!(
-                            "deploy train tip {tip_sha} CI still pending while older tasks waited past {}m; deploying newest green commit {green_sha} covering {} task(s)",
-                            PR_HOLD_WAIT.num_minutes(),
+                            "deploy train tip {tip_sha} CI still pending; deploying newest green commit {green_sha} covering {} task(s)",
                             narrowed.len()
                         );
                         tip_sha = green_sha;
                         tip_pr_url = green_pr_url;
                         covered = narrowed;
                     } else {
+                        if main_ci_mode == MainCiTriggerMode::ManualOnly {
+                            try_join_all(
+                                covered
+                                    .iter()
+                                    .filter(|m| {
+                                        !has_passive_deploy_wait_note_after(&m.detail, m.pass.id)
+                                    })
+                                    .map(|m| {
+                                        let checks = after_merge_checks(&m.pass.text);
+                                        let text = format_passive_deploy_wait_note(
+                                            now, agent, &tip_sha, m.ready_at, &checks,
+                                        );
+                                        add_note(
+                                            client,
+                                            &m.detail.task.id,
+                                            agent,
+                                            NoteKind::Note,
+                                            text,
+                                        )
+                                    }),
+                            )
+                            .await?;
+                        }
                         return Ok(MergeOutcome::Deferred {
-                            reason: format!(
-                                "waiting for main CI `image` job on deploy train tip {tip_sha}"
-                            ),
+                            reason: image_wait_deferred_reason(main_ci_mode, &tip_sha, true),
                             pr_head_sha: Some(tip_sha),
                         });
                     }
-                } else if now - oldest_ready_at >= PR_HOLD_WAIT * 2 {
+                } else if main_ci_mode == MainCiTriggerMode::Automatic
+                    && now - oldest_ready_at >= DEPLOY_IMAGE_WAIT * 2
+                {
                     let reason = format!(
                         "deploy train waited past {}m without any green main CI `image` check (tip {tip_sha} still pending)",
-                        (PR_HOLD_WAIT * 2).num_minutes()
+                        (DEPLOY_IMAGE_WAIT * 2).num_minutes()
                     );
                     let text = clip_note(format!(
                         "{DET_AFTER_MERGE_FALLBACK_PREFIX} ({reason}). Falling back to LLM after-merge review judge."
@@ -1413,15 +2062,30 @@ impl DeterministicRunner {
                     .await?;
                     return Ok(MergeOutcome::FallbackToAfterMergeJudge { reason });
                 } else {
+                    if main_ci_mode == MainCiTriggerMode::ManualOnly {
+                        try_join_all(
+                            covered
+                                .iter()
+                                .filter(|m| {
+                                    !has_passive_deploy_wait_note_after(&m.detail, m.pass.id)
+                                })
+                                .map(|m| {
+                                    let checks = after_merge_checks(&m.pass.text);
+                                    let text = format_passive_deploy_wait_note(
+                                        now, agent, &tip_sha, m.ready_at, &checks,
+                                    );
+                                    add_note(client, &m.detail.task.id, agent, NoteKind::Note, text)
+                                }),
+                        )
+                        .await?;
+                    }
                     return Ok(MergeOutcome::Deferred {
-                        reason: format!(
-                            "waiting for main CI `image` job on deploy train tip {tip_sha}"
-                        ),
+                        reason: image_wait_deferred_reason(main_ci_mode, &tip_sha, true),
                         pr_head_sha: Some(tip_sha),
                     });
                 }
             }
-            Ok(Checks::Failed(names)) => {
+            ImageCheckOutcome::Failed(names) => {
                 let reason = format!(
                     "main CI `image` check failed on {tip_sha} ({})",
                     names.join(", ")
@@ -1441,7 +2105,7 @@ impl DeterministicRunner {
                 .await?;
                 return Ok(MergeOutcome::FallbackToAfterMergeJudge { reason });
             }
-            Err(err) => {
+            ImageCheckOutcome::Error(err) => {
                 let reason =
                     format!("reading main CI `image` status for {tip_sha} failed: {err:#}");
                 let text = clip_note(format!(
@@ -1618,14 +2282,36 @@ impl DeterministicRunner {
                 } else {
                     out.output_tail
                 };
-                if is_upgrade_lock_contention(&tail)
-                    && (now - tip_ready_at < PR_HOLD_WAIT
-                        || now - oldest_ready_at < PR_HOLD_WAIT * 2)
-                {
-                    return Ok(MergeOutcome::Deferred {
-                        reason: format!("server upgrade lock is busy; retrying later ({tail})"),
-                        pr_head_sha: Some(tip_sha),
-                    });
+                if is_upgrade_lock_contention(&tail) {
+                    let lock_wait_since = covered
+                        .iter()
+                        .filter_map(|m| first_lock_wait_note_after(&m.detail, m.pass.id))
+                        .min();
+                    if lock_wait_since.is_none_or(|since| now - since < DEPLOY_LOCK_WAIT) {
+                        let note_text =
+                            format_lock_wait_note(now, agent, &tip_sha, &check_cmd, &tail);
+                        try_join_all(
+                            covered
+                                .iter()
+                                .filter(|m| {
+                                    first_lock_wait_note_after(&m.detail, m.pass.id).is_none()
+                                })
+                                .map(|m| {
+                                    add_note(
+                                        client,
+                                        &m.detail.task.id,
+                                        agent,
+                                        NoteKind::Note,
+                                        note_text.clone(),
+                                    )
+                                }),
+                        )
+                        .await?;
+                        return Ok(MergeOutcome::Deferred {
+                            reason: format!("server upgrade lock is busy; retrying later ({tail})"),
+                            pr_head_sha: Some(tip_sha),
+                        });
+                    }
                 }
                 let reason = format!(
                     "{check_cmd} (train [{}]) exited {}: {tail}",
@@ -2165,13 +2851,36 @@ impl DeterministicRunner {
             return Ok(MergeOutcome::FallbackToAfterMergeJudge { reason });
         };
 
-        // Wait for `main` CI `image` job on `sha` before invoking `deploy/upgrade.sh --yes`.
-        match gh
-            .commit_check_status(project, pr_url.as_deref(), &sha, "image")
-            .await
-        {
-            Ok(Checks::Passed) => {}
-            Ok(Checks::Pending) => {
+        // Best-effort fetch so descendant discovery sees newly merged `origin/main` commits.
+        let is_git_repo = project.join(".git").exists();
+        if is_git_repo {
+            let _ = tokio::process::Command::new("git")
+                .args(["fetch", "--quiet", "origin"])
+                .current_dir(project)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
+
+        // Wait for `main` CI `image` job on `sha` (or a newer strict descendant on
+        // `origin/main` published by scheduled or manual `main` CI) before invoking
+        // `deploy/upgrade.sh --yes`. When `ci.yml` has no automatic `main` trigger, wait
+        // passively with a deduplicated Trail Rule note instead of falling back after 90m.
+        let main_ci_mode = detect_main_ci_trigger_mode(project, is_git_repo).await;
+        let mut image_resolver = DeployImageResolver::new(gh, project, is_git_repo);
+        let deploy_sha = match image_resolver.resolve(pr_url.as_deref(), &sha).await {
+            ImageCheckOutcome::Ready(resolved) => {
+                if resolved != sha {
+                    tracing::info!(
+                        "{}: commit {sha} has no green image yet; deploying green main descendant {resolved}",
+                        task.id
+                    );
+                }
+                resolved
+            }
+            ImageCheckOutcome::Pending => {
                 let ready_at = detail
                     .notes
                     .iter()
@@ -2183,10 +2892,12 @@ impl DeterministicRunner {
                     })
                     .map(|n| n.at)
                     .unwrap_or(pass.at);
-                if now - ready_at >= PR_HOLD_WAIT {
+                if main_ci_mode == MainCiTriggerMode::Automatic
+                    && now - ready_at >= DEPLOY_IMAGE_WAIT
+                {
                     let reason = format!(
                         "main CI `image` check on {sha} stayed pending past {}m",
-                        PR_HOLD_WAIT.num_minutes()
+                        DEPLOY_IMAGE_WAIT.num_minutes()
                     );
                     let text = clip_note(format!(
                         "{DET_AFTER_MERGE_FALLBACK_PREFIX} ({reason}). Falling back to LLM after-merge review judge."
@@ -2194,12 +2905,19 @@ impl DeterministicRunner {
                     add_note(client, &task.id, agent, NoteKind::Finding, text).await?;
                     return Ok(MergeOutcome::FallbackToAfterMergeJudge { reason });
                 }
+                if main_ci_mode == MainCiTriggerMode::ManualOnly
+                    && !has_passive_deploy_wait_note_after(detail, pass.id)
+                {
+                    let checks = after_merge_checks(&pass.text);
+                    let text = format_passive_deploy_wait_note(now, agent, &sha, ready_at, &checks);
+                    add_note(client, &task.id, agent, NoteKind::Note, text).await?;
+                }
                 return Ok(MergeOutcome::Deferred {
-                    reason: format!("waiting for main CI `image` job on {sha}"),
+                    reason: image_wait_deferred_reason(main_ci_mode, &sha, false),
                     pr_head_sha: Some(sha),
                 });
             }
-            Ok(Checks::Failed(names)) => {
+            ImageCheckOutcome::Failed(names) => {
                 let reason = format!(
                     "main CI `image` check failed on {sha} ({})",
                     names.join(", ")
@@ -2210,7 +2928,7 @@ impl DeterministicRunner {
                 add_note(client, &task.id, agent, NoteKind::Finding, text).await?;
                 return Ok(MergeOutcome::FallbackToAfterMergeJudge { reason });
             }
-            Err(err) => {
+            ImageCheckOutcome::Error(err) => {
                 let reason = format!("reading main CI `image` status for {sha} failed: {err:#}");
                 let text = clip_note(format!(
                     "{DET_AFTER_MERGE_FALLBACK_PREFIX} ({reason}). Falling back to LLM after-merge review judge."
@@ -2218,22 +2936,23 @@ impl DeterministicRunner {
                 add_note(client, &task.id, agent, NoteKind::Finding, text).await?;
                 return Ok(MergeOutcome::FallbackToAfterMergeJudge { reason });
             }
-        }
+        };
 
-        // Execute `deploy/upgrade.sh --yes --skip-unreachable --no-restart-local --at-least <sha>`.
-        let check_cmd = format!("deploy/upgrade.sh --yes --skip-unreachable {sha}");
-        match deployer.run_upgrade(project, &sha).await {
+        // Execute `deploy/upgrade.sh --yes --skip-unreachable --no-restart-local --at-least <deploy_sha>`.
+        let check_cmd = format!("deploy/upgrade.sh --yes --skip-unreachable {deploy_sha}");
+        match deployer.run_upgrade(project, &deploy_sha).await {
             Ok(out) if out.exit_code == 0 || out.exit_code == 3 => {
                 let exit_code = out.exit_code;
-                let skipped =
-                    (exit_code == 3).then(|| parse_skipped_upgrade_output(&out.output_tail, &sha));
+                let skipped = (exit_code == 3)
+                    .then(|| parse_skipped_upgrade_output(&out.output_tail, &deploy_sha));
                 if let Some(ref info) = skipped {
                     // Trail Rule: record skipped host(s) and catch-up command BEFORE closing.
-                    let trail_text = format_skipped_deploy_trail_note(now, agent, &sha, None, info);
+                    let trail_text =
+                        format_skipped_deploy_trail_note(now, agent, &deploy_sha, None, info);
                     add_note(client, &task.id, agent, NoteKind::Note, trail_text).await?;
                 }
                 let (mut extra, pass_text) = build_upgrade_success_records(
-                    &sha,
+                    &deploy_sha,
                     &sha,
                     pr_url.as_deref(),
                     None,
@@ -2272,19 +2991,19 @@ impl DeterministicRunner {
                 merges.remove(&task.id);
                 if let Some(ref info) = skipped {
                     tracing::info!(
-                        "{}: deployed {sha} and finished via deterministic after-merge runner (exit 3; skipped unreachable SSH device(s): {})",
+                        "{}: deployed {deploy_sha} and finished via deterministic after-merge runner (exit 3; skipped unreachable SSH device(s): {})",
                         task.id,
                         format_skipped_hosts(&info.skipped_hosts)
                     );
                 } else {
                     tracing::info!(
-                        "{}: deployed {sha} and finished via deterministic after-merge runner",
+                        "{}: deployed {deploy_sha} and finished via deterministic after-merge runner",
                         task.id
                     );
                 }
                 Ok(MergeOutcome::MergedAndDone {
                     pr_url,
-                    merge_commit: Some(sha),
+                    merge_commit: Some(deploy_sha),
                     skipped_hosts: skipped
                         .as_ref()
                         .map(|i| i.skipped_hosts.clone())
@@ -2298,22 +3017,19 @@ impl DeterministicRunner {
                 } else {
                     out.output_tail
                 };
-                let ready_at = detail
-                    .notes
-                    .iter()
-                    .rev()
-                    .find(|n| {
-                        n.id > pass.id
-                            && n.agent.source() == AgentSource::Dispatch
-                            && n.text.starts_with(AFTER_MERGE_READY_NOTE)
-                    })
-                    .map(|n| n.at)
-                    .unwrap_or(pass.at);
-                if is_upgrade_lock_contention(&tail) && now - ready_at < PR_HOLD_WAIT {
-                    return Ok(MergeOutcome::Deferred {
-                        reason: format!("server upgrade lock is busy; retrying later ({tail})"),
-                        pr_head_sha: Some(sha),
-                    });
+                if is_upgrade_lock_contention(&tail) {
+                    let lock_wait_since = first_lock_wait_note_after(detail, pass.id);
+                    if lock_wait_since.is_none_or(|since| now - since < DEPLOY_LOCK_WAIT) {
+                        if lock_wait_since.is_none() {
+                            let note_text =
+                                format_lock_wait_note(now, agent, &deploy_sha, &check_cmd, &tail);
+                            add_note(client, &task.id, agent, NoteKind::Note, note_text).await?;
+                        }
+                        return Ok(MergeOutcome::Deferred {
+                            reason: format!("server upgrade lock is busy; retrying later ({tail})"),
+                            pr_head_sha: Some(deploy_sha),
+                        });
+                    }
                 }
                 let reason = format!("{check_cmd} exited {}: {tail}", out.exit_code);
                 let text = clip_note(format!(
@@ -4004,10 +4720,11 @@ mod tests {
             "post-failure unlock errors must NOT be misclassified as lock contention"
         );
 
-        // 2. Deploy train with an older member (>30m) and a freshly merged tip (<30m, CI pending):
-        //    must NOT falsely report tip_sha CI timed out; deploys the newest green commit instead.
+        // 2. Deploy train with an older member (>DEPLOY_IMAGE_WAIT) and a freshly merged tip
+        //    (<DEPLOY_IMAGE_WAIT, CI pending): must NOT falsely report tip_sha CI timed out;
+        //    deploys the newest green commit instead.
         let t_old = setup_merged_task("Old train member", PR_OLD, SHA_OLD).await;
-        clock.advance(PR_HOLD_WAIT + chrono::TimeDelta::minutes(5));
+        clock.advance(DEPLOY_IMAGE_WAIT + chrono::TimeDelta::minutes(5));
         let t_new = setup_merged_task("Fresh train tip", PR_TIP, SHA_TIP).await;
         let now_after = clock.now();
 
@@ -4065,6 +4782,1685 @@ mod tests {
             client.task(&t_new).await.unwrap().task.status,
             TaskStatus::Review,
             "newer pending task must remain in review for the next deploy train"
+        );
+
+        state.shutdown();
+        server_handle.abort();
+    }
+
+    #[test]
+    fn merge_outcome_poll_preserves_branch_updated_across_pending_and_clears_on_failure() {
+        let t0 = chrono::DateTime::parse_from_rfc3339("2026-12-22T15:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let t_later = t0 + chrono::TimeDelta::minutes(30);
+        let t1 = t_later + chrono::TimeDelta::seconds(60);
+        let t2 = t1 + chrono::TimeDelta::seconds(60);
+        let t3 = t2 + chrono::TimeDelta::seconds(60);
+
+        // Even if the PR already parked on `aaa111` for 30 minutes, calling `update-branch`
+        // (which still reports pre-update `head_oid` `aaa111`) resets `first_deferred_at` and
+        // `poll_count` to 1 so the 25m active-head serialization window starts fresh.
+        let o0 = MergeOutcome::Deferred {
+            reason: "checks still pending".to_owned(),
+            pr_head_sha: Some("aaa111".to_owned()),
+        }
+        .to_outcome_json_with_poll(None, t0);
+        let o1 = MergeOutcome::Deferred {
+            reason: "updated PR branch from base; waiting for checks".to_owned(),
+            pr_head_sha: Some("aaa111".to_owned()),
+        }
+        .to_outcome_json_with_poll(Some(&o0), t_later);
+        assert_eq!(o1["branch_updated"], json!(true));
+        assert_eq!(o1["poll_count"], json!(1));
+        assert_eq!(o1["first_deferred_at"], json!(t_later.to_rfc3339()));
+
+        // GitHub advances PR head to the new merge commit; checks are still pending ->
+        // `branch_updated` stays true so the server keeps serializing sibling PRs.
+        let o2 = MergeOutcome::Deferred {
+            reason: "checks still pending".to_owned(),
+            pr_head_sha: Some("bbb222".to_owned()),
+        }
+        .to_outcome_json_with_poll(Some(&o1), t1);
+        assert_eq!(o2["branch_updated"], json!(true));
+        assert_eq!(o2["poll_count"], json!(1));
+        assert_eq!(o2["prev_pr_head_sha"], json!("aaa111"));
+
+        let o3 = MergeOutcome::Deferred {
+            reason: "checks still pending".to_owned(),
+            pr_head_sha: Some("bbb222".to_owned()),
+        }
+        .to_outcome_json_with_poll(Some(&o2), t2);
+        assert_eq!(o3["branch_updated"], json!(true));
+        assert_eq!(o3["poll_count"], json!(2));
+
+        // Once checks fail, `branch_updated` is cleared so sibling PRs can advance immediately.
+        let o4 = MergeOutcome::Deferred {
+            reason: "checks failed on bbb222: rust".to_owned(),
+            pr_head_sha: Some("bbb222".to_owned()),
+        }
+        .to_outcome_json_with_poll(Some(&o3), t3);
+        assert!(
+            o4.get("branch_updated").is_none(),
+            "checks failed must clear branch_updated: {o4}"
+        );
+    }
+
+    #[tokio::test]
+    async fn deterministic_deploy_resolves_green_main_descendant_and_tolerates_cancelled_and_90m_wait()
+     {
+        use std::process::Command;
+        use std::sync::{Arc, Mutex};
+
+        use board_proto::{
+            AddNote, AgentRole, BoardSlug, CreateBoard, CreateRun, CreateTask, DeviceName,
+            Priority, RegisterAgent, Runtime, UpdateRun,
+        };
+        use board_server::{AppState, Clock as _, Db, ManualClock, ServerConfig};
+
+        // Build a real local git repository with `origin/main` having C1 -> C2 -> C3 so
+        // `git merge-base --is-ancestor` and `git rev-parse origin/main` run for real.
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("origin.git");
+        let work = tmp.path().join("repo");
+        assert!(
+            Command::new("git")
+                .args(["init", "--bare", "--initial-branch=main"])
+                .arg(&bare)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["clone"])
+                .arg(&bare)
+                .arg(&work)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let git = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .current_dir(&work)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let commit_file = |name: &str, body: &str| -> String {
+            std::fs::write(work.join(name), body).unwrap();
+            git(&["add", name]);
+            git(&["commit", "-m", name]);
+            git(&["push", "origin", "HEAD:main"]);
+            git(&["rev-parse", "HEAD"])
+        };
+        let sha1 = commit_file("c1.txt", "one\n");
+        let sha2 = commit_file("c2.txt", "two\n");
+        let sha3 = commit_file("c3.txt", "three\n");
+
+        let db_path = tmp.path().join("board.db");
+        let db = Db::open(&db_path).unwrap();
+        let now: Timestamp = "2026-12-22T12:00:00Z".parse().unwrap();
+        let clock = Arc::new(ManualClock::new(now));
+        let state = AppState::new(db, &ServerConfig::new(db_path), clock.clone());
+        let dev: DeviceName = "mac-pro".parse().unwrap();
+        let token = state.create_device(&dev, true).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_state = state.clone();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, board_server::app(srv_state)).await;
+        });
+
+        let base = format!("http://{addr}");
+        let dispatch_id: AgentId = "dispatch:mac-pro".parse().unwrap();
+        let worker_id: AgentId = "t3:desc-worker".parse().unwrap();
+        let reviewer_id: AgentId = "t3:desc-reviewer".parse().unwrap();
+        let board_slug: BoardSlug = "schedci".parse().unwrap();
+        let repo = "github.com/o/r";
+
+        let client = Client::new(&base, token.clone(), Some(dispatch_id.clone()), None).unwrap();
+        let worker_client =
+            Client::new(&base, token.clone(), Some(worker_id.clone()), None).unwrap();
+        let reviewer_client = Client::new(&base, token, Some(reviewer_id.clone()), None).unwrap();
+
+        for (c, aid, role) in [
+            (&client, &dispatch_id, AgentRole::Coordinator),
+            (&worker_client, &worker_id, AgentRole::Worker),
+            (&reviewer_client, &reviewer_id, AgentRole::Worker),
+        ] {
+            c.register(&RegisterAgent {
+                id: aid.clone(),
+                runtime: Runtime::Antigravity,
+                device: dev.clone(),
+                role,
+                title: None,
+                repo: Some(repo.into()),
+                branch: Some("main".into()),
+                cwd: None,
+                native_ids: BTreeMap::new(),
+                forked_from: None,
+            })
+            .await
+            .unwrap();
+        }
+        let board = client
+            .create_board(&CreateBoard {
+                slug: board_slug.clone(),
+                title: "Scheduled CI Deploy".into(),
+                goal: "Ship".into(),
+                repos: vec![repo.into()],
+                autopilot: true,
+                temporary: false,
+                home_devices: vec![dev.clone()],
+            })
+            .await
+            .unwrap();
+
+        let setup_merged_task = |title: &str, pr_url: &str, sha: &str| {
+            let worker_client = worker_client.clone();
+            let reviewer_client = reviewer_client.clone();
+            let client = client.clone();
+            let board_slug = board_slug.clone();
+            let worker_id = worker_id.clone();
+            let reviewer_id = reviewer_id.clone();
+            let dispatch_id = dispatch_id.clone();
+            let dev = dev.clone();
+            let title = title.to_owned();
+            let pr_url = pr_url.to_owned();
+            let sha = sha.to_owned();
+            async move {
+                let task = worker_client
+                    .create_task(&CreateTask {
+                        board: board_slug.clone(),
+                        title,
+                        body: "Deploy".into(),
+                        acceptance: "deploy/upgrade.sh --yes".into(),
+                        priority: Priority::P2,
+                        parent: None,
+                        blockers: vec![],
+                        auto: Some(true),
+                        not_before: None,
+                        rank: None,
+                        rank_top: false,
+                        claim: true,
+                        agent: worker_id.clone(),
+                        repo: Some(repo.into()),
+                        weight: None,
+                        resource_units: None,
+                        requires: vec![],
+                        tolerations: vec![],
+                        conflict_keys: vec![],
+                        affinity: None,
+                        preferred_runner: None,
+                        origin: None,
+                        size: None,
+                        before: None,
+                        after: None,
+                        expedited: None,
+                    })
+                    .await
+                    .unwrap();
+                worker_client
+                    .update_task(
+                        &task.id,
+                        &UpdateTask {
+                            agent: Some(worker_id.clone().into()),
+                            version: task.version,
+                            status: Some(TaskStatus::Review),
+                            title: None,
+                            body: None,
+                            acceptance: None,
+                            priority: None,
+                            blockers: None,
+                            blocked_reason: None,
+                            auto: None,
+                            not_before: None,
+                            rank: None,
+                            owner: None,
+                            reason: None,
+                            repo: None,
+                            weight: None,
+                            resource_units: None,
+                            requires: None,
+                            tolerations: None,
+                            conflict_keys: None,
+                            affinity: None,
+                            preferred_runner: None,
+                            size: None,
+                            cooled: None,
+                            before: None,
+                            after: None,
+                            expedited: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let run = client
+                    .create_run(&CreateRun {
+                        task_id: Some(task.id.clone()),
+                        board: Some(board_slug.clone()),
+                        kind: RunKind::Review,
+                        origin: RunOrigin::Managed,
+                        device: dev,
+                        runner: "acp".into(),
+                        agent_id: Some(reviewer_id.clone()),
+                        state: Some(RunState::Running),
+                        lease_ttl_secs: Some(180),
+                        lease_expires_at: None,
+                        worktree_branch: None,
+                        cwd: None,
+                        title: Some("review".into()),
+                        attach_hint: None,
+                        cost_units: 2,
+                        policy_version: None,
+                        conflict_keys: vec![],
+                    })
+                    .await
+                    .unwrap();
+                let pass = reviewer_client
+                    .add_note(
+                        &task.id,
+                        &AddNote {
+                            agent: reviewer_id.clone(),
+                            kind: NoteKind::Decision,
+                            text: format!(
+                                "review: pass. Clean.\npr: {pr_url}\nafter merge: deploy/upgrade.sh --yes"
+                            ),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                client
+                    .update_run(
+                        &run.id,
+                        &UpdateRun {
+                            state: Some(RunState::Succeeded),
+                            ..UpdateRun::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+                client
+                    .add_note(
+                        &task.id,
+                        &AddNote {
+                            agent: dispatch_id,
+                            kind: NoteKind::Note,
+                            text: format!(
+                                "{AFTER_MERGE_READY_NOTE} (pass #{}):\npr: {pr_url}\ncommit: {sha}\nbase: main\nleft: deploy/upgrade.sh --yes",
+                                pass.id
+                            ),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                task.id
+            }
+        };
+
+        struct DescGh {
+            checks: BTreeMap<String, Checks>,
+            successful_shas: Vec<String>,
+        }
+        impl Gh for DescGh {
+            fn view<'a>(&'a self, _: &'a Path, _: &'a str) -> BoxFuture<'a, Result<PullRequest>> {
+                Box::pin(async { bail!("unexpected view") })
+            }
+            fn ready<'a>(&'a self, _: &'a Path, _: &'a str) -> BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn update_branch<'a>(
+                &'a self,
+                _: &'a Path,
+                _: &'a str,
+            ) -> BoxFuture<'a, Result<crate::gh::Updated>> {
+                Box::pin(async { Ok(crate::gh::Updated::Done) })
+            }
+            fn merge<'a>(
+                &'a self,
+                _: &'a Path,
+                _: &'a str,
+                _: &'a str,
+            ) -> BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn commit_check_status<'a>(
+                &'a self,
+                _: &'a Path,
+                _: Option<&'a str>,
+                sha: &'a str,
+                _: &'a str,
+            ) -> BoxFuture<'a, Result<Checks>> {
+                let res = self.checks.get(sha).cloned().unwrap_or(Checks::Pending);
+                Box::pin(async move { Ok(res) })
+            }
+            fn recent_successful_workflow_shas<'a>(
+                &'a self,
+                _: &'a Path,
+                _: Option<&'a str>,
+                _: &'a str,
+                _: &'a str,
+            ) -> BoxFuture<'a, Result<Vec<String>>> {
+                let shas = self.successful_shas.clone();
+                Box::pin(async move { Ok(shas) })
+            }
+        }
+        struct RecordingDeployer {
+            calls: Mutex<Vec<String>>,
+        }
+        impl UpgradeDeployer for RecordingDeployer {
+            fn run_upgrade<'a>(
+                &'a self,
+                _: &'a Path,
+                sha: &'a str,
+            ) -> BoxFuture<'a, Result<UpgradeRunOutput>> {
+                self.calls.lock().unwrap().push(sha.to_owned());
+                Box::pin(async {
+                    Ok(UpgradeRunOutput {
+                        exit_code: 0,
+                        output_tail: "ok".into(),
+                    })
+                })
+            }
+        }
+
+        let runner = DeterministicRunner::new();
+        let mut merges = BTreeMap::new();
+
+        // 1. Single-task deploy: C1 has no image (scheduled CI didn't run on intermediate commit),
+        //    but strict descendant C3 on origin/main has a green `image` -> deploys C3 & closes!
+        let t_single = setup_merged_task(
+            "Single intermediate",
+            "https://github.com/o/r/pull/1",
+            &sha1,
+        )
+        .await;
+        let gh_c3_green = DescGh {
+            checks: BTreeMap::from([
+                (sha1.clone(), Checks::Pending),
+                (sha3.clone(), Checks::Passed),
+            ]),
+            successful_shas: vec![sha3.clone()],
+        };
+        let dep1 = RecordingDeployer {
+            calls: Mutex::new(Vec::new()),
+        };
+        let out1 = runner
+            .execute_deploy_train_with_deployer(
+                &board,
+                std::slice::from_ref(&t_single),
+                &dispatch_id,
+                &client,
+                &gh_c3_green,
+                &dep1,
+                |_| work.clone(),
+                &mut merges,
+                clock.now(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(out1, MergeOutcome::MergedAndDone { merge_commit: Some(ref c), .. } if c == &sha3),
+            "single intermediate task must deploy green descendant C3: {out1:?}"
+        );
+        assert_eq!(*dep1.calls.lock().unwrap(), vec![sha3.clone()]);
+        assert_eq!(
+            client.task(&t_single).await.unwrap().task.status,
+            TaskStatus::Done
+        );
+
+        // 2. Multi-task train [C1, C2]: C2 was superseded & cancelled behind origin/main (C3),
+        //    and C3 is still Pending. Even at +45m (> old 30m PR_HOLD_WAIT, < 90m DEPLOY_IMAGE_WAIT),
+        //    must defer cleanly instead of falsely falling back to LLM judge!
+        let t_a = setup_merged_task("Train A", "https://github.com/o/r/pull/2", &sha1).await;
+        let t_b = setup_merged_task("Train B", "https://github.com/o/r/pull/3", &sha2).await;
+        clock.advance(chrono::TimeDelta::minutes(45));
+        let gh_superseded = DescGh {
+            checks: BTreeMap::from([
+                (sha1.clone(), Checks::Pending),
+                (
+                    sha2.clone(),
+                    Checks::Failed(vec!["rust (cancelled)".to_owned()]),
+                ),
+                (sha3.clone(), Checks::Pending),
+            ]),
+            successful_shas: Vec::new(),
+        };
+        let dep2 = RecordingDeployer {
+            calls: Mutex::new(Vec::new()),
+        };
+        let out2 = runner
+            .execute_deploy_train_with_deployer(
+                &board,
+                &[t_a.clone(), t_b.clone()],
+                &dispatch_id,
+                &client,
+                &gh_superseded,
+                &dep2,
+                |_| work.clone(),
+                &mut merges,
+                clock.now(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(out2, MergeOutcome::Deferred { .. }),
+            "superseded cancelled tip behind pending origin/main must defer within 90m wait: {out2:?}"
+        );
+        assert!(dep2.calls.lock().unwrap().is_empty());
+
+        // 3. Once C3 turns green on scheduled CI, the same train [C1, C2] deploys C3 ONCE and
+        //    closes BOTH tasks!
+        let out3 = runner
+            .execute_deploy_train_with_deployer(
+                &board,
+                &[t_a.clone(), t_b.clone()],
+                &dispatch_id,
+                &client,
+                &gh_c3_green,
+                &dep2,
+                |_| work.clone(),
+                &mut merges,
+                clock.now(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(out3, MergeOutcome::MergedAndDone { merge_commit: Some(ref c), .. } if c == &sha3),
+            "train [C1, C2] must deploy green descendant C3: {out3:?}"
+        );
+        assert_eq!(*dep2.calls.lock().unwrap(), vec![sha3.clone()]);
+        assert_eq!(
+            client.task(&t_a).await.unwrap().task.status,
+            TaskStatus::Done
+        );
+        assert_eq!(
+            client.task(&t_b).await.unwrap().task.status,
+            TaskStatus::Done
+        );
+
+        // 4. A real failure (non-cancelled) with no green descendant still falls back immediately.
+        let t_fail = setup_merged_task("Real fail", "https://github.com/o/r/pull/4", &sha3).await;
+        let gh_real_fail = DescGh {
+            checks: BTreeMap::from([(
+                sha3.clone(),
+                Checks::Failed(vec!["image (failure)".to_owned()]),
+            )]),
+            successful_shas: Vec::new(),
+        };
+        let out4 = runner
+            .execute_deploy_train_with_deployer(
+                &board,
+                std::slice::from_ref(&t_fail),
+                &dispatch_id,
+                &client,
+                &gh_real_fail,
+                &dep2,
+                |_| work.clone(),
+                &mut merges,
+                clock.now(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(out4, MergeOutcome::FallbackToAfterMergeJudge { .. }),
+            "real image failure with no green descendant must fall back to LLM judge: {out4:?}"
+        );
+
+        state.shutdown();
+        server_handle.abort();
+    }
+
+    #[test]
+    fn classify_workflow_main_ci_mode_handles_yaml_variants_and_repo_ci_yml() {
+        assert_eq!(
+            classify_workflow_main_ci_mode(include_str!("../../../.github/workflows/ci.yml")),
+            MainCiTriggerMode::ManualOnly,
+            "this repository's .github/workflows/ci.yml must classify as ManualOnly"
+        );
+        assert_eq!(
+            classify_workflow_main_ci_mode(
+                "name: CI\non:\n  pull_request:\n  workflow_dispatch:\njobs:\n  rust: {}\n"
+            ),
+            MainCiTriggerMode::ManualOnly
+        );
+        assert_eq!(
+            classify_workflow_main_ci_mode(
+                "name: CI\n\"on\":\n  # schedule:\n  #   - cron: '*/30 * * * *'\n  pull_request:\n  workflow_dispatch:\n    inputs:\n      ref:\n        description: target\n"
+            ),
+            MainCiTriggerMode::ManualOnly
+        );
+        assert_eq!(
+            classify_workflow_main_ci_mode("on: [pull_request, workflow_dispatch]\njobs: {}\n"),
+            MainCiTriggerMode::ManualOnly
+        );
+        assert_eq!(
+            classify_workflow_main_ci_mode("on: workflow_dispatch\n"),
+            MainCiTriggerMode::ManualOnly
+        );
+        assert_eq!(
+            classify_workflow_main_ci_mode("on: { pull_request: {}, workflow_dispatch: {} }\n"),
+            MainCiTriggerMode::ManualOnly
+        );
+        assert_eq!(
+            classify_workflow_main_ci_mode(
+                "on: {\n  pull_request: { branches: [main] },\n  workflow_dispatch: {}\n}\n"
+            ),
+            MainCiTriggerMode::ManualOnly
+        );
+        assert_eq!(
+            classify_workflow_main_ci_mode("on:\n- pull_request\n- workflow_dispatch\njobs: {}\n"),
+            MainCiTriggerMode::ManualOnly
+        );
+        assert_eq!(
+            classify_workflow_main_ci_mode(
+                "name: CI\non:\n  schedule:\n    - cron: \"*/30 * * * *\"\n  pull_request:\n  workflow_dispatch:\n"
+            ),
+            MainCiTriggerMode::Automatic
+        );
+        assert_eq!(
+            classify_workflow_main_ci_mode(
+                "name: CI\non:\n  push:\n    branches: [main]\n  pull_request:\n  workflow_dispatch:\n"
+            ),
+            MainCiTriggerMode::Automatic
+        );
+        assert_eq!(
+            classify_workflow_main_ci_mode("on: [push, pull_request, workflow_dispatch]\n"),
+            MainCiTriggerMode::Automatic
+        );
+        assert_eq!(
+            classify_workflow_main_ci_mode("name: empty\njobs: {}\n"),
+            MainCiTriggerMode::Automatic
+        );
+    }
+
+    #[tokio::test]
+    async fn deterministic_deploy_waits_passively_without_llm_fallback_when_main_ci_is_manual_only()
+    {
+        use std::process::Command;
+        use std::sync::{Arc, Mutex};
+
+        use board_proto::{
+            AddNote, AgentRole, BoardSlug, CreateBoard, CreateRun, CreateTask, DeviceName,
+            Priority, RegisterAgent, Runtime, UpdateRun,
+        };
+        use board_server::{AppState, Clock as _, Db, ManualClock, ServerConfig};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("origin.git");
+        let work = tmp.path().join("repo");
+        assert!(
+            Command::new("git")
+                .args(["init", "--bare", "--initial-branch=main"])
+                .arg(&bare)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["clone"])
+                .arg(&bare)
+                .arg(&work)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let git = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .current_dir(&work)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let commit_ci = |ci_yaml: &str, marker: &str| -> String {
+            let wf_dir = work.join(".github/workflows");
+            std::fs::create_dir_all(&wf_dir).unwrap();
+            std::fs::write(wf_dir.join("ci.yml"), ci_yaml).unwrap();
+            std::fs::write(work.join(marker), format!("{marker}\n")).unwrap();
+            git(&["add", "."]);
+            git(&["commit", "-m", marker]);
+            git(&["push", "origin", "HEAD:main"]);
+            git(&["rev-parse", "HEAD"])
+        };
+
+        let scheduled_ci = "name: CI\non:\n  schedule:\n    - cron: '*/30 * * * *'\n  pull_request:\n  workflow_dispatch:\n";
+        let manual_ci = "name: CI\non:\n  pull_request:\n  workflow_dispatch:\n";
+
+        let sha1 = commit_ci(scheduled_ci, "c1.txt");
+        let sha2 = commit_ci(manual_ci, "c2.txt");
+        let sha3 = commit_ci(manual_ci, "c3.txt");
+        // Check out the older `sha1` locally (which still had `schedule:`) so this test also
+        // verifies `detect_main_ci_trigger_mode` reads `origin/main:.github/workflows/ci.yml`
+        // rather than a stale local checkout.
+        git(&["checkout", "--quiet", &sha1]);
+
+        let db_path = tmp.path().join("board.db");
+        let db = Db::open(&db_path).unwrap();
+        let now: Timestamp = "2026-12-22T12:00:00Z".parse().unwrap();
+        let clock = Arc::new(ManualClock::new(now));
+        let state = AppState::new(db, &ServerConfig::new(db_path), clock.clone());
+        let dev: DeviceName = "mac-pro".parse().unwrap();
+        let token = state.create_device(&dev, true).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_state = state.clone();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, board_server::app(srv_state)).await;
+        });
+
+        let base = format!("http://{addr}");
+        let dispatch_id: AgentId = "dispatch:mac-pro".parse().unwrap();
+        let worker_id: AgentId = "t3:manual-worker".parse().unwrap();
+        let reviewer_id: AgentId = "t3:manual-reviewer".parse().unwrap();
+        let board_slug: BoardSlug = "manualci".parse().unwrap();
+        let repo = "github.com/o/r";
+
+        let client = Client::new(&base, token.clone(), Some(dispatch_id.clone()), None).unwrap();
+        let worker_client =
+            Client::new(&base, token.clone(), Some(worker_id.clone()), None).unwrap();
+        let reviewer_client = Client::new(&base, token, Some(reviewer_id.clone()), None).unwrap();
+
+        for (c, aid, role) in [
+            (&client, &dispatch_id, AgentRole::Coordinator),
+            (&worker_client, &worker_id, AgentRole::Worker),
+            (&reviewer_client, &reviewer_id, AgentRole::Worker),
+        ] {
+            c.register(&RegisterAgent {
+                id: aid.clone(),
+                runtime: Runtime::Antigravity,
+                device: dev.clone(),
+                role,
+                title: None,
+                repo: Some(repo.into()),
+                branch: Some("main".into()),
+                cwd: None,
+                native_ids: BTreeMap::new(),
+                forked_from: None,
+            })
+            .await
+            .unwrap();
+        }
+        let board = client
+            .create_board(&CreateBoard {
+                slug: board_slug.clone(),
+                title: "Manual CI Deploy".into(),
+                goal: "Ship".into(),
+                repos: vec![repo.into()],
+                autopilot: true,
+                temporary: false,
+                home_devices: vec![dev.clone()],
+            })
+            .await
+            .unwrap();
+
+        let setup_merged_task = |title: &str, pr_url: &str, sha: &str| {
+            let worker_client = worker_client.clone();
+            let reviewer_client = reviewer_client.clone();
+            let client = client.clone();
+            let board_slug = board_slug.clone();
+            let worker_id = worker_id.clone();
+            let reviewer_id = reviewer_id.clone();
+            let dispatch_id = dispatch_id.clone();
+            let dev = dev.clone();
+            let title = title.to_owned();
+            let pr_url = pr_url.to_owned();
+            let sha = sha.to_owned();
+            async move {
+                let task = worker_client
+                    .create_task(&CreateTask {
+                        board: board_slug.clone(),
+                        title,
+                        body: "Deploy".into(),
+                        acceptance: "deploy/upgrade.sh --yes".into(),
+                        priority: Priority::P2,
+                        parent: None,
+                        blockers: vec![],
+                        auto: Some(true),
+                        not_before: None,
+                        rank: None,
+                        rank_top: false,
+                        claim: true,
+                        agent: worker_id.clone(),
+                        repo: Some(repo.into()),
+                        weight: None,
+                        resource_units: None,
+                        requires: vec![],
+                        tolerations: vec![],
+                        conflict_keys: vec![],
+                        affinity: None,
+                        preferred_runner: None,
+                        origin: None,
+                        size: None,
+                        before: None,
+                        after: None,
+                        expedited: None,
+                    })
+                    .await
+                    .unwrap();
+                worker_client
+                    .update_task(
+                        &task.id,
+                        &UpdateTask {
+                            agent: Some(worker_id.clone().into()),
+                            version: task.version,
+                            status: Some(TaskStatus::Review),
+                            title: None,
+                            body: None,
+                            acceptance: None,
+                            priority: None,
+                            blockers: None,
+                            blocked_reason: None,
+                            auto: None,
+                            not_before: None,
+                            rank: None,
+                            owner: None,
+                            reason: None,
+                            repo: None,
+                            weight: None,
+                            resource_units: None,
+                            requires: None,
+                            tolerations: None,
+                            conflict_keys: None,
+                            affinity: None,
+                            preferred_runner: None,
+                            size: None,
+                            cooled: None,
+                            before: None,
+                            after: None,
+                            expedited: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let run = client
+                    .create_run(&CreateRun {
+                        task_id: Some(task.id.clone()),
+                        board: Some(board_slug.clone()),
+                        kind: RunKind::Review,
+                        origin: RunOrigin::Managed,
+                        device: dev,
+                        runner: "acp".into(),
+                        agent_id: Some(reviewer_id.clone()),
+                        state: Some(RunState::Running),
+                        lease_ttl_secs: Some(180),
+                        lease_expires_at: None,
+                        worktree_branch: None,
+                        cwd: None,
+                        title: Some("review".into()),
+                        attach_hint: None,
+                        cost_units: 2,
+                        policy_version: None,
+                        conflict_keys: vec![],
+                    })
+                    .await
+                    .unwrap();
+                let pass = reviewer_client
+                    .add_note(
+                        &task.id,
+                        &AddNote {
+                            agent: reviewer_id.clone(),
+                            kind: NoteKind::Decision,
+                            text: format!(
+                                "review: pass. Clean.\npr: {pr_url}\nafter merge: deploy/upgrade.sh --yes"
+                            ),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                client
+                    .update_run(
+                        &run.id,
+                        &UpdateRun {
+                            state: Some(RunState::Succeeded),
+                            ..UpdateRun::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+                client
+                    .add_note(
+                        &task.id,
+                        &AddNote {
+                            agent: dispatch_id,
+                            kind: NoteKind::Note,
+                            text: format!(
+                                "{AFTER_MERGE_READY_NOTE} (pass #{}):\npr: {pr_url}\ncommit: {sha}\nbase: main\nleft: deploy/upgrade.sh --yes",
+                                pass.id
+                            ),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                task.id
+            }
+        };
+
+        struct ManualCiGh {
+            checks: BTreeMap<String, Checks>,
+            successful_shas: Vec<String>,
+        }
+        impl Gh for ManualCiGh {
+            fn view<'a>(&'a self, _: &'a Path, _: &'a str) -> BoxFuture<'a, Result<PullRequest>> {
+                Box::pin(async { bail!("unexpected view") })
+            }
+            fn ready<'a>(&'a self, _: &'a Path, _: &'a str) -> BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn update_branch<'a>(
+                &'a self,
+                _: &'a Path,
+                _: &'a str,
+            ) -> BoxFuture<'a, Result<crate::gh::Updated>> {
+                Box::pin(async { Ok(crate::gh::Updated::Done) })
+            }
+            fn merge<'a>(
+                &'a self,
+                _: &'a Path,
+                _: &'a str,
+                _: &'a str,
+            ) -> BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn commit_check_status<'a>(
+                &'a self,
+                _: &'a Path,
+                _: Option<&'a str>,
+                sha: &'a str,
+                _: &'a str,
+            ) -> BoxFuture<'a, Result<Checks>> {
+                let res = self.checks.get(sha).cloned().unwrap_or(Checks::Pending);
+                Box::pin(async move { Ok(res) })
+            }
+            fn recent_successful_workflow_shas<'a>(
+                &'a self,
+                _: &'a Path,
+                _: Option<&'a str>,
+                _: &'a str,
+                _: &'a str,
+            ) -> BoxFuture<'a, Result<Vec<String>>> {
+                let shas = self.successful_shas.clone();
+                Box::pin(async move { Ok(shas) })
+            }
+        }
+        struct ScriptedDeployer {
+            output: Mutex<UpgradeRunOutput>,
+            calls: Mutex<Vec<String>>,
+        }
+        impl UpgradeDeployer for ScriptedDeployer {
+            fn run_upgrade<'a>(
+                &'a self,
+                _: &'a Path,
+                sha: &'a str,
+            ) -> BoxFuture<'a, Result<UpgradeRunOutput>> {
+                self.calls.lock().unwrap().push(sha.to_owned());
+                let out = self.output.lock().unwrap().clone();
+                Box::pin(async move { Ok(out) })
+            }
+        }
+
+        let runner = DeterministicRunner::new();
+        let mut merges = BTreeMap::new();
+        let gh_pending = ManualCiGh {
+            checks: BTreeMap::new(),
+            successful_shas: Vec::new(),
+        };
+        let deployer = ScriptedDeployer {
+            output: Mutex::new(UpgradeRunOutput {
+                exit_code: 0,
+                output_tail: format!(
+                    "already satisfied (--at-least): every host runs {sha3} on main (descendant of {} via git merge-base --is-ancestor)",
+                    &sha3[..12]
+                ),
+            }),
+            calls: Mutex::new(Vec::new()),
+        };
+
+        // 1. Single task in manual-only repo: past 90m DEPLOY_IMAGE_WAIT, must defer passively
+        //    with ONE deduplicated Trail Rule note and zero LLM fallback notes.
+        let t_single =
+            setup_merged_task("Manual single", "https://github.com/o/r/pull/101", &sha2).await;
+        clock.advance(DEPLOY_IMAGE_WAIT + chrono::TimeDelta::minutes(30));
+        let out_wait_1 = runner
+            .execute_merge_with_deployer(
+                &board,
+                &t_single,
+                &dispatch_id,
+                &client,
+                &gh_pending,
+                &deployer,
+                |_| work.clone(),
+                &mut merges,
+                clock.now(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(out_wait_1, MergeOutcome::Deferred { ref reason, .. } if reason.contains("waiting passively")),
+            "manual-only repo must defer passively past 90m instead of LLM fallback: {out_wait_1:?}"
+        );
+        assert!(deployer.calls.lock().unwrap().is_empty());
+
+        clock.advance(chrono::TimeDelta::minutes(60));
+        let out_wait_2 = runner
+            .execute_merge_with_deployer(
+                &board,
+                &t_single,
+                &dispatch_id,
+                &client,
+                &gh_pending,
+                &deployer,
+                |_| work.clone(),
+                &mut merges,
+                clock.now(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(out_wait_2, MergeOutcome::Deferred { .. }),
+            "repeat poll at +180m must keep deferring passively: {out_wait_2:?}"
+        );
+        let d_single = client.task(&t_single).await.unwrap();
+        let passive_notes = d_single
+            .notes
+            .iter()
+            .filter(|n| n.text.starts_with(DET_AFTER_MERGE_PASSIVE_WAIT_PREFIX))
+            .count();
+        assert_eq!(
+            passive_notes, 1,
+            "passive wait Trail Rule note must be written exactly once per pass"
+        );
+        assert!(
+            !d_single
+                .notes
+                .iter()
+                .any(|n| n.text.starts_with(DET_AFTER_MERGE_FALLBACK_PREFIX)),
+            "manual-only passive wait must not post LLM fallback finding note"
+        );
+
+        // 2. Hours later (+6h), manual batch deploy builds `sha3` and holds the server upgrade
+        //    lock while rolling out: lock contention must defer cleanly with ONE lock-wait note
+        //    instead of falsely falling back because `now - ready_at > 90m`.
+        clock.advance(chrono::TimeDelta::hours(4));
+        let gh_c3_green = ManualCiGh {
+            checks: BTreeMap::from([(sha3.clone(), Checks::Passed)]),
+            successful_shas: vec![sha3.clone()],
+        };
+        let lock_deployer = ScriptedDeployer {
+            output: Mutex::new(UpgradeRunOutput {
+                exit_code: 1,
+                output_tail: "upgrade: upgrade 20261222T180000Z-1 holds /opt/agent-board/.git/agent-board-upgrade.lock\nupgrade: could not take the upgrade lock on sai".into(),
+            }),
+            calls: Mutex::new(Vec::new()),
+        };
+        let out_lock = runner
+            .execute_merge_with_deployer(
+                &board,
+                &t_single,
+                &dispatch_id,
+                &client,
+                &gh_c3_green,
+                &lock_deployer,
+                |_| work.clone(),
+                &mut merges,
+                clock.now(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(out_lock, MergeOutcome::Deferred { ref reason, .. } if reason.contains("upgrade lock is busy")),
+            "lock contention after long passive wait must defer cleanly: {out_lock:?}"
+        );
+        assert_eq!(
+            client
+                .task(&t_single)
+                .await
+                .unwrap()
+                .notes
+                .iter()
+                .filter(|n| n.text.starts_with(DET_AFTER_MERGE_LOCK_WAIT_PREFIX))
+                .count(),
+            1,
+            "first lock contention must write one Trail Rule lock-wait note"
+        );
+
+        // Once the manual batch deploy finishes, `--at-least` reports already satisfied and
+        // closes the task at 0 LLM tokens.
+        clock.advance(chrono::TimeDelta::minutes(5));
+        let out_closed = runner
+            .execute_merge_with_deployer(
+                &board,
+                &t_single,
+                &dispatch_id,
+                &client,
+                &gh_c3_green,
+                &deployer,
+                |_| work.clone(),
+                &mut merges,
+                clock.now(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(out_closed, MergeOutcome::MergedAndDone { merge_commit: Some(ref c), .. } if c == &sha3),
+            "manual batch deploy green descendant must close passively waiting task: {out_closed:?}"
+        );
+        assert_eq!(
+            client.task(&t_single).await.unwrap().task.status,
+            TaskStatus::Done
+        );
+
+        // 3. Persistent lock contention past DEPLOY_LOCK_WAIT (30m) STILL falls back to LLM judge.
+        let t_stuck_lock =
+            setup_merged_task("Stuck lock", "https://github.com/o/r/pull/102", &sha3).await;
+        let out_lock_1 = runner
+            .execute_merge_with_deployer(
+                &board,
+                &t_stuck_lock,
+                &dispatch_id,
+                &client,
+                &gh_c3_green,
+                &lock_deployer,
+                |_| work.clone(),
+                &mut merges,
+                clock.now(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(out_lock_1, MergeOutcome::Deferred { .. }));
+        clock.advance(DEPLOY_LOCK_WAIT + chrono::TimeDelta::minutes(5));
+        let out_lock_2 = runner
+            .execute_merge_with_deployer(
+                &board,
+                &t_stuck_lock,
+                &dispatch_id,
+                &client,
+                &gh_c3_green,
+                &lock_deployer,
+                |_| work.clone(),
+                &mut merges,
+                clock.now(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(out_lock_2, MergeOutcome::FallbackToAfterMergeJudge { .. }),
+            "persistent lock contention past DEPLOY_LOCK_WAIT must fall back: {out_lock_2:?}"
+        );
+
+        // 4. Multi-task deploy train in manual-only repo: past 180m (DEPLOY_IMAGE_WAIT * 2),
+        //    must defer passively with ONE passive-wait note per task and zero LLM fallback.
+        let t_a =
+            setup_merged_task("Train manual A", "https://github.com/o/r/pull/103", &sha1).await;
+        let t_b =
+            setup_merged_task("Train manual B", "https://github.com/o/r/pull/104", &sha2).await;
+        clock.advance(DEPLOY_IMAGE_WAIT * 2 + chrono::TimeDelta::minutes(60));
+        let out_train_wait = runner
+            .execute_deploy_train_with_deployer(
+                &board,
+                &[t_a.clone(), t_b.clone()],
+                &dispatch_id,
+                &client,
+                &gh_pending,
+                &deployer,
+                |_| work.clone(),
+                &mut merges,
+                clock.now(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(out_train_wait, MergeOutcome::Deferred { ref reason, .. } if reason.contains("waiting passively")),
+            "manual-only deploy train must defer passively past 180m: {out_train_wait:?}"
+        );
+        for tid in [&t_a, &t_b] {
+            let d = client.task(tid).await.unwrap();
+            assert_eq!(
+                d.notes
+                    .iter()
+                    .filter(|n| n.text.starts_with(DET_AFTER_MERGE_PASSIVE_WAIT_PREFIX))
+                    .count(),
+                1
+            );
+            assert!(
+                !d.notes
+                    .iter()
+                    .any(|n| n.text.starts_with(DET_AFTER_MERGE_FALLBACK_PREFIX))
+            );
+        }
+
+        // 5. Partial green train in manual-only repo: if `sha1` already got a green image while
+        //    `sha2` is still pending, deploy/close `t_a` immediately and keep `t_b` waiting.
+        let gh_c1_green = ManualCiGh {
+            checks: BTreeMap::from([(sha1.clone(), Checks::Passed)]),
+            successful_shas: vec![sha1.clone()],
+        };
+        let partial_deployer = ScriptedDeployer {
+            output: Mutex::new(UpgradeRunOutput {
+                exit_code: 0,
+                output_tail: "ok".into(),
+            }),
+            calls: Mutex::new(Vec::new()),
+        };
+        let out_partial = runner
+            .execute_deploy_train_with_deployer(
+                &board,
+                &[t_a.clone(), t_b.clone()],
+                &dispatch_id,
+                &client,
+                &gh_c1_green,
+                &partial_deployer,
+                |_| work.clone(),
+                &mut merges,
+                clock.now(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(out_partial, MergeOutcome::MergedAndDone { merge_commit: Some(ref c), .. } if c == &sha1),
+            "manual-only train must deploy earlier green commit immediately: {out_partial:?}"
+        );
+        assert_eq!(
+            client.task(&t_a).await.unwrap().task.status,
+            TaskStatus::Done
+        );
+        assert_eq!(
+            client.task(&t_b).await.unwrap().task.status,
+            TaskStatus::Review
+        );
+
+        // 6. Automatic `ci.yml` repo (with `schedule:`): past 90m single / 180m train STILL
+        //    falls back to LLM AfterMerge judge as before.
+        let auto_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(auto_dir.path().join(".github/workflows")).unwrap();
+        std::fs::write(
+            auto_dir.path().join(".github/workflows/ci.yml"),
+            scheduled_ci,
+        )
+        .unwrap();
+        let t_auto =
+            setup_merged_task("Auto CI timeout", "https://github.com/o/r/pull/105", &sha3).await;
+        clock.advance(DEPLOY_IMAGE_WAIT + chrono::TimeDelta::minutes(5));
+        let out_auto_timeout = runner
+            .execute_merge_with_deployer(
+                &board,
+                &t_auto,
+                &dispatch_id,
+                &client,
+                &gh_pending,
+                &deployer,
+                |_| auto_dir.path().to_path_buf(),
+                &mut merges,
+                clock.now(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(out_auto_timeout, MergeOutcome::FallbackToAfterMergeJudge { ref reason } if reason.contains("stayed pending past 90m")),
+            "automatic-CI repo must still fall back after 90m DEPLOY_IMAGE_WAIT: {out_auto_timeout:?}"
+        );
+
+        state.shutdown();
+        server_handle.abort();
+    }
+
+    #[test]
+    fn standing_review_ignores_non_dispatcher_void_and_accepts_dispatcher_void() {
+        let pass = note(
+            2,
+            "antigravity:rev-1",
+            NoteKind::Decision,
+            "review: pass. Clean diff.\npr: none",
+            "2026-11-08T12:00:00Z",
+        );
+        let parked_before = json!([{
+            "seq": 9, "at": "2026-11-08T11:00:00Z", "board": "factory", "actor": "t3:worker",
+            "type": "task_updated", "task": "factory-7",
+            "payload": {"from": "doing", "to": "review"},
+        }]);
+        let run = review_run("antigravity:rev-1", RunState::Succeeded);
+
+        for spoof_agent in ["t3:worker", "antigravity:rev-1", "t3:unrelated"] {
+            let spoof_void = note(
+                3,
+                spoof_agent,
+                NoteKind::Decision,
+                "review: void. Unauthorized.",
+                "2026-11-08T12:30:00Z",
+            );
+            // Without a prior pass: stays Waits (must NOT withdraw).
+            let d_no_pass = detail(vec![spoof_void.clone()], parked_before.clone());
+            assert_eq!(
+                standing_review(&d_no_pass, std::slice::from_ref(&run)),
+                StandingReview::Waits,
+                "non-dispatcher ({spoof_agent}) review: void without prior pass must stay Waits"
+            );
+
+            // With a prior standing pass: pass still stands.
+            let d_with_pass = detail(vec![pass.clone(), spoof_void], parked_before.clone());
+            assert!(
+                matches!(
+                    standing_review(&d_with_pass, std::slice::from_ref(&run)),
+                    StandingReview::Passed(n) if n.id == 2
+                ),
+                "non-dispatcher ({spoof_agent}) review: void must not withdraw standing pass"
+            );
+        }
+
+        // Dispatcher's review: void withdraws the pass.
+        for dispatch_agent in ["dispatch:mac-air", "dispatch:mac-pro"] {
+            let disp_void = note(
+                4,
+                dispatch_agent,
+                NoteKind::Decision,
+                "decision: review: void. Conflict.",
+                "2026-11-08T12:45:00Z",
+            );
+            let d_void = detail(vec![pass.clone(), disp_void], parked_before.clone());
+            assert_eq!(
+                standing_review(&d_void, std::slice::from_ref(&run)),
+                StandingReview::Withdrawn,
+                "dispatcher ({dispatch_agent}) review: void must withdraw"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_merge_reopens_only_on_dispatcher_void_not_other_agents() {
+        use board_proto::{
+            AddNote, AgentRole, CreateBoard, CreateRun, CreateTask, DeviceName, Priority,
+            RegisterAgent, Runtime, UpdateRun, UpdateTask,
+        };
+        use board_server::{AppState, Db, ManualClock, ServerConfig};
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        struct PendingPrGh;
+
+        impl Gh for PendingPrGh {
+            fn view<'a>(
+                &'a self,
+                _project: &'a Path,
+                pr: &'a str,
+            ) -> BoxFuture<'a, Result<crate::gh::PullRequest>> {
+                let url = pr.to_owned();
+                Box::pin(async move {
+                    Ok(crate::gh::PullRequest {
+                        url,
+                        state: crate::gh::PrState::Open,
+                        draft: false,
+                        base_ref: "main".to_owned(),
+                        head_ref: "feat/void-test".to_owned(),
+                        head_oid: "2222222222222222222222222222222222222222".to_owned(),
+                        cross_repository: false,
+                        merge_commit: None,
+                        merge_state: crate::gh::MergeState::Clean,
+                        review_decision: crate::gh::ReviewDecision::Approved,
+                        checks: Checks::Pending,
+                        passed_checks: Vec::new(),
+                    })
+                })
+            }
+
+            fn ready<'a>(&'a self, _project: &'a Path, _pr: &'a str) -> BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn update_branch<'a>(
+                &'a self,
+                _project: &'a Path,
+                _pr: &'a str,
+            ) -> BoxFuture<'a, Result<crate::gh::Updated>> {
+                Box::pin(async { Ok(crate::gh::Updated::Done) })
+            }
+
+            fn merge<'a>(
+                &'a self,
+                _project: &'a Path,
+                _pr: &'a str,
+                _head: &'a str,
+            ) -> BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn commit_check_status<'a>(
+                &'a self,
+                _project: &'a Path,
+                _pr_url: Option<&'a str>,
+                _sha: &'a str,
+                _check_name: &'a str,
+            ) -> BoxFuture<'a, Result<Checks>> {
+                Box::pin(async { Ok(Checks::Pending) })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("board.db");
+        let db = Db::open(&db_path).unwrap();
+        let now: Timestamp = "2026-11-25T12:00:00Z".parse().unwrap();
+        let clock = Arc::new(ManualClock::new(now));
+        let state = AppState::new(db, &ServerConfig::new(db_path), clock.clone());
+        let dev: DeviceName = "mac-air".parse().unwrap();
+        let token = state.create_device(&dev, true).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_state = state.clone();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, board_server::app(srv_state)).await;
+        });
+
+        let base_url = format!("http://{addr}");
+        let client_as =
+            |agent: Option<AgentId>| Client::new(&base_url, token.clone(), agent, None).unwrap();
+        let worker_id: AgentId = "t3:worker-1".parse().unwrap();
+        let review_id: AgentId = "antigravity:rev-1".parse().unwrap();
+        let outsider_id: AgentId = "t3:outsider-1".parse().unwrap();
+        let dispatch_id: AgentId = "dispatch:mac-air".parse().unwrap();
+        let dispatch_client = client_as(Some(dispatch_id.clone()));
+        let worker_client = client_as(Some(worker_id.clone()));
+        let review_client = client_as(Some(review_id.clone()));
+        let outsider_client = client_as(Some(outsider_id.clone()));
+
+        for (c, id, role) in [
+            (&worker_client, &worker_id, AgentRole::Worker),
+            (&review_client, &review_id, AgentRole::Worker),
+            (&outsider_client, &outsider_id, AgentRole::Worker),
+            (&dispatch_client, &dispatch_id, AgentRole::Coordinator),
+        ] {
+            c.register(&RegisterAgent {
+                id: id.clone(),
+                runtime: Runtime::Antigravity,
+                device: dev.clone(),
+                role,
+                title: None,
+                repo: Some("github.com/o/r".into()),
+                branch: None,
+                cwd: None,
+                native_ids: BTreeMap::new(),
+                forked_from: None,
+            })
+            .await
+            .unwrap();
+        }
+        let board = dispatch_client
+            .create_board(&CreateBoard {
+                slug: "factory".parse().unwrap(),
+                title: "Factory".into(),
+                goal: "Ship".into(),
+                autopilot: true,
+                temporary: false,
+                repos: vec!["github.com/o/r".into()],
+                home_devices: vec![dev.clone()],
+            })
+            .await
+            .unwrap();
+
+        let create_in_review = |title: &str| {
+            let worker_client = worker_client.clone();
+            let worker_id = worker_id.clone();
+            let title = title.to_owned();
+            async move {
+                let created = worker_client
+                    .create_task(&CreateTask {
+                        board: "factory".parse().unwrap(),
+                        title,
+                        body: "Ship change".into(),
+                        acceptance: "cargo test".into(),
+                        priority: Priority::P2,
+                        parent: None,
+                        blockers: vec![],
+                        auto: Some(true),
+                        not_before: None,
+                        rank: None,
+                        rank_top: false,
+                        claim: true,
+                        agent: worker_id.clone(),
+                        repo: Some("github.com/o/r".into()),
+                        weight: None,
+                        resource_units: None,
+                        requires: vec![],
+                        tolerations: vec![],
+                        conflict_keys: vec![],
+                        affinity: None,
+                        preferred_runner: None,
+                        origin: None,
+                        size: None,
+                        before: None,
+                        after: None,
+                        expedited: None,
+                    })
+                    .await
+                    .unwrap();
+                let _ = worker_client
+                    .update_task(
+                        &created.id,
+                        &UpdateTask {
+                            agent: Some(worker_id.clone().into()),
+                            version: created.version,
+                            status: Some(TaskStatus::Review),
+                            title: None,
+                            body: None,
+                            acceptance: None,
+                            priority: None,
+                            blockers: None,
+                            blocked_reason: None,
+                            auto: None,
+                            not_before: None,
+                            rank: None,
+                            owner: None,
+                            reason: None,
+                            repo: None,
+                            weight: None,
+                            resource_units: None,
+                            requires: None,
+                            tolerations: None,
+                            conflict_keys: None,
+                            affinity: None,
+                            preferred_runner: None,
+                            size: None,
+                            cooled: None,
+                            before: None,
+                            after: None,
+                            expedited: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                created.id
+            }
+        };
+
+        let runner = DeterministicRunner::new();
+        let mut merges = BTreeMap::new();
+        let project_for = |_: &Task| dir.path().to_path_buf();
+
+        // 1. Task in review with NO prior pass: owner, judge, and unrelated agent each post
+        //    `review: void` -> runner MUST NOT withdraw/reopen it (stays Review).
+        let unpassed = create_in_review("Unpassed review task").await;
+        for (c, id) in [
+            (&worker_client, &worker_id),
+            (&review_client, &review_id),
+            (&outsider_client, &outsider_id),
+        ] {
+            c.add_note(
+                &unpassed,
+                &AddNote {
+                    agent: id.clone(),
+                    kind: NoteKind::Decision,
+                    text: format!("review: void. Spoofed by {id}."),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let out_unpassed = runner
+            .execute_merge(
+                &board,
+                &unpassed,
+                &dispatch_id,
+                &dispatch_client,
+                &PendingPrGh,
+                project_for,
+                &mut merges,
+                now,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(out_unpassed, MergeOutcome::Noop { .. }),
+            "non-dispatcher review: void on unpassed task must Noop, got {out_unpassed:?}"
+        );
+        assert_eq!(
+            dispatch_client.task(&unpassed).await.unwrap().task.status,
+            TaskStatus::Review,
+            "non-dispatcher review: void must not reopen task"
+        );
+
+        // 2. Task in review WITH a standing pass: non-dispatcher review: void notes from owner,
+        //    judge, and unrelated agent must NOT withdraw or reopen it; checks remain Deferred.
+        let passed = create_in_review("Passed review task").await;
+        let rev_run = dispatch_client
+            .create_run(&CreateRun {
+                task_id: Some(passed.clone()),
+                board: Some("factory".parse().unwrap()),
+                kind: RunKind::Review,
+                origin: RunOrigin::Managed,
+                device: dev.clone(),
+                runner: "acp".into(),
+                agent_id: Some(review_id.clone()),
+                state: Some(RunState::Running),
+                lease_ttl_secs: Some(300),
+                lease_expires_at: None,
+                worktree_branch: None,
+                cwd: None,
+                title: Some("review".into()),
+                attach_hint: None,
+                cost_units: 2,
+                policy_version: None,
+                conflict_keys: vec![],
+            })
+            .await
+            .unwrap();
+        review_client
+            .add_note(
+                &passed,
+                &AddNote {
+                    agent: review_id.clone(),
+                    kind: NoteKind::Decision,
+                    text: "review: pass. LGTM.\npr: https://github.com/o/r/pull/42".into(),
+                },
+            )
+            .await
+            .unwrap();
+        dispatch_client
+            .update_run(
+                &rev_run.id,
+                &UpdateRun {
+                    state: Some(RunState::Succeeded),
+                    outcome: Some(Some(json!({"status": "review_pass"}))),
+                    ..UpdateRun::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        for (c, id) in [
+            (&worker_client, &worker_id),
+            (&review_client, &review_id),
+            (&outsider_client, &outsider_id),
+        ] {
+            c.add_note(
+                &passed,
+                &AddNote {
+                    agent: id.clone(),
+                    kind: NoteKind::Decision,
+                    text: format!("review: void. Spoofed by {id}."),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let out_passed = runner
+            .execute_merge(
+                &board,
+                &passed,
+                &dispatch_id,
+                &dispatch_client,
+                &PendingPrGh,
+                project_for,
+                &mut merges,
+                now,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(out_passed, MergeOutcome::Deferred { .. }),
+            "standing pass must survive non-dispatcher review: void and defer on pending checks, got {out_passed:?}"
+        );
+        assert_eq!(
+            dispatch_client.task(&passed).await.unwrap().task.status,
+            TaskStatus::Review
+        );
+
+        // 3. Dispatcher's own `review: void` DOES withdraw the pass and set the task `open`.
+        dispatch_client
+            .add_note(
+                &passed,
+                &AddNote {
+                    agent: dispatch_id.clone(),
+                    kind: NoteKind::Decision,
+                    text: "decision: review: void. Reopened by dispatcher.".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let out_reopened = runner
+            .execute_merge(
+                &board,
+                &passed,
+                &dispatch_id,
+                &dispatch_client,
+                &PendingPrGh,
+                project_for,
+                &mut merges,
+                now,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(out_reopened, MergeOutcome::Reopened { .. }),
+            "dispatcher review: void must reopen task, got {out_reopened:?}"
+        );
+        assert_eq!(
+            dispatch_client.task(&passed).await.unwrap().task.status,
+            TaskStatus::Open,
+            "dispatcher review: void must set task open"
         );
 
         state.shutdown();
