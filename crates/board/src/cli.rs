@@ -1299,6 +1299,24 @@ impl DoneArgs {
     fn resolved_summary(&self) -> Option<&str> {
         self.summary.as_deref().or(self.summary_pos.as_deref())
     }
+
+    fn check_evidence(&self) -> Result<()> {
+        if self.checks.len() != self.exits.len() {
+            bail!("pair every --check with an --exit code");
+        }
+        if self.checks.is_empty()
+            && self.commits.is_empty()
+            && self.prs.is_empty()
+            && self.artifacts.is_empty()
+        {
+            bail!(
+                "done needs evidence: a check with its exit code (--check <cmd> --exit <code>), \
+                 a commit (--commit <sha>), a PR (--pr <url>) or an artifact (--artifact <path>). \
+                 The summary is for the user, not evidence."
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -1842,6 +1860,9 @@ impl Command {
             Self::Update(a) => {
                 a.parsed_blockers()?;
             }
+            Self::Done(a) => {
+                a.check_evidence()?;
+            }
             Self::Feedback {
                 about,
                 activity,
@@ -2209,9 +2230,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
         }
         Command::Rank { ids, clear_others } => ops::task_rank(&ctx()?, ids, clear_others).await?,
         Command::Done(a) => {
-            if a.checks.len() != a.exits.len() {
-                bail!("pair every --check with an --exit code");
-            }
+            a.check_evidence()?;
             let evidence = ops::Evidence {
                 checks: a.checks.into_iter().zip(a.exits).collect(),
                 commits: a.commits,
@@ -3728,6 +3747,71 @@ mod tests {
             help.contains(&format!("1-{EVIDENCE_ITEMS_MAX} items total")),
             "board done --help must state the 1-{EVIDENCE_ITEMS_MAX} total evidence limit: {help}"
         );
+    }
+
+    #[test]
+    fn done_guard_requires_evidence_and_names_cli_flags() {
+        for bad in [
+            &["board", "done", "factory-12"][..],
+            &["board", "done", "factory-12", "Shipped it"],
+            &["board", "done", "factory-12", "--summary", "Shipped it"],
+            &["board", "done", "factory-12", "--take"],
+        ] {
+            let cli = Cli::try_parse_from(bad).unwrap();
+            let err = cli.command.check_cli_guards().unwrap_err().to_string();
+            assert!(
+                err.contains("done needs evidence")
+                    && err.contains("--check <cmd> --exit <code>")
+                    && err.contains("--commit <sha>")
+                    && err.contains("--pr <url>")
+                    && err.contains("--artifact <path>"),
+                "{bad:?}: {err}"
+            );
+        }
+
+        // Unpaired --check or --exit fails locally with the pairing hint.
+        for unpaired in [
+            &["board", "done", "factory-12", "--check", "cargo test"][..],
+            &["board", "done", "factory-12", "--exit", "0"],
+        ] {
+            let cli = Cli::try_parse_from(unpaired).unwrap();
+            let err = cli.command.check_cli_guards().unwrap_err().to_string();
+            assert!(
+                err.contains("pair every --check with an --exit code"),
+                "{unpaired:?}: {err}"
+            );
+        }
+
+        // Any valid evidence flag passes the local guard.
+        for good in [
+            &[
+                "board",
+                "done",
+                "factory-12",
+                "--check",
+                "cargo test",
+                "--exit",
+                "0",
+            ][..],
+            &["board", "done", "factory-12", "--commit", "abc1234"],
+            &[
+                "board",
+                "done",
+                "factory-12",
+                "--pr",
+                "https://github.com/syz51/agent-board/pull/1",
+            ],
+            &[
+                "board",
+                "done",
+                "factory-12",
+                "--artifact",
+                "docs/report.md",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(good).unwrap();
+            assert!(cli.command.check_cli_guards().is_ok(), "{good:?}");
+        }
     }
 
     #[test]

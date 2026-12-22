@@ -3265,6 +3265,14 @@ fn take_hint(id: &TaskId) -> String {
     format!("task_claim {id} take=true, or board take {id}")
 }
 
+/// How to mark `id` done with evidence, through MCP or the CLI.
+pub(crate) fn done_hint(id: &TaskId) -> String {
+    format!(
+        "task_done {id} (checks/commits/prs/artifacts), or board done {id} \
+         --check <cmd> --exit 0 | --commit <sha> | --pr <url> | --artifact <path>"
+    )
+}
+
 /// How to close a stale owner's review task in one step, through MCP or the CLI.
 pub(crate) fn done_take_hint(id: &TaskId) -> String {
     format!("task_done {id} take=true and a pr or a passed check, or board done {id} --take")
@@ -3451,7 +3459,7 @@ pub(crate) fn update(
                 TaskStatus::Doing if from == TaskStatus::Open => {
                     format!("claim it with task_claim {id}")
                 }
-                TaskStatus::Done => format!("mark it done with task_done {id} and evidence"),
+                TaskStatus::Done => format!("mark it done with {}", done_hint(id)),
                 _ => format!(
                     "from {} it can move to: {}",
                     status_str(from),
