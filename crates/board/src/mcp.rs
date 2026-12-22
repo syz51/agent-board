@@ -81,7 +81,6 @@ pub const CORE_TOOLS: &[&str] = &[
 /// Arguments every tool accepts.
 // On every tool, so each word here counts many times against the tool list's size limit.
 const AGENT_ARG: &str = "Agent id to act as. Default: yourself.";
-const DETAILED_ARG: &str = "Include full text and history.";
 
 /// Longest board slug and task id (`<slug>-<number>`, a `u64`).
 const SLUG_MAX: usize = 40;
@@ -231,19 +230,29 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "task_show",
-        description: "Show task with acceptance, findings, decisions, latest plain notes, evidence and links. detailed adds all notes and history.",
+        description: "Show task: acceptance, findings, decisions, notes, evidence, links.",
         params: || {
             vec![
-                ("id", task_arg("Task id, e.g. factory-12."), true),
+                ("id", task_arg("Task id."), true),
                 (
                     "ids",
-                    strings("More tasks (<=20 total, compact).", TASK_ID_MAX),
+                    strings(
+                        "More ids (<=20 total, compact; not with detailed or since).",
+                        TASK_ID_MAX,
+                    ),
                     false,
                 ),
-                ("detailed", b(DETAILED_ARG), false),
+                (
+                    "detailed",
+                    b("All notes and history (one id only; not with ids or since)."),
+                    false,
+                ),
                 (
                     "since",
-                    s("Repeat read: last seq for changes only.", TIME_MAX),
+                    s(
+                        "Changes since last seq (one id only; not with ids or detailed).",
+                        TIME_MAX,
+                    ),
                     false,
                 ),
             ]
@@ -2058,5 +2067,37 @@ mod tests {
                 "{name}.{param}: {param_desc}"
             );
         }
+    }
+
+    /// `ops::tasks_show` refuses three combinations (`detailed`+`ids`, `since`+`ids`,
+    /// `detailed`+`since`). Pin that `task_show`'s schema states each limit upfront.
+    #[test]
+    fn task_show_schema_states_one_id_and_combination_limits() {
+        let tools = tools();
+        let show = tools.iter().find(|t| t.name == "task_show").unwrap();
+        let props = &show.input_schema["properties"];
+        let ids_desc = props["ids"]["description"].as_str().unwrap().to_lowercase();
+        let detailed_desc = props["detailed"]["description"]
+            .as_str()
+            .unwrap()
+            .to_lowercase();
+        let since_desc = props["since"]["description"]
+            .as_str()
+            .unwrap()
+            .to_lowercase();
+
+        assert!(
+            ids_desc.contains("not with detailed or since"),
+            "ids description must state detailed/since exclusion: {ids_desc}"
+        );
+        assert!(
+            detailed_desc.contains("one id only")
+                && detailed_desc.contains("not with ids or since"),
+            "detailed description must state one-id limit and ids/since exclusion: {detailed_desc}"
+        );
+        assert!(
+            since_desc.contains("one id only") && since_desc.contains("not with ids or detailed"),
+            "since description must state one-id limit and ids/detailed exclusion: {since_desc}"
+        );
     }
 }

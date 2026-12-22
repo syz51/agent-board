@@ -1832,6 +1832,27 @@ fn help_states_text_limits_and_enum_values() {
 }
 
 #[test]
+fn claim_help_states_doing_limit() {
+    let e = env();
+    let help = stdout(&e.run(&["claim", "--help"]));
+    let words = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        words.contains("doing limit (default 1 task in doing at a time)"),
+        "{help}"
+    );
+    assert!(
+        words.contains(
+            "finish, resolve, or park (`review`, `blocked`) the current doing task before claiming another"
+        ),
+        "{help}"
+    );
+    assert!(
+        words.contains("claim one at a time (never batch or chain claims)"),
+        "{help}"
+    );
+}
+
+#[test]
 fn an_unknown_enum_value_lists_the_accepted_ones() {
     let e = env();
     // Covers `priority_arg()`.
