@@ -19,8 +19,9 @@ Clients (`board mcp`, `board watch`, web tabs) run for hours and upgrade indepen
 
 - `board serve` listens on loopback (`127.0.0.1:7377`) behind `tailscale serve`. `Tailscale-User-Login` (`trust_identity_header = true`) is safe ONLY because direct network access to the listener is blocked; never publish port `7377` directly.
 - Device bearer tokens authenticate the device; `X-Board-Agent` is asserted by the device's local client within that device's trust boundary.
-- A device token may act as `dispatch:<device>` only for its own device; `--user` tokens and Tailscale browser sessions have user privileges.
-- Client-side self-acting policies (e.g. T3 thread boundaries) are enforced by local clients/hooks, not the server.
+- A non-user device token may act only as agents registered on its own device (and as its own `dispatch:<device>`), or as an unregistered id (so the first device to register an id owns it). Naming an agent registered on another device — on any endpoint, including `POST /v1/agents` re-registration — is refused with `403 forbidden` naming that device.
+- Moving a registered agent between devices (`POST /v1/agents` with a new `device`) requires user privileges: Tailscale browser sessions and device tokens created with `--user` (`is_user()`) are exempt from cross-device agent restrictions and may act for or move any agent.
+- Limits: server-side device checks do not stop agents on the same device from borrowing each other's id (client/hook self-acting policies such as T3 thread boundaries enforce that locally), nor do they stop a stolen device token from registering new unregistered agent ids.
 
 ## Governance & anti-noise semantics
 

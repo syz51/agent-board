@@ -533,9 +533,25 @@ async fn one_write_found_by_two_peers_shell_scans_is_neither_ones_overlap() {
     );
 
     // A peer on another device cannot share the work tree: an equal time is a real overlap.
+    let pc = t
+        .as_user("POST", "/v1/admin/devices", Some(json!({ "name": "pc" })))
+        .await
+        .1;
+    let pc_bearer = format!("Bearer {}", pc["token"].as_str().unwrap());
     t.exec("UPDATE agents SET device = 'pc' WHERE id = 't3:beta'");
     scan(A, "src/d.rs", written).await;
-    let far = scan(B, "src/d.rs", written).await;
+    let (s, far) = t
+        .send(
+            "POST",
+            "/v1/touches",
+            &[("authorization", pc_bearer.as_str()), ("x-board-agent", B)],
+            Some(json!({
+                "agent": B, "repo": REPO, "paths": ["src/d.rs"], "scanned": true,
+                "modified": { "src/d.rs": written },
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{far}");
     assert_eq!(agents_in(&far["overlaps"]), vec![A, C], "{far}");
 }
 

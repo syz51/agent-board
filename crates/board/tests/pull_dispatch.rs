@@ -424,8 +424,12 @@ async fn make_reviewed_task(
     device_name: &str,
     device_token: &str,
 ) -> TaskId {
-    let worker_id: AgentId = "antigravity:worker-done".parse().unwrap();
-    let reviewer_id: AgentId = "antigravity:reviewer-1".parse().unwrap();
+    let worker_id: AgentId = format!("antigravity:worker-done-{device_name}")
+        .parse()
+        .unwrap();
+    let reviewer_id: AgentId = format!("antigravity:reviewer-1-{device_name}")
+        .parse()
+        .unwrap();
     let worker_client = server.device_client(device_token, Some(worker_id.clone()));
     let reviewer_client = server.device_client(device_token, Some(reviewer_id.clone()));
     let dispatch_agent = AgentId::dispatch(&device_name.parse().unwrap());
@@ -2439,7 +2443,7 @@ async fn merge_hol_unclear_and_deferred_do_not_starve_other_merges() {
     );
 
     // Posting a newer `review: pass` note with `pr: none` re-offers unclear_task and finishes it!
-    let reviewer_id: AgentId = "antigravity:reviewer-1".parse().unwrap();
+    let reviewer_id: AgentId = "antigravity:reviewer-1-mac-pro".parse().unwrap();
     let reviewer_client = server.device_client(&mac_pro.token, Some(reviewer_id.clone()));
     reviewer_client
         .add_note(
