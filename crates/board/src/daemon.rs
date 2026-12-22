@@ -8941,9 +8941,7 @@ impl<T: T3 + 'static> Daemon<T> {
             .collect();
         if let Ok(records) = self.worktrees.records() {
             for record in records {
-                if active.contains(&record.id)
-                    || record.status == crate::worktree::WorktreeStatus::DirtySkipped
-                {
+                if active.contains(&record.id) || !record.is_cleanup_due(now) {
                     continue;
                 }
                 if let Ok(Some(local_run)) = self.db.get_local_run(&record.id)

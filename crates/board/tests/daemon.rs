@@ -9096,6 +9096,9 @@ async fn watch_json_and_worktrees_json_migrate_once_into_daemon_db_preserving_st
                     created_at: at(),
                     last_used_at: at(),
                     cleanup_note: None,
+                    cleanup_attempts: 0,
+                    next_cleanup_retry_at: None,
+                    last_cleanup_error: None,
                 }
             }
         }),
