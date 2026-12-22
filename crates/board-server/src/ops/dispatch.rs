@@ -46,6 +46,12 @@ const MERGE_COOLDOWN_CHECKS_FAILED_MS: i64 = 300 * 1000;
 /// Exponential per-task merge backoff for consecutive generic `deferred`/`noop` polls:
 /// 60s -> 180s -> 300s.
 const MERGE_COOLDOWN_DEFERRED_BACKOFF_MS: [i64; 3] = [60 * 1000, 180 * 1000, 300 * 1000];
+/// Fast poll interval (60s) for a repo's active serialized pre-merge head while sibling PRs
+/// are queued behind it waiting for their turn to update-branch and merge.
+const MERGE_COOLDOWN_ACTIVE_HEAD_MS: i64 = 60 * 1000;
+/// Maximum time (25 minutes) a `branch_updated` pre-merge run in `waiting_external` may hold
+/// its repo's single-file pre-merge queue before sibling PRs are allowed to advance.
+const ACTIVE_MERGE_HEAD_MAX_WAIT_MS: i64 = 25 * 60 * 1000;
 /// Per-task merge cooldown after a failed merge run (120 seconds).
 const MERGE_COOLDOWN_FAILED_MS: i64 = 120 * 1000;
 /// Maximum running duration (ms) for a failed pull-dispatched LLM run to count as a fast
@@ -1467,6 +1473,13 @@ fn enumerate_candidates(
         (BoardSlug, Option<String>),
         Vec<DeployTrainEntry<'_>>,
     > = BTreeMap::new();
+    struct PreMergeEntry<'a> {
+        task: &'a Task,
+        pass_note: Note,
+        repo: Option<String>,
+        eff_prio: Priority,
+    }
+    let mut pre_merge_entries: Vec<PreMergeEntry<'_>> = Vec::new();
     for task in review_tasks {
         boards_with_review.insert(task.board.clone());
         let Some(board) = boards_map.get(&task.board) else {
@@ -1499,7 +1512,13 @@ fn enumerate_candidates(
                         continue;
                     }
                     if let Some(waiting_merge) = waiting_merge_runs.get(&task.id) {
-                        if is_waiting_merge_in_cooldown(cx, &task.id, &pass_note, waiting_merge)? {
+                        if is_waiting_merge_in_cooldown(
+                            cx,
+                            &task.id,
+                            &pass_note,
+                            waiting_merge,
+                            false,
+                        )? {
                             det_deploy_in_cooldown.insert((task.board.clone(), repo.clone()));
                             continue;
                         }
@@ -1538,57 +1557,11 @@ fn enumerate_candidates(
             } else {
                 *review_count_by_board.entry(task.board.clone()).or_insert(0) += 1;
                 boards_with_inflight_pre_merge.insert(task.board.clone());
-                // Merge candidate (zero-LLM, deterministic, cost 1, repo:<repo>:merge max 1).
-                if active_task_kinds.contains(&(task.id.clone(), RunKind::Merge)) {
-                    continue;
-                }
-                let existing_waiting = if let Some(waiting_merge) = waiting_merge_runs.get(&task.id)
-                {
-                    if is_waiting_merge_in_cooldown(cx, &task.id, &pass_note, waiting_merge)? {
-                        continue;
-                    }
-                    Some((waiting_merge.id.clone(), RunState::WaitingExternal))
-                } else {
-                    if let Some(latest_merge) = latest_merge_runs.get(&task.id)
-                        && is_merge_in_cooldown(cx, &task.id, &pass_note, latest_merge)?
-                    {
-                        continue;
-                    }
-                    None
-                };
-                let derived = repo.as_ref().map(|r| ConflictKeySpec {
-                    key: format!("repo:{r}:merge"),
-                    max: 1,
-                });
-                let conflict_keys = merge_conflict_keys(derived, &task.conflict_keys);
-                out.push(Candidate {
-                    key: format!("merge:{}", task.id),
-                    kind: RunKind::Merge,
-                    expedited: task.expedited,
-                    board: task.board.clone(),
-                    task_id: Some(task.id.clone()),
-                    tasks: vec![task.id.clone()],
-                    title: format!("merge {} {}", task.id, task.title),
-                    priority: eff_prio,
-                    rank: task.rank,
-                    size: task.size,
-                    report_count: task.report_count,
-                    blocker_fanout: 0,
-                    created_at: task.updated_at,
-                    ready_at: task.updated_at,
-                    cost_units: 1,
-                    weight_tier: ResourceWeight::Light,
+                pre_merge_entries.push(PreMergeEntry {
+                    task,
+                    pass_note,
                     repo,
-                    needs_local_repo: false,
-                    zero_llm: true,
-                    requires: Vec::new(),
-                    tolerations: task.tolerations.clone(),
-                    affinity: task.affinity.clone(),
-                    preferred_runner: Some("deterministic".to_owned()),
-                    conflict_keys,
-                    likely_paths: Vec::new(),
-                    housekeeping_action: None,
-                    existing_run: existing_waiting,
+                    eff_prio,
                 });
             }
         } else {
@@ -1633,13 +1606,130 @@ fn enumerate_candidates(
         }
     }
 
+    // Emit pre-merge `Merge` candidates with per-repo single-file serialization whenever a PR
+    // on that repo already called `gh pr update-branch` (`branch_updated`) and is actively
+    // waiting in `waiting_external` for its fresh CI run (runs that are currently `leased`/
+    // `starting`/`running` already hold `repo:<repo>:merge` in `conflict_locks`). This prevents
+    // N sibling PRs on a strict-up-to-date repo from concurrently calling `update-branch`,
+    // racing CI, and invalidating each other in a loop.
+    let now_ms = cx.now_ms();
+    let mut pre_merge_count_by_repo: HashMap<String, usize> = HashMap::new();
+    // Map repo -> (active_since_ms, eff_prio, rank_sort, task_id).
+    let mut active_merge_head_by_repo: HashMap<String, (i64, Priority, u32, TaskId)> =
+        HashMap::new();
+    for entry in &pre_merge_entries {
+        let Some(ref repo) = entry.repo else {
+            continue;
+        };
+        *pre_merge_count_by_repo.entry(repo.clone()).or_insert(0) += 1;
+        let Some(serializing_wait) = waiting_merge_runs
+            .get(&entry.task.id)
+            .filter(|run| is_serializing_merge_head_run(run, now_ms))
+        else {
+            continue;
+        };
+        let candidate_key = (
+            waiting_merge_active_since_ms(serializing_wait),
+            entry.eff_prio,
+            entry.task.rank.unwrap_or(u32::MAX),
+            entry.task.id.clone(),
+        );
+        match active_merge_head_by_repo.get(repo) {
+            Some(existing) if *existing <= candidate_key => {}
+            _ => {
+                active_merge_head_by_repo.insert(repo.clone(), candidate_key);
+            }
+        }
+    }
+
+    for entry in pre_merge_entries {
+        let task = entry.task;
+        let pass_note = entry.pass_note;
+        let repo = entry.repo;
+        let eff_prio = entry.eff_prio;
+        let is_active_head = repo.as_ref().is_some_and(|r| {
+            active_merge_head_by_repo
+                .get(r)
+                .is_some_and(|(_, _, _, head_id)| head_id == &task.id)
+        });
+        if let Some(ref r) = repo
+            && let Some((_, _, _, head_id)) = active_merge_head_by_repo.get(r)
+            && head_id != &task.id
+        {
+            continue;
+        }
+        // Merge candidate (zero-LLM, deterministic, cost 1, repo:<repo>:merge max 1).
+        if active_task_kinds.contains(&(task.id.clone(), RunKind::Merge)) {
+            continue;
+        }
+        let has_queued_siblings = is_active_head
+            && repo
+                .as_ref()
+                .and_then(|r| pre_merge_count_by_repo.get(r))
+                .copied()
+                .unwrap_or(0)
+                > 1;
+        let existing_waiting = if let Some(waiting_merge) = waiting_merge_runs.get(&task.id) {
+            if is_waiting_merge_in_cooldown(
+                cx,
+                &task.id,
+                &pass_note,
+                waiting_merge,
+                has_queued_siblings,
+            )? {
+                continue;
+            }
+            Some((waiting_merge.id.clone(), RunState::WaitingExternal))
+        } else {
+            if let Some(latest_merge) = latest_merge_runs.get(&task.id)
+                && is_merge_in_cooldown(cx, &task.id, &pass_note, latest_merge)?
+            {
+                continue;
+            }
+            None
+        };
+        let derived = repo.as_ref().map(|r| ConflictKeySpec {
+            key: format!("repo:{r}:merge"),
+            max: 1,
+        });
+        let conflict_keys = merge_conflict_keys(derived, &task.conflict_keys);
+        out.push(Candidate {
+            key: format!("merge:{}", task.id),
+            kind: RunKind::Merge,
+            expedited: task.expedited,
+            board: task.board.clone(),
+            task_id: Some(task.id.clone()),
+            tasks: vec![task.id.clone()],
+            title: format!("merge {} {}", task.id, task.title),
+            priority: eff_prio,
+            rank: task.rank,
+            size: task.size,
+            report_count: task.report_count,
+            blocker_fanout: 0,
+            created_at: task.updated_at,
+            ready_at: task.updated_at,
+            cost_units: 1,
+            weight_tier: ResourceWeight::Light,
+            repo,
+            needs_local_repo: false,
+            zero_llm: true,
+            requires: Vec::new(),
+            tolerations: task.tolerations.clone(),
+            affinity: task.affinity.clone(),
+            preferred_runner: Some("deterministic".to_owned()),
+            conflict_keys,
+            likely_paths: Vec::new(),
+            housekeeping_action: None,
+            existing_run: existing_waiting,
+        });
+    }
+
     // Flush batched Deploy Trains (both zero-LLM deterministic deploys and LLM after-merge
     // review trains) once the wave completes, a P1/blocker task requires immediate deploy,
     // batch size hits the cap, or the quiet/max-wait window elapses.
     let deploy_debounce_ms = cx.s.deploy_batch_debounce_ms();
     let deploy_max_wait_ms = cx.s.deploy_batch_max_wait_ms();
     let deploy_max_size = cx.s.deploy_batch_max_size_clamped();
-    let now_ms = cx.now_ms();
     let should_flush_train = |batch: &[DeployTrainEntry<'_>], has_sibling_inflight: bool| -> bool {
         if deploy_debounce_ms == 0 || !has_sibling_inflight || batch.len() >= deploy_max_size {
             return true;
@@ -3044,14 +3134,58 @@ fn has_newer_merge_activity(
         .query_row(params![task_id.as_str(), after_seq, after_ms], |r| r.get(0))?)
 }
 
+fn waiting_merge_active_since_ms(run: &Run) -> i64 {
+    run.outcome
+        .as_ref()
+        .and_then(|v| v.get("first_deferred_at"))
+        .and_then(serde_json::Value::as_str)
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.timestamp_millis())
+        .unwrap_or_else(|| run.created_at.timestamp_millis())
+}
+
+/// Returns `true` when `run` (a pre-merge `RunKind::Merge` parked in `waiting_external`)
+/// updated its PR branch from `main` and is actively waiting for those checks to finish
+/// within [`ACTIVE_MERGE_HEAD_MAX_WAIT_MS`], so it holds the repo's single-file pre-merge
+/// queue until it merges, fails checks, or hits the safety valve.
+fn is_serializing_merge_head_run(run: &Run, now_ms: i64) -> bool {
+    let Some(outcome) = run.outcome.as_ref() else {
+        return false;
+    };
+    if outcome.get("status").and_then(serde_json::Value::as_str) != Some("deferred") {
+        return false;
+    }
+    let reason = outcome.get("reason").and_then(serde_json::Value::as_str);
+    let branch_updated = outcome
+        .get("branch_updated")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let active_wait = reason == Some("updated PR branch from base; waiting for checks")
+        || (branch_updated
+            && matches!(
+                reason,
+                Some(
+                    "checks still pending"
+                        | "merge submitted; waiting for GitHub to report merged state"
+                )
+            ));
+    active_wait
+        && now_ms.saturating_sub(waiting_merge_active_since_ms(run)) < ACTIVE_MERGE_HEAD_MAX_WAIT_MS
+}
+
 /// Returns `true` when `waiting_merge` (a managed `RunKind::Merge` run parked in
 /// `waiting_external`) is still within its per-task backoff window for the current
 /// standing `pass_note`.
+///
+/// When `fast_active_head` is `true` (this run is holding its repo's single-file pre-merge
+/// queue with sibling PRs waiting behind it), generic pending polls cap at
+/// [`MERGE_COOLDOWN_ACTIVE_HEAD_MS`] (60s) instead of backing off to 300s.
 fn is_waiting_merge_in_cooldown(
     cx: &Ctx<'_>,
     task_id: &TaskId,
     pass_note: &Note,
     waiting_merge: &Run,
+    fast_active_head: bool,
 ) -> Result<bool> {
     let anchors = load_merge_cooldown_anchors(cx, task_id, pass_note, waiting_merge.id.as_str())?;
     let last_polled_ms = waiting_merge.updated_at.timestamp_millis();
@@ -3090,6 +3224,8 @@ fn is_waiting_merge_in_cooldown(
 
     let cooldown_ms = if outcome_reason.is_some_and(|r| r.starts_with("checks failed")) {
         MERGE_COOLDOWN_CHECKS_FAILED_MS
+    } else if fast_active_head {
+        MERGE_COOLDOWN_ACTIVE_HEAD_MS
     } else {
         let idx = poll_count
             .saturating_sub(1)
