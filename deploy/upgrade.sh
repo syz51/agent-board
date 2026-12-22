@@ -24,11 +24,12 @@
 # Hosts come from a config file outside the repository (docs/DEPLOY.md, "Upgrade"):
 #   server <ssh-target> [clone=/opt/agent-board] [db=/var/lib/agent-board/board.db] [port=7377] [identity=FILE]
 #   device local [watch=no]
-#   device <ssh-target> [identity=FILE] [watch=no] [install=cargo|image] [bin=/usr/local/bin/board] [pull=auto|yes|no]
+#   device <ssh-target> [identity=FILE] [watch=no] [install=cargo|image] [bin=/usr/local/bin/board] [pull=auto|yes|no] [mirror=HOST]
 # watch=no marks a device that runs no `board watch` service: it gets board, but no restart.
 # install=image installs /usr/local/bin/board from the server's agent-board:local image (locally on the
 # server host, via verified-digest docker pull on remote Docker-enabled linux/amd64 hosts when pull!=no
-# and --build is not set, or via gzip-compressed SSH transfer from the server) instead of cargo install.
+# and --build is not set, optionally through a digest-verified registry mirror=HOST, or via gzip-compressed
+# SSH transfer from the server) instead of cargo install.
 set -euo pipefail
 
 usage() {
@@ -149,6 +150,10 @@ verify_image() {
 
 target_re='^[A-Za-z0-9_][A-Za-z0-9._@-]*$'
 path_re='^/[A-Za-z0-9._/-]+$'
+mirror_re='^[A-Za-z0-9][A-Za-z0-9._-]*(:[0-9]{1,5})?$'
+pull_timeout=${BOARD_DOCKER_PULL_TIMEOUT_SECS:-180}
+[[ $pull_timeout =~ ^[1-9][0-9]*$ ]] ||
+    die "BOARD_DOCKER_PULL_TIMEOUT_SECS must be a positive integer number of seconds"
 server=""
 clone=/opt/agent-board
 db=/var/lib/agent-board/board.db
@@ -160,6 +165,7 @@ device_watch=()
 device_install=()
 device_bin=()
 device_pull=()
+device_mirror=()
 n=0
 while read -r role target opts || [ -n "${role:-}" ]; do
     n=$((n + 1))
@@ -171,6 +177,7 @@ while read -r role target opts || [ -n "${role:-}" ]; do
     install_mode=cargo
     bin_path=""
     pull_mode=""
+    mirror_host=""
     for opt in ${opts:-}; do
         key=${opt%%=*}
         value=${opt#*=}
@@ -205,6 +212,10 @@ while read -r role target opts || [ -n "${role:-}" ]; do
             [[ $value =~ ^(auto|yes|no)$ ]] || die "$config line $n: pull must be auto, yes, or no"
             pull_mode=$value
             ;;
+        device:mirror)
+            [[ $value =~ $mirror_re ]] || die "$config line $n: mirror must be a registry host or host:port"
+            mirror_host=$value
+            ;;
         *) die "$config line $n: unknown option '$key' for $role" ;;
         esac
     done
@@ -219,9 +230,13 @@ while read -r role target opts || [ -n "${role:-}" ]; do
         if [ "$install_mode" = image ]; then
             : "${bin_path:=/usr/local/bin/board}"
             : "${pull_mode:=auto}"
+            if [ -n "$mirror_host" ] && [ "$pull_mode" = no ]; then
+                die "$config line $n: mirror= cannot be combined with pull=no"
+            fi
         else
             [ -z "$bin_path" ] || die "$config line $n: bin= is only valid with install=image"
             [ -z "$pull_mode" ] || die "$config line $n: pull= is only valid with install=image"
+            [ -z "$mirror_host" ] || die "$config line $n: mirror= is only valid with install=image"
         fi
         devices+=("$target")
         device_ids+=("$identity")
@@ -229,6 +244,7 @@ while read -r role target opts || [ -n "${role:-}" ]; do
         device_install+=("$install_mode")
         device_bin+=("$bin_path")
         device_pull+=("$pull_mode")
+        device_mirror+=("$mirror_host")
         ;;
     *) die "$config line $n: '$role' is not 'server' or 'device'" ;;
     esac
@@ -323,9 +339,17 @@ running_at_least() {
 
 # An applying run holds the server's lock from before it reads the hosts' revisions until
 # its last device, so a second run waits instead of racing it to an older build.
-token="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+lock_host=$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo unknown)
+lock_host=$(printf '%s' "$lock_host" | tr -cd 'A-Za-z0-9._-')
+: "${lock_host:=unknown}"
+token="$(date -u +%Y%m%dT%H%M%SZ)-$$@${lock_host}"
 locked=0
 bin_tmp=""
+touch_lock() {
+    if [ $locked = 1 ]; then
+        run_on "$server" "$server_id" server-lock-touch "$clone" "$token" >/dev/null 2>&1 || true
+    fi
+}
 release() {
     if [ -n "$bin_tmp" ]; then
         rm -f "$bin_tmp"
@@ -600,6 +624,7 @@ device_now=()
 i=0
 while [ $i -lt ${#devices[@]} ]; do
     host=${devices[$i]}
+    touch_lock
     effective_watch=${device_watch[$i]}
     if [ "$host" = local ] && [ $no_restart_local = 1 ]; then
         effective_watch=no
@@ -639,9 +664,17 @@ while [ $i -lt ${#devices[@]} ]; do
             continue
         fi
         if [ "${device_pull[$i]}" != no ] && [ "$image_ref" != build ]; then
-            echo "device $host: installing from verified image (${device_bin[$i]})"
+            pull_img=$image_ref
+            fallback_img=""
+            if [ -n "${device_mirror[$i]}" ]; then
+                pull_img="${device_mirror[$i]}/${image_repo}@sha256:${digest}"
+                fallback_img=$image_ref
+                echo "device $host: installing from verified image via mirror ${device_mirror[$i]} (${device_bin[$i]})"
+            else
+                echo "device $host: installing from verified image (${device_bin[$i]})"
+            fi
             rc=0
-            now=$(run_on "$host" "${device_ids[$i]}" device-install-pull-image "$image_ref" "${device_bin[$i]}" "$short" "$effective_watch") || rc=$?
+            now=$(run_on "$host" "${device_ids[$i]}" device-install-pull-image "$pull_img" "${device_bin[$i]}" "$short" "$effective_watch" "$pull_timeout" "$fallback_img") || rc=$?
             if [ $rc = 0 ]; then
                 device_now+=("$now")
                 i=$((i + 1))

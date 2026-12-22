@@ -246,8 +246,10 @@ struct SchedulerState {
     boards: HashMap<BoardSlug, Board>,
     /// Tasks currently in `doing` per board.
     doing_tasks_by_board: HashMap<BoardSlug, HashSet<TaskId>>,
-    /// Tasks currently in `review` per board (for worker review-backlog backpressure).
+    /// Pre-merge tasks currently in `review` per board (for worker review-backlog backpressure).
     review_count_by_board: HashMap<BoardSlug, usize>,
+    /// Already-merged tasks in `review` waiting only for post-merge deploy per board.
+    deploy_backlog_by_board: HashMap<BoardSlug, usize>,
     /// Active worker runs (`leased | starting | running`) whose `task_id` is not in `doing`
     /// (so `doing.len() + unclaimed_worker_runs` is the exact union count).
     unclaimed_worker_runs_by_board: HashMap<BoardSlug, usize>,
@@ -450,16 +452,14 @@ pub(crate) fn claim(
     }
 
     // Review tasks across active autopilot boards (for Review/Merge candidates and
-    // worker review-backlog backpressure).
+    // worker review-backlog / post-merge deploy-backlog backpressure).
     let review_tasks = load_tasks(
         cx,
         "t.status = 'review' AND EXISTS (SELECT 1 FROM boards b WHERE b.slug = t.board AND b.status = 'active' AND b.autopilot = 1)",
         &Vec::new(),
     )?;
-    let mut review_count_by_board: HashMap<BoardSlug, usize> = HashMap::new();
-    for t in &review_tasks {
-        *review_count_by_board.entry(t.board.clone()).or_insert(0) += 1;
-    }
+    let (review_count_by_board, deploy_backlog_by_board) =
+        count_review_and_deploy_backlogs(cx, &review_tasks)?;
 
     // Stage 1: Candidate Enumeration across all active boards.
     let candidates = enumerate_candidates(
@@ -478,6 +478,7 @@ pub(crate) fn claim(
         boards: boards_map,
         doing_tasks_by_board,
         review_count_by_board,
+        deploy_backlog_by_board,
         unclaimed_worker_runs_by_board,
         active_judges_by_board,
         off_autopilot_verdicts,
@@ -1693,11 +1694,10 @@ fn enumerate_candidates(
             });
             extra_keys.extend(e.task.conflict_keys.iter().cloned());
         }
-        let derived = repo.as_ref().map(|r| ConflictKeySpec {
-            key: format!("repo:{r}:merge"),
-            max: 1,
-        });
-        let conflict_keys = merge_conflict_keys(derived, &extra_keys);
+        // Deterministic `after-merge-deploy` deploys already-merged commits on `main`, so it
+        // serializes on `repo:<repo>:deploy` and per-task `deploy:<task>` without holding
+        // `repo:<repo>:merge` (allowing pre-merge PRs to keep merging for the next train).
+        let conflict_keys = merge_conflict_keys(None, &extra_keys);
         let title = if entries.len() == 1 {
             format!("after-merge-deploy {} {}", first.task.id, first.task.title)
         } else {
@@ -2852,9 +2852,44 @@ fn latest_board_goal_review_times(
     ))
 }
 
-/// Worker review-backlog cap for a board (`max(3, parallel_tasks * 2)`).
+/// Pre-merge worker review-backlog cap for a board (`max(3, parallel_tasks * 2)`).
 pub(crate) fn review_backlog_limit(parallel_tasks: u32) -> usize {
     (parallel_tasks.max(1) as usize * 2).max(3)
+}
+
+/// Post-merge deploy-backlog cap for a board (`max(deploy_batch_max_size * 2,
+/// review_backlog_limit * 2)`). Kept separate from [`review_backlog_limit`] so a healthy
+/// batched deploy train of already-merged PRs never freezes workers while a stalled deploy
+/// pipeline still applies backpressure.
+pub(crate) fn deploy_backlog_limit(parallel_tasks: u32, deploy_batch_max_size: usize) -> usize {
+    (deploy_batch_max_size.max(1) * 2).max(review_backlog_limit(parallel_tasks) * 2)
+}
+
+/// Classifies `review_tasks` per board into `(pre_merge_review, post_merge_deploy)`: a task in
+/// `review` whose standing `review: pass` names `after merge:` checks and already has a
+/// dispatcher `AFTER_MERGE_READY_NOTE_PREFIX` note is already merged on `main` and waiting only
+/// for post-merge deploy.
+pub(crate) fn count_review_and_deploy_backlogs(
+    cx: &Ctx<'_>,
+    review_tasks: &[Task],
+) -> Result<(HashMap<BoardSlug, usize>, HashMap<BoardSlug, usize>)> {
+    let mut pre_merge: HashMap<BoardSlug, usize> = HashMap::new();
+    let mut post_merge_deploy: HashMap<BoardSlug, usize> = HashMap::new();
+    for task in review_tasks {
+        let is_post_merge_deploy = match standing_review_pass(cx, &task.id)? {
+            Some(pass) => {
+                has_after_merge_checks(&pass.text)
+                    && after_merge_ready_at(cx, &task.id, pass.id)?.is_some()
+            }
+            None => false,
+        };
+        if is_post_merge_deploy {
+            *post_merge_deploy.entry(task.board.clone()).or_insert(0) += 1;
+        } else {
+            *pre_merge.entry(task.board.clone()).or_insert(0) += 1;
+        }
+    }
+    Ok((pre_merge, post_merge_deploy))
 }
 
 struct LatestMergeRun {
@@ -3690,6 +3725,23 @@ fn admit_candidate(
                 DispatchHoldReason::Capacity,
                 format!(
                     "board {} paused new workers while {review_count} tasks wait in review (limit {review_backlog_limit})",
+                    board.slug
+                ),
+                None,
+            ));
+        }
+        let deploy_count = state
+            .deploy_backlog_by_board
+            .get(&board.slug)
+            .copied()
+            .unwrap_or(0);
+        let deploy_limit =
+            deploy_backlog_limit(board.parallel_tasks, cx.s.deploy_batch_max_size_clamped());
+        if deploy_count >= deploy_limit {
+            return Err((
+                DispatchHoldReason::Capacity,
+                format!(
+                    "board {} paused new workers while {deploy_count} merged tasks wait for deploy (limit {deploy_limit})",
                     board.slug
                 ),
                 None,

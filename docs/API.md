@@ -1674,7 +1674,9 @@ Section 3.3).
        `pr: none` — unless already handed off to an LLM after-merge review, plus already-merged
        standard `deploy/upgrade.sh --yes` after-merge tasks routed to `DeterministicRunner` at 0
        LLM cost; cost 1, runner
-       `deterministic`, `repo:<repo>:merge` max 1; when deferred waiting on pending CI or PR
+       `deterministic`, `repo:<repo>:merge` max 1 for pre-merge PRs while `after-merge-deploy`
+       holds `repo:<repo>:deploy` and `deploy:<task>` without holding `repo:<repo>:merge` so
+       pre-merge PRs keep merging during deploys; when deferred waiting on pending CI or PR
        checks, the deterministic runner parks the existing merge run in `waiting_external`
        (recording `pr_head_sha`, `poll_count`, `first_deferred_at`, and `last_polled_at` in
        `outcome`, resetting `poll_count` to `1` when `pr_head_sha` changes) and
@@ -1726,9 +1728,11 @@ Section 3.3).
        throttle caps active LLM workers to 1 across boards sharing the quota bucket and
        records a Trail Rule `quota` hold in `scheduler_holds`), worker-only `parallel_tasks` cap
        (counting `doing` tasks union unclaimed `leased | starting | running` worker runs;
-       never starving judges, merges, or housekeeping), worker-only review-backlog
-       backpressure (holding `worker` with `capacity` while a board has at least
-       `max(3, parallel_tasks * 2)` tasks in `review`), worker-only leased-file overlap avoidance
+       never starving judges, merges, or housekeeping), worker-only review-backlog and
+       deploy-backlog backpressure (holding `worker` with `capacity` while a board has at least
+       `max(3, parallel_tasks * 2)` pre-merge tasks in `review`, or at least
+       `max(deploy_batch_max_size * 2, review_backlog_limit * 2)` already-merged tasks waiting
+       for post-merge deploy), worker-only leased-file overlap avoidance
        (holding `worker` with `lease_overlap` when likely paths in the task body, acceptance,
        notes, prior `lease_created` globs, or `conflict_keys` overlap an active `doing` task's
        live file leases), judge caps (`JUDGES_AT_ONCE = 2` per

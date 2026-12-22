@@ -11,8 +11,10 @@ merge.
    swap the repository once at the newest merged commit covering all assigned tasks, then
    verify each task's `after merge:` checks against that single deploy and post `review: pass`
    on every covered task. For `agent-board`, wait for `main` CI's `image` job and run
-   `deploy/upgrade.sh --yes <commit>` (pulling GHCR; pass `--build` only if the GHCR
-   `image` job failed).
+   `deploy/upgrade.sh --yes --no-restart-local <commit>` (pulling GHCR; pass `--build`
+   only if the GHCR `image` job failed). Always include `--no-restart-local` so restarting
+   `board watch` does not terminate this judge mid-upgrade; `board watch` self-restarts
+   cleanly once active runs drain.
 3. Run only the checks listed in the `after merge:` lines. Do not redo the pre-merge diff
    review or checks that already passed.
 
