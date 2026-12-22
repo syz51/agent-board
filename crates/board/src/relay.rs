@@ -22,22 +22,24 @@
 use std::io::ErrorKind;
 use std::os::unix::fs::{DirBuilderExt as _, FileTypeExt as _, MetadataExt as _, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context as _, Result};
 use axum::body::{Body, Bytes};
-use axum::extract::{Request, State};
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse as _, Response};
 use board_proto::{
     AGENT_HEADER, AgentId, AgentSource, AgentState, AgentStateUpdate, BUILT_HEADER, COMMIT_HEADER,
     Timestamp, VERSION_HEADER,
 };
-use chrono::Utc;
+use chrono::{TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{Notify, watch};
 
 use crate::client::Client;
 use crate::config::{Config, Home, load_token};
@@ -48,6 +50,21 @@ use crate::local_db::{LocalDb, ResourceEntry, ResourceOrigin};
 pub const RELAY_HEADER: &str = "x-board-relay";
 /// The relay's own route, answered with its [`Status`].
 pub const STATUS_PATH: &str = "/relay";
+/// Control route for bounded graceful ACP drain before restarting `board watch`
+/// (`POST /relay/drain` to start/query drain, `GET /relay/drain` to poll status).
+pub const DRAIN_PATH: &str = "/relay/drain";
+/// Default bounded timeout (seconds) for graceful ACP drain before restarting `board watch`.
+pub const DEFAULT_DRAIN_TIMEOUT_SECS: i64 = 300;
+/// Maximum allowed bounded drain timeout (seconds).
+pub const MAX_DRAIN_TIMEOUT_SECS: i64 = 600;
+/// Brief grace window after an external drain finishes while waiting for launchd/systemd to
+/// stop `board watch`; prevents new pull claims from sneaking in before `SIGTERM`.
+pub const POST_DRAIN_GRACE_SECS: i64 = 15;
+/// Largest request body accepted on [`DRAIN_PATH`].
+const DRAIN_BODY_MAX: usize = 4096;
+/// How long `POST /relay/drain` waits for the attached daemon loop to acknowledge the drain
+/// request before returning its initial [`DrainStatus`].
+const DRAIN_ACK_WAIT: Duration = Duration::from_secs(3);
 /// The relay's directory in `$BOARD_HOME`, and the socket in it.
 const DIR: &str = "run";
 const SOCKET: &str = "hook.sock";
@@ -102,6 +119,336 @@ impl Status {
             commit: crate::COMMIT.to_owned(),
             server: server.to_owned(),
         }
+    }
+}
+
+/// Optional JSON body sent to `POST /relay/drain`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DrainRequest {
+    /// Bounded seconds to wait for active ACP runs to finish (`0..=600`, default `300`).
+    #[serde(default)]
+    pub timeout_secs: Option<i64>,
+    /// Target binary commit being deployed/restarted to, for Trail Rule records.
+    #[serde(default)]
+    pub target_commit: Option<String>,
+    /// Short caller-supplied reason (default `"upgrade"`), for Trail Rule records.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// JSON response returned by `POST /relay/drain` and `GET /relay/drain`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrainStatus {
+    /// Whether the daemon is currently holding new pull claims for this drain.
+    pub draining: bool,
+    /// Whether the daemon loop has processed the current drain request (after finishing any
+    /// in-flight reconcile pass and refreshing active ACP runs).
+    pub acknowledged: bool,
+    /// Whether it is safe to stop and restart `board watch` now.
+    pub ready_to_restart: bool,
+    /// `true` when drain finished because no active ACP runs remain.
+    pub drained: bool,
+    /// `true` when drain hit its bounded timeout with active ACP runs remaining.
+    pub timed_out: bool,
+    /// Active ACP run ids currently tracked by the daemon.
+    pub active_acp_runs: Vec<String>,
+    /// Number of active ACP runs (`active_acp_runs.len()`).
+    pub active_acp_count: usize,
+    /// Seconds elapsed since this drain started (`0` when idle).
+    pub waited_secs: i64,
+    /// Bounded timeout in seconds for this drain (`0` when idle).
+    pub timeout_secs: i64,
+}
+
+/// Terminal outcome recorded by the daemon when an external drain completes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrainOutcome {
+    Drained,
+    TimedOut,
+    RecordFailed,
+}
+
+/// Point-in-time snapshot of an active drain cycle inspected by the daemon loop.
+#[derive(Debug, Clone)]
+pub struct DrainSnapshot {
+    pub epoch: u64,
+    pub started_at: Timestamp,
+    pub timeout_secs: i64,
+    pub target_commit: Option<String>,
+    pub reason: String,
+    pub started_recorded: bool,
+    pub drained_at: Option<Timestamp>,
+    pub timed_out_at: Option<Timestamp>,
+}
+
+#[derive(Debug, Default)]
+struct DrainState {
+    epoch: u64,
+    acked_epoch: u64,
+    active: bool,
+    ready_to_restart: bool,
+    started_at: Option<Timestamp>,
+    timeout_secs: i64,
+    target_commit: Option<String>,
+    reason: String,
+    started_recorded: bool,
+    drained_at: Option<Timestamp>,
+    timed_out_at: Option<Timestamp>,
+    active_acp_runs: Vec<String>,
+}
+
+/// Shared coordination handle between the `hook.sock` relay and `Daemon` for bounded
+/// external deploy drain (`POST/GET /relay/drain`).
+#[derive(Debug)]
+pub struct DrainControl {
+    state: Mutex<DrainState>,
+    daemon_notify: Arc<Notify>,
+    ack_tx: watch::Sender<u64>,
+    daemon_attached: AtomicBool,
+}
+
+impl Default for DrainControl {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DrainControl {
+    pub fn new() -> Self {
+        let (ack_tx, _) = watch::channel(0);
+        Self {
+            state: Mutex::new(DrainState::default()),
+            daemon_notify: Arc::new(Notify::new()),
+            ack_tx,
+            daemon_attached: AtomicBool::new(false),
+        }
+    }
+
+    /// Marks whether a `Daemon::follow` loop is actively servicing drain notifications.
+    pub fn set_attached(&self, attached: bool) {
+        self.daemon_attached.store(attached, Ordering::Release);
+    }
+
+    /// Notification woken whenever `POST /relay/drain` requests a drain.
+    pub fn notify_handle(&self) -> Arc<Notify> {
+        Arc::clone(&self.daemon_notify)
+    }
+
+    /// Starts (or joins an in-progress) bounded external drain cycle. Returns `(epoch, wait)`
+    /// where `wait` is `true` when an attached daemon loop has not yet acknowledged `epoch`.
+    pub fn request(
+        &self,
+        req: DrainRequest,
+        now: Timestamp,
+        post_finish_grace_secs: i64,
+    ) -> (u64, bool) {
+        let timeout_secs = req
+            .timeout_secs
+            .unwrap_or(DEFAULT_DRAIN_TIMEOUT_SECS)
+            .clamp(0, MAX_DRAIN_TIMEOUT_SECS);
+        let target_commit = req
+            .target_commit
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let reason = req
+            .reason
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "upgrade".to_owned());
+
+        let (epoch, need_ack) = {
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            // If a prior completed cycle's grace window has elapsed, reset before starting fresh.
+            if st.active
+                && let Some(finished_at) = st.drained_at.or(st.timed_out_at)
+                && now - finished_at >= TimeDelta::seconds(post_finish_grace_secs)
+            {
+                st.active = false;
+                st.ready_to_restart = false;
+            }
+            if !st.active {
+                st.epoch = st.epoch.saturating_add(1);
+                st.active = true;
+                st.ready_to_restart = false;
+                st.started_at = Some(now);
+                st.timeout_secs = timeout_secs;
+                st.target_commit = target_commit;
+                st.reason = reason;
+                st.started_recorded = false;
+                st.drained_at = None;
+                st.timed_out_at = None;
+                st.active_acp_runs.clear();
+            } else {
+                if st.target_commit.is_none() {
+                    st.target_commit = target_commit;
+                }
+                // Never extend an active drain past its original bound; allow tightening it.
+                if req.timeout_secs.is_some() && timeout_secs < st.timeout_secs {
+                    st.timeout_secs = timeout_secs;
+                }
+            }
+            (st.epoch, st.acked_epoch < st.epoch)
+        };
+        self.daemon_notify.notify_one();
+        let should_wait = need_ack && self.daemon_attached.load(Ordering::Acquire);
+        (epoch, should_wait)
+    }
+
+    /// Waits up to `timeout` for the daemon loop to acknowledge `epoch`.
+    pub async fn wait_for_ack(&self, epoch: u64, timeout: Duration) {
+        let mut rx = self.ack_tx.subscribe();
+        if *rx.borrow() >= epoch {
+            return;
+        }
+        let _ = tokio::time::timeout(timeout, rx.wait_for(|seen| *seen >= epoch)).await;
+    }
+
+    /// Current drain status for `GET/POST /relay/drain`.
+    pub fn status(&self, now: Timestamp) -> DrainStatus {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let acknowledged = st.epoch > 0 && st.acked_epoch >= st.epoch;
+        let waited_secs = if let Some(started) = st.started_at {
+            let end = st.drained_at.or(st.timed_out_at).unwrap_or(now);
+            (end - started).num_seconds().max(0)
+        } else {
+            0
+        };
+        DrainStatus {
+            draining: st.active,
+            acknowledged,
+            ready_to_restart: st.ready_to_restart,
+            drained: st.drained_at.is_some(),
+            timed_out: st.timed_out_at.is_some(),
+            active_acp_count: st.active_acp_runs.len(),
+            active_acp_runs: st.active_acp_runs.clone(),
+            waited_secs,
+            timeout_secs: if st.started_at.is_some() {
+                st.timeout_secs
+            } else {
+                0
+            },
+        }
+    }
+
+    /// Returns `true` while an external drain is actively holding new pull claims (including
+    /// the brief `post_finish_grace_secs` window after drain completes while waiting for
+    /// launchd/systemd to stop the daemon). Automatically clears an expired post-finish grace
+    /// window so the daemon resumes normal dispatch if no restart arrives.
+    pub fn is_holding_claims(&self, now: Timestamp, post_finish_grace_secs: i64) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if !st.active {
+            return false;
+        }
+        if let Some(finished_at) = st.drained_at.or(st.timed_out_at) {
+            if now - finished_at < TimeDelta::seconds(post_finish_grace_secs) {
+                return true;
+            }
+            tracing::warn!(
+                "external deploy drain completed {post_finish_grace_secs}s ago without stopping board watch; resuming dispatch"
+            );
+            st.active = false;
+            st.ready_to_restart = false;
+            return false;
+        }
+        if let Some(started_at) = st.started_at {
+            let hard_cap = st.timeout_secs.saturating_add(post_finish_grace_secs);
+            if now - started_at >= TimeDelta::seconds(hard_cap) {
+                tracing::warn!(
+                    "external deploy drain exceeded {hard_cap}s hard bound without completing; resuming dispatch"
+                );
+                st.active = false;
+                st.ready_to_restart = false;
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Returns `true` when an external drain is actively waiting for in-flight ACP runs to
+    /// finish (not yet drained or timed out).
+    pub fn is_waiting_for_acp(&self) -> bool {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.active && st.drained_at.is_none() && st.timed_out_at.is_none()
+    }
+
+    /// Returns `true` when an active external drain has reached or passed its bounded timeout.
+    pub fn is_timeout_due(&self, now: Timestamp) -> bool {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if !st.active || st.drained_at.is_some() || st.timed_out_at.is_some() {
+            return false;
+        }
+        st.started_at
+            .is_some_and(|s| (now - s).num_seconds() >= st.timeout_secs)
+    }
+
+    /// Returns the active drain cycle for the daemon to evaluate, if any.
+    pub fn snapshot(&self) -> Option<DrainSnapshot> {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if !st.active {
+            return None;
+        }
+        Some(DrainSnapshot {
+            epoch: st.epoch,
+            started_at: st.started_at?,
+            timeout_secs: st.timeout_secs,
+            target_commit: st.target_commit.clone(),
+            reason: st.reason.clone(),
+            started_recorded: st.started_recorded,
+            drained_at: st.drained_at,
+            timed_out_at: st.timed_out_at,
+        })
+    }
+
+    /// Updates an in-progress drain cycle after the daemon checks active ACP runs.
+    pub fn record_progress(
+        &self,
+        epoch: u64,
+        started_recorded: bool,
+        active_acp_runs: Vec<String>,
+    ) {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if st.epoch != epoch {
+            return;
+        }
+        st.acked_epoch = epoch;
+        st.started_recorded = started_recorded;
+        st.active_acp_runs = active_acp_runs;
+        st.ready_to_restart = false;
+        let _ = self.ack_tx.send(epoch);
+    }
+
+    /// Marks the drain cycle finished (`Drained`, `TimedOut`, or `RecordFailed`).
+    pub fn finish(
+        &self,
+        epoch: u64,
+        outcome: DrainOutcome,
+        active_acp_runs: Vec<String>,
+        keep_holding: bool,
+        now: Timestamp,
+    ) {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if st.epoch != epoch {
+            return;
+        }
+        st.acked_epoch = epoch;
+        st.active = keep_holding;
+        st.ready_to_restart = true;
+        st.active_acp_runs = active_acp_runs;
+        match outcome {
+            DrainOutcome::Drained => {
+                st.drained_at = Some(now);
+                st.timed_out_at = None;
+            }
+            DrainOutcome::TimedOut => {
+                st.timed_out_at = Some(now);
+                st.drained_at = None;
+            }
+            DrainOutcome::RecordFailed => {
+                st.active = false;
+            }
+        }
+        let _ = self.ack_tx.send(epoch);
     }
 }
 
@@ -165,6 +512,17 @@ impl Drop for Relay {
 /// loaded them from the home) until `config.toml` changes. The caller must hold the home's
 /// watch lock, so a socket already there is a stale one and is replaced.
 pub fn start(home: &Home, server: &str, token: String) -> Result<Relay> {
+    start_with_drain(home, server, token, Arc::new(DrainControl::new()))
+}
+
+/// Like [`start`], attaching `drain` so `POST/GET /relay/drain` coordinates bounded ACP
+/// drain directly with the running `Daemon` loop.
+pub fn start_with_drain(
+    home: &Home,
+    server: &str,
+    token: String,
+    drain: Arc<DrainControl>,
+) -> Result<Relay> {
     let path = socket_path(home);
     let uid = own_uid();
     let dir = path.parent().context("the relay socket has a directory")?;
@@ -198,7 +556,7 @@ pub fn start(home: &Home, server: &str, token: String) -> Result<Relay> {
         base: server.trim_end_matches('/').to_owned(),
         token,
     };
-    let upstream = Arc::new(Upstream::new(home.clone(), login)?);
+    let upstream = Arc::new(Upstream::new(home.clone(), login, drain)?);
     let warm = upstream.clone();
     let keep_warm = tokio::spawn(async move {
         let mut tick = tokio::time::interval(KEEP_WARM);
@@ -209,6 +567,12 @@ pub fn start(home: &Home, server: &str, token: String) -> Result<Relay> {
     });
     let app = axum::Router::new()
         .route(STATUS_PATH, axum::routing::get(status))
+        .route(
+            DRAIN_PATH,
+            axum::routing::get(drain_status)
+                .post(request_drain)
+                .layer(DefaultBodyLimit::max(DRAIN_BODY_MAX)),
+        )
         .fallback(relay)
         .with_state(upstream);
     let early = Arc::new(AtomicU64::new(0));
@@ -334,10 +698,12 @@ struct Upstream {
     login: Mutex<Arc<Login>>,
     /// Local daemon SQLite database for passive interactive `resource_ledger` accounting.
     db: Option<LocalDb>,
+    /// Shared drain control handle coordinated with `Daemon::follow`.
+    drain: Arc<DrainControl>,
 }
 
 impl Upstream {
-    fn new(home: Home, login: Login) -> Result<Self> {
+    fn new(home: Home, login: Login, drain: Arc<DrainControl>) -> Result<Self> {
         let http = reqwest::Client::builder()
             .connect_timeout(UPSTREAM_CONNECT)
             .timeout(UPSTREAM_TIMEOUT)
@@ -358,6 +724,7 @@ impl Upstream {
             home,
             login: Mutex::new(Arc::new(login)),
             db,
+            drain,
         })
     }
 
@@ -413,6 +780,65 @@ async fn status(State(up): State<Arc<Upstream>>) -> Response {
             )
         }
     }
+}
+
+/// Validates a [`DrainRequest`] at the Unix socket boundary before entering drain mode.
+fn validate_drain_request(req: &DrainRequest) -> std::result::Result<(), &'static str> {
+    if let Some(secs) = req.timeout_secs
+        && !(0..=MAX_DRAIN_TIMEOUT_SECS).contains(&secs)
+    {
+        return Err("timeout_secs must be between 0 and 600 seconds");
+    }
+    if let Some(commit) = req.target_commit.as_deref()
+        && (commit.chars().count() > 64 || commit.chars().any(char::is_control))
+    {
+        return Err("target_commit must be at most 64 non-control characters");
+    }
+    if let Some(reason) = req.reason.as_deref()
+        && (reason.chars().count() > 120 || reason.chars().any(char::is_control))
+    {
+        return Err("reason must be at most 120 non-control characters");
+    }
+    Ok(())
+}
+
+/// `GET /relay/drain`: returns the daemon's current external drain status.
+#[allow(clippy::disallowed_methods)] // HTTP relay drain status wall-clock boundary
+async fn drain_status(State(up): State<Arc<Upstream>>) -> Response {
+    axum::Json(up.drain.status(Utc::now())).into_response()
+}
+
+/// `POST /relay/drain`: requests bounded graceful ACP drain before restarting `board watch`.
+/// Pauses new pull claims immediately, wakes the daemon loop to evaluate active ACP runs and
+/// write Trail Rule records, waits briefly for acknowledgement, and returns [`DrainStatus`].
+#[allow(clippy::disallowed_methods)] // HTTP relay drain request wall-clock boundary
+async fn request_drain(
+    State(up): State<Arc<Upstream>>,
+    payload: std::result::Result<axum::Json<DrainRequest>, JsonRejection>,
+) -> Response {
+    let axum::Json(req) = match payload {
+        Ok(json) => json,
+        Err(err) if err.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return refuse(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "drain request body must be at most 4 KiB",
+            );
+        }
+        Err(_) => {
+            return refuse(
+                StatusCode::BAD_REQUEST,
+                "drain request must be JSON with optional timeout_secs, target_commit, and reason",
+            );
+        }
+    };
+    if let Err(msg) = validate_drain_request(&req) {
+        return refuse(StatusCode::BAD_REQUEST, msg);
+    }
+    let (epoch, should_wait) = up.drain.request(req, Utc::now(), POST_DRAIN_GRACE_SECS);
+    if should_wait {
+        up.drain.wait_for_ack(epoch, DRAIN_ACK_WAIT).await;
+    }
+    axum::Json(up.drain.status(Utc::now())).into_response()
 }
 
 /// Passive `daemon.db` `resource_ledger` update derived from a hook request traversing

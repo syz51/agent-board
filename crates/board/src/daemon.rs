@@ -247,6 +247,9 @@ pub struct Timing {
     pub thread_check: Duration,
     /// The first delay before reopening the event stream.
     pub reconnect_first: Duration,
+    /// While draining in-flight ACP runs before a restart, how often the daemon checks
+    /// in-memory ACP status so restart proceeds within seconds of the last run completing.
+    pub drain_poll_every: Duration,
 }
 
 impl Default for Timing {
@@ -262,6 +265,7 @@ impl Default for Timing {
             stop_budget: Duration::from_secs(10),
             thread_check: Duration::from_secs(10),
             reconnect_first: Duration::from_secs(1),
+            drain_poll_every: Duration::from_secs(2),
         }
     }
 }
@@ -1649,6 +1653,9 @@ pub struct Daemon<T: T3 + 'static> {
     /// When a detached self-restart was triggered; pauses new pull claims briefly while
     /// waiting for launchd/systemd to send `SIGTERM`.
     self_restart_triggered_at: Option<Timestamp>,
+    /// Shared drain control handle exposed on `hook.sock` (`POST/GET /relay/drain`) so
+    /// `deploy/upgrade.sh` can gracefully drain in-flight ACP runs before restarting `board watch`.
+    drain: Arc<crate::relay::DrainControl>,
     /// Injectable clock for periodic ticks, lease renewals, and Trail Rule records.
     clock: Clock,
     /// Whether the connected server supports `POST /v1/dispatch/claim` (`dispatch-claim-v1`):
@@ -1844,6 +1851,7 @@ impl<T: T3 + 'static> Daemon<T> {
             self_restart_needed: false,
             self_restart_drain_started_at: None,
             self_restart_triggered_at: None,
+            drain: Arc::new(crate::relay::DrainControl::new()),
             clock: system_clock(),
             dispatch_claim_supported: None,
             wakes_unsupported: false,
@@ -1986,6 +1994,19 @@ impl<T: T3 + 'static> Daemon<T> {
     pub fn with_clock(mut self, clock: Clock) -> Self {
         self.clock = clock;
         self
+    }
+
+    /// Attaches a shared [`crate::relay::DrainControl`] coordinated with the `hook.sock`
+    /// relay (`POST/GET /relay/drain`).
+    #[must_use]
+    pub fn with_drain_control(mut self, drain: Arc<crate::relay::DrainControl>) -> Self {
+        self.drain = drain;
+        self
+    }
+
+    /// Returns the shared [`crate::relay::DrainControl`] handle for this daemon.
+    pub fn drain_control(&self) -> Arc<crate::relay::DrainControl> {
+        Arc::clone(&self.drain)
     }
 
     /// Pre-populates whether the server advertises `dispatch-claim-v1` (e.g. from `/healthz`).
@@ -3315,6 +3336,10 @@ impl<T: T3 + 'static> Daemon<T> {
             return Ok(());
         }
 
+        if self.self_restart_draining(now) {
+            return Ok(());
+        }
+
         // Legacy board-lease dispatch path (used when `dispatch_mode = "legacy"` or when an
         // older server returns 404/405 for `POST /v1/dispatch/claim`).
         // The boards off autopilot come after the dispatched ones, which so get the
@@ -3560,6 +3585,12 @@ impl<T: T3 + 'static> Daemon<T> {
         }
         self.reconcile_stale_local_runs(now).await;
         if self.self_restart_draining(now) {
+            if let Err(err) = self.poll_sticky_wakes(now).await {
+                tracing::warn!("polling device sticky wakes while draining: {err:#}");
+            }
+            if let Err(err) = self.flush_run_events(now).await {
+                tracing::warn!("flushing live run events while draining: {err:#}");
+            }
             return Ok(true);
         }
         if pull_confirmed && (!self.state.workers.is_empty() || !self.state.judges.is_empty()) {
@@ -6352,11 +6383,15 @@ impl<T: T3 + 'static> Daemon<T> {
     }
 
     /// Returns `true` while the daemon is draining in-flight ACP runs before a self-restart
-    /// or inside the brief post-restart drain window waiting for launchd/systemd to send
-    /// `SIGTERM`. If no signal arrives within [`SELF_RESTART_DRAIN_SECS`] (e.g., when run
-    /// manually outside a service manager), clears the drain window and resumes normal dispatch.
+    /// or external deploy restart (`POST /relay/drain`), or inside the brief post-restart
+    /// drain window waiting for launchd/systemd to send `SIGTERM`. If no signal arrives within
+    /// [`SELF_RESTART_DRAIN_SECS`] (e.g., when run manually outside a service manager), clears
+    /// the drain window and resumes normal dispatch.
     fn self_restart_draining(&mut self, now: Timestamp) -> bool {
         if self.self_restart_drain_started_at.is_some() {
+            return true;
+        }
+        if self.drain.is_holding_claims(now, SELF_RESTART_DRAIN_SECS) {
             return true;
         }
         let Some(triggered_at) = self.self_restart_triggered_at else {
@@ -6381,24 +6416,90 @@ impl<T: T3 + 'static> Daemon<T> {
             .collect()
     }
 
-    fn record_self_restart_drain(
+    /// Returns `true` when either a local self-restart drain or an external `/relay/drain`
+    /// cycle is actively waiting for in-flight ACP runs to finish.
+    fn any_acp_drain_waiting(&self) -> bool {
+        self.self_restart_drain_started_at.is_some() || self.drain.is_waiting_for_acp()
+    }
+
+    /// Checks in-memory runner status for every active ACP managed run without hitting the
+    /// server API; returns `true` if at least one ACP run has transitioned out of a live state
+    /// and should be reaped via [`Self::renew_runs`].
+    async fn any_acp_run_finished(&self, now: Timestamp) -> bool {
+        let acp_runs: Vec<(RunId, ManagedRun)> = self
+            .state
+            .managed_runs
+            .iter()
+            .filter(|(_, r)| r.runner == "acp")
+            .map(|(id, r)| (id.clone(), r.clone()))
+            .collect();
+        for (run_id, run) in acp_runs {
+            let Some(native_id) = run.native_id.as_deref() else {
+                continue;
+            };
+            let Ok(runner) = self.runners.resolve(Some(&run.runner)) else {
+                continue;
+            };
+            let mut handle = RunHandle::new(&run.runner, native_id);
+            if let Some(wd) = &run.worktree_path {
+                handle = handle.with_workdir(wd);
+            }
+            if let Some(aid) = &run.agent_id {
+                handle = handle.with_agent_id(aid.clone());
+            }
+            match tokio::time::timeout(self.timing.thread_check, runner.status(&handle)).await {
+                Ok(Ok(status)) => {
+                    let live = match status.state {
+                        RunnerState::Starting
+                        | RunnerState::Running
+                        | RunnerState::WaitingExternal => status.runnable,
+                        RunnerState::Idle if status.runnable => {
+                            status.busy
+                                || (status.runs.unwrap_or(0) == 0
+                                    && now - run.started_at < RUN_START_GRACE)
+                        }
+                        _ => false,
+                    };
+                    if !live {
+                        return true;
+                    }
+                }
+                Ok(Err(err)) => {
+                    tracing::debug!("drain poll status check for ACP run {run_id}: {err:#}");
+                }
+                Err(_) => {}
+            }
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_drain_event(
         &self,
+        trigger: &str,
+        reason: Option<&str>,
         outcome: &str,
         running: &str,
         installed: &str,
         waited_secs: i64,
+        timeout_secs: i64,
         remaining_acp_runs: &[RunId],
         now: Timestamp,
     ) -> bool {
-        let entry = serde_json::json!({
+        let mut entry = serde_json::json!({
             "at": now.to_rfc3339(),
             "device": self.ctx.device,
+            "trigger": trigger,
             "outcome": outcome,
             "running_commit": running,
             "installed_commit": installed,
             "waited_secs": waited_secs,
+            "timeout_secs": timeout_secs,
             "remaining_acp_runs": remaining_acp_runs,
         });
+        if let Some(reason) = reason {
+            entry["reason"] = serde_json::Value::String(reason.to_owned());
+        }
         let path = self.ctx.home.state_dir().join("self-restart-drains.jsonl");
         let write_res = (|| -> std::io::Result<()> {
             let line = serde_json::to_string(&entry)
@@ -6415,12 +6516,141 @@ impl<T: T3 + 'static> Daemon<T> {
         })();
         if let Err(err) = write_res {
             tracing::warn!(
-                "writing Trail Rule self-restart drain record to {}: {err:#}",
+                "writing Trail Rule drain record to {}: {err:#}",
                 path.display()
             );
             return false;
         }
         true
+    }
+
+    /// Evaluates an active external deploy drain requested via `POST /relay/drain`: records
+    /// Trail Rule entries (`started`/`drained`/`timeout`) in `$BOARD_HOME/state/self-restart-drains.jsonl`,
+    /// saves daemon state once drained or timed out, and notifies the HTTP waiter on `hook.sock`.
+    pub(crate) async fn check_external_drain(&mut self, now: Timestamp) {
+        let Some(snap) = self.drain.snapshot() else {
+            return;
+        };
+        if snap.drained_at.is_some() || snap.timed_out_at.is_some() {
+            let _ = self.drain.is_holding_claims(now, SELF_RESTART_DRAIN_SECS);
+            return;
+        }
+        let active_acp = self.active_acp_run_ids();
+        let active_acp_strings: Vec<String> =
+            active_acp.iter().map(|id| id.as_str().to_owned()).collect();
+        let waited_secs = (now - snap.started_at).num_seconds().max(0);
+        let running = self.self_restarter.running_commit().to_owned();
+        let installed = match snap.target_commit {
+            Some(ref commit) => commit.clone(),
+            None => self
+                .self_restarter
+                .installed_commit()
+                .await
+                .unwrap_or_else(|| "unknown".to_owned()),
+        };
+
+        if active_acp.is_empty() {
+            let recorded = self.record_drain_event(
+                "external_drain",
+                Some(&snap.reason),
+                "drained",
+                &running,
+                &installed,
+                waited_secs,
+                snap.timeout_secs,
+                &[],
+                now,
+            );
+            if let Err(err) = self.save_at(now) {
+                tracing::warn!("saving daemon state after external drain: {err:#}");
+            }
+            if waited_secs > 0 {
+                tracing::info!(
+                    "external deploy drain ({}) completed in {waited_secs}s; ready for restart to {installed}",
+                    snap.reason
+                );
+            } else {
+                tracing::info!(
+                    "external deploy drain ({}) has no active ACP runs; holding new claims briefly for restart to {installed}",
+                    snap.reason
+                );
+            }
+            self.drain.finish(
+                snap.epoch,
+                crate::relay::DrainOutcome::Drained,
+                Vec::new(),
+                recorded,
+                now,
+            );
+            return;
+        }
+
+        if waited_secs >= snap.timeout_secs {
+            tracing::warn!(
+                "external deploy drain ({}) timed out after {waited_secs}s (limit {}s) with {} active ACP run(s) remaining; ready for restart to {installed}",
+                snap.reason,
+                snap.timeout_secs,
+                active_acp.len()
+            );
+            let recorded = self.record_drain_event(
+                "external_drain",
+                Some(&snap.reason),
+                "timeout",
+                &running,
+                &installed,
+                waited_secs,
+                snap.timeout_secs,
+                &active_acp,
+                now,
+            );
+            if let Err(err) = self.save_at(now) {
+                tracing::warn!("saving daemon state after external drain timeout: {err:#}");
+            }
+            self.drain.finish(
+                snap.epoch,
+                crate::relay::DrainOutcome::TimedOut,
+                active_acp_strings,
+                recorded,
+                now,
+            );
+            return;
+        }
+
+        if !snap.started_recorded {
+            // Trail Rule ("Record before you act"): persist the drain hold before holding
+            // claims or asking the caller to wait.
+            if !self.record_drain_event(
+                "external_drain",
+                Some(&snap.reason),
+                "started",
+                &running,
+                &installed,
+                waited_secs,
+                snap.timeout_secs,
+                &active_acp,
+                now,
+            ) {
+                tracing::warn!(
+                    "skipping external deploy drain hold because Trail Rule record could not be written"
+                );
+                self.drain.finish(
+                    snap.epoch,
+                    crate::relay::DrainOutcome::RecordFailed,
+                    active_acp_strings,
+                    false,
+                    now,
+                );
+                return;
+            }
+            tracing::info!(
+                "external deploy drain ({}) requested for {installed}; pausing new claims to drain {} active ACP run(s) (limit {}s)",
+                snap.reason,
+                active_acp.len(),
+                snap.timeout_secs
+            );
+        }
+        self.drain
+            .record_progress(snap.epoch, true, active_acp_strings);
     }
 
     /// When a deterministic after-merge deploy or LLM review/after-merge run finishes, probes
@@ -6459,11 +6689,14 @@ impl<T: T3 + 'static> Daemon<T> {
                 None => {
                     // Trail Rule ("Record before you act"): persist the drain hold before
                     // pausing pull claims.
-                    if !self.record_self_restart_drain(
+                    if !self.record_drain_event(
+                        "self_restart",
+                        None,
                         "started",
                         &running,
                         &installed,
                         0,
+                        SELF_RESTART_ACP_DRAIN_SECS,
                         &active_acp,
                         now,
                     ) {
@@ -6488,11 +6721,14 @@ impl<T: T3 + 'static> Daemon<T> {
                 "pre-restart ACP drain timed out after {waited_secs}s with {} active ACP run(s) still running; proceeding with self-restart to {installed}",
                 active_acp.len()
             );
-            let _ = self.record_self_restart_drain(
+            let _ = self.record_drain_event(
+                "self_restart",
+                None,
                 "timeout",
                 &running,
                 &installed,
                 waited_secs,
+                SELF_RESTART_ACP_DRAIN_SECS,
                 &active_acp,
                 now,
             );
@@ -6501,11 +6737,14 @@ impl<T: T3 + 'static> Daemon<T> {
             tracing::info!(
                 "pre-restart ACP drain completed in {waited_secs}s; proceeding with self-restart to {installed}"
             );
-            let _ = self.record_self_restart_drain(
+            let _ = self.record_drain_event(
+                "self_restart",
+                None,
                 "drained",
                 &running,
                 &installed,
                 waited_secs,
+                SELF_RESTART_ACP_DRAIN_SECS,
                 &[],
                 now,
             );
@@ -6933,6 +7172,7 @@ impl<T: T3 + 'static> Daemon<T> {
             }
         }
         self.maybe_trigger_self_restart(now).await;
+        self.check_external_drain(now).await;
         self.sync_resource_ledger(now);
         self.cleanup_ended_worktrees(now).await;
         let _ = self.flush_telemetry_outbox(now).await;
@@ -13583,7 +13823,12 @@ pub async fn run(home: Home, once: bool) -> Result<()> {
     let t3 = T3Mcp::new(t3_cli);
     // Hooks of this home reach the server through the relay while the daemon runs; without
     // it they call the server directly, so a relay that cannot start costs only speed.
-    let _relay = if once { None } else { start_relay(&ctx) };
+    let drain = Arc::new(crate::relay::DrainControl::new());
+    let _relay = if once {
+        None
+    } else {
+        start_relay(&ctx, Arc::clone(&drain))
+    };
     let (config_tx, rpc_task, report_task) = if once {
         (None, None, None)
     } else {
@@ -13624,7 +13869,8 @@ pub async fn run(home: Home, once: bool) -> Result<()> {
     }
     let mut daemon = Daemon::new(ctx, t3.clone())
         .with_default_run_limit(device::default_run_limit(host_memory))
-        .with_host_memory(host_memory);
+        .with_host_memory(host_memory)
+        .with_drain_control(drain);
     daemon.config_tx = config_tx;
     daemon.usage_source = usage_source;
     // Probe `/healthz` for initial cursor (when missing) and `dispatch-claim-v1` capability.
@@ -13676,10 +13922,10 @@ pub async fn run(home: Home, once: bool) -> Result<()> {
 
 /// Starts the hook relay for `ctx`'s home with the server and token `ctx` loaded, or says
 /// why not and carries on without it.
-fn start_relay(ctx: &Ctx) -> Option<crate::relay::Relay> {
+fn start_relay(ctx: &Ctx, drain: Arc<crate::relay::DrainControl>) -> Option<crate::relay::Relay> {
     let started = ctx.config.require_login().and_then(|(server, _)| {
         let token = ctx.client.token().context("no device token")?;
-        crate::relay::start(&ctx.home, server, token.to_owned())
+        crate::relay::start_with_drain(&ctx.home, server, token.to_owned(), drain)
     });
     match started {
         Ok(relay) => {
@@ -13757,6 +14003,24 @@ enum Step {
     LocalT3Sync,
     Reconcile,
     Heartbeat,
+    DrainCheck,
+    DrainPoll,
+}
+
+/// RAII guard marking `DrainControl` attached while `Daemon::follow` is actively polling it.
+struct DrainAttachedGuard(Arc<crate::relay::DrainControl>);
+
+impl DrainAttachedGuard {
+    fn attach(drain: Arc<crate::relay::DrainControl>) -> Self {
+        drain.set_attached(true);
+        Self(drain)
+    }
+}
+
+impl Drop for DrainAttachedGuard {
+    fn drop(&mut self) {
+        self.0.set_attached(false);
+    }
 }
 
 impl<T: T3 + 'static> Daemon<T> {
@@ -13765,6 +14029,8 @@ impl<T: T3 + 'static> Daemon<T> {
     /// to stop. Each step races the request to stop, so a step that waits on a server or
     /// `t3` never delays the exit; every step is safe to cut short.
     pub async fn follow(&mut self, shutdown: &mut Shutdown) -> Result<()> {
+        let _drain_guard = DrainAttachedGuard::attach(Arc::clone(&self.drain));
+        let drain_notify = self.drain.notify_handle();
         let first = self.timing.reconnect_first;
         let mut delay = first;
         let mut reconcile_tick = tokio::time::interval(self.timing.reconcile_every);
@@ -13772,6 +14038,9 @@ impl<T: T3 + 'static> Daemon<T> {
         local_t3_sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut flush_tick = tokio::time::interval(self.timing.flush_every);
         let mut heartbeat_tick = tokio::time::interval(self.timing.heartbeat_every);
+        let mut drain_poll_tick = tokio::time::interval(self.timing.drain_poll_every);
+        drain_poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut was_draining = false;
         let mut reconcile_needed = false;
         if self
             .run_step(Step::Reconcile, &mut reconcile_needed, shutdown)
@@ -13788,6 +14057,7 @@ impl<T: T3 + 'static> Daemon<T> {
         reconcile_tick.reset();
         local_t3_sync_tick.reset();
         heartbeat_tick.reset();
+        drain_poll_tick.reset();
         loop {
             let client = self.client().clone();
             let connected = tokio::select! {
@@ -13814,6 +14084,11 @@ impl<T: T3 + 'static> Daemon<T> {
                     let mut stream =
                         Box::pin(idle_limited(resp, self.timing.stream_idle).eventsource());
                     loop {
+                        let draining = self.any_acp_drain_waiting();
+                        if draining && !was_draining {
+                            drain_poll_tick.reset();
+                        }
+                        was_draining = draining;
                         let step = tokio::select! {
                             item = stream.next() => match item {
                                 // The delay resets only after a stable connection (below),
@@ -13825,6 +14100,8 @@ impl<T: T3 + 'static> Daemon<T> {
                                 }
                                 None => break,
                             },
+                            () = drain_notify.notified() => Step::DrainCheck,
+                            _ = drain_poll_tick.tick(), if draining => Step::DrainPoll,
                             _ = flush_tick.tick() => Step::Flush,
                             _ = local_t3_sync_tick.tick() => Step::LocalT3Sync,
                             _ = reconcile_tick.tick() => Step::Reconcile,
@@ -13852,8 +14129,15 @@ impl<T: T3 + 'static> Daemon<T> {
             let reopen = tokio::time::sleep(delay);
             tokio::pin!(reopen);
             loop {
+                let draining = self.any_acp_drain_waiting();
+                if draining && !was_draining {
+                    drain_poll_tick.reset();
+                }
+                was_draining = draining;
                 let step = tokio::select! {
                     () = &mut reopen => break,
+                    () = drain_notify.notified() => Step::DrainCheck,
+                    _ = drain_poll_tick.tick(), if draining => Step::DrainPoll,
                     _ = flush_tick.tick() => Step::Flush,
                     _ = local_t3_sync_tick.tick() => Step::LocalT3Sync,
                     _ = reconcile_tick.tick() => Step::Reconcile,
@@ -13906,6 +14190,28 @@ impl<T: T3 + 'static> Daemon<T> {
                 if let Err(err) = self.send_heartbeat(now).await {
                     tracing::warn!("device heartbeat: {err:#}");
                 }
+            }
+            Step::DrainCheck => {
+                if self.any_acp_run_finished(now).await
+                    && let Err(err) = self.renew_runs(now).await
+                {
+                    tracing::warn!("renewing runs during drain check: {err:#}");
+                }
+                self.check_external_drain(now).await;
+                self.maybe_trigger_self_restart(now).await;
+            }
+            Step::DrainPoll => {
+                let due_timeout = self.drain.is_timeout_due(now)
+                    || self
+                        .self_restart_drain_started_at
+                        .is_some_and(|s| (now - s).num_seconds() >= SELF_RESTART_ACP_DRAIN_SECS);
+                if (due_timeout || self.any_acp_run_finished(now).await)
+                    && let Err(err) = self.renew_runs(now).await
+                {
+                    tracing::warn!("renewing runs during drain poll: {err:#}");
+                }
+                self.check_external_drain(now).await;
+                self.maybe_trigger_self_restart(now).await;
             }
         }
         Ok(())
@@ -18107,6 +18413,265 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
             trail.contains("\"outcome\":\"timeout\"") && trail.contains("run-acp-stuck-test"),
             "{trail}"
         );
+    }
+
+    #[tokio::test]
+    async fn external_deploy_drain_blocks_new_claims_drains_acp_runs_and_records_trail() {
+        use crate::relay::{DrainControl, DrainRequest};
+
+        struct StubRestarter;
+        impl SelfRestarter for StubRestarter {
+            fn running_commit(&self) -> &str {
+                "111111111111"
+            }
+            fn installed_commit(&self) -> BoxFuture<'_, Option<String>> {
+                Box::pin(async { Some("222222222222".to_owned()) })
+            }
+            fn trigger_restart(&self, _running: &str, _installed: &str) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().to_path_buf());
+        let dev: DeviceName = "mac-air".parse().unwrap();
+        let client = Client::new("http://127.0.0.1:9", "tok".into(), None, None).unwrap();
+        let ctx = Ctx {
+            home: home.clone(),
+            config: Config {
+                server: Some("http://127.0.0.1:9".into()),
+                device: Some(dev.clone()),
+                ..Config::default()
+            },
+            device: dev,
+            client,
+            repo: crate::identity::RepoInfo::default(),
+            known: None,
+        };
+        let drain = Arc::new(DrainControl::new());
+        let mut daemon = Daemon::new(ctx, T3Cli::locate(None))
+            .with_self_restarter(StubRestarter)
+            .with_drain_control(Arc::clone(&drain));
+
+        let t0 = chrono::Utc::now();
+        let acp_run_id: RunId = "run-acp-ext-1".parse().unwrap();
+        daemon.state.managed_runs.insert(
+            acp_run_id.clone(),
+            ManagedRun {
+                run_id: acp_run_id.clone(),
+                board: "agent-board".parse().unwrap(),
+                task_id: None,
+                tasks: vec![],
+                kind: RunKind::Review,
+                runner: "acp".into(),
+                native_id: Some("sess-ext-1".into()),
+                agent_id: None,
+                worktree_id: None,
+                worktree_path: None,
+                branch: None,
+                cost_units: 2,
+                title: "review ext".into(),
+                started_at: t0,
+                last_renewed_at: None,
+                lease_expires_at: None,
+                noted: false,
+                waiting_external: false,
+                last_event_seq: 0,
+            },
+        );
+
+        // 1. Request external drain while an ACP run is active: blocks new claims immediately,
+        //    writes Trail Rule `"started"` record, and reports `ready_to_restart: false`.
+        let (_epoch, _) = drain.request(
+            DrainRequest {
+                timeout_secs: Some(240),
+                target_commit: Some("222222222222".into()),
+                reason: Some("upgrade".into()),
+            },
+            t0,
+            SELF_RESTART_DRAIN_SECS,
+        );
+        assert!(
+            daemon.self_restart_draining(t0),
+            "must block new pull claims immediately once external drain is requested"
+        );
+        daemon.check_external_drain(t0).await;
+        let st = drain.status(t0);
+        assert!(st.draining && st.acknowledged && !st.ready_to_restart && !st.drained);
+        assert_eq!(st.active_acp_runs, vec!["run-acp-ext-1".to_owned()]);
+        assert_eq!(st.active_acp_count, 1);
+        assert_eq!(st.timeout_secs, 240);
+
+        let trail =
+            std::fs::read_to_string(home.state_dir().join("self-restart-drains.jsonl")).unwrap();
+        assert!(
+            trail.contains("\"trigger\":\"external_drain\"")
+                && trail.contains("\"outcome\":\"started\"")
+                && trail.contains("\"reason\":\"upgrade\"")
+                && trail.contains("\"timeout_secs\":240")
+                && trail.contains("run-acp-ext-1"),
+            "{trail}"
+        );
+
+        // 2. Once the ACP run completes, drain transitions to `drained` + `ready_to_restart: true`,
+        //    writes Trail Rule `"drained"` record, and holds claims briefly during restart grace.
+        daemon.state.managed_runs.remove(&acp_run_id);
+        let t1 = t0 + TimeDelta::seconds(37);
+        daemon.check_external_drain(t1).await;
+        let st = drain.status(t1);
+        assert!(st.ready_to_restart && st.drained && !st.timed_out);
+        assert_eq!(st.active_acp_count, 0);
+        assert_eq!(st.waited_secs, 37);
+        assert!(
+            daemon.self_restart_draining(t1 + TimeDelta::seconds(5)),
+            "must still hold new claims during post-drain restart grace window"
+        );
+        // After post-drain grace elapses without SIGTERM, normal dispatch resumes automatically.
+        assert!(
+            !daemon.self_restart_draining(t1 + TimeDelta::seconds(SELF_RESTART_DRAIN_SECS)),
+            "must resume dispatch once post-drain grace expires without SIGTERM"
+        );
+        let trail =
+            std::fs::read_to_string(home.state_dir().join("self-restart-drains.jsonl")).unwrap();
+        assert!(
+            trail.contains("\"outcome\":\"drained\"") && trail.contains("\"waited_secs\":37"),
+            "{trail}"
+        );
+
+        // 3. Bounded timeout: an ACP run still active at `timeout_secs` writes `"timeout"` Trail
+        //    Rule record naming the remaining run and marks `ready_to_restart: true`.
+        let stuck_id: RunId = "run-acp-ext-stuck".parse().unwrap();
+        daemon.state.managed_runs.insert(
+            stuck_id.clone(),
+            ManagedRun {
+                run_id: stuck_id.clone(),
+                board: "agent-board".parse().unwrap(),
+                task_id: None,
+                tasks: vec![],
+                kind: RunKind::Review,
+                runner: "acp".into(),
+                native_id: Some("sess-ext-2".into()),
+                agent_id: None,
+                worktree_id: None,
+                worktree_path: None,
+                branch: None,
+                cost_units: 2,
+                title: "review stuck".into(),
+                started_at: t1,
+                last_renewed_at: None,
+                lease_expires_at: None,
+                noted: false,
+                waiting_external: false,
+                last_event_seq: 0,
+            },
+        );
+        let t2 = t1 + TimeDelta::seconds(SELF_RESTART_DRAIN_SECS + 1);
+        drain.request(
+            DrainRequest {
+                timeout_secs: Some(300),
+                target_commit: Some("333333333333".into()),
+                reason: Some("upgrade".into()),
+            },
+            t2,
+            SELF_RESTART_DRAIN_SECS,
+        );
+        daemon.check_external_drain(t2).await;
+        assert!(!drain.status(t2).ready_to_restart);
+        let t3 = t2 + TimeDelta::seconds(300);
+        daemon.check_external_drain(t3).await;
+        let st = drain.status(t3);
+        assert!(st.ready_to_restart && st.timed_out && !st.drained);
+        assert_eq!(st.active_acp_runs, vec!["run-acp-ext-stuck".to_owned()]);
+        assert_eq!(st.waited_secs, 300);
+        let trail =
+            std::fs::read_to_string(home.state_dir().join("self-restart-drains.jsonl")).unwrap();
+        assert!(
+            trail.contains("\"outcome\":\"timeout\"")
+                && trail.contains("run-acp-ext-stuck")
+                && trail.contains("\"installed_commit\":\"333333333333\""),
+            "{trail}"
+        );
+
+        // 4. Zero active ACP runs: marks `ready_to_restart: true` immediately on first check,
+        //    records `"drained"` with `waited_secs: 0`, and briefly holds claims for restart.
+        daemon.state.managed_runs.remove(&stuck_id);
+        let t4 = t3 + TimeDelta::seconds(SELF_RESTART_DRAIN_SECS + 1);
+        drain.request(
+            DrainRequest {
+                timeout_secs: Some(300),
+                target_commit: Some("444444444444".into()),
+                reason: Some("upgrade".into()),
+            },
+            t4,
+            SELF_RESTART_DRAIN_SECS,
+        );
+        daemon.check_external_drain(t4).await;
+        let st = drain.status(t4);
+        assert!(st.ready_to_restart && st.drained && !st.timed_out && st.waited_secs == 0);
+        assert!(daemon.self_restart_draining(t4 + TimeDelta::seconds(1)));
+    }
+
+    #[tokio::test]
+    async fn external_drain_trail_write_failure_does_not_hold_claims_or_stall_restart() {
+        use crate::relay::{DrainControl, DrainRequest};
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().to_path_buf());
+        // Create a directory at the trail file path so opening it for append fails.
+        std::fs::create_dir_all(home.state_dir().join("self-restart-drains.jsonl")).unwrap();
+
+        let dev: DeviceName = "mac-air".parse().unwrap();
+        let client = Client::new("http://127.0.0.1:9", "tok".into(), None, None).unwrap();
+        let ctx = Ctx {
+            home,
+            config: Config {
+                server: Some("http://127.0.0.1:9".into()),
+                device: Some(dev.clone()),
+                ..Config::default()
+            },
+            device: dev,
+            client,
+            repo: crate::identity::RepoInfo::default(),
+            known: None,
+        };
+        let drain = Arc::new(DrainControl::new());
+        let mut daemon =
+            Daemon::new(ctx, T3Cli::locate(None)).with_drain_control(Arc::clone(&drain));
+
+        let t0 = chrono::Utc::now();
+        let acp_run_id: RunId = "run-acp-unwritable".parse().unwrap();
+        daemon.state.managed_runs.insert(
+            acp_run_id.clone(),
+            ManagedRun {
+                run_id: acp_run_id,
+                board: "agent-board".parse().unwrap(),
+                task_id: None,
+                tasks: vec![],
+                kind: RunKind::Review,
+                runner: "acp".into(),
+                native_id: Some("sess-unwritable".into()),
+                agent_id: None,
+                worktree_id: None,
+                worktree_path: None,
+                branch: None,
+                cost_units: 2,
+                title: "review".into(),
+                started_at: t0,
+                last_renewed_at: None,
+                lease_expires_at: None,
+                noted: false,
+                waiting_external: false,
+                last_event_seq: 0,
+            },
+        );
+        drain.request(DrainRequest::default(), t0, SELF_RESTART_DRAIN_SECS);
+        daemon.check_external_drain(t0).await;
+        let st = drain.status(t0);
+        assert!(
+            st.ready_to_restart && !st.draining,
+            "Trail Rule failure must neither hold claims nor stall restart: {st:?}"
+        );
+        assert!(!daemon.self_restart_draining(t0));
     }
 
     #[test]
