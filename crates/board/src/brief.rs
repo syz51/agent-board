@@ -854,8 +854,13 @@ mod tests {
             "review prompt must name canonical zero-LLM deploy check: {review}"
         );
         assert!(
-            review.contains("title <= 120 chars") && review.contains("note <= 1500 chars"),
-            "judge shared prompt must state title and note limits: {review}"
+            review.contains("title <= 120 chars")
+                && review.contains("note <= 1500 chars")
+                && review.contains(&format!(
+                    "resolve reason <= {} chars",
+                    board_proto::RESOLUTION_REASON_CHARS_MAX
+                )),
+            "judge shared prompt must state title, note, and resolve reason limits: {review}"
         );
         assert!(
             after_merge.contains("deploy train") && after_merge.contains("pulling GHCR"),
@@ -913,6 +918,13 @@ mod tests {
         let triage = flat(&judge_brief(JudgeKind::Triage, &board(), &[task(7)]));
         assert!(triage.contains("board claim <id>"), "{triage}");
         assert!(triage.contains("board resolve <id>"), "{triage}");
+        assert!(
+            triage.contains(&format!(
+                "resolve reason <= {} chars",
+                board_proto::RESOLUTION_REASON_CHARS_MAX
+            )),
+            "triage brief must state resolve reason limit: {triage}"
+        );
         assert!(
             triage.contains("Never call unfiltered `task_list(include_closed=true)`"),
             "{triage}"
