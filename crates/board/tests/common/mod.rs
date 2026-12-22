@@ -706,6 +706,7 @@ pub fn parent_detail() -> board_proto::TaskDetail {
         blocks: vec![],
         children: child_tasks.iter().map(|c| c.id.clone()).collect(),
         child_tasks,
+        asks: vec![],
         history: vec![],
         handles: Default::default(),
     }
