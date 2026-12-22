@@ -2,7 +2,10 @@
 //! Rules live in `ops`; handlers check who may act, validate input, then run one
 //! transaction.
 
-use axum::extract::{FromRequest, FromRequestParts, MatchedPath, Path, Request, State};
+use axum::extract::rejection::RawPathParamsRejection;
+use axum::extract::{
+    FromRequest, FromRequestParts, MatchedPath, Path, RawPathParams, Request, State,
+};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -197,21 +200,40 @@ async fn unknown_api() -> Error {
     )
 }
 
+/// Whether `matched` (a `/v1` route template) names a target task id in `{id}`.
+/// Other `{id}` routes name agents, runs, asks, leases, wakes or RPC calls and stay `None`.
+fn is_task_id_route(matched: &str) -> bool {
+    matched == "/v1/tasks/{id}"
+        || matched.starts_with("/v1/tasks/{id}/")
+        || matched == "/v1/feedback/{id}/resolve"
+}
+
 /// Records every error answered to an agent's request (one that sends `X-Board-Agent`),
 /// except expected ones (`ops::feedback::is_expected`), for the feedback signals
 /// (`ops::feedback::record_error`). Expected errors are skipped before the credentials are
 /// checked, so they cost no read or write. Recording never changes the answer; a failure
 /// to record is logged.
-async fn record_errors(State(state): State<AppState>, req: Request, next: Next) -> Response {
+async fn record_errors(
+    State(state): State<AppState>,
+    params: std::result::Result<RawPathParams, RawPathParamsRejection>,
+    req: Request,
+    next: Next,
+) -> Response {
     let named_agent = req.headers().contains_key(AGENT_HEADER);
     let headers = named_agent.then(|| req.headers().clone());
-    let route = format!(
-        "{} {}",
-        req.method(),
-        req.extensions()
-            .get::<MatchedPath>()
-            .map_or("(no route)", MatchedPath::as_str)
-    );
+    let matched = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map(MatchedPath::as_str);
+    let route = format!("{} {}", req.method(), matched.unwrap_or("(no route)"));
+    let task = if named_agent && matched.is_some_and(is_task_id_route) {
+        params.ok().and_then(|p| {
+            p.iter()
+                .find_map(|(k, v)| (k == "id").then(|| v.to_owned()))
+        })
+    } else {
+        None
+    };
     let response = next.run(req).await;
     if let Some(headers) = headers
         && let Some(error) = response.extensions().get::<ApiError>()
@@ -225,6 +247,7 @@ async fn record_errors(State(state): State<AppState>, req: Request, next: Next) 
             route,
             message: error.message.clone(),
             source: feedback::ErrorSource::Server,
+            task,
         };
         if let Err(error) = state
             .write(move |cx| feedback::record_error(cx, seen))

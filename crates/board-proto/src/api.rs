@@ -459,6 +459,11 @@ pub struct ErrorSignature {
     pub last_at: Timestamp,
     /// The newest feedback item with this signature, when one was filed.
     pub item: Option<TaskId>,
+    /// Distinct target task ids recorded for this signature in the window, newest hit
+    /// first (capped; empty when the route names no task id or from servers that predate
+    /// the field).
+    #[serde(default)]
+    pub tasks: Vec<String>,
 }
 
 /// Longest feedback `about`.
@@ -3054,5 +3059,20 @@ mod tests {
         .unwrap();
         assert!(legacy.dropped.is_empty());
         assert!(legacy.cuts.is_empty());
+
+        // Older servers omitting `tasks` still deserialize into `ErrorSignature`.
+        let legacy_err: ErrorSignature = serde_json::from_value(serde_json::json!({
+            "signature": "signal:not_found:5d7bb2fad796",
+            "code": "not_found",
+            "route": "GET /v1/tasks/{id}",
+            "template": "task ID does not exist",
+            "count": 3,
+            "agents": 2,
+            "first_at": "2026-11-07T08:00:00Z",
+            "last_at": "2026-11-08T09:30:00Z",
+            "item": null
+        }))
+        .unwrap();
+        assert!(legacy_err.tasks.is_empty());
     }
 }

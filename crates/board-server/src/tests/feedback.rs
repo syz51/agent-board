@@ -415,7 +415,9 @@ async fn an_error_signal_notes_the_routed_task_as_the_server() {
     let text = note["text"].as_str().unwrap();
     for part in [
         format!("feedback item {item} has 4 reports (4 of them API errors) from 3 agents."),
-        "Latest error, from the server's signal: \"not_found from GET /v1/tasks/{id}\".".to_owned(),
+        "Latest error, from the server's signal: \"not_found from GET /v1/tasks/{id} \
+         (tasks: factory-14, factory-13, factory-12, factory-11)\"."
+            .to_owned(),
         format!("Reporters, newest first: {stranger}, {B}, {A}"),
     ] {
         assert!(text.contains(&part), "{part} in {text}");
@@ -1260,6 +1262,11 @@ async fn errors_lists_recorded_errors_per_signature_since_a_time() {
         (&json!(3), &json!(2))
     );
     assert_eq!(rows[0]["item"], item.as_str());
+    assert_eq!(
+        rows[0]["tasks"],
+        json!(["factory-102", "factory-101", "factory-100"]),
+        "distinct failing task ids, newest hit first"
+    );
     let signature = rows[0]["signature"].as_str().unwrap();
     assert_eq!(
         t.get_task(&item).await["feedback"]["signature"],
@@ -1272,6 +1279,11 @@ async fn errors_lists_recorded_errors_per_signature_since_a_time() {
     assert_eq!(under["template"], "text is N characters; the limit is N");
     assert_eq!((&under["count"], &under["agents"]), (&json!(2), &json!(1)));
     assert_eq!(under["item"], Value::Null, "no signal under the threshold");
+    assert_eq!(
+        under["tasks"],
+        json!([task]),
+        "repeated hits on one task are deduplicated"
+    );
     assert!(under["first_at"].as_str().unwrap() < under["last_at"].as_str().unwrap());
 
     // Filters: code, route, text; `since` drops earlier errors.
@@ -1334,6 +1346,121 @@ async fn errors_lists_recorded_errors_per_signature_since_a_time() {
         assert_eq!(s.as_u16(), 400, "{query}: {v}");
         assert!(v["next"].is_string(), "{v}");
     }
+}
+
+#[tokio::test]
+async fn api_errors_record_target_task_id_without_changing_signature_hash() {
+    let t = setup().await;
+    // Exact signature hash for `GET /v1/tasks/{id}` + `"task ID does not exist"` without
+    // any task id in the hash input — must remain identical across different task ids.
+    let expected_sig = {
+        use sha2::{Digest, Sha256};
+        let hash = crate::auth::hex(&Sha256::digest("GET /v1/tasks/{id} task ID does not exist"));
+        format!("signal:not_found:{}", &hash[..12])
+    };
+
+    // Route with a task `{id}`: hit factory-1, factory-2, factory-1 again (deduplicated,
+    // bumping factory-1 ahead of factory-2), then factory-4 from agent B to file a signal.
+    t.fail("GET", "/v1/tasks/factory-1", Some(A), None).await;
+    t.advance(TimeDelta::seconds(1));
+    t.fail("GET", "/v1/tasks/factory-2", Some(A), None).await;
+    t.advance(TimeDelta::seconds(1));
+    t.fail("GET", "/v1/tasks/factory-1", Some(A), None).await;
+    t.advance(TimeDelta::seconds(1));
+    t.fail("GET", "/v1/tasks/factory-4", Some(B), None).await;
+
+    // A malformed/guessed id on `/v1/tasks/{id}` is recorded too, under its own template.
+    t.fail("GET", "/v1/tasks/bogus_id", Some(A), None).await;
+
+    // `/v1/feedback/{id}/resolve` also targets a task id.
+    t.fail(
+        "POST",
+        "/v1/feedback/board-feedback-999/resolve",
+        Some(A),
+        Some(json!({ "kind": "declined", "reason": "nope" })),
+    )
+    .await;
+
+    // Routes without a task `{id}` (no param, `{slug}`, or non-task `{id}` like ask/lease)
+    // leave `api_errors.task` NULL and report `tasks: []`.
+    t.fail(
+        "POST",
+        "/v1/tasks",
+        Some(A),
+        Some(json!({ "board": "missing", "agent": A, "title": "Oops" })),
+    )
+    .await;
+    t.fail("GET", "/v1/boards/no-such-board", Some(A), None)
+        .await;
+    t.fail("GET", "/v1/asks/999", Some(A), None).await;
+    t.fail("DELETE", "/v1/leases/999", Some(A), None).await;
+
+    // All four `task ID does not exist` hits cluster into one signature matching the
+    // pre-existing hash formula (task id is excluded from the signature hash).
+    let log = t.ok("GET", "/v1/errors", None, None).await;
+    let rows = log["signatures"].as_array().unwrap();
+    let find_route = |route: &str, code: &str, needle: &str| {
+        rows.iter()
+            .find(|r| {
+                r["route"] == route
+                    && r["code"] == code
+                    && r["template"].as_str().unwrap().contains(needle)
+            })
+            .unwrap_or_else(|| panic!("missing {code} {route} ({needle}) in {log}"))
+    };
+
+    let nf = find_route("GET /v1/tasks/{id}", "not_found", "does not exist");
+    assert_eq!(nf["signature"], expected_sig);
+    assert_eq!(nf["count"], 4);
+    assert_eq!(nf["agents"], 2);
+    assert_eq!(nf["tasks"], json!(["factory-4", "factory-1", "factory-2"]));
+
+    let malformed = find_route("GET /v1/tasks/{id}", "not_found", "task id");
+    assert_eq!(malformed["tasks"], json!(["bogus_id"]));
+
+    let resolve = find_route(
+        "POST /v1/feedback/{id}/resolve",
+        "not_found",
+        "does not exist",
+    );
+    assert_eq!(resolve["tasks"], json!(["board-feedback-999"]));
+
+    for (route, code) in [
+        ("POST /v1/tasks", "not_found"),
+        ("GET /v1/boards/{slug}", "not_found"),
+        ("GET /v1/asks/{id}", "not_found"),
+        ("DELETE /v1/leases/{id}", "not_found"),
+    ] {
+        let row = find_route(route, code, "");
+        assert_eq!(row["tasks"], json!([]), "{route} must not record a task id");
+        assert_eq!(
+            t.count(&format!(
+                "SELECT COUNT(*) FROM api_errors WHERE route = '{route}' AND task IS NOT NULL"
+            )),
+            0,
+            "{route} stored a non-null task"
+        );
+    }
+
+    // The filed `not_found` signal feedback item lists the distinct failing task ids.
+    let item_id = nf["item"].as_str().unwrap().to_owned();
+    let item = t.get_task(&item_id).await;
+    let body = item["body"].as_str().unwrap();
+    assert!(
+        body.contains("Tasks: factory-4, factory-1, factory-2"),
+        "signal item body missing failing tasks: {body}"
+    );
+
+    // Later hits on a live signal item include the failing task ids in the repeat note.
+    t.advance(TimeDelta::hours(2));
+    t.fail("GET", "/v1/tasks/factory-5", Some(C), None).await;
+    let noted = notes(&t, &item_id).await;
+    assert!(
+        noted
+            .iter()
+            .any(|n| n.contains("(tasks: factory-5, factory-4, factory-1, factory-2)")),
+        "repeat signal note missing failing tasks: {noted:?}"
+    );
 }
 
 #[tokio::test]
@@ -1550,6 +1677,11 @@ async fn a_client_refusal_is_recorded_under_the_signature_of_the_servers_own() {
         (&json!(2), &json!(2), &json!(NOTE_ROUTE))
     );
     assert_eq!(rows[0]["template"], "text is N characters; the limit is N");
+    assert_eq!(
+        rows[0]["tasks"],
+        json!([task]),
+        "server error task id is listed while client refusal leaves task null"
+    );
 }
 
 #[tokio::test]
