@@ -20,17 +20,17 @@ use board_proto::{
     CreateFeedback, CreateLeases, CreateRun, CreateTask, CreatedAsk, DeviceEntry, DeviceHeartbeat,
     DeviceInfo, DeviceName, DeviceRpcCall, DeviceRpcReply, DeviceRpcRequest, DeviceRpcResponse,
     DeviceToken, DispatchClaimRequest, DispatchClaimResponse, DoneTask, ErrorCode, ErrorLog,
-    FeedbackResult, Handoff, HealthOverview, HealthRefreshFailure, HealthRefreshResponse,
-    HostHealthAck, HostHealthReport, HostSchedulesAck, Judge, LeaseResult, MarkSeen, Note,
-    PostHostSchedules, PushRunEvents, PutHandoff, PutSchedulerPolicy, PutUsageBucket,
-    PutUsageBucketReserve, RUN_EVENTS_LIMIT_DEFAULT, RUN_EVENTS_LIMIT_MAX, RankTasks, RankedTasks,
-    RegisterAgent, RegisterJudge, ReportUsage, ResolveFeedback, Run, RunEventRecord, RunFilter,
-    RunId, Said, ScheduleCategory, ScheduleHistoryResponse, ScheduleListResponse, ScheduleSource,
-    ScheduleState, SchedulerEvaluation, SchedulerEvaluationsResponse, SchedulerPolicy,
-    SchedulerPolicyResponse, SchedulerStats, SeenCursor, Snapshot, SnapshotFormat, SnapshotKind,
-    Stats, SteerRunRequest, SteerRunResponse, StickyWake, Task, TaskAction, TaskDetail, TaskId,
-    Timestamp, TouchResult, Touches, UpdateBoard, UpdateRun, UpdateTask, Updates, Usage,
-    UsageBucket, UsageReserve,
+    EventType, FeedbackResult, Handoff, HealthOverview, HealthRefreshFailure,
+    HealthRefreshResponse, HostHealthAck, HostHealthReport, HostSchedulesAck, Judge, LeaseResult,
+    MarkSeen, Note, PostHostSchedules, PushRunEvents, PutHandoff, PutSchedulerPolicy,
+    PutUsageBucket, PutUsageBucketReserve, RUN_EVENTS_LIMIT_DEFAULT, RUN_EVENTS_LIMIT_MAX,
+    RankTasks, RankedTasks, RegisterAgent, RegisterJudge, ReportUsage, ResolveFeedback, Run,
+    RunEventRecord, RunFilter, RunId, Said, ScheduleCategory, ScheduleHistoryResponse,
+    ScheduleListResponse, ScheduleSource, ScheduleState, SchedulerEvaluation,
+    SchedulerEvaluationsResponse, SchedulerPolicy, SchedulerPolicyResponse, SchedulerStats,
+    SeenCursor, Snapshot, SnapshotFormat, SnapshotKind, Stats, SteerRunRequest, SteerRunResponse,
+    StickyWake, Task, TaskAction, TaskDetail, TaskId, Timestamp, TouchResult, Touches, UpdateBoard,
+    UpdateRun, UpdateTask, Updates, Usage, UsageBucket, UsageReserve,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -236,7 +236,8 @@ async fn record_errors(
         None
     };
     let response = next.run(req).await;
-    if let Some(headers) = headers
+    if response.status() != StatusCode::SERVICE_UNAVAILABLE
+        && let Some(headers) = headers
         && let Some(error) = response.extensions().get::<ApiError>()
         && !feedback::is_expected(error.code, &route, &error.message)
         // Only authenticated callers: a request without a valid token never writes.
@@ -1424,7 +1425,42 @@ async fn show_snapshot(
 struct EventsQuery {
     since: Option<i64>,
     board: Option<BoardSlug>,
+    #[serde(rename = "type")]
+    event_type: Option<String>,
     limit: Option<u32>,
+}
+
+fn parse_event_types(raw: Option<&str>) -> Result<Vec<EventType>> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let mut types = Vec::new();
+    for part in raw.split(',') {
+        let name = part.trim();
+        if name.is_empty() {
+            return Err(invalid(
+                "empty event type in type filter",
+                "send comma-separated event types such as type=board_updated,task_done (see board log --help)",
+            ));
+        }
+        let parsed: EventType =
+            serde_json::from_value(serde_json::Value::String(name.to_owned())).map_err(|_| {
+                invalid(
+                    format!("unknown event type {name:?}"),
+                    "send valid event types (for example board_updated, task_done, ask_created; see board log --help or docs/API.md)",
+                )
+            })?;
+        if parsed == EventType::Unknown {
+            return Err(invalid(
+                format!("unknown event type {name:?}"),
+                "send valid event types (for example board_updated, task_done, ask_created; see board log --help or docs/API.md)",
+            ));
+        }
+        if !types.contains(&parsed) {
+            types.push(parsed);
+        }
+    }
+    Ok(types)
 }
 
 async fn show_events(
@@ -1433,6 +1469,7 @@ async fn show_events(
     headers: HeaderMap,
     Q(q): Q<EventsQuery>,
 ) -> Result<Response> {
+    let types = parse_event_types(q.event_type.as_deref())?;
     let wants_stream = headers
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
@@ -1453,7 +1490,7 @@ async fn show_events(
             })
             .transpose()?;
         let since = resume.or(q.since).unwrap_or(0);
-        return Ok(events::stream(state, since, q.board).into_response());
+        return Ok(events::stream(state, since, q.board, types).into_response());
     }
     let since = q.since.unwrap_or(0);
     let limit = q
@@ -1461,7 +1498,7 @@ async fn show_events(
         .unwrap_or(events::DEFAULT_LIMIT)
         .clamp(1, events::MAX_LIMIT);
     let page = state
-        .read(move |cx| events::page(cx, since, q.board.as_ref(), limit))
+        .read(move |cx| events::page(cx, since, q.board.as_ref(), &types, limit))
         .await?;
     Ok(Json(page).into_response())
 }

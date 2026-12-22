@@ -23,9 +23,9 @@ mod web;
 #[cfg(test)]
 mod tests;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use board_proto::{BoardSlug, DeviceName};
 use tokio::net::TcpListener;
@@ -58,7 +58,11 @@ pub fn app(state: AppState) -> axum::Router {
 /// in-flight requests finish, background tasks stop.
 pub async fn serve(config: ServerConfig) -> Result<(), Error> {
     config.check()?;
-    let db = Db::open(&config.db)?;
+    let db = Db::open_with_cache(
+        &config.db,
+        config.defaults.sqlite_writer_cache_kib,
+        config.defaults.sqlite_reader_cache_kib,
+    )?;
     let state = AppState::new(db, &config, Arc::new(SystemClock));
     let listener = TcpListener::bind(config.listen).await?;
     tracing::info!(addr = %config.listen, "board server listening");
@@ -114,17 +118,27 @@ async fn shutdown_signal() {
     }
 }
 
-/// Every minute until shutdown: sweeps expired leases, prunes old API error records,
-/// resumes a paused feedback board, announces passed `not_before` times, quiet reviews and
-/// owners away from their `doing` tasks, then ends sessions marked running but long
-/// unseen, in one transaction; the notices come first, so a notice due as a session is
-/// ended still goes out. Then it closes or deletes idle temporary boards, one transaction
-/// per board, then prunes history past the stats window in batches. The sweep of temporary boards, and the shutdown, record that the
-/// server is alive, so the next run knows how long the server was down.
+/// Every minute until shutdown (after `settings.sweeper_initial_delay_secs` so restarts do
+/// not immediately contend with reconnecting heartbeats):
+/// 1. Sweeps expired leases, expired runs, paused feedback board, timed board limits, and
+///    timed usage reserves in one short write transaction.
+/// 2. Announces passed `not_before` times, quiet reviews, and owners away from their `doing`
+///    tasks, sweeps Icebox, and ends sessions marked running but long unseen in one write
+///    transaction (notices come first so a notice due as a session ends still goes out).
+/// 3. Prunes old run events, health samples, and API error records in a separate write
+///    transaction so pruning never holds the writer lock across expiry or notices.
+/// 4. Runs pathology detection, read-then-write scheduler autotune, per-board temporary
+///    board sweeps, and batched history pruning.
+///
+/// The sweep of temporary boards, and the shutdown, record that the server is alive, so the
+/// next run knows how long the server was down.
 pub fn spawn_sweeper(state: AppState) -> JoinHandle<()> {
     tokio::spawn(async move {
         let started = state.started().timestamp_millis();
-        let mut tick = tokio::time::interval(SWEEP_EVERY);
+        let initial_delay = Duration::from_secs(state.settings().sweeper_initial_delay_secs);
+        let mut tick =
+            tokio::time::interval_at(tokio::time::Instant::now() + initial_delay, SWEEP_EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 () = state.stopped() => {
@@ -135,16 +149,26 @@ pub fn spawn_sweeper(state: AppState) -> JoinHandle<()> {
                     return;
                 }
                 _ = tick.tick() => {
+                    // Phase 1: fast lease/run/limit/reserve expirations.
                     let swept = state
                         .write(|cx| {
                             ops::leases::sweep_expired(cx)?;
                             ops::runs::sweep_expired(cx)?;
-                            ops::runs::prune_run_events(cx)?;
-                            ops::health::prune_samples(cx)?;
-                            ops::feedback::prune_signals(cx)?;
                             ops::boards::resume_feedback_board(cx)?;
                             ops::boards::sweep_expired_limits(cx)?;
-                            ops::usage::sweep_expired_reserves(cx)?;
+                            ops::usage::sweep_expired_reserves(cx)
+                        })
+                        .await;
+                    if let Err(error) = swept {
+                        tracing::error!(%error, "expiry sweep failed");
+                    }
+                    if futures_util::FutureExt::now_or_never(state.stopped()).is_some() {
+                        continue;
+                    }
+                    // Phase 2: notices, Icebox, and unseen-session expiry in one transaction so
+                    // notices due as a session ends still go out.
+                    let noticed = state
+                        .write(|cx| {
                             ops::tasks::announce_not_before(cx)?;
                             ops::tasks::announce_quiet_reviews(cx)?;
                             ops::tasks::announce_idle_doing(cx)?;
@@ -152,18 +176,43 @@ pub fn spawn_sweeper(state: AppState) -> JoinHandle<()> {
                             ops::agents::end_unseen(cx)
                         })
                         .await;
-                    if let Err(error) = swept {
-                        tracing::error!(%error, "sweep failed");
+                    if let Err(error) = noticed {
+                        tracing::error!(%error, "notice and session sweep failed");
+                    }
+                    if futures_util::FutureExt::now_or_never(state.stopped()).is_some() {
+                        continue;
+                    }
+                    // Phase 3: background pruning in its own write transaction so queued HTTP
+                    // heartbeats and writes can run between phases.
+                    let pruned = state
+                        .write(|cx| {
+                            ops::runs::prune_run_events(cx)?;
+                            ops::health::prune_samples(cx)?;
+                            ops::feedback::prune_signals(cx)?;
+                            Ok(())
+                        })
+                        .await;
+                    if let Err(error) = pruned {
+                        tracing::error!(%error, "pruning sweep failed");
+                    }
+                    if futures_util::FutureExt::now_or_never(state.stopped()).is_some() {
+                        continue;
                     }
                     // Run pathology detection in its own isolated write transaction so a
                     // failure never blocks leases, run expiry, notices, or pruning.
                     if let Err(error) = state.write(ops::pathology::sweep_pathologies).await {
                         tracing::error!(%error, "pathology sweep failed");
                     }
+                    if futures_util::FutureExt::now_or_never(state.stopped()).is_some() {
+                        continue;
+                    }
                     // Run automated scheduler evaluation & guardrailed self-tuning in a
                     // read-then-write split so replay never holds the SQLite writer lock.
                     if let Err(error) = ops::autotune::sweep_autotune_async(&state).await {
                         tracing::error!(%error, "scheduler autotune sweep failed");
+                    }
+                    if futures_util::FutureExt::now_or_never(state.stopped()).is_some() {
+                        continue;
                     }
                     sweep_temporary(&state).await;
                     if let Err(error) = prune_history(&state).await {
@@ -267,9 +316,108 @@ pub fn telegram_pair(db_path: &Path, replace: bool) -> Result<String, Error> {
     db.create_telegram_pairing(replace, SystemClock.now())
 }
 
+/// Default maximum time [`backup`] waits for another backup holding the lock file.
+pub const DEFAULT_BACKUP_LOCK_TIMEOUT: Duration = Duration::from_secs(300);
+
+const BACKUP_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Returns the advisory lock file path used to serialize backups of `db_path`.
+///
+/// The lock sits beside `db_path` (canonicalized when possible so symlinks and relative
+/// paths targeting the same database serialize on the same inode) as `<db>.backup.lock`.
+pub fn backup_lock_path(db_path: &Path) -> PathBuf {
+    let base = std::fs::canonicalize(db_path).unwrap_or_else(|_| db_path.to_path_buf());
+    let mut os = base.into_os_string();
+    os.push(".backup.lock");
+    PathBuf::from(os)
+}
+
+/// Exclusive OS advisory lock guarding `VACUUM INTO` backups of a database.
+///
+/// Dropping this guard truncates the holder PID (best effort) and unlocks/closes the file
+/// descriptor, so the kernel releases the lock on return, error, panic, or abrupt exit.
+/// The lock file itself stays on disk so concurrent waiters always lock the same inode.
+struct BackupLock {
+    file: std::fs::File,
+}
+
+impl Drop for BackupLock {
+    fn drop(&mut self) {
+        let _ = self.file.set_len(0);
+        let _ = self.file.unlock();
+    }
+}
+
+fn format_lock_timeout(timeout: Duration) -> String {
+    if timeout.subsec_nanos() == 0 {
+        format!("{}s", timeout.as_secs())
+    } else if timeout.as_secs() == 0 {
+        format!("{}ms", timeout.as_millis())
+    } else {
+        format!("{:.1}s", timeout.as_secs_f64())
+    }
+}
+
+fn acquire_backup_lock(db_path: &Path, timeout: Duration) -> Result<BackupLock, Error> {
+    use std::io::{Read as _, Seek as _, Write as _};
+    let path = backup_lock_path(db_path);
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)?;
+    let started = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let elapsed = started.elapsed();
+                if elapsed >= timeout {
+                    let mut raw = String::new();
+                    let _ = file.rewind();
+                    let _ = file.read_to_string(&mut raw);
+                    let holder = match raw.trim().parse::<u32>() {
+                        Ok(pid) => format!("pid {pid}"),
+                        Err(_) => "another process".to_owned(),
+                    };
+                    return Err(Error::Config(format!(
+                        "timed out after {} waiting for backup lock {} ({holder} holds it); \
+                         wait for the other backup to finish or pass a larger --lock-timeout",
+                        format_lock_timeout(timeout),
+                        path.display(),
+                    )));
+                }
+                let remaining = timeout.saturating_sub(elapsed);
+                std::thread::sleep(remaining.min(BACKUP_LOCK_POLL_INTERVAL));
+            }
+            Err(std::fs::TryLockError::Error(err)) => return Err(Error::Io(err)),
+        }
+    }
+    // Best-effort holder PID for timeout diagnostics; the kernel flock is authoritative.
+    let _ = file.set_len(0);
+    let _ = file.rewind();
+    let _ = writeln!(file, "{}", std::process::id());
+    let _ = file.flush();
+    Ok(BackupLock { file })
+}
+
 /// Writes a consistent copy of the database at `db_path`, which must exist, to `out_path`
 /// (`VACUUM INTO`), which must not exist yet.
+///
+/// Serializes concurrent backups of the same database with an exclusive advisory lock
+/// beside `db_path` (waiting up to [`DEFAULT_BACKUP_LOCK_TIMEOUT`]).
 pub fn backup(db_path: &Path, out_path: &Path) -> Result<(), Error> {
+    backup_with_timeout(db_path, out_path, DEFAULT_BACKUP_LOCK_TIMEOUT)
+}
+
+/// Writes a consistent copy of the database at `db_path` to `out_path` (`VACUUM INTO`),
+/// waiting at most `lock_timeout` for another backup of the same database to finish.
+pub fn backup_with_timeout(
+    db_path: &Path,
+    out_path: &Path,
+    lock_timeout: Duration,
+) -> Result<(), Error> {
     // Opening a missing file would create an empty database and back that up.
     if !db_path.is_file() {
         return Err(Error::Config(format!(
@@ -286,6 +434,14 @@ pub fn backup(db_path: &Path, out_path: &Path) -> Result<(), Error> {
     let out = out_path
         .to_str()
         .ok_or_else(|| Error::Config(format!("backup path {} is not UTF-8", out_path.display())))?;
+    let _lock = acquire_backup_lock(db_path, lock_timeout)?;
+    // Re-check after waiting for the lock in case the previous holder wrote the same target.
+    if out_path.exists() {
+        return Err(Error::Config(format!(
+            "{} already exists; choose a new backup path",
+            out_path.display()
+        )));
+    }
     let conn = db::open_file(db_path)?;
     conn.execute("VACUUM INTO ?1", [out])?;
     Ok(())

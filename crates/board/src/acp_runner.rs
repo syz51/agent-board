@@ -983,6 +983,7 @@ impl Runner for AcpRunner {
             let spec_board_agent = resolve_spec_board_agent(spec, &self.inner.config.env);
             let mut proc = self.spawn_child(workdir, &spec.run_id, spec_board_agent.as_deref())?;
             let mut handshake_events = Vec::new();
+            let mut persisted_in_db = false;
             let setup = async {
                 let _supports_load = self
                     .rpc_initialize(&mut proc, &spec.run_id, 1, &mut handshake_events)
@@ -999,6 +1000,7 @@ impl Runner for AcpRunner {
                     .await?;
                 let now = (self.inner.clock)();
                 self.persist_spawn_in_db(spec, workdir, &session_id, proc.pid, now)?;
+                persisted_in_db = true;
                 send_session_prompt(
                     &mut proc.stdin,
                     &self.inner.home,
@@ -1022,6 +1024,22 @@ impl Runner for AcpRunner {
                         self.inner.cancel_grace.min(Duration::from_secs(2)),
                     )
                     .await;
+                    if persisted_in_db {
+                        let fail_now = (self.inner.clock)();
+                        if let Err(db_err) = self.inner.local_db.update_local_run_runtime(
+                            &spec.run_id,
+                            LocalRunState::Failed,
+                            None,
+                            None,
+                            true,
+                            fail_now,
+                        ) {
+                            tracing::warn!(
+                                "failed to mark ACP local_run {} Failed after spawn error: {db_err:#}",
+                                spec.run_id
+                            );
+                        }
+                    }
                     return Err(err);
                 }
             };

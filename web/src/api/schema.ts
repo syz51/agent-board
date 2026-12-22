@@ -36,6 +36,7 @@ export const DISPATCH_HOLD_REASONS = [
   "repo",
   "lease_overlap",
   "spawn_backoff",
+  "load_spread",
 ] as const;
 
 const boardStatus = oneOf("active", "paused", "closed");
@@ -204,6 +205,21 @@ export const evidence = object({
   at: timestamp,
 });
 
+export const ask = object({
+  id: integer,
+  board: string,
+  task: nullable(string),
+  agent: string,
+  kind: oneOf("decision", "action"),
+  question: string,
+  options: array(string),
+  status: oneOf("open", "answered", "withdrawn"),
+  answer: nullable(string),
+  answered_via: nullable(string),
+  created_at: timestamp,
+  answered_at: nullable(timestamp),
+});
+
 export const taskDetail = object({
   task,
   notes: array(note),
@@ -212,6 +228,8 @@ export const taskDetail = object({
   children: array(string),
   /** The children with their titles and statuses; empty from servers that predate it. */
   child_tasks: withDefault(array(childTask), []),
+  /** Asks attached to the task, oldest first; empty from servers that predate it. */
+  asks: withDefault(array(ask), []),
   history: array(event),
 });
 
@@ -241,21 +259,6 @@ export const handoff = object({
   blockers: string,
   version: integer,
   updated_at: timestamp,
-});
-
-export const ask = object({
-  id: integer,
-  board: string,
-  task: nullable(string),
-  agent: string,
-  kind: oneOf("decision", "action"),
-  question: string,
-  options: array(string),
-  status: oneOf("open", "answered", "withdrawn"),
-  answer: nullable(string),
-  answered_via: nullable(string),
-  created_at: timestamp,
-  answered_at: nullable(timestamp),
 });
 
 /** The last message of one of a coordinator's turns, kept for the user; `text` is untrusted. */
@@ -526,6 +529,8 @@ export const replayMetrics = object({
   p50_wait_secs: nullable(number),
   p90_wait_secs: nullable(number),
   fair_share_gini: number,
+  device_utilization_gini: withDefault(number, 0),
+  device_runs: withDefault(record(integer), {}),
   conflict_blocks: integer,
   backfill_count: integer,
   locality_hits: integer,

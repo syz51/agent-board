@@ -1097,6 +1097,7 @@ pub enum DispatchHoldReason {
     Runner,
     Repo,
     SpawnBackoff,
+    LoadSpread,
     #[serde(other)]
     Unknown,
 }
@@ -1602,6 +1603,10 @@ pub struct TaskDetail {
     /// servers that predate it, which send `children` alone.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub child_tasks: Vec<ChildTask>,
+    /// Asks attached to this task (open, answered and withdrawn), oldest first. Absent when
+    /// there are none, and from servers that predate it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asks: Vec<Ask>,
     pub history: Vec<Event>,
     /// Short handles of the agents this detail names (owner, authors, actors), by agent id;
     /// an id without one is shown as it is.

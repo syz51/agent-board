@@ -76,6 +76,7 @@ Every error is `[ApiError]` `{code, message, next}` with these statuses:
 | 404 | `not_found` |
 | 409 | `version_conflict`, `claim_refused` |
 | 500 | `internal` |
+| 503 | `internal` (with `Retry-After`, when the server's bounded write queue is full or a queued write times out waiting for the writer) |
 
 `next` tells an agent what to do, for example `"claim refused: t3:c2d0 owns factory-12
 (seen 2m ago); pick another task from ready"`. For text over a limit the message is
@@ -683,9 +684,12 @@ approval for another board is not one. An agent that has no such approval asks (
   as parent, by id number, and `child_tasks` the same tasks in the same order as
   `{id, title, status, ready, owner, owner_stale}`, so a parent's view needs no request
   per child.
-  `child_tasks` is absent when there are none, and from servers that predate it. `history`
+  `child_tasks` is absent when there are none, and from servers that predate it. `asks`
+  lists the `[Ask]` items attached to the task (open, answered and withdrawn), oldest
+  first, so `task_show` displays ask questions and user answers; it is absent when there
+  are none, and from servers that predate it. `history`
   is the task's newest 200 events, oldest first; when it was cut, it does not start with the `task_created` event. `handles` maps
-  each registered agent the detail names (owner, creator, note and evidence authors,
+  each registered agent the detail names (owner, creator, note, evidence and ask authors,
   history actors, feedback resolver) to its short handle when that differs from its id;
   it is absent when none does, and `task_show` names agents by these handles.
 - `PATCH /v1/tasks/{id}` `[UpdateTask]` → `[Task]`. `not_before` absent leaves it as it
@@ -1213,8 +1217,13 @@ knows two things for it:
   ones when more than one is over its limit.
 - `GET /v1/asks/{id}` → `[Ask]` in any status (the web view's `/asks/<id>` link).
 - `POST /v1/asks/{id}/answer` `[AnswerAsk]` → `[Ask]`. User only; `answered_via` records
-  `cli`, `web` or `telegram`. The `ask_answered` event's payload names the ask (`id`) and
-  the asking `agent`, and the asker's next alerts include the answer.
+  `cli`, `web` or `telegram`. Answering an ask never changes the task's status (the answer
+  may tell the agent to drop or stop work). The `ask_answered` event's payload names the
+  ask (`id`) and the asking `agent`, and the asker's next snapshot alert carries a trimmed
+  JSON-quoted preview of the answer, points to `task_show <id>` (or `board asks --board
+  <board> --status answered` when the ask has no task), and when the task is still
+  `blocked`, names `task_update <id> status=doing` for its owner (`status=open` otherwise,
+  or while `not_before` is ahead).
   An ask that carries a `change` applies it when the answer is its first option (see
   "Approved board changes").
 - `POST /v1/asks/{id}/approved` `[ApprovedAskAnswer]` `{said, answer}` → `[Ask]`. Applies a
@@ -1464,10 +1473,14 @@ duplicate links is refused (400 `invalid`), since its last item would take no re
   (each left out when the reading lacks it), `read` (age), `stop_at`, and while over
   `over` with `window` (`5h` or `week`), `percent`, `resets` (when known) and `action`.
   The size caps never cut it.
-- `GET /v1/events?since=&board=&limit=` → `[EventsPage]`. With
-  `Accept: text/event-stream`, streams events as SSE (`id: <seq>`, `data: <Event JSON>`),
-  resuming from `Last-Event-ID`, else from `since`. Events older than 365 days are pruned
-  (the newest event always stays), so the events just after an old `since` may be gone.
+- `GET /v1/events?since=&board=&type=&limit=` → `[EventsPage]` (`{events: [Event],
+  next_since}`, where each `[Event]` has `{seq, at, actor, board, task, type, payload}`).
+  Optional `type` is a comma-separated list of `[EventType]` values (for example
+  `board_updated,task_done`; `unknown`, empty segments and unrecognized names are refused
+  with 400 `invalid`; blank is ignored). With `Accept: text/event-stream`, streams events as
+  SSE (`id: <seq>`, `data: <Event JSON>`), resuming from `Last-Event-ID`, else from `since`,
+  and honoring `board` and `type`. Events older than 365 days are pruned (the newest event
+  always stays), so the events just after an old `since` may be gone.
 
 ### Usage
 
@@ -1741,10 +1754,15 @@ Section 3.3).
        holds `repo:<repo>:deploy` and `deploy:<task>` without holding `repo:<repo>:merge` so
        pre-merge PRs keep merging during deploys; when deferred waiting on pending CI or PR
        checks, the deterministic runner parks the existing merge run in `waiting_external`
-       (recording `pr_head_sha`, `poll_count`, `first_deferred_at`, and `last_polled_at` in
-       `outcome`, resetting `poll_count` to `1` when `pr_head_sha` changes) and
+       (recording `pr_head_sha`, `poll_count`, `first_deferred_at`, `last_polled_at`, and
+       `branch_updated: true` while waiting on CI after `gh pr update-branch` in `outcome`,
+       resetting `poll_count` to `1` when `pr_head_sha` changes) and
        `POST /v1/dispatch/claim` re-claims that same run in place once backoff elapses so
-       pending CI does not insert repeated `runs` rows; suppressed for a standing pass that
+       pending CI does not insert repeated `runs` rows; while a pre-merge PR on a repo holds
+       a `branch_updated` `waiting_external` run (up to a 25-minute safety valve), sibling
+       pre-merge PRs on that same repo wait for it to merge or fail checks before updating
+       their branches, and the active head polls every `60s` while siblings wait behind it;
+       suppressed for a standing pass that
        already returned `outcome.status = "unclear"` until a newer `review: pass` note or
        newer move to `review`, and cooled down per task with exponential backoff `60s -> 180s ->
        300s` on consecutive generic `deferred`/`noop` polls, `300s` after `deferred` with
@@ -1816,7 +1834,18 @@ Section 3.3).
        `started_at IS NULL` or `ended_at - started_at <= 30s`, holding with `spawn_backoff` and
        recording hourly-deduplicated `scheduler_holds` rows without blocking alternate eligible
        devices; cleared early when the task/batch updates or another managed run succeeds on that
-       `(device, runner)` or `(subject, kind)`), and weighted `free_units` fit.
+       `(device, runner)` or `(subject, kind)`), weighted `free_units` fit, and cross-device
+       load spreading: once the requesting device already has at least one active managed run
+       (`leased | starting | running`), when a fitting candidate can also run on an online
+       (`heartbeat_at` within `device_stale_secs`), non-draining peer with sufficient effective
+       `free_units`, equal or fewer un-tolerated `PreferNoSchedule` taints, warm-repo parity,
+       no `spawn_backoff`, and either zero active managed runs or a strictly higher
+       free-capacity ratio (`free_units / capacity`), and the candidate does not explicitly set
+       `affinity.prefer_device` to the caller, the requesting device yields it with
+       `load_spread` (recording one Trail Rule `scheduler_holds` row per yield episode and
+       refreshing the caller's stored `free_units` when already heartbeating) for up to a
+       75-second anti-stranding grace window before taking it anyway so sleeping or
+       locally-holding peers never strand work.
     4. **Strict Economic Score & Backfill**: scores candidates in strict non-overlapping bands:
        `kind`, then `expedited` above normal `effective_priority` (`expedited P1..P3 > P1 > P2 > P3`), then explicit Frontier `rank` (`1..K`)
        strictly above unranked deterministic WSJF (`impact / size_weight`, `report_count`, blocker
@@ -2033,13 +2062,15 @@ Generic, config-driven telemetry and scheduled-job endpoints shared by `board re
 - On the server host, `board admin device <name> [--user] --db <file>` creates a device
   without HTTP (the first user token comes from here), `board admin telegram-pair
   [--replace] --db <file>` prints a one-time Telegram pairing code (see `DEPLOY.md`),
-  `board admin backup --db <file> --out <new file>` writes a consistent copy, and
+  `board admin backup --db <file> --out <new file> [--lock-timeout <duration>]` writes a
+  consistent copy (serializing concurrent backups via `<file>.backup.lock`, waiting 300s by
+  default), and
   `board admin replay-schedule --db <file> [--policy <toml|json>] [--days N] [--since T]
   [--json]` opens `<file>` strictly read-only and deterministically replays historical
   tasks/runs under both the active baseline policy and an optional candidate policy,
   printing a comparative table (or `[ReplayComparison]` JSON) of `tasks_scheduled`,
-  `p50_wait_secs`, `p90_wait_secs`, `fair_share_gini`, `conflict_blocks`, `backfill_count`,
-  and `locality_hits`. Over HTTP with a `--user` token, `board admin device-update <name>`
+  `p50_wait_secs`, `p90_wait_secs`, `fair_share_gini`, `device_utilization_gini`,
+  `device_runs`, `conflict_blocks`, `backfill_count`, and `locality_hits`. Over HTTP with a `--user` token, `board admin device-update <name>`
   calls `PATCH /v1/admin/devices/{name}`, and `board devices` lists `GET /v1/devices`.
 
 ### CLI output for scripts
@@ -2086,6 +2117,12 @@ review, may rely on these shapes, which follow `/v1`'s compatibility rules:
   percentiles are `null` when nothing was measured. Without `--json` it prints a summary,
   says when the history starts more than an hour into the period asked, and adds one line
   per board.
+- `board log [--board <slug>] [--since <seq>] [--type <type>...] [--limit N] --json` →
+  `[EventsPage]` (`{events: [{seq, at, actor, board, task, type, payload}], next_since}`)
+  from `GET /v1/events`. `--type` is repeatable and comma-delimited, accepts any
+  `[EventType]` value (listed in `board log --help`), sends `type=<t1>,<t2>` to the server,
+  and also filters the returned page client-side so older servers that predate `type` still
+  return only matching events.
 - `board errors [--since T] [--code C] [--route R] [--grep TEXT] [--limit N] --json` →
   `[ErrorLog]` from `GET /v1/errors`. `--since` takes an RFC 3339 time, a date
   (`YYYY-MM-DD`, midnight UTC) or a duration back from now (`30m`, `12h`, `14d`); `--grep`
@@ -2242,5 +2279,8 @@ no nonce.
 | Device heartbeat age before `GET /v1/devices` marks it `stale` (`device_stale_secs`) | 90 seconds |
 | Batch-coalescing debounce window for `triage` and `verdict` (`judge_batch_debounce_secs`) | 90 seconds (`0` disables) |
 | Minimum batch size bypassing triage/verdict debounce (`judge_batch_min_size`) | 3 items (clamped to `>= 1`) |
+| SQLite page cache size (`sqlite_writer_cache_kib`, `sqlite_reader_cache_kib`) | 32,768 KiB (32 MiB) on the writer, 8,192 KiB (8 MiB) per read connection |
+| Bounded async write queue (`max_write_waiters`, `write_queue_timeout_secs`) | 64 queued waiters behind the active writer (`0` allows 0 queued), 15 seconds max wait (`0` disables timeout); excess or timed-out writes fail fast with HTTP 503 and `Retry-After` |
+| Initial delay before the first sweeper tick after startup (`sweeper_initial_delay_secs`) | 15 seconds (`0` runs immediately) |
 
 All defaults are server settings, tuned through the feedback loop (`DESIGN.md`).

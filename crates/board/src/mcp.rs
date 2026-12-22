@@ -197,7 +197,7 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "task_list",
         description: ToolDescription::Static(
-            "List tasks by priority: defaults to this repo's open work. Filter by board, status, owner, ready, mine, parent, live, icebox or q (text search).",
+            "List tasks by priority; defaults to this repo's open work.",
         ),
         params: || {
             vec![
@@ -258,7 +258,7 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "task_show",
         description: ToolDescription::Static(
-            "Show task(s): acceptance, findings, decisions, notes, evidence, links. Takes id, ids alone, or both.",
+            "Show task(s): acceptance, findings, decisions, notes, evidence, asks, links. Takes id, ids alone, or both.",
         ),
         params: || {
             vec![

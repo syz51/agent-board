@@ -158,6 +158,7 @@ fn stub_mutating_routes(stub: &Stub, agent_id: &str) {
             blocks: vec![],
             children: vec![],
             child_tasks: vec![],
+            asks: vec![],
             history: vec![],
             handles: Default::default(),
         },

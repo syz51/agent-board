@@ -10,12 +10,13 @@ use board_proto::{
     ApprovedAskAnswer, ApprovedBoardChange, ApprovedProposalAccept, ApprovedTaskTake,
     ApprovedUsageReserve, AskKind, Board, BoardChange, BoardKind, BoardSlug, BoardStatus,
     CancelRunRequest, CreateAsk, CreateBoard, CreateFeedback, CreateLeases, CreateTask,
-    DeviceEntry, DeviceName, DoneTask, ErrorCode, EvidenceKind, Lease, NewEvidence, NoteKind,
-    Priority, PutHandoff, QuotaBucketRef, RUN_CANCEL_REASON_CHARS_MAX, RUN_STEER_MESSAGE_CHARS_MAX,
-    RegisterAgent, ReplayComparison, ResolveFeedback, RunEventKind, RunEventRecord, RunFilter,
-    RunId, RunState, Runtime, SchedulerStats, SnapshotFormat, SnapshotKind, SteerRunRequest,
-    TASKS_LIMIT_DEFAULT, TASKS_LIMIT_MAX, Task, TaskDetail, TaskId, TaskOrigin, TaskSize,
-    TaskStatus, Timestamp, UpdateBoard, UpdateTask, UsageReserve, check_usage_bucket_key,
+    DeviceEntry, DeviceName, DoneTask, ErrorCode, EventType, EvidenceKind, Lease, NewEvidence,
+    NoteKind, Priority, PutHandoff, QuotaBucketRef, RUN_CANCEL_REASON_CHARS_MAX,
+    RUN_STEER_MESSAGE_CHARS_MAX, RegisterAgent, ReplayComparison, ResolveFeedback, RunEventKind,
+    RunEventRecord, RunFilter, RunId, RunState, Runtime, SchedulerStats, SnapshotFormat,
+    SnapshotKind, SteerRunRequest, TASKS_LIMIT_DEFAULT, TASKS_LIMIT_MAX, Task, TaskDetail, TaskId,
+    TaskOrigin, TaskSize, TaskStatus, Timestamp, UpdateBoard, UpdateTask, UsageReserve,
+    check_usage_bucket_key,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -465,6 +466,97 @@ pub const STATUS_AGENTS: usize = 20;
 /// the newest.
 pub const ASKS_LIMIT_DEFAULT: usize = 50;
 
+/// A board's active dispatcher warning shown by `board status` (either persisted by `board watch`
+/// alongside its Trail Rule record, or detected live from this device's `config.toml`).
+struct StatusDispatcherWarning {
+    at: Option<Timestamp>,
+    device: DeviceName,
+    kind: String,
+    message: String,
+    trail_file: Option<String>,
+}
+
+impl StatusDispatcherWarning {
+    fn format_line(&self, board_prefix: Option<&BoardSlug>) -> String {
+        let mut line = match board_prefix {
+            Some(slug) => format!("dispatcher warning ({slug}): {}", self.message),
+            None => format!("dispatcher warning: {}", self.message),
+        };
+        let mut meta = Vec::new();
+        if let Some(at) = self.at {
+            meta.push(format!("since {}", at.to_rfc3339()));
+        }
+        if let Some(trail) = &self.trail_file {
+            meta.push(format!("trail: {trail}"));
+        }
+        if !meta.is_empty() {
+            line.push_str(&format!(" ({})", meta.join(", ")));
+        }
+        line
+    }
+
+    fn to_json(&self) -> Value {
+        let mut obj = json!({
+            "device": self.device,
+            "kind": self.kind,
+            "message": self.message,
+        });
+        if let Some(at) = self.at {
+            obj["at"] = json!(at);
+        }
+        if let Some(trail) = &self.trail_file {
+            obj["trail_file"] = json!(trail);
+        }
+        obj
+    }
+}
+
+fn status_dispatcher_warning(
+    ctx: &Ctx,
+    board: &Board,
+    warnings: &crate::state::DispatcherWarnings,
+) -> Option<StatusDispatcherWarning> {
+    if let Some(w) = warnings.boards.get(&board.slug) {
+        if w.kind == "missing_project" {
+            if board.status != BoardStatus::Active {
+                return None;
+            }
+            if w.trail_file.as_deref() != Some("state/daemon-drops.jsonl")
+                && crate::daemon::board_missing_project(&ctx.config, &ctx.home, board).is_none()
+            {
+                return None;
+            }
+            if w.trail_file.as_deref() == Some("state/daemon-drops.jsonl")
+                && crate::daemon::missing_project_warning(&ctx.config, &ctx.home, board).is_none()
+                && !w.message.contains("(board ")
+            {
+                return None;
+            }
+        }
+        return Some(StatusDispatcherWarning {
+            at: Some(w.at),
+            device: w.device.clone(),
+            kind: w.kind.clone(),
+            message: w.message.clone(),
+            trail_file: w.trail_file.clone(),
+        });
+    }
+    if board.status == BoardStatus::Active
+        && board.autopilot
+        && (board.home_devices.is_empty() || board.home_devices.contains(&ctx.device))
+        && let Some(message) = crate::daemon::board_missing_project(&ctx.config, &ctx.home, board)
+    {
+        return Some(StatusDispatcherWarning {
+            at: None,
+            device: ctx.device.clone(),
+            kind: "missing_project".to_owned(),
+            message,
+            trail_file: None,
+        });
+    }
+    None
+}
+
 /// Without `detailed`, leaves out the ended agents past [`STATUS_AGENTS`] agents, the ones
 /// seen longest ago, and says how many: a board keeps every agent of the last 7 days, most
 /// of them ended child threads. An agent that is not ended may own work, so it always shows.
@@ -484,6 +576,7 @@ pub async fn status(ctx: &Ctx, board: Option<BoardSlug>, detailed: bool) -> Resu
         Some(b) => Some(b),
         None => ctx.resolve_board(None).await.ok(),
     };
+    let warnings = crate::state::load_dispatcher_warnings(&ctx.home);
     let json = match board {
         Some(slug) => {
             let b = ctx.client.board(&slug).await?;
@@ -520,12 +613,27 @@ pub async fn status(ctx: &Ctx, board: Option<BoardSlug>, detailed: bool) -> Resu
                 ));
                 json["agents_left_out"] = json!(more);
             }
+            if let Some(warning) = status_dispatcher_warning(ctx, &b, &warnings) {
+                lines.push(warning.format_line(None));
+                json["dispatcher_warning"] = warning.to_json();
+            }
             json
         }
         None => {
             let boards = ctx.client.boards().await?;
             lines.push(render::board_list(&boards));
-            json!({"boards": boards})
+            let mut json = json!({"boards": boards});
+            let mut active_warnings = serde_json::Map::new();
+            for b in &boards {
+                if let Some(warning) = status_dispatcher_warning(ctx, b, &warnings) {
+                    lines.push(warning.format_line(Some(&b.slug)));
+                    active_warnings.insert(b.slug.to_string(), warning.to_json());
+                }
+            }
+            if !active_warnings.is_empty() {
+                json["dispatcher_warnings"] = Value::Object(active_warnings);
+            }
+            json
         }
     };
     Ok(Output {
@@ -2142,6 +2250,13 @@ pub async fn board_update(ctx: &Ctx, slug: &BoardSlug, body: UpdateBoard) -> Res
             render::enum_str(&board.status)
         ));
     }
+    if body.autopilot == Some(true)
+        && board.autopilot
+        && let Some(warning) =
+            crate::daemon::missing_project_warning(&ctx.config, &ctx.home, &board)
+    {
+        text.push_str(&format!("\nwarning: {warning}"));
+    }
     Ok(Output::new(text, &board))
 }
 
@@ -2375,9 +2490,18 @@ pub async fn log(
     ctx: &Ctx,
     since: Option<i64>,
     board: Option<&BoardSlug>,
+    types: &[EventType],
     limit: Option<u32>,
 ) -> Result<Output> {
-    let page = ctx.client.events(since, board, limit).await?;
+    let mut page = ctx
+        .client
+        .events_filtered(since, board, types, limit)
+        .await?;
+    // Older servers ignore the `type` query parameter; filter client-side as well so
+    // `board log --type` always returns only the requested event types.
+    if !types.is_empty() {
+        page.events.retain(|e| types.contains(&e.event_type));
+    }
     Ok(Output::new(render::event_list(&page.events), &page))
 }
 

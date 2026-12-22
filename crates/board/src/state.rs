@@ -1,9 +1,10 @@
 //! Small JSON files in `$BOARD_HOME/state` and `$BOARD_HOME/cache`.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use board_proto::{AgentId, Overlap, Runtime, Snapshot, Timestamp};
+use board_proto::{AgentId, BoardSlug, DeviceName, Overlap, Runtime, Snapshot, Timestamp};
 use chrono::TimeDelta;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -846,6 +847,38 @@ pub fn load_named_keeping_unreadable<T: DeserializeOwned + Default>(home: &Home,
             T::default()
         }
     }
+}
+
+/// Name of the active per-board dispatcher warnings file (`$BOARD_HOME/state/dispatcher-warnings.json`).
+pub const DISPATCHER_WARNINGS_STATE: &str = "dispatcher-warnings";
+
+/// An active dispatcher warning held for a board on this device, persisted by `board watch`
+/// alongside its append-only Trail Rule record and cleared once the condition resolves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatcherWarning {
+    pub at: Timestamp,
+    pub device: DeviceName,
+    pub kind: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trail_file: Option<String>,
+}
+
+/// Active per-board dispatcher warnings on this device, keyed by board slug.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatcherWarnings {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub boards: BTreeMap<BoardSlug, DispatcherWarning>,
+}
+
+/// Loads the active per-board dispatcher warnings for this device (`$BOARD_HOME/state/dispatcher-warnings.json`).
+pub fn load_dispatcher_warnings(home: &Home) -> DispatcherWarnings {
+    load_named(home, DISPATCHER_WARNINGS_STATE)
+}
+
+/// Saves the active per-board dispatcher warnings atomically (`$BOARD_HOME/state/dispatcher-warnings.json`).
+pub fn save_dispatcher_warnings(home: &Home, warnings: &DispatcherWarnings) -> Result<()> {
+    save_named(home, DISPATCHER_WARNINGS_STATE, warnings)
 }
 
 pub fn save_named<T: Serialize>(home: &Home, name: &str, value: &T) -> Result<()> {
