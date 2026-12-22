@@ -24,13 +24,15 @@
 # Hosts come from a config file outside the repository (docs/DEPLOY.md, "Upgrade"):
 #   server <ssh-target> [clone=/opt/agent-board] [db=/var/lib/agent-board/board.db] [port=7377] [identity=FILE]
 #   device local [watch=no]
-#   device <ssh-target> [identity=FILE] [watch=no] [install=cargo|image] [bin=/usr/local/bin/board]
+#   device <ssh-target> [identity=FILE] [watch=no] [install=cargo|image] [bin=/usr/local/bin/board] [pull=auto|yes|no]
 # watch=no marks a device that runs no `board watch` service: it gets board, but no restart.
-# install=image copies /usr/local/bin/board from the server's image instead of running cargo install.
+# install=image installs /usr/local/bin/board from the server's agent-board:local image (locally on the
+# server host, via verified-digest docker pull on remote Docker-enabled linux/amd64 hosts when pull!=no
+# and --build is not set, or via gzip-compressed SSH transfer from the server) instead of cargo install.
 set -euo pipefail
 
 usage() {
-    sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//' >&2
+    sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//' >&2
     exit 2
 }
 
@@ -157,6 +159,7 @@ device_ids=()
 device_watch=()
 device_install=()
 device_bin=()
+device_pull=()
 n=0
 while read -r role target opts || [ -n "${role:-}" ]; do
     n=$((n + 1))
@@ -167,6 +170,7 @@ while read -r role target opts || [ -n "${role:-}" ]; do
     watch=yes
     install_mode=cargo
     bin_path=""
+    pull_mode=""
     for opt in ${opts:-}; do
         key=${opt%%=*}
         value=${opt#*=}
@@ -197,6 +201,10 @@ while read -r role target opts || [ -n "${role:-}" ]; do
             [[ $value =~ $path_re ]] || die "$config line $n: bin must be an absolute path"
             bin_path=$value
             ;;
+        device:pull)
+            [[ $value =~ ^(auto|yes|no)$ ]] || die "$config line $n: pull must be auto, yes, or no"
+            pull_mode=$value
+            ;;
         *) die "$config line $n: unknown option '$key' for $role" ;;
         esac
     done
@@ -210,14 +218,17 @@ while read -r role target opts || [ -n "${role:-}" ]; do
     device)
         if [ "$install_mode" = image ]; then
             : "${bin_path:=/usr/local/bin/board}"
-        elif [ -n "$bin_path" ]; then
-            die "$config line $n: bin= is only valid with install=image"
+            : "${pull_mode:=auto}"
+        else
+            [ -z "$bin_path" ] || die "$config line $n: bin= is only valid with install=image"
+            [ -z "$pull_mode" ] || die "$config line $n: pull= is only valid with install=image"
         fi
         devices+=("$target")
         device_ids+=("$identity")
         device_watch+=("$watch")
         device_install+=("$install_mode")
         device_bin+=("$bin_path")
+        device_pull+=("$pull_mode")
         ;;
     *) die "$config line $n: '$role' is not 'server' or 'device'" ;;
     esac
@@ -247,22 +258,42 @@ run_on() {
     printf '%s\n' "$remote" | ssh "${opts[@]}" -- "$host" sh -s -- "$@"
 }
 
-# upload_to HOST IDENTITY SRC DEST: copies a local file onto HOST at DEST.
+# upload_to HOST IDENTITY SRC DEST COMPRESSED: copies a local file onto HOST at DEST.
+# When COMPRESSED=1, SRC is gzip-compressed and decompressed on HOST (falling back to
+# local decompression + ssh -C if HOST lacks gzip).
 # DEST must already be validated against $path_re (no spaces or shell metacharacters).
 upload_to() {
-    local host=$1 identity=$2 src=$3 dest=$4
+    local host=$1 identity=$2 src=$3 dest=$4 compressed=${5:-0}
     [[ $dest =~ $path_re ]] || die "internal error: invalid remote staging path '$dest'"
     if [ "$host" = local ]; then
-        cp "$src" "$dest"
+        if [ "$compressed" = 1 ]; then
+            gzip -dc "$src" >"$dest"
+        else
+            cp "$src" "$dest"
+        fi
         return
     fi
-    local opts=(-C -o BatchMode=yes -o StrictHostKeyChecking=yes -o ForwardAgent=no
+    local base_opts=(-o BatchMode=yes -o StrictHostKeyChecking=yes -o ForwardAgent=no
         -o ForwardX11=no -o ClearAllForwardings=yes -o ConnectTimeout=15
         -o ServerAliveInterval=30 -o ServerAliveCountMax=10)
     if [ -n "$identity" ]; then
-        opts+=(-i "$identity" -o IdentitiesOnly=yes)
+        base_opts+=(-i "$identity" -o IdentitiesOnly=yes)
     fi
-    ssh "${opts[@]}" -- "$host" "cat > '$dest'" <"$src"
+    if [ "$compressed" = 1 ]; then
+        local rc=0
+        # shellcheck disable=SC2029
+        ssh "${base_opts[@]}" -- "$host" "command -v gzip >/dev/null 2>&1 || exit 75; gzip -dc > '$dest'" <"$src" || rc=$?
+        if [ $rc = 0 ]; then
+            return 0
+        elif [ $rc != 75 ]; then
+            return $rc
+        fi
+        # shellcheck disable=SC2029
+        gzip -dc "$src" | ssh -C "${base_opts[@]}" -- "$host" "cat > '$dest'"
+        return
+    fi
+    # shellcheck disable=SC2029
+    ssh -C "${base_opts[@]}" -- "$host" "cat > '$dest'" <"$src"
 }
 
 # older_than OLD: true when $sha is strictly older than OLD (an ancestor of it).
@@ -488,12 +519,38 @@ if [ $yes = 0 ]; then
     exit 0
 fi
 
-# Only a server upgrade needs the image, so a rerun that finishes the devices needs no gh.
+need_pull_required=0
+need_pull_auto=0
+i=0
+while [ $i -lt ${#devices[@]} ]; do
+    if [ "${device_install[$i]}" = image ] &&
+        [ "${devices[$i]}" != "$server" ] &&
+        [ "${device_prev[$i]}" != skipped ] &&
+        [ "${device_prev[$i]}" != "$sha" ]; then
+        case "${device_pull[$i]}" in
+        yes) need_pull_required=1 ;;
+        auto) need_pull_auto=1 ;;
+        esac
+    fi
+    i=$((i + 1))
+done
+
+# Verify image provenance when upgrading the server, or when a remote install=image
+# device can pull directly by digest (unless --build is set).
 image_ref=build
-if [ $server_skip = 0 ] && [ $build = 0 ]; then
-    digest=$(verify_image) || exit 1
-    image_ref="$image@sha256:$digest"
-    echo "image: provenance verified for $image_ref"
+if [ $build = 0 ]; then
+    if [ $server_skip = 0 ] || [ $need_pull_required = 1 ]; then
+        digest=$(verify_image) || exit 1
+        image_ref="$image@sha256:$digest"
+        echo "image: provenance verified for $image_ref"
+    elif [ $need_pull_auto = 1 ]; then
+        if digest=$(verify_image 2>/dev/null); then
+            image_ref="$image@sha256:$digest"
+            echo "image: provenance verified for $image_ref"
+        else
+            echo "upgrade: gh provenance verification unavailable; remote install=image hosts will transfer from $server" >&2
+        fi
+    fi
 fi
 
 # The revision to roll back to: the server's before this run, or, when an earlier run
@@ -517,25 +574,27 @@ if [ $server_skip = 0 ]; then
         die "the server upgrade stopped (see above); no device was changed. $rollback_hint"
 fi
 
-need_image_bin=0
-i=0
-while [ $i -lt ${#devices[@]} ]; do
-    if [ "${device_install[$i]}" = image ] &&
-        [ "${device_prev[$i]}" != skipped ] &&
-        [ "${device_prev[$i]}" != "$sha" ]; then
-        need_image_bin=1
-        break
-    fi
-    i=$((i + 1))
-done
-if [ $need_image_bin = 1 ]; then
+bin_compressed=0
+ensure_server_bin() {
+    [ -z "$bin_tmp" ] || return 0
     bin_tmp=$(mktemp)
     echo "server $server: extracting board binary from agent-board:local"
+    if command -v gzip >/dev/null 2>&1; then
+        local rc=0
+        run_on "$server" "$server_id" server-extract-bin-gz >"$bin_tmp" || rc=$?
+        if [ $rc = 0 ] && [ -s "$bin_tmp" ]; then
+            bin_compressed=1
+            return 0
+        elif [ $rc != 75 ]; then
+            die "could not extract /usr/local/bin/board from $server (see above); the server runs $short. Fix it and run again. $rollback_hint"
+        fi
+    fi
     run_on "$server" "$server_id" server-extract-bin >"$bin_tmp" ||
         die "could not extract /usr/local/bin/board from $server (see above); the server runs $short. Fix it and run again. $rollback_hint"
     [ -s "$bin_tmp" ] ||
         die "extracted /usr/local/bin/board from $server is empty; the server runs $short. $rollback_hint"
-fi
+    bin_compressed=0
+}
 
 device_now=()
 i=0
@@ -571,12 +630,35 @@ while [ $i -lt ${#devices[@]} ]; do
             i=$((i + 1))
             continue
         fi
+        if [ "$host" = "$server" ]; then
+            echo "device $host: installing locally from server image (${device_bin[$i]})"
+            now=$(run_on "$host" "${device_ids[$i]}" device-install-local-image "${device_bin[$i]}" "$short" "$effective_watch") ||
+                die "$host stopped (see above); the server and the devices before it run $short. Fix it and run the same command again: finished hosts are skipped. $rollback_hint"
+            device_now+=("$now")
+            i=$((i + 1))
+            continue
+        fi
+        if [ "${device_pull[$i]}" != no ] && [ "$image_ref" != build ]; then
+            echo "device $host: installing from verified image (${device_bin[$i]})"
+            rc=0
+            now=$(run_on "$host" "${device_ids[$i]}" device-install-pull-image "$image_ref" "${device_bin[$i]}" "$short" "$effective_watch") || rc=$?
+            if [ $rc = 0 ]; then
+                device_now+=("$now")
+                i=$((i + 1))
+                continue
+            elif [ $rc = 75 ] && [ "${device_pull[$i]}" = auto ]; then
+                echo "device $host: direct image pull unavailable; falling back to compressed transfer from $server"
+            else
+                die "$host stopped (see above); the server and the devices before it run $short. Fix it and run the same command again: finished hosts are skipped. $rollback_hint"
+            fi
+        fi
+        ensure_server_bin
         echo "device $host: installing from server image (${device_bin[$i]})"
         remote_tmp=$(run_on "$host" "${device_ids[$i]}" device-mktemp) ||
             die "$host stopped (see above); the server and the devices before it run $short. Fix it and run the same command again: finished hosts are skipped. $rollback_hint"
         [[ $remote_tmp =~ $path_re ]] ||
             die "$host returned invalid staging path '$remote_tmp'; nothing was replaced on $host. $rollback_hint"
-        if ! upload_to "$host" "${device_ids[$i]}" "$bin_tmp" "$remote_tmp"; then
+        if ! upload_to "$host" "${device_ids[$i]}" "$bin_tmp" "$remote_tmp" "$bin_compressed"; then
             run_on "$host" "${device_ids[$i]}" device-rm-tmp "$remote_tmp" >/dev/null 2>&1 || true
             die "copying board binary to $host stopped (see above); the server and the devices before it run $short. Fix it and run the same command again: finished hosts are skipped. $rollback_hint"
         fi
