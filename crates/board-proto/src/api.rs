@@ -640,7 +640,23 @@ fn default_priority() -> Priority {
     Priority::P2
 }
 
-/// `POST /v1/tasks/{id}/claim`, `/release` and `/take` (take a stale-owner task).
+/// `POST /v1/tasks/{id}/claim`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClaimTask {
+    pub agent: AgentId,
+    /// Accept a pending proposal and claim it in one transaction (non-proposers only).
+    /// Requires `verdict`: writes a `verdict: accept` decision note holding that text, sets
+    /// `auto = true`, and claims the task atomically. Records one accept, so proposals
+    /// requiring two judges must not use it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub accept: bool,
+    /// Required when `accept` is true: the verdict reasoning written to the `decision` note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<String>,
+}
+
+/// `POST /v1/tasks/{id}/release`, `/take` (take a stale-owner task), and
+/// `POST /v1/asks/{id}/withdraw`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TaskAction {
     pub agent: AgentId,
@@ -3213,5 +3229,40 @@ mod tests {
             "extra": true,
         }));
         assert!(unknown.is_err());
+    }
+
+    #[test]
+    fn claim_task_accept_and_verdict_are_optional_on_the_wire() {
+        let minimal: ClaimTask =
+            serde_json::from_value(serde_json::json!({ "agent": "t3:1111" })).unwrap();
+        assert_eq!(
+            minimal,
+            ClaimTask {
+                agent: "t3:1111".parse().unwrap(),
+                accept: false,
+                verdict: None,
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(&minimal).unwrap(),
+            serde_json::json!({ "agent": "t3:1111" })
+        );
+
+        let full = ClaimTask {
+            agent: "t3:2222".parse().unwrap(),
+            accept: true,
+            verdict: Some("confirmed live bug, size S".to_owned()),
+        };
+        let encoded = serde_json::to_value(&full).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "agent": "t3:2222",
+                "accept": true,
+                "verdict": "confirmed live bug, size S",
+            })
+        );
+        let decoded: ClaimTask = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, full);
     }
 }
