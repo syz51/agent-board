@@ -828,7 +828,17 @@ coordinator lease, and its holder the board's coordinator.
 
 Threads start in the board's project: the device's `[projects]` folder for the task's
 repo; a board none of whose repos is mapped there, such as a feedback board with no repo,
-uses the folder `[board_projects]` names for its slug. Optional `[project_base_branches]`
+uses the folder `[board_projects]` names for its slug. When `board board update <slug>
+--autopilot true` turns autopilot on, it checks this device's `config.toml` for each of
+the board's repositories (and `[board_projects]`) and prints the missing-project warning
+naming the missing repository and `config.toml` path when absent or gone on disk. When
+the dispatcher (`board watch`, in either legacy board-lease or pull-dispatch mode) holds
+dispatch for a board because this device lacks its local project folder, it writes a Trail
+Rule hold once per spell (`$BOARD_HOME/state/device-holds.jsonl` with `kind:
+"missing_project"`, or `$BOARD_HOME/state/daemon-drops.jsonl` when cancelling a pull-claimed
+run) and keeps the active warning in `$BOARD_HOME/state/dispatcher-warnings.json` until the
+folder resolves; `board status --board <slug>` (and `board status`) surfaces that warning
+and clears it as soon as the path is present. Optional `[project_base_branches]`
 overrides the base branch per normalized repo key (or board slug as fallback) for fork
 repositories whose `origin/HEAD` mirrors an upstream branch. Each reconcile first re-reads
 `config.toml` when its text changed: new `[projects]`, `[board_projects]`,
@@ -1307,10 +1317,12 @@ the work.
     acceptance check that can pass only after the merge (such as deploying or installing
     the fix) is listed as one `after merge: <check>` line per left check at the end of the
     pass note. It never emits `after merge:` for work already delegated to a blocked child
-    task (which would deadlock parent and child), for routine automatic `dotfiles` /
-    `config-sync` pulls (handled by scheduled sync without an LLM after-merge run), or for
-    disruptive actions requiring quitting/restarting T3 Code while unrelated threads are
-    active. If the PR is still a
+    task (which would deadlock parent and child), for routine `agent-board` fleet deploys
+    (batched explicitly via `deploy/upgrade.sh --yes --ci main` so PR tasks close `done` on
+    merge unless a task explicitly asks for a live post-deploy check), for routine automatic
+    `dotfiles` / `config-sync` pulls (handled by scheduled sync without an LLM after-merge
+    run), or for disruptive actions requiring quitting/restarting T3 Code while unrelated
+    threads are active. If the PR is still a
     draft, it marks it ready (`gh pr ready`) first. It
     turns on auto-merge where the base branch requires checks; elsewhere the merge is left
     to the dispatcher. It files the task's revisit when Revisits calls for one.
@@ -1320,13 +1332,13 @@ the work.
   - It gives no verdicts on the proposals filed under the task: their verdict judge
     does. It sets priority and blockers on the other tasks filed there.
 - **After-merge review and deterministic standard deploy** (runs after the merge, before `task_done`):
-  - **Standard mechanical `deploy/upgrade.sh --yes` checks**: when every `after merge:` line on
-    the standing `review: pass` note is strictly a standard `deploy/upgrade.sh --yes` deploy with
-    no custom or subjective verification attached, pull dispatch routes the post-merge step to
-    `DeterministicRunner` (`RunKind::Merge`, zero LLM tokens). It waits for `main` CI's `image`
-    check on the merge commit (deferring with server backoff while pending), runs
-    `deploy/upgrade.sh --yes --skip-unreachable --no-restart-local <sha>`, records a `review: pass`
-    decision note plus check evidence, and closes the task. When a non-server device in
+  - **Standard mechanical `deploy/upgrade.sh --yes` checks**: when a task explicitly
+    carries `after merge: deploy/upgrade.sh --yes` with no custom or subjective verification
+    attached, pull dispatch routes the post-merge step to `DeterministicRunner`
+    (`RunKind::Merge`, zero LLM tokens). It waits for a manual `workflow_dispatch` `main` CI
+    `image` check covering the merge commit (deferring with server backoff while pending),
+    runs `deploy/upgrade.sh --yes --skip-unreachable --no-restart-local --at-least <sha>`,
+    records a `review: pass` decision note plus check evidence, and closes the task. When a non-server device in
     `upgrade.conf` is unreachable over SSH (`exit 3`), the server and reachable devices are
     upgraded, `DeterministicRunner` writes a Trail Rule
     `note: deterministic after-merge deploy skipped unreachable device(s)` record naming the

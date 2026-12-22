@@ -683,7 +683,7 @@ async fn stats_scan_lease_events_once_for_every_board() {
 #[tokio::test]
 async fn goal_review_times_and_prune_run_events_use_targeted_indexes() {
     use crate::ops::dispatch::{
-        GOAL_REVIEW_EVENT_TIME_SQL, GOAL_REVIEW_NOTE_TIME_SQL, GOAL_REVIEW_RUN_TIMES_SQL,
+        GOAL_REVIEW_EVENT_TIME_SQL, GOAL_REVIEW_NOTE_TIME_SQL, LATEST_BOARD_GOAL_REVIEW_TIMES_SQL,
         TASK_HAS_GOAL_REVIEW_NOTE_SINCE_SQL,
     };
     use crate::ops::runs::PRUNE_RUN_EVENTS_SQL;
@@ -728,7 +728,7 @@ async fn goal_review_times_and_prune_run_events_use_targeted_indexes() {
         "expected covering partial index for task_has_goal_review_note_since:\n{p}"
     );
 
-    let p = plan(&t, GOAL_REVIEW_RUN_TIMES_SQL);
+    let p = plan(&t, LATEST_BOARD_GOAL_REVIEW_TIMES_SQL);
     assert!(
         p.contains("USING INDEX runs_board_kind_state_ended"),
         "expected composite index for goal runs:\n{p}"
@@ -765,4 +765,179 @@ async fn goal_review_times_and_prune_run_events_use_targeted_indexes() {
     assert_eq!(event_at, Some(now - 2000));
     assert_eq!(note_at, Some(now - 1500));
     assert!(has_note);
+}
+
+/// Migration 0045 indexes: `events_run_id` covers `resumed_after_terminal_run` without scanning
+/// `events`, and `runs_board_kind_state_ended` covers board-scoped run history queries in
+/// `ops/dispatch.rs` without scanning `runs`.
+#[tokio::test]
+async fn dispatch_and_terminal_run_queries_use_migration_0045_indexes() {
+    use crate::ops::dispatch::{
+        LATEST_BOARD_CURATE_TIMES_SQL, LATEST_BOARD_GOAL_REVIEW_TIMES_SQL,
+        LATEST_BOARD_SUCCEEDED_RUN_SQL,
+    };
+    use crate::ops::runs::TERMINAL_RUN_EVENT_SEQ_SQL;
+
+    let t = T::new();
+    big_board(&t, 100, 1_000).await;
+    let now = t.state.now().timestamp_millis();
+    t.exec(&format!(
+        "INSERT INTO events (at, board, actor, type, task, payload) \
+         VALUES ({now}, 'app', '{ME}', 'run_updated', 'app-1', \
+                 json_object('run_id', 'run-001', 'to', 'succeeded')); \
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200) \
+         INSERT INTO runs (id, board, kind, origin, device, runner, state, cost_units, \
+                           created_at, started_at, ended_at, updated_at) \
+         SELECT 'run-' || i, \
+                CASE i % 2 WHEN 0 THEN 'app' ELSE 'other' END, \
+                CASE i % 4 WHEN 0 THEN 'worker' WHEN 1 THEN 'goal' \
+                           WHEN 2 THEN 'curate' ELSE 'review' END, \
+                'managed', 'mac', 'acp', \
+                CASE i % 3 WHEN 0 THEN 'succeeded' WHEN 1 THEN 'failed' ELSE 'cancelled' END, \
+                1, {now} - i * 1000, {now} - i * 1000, {now} - i * 500, {now} - i * 500 \
+         FROM n;"
+    ));
+
+    let p = plan(&t, TERMINAL_RUN_EVENT_SEQ_SQL);
+    assert!(p.contains("USING INDEX events_run_id"), "{p}");
+    assert!(!p.contains("SCAN events"), "{p}");
+
+    for sql in [
+        LATEST_BOARD_CURATE_TIMES_SQL,
+        LATEST_BOARD_GOAL_REVIEW_TIMES_SQL,
+        LATEST_BOARD_SUCCEEDED_RUN_SQL,
+    ] {
+        let p = plan(&t, sql);
+        assert!(
+            p.contains("USING INDEX runs_board_kind_state_ended"),
+            "{sql}:\n{p}"
+        );
+        assert!(!p.contains("SCAN runs"), "{sql}:\n{p}");
+    }
+
+    let ordered = plan(
+        &t,
+        "SELECT id FROM runs \
+         WHERE board = ?1 AND kind = ?2 AND state = ?3 \
+         ORDER BY ended_at DESC LIMIT 1",
+    );
+    assert!(ordered.contains("runs_board_kind_state_ended"), "{ordered}");
+    assert!(!ordered.contains("SCAN runs"), "{ordered}");
+    assert!(!ordered.contains("TEMP B-TREE"), "{ordered}");
+}
+
+/// `standing_review_pass_for_task` reuses an already-loaded `Task` without issuing a redundant
+/// `get_task` query, while matching `standing_review_pass` exactly.
+#[tokio::test]
+async fn standing_review_pass_for_task_avoids_redundant_get_task() {
+    use crate::ops::runs::{standing_review_pass, standing_review_pass_for_task};
+    use crate::store::get_task;
+    use board_proto::TaskId;
+
+    let t = T::new();
+    t.board("app", &[REPO]).await;
+    let worker = "t3:worker";
+    let reviewer = "t3:reviewer";
+    t.register(worker, Some(REPO), Some("task/app-1")).await;
+    t.register(reviewer, Some(REPO), Some("main")).await;
+
+    let pass_task = t.task(worker, "app", "Task with standing pass").await;
+    assert_eq!(t.claim(worker, &pass_task).await.0, 200);
+    assert_eq!(
+        t.patch(worker, &pass_task, json!({ "status": "review" }))
+            .await
+            .0,
+        200
+    );
+    t.ok(
+        "POST",
+        "/v1/runs",
+        Some("dispatch:mac"),
+        Some(json!({
+            "task_id": pass_task,
+            "kind": "review",
+            "origin": "managed",
+            "device": "mac",
+            "runner": "acp",
+            "agent_id": reviewer,
+            "state": "running"
+        })),
+    )
+    .await;
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{pass_task}/notes"),
+        Some(reviewer),
+        Some(json!({ "agent": reviewer, "kind": "decision", "text": "review: pass" })),
+    )
+    .await;
+
+    let task_id: TaskId = pass_task.parse().unwrap();
+    let loaded = t
+        .state
+        .db()
+        .read(t.state.now(), t.state.settings(), |cx| {
+            get_task(cx, &task_id)
+        })
+        .unwrap();
+
+    t.state.db().record_statements();
+    let via_id = t
+        .state
+        .db()
+        .read(t.state.now(), t.state.settings(), |cx| {
+            standing_review_pass(cx, &task_id)
+        })
+        .unwrap();
+    let via_id_stmts = t.state.db().recorded_statements();
+
+    t.state.db().record_statements();
+    let via_task = t
+        .state
+        .db()
+        .read(t.state.now(), t.state.settings(), |cx| {
+            standing_review_pass_for_task(cx, &loaded)
+        })
+        .unwrap();
+    let via_task_stmts = t.state.db().recorded_statements();
+
+    assert!(via_id.is_some());
+    assert_eq!(via_task, via_id);
+    assert_eq!(
+        running(&via_id_stmts, "FROM tasks t WHERE t.id = :id"),
+        1,
+        "{via_id_stmts:#?}"
+    );
+    assert_eq!(
+        running(&via_task_stmts, "FROM tasks t WHERE t.id = :id"),
+        0,
+        "{via_task_stmts:#?}"
+    );
+    assert_eq!(
+        running(&via_task_stmts, "WITH RECURSIVE"),
+        0,
+        "{via_task_stmts:#?}"
+    );
+
+    // Calling `count_review_and_deploy_backlogs` in `ops/dispatch.rs` with already-loaded
+    // review tasks also issues zero `get_task` queries.
+    t.state.db().record_statements();
+    let (pre_merge, post_merge) = t
+        .state
+        .db()
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::count_review_and_deploy_backlogs(
+                cx,
+                std::slice::from_ref(&loaded),
+            )
+        })
+        .unwrap();
+    let backlog_stmts = t.state.db().recorded_statements();
+    assert_eq!(pre_merge.get(&loaded.board).copied().unwrap_or(0), 1);
+    assert_eq!(post_merge.get(&loaded.board).copied().unwrap_or(0), 0);
+    assert_eq!(
+        running(&backlog_stmts, "FROM tasks t WHERE t.id = :id"),
+        0,
+        "{backlog_stmts:#?}"
+    );
 }
