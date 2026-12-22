@@ -1453,17 +1453,20 @@ impl Client {
             .await
     }
 
-    /// `POST /v1/tasks/{id}/claim`, optionally accepting a pending proposal atomically.
+    /// `POST /v1/tasks/{id}/claim`, optionally accepting a pending proposal atomically or
+    /// passing a user-token-only `override_limit`.
     pub async fn claim_task(
         &self,
         id: &TaskId,
         accept: bool,
         verdict: Option<String>,
+        override_limit: bool,
     ) -> Result<Task> {
         let body = ClaimTask {
             agent: self.require_agent()?.clone(),
             accept,
             verdict,
+            override_limit,
         };
         self.with_body(Method::POST, &format!("/v1/tasks/{id}/claim"), &body)
             .await

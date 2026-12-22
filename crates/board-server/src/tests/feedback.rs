@@ -1487,6 +1487,7 @@ async fn api_errors_record_target_task_id_without_changing_signature_hash() {
 async fn refused_claims_are_counted_but_are_not_signals() {
     let t = setup().await;
     t.board("factory", &[]).await;
+    t.set_parallel_tasks("factory", 4).await;
     // The read and write transactions a request takes.
     let cost = |before: (usize, usize)| {
         let (reads, writes) = t.state.db().transactions();

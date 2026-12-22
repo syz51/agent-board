@@ -839,6 +839,10 @@ async fn handle(
         .flatten();
     if event == HookEvent::PreToolUse {
         if launch::is_launch(input) {
+            let reply = launch::check(&home, runtime, explicit_agent, input).await?;
+            if reply != Reply::Nothing {
+                return Ok(reply);
+            }
             if runtime == Runtime::Antigravity
                 && !hooks_disabled
                 && let Some(reason) =
@@ -846,7 +850,9 @@ async fn handle(
             {
                 return Ok(Reply::Deny(reason));
             }
-            return launch::check(&home, runtime, explicit_agent, input).await;
+            if !(runtime == Runtime::Antigravity && input["tool_name"] == "invoke_subagent") {
+                return Ok(Reply::Nothing);
+            }
         }
         if hooks_disabled {
             return Ok(Reply::Nothing);
@@ -2372,7 +2378,7 @@ fn paused_boards(snap: &Snapshot) -> Vec<board_proto::BoardSlug> {
 
 /// Path to T3 Code's `statev2.sqlite`: explicit `[schedules].t3_state_db`, else
 /// `$T3CODE_HOME/userdata/statev2.sqlite`, else `~/.t3/userdata/statev2.sqlite`.
-fn t3_state_db_path(config: &Config) -> Option<PathBuf> {
+pub(super) fn t3_state_db_path(config: &Config) -> Option<PathBuf> {
     if let Some(path) = config
         .schedules
         .as_ref()
@@ -2772,7 +2778,7 @@ async fn nested_session(
 
 /// The directory a hook's tool call runs in: the payload's non-empty `cwd`, else this
 /// process's working directory.
-fn input_cwd(input: &Value) -> PathBuf {
+pub(super) fn input_cwd(input: &Value) -> PathBuf {
     input["cwd"]
         .as_str()
         .map(str::trim)

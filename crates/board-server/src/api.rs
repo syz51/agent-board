@@ -1034,11 +1034,21 @@ async fn update_task(
     let actor_agent = caller.resolve_task_actor(req.agent.as_ref())?;
     let req = tasks::validate_update(req, state.settings())?;
     let by_user = caller.is_user();
-    Ok(Json(
+    let task_id = id.clone();
+    let actor_for_refusal = actor_agent.clone();
+    let result = state
+        .write(move |cx| tasks::update(cx, &task_id, actor_agent.as_ref(), req, by_user))
+        .await;
+    if let Err(error) = &result
+        && error.code() == Some(ErrorCode::ClaimRefused)
+        && let Some(agent) = actor_for_refusal
+    {
+        let cause = error.to_string();
         state
-            .write(move |cx| tasks::update(cx, &id, actor_agent.as_ref(), req, by_user))
-            .await?,
-    ))
+            .write(move |cx| tasks::record_refusal(cx, &id, &agent, &cause, "refused"))
+            .await?;
+    }
+    Ok(Json(result?))
 }
 
 async fn rank_tasks(
@@ -1069,14 +1079,27 @@ async fn claim_task(
     let (task, agent) = (id.clone(), req.agent.clone());
     let accept = req.accept;
     let verdict = req.verdict.clone();
+    let override_limit = req.override_limit;
+    let by_user = caller.is_user();
     let result = state
-        .write(move |cx| tasks::claim(cx, &task, &agent, accept, verdict.as_deref()))
+        .write(move |cx| {
+            tasks::claim(
+                cx,
+                &task,
+                &agent,
+                accept,
+                verdict.as_deref(),
+                override_limit,
+                by_user,
+            )
+        })
         .await;
     if let Err(error) = &result
         && error.code() == Some(ErrorCode::ClaimRefused)
     {
+        let cause = error.to_string();
         state
-            .write(move |cx| tasks::record_refusal(cx, &id, &req.agent))
+            .write(move |cx| tasks::record_refusal(cx, &id, &req.agent, &cause, "refused"))
             .await?;
     }
     Ok(Json(result?))
@@ -1106,11 +1129,20 @@ async fn take_task(
 ) -> Result<Json<Task>> {
     let id = parse_task_id(&id)?;
     caller.act_as(&req.agent)?;
-    Ok(Json(
+    let by_user = caller.is_user();
+    let (task_id, agent) = (id.clone(), req.agent.clone());
+    let result = state
+        .write(move |cx| tasks::take(cx, &task_id, &agent, by_user))
+        .await;
+    if let Err(error) = &result
+        && error.code() == Some(ErrorCode::ClaimRefused)
+    {
+        let cause = error.to_string();
         state
-            .write(move |cx| tasks::take(cx, &id, &req.agent))
-            .await?,
-    ))
+            .write(move |cx| tasks::record_refusal(cx, &id, &req.agent, &cause, "take_refused"))
+            .await?;
+    }
+    Ok(Json(result?))
 }
 
 /// `POST /v1/tasks/{id}/approved-take`: takes a task into `doing` for the calling agent

@@ -1138,6 +1138,7 @@ async fn a_coordinator_paused_until_further_notice_holds_back_its_tasks() {
     t.register(A, None, None).await;
     t.register(W, None, None).await;
     t.board("factory", &[]).await;
+    t.set_parallel_tasks("factory", 2).await;
     let coordinator = t.task(A, "factory", "Coordinate").await;
     assert!(t.claim(A, &coordinator).await.0.is_success());
     let worker = t.task(A, "factory", "Build it").await;

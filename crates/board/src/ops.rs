@@ -1084,6 +1084,31 @@ pub async fn task_add(ctx: &Ctx, new: NewTask) -> Result<Output> {
         );
         return Ok(Output::new(text, &task));
     }
+    if let Some(reason) = &task.claim_held {
+        let mut text = format!(
+            "added {} (stored as open; claim held: {reason}){duplicates}",
+            render::task_line(&task)
+        );
+        append_soft_aim_nudge(
+            &mut text,
+            &[
+                (
+                    "title",
+                    &task.title,
+                    TITLE_SOFT_NUDGE_CHARS,
+                    TITLE_AIM_CHARS,
+                ),
+                ("body", &task.body, BODY_SOFT_NUDGE_CHARS, BODY_AIM_CHARS),
+                (
+                    "acceptance",
+                    &task.acceptance,
+                    BODY_SOFT_NUDGE_CHARS,
+                    BODY_AIM_CHARS,
+                ),
+            ],
+        );
+        return Ok(Output::new(text, &task));
+    }
     // A server that predates `claim` ignores it and creates the task open: claim it now,
     // which another agent may win in between.
     let task = if task.status == TaskStatus::Open {
@@ -1229,14 +1254,19 @@ async fn board_of_repo(ctx: &Ctx, raw: &str) -> Result<BoardSlug> {
     }
 }
 
-/// Claim a task, optionally accepting a pending proposal atomically (`accept = true`).
+/// Claim a task, optionally accepting a pending proposal atomically (`accept = true`) or
+/// passing a user-token-only `override_limit`.
 pub async fn task_claim(
     ctx: &Ctx,
     id: &TaskId,
     accept: bool,
     verdict: Option<String>,
+    override_limit: bool,
 ) -> Result<Output> {
-    let task = ctx.client.claim_task(id, accept, verdict).await?;
+    let task = ctx
+        .client
+        .claim_task(id, accept, verdict, override_limit)
+        .await?;
     let verb = if accept {
         "accepted and claimed"
     } else {

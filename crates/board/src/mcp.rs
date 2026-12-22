@@ -1225,7 +1225,7 @@ impl BoardMcp {
                 if a.take {
                     ops::task_action(&ctx, &a.id, "take").await?
                 } else {
-                    ops::task_claim(&ctx, &a.id, a.accept, a.verdict).await?
+                    ops::task_claim(&ctx, &a.id, a.accept, a.verdict, false).await?
                 }
             }
             "task_update" => {

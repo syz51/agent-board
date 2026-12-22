@@ -305,6 +305,10 @@ pub enum Command {
         /// Verdict reasoning for --accept (stored as a `verdict: accept` decision note).
         #[arg(long, requires = "accept")]
         verdict: Option<String>,
+        /// User-token-only override: allow this one claim to pass over the board's
+        /// `parallel_tasks` / pace limit or paused state.
+        #[arg(long)]
+        override_limit: bool,
     },
     /// Release a task you own back to open. First add a note that says which steps are
     /// done, and file what is not in the task (follow-up tasks, proposals).
@@ -2154,7 +2158,8 @@ async fn dispatch(cli: Cli) -> Result<()> {
             id,
             accept,
             verdict,
-        } => ops::task_claim(&ctx()?, &id, accept, verdict).await?,
+            override_limit,
+        } => ops::task_claim(&ctx()?, &id, accept, verdict, override_limit).await?,
         Command::Release { id } => ops::task_action(&ctx()?, &id, "release").await?,
         Command::Take { id } => ops::task_action(&ctx()?, &id, "take").await?,
         Command::Update(a) => {
