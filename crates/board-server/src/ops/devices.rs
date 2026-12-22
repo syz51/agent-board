@@ -276,7 +276,7 @@ pub(crate) fn create(cx: &mut Ctx<'_>, name: &DeviceName, user: bool) -> Result<
          revoked_at = NULL, role = 'runner', os = NULL, arch = NULL, capacity_json = NULL, \
          free_units = NULL, capabilities_json = '[]', runners_json = '[]', repos_json = '[]', \
          taints_json = '[]', preference = 0, protocol_features_json = '[]', drain = 0, \
-         sleepable = 0, heartbeat_at = NULL",
+         sleepable = 0, heartbeat_at = NULL, free_units_updated_at = NULL",
         params![name.as_str(), hash_token(&token), user, cx.now_ms()],
     )?;
     Ok(DeviceToken {
@@ -314,6 +314,25 @@ pub(crate) fn list_entries(cx: &Ctx<'_>) -> Result<Vec<DeviceEntry>> {
         .collect::<rusqlite::Result<_>>()?)
 }
 
+/// Lists all non-revoked devices alongside each device's internal `free_units_updated_at`
+/// timestamp (used by pull-dispatch load spreading to avoid double-subtracting claims).
+pub(crate) fn list_entries_with_free_updated(
+    cx: &Ctx<'_>,
+) -> Result<Vec<(DeviceEntry, Option<i64>)>> {
+    let now_ms = cx.now_ms();
+    let stale_ms = cx.s.device_stale_ms();
+    Ok(cx
+        .db
+        .prepare_cached(&format!(
+            "SELECT {DEVICE_ENTRY_COLUMNS}, free_units_updated_at \
+             FROM devices WHERE revoked_at IS NULL ORDER BY name"
+        ))?
+        .query_map([], |r| {
+            Ok((device_entry_row(r, now_ms, stale_ms)?, r.get(15)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 /// Updates only live heartbeat fields for `name` (`PUT /v1/devices/{name}/heartbeat`).
 /// Never touches admin governance fields (`role`, `taints`, `preference`, `drain`).
 pub(crate) fn heartbeat(
@@ -331,7 +350,8 @@ pub(crate) fn heartbeat(
     let updated = cx.db.execute(
         "UPDATE devices SET os = ?2, arch = ?3, capacity_json = ?4, free_units = ?5, \
          capabilities_json = ?6, runners_json = ?7, repos_json = ?8, \
-         protocol_features_json = ?9, heartbeat_at = ?10 \
+         protocol_features_json = ?9, heartbeat_at = ?10, \
+         free_units_updated_at = CASE WHEN ?5 IS NULL THEN NULL ELSE ?10 END \
          WHERE name = ?1 AND revoked_at IS NULL",
         params![
             name.as_str(),
