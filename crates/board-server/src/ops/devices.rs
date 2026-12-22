@@ -36,7 +36,7 @@ const DEVICE_PREFERENCE_RANGE: std::ops::RangeInclusive<i32> = -1000..=1000;
 
 const DEVICE_ENTRY_COLUMNS: &str = "name, role, drain, sleepable, os, arch, capacity_json, \
      free_units, capabilities_json, runners_json, repos_json, taints_json, preference, \
-     protocol_features_json, heartbeat_at, user";
+     protocol_features_json, heartbeat_at, user, approver";
 
 /// Aggregated freshness of `host_health_snapshots` rows for one host, matching the TTL and
 /// 3x-TTL offline grace logic used by `ops::health::build_host_aggregates`.
@@ -131,7 +131,7 @@ fn load_telemetry_summary_for(
 
 fn resolve_device_status(
     role: DeviceRole,
-    is_user: bool,
+    is_token_only_kind: bool,
     heartbeat_at: Option<i64>,
     telemetry: Option<TelemetrySummary>,
     now_ms: i64,
@@ -151,7 +151,7 @@ fn resolve_device_status(
             None => (DeviceStatus::Offline, DeviceStatusSource::TokenOnly),
         };
     }
-    if is_user && telemetry.is_none() {
+    if is_token_only_kind && telemetry.is_none() {
         return (DeviceStatus::Offline, DeviceStatusSource::TokenOnly);
     }
     (DeviceStatus::Offline, DeviceStatusSource::Heartbeat)
@@ -166,8 +166,15 @@ fn device_entry_row(
     let role: DeviceRole = parse_enum(&r.get::<_, String>(1)?)?;
     let heartbeat_at: Option<i64> = r.get(14)?;
     let is_user: bool = r.get(15)?;
-    let (status, status_source) =
-        resolve_device_status(role, is_user, heartbeat_at, telemetry, now_ms, stale_ms);
+    let is_approver: bool = r.get(16)?;
+    let (status, status_source) = resolve_device_status(
+        role,
+        is_user || is_approver,
+        heartbeat_at,
+        telemetry,
+        now_ms,
+        stale_ms,
+    );
     Ok(DeviceEntry {
         name: parse_id(&r.get::<_, String>(0)?)?,
         role,
@@ -543,7 +550,7 @@ pub(crate) fn list_entries_with_free_updated(
         .query_map([], |r| {
             let name: String = r.get(0)?;
             let summary = telemetry.get(&name).copied();
-            Ok((device_entry_row(r, now_ms, stale_ms, summary)?, r.get(16)?))
+            Ok((device_entry_row(r, now_ms, stale_ms, summary)?, r.get(17)?))
         })?
         .collect::<rusqlite::Result<_>>()?)
 }

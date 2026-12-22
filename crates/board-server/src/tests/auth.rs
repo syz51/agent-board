@@ -1033,6 +1033,7 @@ async fn only_user_can_create_approver_token_and_approver_is_scoped_to_approved_
         .find(|d| d["name"] == "mac-approver")
         .expect("mac-approver in /v1/devices");
     assert_eq!(fleet_entry["role"], "control");
+    assert_eq!(fleet_entry["status_source"], "token_only");
 
     // 3. Approver token itself cannot create another approver (or regular) device token.
     let (s, v) = t
