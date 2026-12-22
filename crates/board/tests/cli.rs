@@ -5827,3 +5827,91 @@ fn done_accepts_positional_summary_and_note_alias_and_rejects_duplicates() {
     );
     assert_only_the_refusal_was_sent(&e, &["done", "factory-12", "<long>", "--pr", "x"]);
 }
+
+#[test]
+fn claim_take_and_add_claim_remind_that_a_handoff_is_due() {
+    const EXPECTED_REMINDER: &str = "Handoff due before the turn ends while this task stays in doing: call handoff_set (now, next, blockers) so a later session can resume.";
+
+    let e = env();
+    let mut doing = task_fixture("factory-12", "Write docs");
+    doing.status = board_proto::TaskStatus::Doing;
+    doing.owner = Some(ME.parse().unwrap());
+    doing.ready = false;
+    e.stub.on("POST /v1/tasks/factory-12/claim", &doing);
+    e.stub.on("POST /v1/tasks/factory-12/take", &doing);
+    e.stub.on("GET /v1/tasks/factory-12", noted_detail(&[]));
+
+    for args in [&["claim", "factory-12"][..], &["take", "factory-12"][..]] {
+        let out = e.run(args);
+        assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+        let text = stdout(&out);
+        assert_eq!(
+            text.trim_end().lines().last(),
+            Some(EXPECTED_REMINDER),
+            "{args:?}: {text}"
+        );
+    }
+
+    // `board add --claim` also reminds that a handoff is due.
+    e.stub.on("POST /v1/tasks", &doing);
+    let out = e.run(&["add", "Write docs", "--board", "factory", "--claim"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert_eq!(
+        text.trim_end().lines().last(),
+        Some(EXPECTED_REMINDER),
+        "{text}"
+    );
+
+    // `board add` without `--claim` does not include the handoff reminder.
+    e.stub
+        .on("POST /v1/tasks", task_fixture("factory-12", "Write docs"));
+    let out = e.run(&["add", "Write docs", "--board", "factory"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        !text.contains("handoff_set") && !text.contains("Handoff due"),
+        "{text}"
+    );
+
+    // `board release` does not include the claim handoff reminder.
+    e.stub.on(
+        "POST /v1/tasks/factory-12/release",
+        task_fixture("factory-12", "Write docs"),
+    );
+    let out = e.run(&["release", "factory-12"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        !text.contains("handoff_set") && !text.contains("Handoff due"),
+        "{text}"
+    );
+
+    // `board approved take` also moves the task into doing and includes the handoff reminder.
+    let user_home = e._dir.path().join("user-home");
+    std::fs::create_dir_all(&user_home).unwrap();
+    std::fs::write(
+        user_home.join("config.toml"),
+        format!("server = \"{}\"\ndevice = \"{DEVICE}\"\n", e.stub.url),
+    )
+    .unwrap();
+    std::fs::write(user_home.join("token"), "user-token\n").unwrap();
+    e.stub.on("POST /v1/tasks/factory-12/approved-take", &doing);
+    let out = board(
+        &e.home,
+        &e.cwd,
+        &[
+            ("T3CODE_THREAD_ID", "thread-1"),
+            ("BOARD_USER_HOME", user_home.to_str().unwrap()),
+        ],
+        &["approved", "take", "factory-12", "--said", "take it over"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert_eq!(
+        text.trim_end().lines().last(),
+        Some(EXPECTED_REMINDER),
+        "{text}"
+    );
+}

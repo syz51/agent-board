@@ -1835,3 +1835,93 @@ fn task_claim_describes_pending_proposals_and_task_update_auto_true_sends_auto()
         "{claim_res}"
     );
 }
+
+#[test]
+fn task_claim_and_task_add_claim_remind_that_a_handoff_is_due() {
+    const EXPECTED_REMINDER: &str = "Handoff due before the turn ends while this task stays in doing: call handoff_set (now, next, blockers) so a later session can resume.";
+
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start();
+    stub.on(
+        &format!("GET /v1/agents/{}", enc("t3:thread-1")),
+        agent_fixture("t3:thread-1", DEVICE, board_proto::AgentState::Running),
+    );
+    let mut doing = task_fixture("factory-20", "Claimed work");
+    doing.status = board_proto::TaskStatus::Doing;
+    doing.owner = Some("t3:thread-1".parse().unwrap());
+    doing.ready = false;
+    stub.on("POST /v1/tasks/factory-20/claim", &doing);
+    stub.on("POST /v1/tasks/factory-20/take", &doing);
+    stub.on(
+        "GET /v1/tasks/factory-20",
+        json!({"task": doing, "notes": [], "evidence": [], "blocks": [], "children": [], "history": []}),
+    );
+
+    let home = home_for(dir.path(), &stub.url);
+    let cwd = git_repo(dir.path(), "git@github.com:acme/dotfiles.git");
+    let mut mcp = Mcp::start(&home, &cwd);
+    mcp.request(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}),
+    );
+    mcp.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    // task_claim reminds that a handoff is due before the turn ends.
+    let claimed = mcp.call(2, "task_claim", json!({"id": "factory-20"}));
+    assert_ne!(claimed["isError"], true, "{claimed}");
+    assert_eq!(
+        text(&claimed).trim_end().lines().last(),
+        Some(EXPECTED_REMINDER),
+        "{claimed}"
+    );
+
+    // task_claim with take=true gives the same handoff reminder.
+    let taken = mcp.call(3, "task_claim", json!({"id": "factory-20", "take": true}));
+    assert_ne!(taken["isError"], true, "{taken}");
+    assert_eq!(
+        text(&taken).trim_end().lines().last(),
+        Some(EXPECTED_REMINDER),
+        "{taken}"
+    );
+
+    // task_add with claim=true gives the same handoff reminder.
+    stub.on("POST /v1/tasks", &doing);
+    let added_claimed = mcp.call(
+        4,
+        "task_add",
+        json!({"title": "Claimed work", "board": "factory", "claim": true}),
+    );
+    assert_ne!(added_claimed["isError"], true, "{added_claimed}");
+    assert_eq!(
+        text(&added_claimed).trim_end().lines().last(),
+        Some(EXPECTED_REMINDER),
+        "{added_claimed}"
+    );
+
+    // task_add with claim=true against an older server (falls back to POST .../claim) also reminds.
+    stub.on("POST /v1/tasks", task_fixture("factory-20", "Claimed work"));
+    let added_fallback = mcp.call(
+        5,
+        "task_add",
+        json!({"title": "Claimed work", "board": "factory", "claim": true}),
+    );
+    assert_ne!(added_fallback["isError"], true, "{added_fallback}");
+    assert_eq!(
+        text(&added_fallback).trim_end().lines().last(),
+        Some(EXPECTED_REMINDER),
+        "{added_fallback}"
+    );
+
+    // task_add without claim does not add the handoff reminder.
+    let added_open = mcp.call(
+        6,
+        "task_add",
+        json!({"title": "Unclaimed work", "board": "factory"}),
+    );
+    assert_ne!(added_open["isError"], true, "{added_open}");
+    assert!(
+        !text(&added_open).contains("handoff_set") && !text(&added_open).contains("Handoff due"),
+        "{added_open}"
+    );
+}
