@@ -966,6 +966,33 @@ mod tests {
     }
 
     #[test]
+    fn judge_prompts_warn_against_batching_board_claim_under_doing_limit() {
+        let shared = flat(JUDGE_SHARED_PROMPT);
+        assert!(
+            shared.contains(
+                "`board claim <id>` (`max_doing_per_agent=1`: never batch/chain `board claim` before `board resolve`/parking)"
+            ),
+            "shared judge CLI fast-path must warn about max_doing_per_agent=1 next to board claim: {shared}"
+        );
+
+        let triage_section = flat(TRIAGE_JUDGE_PROMPT);
+        assert!(
+            triage_section.contains("max_doing_per_agent=1")
+                && triage_section.contains(
+                    "refuses a second `board claim` before `board resolve` or parking closes the first"
+                )
+                && triage_section.contains("never batch/chain `board claim`"),
+            "triage prompt must warn against batching/chaining board claim before board resolve: {triage_section}"
+        );
+
+        let triage = flat(&judge_brief(JudgeKind::Triage, &board(), &[task(7)]));
+        assert!(
+            triage.matches("max_doing_per_agent=1").count() >= 2,
+            "triage brief should warn in both CLI fast-path and Triage section: {triage}"
+        );
+    }
+
+    #[test]
     fn triage_one_hop_and_shared_cli_cheat_sheet_enforce_epic3_contract() {
         let triage = flat(&judge_brief(JudgeKind::Triage, &board(), &[task(7)]));
         assert!(
