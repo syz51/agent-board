@@ -478,8 +478,34 @@ server-upgrade)
     fi
     ts=$(date -u +%Y%m%dT%H%M%SZ)
     backup="$data/pre-upgrade-$ts.db"
-    if ! compose exec -T board board admin backup --db "$db" --out "$backup" >/dev/null ||
-        [ ! -s "$backup" ]; then
+    backup_lock="$db.host-backup.lock"
+    backup_lock_wait=${BOARD_BACKUP_LOCK_WAIT:-300}
+    case "$backup_lock_wait" in
+    '' | *[!0-9]*)
+        undo
+        fail "BOARD_BACKUP_LOCK_WAIT must be a non-negative integer number of seconds (got '$backup_lock_wait')"
+        ;;
+    esac
+    # Serialize with deploy/backup.sh so pre-upgrade and scheduled VACUUM INTO scans never
+    # overlap, including while the running container still executes an older board image.
+    backup_rc=0
+    if command -v flock >/dev/null 2>&1; then
+        (
+            if [ "$backup_lock_wait" = 0 ]; then
+                flock -n 9 || exit 75
+            else
+                flock -w "$backup_lock_wait" 9 || exit 75
+            fi
+            compose exec -T board board admin backup --db "$db" --out "$backup" >/dev/null
+        ) 9>>"$backup_lock" || backup_rc=$?
+    else
+        compose exec -T board board admin backup --db "$db" --out "$backup" >/dev/null || backup_rc=$?
+    fi
+    if [ "$backup_rc" -eq 75 ]; then
+        undo
+        fail "timed out after ${backup_lock_wait}s waiting for the backup lock $backup_lock, so the old server keeps running and the clone is back at $prev: wait for the running backup to finish and run again"
+    fi
+    if [ "$backup_rc" -ne 0 ] || [ ! -s "$backup" ]; then
         undo
         fail "the backup to $backup failed, so the old server keeps running and the clone is back at $prev: check 'docker compose -f $clone/deploy/compose.yaml ps' and the container's logs. A server that is not running needs the manual steps in docs/DEPLOY.md"
     fi

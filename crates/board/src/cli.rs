@@ -1433,6 +1433,10 @@ pub enum AdminCommand {
         /// The copy to write; must not exist.
         #[arg(long)]
         out: std::path::PathBuf,
+        /// How long to wait if another backup holds the lock beside the database: seconds
+        /// such as 300, or a duration such as 30s or 5m (0 fails immediately without waiting).
+        #[arg(long, default_value = "300", value_parser = parse_timeout)]
+        lock_timeout: std::time::Duration,
     },
     /// Update a device's plane governance metadata over HTTP (requires a --user token).
     DeviceUpdate {
@@ -1528,8 +1532,12 @@ fn admin(cmd: AdminCommand, json: bool) -> anyhow::Result<()> {
                  open a private chat with your bot and send: /start {code}"
             );
         }
-        AdminCommand::Backup { db, out } => {
-            board_server::backup(&db, &out)?;
+        AdminCommand::Backup {
+            db,
+            out,
+            lock_timeout,
+        } => {
+            board_server::backup_with_timeout(&db, &out, lock_timeout)?;
             eprintln!("board: wrote {}", out.display());
         }
         AdminCommand::ReplaySchedule {

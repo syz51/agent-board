@@ -254,7 +254,11 @@ file and the board the judges triage are one.
 
 `deploy/backup.sh` copies the database consistently with `board admin backup` and stores
 it with [restic](https://restic.net) in any S3-compatible bucket, encrypted with the
-restic password. Use a bucket and a key that only this job uses.
+restic password. Use a bucket and a key that only this job uses. Concurrent `board admin
+backup` invocations serialize on an advisory lock beside the database (`<db>.backup.lock`,
+plus `<db>.host-backup.lock` in `deploy/backup.sh` and `deploy/upgrade-steps.sh`, waiting
+up to 300s by default; override with `--lock-timeout` or `BOARD_BACKUP_LOCK_WAIT`) so
+scheduled and pre-upgrade `VACUUM INTO` scans never overlap.
 
 ```sh
 install -m 0600 /opt/agent-board/deploy/restic.example.env /etc/agent-board/restic.env
@@ -383,9 +387,10 @@ nothing. With `--yes` it:
    and tags it `agent-board:local` (or builds it with `--build`) while the old server keeps
    running. A failed pull or build puts the clone and the tag back.
 5. Writes a fresh backup to `pre-upgrade-<UTC time>.db` beside the database with `board
-   admin backup` in the running container, and checks it is not empty. It keeps the five
-   newest of these copies; the backup timer keeps the history. A failed backup puts the
-   clone and the tag back.
+   admin backup` in the running container (serialized with `deploy/backup.sh` via
+   `<db>.host-backup.lock` and `<db>.backup.lock`), and checks it is not empty. It keeps
+   the five newest of these copies; the backup timer keeps the history. A failed backup
+   puts the clone and the tag back.
 6. Starts the new container with `BOARD_COMMIT=<commit>` and waits until `/healthz`
    reports that commit. Then it removes the image the old container ran; it removes no
    other image.
