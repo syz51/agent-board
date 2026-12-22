@@ -13088,13 +13088,36 @@ impl<T: T3 + 'static> Daemon<T> {
                 now,
             );
 
+            let local_pid = self
+                .db
+                .get_local_run(run_id.as_str())
+                .ok()
+                .flatten()
+                .and_then(|rec| rec.pid);
+
             // Stop the child process cleanly within a bounded share of the remaining stop budget.
+            let mut closed_cleanly = false;
             if let (Some(runner), Some(handle)) = (runner.as_ref(), handle.as_ref()) {
                 let close_budget = deadline
                     .saturating_duration_since(tokio::time::Instant::now())
                     .min(Duration::from_secs(2));
-                if !close_budget.is_zero() {
-                    let _ = tokio::time::timeout(close_budget, runner.close(handle)).await;
+                // Even when the stop budget is already exhausted, briefly poll `close()` first so
+                // the runner drops its supervisor control channel before any fallback process-group
+                // kill (avoiding a race where the supervisor treats EOF as Failed).
+                let initial_budget = close_budget.max(Duration::from_millis(50));
+                closed_cleanly = tokio::time::timeout(initial_budget, runner.close(handle))
+                    .await
+                    .is_ok();
+            }
+            if !closed_cleanly && crate::acp_runner::process_group_alive(local_pid) {
+                crate::acp_runner::terminate_detached_process_group(
+                    local_pid,
+                    Duration::from_millis(80),
+                )
+                .await;
+                if let (Some(runner), Some(handle)) = (runner.as_ref(), handle.as_ref()) {
+                    let _ = tokio::time::timeout(Duration::from_millis(200), runner.close(handle))
+                        .await;
                 }
             }
 
@@ -19950,6 +19973,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
         let ready_file = dir.path().join("turn-started");
         let script = format!(
             r#"#!/bin/sh
+trap '' TERM
 while IFS= read -r line; do
   case "$line" in
     *'"method":"initialize"'*)
@@ -20001,18 +20025,14 @@ done
             )
             .with_clock(Arc::new(move || now));
 
-        let acp_runner = Arc::new(
-            crate::acp_runner::AcpRunner::new(
-                crate::config::AcpRunnerConfig {
-                    bin: Some(script_path),
-                    cancel_grace_secs: 1,
-                    ..crate::config::AcpRunnerConfig::default()
-                },
-                home.clone(),
-                daemon.db.clone(),
-            )
-            .with_cancel_grace(Duration::from_millis(100)),
-        );
+        let acp_runner = Arc::new(crate::acp_runner::AcpRunner::new(
+            crate::config::AcpRunnerConfig {
+                bin: Some(script_path),
+                ..crate::config::AcpRunnerConfig::default()
+            },
+            home.clone(),
+            daemon.db.clone(),
+        ));
         daemon
             .runners
             .register(Arc::clone(&acp_runner) as Arc<dyn Runner>);
@@ -20108,6 +20128,164 @@ done
         let row = daemon.db.get_local_run(run_id.as_str()).unwrap().unwrap();
         assert_eq!(row.state, LocalRunState::Orphaned);
         assert_eq!(row.pid, None);
+
+        // Trail Rule record exists.
+        let drops = std::fs::read_to_string(home.state_dir().join("daemon-drops.jsonl")).unwrap();
+        assert!(
+            drops.contains("daemon_stop_acp_preempted") && drops.contains(run_id.as_str()),
+            "missing daemon_stop_acp_preempted trail entry: {drops}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn daemon_stop_terminates_live_acp_child_when_stop_budget_is_zero() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let srv = UsageStubServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let now: Timestamp = "2026-11-30T14:15:00Z".parse().unwrap();
+        let board: BoardSlug = "agent-board".parse().unwrap();
+        let run_id: RunId = "run-live-acp-zero-budget".parse().unwrap();
+
+        let script_path = dir.path().join("zero-budget-acp.sh");
+        let ready_file = dir.path().join("turn-started");
+        let script = format!(
+            r#"#!/bin/sh
+trap '' TERM
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true}}}}}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"sess-zero-budget"}}}}'
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sess-zero-budget","update":{{"usage":{{"inputTokens":8000,"cachedReadTokens":12000,"outputTokens":300,"thoughtTokens":50}}}}}}}}'
+      printf 'ready' > "{ready}"
+      sleep 30
+      ;;
+  esac
+done
+"#,
+            ready = ready_file.display(),
+        );
+        std::fs::write(&script_path, script).unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut daemon = srv
+            .make_daemon(
+                &home,
+                Config::default(),
+                UsageSource::Antigravity {
+                    cli_bin: None,
+                    snapshots: vec![],
+                },
+            )
+            .with_clock(Arc::new(move || now));
+        daemon.timing.stop_budget = Duration::ZERO;
+
+        let acp_runner = Arc::new(crate::acp_runner::AcpRunner::new(
+            crate::config::AcpRunnerConfig {
+                bin: Some(script_path),
+                ..crate::config::AcpRunnerConfig::default()
+            },
+            home.clone(),
+            daemon.db.clone(),
+        ));
+        daemon
+            .runners
+            .register(Arc::clone(&acp_runner) as Arc<dyn Runner>);
+
+        let spec = crate::runner::RunSpec {
+            run_id: run_id.to_string(),
+            title: "zero budget acp review".to_owned(),
+            prompt: "review PR".to_owned(),
+            model: None,
+            worktree: None,
+            metadata: BTreeMap::from([
+                ("board".to_owned(), board.to_string()),
+                ("kind".to_owned(), "review".to_owned()),
+            ]),
+        };
+        let handle = acp_runner.spawn(&spec, dir.path()).await.unwrap();
+
+        for _ in 0..100 {
+            if ready_file.exists() && acp_runner.token_usage(&handle).is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            acp_runner.token_usage(&handle).is_some(),
+            "expected live ACP child to report mid-turn usage before stop"
+        );
+        let child_pid = daemon
+            .db
+            .get_local_run(run_id.as_str())
+            .unwrap()
+            .unwrap()
+            .pid;
+        assert!(
+            crate::acp_runner::process_group_alive(child_pid),
+            "expected live ACP child pid {child_pid:?} before Daemon::stop"
+        );
+
+        daemon.state.managed_runs.insert(
+            run_id.clone(),
+            ManagedRun {
+                run_id: run_id.clone(),
+                board: board.clone(),
+                kind: RunKind::Review,
+                task_id: None,
+                tasks: vec![],
+                runner: "acp".to_owned(),
+                native_id: Some(handle.native_id.clone()),
+                agent_id: handle.agent_id.clone(),
+                worktree_id: None,
+                worktree_path: Some(dir.path().to_path_buf()),
+                branch: None,
+                cost_units: 2,
+                title: "zero budget acp review".to_owned(),
+                started_at: now - TimeDelta::seconds(30),
+                last_renewed_at: Some(now - TimeDelta::seconds(5)),
+                lease_expires_at: Some(now + TimeDelta::minutes(2)),
+                noted: false,
+                waiting_external: false,
+                last_event_seq: 0,
+            },
+        );
+
+        daemon.stop().await.unwrap();
+
+        // Fallback process-group termination still killed the SIGTERM-ignoring child cleanly.
+        assert!(
+            !crate::acp_runner::process_group_alive(child_pid),
+            "expected ACP child pid {child_pid:?} to be terminated even with zero stop_budget"
+        );
+
+        // Because `stop_budget == 0` exhausted `patch_budget`, `daemon.db` keeps the row
+        // non-terminal (`Running`, NOT overwritten with `Failed` by `run_supervisor`) with
+        // `pid = None` and `pending_terminal_sync` queued for `reconcile_stale_local_runs`.
+        let row = daemon.db.get_local_run(run_id.as_str()).unwrap().unwrap();
+        assert_eq!(row.state, LocalRunState::Running);
+        assert_eq!(row.pid, None);
+        let meta: serde_json::Value =
+            serde_json::from_str(row.meta_json.as_deref().unwrap()).unwrap();
+        assert_eq!(meta["pending_terminal_sync"]["server_state"], "preempted");
+        assert_eq!(meta["pending_terminal_sync"]["local_state"], "orphaned");
+        assert_eq!(
+            meta["pending_terminal_sync"]["outcome"],
+            serde_json::json!({
+                "tokens_in": 20_000,
+                "cached_tokens": 12_000,
+                "tokens_out": 300,
+                "reasoning_tokens": 50,
+                "warm_cache_hit": true,
+            })
+        );
 
         // Trail Rule record exists.
         let drops = std::fs::read_to_string(home.state_dir().join("daemon-drops.jsonl")).unwrap();
