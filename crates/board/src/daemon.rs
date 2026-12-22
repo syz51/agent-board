@@ -4952,10 +4952,17 @@ impl<T: T3 + 'static> Daemon<T> {
                     .ctx
                     .config
                     .base_branch(&board.slug, repo_key.as_deref());
-                let wt =
-                    crate::worktree::worker_worktree_with_base(&project, task_id, base_branch, now)
-                        .await
-                        .context("preparing worker worktree")?;
+                let wt = self
+                    .prepare_worker_worktree(
+                        board,
+                        task_detail,
+                        task_id,
+                        &project,
+                        base_branch,
+                        now,
+                    )
+                    .await
+                    .context("preparing worker worktree")?;
                 let title = claimed.run.title.clone().unwrap_or_else(|| {
                     task_detail
                         .as_ref()
@@ -5780,6 +5787,103 @@ impl<T: T3 + 'static> Daemon<T> {
                 );
             }
         }
+    }
+
+    async fn prepare_worker_worktree(
+        &self,
+        board: &Board,
+        detail: Option<&board_proto::TaskDetail>,
+        task_id: &TaskId,
+        project: &Path,
+        base_branch: Option<&str>,
+        now: Timestamp,
+    ) -> Result<Option<crate::t3::NewWorktree>> {
+        use crate::worktree::WorkerTarget;
+        if !crate::worktree::is_repo_top(project).await? {
+            return Ok(None);
+        }
+        enum OwnedTarget {
+            PullRequest(String),
+            TaskBranches(Vec<String>),
+            None,
+        }
+        let owned_target = match detail {
+            Some(detail) => {
+                let no_code = judges::noted_pr_none(detail, &board.repos);
+                let pr = if no_code {
+                    None
+                } else {
+                    judges::noted_pr(detail, &board.repos)
+                };
+                if let Some(pr_url) = pr {
+                    match self.gh.view(project, &pr_url).await {
+                        Ok(view)
+                            if view.state == PrState::Open
+                                && !view.cross_repository
+                                && crate::worktree::valid_branch_name(&view.head_ref) =>
+                        {
+                            OwnedTarget::PullRequest(view.head_ref)
+                        }
+                        Ok(view) => {
+                            tracing::debug!(
+                                "{task_id}: ignoring PR {pr_url} for worker base \
+                                 (state={:?}, cross_repository={}, head_ref={:?})",
+                                view.state,
+                                view.cross_repository,
+                                view.head_ref
+                            );
+                            OwnedTarget::None
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "{task_id}: reading PR {pr_url} before worker start failed: {err:#}; \
+                                 falling back to default base"
+                            );
+                            OwnedTarget::None
+                        }
+                    }
+                } else if !no_code {
+                    let mut candidates = Vec::new();
+                    match judges::noted_worker_branch(detail) {
+                        Some(Some(branch)) => {
+                            candidates.push(branch);
+                            let canonical = crate::worktree::worker_branch(task_id);
+                            if candidates[0] != canonical {
+                                candidates.push(canonical);
+                            }
+                        }
+                        Some(None) => {}
+                        None => {
+                            candidates.push(crate::worktree::worker_branch(task_id));
+                        }
+                    }
+                    if candidates.is_empty() {
+                        OwnedTarget::None
+                    } else {
+                        OwnedTarget::TaskBranches(candidates)
+                    }
+                } else {
+                    OwnedTarget::None
+                }
+            }
+            None => OwnedTarget::TaskBranches(vec![crate::worktree::worker_branch(task_id)]),
+        };
+        let target = match &owned_target {
+            OwnedTarget::PullRequest(head) => WorkerTarget::PullRequest(head),
+            OwnedTarget::TaskBranches(branches) => WorkerTarget::TaskBranches(branches),
+            OwnedTarget::None => WorkerTarget::None,
+        };
+        Ok(
+            crate::worktree::worker_worktree_with_target(
+                project,
+                task_id,
+                target,
+                base_branch,
+                now,
+            )
+            .await?
+            .map(|prepared| prepared.worktree),
+        )
     }
 
     async fn prepare_claimed_review_worktree(
@@ -9822,7 +9926,7 @@ impl<T: T3 + 'static> Daemon<T> {
                 self.note_held(&task.id, &agent, limit, &load, now).await;
                 break;
             }
-            let task = match self
+            let detail = match self
                 .recheck_worker_task(&task.id, slug, &agent, now)
                 .await?
             {
@@ -9846,6 +9950,7 @@ impl<T: T3 + 'static> Daemon<T> {
                     continue;
                 }
             };
+            let task = detail.task.clone();
             let fresh_units = device::cost_units_for_task(&task);
             if fresh_units > needed_units && self.weighted_full(fresh_units) {
                 let (limit, load) = self.weighted_load(fresh_units);
@@ -9861,7 +9966,7 @@ impl<T: T3 + 'static> Daemon<T> {
             }
             self.state.hold_notes.remove(&task.id);
             self.hold_ended("worker", task.id.as_str());
-            if let Err(err) = self.start_worker(board, &task, &agent, now).await {
+            if let Err(err) = self.start_worker(board, &detail, &agent, now).await {
                 self.note_failure(board, now);
                 // One task that cannot start does not hold up the others. A start that
                 // recorded its worker gets this when that worker is found to have no thread.
@@ -10386,7 +10491,7 @@ impl<T: T3 + 'static> Daemon<T> {
             }
         };
         if worker_eligible(&detail.task) {
-            return Ok(WorkerRecheck::Ready(Box::new(detail.task)));
+            return Ok(WorkerRecheck::Ready(Box::new(detail)));
         }
         let cause = worker_ineligible_cause(&detail.task);
         self.record_drop(
@@ -10412,10 +10517,11 @@ impl<T: T3 + 'static> Daemon<T> {
     async fn start_worker(
         &mut self,
         board: &Board,
-        task: &Task,
+        detail: &board_proto::TaskDetail,
         agent: &AgentId,
         now: Timestamp,
     ) -> Result<()> {
+        let task = &detail.task;
         let (repo_key, project) = self.host_project(board)?;
         let repo_keys = repo_keys_for_run(repo_key.as_deref(), board, Some(task));
         let base_branch = self
@@ -10423,14 +10529,17 @@ impl<T: T3 + 'static> Daemon<T> {
             .config
             .base_branch(&board.slug, repo_key.as_deref())
             .map(ToOwned::to_owned);
-        let worktree = match crate::worktree::worker_worktree_with_base(
-            &project,
-            &task.id,
-            base_branch.as_deref(),
-            now,
-        )
-        .await
-        .context("preparing the worker's worktree")
+        let worktree = match self
+            .prepare_worker_worktree(
+                board,
+                Some(detail),
+                &task.id,
+                &project,
+                base_branch.as_deref(),
+                now,
+            )
+            .await
+            .context("preparing the worker's worktree")
         {
             Ok(worktree) => {
                 if worktree.is_some() {
@@ -13217,7 +13326,7 @@ fn no_project_for_run_at(board: &Board, task: Option<&Task>, config_path: &Path)
 
 /// Outcome of re-reading a task right before starting a worker.
 enum WorkerRecheck {
-    Ready(Box<Task>),
+    Ready(Box<board_proto::TaskDetail>),
     /// Another agent moved the task to `doing` after `next_tasks` listed it; it now occupies
     /// a `parallel_tasks` slot on the board.
     InProgress(Box<Task>),
