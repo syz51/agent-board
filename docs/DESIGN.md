@@ -479,8 +479,10 @@ argument is `id` in `task_show`, `task_claim`, `task_update`, `task_done` and `t
 and `task` in `ask_user`, `lease_paths` takes `globs` (and optional `task`, not `paths`),
 `handoff_set` needs `now` and `next` without `task`, `feedback_resolve` requires `id` and
 `kind`, `ask_withdraw` takes `id` only, priority `p1|p2|p3`, note kind
-`note|finding|decision`, and `task_done` evidence is
-`checks` of `{command, exit_code}`, `commits`, `prs` or `artifacts`, not prose. The tools
+`note|finding|decision`, `task_done` takes `checks` of `{command, exit_code}`, `commits`,
+`prs` and `artifacts` as top-level arguments (with no `evidence` argument), and the text
+limits agents overshoot (`task_note` text and `task_done` summary <= 1,500 characters, aim
+~800; title <= 120, aim ~60). The tools
 to load are named in one place, the Claude `SessionStart` context, since only Claude Code
 defers them: the seven a session calls first (`task_claim`, `task_show`, `task_note`,
 `task_add`, `feedback`, `handoff_set`, `task_done`), with the name pattern that loads any
@@ -1722,7 +1724,12 @@ agrees, after checking it.
   refuses to create it claimed, keeps it out of `ready` and out of `doing` (by claim or by a
   status change) until an accept sets `auto`, and lists it apart from ready work in
   snapshots, with who filed it (`Task.proposal`, API.md). Feedback items are triaged
-  instead, whatever their text.
+  instead, whatever their text. When the user explicitly approves a pending proposal in an
+  interactive session, the calling agent may promote (and optionally prioritize, rank to
+  top, or claim) it through `POST /v1/tasks/{id}/approved-accept` (`board approved accept`),
+  which requires the device's `--user` login, a registered `X-Board-Agent`, and the user's
+  quoted `--said` words and writes an immutable `approved: "said"` audit trail, keeping
+  unattended non-user device-token callers blocked from self-accepting proposals.
 - **Reviewer**: any agent but the proposer. A coordinator reviews proposals others file on
   its board at the start of its loop; its own go to a reviewer child briefed with the
   evidence, not its opinion. The reviewer dedupes, re-checks the evidence itself and weighs

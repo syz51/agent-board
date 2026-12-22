@@ -14,23 +14,23 @@ use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use board_proto::{
     AGENT_HEADER, AddNote, AdminUpdateDevice, Agent, AgentId, AgentState, AgentStateUpdate,
-    AnswerAsk, ApiError, ApprovedAskAnswer, ApprovedBoardChange, ApprovedTaskTake,
-    ApprovedUsageReserve, Ask, AskStatus, Board, BoardSlug, CancelRunRequest, CancelRunResponse,
-    ClaimCoordinator, ClientError, CreateAsk, CreateBoard, CreateDevice, CreateFeedback,
-    CreateLeases, CreateRun, CreateTask, CreatedAsk, DeviceEntry, DeviceHeartbeat, DeviceInfo,
-    DeviceName, DeviceRpcCall, DeviceRpcReply, DeviceRpcRequest, DeviceRpcResponse, DeviceToken,
-    DispatchClaimRequest, DispatchClaimResponse, DoneTask, ErrorCode, ErrorLog, FeedbackResult,
-    Handoff, HealthOverview, HealthRefreshFailure, HealthRefreshResponse, HostHealthAck,
-    HostHealthReport, HostSchedulesAck, Judge, LeaseResult, MarkSeen, Note, PostHostSchedules,
-    PushRunEvents, PutHandoff, PutSchedulerPolicy, PutUsageBucket, PutUsageBucketReserve,
-    RUN_EVENTS_LIMIT_DEFAULT, RUN_EVENTS_LIMIT_MAX, RankTasks, RankedTasks, RegisterAgent,
-    RegisterJudge, ReportUsage, ResolveFeedback, Run, RunEventRecord, RunFilter, RunId, Said,
-    ScheduleCategory, ScheduleHistoryResponse, ScheduleListResponse, ScheduleSource, ScheduleState,
-    SchedulerEvaluation, SchedulerEvaluationsResponse, SchedulerPolicy, SchedulerPolicyResponse,
-    SchedulerStats, SeenCursor, Snapshot, SnapshotFormat, SnapshotKind, Stats, SteerRunRequest,
-    SteerRunResponse, StickyWake, Task, TaskAction, TaskDetail, TaskId, TaskStatus, Timestamp,
-    TouchResult, Touches, UpdateBoard, UpdateRun, UpdateTask, Updates, Usage, UsageBucket,
-    UsageReserve,
+    AnswerAsk, ApiError, ApprovedAskAnswer, ApprovedBoardChange, ApprovedProposalAccept,
+    ApprovedTaskTake, ApprovedUsageReserve, Ask, AskStatus, Board, BoardSlug, CancelRunRequest,
+    CancelRunResponse, ClaimCoordinator, ClientError, CreateAsk, CreateBoard, CreateDevice,
+    CreateFeedback, CreateLeases, CreateRun, CreateTask, CreatedAsk, DeviceEntry, DeviceHeartbeat,
+    DeviceInfo, DeviceName, DeviceRpcCall, DeviceRpcReply, DeviceRpcRequest, DeviceRpcResponse,
+    DeviceToken, DispatchClaimRequest, DispatchClaimResponse, DoneTask, ErrorCode, ErrorLog,
+    FeedbackResult, Handoff, HealthOverview, HealthRefreshFailure, HealthRefreshResponse,
+    HostHealthAck, HostHealthReport, HostSchedulesAck, Judge, LeaseResult, MarkSeen, Note,
+    PostHostSchedules, PushRunEvents, PutHandoff, PutSchedulerPolicy, PutUsageBucket,
+    PutUsageBucketReserve, RUN_EVENTS_LIMIT_DEFAULT, RUN_EVENTS_LIMIT_MAX, RankTasks, RankedTasks,
+    RegisterAgent, RegisterJudge, ReportUsage, ResolveFeedback, Run, RunEventRecord, RunFilter,
+    RunId, Said, ScheduleCategory, ScheduleHistoryResponse, ScheduleListResponse, ScheduleSource,
+    ScheduleState, SchedulerEvaluation, SchedulerEvaluationsResponse, SchedulerPolicy,
+    SchedulerPolicyResponse, SchedulerStats, SeenCursor, Snapshot, SnapshotFormat, SnapshotKind,
+    Stats, SteerRunRequest, SteerRunResponse, StickyWake, Task, TaskAction, TaskDetail, TaskId,
+    TaskStatus, Timestamp, TouchResult, Touches, UpdateBoard, UpdateRun, UpdateTask, Updates,
+    Usage, UsageBucket, UsageReserve,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -146,6 +146,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/tasks/{id}/release", post(release_task))
         .route("/tasks/{id}/take", post(take_task))
         .route("/tasks/{id}/approved-take", post(approved_take_task))
+        .route("/tasks/{id}/approved-accept", post(approved_accept_task))
         .route("/tasks/{id}/done", post(done_task))
         .route("/tasks/{id}/notes", post(add_note))
         .route("/leases", post(create_leases))
@@ -1127,6 +1128,36 @@ async fn approved_take_task(
             .write(move |cx| {
                 get_agent(cx, &agent)?;
                 tasks::approved_take(cx, &id, &agent, &req.said, device.as_ref())
+            })
+            .await?,
+    ))
+}
+
+/// `POST /v1/tasks/{id}/approved-accept`: accepts/promotes a pending proposal (and optionally
+/// sets priority, ranks to top, or claims it) when the user explicitly approved it in their
+/// own words (`board approved accept`).
+async fn approved_accept_task(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(id): Path<String>,
+    Body(req): Body<ApprovedProposalAccept>,
+) -> Result<Json<Task>> {
+    if !caller.is_user() {
+        return Err(forbidden(
+            "only the user's login may apply an approved proposal accept",
+            "run `board approved accept <id> --said \"<their words>\"` where the user home \
+             holds a login with a token created with --user",
+        ));
+    }
+    let id = parse_task_id(&id)?;
+    tasks::validate_approved_accept(&req)?;
+    let agent = caller.agent()?.clone();
+    let device = caller.device().cloned();
+    Ok(Json(
+        state
+            .write(move |cx| {
+                get_agent(cx, &agent)?;
+                tasks::approved_accept(cx, &id, &agent, &req, device.as_ref())
             })
             .await?,
     ))
