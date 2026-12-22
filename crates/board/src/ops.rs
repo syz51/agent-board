@@ -342,13 +342,54 @@ pub fn limits() -> &'static board_server::Settings {
 }
 
 /// Soft target lengths the MCP descriptions and CLI help ask agents to aim for: the hard
-/// limits are ceilings so concise text fits on the first try without frequent refusals.
+/// limits are generous safety ceilings so text fits on the first try without routine refusals.
 pub const TITLE_AIM_CHARS: usize = 60;
 pub const NOTE_AIM_CHARS: usize = 800;
 pub const HANDOFF_NOW_AIM_CHARS: usize = 400;
 pub const HANDOFF_FIELD_AIM_CHARS: usize = 300;
 pub const SUMMARY_AIM_CHARS: usize = 800;
 pub const BODY_AIM_CHARS: usize = 3000;
+pub const RESOLUTION_REASON_AIM_CHARS: usize = 200;
+
+/// Soft-nudge thresholds: writes that succeed under the server's safety ceiling but exceed
+/// these thresholds are accepted losslessly (no error, no `api_errors`) and append a single
+/// non-blocking advisory line in CLI/MCP text output without changing JSON shapes.
+pub const TITLE_SOFT_NUDGE_CHARS: usize = 120;
+pub const NOTE_SOFT_NUDGE_CHARS: usize = 1_500;
+pub const SUMMARY_SOFT_NUDGE_CHARS: usize = 1_500;
+pub const BODY_SOFT_NUDGE_CHARS: usize = 6_000;
+pub const HANDOFF_NOW_SOFT_NUDGE_CHARS: usize = 800;
+pub const HANDOFF_FIELD_SOFT_NUDGE_CHARS: usize = 600;
+pub const RESOLUTION_REASON_SOFT_NUDGE_CHARS: usize = 280;
+
+/// Builds a concise single-line non-blocking advisory hint when one or more written text
+/// fields exceed their soft-nudge threshold while succeeding under the safety ceiling.
+pub fn soft_aim_nudge(fields: &[(&str, &str, usize, usize)]) -> Option<String> {
+    let mut over = Vec::new();
+    for &(field, value, threshold, aim) in fields {
+        let len = value.chars().count();
+        if len > threshold {
+            over.push(format!("{field} ({len} chars; aim ~{aim})"));
+        }
+    }
+    if over.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "hint: saved in full, but {} ran long — consider keeping future writes concise.",
+            over.join(", ")
+        ))
+    }
+}
+
+/// Appends [`soft_aim_nudge`] to `text` on a new line when any field exceeded its soft
+/// threshold. Leaves `text` unchanged otherwise.
+pub fn append_soft_aim_nudge(text: &mut String, fields: &[(&str, &str, usize, usize)]) {
+    if let Some(hint) = soft_aim_nudge(fields) {
+        text.push('\n');
+        text.push_str(&hint);
+    }
+}
 
 /// Text over a limit, refused before the request was sent, with the server's message and
 /// hint. The CLI reports it to the server (`POST /v1/errors`), so signals count it.
@@ -978,6 +1019,24 @@ pub async fn task_add(ctx: &Ctx, new: NewTask) -> Result<Output> {
             );
         }
         text.push_str(&duplicates);
+        append_soft_aim_nudge(
+            &mut text,
+            &[
+                (
+                    "title",
+                    &task.title,
+                    TITLE_SOFT_NUDGE_CHARS,
+                    TITLE_AIM_CHARS,
+                ),
+                ("body", &task.body, BODY_SOFT_NUDGE_CHARS, BODY_AIM_CHARS),
+                (
+                    "acceptance",
+                    &task.acceptance,
+                    BODY_SOFT_NUDGE_CHARS,
+                    BODY_AIM_CHARS,
+                ),
+            ],
+        );
         return Ok(Output::new(text, &task));
     }
     // A server that predates `claim` ignores it and creates the task open: claim it now,
@@ -995,13 +1054,29 @@ pub async fn task_add(ctx: &Ctx, new: NewTask) -> Result<Output> {
     } else {
         task
     };
-    Ok(Output::new(
-        format!(
-            "added and claimed {}{duplicates}\n{CLAIM_HANDOFF_REMINDER}",
-            render::task_line(&task)
-        ),
-        &task,
-    ))
+    let mut text = format!(
+        "added and claimed {}{duplicates}\n{CLAIM_HANDOFF_REMINDER}",
+        render::task_line(&task)
+    );
+    append_soft_aim_nudge(
+        &mut text,
+        &[
+            (
+                "title",
+                &task.title,
+                TITLE_SOFT_NUDGE_CHARS,
+                TITLE_AIM_CHARS,
+            ),
+            ("body", &task.body, BODY_SOFT_NUDGE_CHARS, BODY_AIM_CHARS),
+            (
+                "acceptance",
+                &task.acceptance,
+                BODY_SOFT_NUDGE_CHARS,
+                BODY_AIM_CHARS,
+            ),
+        ],
+    );
+    Ok(Output::new(text, &task))
 }
 
 /// How many likely duplicates `task_add` names.
@@ -1032,11 +1107,26 @@ async fn likely_duplicates(ctx: &Ctx, task: &Task) -> Result<String> {
     if words.is_empty() {
         return Ok(String::new());
     }
+    // Keep `q` within `TASKS_Q_CHARS_MAX` so long titles never trigger a 400 on duplicate lookup.
+    let mut q = String::new();
+    for word in &words {
+        let sep = usize::from(!q.is_empty());
+        if q.chars().count() + sep + word.chars().count() > board_proto::TASKS_Q_CHARS_MAX {
+            break;
+        }
+        if !q.is_empty() {
+            q.push(' ');
+        }
+        q.push_str(word);
+    }
+    if q.is_empty() {
+        return Ok(String::new());
+    }
     let found = ctx
         .client
         .tasks(&TaskQuery {
             board: Some(task.board.clone()),
-            q: Some(words.join(" ")),
+            q: Some(q),
             closed: Some(false),
             limit: Some(20),
             ..TaskQuery::default()
@@ -1198,6 +1288,25 @@ pub async fn task_update(ctx: &Ctx, id: &TaskId, changes: TaskChanges) -> Result
     let wanted_owner = changes.owner.clone();
     // The server keeps a drop reason as a note even when the task changes no field.
     let sends_reason = changes.reason.is_some();
+    let nudge = {
+        let mut checked: Vec<(&str, &str, usize, usize)> = Vec::new();
+        if let Some(ref v) = changes.title {
+            checked.push(("title", v, TITLE_SOFT_NUDGE_CHARS, TITLE_AIM_CHARS));
+        }
+        if let Some(ref v) = changes.body {
+            checked.push(("body", v, BODY_SOFT_NUDGE_CHARS, BODY_AIM_CHARS));
+        }
+        if let Some(ref v) = changes.acceptance {
+            checked.push(("acceptance", v, BODY_SOFT_NUDGE_CHARS, BODY_AIM_CHARS));
+        }
+        if let Some(ref v) = changes.blocked_reason {
+            checked.push(("blocked_reason", v, NOTE_SOFT_NUDGE_CHARS, NOTE_AIM_CHARS));
+        }
+        if let Some(ref v) = changes.reason {
+            checked.push(("reason", v, NOTE_SOFT_NUDGE_CHARS, NOTE_AIM_CHARS));
+        }
+        soft_aim_nudge(&checked)
+    };
     // These fields only decide when an open task may start, so on a closed task they wait
     // for a reopen.
     let sets_readiness = changes.status.is_none()
@@ -1260,6 +1369,10 @@ pub async fn task_update(ctx: &Ctx, id: &TaskId, changes: TaskChanges) -> Result
     if released(ctx, Some(&before), &task) {
         text.push('\n');
         text.push_str(RELEASE_REMINDER);
+    }
+    if let Some(hint) = nudge {
+        text.push('\n');
+        text.push_str(&hint);
     }
     Ok(Output::new(text, &task))
 }
@@ -1325,6 +1438,9 @@ pub async fn task_done(
             "done needs evidence: a check with its exit code (--check <cmd> --exit <code>), a commit, a PR or an artifact"
         );
     }
+    let nudge = summary.as_deref().and_then(|s| {
+        soft_aim_nudge(&[("summary", s, SUMMARY_SOFT_NUDGE_CHARS, SUMMARY_AIM_CHARS)])
+    });
     let evidence = evidence.into_wire();
     let detail = ctx.client.task(id).await?;
     let task = ctx
@@ -1357,6 +1473,10 @@ pub async fn task_done(
     }
     text.push('\n');
     text.push_str(DONE_REMINDER);
+    if let Some(hint) = nudge {
+        text.push('\n');
+        text.push_str(&hint);
+    }
     Ok(Output::new(text, &task))
 }
 
@@ -1402,10 +1522,12 @@ pub async fn task_note(ctx: &Ctx, id: &TaskId, kind: NoteKind, text: String) -> 
             },
         )
         .await?;
-    Ok(Output::new(
-        format!("noted on {} (#{})", note.task, note.id),
-        &note,
-    ))
+    let mut out = format!("noted on {} (#{})", note.task, note.id);
+    append_soft_aim_nudge(
+        &mut out,
+        &[("text", &note.text, NOTE_SOFT_NUDGE_CHARS, NOTE_AIM_CHARS)],
+    );
+    Ok(Output::new(out, &note))
 }
 
 /// Replaces the caller's handoff, reading its version first.
@@ -1424,10 +1546,31 @@ pub async fn handoff_set(ctx: &Ctx, now: String, next: String, blockers: String)
             },
         )
         .await?;
-    Ok(Output::new(
-        format!("handoff saved (version {})", handoff.version),
-        &handoff,
-    ))
+    let mut out = format!("handoff saved (version {})", handoff.version);
+    append_soft_aim_nudge(
+        &mut out,
+        &[
+            (
+                "now",
+                &handoff.now,
+                HANDOFF_NOW_SOFT_NUDGE_CHARS,
+                HANDOFF_NOW_AIM_CHARS,
+            ),
+            (
+                "next",
+                &handoff.next,
+                HANDOFF_FIELD_SOFT_NUDGE_CHARS,
+                HANDOFF_FIELD_AIM_CHARS,
+            ),
+            (
+                "blockers",
+                &handoff.blockers,
+                HANDOFF_FIELD_SOFT_NUDGE_CHARS,
+                HANDOFF_FIELD_AIM_CHARS,
+            ),
+        ],
+    );
+    Ok(Output::new(out, &handoff))
 }
 
 pub async fn handoff_show(ctx: &Ctx, of: Option<AgentId>) -> Result<Output> {
@@ -2141,10 +2284,20 @@ const KEPT_ACTIVE: &str = "the server never pauses its feedback board, so triage
 pub async fn board_create(ctx: &Ctx, body: CreateBoard) -> Result<Output> {
     let board = ctx.client.create_board(&body).await?;
     check_temporary(&board, body.temporary, "created")?;
-    Ok(Output::new(
-        format!("created {}", render::board_line(&board)),
-        &board,
-    ))
+    let mut text = format!("created {}", render::board_line(&board));
+    append_soft_aim_nudge(
+        &mut text,
+        &[
+            (
+                "title",
+                &board.title,
+                TITLE_SOFT_NUDGE_CHARS,
+                TITLE_AIM_CHARS,
+            ),
+            ("goal", &board.goal, BODY_SOFT_NUDGE_CHARS, BODY_AIM_CHARS),
+        ],
+    );
+    Ok(Output::new(text, &board))
 }
 
 pub async fn board_update(ctx: &Ctx, slug: &BoardSlug, body: UpdateBoard) -> Result<Output> {
@@ -2257,6 +2410,14 @@ pub async fn board_update(ctx: &Ctx, slug: &BoardSlug, body: UpdateBoard) -> Res
     {
         text.push_str(&format!("\nwarning: {warning}"));
     }
+    let mut checked: Vec<(&str, &str, usize, usize)> = Vec::new();
+    if let Some(ref title) = body.title {
+        checked.push(("title", title, TITLE_SOFT_NUDGE_CHARS, TITLE_AIM_CHARS));
+    }
+    if let Some(ref goal) = body.goal {
+        checked.push(("goal", goal, BODY_SOFT_NUDGE_CHARS, BODY_AIM_CHARS));
+    }
+    append_soft_aim_nudge(&mut text, &checked);
     Ok(Output::new(text, &board))
 }
 
@@ -2893,16 +3054,36 @@ pub async fn feedback(ctx: &Ctx, req: CreateFeedback) -> Result<Output> {
     } else {
         format!("filed {}", render::task_line(task))
     };
-    Ok(Output::new(
-        format!("{text}\nthanks; carry on with your work"),
-        &result,
-    ))
+    let mut out = format!("{text}\nthanks; carry on with your work");
+    append_soft_aim_nudge(
+        &mut out,
+        &[(
+            "text",
+            req.text.trim(),
+            BODY_SOFT_NUDGE_CHARS,
+            BODY_AIM_CHARS,
+        )],
+    );
+    Ok(Output::new(out, &result))
 }
 
 /// Resolves a feedback item you own or an open one nobody owns (or as the user): it moves to done.
 pub async fn resolve(ctx: &Ctx, id: &TaskId, req: ResolveFeedback) -> Result<Output> {
+    let nudge = req.reason.as_deref().and_then(|r| {
+        soft_aim_nudge(&[(
+            "reason",
+            r,
+            RESOLUTION_REASON_SOFT_NUDGE_CHARS,
+            RESOLUTION_REASON_AIM_CHARS,
+        )])
+    });
     let task = ctx.client.resolve_feedback(id, &req).await?;
-    Ok(Output::new(render::task_line(&task), &task))
+    let mut out = render::task_line(&task);
+    if let Some(hint) = nudge {
+        out.push('\n');
+        out.push_str(&hint);
+    }
+    Ok(Output::new(out, &task))
 }
 
 fn device_line(device: &DeviceEntry) -> String {
@@ -3505,12 +3686,36 @@ mod tests {
 
     #[test]
     fn over_long_text_is_refused_before_sending() {
-        assert!(check_chars("title", &"x".repeat(120), limits().title_chars).is_ok());
-        let err = check_chars("title", &"x".repeat(121), limits().title_chars).unwrap_err();
+        assert_eq!(limits().title_chars, 300);
+        assert!(check_chars("title", &"x".repeat(300), limits().title_chars).is_ok());
+        let err = check_chars("title", &"x".repeat(301), limits().title_chars).unwrap_err();
         assert_eq!(
             err.to_string(),
-            "title is 121 characters; the limit is 120 (not sent)\n\
-             next: shorten title to at most 120 characters, or put the detail in the body"
+            "title is 301 characters; the limit is 300 (not sent)\n\
+             next: shorten title to at most 300 characters, or put the detail in the body"
         );
+    }
+
+    #[test]
+    fn soft_aim_nudge_fires_only_above_threshold() {
+        assert_eq!(
+            soft_aim_nudge(&[(
+                "title",
+                &"x".repeat(TITLE_SOFT_NUDGE_CHARS),
+                TITLE_SOFT_NUDGE_CHARS,
+                TITLE_AIM_CHARS,
+            )]),
+            None
+        );
+        let hint = soft_aim_nudge(&[(
+            "title",
+            &"x".repeat(TITLE_SOFT_NUDGE_CHARS + 1),
+            TITLE_SOFT_NUDGE_CHARS,
+            TITLE_AIM_CHARS,
+        )])
+        .expect("nudge expected above soft threshold");
+        assert!(hint.contains("saved in full"), "{hint}");
+        assert!(hint.contains("title (121 chars; aim ~60)"), "{hint}");
+        assert!(!hint.contains('\n'), "nudge must stay single-line: {hint}");
     }
 }

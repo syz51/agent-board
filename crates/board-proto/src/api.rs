@@ -809,7 +809,7 @@ pub struct DoneTask {
 }
 
 /// Longest `DoneTask.summary`, in characters.
-pub const SUMMARY_CHARS_MAX: usize = 1500;
+pub const SUMMARY_CHARS_MAX: usize = 16000;
 
 /// Longest `Said.text`, in characters.
 pub const SAID_CHARS_MAX: usize = 4000;

@@ -2282,16 +2282,19 @@ async fn titles_and_text_are_checked() {
         )
         .await;
     assert_eq!(s.as_u16(), 400);
-    // Notes take 1,500 characters and titles take 120 (ask #216).
-    assert_eq!((defaults().note_chars, defaults().title_chars), (1500, 120));
-    t.task(A, "factory", &"x".repeat(120)).await;
+    // Safety ceilings: notes take 16,000 characters and titles take 300.
+    assert_eq!(
+        (defaults().note_chars, defaults().title_chars),
+        (16000, 300)
+    );
+    t.task(A, "factory", &"x".repeat(300)).await;
     let (s, v) = t
         .call(
             "PATCH",
             &format!("/v1/tasks/{id}"),
             Some(A),
             Some(json!({
-                "agent": A, "version": t.get_task(&id).await["version"], "title": "y".repeat(120),
+                "agent": A, "version": t.get_task(&id).await["version"], "title": "y".repeat(300),
             })),
         )
         .await;
@@ -2300,7 +2303,7 @@ async fn titles_and_text_are_checked() {
         "POST",
         &format!("/v1/tasks/{id}/notes"),
         Some(A),
-        Some(json!({ "agent": A, "kind": "finding", "text": "x".repeat(1500) })),
+        Some(json!({ "agent": A, "kind": "finding", "text": "x".repeat(16000) })),
     )
     .await;
     let note = t

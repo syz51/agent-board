@@ -6,7 +6,9 @@ pub const ASK_OPTION_CHARS_MAX: usize = 60;
 /// Longest quote of the user's words on an approved board change, in characters.
 pub const APPROVAL_SAID_CHARS_MAX: usize = 500;
 /// Longest evidence value (a check command, commit, PR or artifact), in characters.
-pub const EVIDENCE_VALUE_CHARS_MAX: usize = 500;
+/// Kept above [`RESOLUTION_REASON_CHARS_MAX`] plus the longest `"feedback <kind> to <task>: "`
+/// prefix so a maximum-length resolution reason fits one evidence value unclipped.
+pub const EVIDENCE_VALUE_CHARS_MAX: usize = 2100;
 /// Most evidence items (checks, commits, PRs and artifacts combined) accepted by `task_done`.
 pub const EVIDENCE_ITEMS_MAX: usize = 20;
 /// Longest agent title (a thread's title), in characters.
@@ -17,7 +19,7 @@ pub const NATIVE_ID_CHARS_MAX: usize = 300;
 pub const T3_LINK_PREFIX: &str = "https://";
 /// Longest feedback resolution `reason`, in characters: with its prefix it stays one
 /// evidence value.
-pub const RESOLUTION_REASON_CHARS_MAX: usize = 280;
+pub const RESOLUTION_REASON_CHARS_MAX: usize = 2000;
 
 /// Where a feedback report's text goes when it is over the limit.
 pub const FEEDBACK_LONGER_TEXT_GOES: &str =
@@ -161,5 +163,17 @@ mod tests {
             long.next_or(Some("elsewhere")),
             "shorten cwd to at most 2 characters, or elsewhere"
         );
+    }
+
+    #[test]
+    fn resolution_reason_with_prefix_fits_evidence_value() {
+        // Longest non-re-resolve prefix: "feedback duplicate to <40-slug>-<20-u64>: " (85 chars).
+        let max_prefix = "feedback duplicate to ".len() + 40 + 1 + 20 + ": ".len();
+        assert!(
+            EVIDENCE_VALUE_CHARS_MAX >= RESOLUTION_REASON_CHARS_MAX + max_prefix,
+            "EVIDENCE_VALUE_CHARS_MAX ({EVIDENCE_VALUE_CHARS_MAX}) must hold \
+             RESOLUTION_REASON_CHARS_MAX ({RESOLUTION_REASON_CHARS_MAX}) + {max_prefix}-char prefix"
+        );
+        assert_eq!(ASK_OPTION_CHARS_MAX, 60);
     }
 }

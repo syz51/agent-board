@@ -3107,15 +3107,15 @@ async fn a_cut_full_snapshot_shortens_the_handoff_before_dropping_alerts() {
 }
 
 #[tokio::test]
-async fn raised_120_char_titles_are_cut_in_snapshots_and_long_handoff_next_shortens_under_cap() {
+async fn raised_300_char_titles_are_cut_in_snapshots_and_long_handoff_next_shortens_under_cap() {
     let t = T::new();
     t.register(ME, Some(REPO), None).await;
     t.board("factory", &[REPO]).await;
-    // 120-char titles are accepted by the server, while snapshots keep cutting titles to 80 chars.
+    // 300-char titles are accepted by the server, while snapshots keep cutting titles to 80 chars.
     let mut ids = Vec::new();
     for i in 0..10 {
-        let title = format!("Task {i:02} {}", "t".repeat(112));
-        assert_eq!(title.chars().count(), 120);
+        let title = format!("Task {i:02} {}", "t".repeat(292));
+        assert_eq!(title.chars().count(), 300);
         let id = t.task(ME, "factory", &title).await;
         assert!(t.claim(ME, &id).await.0.is_success());
         if i < 9 {
@@ -3124,17 +3124,17 @@ async fn raised_120_char_titles_are_cut_in_snapshots_and_long_handoff_next_short
         }
         ids.push(id);
     }
-    // A 600-char `next` shortens to 100 chars when `mine` + handoff still exceed the 2000-char cap.
-    let next = format!("resume here {}", "z".repeat(588));
-    assert_eq!(next.chars().count(), 600);
+    // A 2000-char `next` shortens to 100 chars when `mine` + handoff still exceed the 2000-char cap.
+    let next = format!("resume here {}", "z".repeat(1988));
+    assert_eq!(next.chars().count(), 2000);
     t.ok(
         "PUT",
         &format!("/v1/agents/{ME}/handoff"),
         Some(ME),
         Some(json!({
-            "now": "n".repeat(800),
+            "now": "n".repeat(4000),
             "next": next,
-            "blockers": "b".repeat(600),
+            "blockers": "b".repeat(2000),
         })),
     )
     .await;
