@@ -583,6 +583,7 @@ impl LocalDb {
             "workers",
             "worker_retry",
             "worker_skips",
+            "pending_empty_worktrees",
             "usage_stops",
             "holds",
             "hold_notes",
@@ -618,6 +619,9 @@ impl LocalDb {
                 "workers" => state.workers = partial.workers,
                 "worker_retry" => state.worker_retry = partial.worker_retry,
                 "worker_skips" => state.worker_skips = partial.worker_skips,
+                "pending_empty_worktrees" => {
+                    state.pending_empty_worktrees = partial.pending_empty_worktrees;
+                }
                 "usage_stops" => state.usage_stops = partial.usage_stops,
                 "holds" => state.holds = partial.holds,
                 "hold_notes" => state.hold_notes = partial.hold_notes,
@@ -1801,6 +1805,12 @@ fn write_watch_state_tx(
     set_kv_json(tx, "workers", &state.workers, now_ms)?;
     set_kv_json(tx, "worker_retry", &state.worker_retry, now_ms)?;
     set_kv_json(tx, "worker_skips", &state.worker_skips, now_ms)?;
+    set_kv_json(
+        tx,
+        "pending_empty_worktrees",
+        &state.pending_empty_worktrees,
+        now_ms,
+    )?;
     set_kv_json(tx, "usage_stops", &state.usage_stops, now_ms)?;
     set_kv_json(tx, "holds", &state.holds, now_ms)?;
     set_kv_json(tx, "hold_notes", &state.hold_notes, now_ms)?;
@@ -2076,6 +2086,7 @@ fn worktree_status_str(status: WorktreeStatus) -> &'static str {
         WorktreeStatus::Active => "active",
         WorktreeStatus::Released => "released",
         WorktreeStatus::DirtySkipped => "dirty_skipped",
+        WorktreeStatus::Kept => "kept",
         WorktreeStatus::CleanupError => "cleanup_error",
         WorktreeStatus::CleanupParked => "cleanup_parked",
         WorktreeStatus::Unknown => "unknown",
@@ -2087,6 +2098,7 @@ fn parse_worktree_status(raw: &str) -> WorktreeStatus {
         "active" => WorktreeStatus::Active,
         "released" => WorktreeStatus::Released,
         "dirty_skipped" => WorktreeStatus::DirtySkipped,
+        "kept" => WorktreeStatus::Kept,
         "cleanup_error" => WorktreeStatus::CleanupError,
         "cleanup_parked" => WorktreeStatus::CleanupParked,
         _ => WorktreeStatus::Unknown,
