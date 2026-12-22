@@ -192,6 +192,21 @@ fn header<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>> {
         .transpose()
 }
 
+pub(crate) fn cross_device_agent_forbidden(
+    agent: &AgentId,
+    owner_device: &DeviceName,
+    caller_device: &DeviceName,
+) -> Error {
+    forbidden(
+        format!(
+            "agent {agent} is registered on device {owner_device}, but this token belongs to device {caller_device}"
+        ),
+        format!(
+            "act as {agent} from device {owner_device}, or ask the user to move {agent} with a user token"
+        ),
+    )
+}
+
 impl FromRequestParts<AppState> for Caller {
     type Rejection = Error;
 
@@ -221,9 +236,10 @@ impl FromRequestParts<AppState> for Caller {
             .transpose()?;
         if let Some(token) = bearer {
             let hash = hash_token(token);
-            let device = state
+            let agent_id = agent.clone();
+            let (device, agent_device) = state
                 .read(move |cx| {
-                    Ok(cx
+                    let device = cx
                         .db
                         .query_row(
                             "SELECT name, user FROM devices WHERE token_hash = ?1 \
@@ -236,7 +252,22 @@ impl FromRequestParts<AppState> for Caller {
                                 ))
                             },
                         )
-                        .optional()?)
+                        .optional()?;
+                    let agent_device = match (&device, agent_id.as_ref()) {
+                        (Some((name, false)), Some(id))
+                            if id.dispatch_device().is_none_or(|owner| owner == *name) =>
+                        {
+                            cx.db
+                                .query_row(
+                                    "SELECT device FROM agents WHERE id = ?1",
+                                    [id.as_str()],
+                                    |r| parse_id::<DeviceName>(&r.get::<_, String>(0)?),
+                                )
+                                .optional()?
+                        }
+                        _ => None,
+                    };
+                    Ok((device, agent_device))
                 })
                 .await?;
             let Some((name, user)) = device else {
@@ -259,6 +290,14 @@ impl FromRequestParts<AppState> for Caller {
                         "act as your own agent; only device {owner}'s daemon acts as dispatch:{owner}"
                     ),
                 ));
+            }
+            // A non-user device token may not speak for (or re-register) an agent
+            // registered on another device; `--user` tokens are exempt.
+            if let (Some(agent_id), Some(owner_device)) = (agent.as_ref(), agent_device.as_ref())
+                && owner_device != &name
+                && !user
+            {
+                return Err(cross_device_agent_forbidden(agent_id, owner_device, &name));
             }
             return Ok(Caller {
                 role: Role::Device { name, user },
