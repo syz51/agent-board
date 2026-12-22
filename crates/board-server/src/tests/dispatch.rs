@@ -12865,3 +12865,636 @@ async fn revalidate_verdict_rejects_stale_candidate_after_concurrent_batched_ver
         "stale verdict candidate for non-primary batched task {prop2} must be rejected: {res_b:?}"
     );
 }
+
+#[tokio::test]
+async fn worker_rework_boost_prioritizes_reopened_draft_prs_within_priority_band() {
+    let t = T::new();
+    let tok = create_device(&t, "mac-rework").await;
+    t.register(WORKER, Some(REPO), None).await;
+    t.register(REVIEWER, Some(REPO), None).await;
+    t.register(DISPATCH_MAC, Some(REPO), None).await;
+    autopilot_board(&t, "rw", &[REPO], 4).await;
+
+    // 1. Create a fresh P1 unranked task and several P2 tasks covering all rework triggers
+    //    plus negative controls (fresh PR mention, spoofed non-dispatcher review: void, and
+    //    pre-start failed worker run with an earlier PR mention).
+    let fresh_p1 = t
+        .task_with(
+            WORKER,
+            json!({ "board": "rw", "title": "Fresh P1 unranked", "priority": "p1", "size": "l" }),
+        )
+        .await;
+    let fresh_p2_r1 = t
+        .task_with(
+            WORKER,
+            json!({ "board": "rw", "title": "Fresh P2 rank 1", "priority": "p2", "rank": 1 }),
+        )
+        .await;
+    let fresh_mentions_pr_r2 = t
+        .task_with(
+            WORKER,
+            json!({ "board": "rw", "title": "Fresh P2 mentioning old PR", "priority": "p2", "rank": 2 }),
+        )
+        .await;
+    let spoofed_void_r3 = t
+        .task_with(
+            WORKER,
+            json!({ "board": "rw", "title": "Fresh P2 with spoofed void", "priority": "p2", "rank": 3 }),
+        )
+        .await;
+    let prestart_fail_r4 = t
+        .task_with(
+            WORKER,
+            json!({ "board": "rw", "title": "Fresh P2 pre-start spawn fail", "priority": "p2", "rank": 4 }),
+        )
+        .await;
+    let void_conflict_r10 = t
+        .task_with(
+            WORKER,
+            json!({ "board": "rw", "title": "Reopened via dispatcher void", "priority": "p2", "rank": 10 }),
+        )
+        .await;
+    let review_fail_r14 = t
+        .task_with(
+            WORKER,
+            json!({ "board": "rw", "title": "Reopened via review fail", "priority": "p2", "rank": 14 }),
+        )
+        .await;
+    let conflict_rework_unranked = t
+        .task_with(
+            WORKER,
+            json!({ "board": "rw", "title": "Unranked conflict rework", "priority": "p2", "size": "l" }),
+        )
+        .await;
+    let prior_worker_pr_unranked = t
+        .task_with(
+            WORKER,
+            json!({ "board": "rw", "title": "Unranked prior worker + PR", "priority": "p2", "size": "l" }),
+        )
+        .await;
+
+    // Negative control A: fresh task whose note mentions an unrelated PR URL (never worked).
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{fresh_mentions_pr_r2}/notes"),
+        Some(REVIEWER),
+        Some(json!({
+            "agent": REVIEWER,
+            "kind": "decision",
+            "text": "verdict: accept (follow-up to https://github.com/example/repo/pull/1)"
+        })),
+    )
+    .await;
+
+    // Negative control B: non-dispatcher `review: void` must NOT grant rework boost.
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{spoofed_void_r3}/notes"),
+        Some(WORKER),
+        Some(json!({
+            "agent": WORKER,
+            "kind": "decision",
+            "text": "review: void. Unauthorized."
+        })),
+    )
+    .await;
+
+    // Negative control C: proposal note mentions an old PR, then a managed worker run fails
+    // before starting (`started_at IS NULL`) and its spawn backoff expires -> still NOT rework.
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{prestart_fail_r4}/notes"),
+        Some(REVIEWER),
+        Some(json!({
+            "agent": REVIEWER,
+            "kind": "note",
+            "text": "Related historical PR https://github.com/example/repo/pull/2"
+        })),
+    )
+    .await;
+    t.advance(TimeDelta::minutes(1));
+    let (s, pre_run) = send_as(
+        &t,
+        &tok,
+        "POST",
+        "/v1/runs",
+        None,
+        Some(json!({
+            "device": "mac-rework",
+            "board": "rw",
+            "task_id": prestart_fail_r4,
+            "kind": "worker",
+            "runner": "acp",
+            "title": "pre-start fail test"
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{pre_run}");
+    let pre_run_id = pre_run["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{pre_run_id}"),
+            None,
+            Some(json!({ "state": "failed" })),
+        )
+        .await
+        .0,
+        200
+    );
+    // Advance past fast spawn-failure backoff window (30s) so `prestart_fail_r4` is eligible.
+    t.advance(TimeDelta::minutes(10));
+
+    // Rework trigger 1: LLM review judge `review: fail` decision note (rank 14).
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{review_fail_r14}/notes"),
+        Some(REVIEWER),
+        Some(json!({
+            "agent": REVIEWER,
+            "kind": "decision",
+            "text": "review: fail. Address missing edge-case test on PR #387."
+        })),
+    )
+    .await;
+
+    // Rework trigger 2: deterministic pre-review `decision: review: fail (conflict rework)`.
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{conflict_rework_unranked}/notes"),
+        Some(DISPATCH_MAC),
+        Some(json!({
+            "agent": DISPATCH_MAC,
+            "kind": "decision",
+            "text": "decision: review: fail (conflict rework). Skipped LLM review judge: pull request https://github.com/example/repo/pull/404 reports CONFLICTING/DIRTY merge state."
+        })),
+    )
+    .await;
+
+    // Rework trigger 3: deterministic post-pass `decision: review: void` from dispatcher.
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{void_conflict_r10}/notes"),
+        Some(DISPATCH_MAC),
+        Some(json!({
+            "agent": DISPATCH_MAC,
+            "kind": "decision",
+            "text": "decision: review: void. The dispatcher set this task open for a new worker: PR conflicts with main."
+        })),
+    )
+    .await;
+
+    // Rework trigger 4: prior worker claim + PR URL note posted during/after work, then released.
+    assert!(
+        t.claim(WORKER, &prior_worker_pr_unranked)
+            .await
+            .0
+            .is_success()
+    );
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{prior_worker_pr_unranked}/notes"),
+        Some(WORKER),
+        Some(json!({
+            "agent": WORKER,
+            "kind": "note",
+            "text": "Opened draft PR https://github.com/example/repo/pull/501 before pausing."
+        })),
+    )
+    .await;
+    assert_eq!(
+        t.patch(
+            WORKER,
+            &prior_worker_pr_unranked,
+            json!({ "status": "open" })
+        )
+        .await
+        .0
+        .as_u16(),
+        200
+    );
+
+    // Round 1: claim top 4 workers.
+    // Expected strict order:
+    //   1. `fresh_p1` (P1 always beats P2 rework — bounded within priority band!)
+    //   2. `void_conflict_r10` (P2 rework rank 10)
+    //   3. `review_fail_r14` (P2 rework rank 14)
+    //   4. `conflict_rework_unranked` (P2 rework unranked — beats `fresh_p2_r1`!)
+    let (s, r1) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-rework",
+            "free_units": 16,
+            "runners": ["acp"],
+            "repos": [REPO],
+            "supported_kinds": ["worker"],
+            "max_claims": 4
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{r1}");
+    let claimed1 = r1["claimed"].as_array().unwrap();
+    let ids1: Vec<&str> = claimed1
+        .iter()
+        .map(|c| c["task_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids1,
+        [
+            fresh_p1.as_str(),
+            void_conflict_r10.as_str(),
+            review_fail_r14.as_str(),
+            conflict_rework_unranked.as_str(),
+        ],
+        "expected P1 fresh > P2 rework rank 10 > P2 rework rank 14 > P2 rework unranked: {r1}"
+    );
+    assert!(
+        claimed1[0]["score_breakdown"]["rank"].as_f64().unwrap() < 2_450.0,
+        "fresh P1 must not get rework boost: {}",
+        claimed1[0]["score_breakdown"]
+    );
+    for (idx, claim) in claimed1.iter().enumerate().skip(1) {
+        assert!(
+            claim["score_breakdown"]["rank"].as_f64().unwrap() >= 2_450.0,
+            "rework claim #{idx} must include WORKER_REWORK_BOOST: {}",
+            claim["score_breakdown"]
+        );
+    }
+
+    // Verify Trail Rule `run_created` event carries `"rework": true` for rework runs only.
+    let events = t.ok("GET", "/v1/events?limit=200", None, None).await;
+    let run_events = events["events"].as_array().unwrap();
+    let fresh_p1_run_id = claimed1[0]["run"]["id"].as_str().unwrap();
+    let rework_run_id = claimed1[2]["run"]["id"].as_str().unwrap();
+    let fresh_evt = run_events
+        .iter()
+        .find(|e| e["type"] == "run_created" && e["payload"]["run_id"] == fresh_p1_run_id)
+        .unwrap();
+    let rework_evt = run_events
+        .iter()
+        .find(|e| e["type"] == "run_created" && e["payload"]["run_id"] == rework_run_id)
+        .unwrap();
+    assert!(fresh_evt["payload"].get("rework").is_none());
+    assert_eq!(rework_evt["payload"]["rework"], true);
+
+    // Close the first 4 claimed tasks so we can inspect the exact remaining queue order:
+    // `prior_worker_pr_unranked` (rework!) MUST beat `fresh_p2_r1`, and all three negative
+    // controls (`rank 2, 3, 4`) MUST stay behind `fresh_p2_r1` without any rework boost.
+    for c in claimed1 {
+        let rid = c["run"]["id"].as_str().unwrap();
+        let tid = c["task_id"].as_str().unwrap();
+        assert_eq!(
+            send_as(
+                &t,
+                &tok,
+                "PATCH",
+                &format!("/v1/runs/{rid}"),
+                None,
+                Some(json!({ "state": "cancelled" })),
+            )
+            .await
+            .0,
+            200
+        );
+        assert_eq!(
+            t.patch(
+                WORKER,
+                tid,
+                json!({ "status": "dropped", "reason": "test cleanup" }),
+            )
+            .await
+            .0
+            .as_u16(),
+            200
+        );
+    }
+
+    let (s, r2) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-rework",
+            "free_units": 16,
+            "runners": ["acp"],
+            "repos": [REPO],
+            "supported_kinds": ["worker"],
+            "max_claims": 4
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{r2}");
+    let claimed2 = r2["claimed"].as_array().unwrap();
+    let ids2: Vec<&str> = claimed2
+        .iter()
+        .map(|c| c["task_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids2,
+        [
+            prior_worker_pr_unranked.as_str(),
+            fresh_p2_r1.as_str(),
+            fresh_mentions_pr_r2.as_str(),
+            spoofed_void_r3.as_str(),
+        ],
+        "prior worker + PR must beat fresh rank 1, while negative controls keep fresh rank order: {r2}"
+    );
+    assert!(
+        claimed2[0]["score_breakdown"]["rank"].as_f64().unwrap() >= 2_450.0,
+        "prior worker + PR must get WORKER_REWORK_BOOST: {}",
+        claimed2[0]["score_breakdown"]
+    );
+    for (idx, claim) in claimed2.iter().enumerate().skip(1) {
+        assert!(
+            claim["score_breakdown"]["rank"].as_f64().unwrap() <= 2_400.0,
+            "fresh/negative claim #{idx} must NOT get rework boost: {}",
+            claim["score_breakdown"]
+        );
+    }
+
+    // Verify `prestart_fail_r4` also has no rework boost.
+    for c in claimed2 {
+        let rid = c["run"]["id"].as_str().unwrap();
+        let tid = c["task_id"].as_str().unwrap();
+        assert_eq!(
+            send_as(
+                &t,
+                &tok,
+                "PATCH",
+                &format!("/v1/runs/{rid}"),
+                None,
+                Some(json!({ "state": "cancelled" })),
+            )
+            .await
+            .0,
+            200
+        );
+        assert_eq!(
+            t.patch(
+                WORKER,
+                tid,
+                json!({ "status": "dropped", "reason": "test cleanup" }),
+            )
+            .await
+            .0
+            .as_u16(),
+            200
+        );
+    }
+    let (s, r3) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-rework",
+            "free_units": 8,
+            "runners": ["acp"],
+            "repos": [REPO],
+            "supported_kinds": ["worker"],
+            "max_claims": 1
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{r3}");
+    let c3 = &r3["claimed"][0];
+    assert_eq!(c3["task_id"], prestart_fail_r4);
+    assert!(
+        c3["score_breakdown"]["rank"].as_f64().unwrap() <= 2_100.0,
+        "pre-start spawn failure with old PR note must NOT get rework boost: {}",
+        c3["score_breakdown"]
+    );
+}
+
+#[tokio::test]
+async fn worker_rework_boost_never_inverts_expedited_bands() {
+    let t = T::new();
+    let tok = create_device(&t, "mac-rw-exp").await;
+    t.register(WORKER, Some(REPO), None).await;
+    t.register(REVIEWER, Some(REPO), None).await;
+    autopilot_board(&t, "rwexp", &[REPO], 4).await;
+
+    let normal_p1_rework = t
+        .task_with(
+            WORKER,
+            json!({ "board": "rwexp", "title": "Normal P1 rework rank 1", "priority": "p1", "rank": 1 }),
+        )
+        .await;
+    let exp_p3_fresh = t
+        .task_with(
+            WORKER,
+            json!({ "board": "rwexp", "title": "Expedited P3 fresh", "priority": "p3", "size": "l" }),
+        )
+        .await;
+    let exp_p2_fresh_r1 = t
+        .task_with(
+            WORKER,
+            json!({ "board": "rwexp", "title": "Expedited P2 fresh rank 1", "priority": "p2", "rank": 1 }),
+        )
+        .await;
+    let exp_p2_rework_unranked = t
+        .task_with(
+            WORKER,
+            json!({ "board": "rwexp", "title": "Expedited P2 rework unranked", "priority": "p2", "size": "l" }),
+        )
+        .await;
+    let exp_p1_fresh = t
+        .task_with(
+            WORKER,
+            json!({ "board": "rwexp", "title": "Expedited P1 fresh", "priority": "p1", "size": "l" }),
+        )
+        .await;
+
+    for tid in [
+        &exp_p3_fresh,
+        &exp_p2_fresh_r1,
+        &exp_p2_rework_unranked,
+        &exp_p1_fresh,
+    ] {
+        let ver = t.get_task(tid).await["version"].as_i64().unwrap();
+        let (s, v) = t
+            .as_user(
+                "PATCH",
+                &format!("/v1/tasks/{tid}"),
+                Some(json!({ "version": ver, "expedited": true })),
+            )
+            .await;
+        assert_eq!(s.as_u16(), 200, "{v}");
+    }
+
+    for tid in [&normal_p1_rework, &exp_p2_rework_unranked] {
+        t.ok(
+            "POST",
+            &format!("/v1/tasks/{tid}/notes"),
+            Some(REVIEWER),
+            Some(json!({
+                "agent": REVIEWER,
+                "kind": "decision",
+                "text": "review: fail. Rework required."
+            })),
+        )
+        .await;
+    }
+
+    // Claim top 4:
+    //   1. `exp_p1_fresh` (expedited P1 > expedited P2 rework)
+    //   2. `exp_p2_rework_unranked` (expedited P2 rework > expedited P2 fresh rank 1)
+    //   3. `exp_p2_fresh_r1` (expedited P2 fresh > expedited P3 fresh)
+    //   4. `exp_p3_fresh` (expedited P3 fresh > normal P1 rework rank 1!)
+    let (s, r) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-rw-exp",
+            "free_units": 16,
+            "runners": ["acp"],
+            "repos": [REPO],
+            "supported_kinds": ["worker"],
+            "max_claims": 4
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{r}");
+    let ids: Vec<&str> = r["claimed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["task_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            exp_p1_fresh.as_str(),
+            exp_p2_rework_unranked.as_str(),
+            exp_p2_fresh_r1.as_str(),
+            exp_p3_fresh.as_str(),
+        ],
+        "rework boost must stay strictly inside expedited and priority bands: {r}"
+    );
+    assert!(!ids.contains(&normal_p1_rework.as_str()));
+}
+
+#[tokio::test]
+async fn worker_rework_boost_requires_pr_for_prior_started_worker_run() {
+    let t = T::new();
+    let tok = create_device(&t, "mac-rw-run").await;
+    t.register(WORKER, Some(REPO), None).await;
+    autopilot_board(&t, "rwrun", &[REPO], 3).await;
+
+    let fresh_r1 = t
+        .task_with(
+            WORKER,
+            json!({ "board": "rwrun", "title": "Fresh rank 1", "priority": "p2", "rank": 1 }),
+        )
+        .await;
+    let started_no_pr = t
+        .task_with(
+            WORKER,
+            json!({ "board": "rwrun", "title": "Prior run without PR", "priority": "p2", "rank": 5 }),
+        )
+        .await;
+    let started_with_pr = t
+        .task_with(
+            WORKER,
+            json!({ "board": "rwrun", "title": "Prior run with PR", "priority": "p2", "size": "l" }),
+        )
+        .await;
+
+    // Both `started_no_pr` and `started_with_pr` have a started managed worker run (`leased ->
+    // running -> failed`, without `task_claimed`), but only `started_with_pr` posted a PR URL.
+    for (tid, post_pr) in [(&started_no_pr, false), (&started_with_pr, true)] {
+        let (s, run) = send_as(
+            &t,
+            &tok,
+            "POST",
+            "/v1/runs",
+            None,
+            Some(json!({
+                "device": "mac-rw-run",
+                "board": "rwrun",
+                "task_id": tid,
+                "kind": "worker",
+                "runner": "acp",
+                "title": "prior worker run"
+            })),
+        )
+        .await;
+        assert_eq!(s, 200, "{run}");
+        let rid = run["id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            send_as(
+                &t,
+                &tok,
+                "PATCH",
+                &format!("/v1/runs/{rid}"),
+                None,
+                Some(json!({ "state": "running", "agent_id": WORKER })),
+            )
+            .await
+            .0,
+            200
+        );
+        if post_pr {
+            t.ok(
+                "POST",
+                &format!("/v1/tasks/{tid}/notes"),
+                Some(WORKER),
+                Some(json!({
+                    "agent": WORKER,
+                    "kind": "note",
+                    "text": "Opened draft PR https://github.com/example/repo/pull/777"
+                })),
+            )
+            .await;
+        }
+        // Advance past fast-spawn-fail threshold (30s) before failing so no spawn backoff applies.
+        t.advance(TimeDelta::minutes(2));
+        assert_eq!(
+            send_as(
+                &t,
+                &tok,
+                "PATCH",
+                &format!("/v1/runs/{rid}"),
+                None,
+                Some(json!({ "state": "failed" })),
+            )
+            .await
+            .0,
+            200
+        );
+    }
+
+    let (s, r) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-rw-run",
+            "free_units": 12,
+            "runners": ["acp"],
+            "repos": [REPO],
+            "supported_kinds": ["worker"],
+            "max_claims": 3
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{r}");
+    let claimed = r["claimed"].as_array().unwrap();
+    let ids: Vec<&str> = claimed
+        .iter()
+        .map(|c| c["task_id"].as_str().unwrap())
+        .collect();
+    // `started_with_pr` (unranked rework) beats `fresh_r1`, while `started_no_pr` (rank 5, no PR)
+    // stays behind `fresh_r1` without any rework boost.
+    assert_eq!(
+        ids,
+        [
+            started_with_pr.as_str(),
+            fresh_r1.as_str(),
+            started_no_pr.as_str(),
+        ],
+        "{r}"
+    );
+    assert!(claimed[0]["score_breakdown"]["rank"].as_f64().unwrap() >= 2_450.0);
+    assert!(claimed[1]["score_breakdown"]["rank"].as_f64().unwrap() <= 2_400.0);
+    assert!(claimed[2]["score_breakdown"]["rank"].as_f64().unwrap() <= 2_000.0);
+}
