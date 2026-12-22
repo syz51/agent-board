@@ -3217,7 +3217,7 @@ async fn reconcile_marks_stale_local_runs_terminal_on_startup_and_server_orphan(
     let device: DeviceName = "mac-air".parse().unwrap();
 
     // 1. Server run already terminal (`orphaned`) while local_runs is stuck in `running`
-    //    (exact reproduction of agent-board-590 deterministic merge rows on sunmacbook-air).
+    //    (reproduces stale deterministic merge rows left behind on a runner).
     let srv_orphaned = server
         .user_client()
         .create_run(&CreateRun {
@@ -3281,7 +3281,7 @@ async fn reconcile_marks_stale_local_runs_terminal_on_startup_and_server_orphan(
         .unwrap();
 
     // 3. Server run still `leased`, local `t3` row stuck in `intent` without `session_id`
-    //    (exact reproduction of vps-316 review intent row on sunmacbook-air).
+    //    (reproduces a stuck review intent row left behind on a runner).
     let srv_intent = server
         .user_client()
         .create_run(&CreateRun {

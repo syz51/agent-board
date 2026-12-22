@@ -14847,19 +14847,19 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
     fn tcc_repo_backoff_exponential_schedule_filtering_expiry_and_reset() {
         let t0: Timestamp = "2026-11-26T07:06:00Z".parse().unwrap();
         let mut backoff = TccRepoBackoff::default();
-        let vps_repo = "github.com/org/vps".to_owned();
+        let svc_repo = "github.com/org/svc".to_owned();
         let healthy_repo = "github.com/org/healthy".to_owned();
-        let vps_path = PathBuf::from("/Users/u/Documents/vps");
-        let repos = vec![vps_repo.clone()];
+        let svc_path = PathBuf::from("/Users/u/Documents/svc");
+        let repos = vec![svc_repo.clone()];
 
         // Attempt 1: 5m.
-        let (delay1, until1, attempts1) = backoff.next_schedule(&repos, &vps_path, t0);
+        let (delay1, until1, attempts1) = backoff.next_schedule(&repos, &svc_path, t0);
         assert_eq!(delay1, TCC_REPO_BACKOFF_FIRST);
         assert_eq!(until1, t0 + TimeDelta::minutes(5));
         assert_eq!(attempts1, 1);
         backoff.record(
             &repos,
-            vps_path.clone(),
+            svc_path.clone(),
             delay1,
             until1,
             attempts1,
@@ -14871,13 +14871,13 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                 healthy_repo.clone(),
                 PathBuf::from("/Users/u/Developer/healthy"),
             ),
-            (vps_repo.clone(), vps_path.clone()),
-            ("github.com/org/vps-alias".to_owned(), vps_path.clone()),
+            (svc_repo.clone(), svc_path.clone()),
+            ("github.com/org/svc-alias".to_owned(), svc_path.clone()),
         ]);
 
         // During backoff, the affected repo AND any sibling key sharing its path are excluded;
         // the healthy sibling remains claimable.
-        assert!(backoff.is_repo_backed_off(&vps_repo, t0 + TimeDelta::minutes(4)));
+        assert!(backoff.is_repo_backed_off(&svc_repo, t0 + TimeDelta::minutes(4)));
         assert!(!backoff.is_repo_backed_off(&healthy_repo, t0 + TimeDelta::minutes(4)));
         assert_eq!(
             backoff.filter_projects(&projects, t0 + TimeDelta::minutes(4)),
@@ -14885,53 +14885,53 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
         );
         assert!(
             backoff
-                .active_for(&[], &vps_path, t0 + TimeDelta::minutes(4))
+                .active_for(&[], &svc_path, t0 + TimeDelta::minutes(4))
                 .is_some(),
             "path lookup matches even without repo key"
         );
 
         // Once expired at `until1`, repo and sibling alias are eligible again.
-        assert!(!backoff.is_repo_backed_off(&vps_repo, until1));
+        assert!(!backoff.is_repo_backed_off(&svc_repo, until1));
         assert_eq!(
             backoff.filter_projects(&projects, until1),
             vec![
                 healthy_repo.clone(),
-                vps_repo.clone(),
-                "github.com/org/vps-alias".to_owned(),
+                svc_repo.clone(),
+                "github.com/org/svc-alias".to_owned(),
             ]
         );
 
         // Consecutive failures double up to TCC_REPO_BACKOFF_MAX (5m -> 10m -> 20m -> 30m).
-        let (delay2, until2, attempts2) = backoff.next_schedule(&repos, &vps_path, until1);
+        let (delay2, until2, attempts2) = backoff.next_schedule(&repos, &svc_path, until1);
         assert_eq!(delay2, TimeDelta::minutes(10));
         assert_eq!(attempts2, 2);
         backoff.record(
             &repos,
-            vps_path.clone(),
+            svc_path.clone(),
             delay2,
             until2,
             attempts2,
             "eintr".into(),
         );
 
-        let (delay3, until3, attempts3) = backoff.next_schedule(&repos, &vps_path, until2);
+        let (delay3, until3, attempts3) = backoff.next_schedule(&repos, &svc_path, until2);
         assert_eq!(delay3, TimeDelta::minutes(20));
         assert_eq!(attempts3, 3);
         backoff.record(
             &repos,
-            vps_path.clone(),
+            svc_path.clone(),
             delay3,
             until3,
             attempts3,
             "eintr".into(),
         );
 
-        let (delay4, until4, attempts4) = backoff.next_schedule(&repos, &vps_path, until3);
+        let (delay4, until4, attempts4) = backoff.next_schedule(&repos, &svc_path, until3);
         assert_eq!(delay4, TCC_REPO_BACKOFF_MAX);
         assert_eq!(attempts4, 4);
         backoff.record(
             &repos,
-            vps_path.clone(),
+            svc_path.clone(),
             delay4,
             until4,
             attempts4,
@@ -14940,14 +14940,14 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
 
         // Long after expiry (>= until + MAX), schedule resets cleanly to attempt 1.
         let later = until4 + TCC_REPO_BACKOFF_MAX;
-        let (delay_reset, _, attempts_reset) = backoff.next_schedule(&repos, &vps_path, later);
+        let (delay_reset, _, attempts_reset) = backoff.next_schedule(&repos, &svc_path, later);
         assert_eq!(delay_reset, TCC_REPO_BACKOFF_FIRST);
         assert_eq!(attempts_reset, 1);
 
         // Explicit clear_for (after a healthy git call) also resets immediately.
-        backoff.clear_for(&repos, &vps_path);
-        assert!(backoff.active_for(&repos, &vps_path, t0).is_none());
-        let (delay_cleared, _, attempts_cleared) = backoff.next_schedule(&repos, &vps_path, t0);
+        backoff.clear_for(&repos, &svc_path);
+        assert!(backoff.active_for(&repos, &svc_path, t0).is_none());
+        let (delay_cleared, _, attempts_cleared) = backoff.next_schedule(&repos, &svc_path, t0);
         assert_eq!(delay_cleared, TCC_REPO_BACKOFF_FIRST);
         assert_eq!(attempts_cleared, 1);
     }
@@ -14959,23 +14959,23 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
         let srv = UsageStubServer::start().await;
         let dir = tempfile::tempdir().unwrap();
         let home = Home::at(dir.path().join("home"));
-        let vps_dir = dir.path().join("Documents").join("vps");
+        let svc_dir = dir.path().join("Documents").join("svc");
         let healthy_dir = dir.path().join("Developer").join("healthy");
-        std::fs::create_dir_all(&vps_dir).unwrap();
+        std::fs::create_dir_all(&svc_dir).unwrap();
         std::fs::create_dir_all(&healthy_dir).unwrap();
         let t0: Timestamp = "2026-11-26T07:06:00Z".parse().unwrap();
 
-        let board_slug: BoardSlug = "vps".parse().unwrap();
-        let task_id: TaskId = "vps-316".parse().unwrap();
+        let board_slug: BoardSlug = "svc".parse().unwrap();
+        let task_id: TaskId = "svc-1".parse().unwrap();
         let run_id: RunId = "run-tcc-1".parse().unwrap();
-        let vps_repo = "github.com/org/vps".to_owned();
+        let svc_repo = "github.com/org/svc".to_owned();
         let healthy_repo = "github.com/org/healthy".to_owned();
 
         let board_json = serde_json::json!({
             "slug": board_slug,
-            "title": "VPS",
+            "title": "Service",
             "goal": "",
-            "repos": [vps_repo],
+            "repos": [svc_repo],
             "status": "active",
             "autopilot": true,
             "coordinator": null,
@@ -15018,7 +15018,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                         "id": task_id,
                         "board": board_slug,
                         "parent": null,
-                        "title": "Fix nginx",
+                        "title": "Fix service",
                         "body": "",
                         "acceptance": "",
                         "priority": "p2",
@@ -15029,7 +15029,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                         "blockers": [],
                         "ready": true,
                         "auto": true,
-                        "repo": vps_repo,
+                        "repo": svc_repo,
                         "version": 1,
                         "created_by": "t3:user",
                         "created_at": t0.to_rfc3339(),
@@ -15065,7 +15065,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
             dispatch_mode: DispatchMode::Pull,
             ..Config::default()
         };
-        cfg.projects.insert(vps_repo.clone(), vps_dir.clone());
+        cfg.projects.insert(svc_repo.clone(), svc_dir.clone());
         cfg.projects
             .insert(healthy_repo.clone(), healthy_dir.clone());
 
@@ -15077,22 +15077,22 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
         // Initially both repos are advertised in heartbeats.
         assert_eq!(
             daemon.build_heartbeat_at(t0).repos,
-            vec![healthy_repo.clone(), vps_repo.clone()]
+            vec![healthy_repo.clone(), svc_repo.clone()]
         );
 
-        // Record a macOS TCC privacy refusal on `vps_repo`.
+        // Record a macOS TCC privacy refusal on `svc_repo`.
         let detail = format!(
             "git rev-parse failed in {}: fatal: Unable to read current working directory: \
              Interrupted system call{}",
-            vps_dir.display(),
+            svc_dir.display(),
             crate::worktree::PRIVACY_HINT
         );
         let (until, trail_path) = daemon.record_tcc_repo_backoff(
             &board_slug,
             Some(&task_id),
             Some(&run_id),
-            std::slice::from_ref(&vps_repo),
-            &vps_dir,
+            std::slice::from_ref(&svc_repo),
+            &svc_dir,
             &detail,
             t0,
         );
@@ -15102,11 +15102,11 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
         let trail_text = std::fs::read_to_string(&trail_path).unwrap();
         let entry: serde_json::Value = serde_json::from_str(trail_text.trim()).unwrap();
         assert_eq!(entry["kind"], "tcc_repo_backoff");
-        assert_eq!(entry["board"], "vps");
-        assert_eq!(entry["task"], "vps-316");
+        assert_eq!(entry["board"], "svc");
+        assert_eq!(entry["task"], "svc-1");
         assert_eq!(entry["subject"]["backoff_secs"], 300);
         assert_eq!(entry["subject"]["attempts"], 1);
-        assert_eq!(entry["subject"]["repos"], serde_json::json!([vps_repo]));
+        assert_eq!(entry["subject"]["repos"], serde_json::json!([svc_repo]));
         assert!(
             entry["cause"]
                 .as_str()
@@ -15147,7 +15147,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                 state: RunState::Leased,
                 cost_units: 2,
                 policy_version: None,
-                title: Some("vps-316 Fix nginx".to_owned()),
+                title: Some("svc-1 Fix service".to_owned()),
                 worktree_branch: None,
                 cwd: None,
                 attach_hint: None,
@@ -15206,12 +15206,12 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
 
         // A sibling `[projects]` key pointing to the same TCC-refused checkout path must also
         // be omitted from heartbeats and dispatch/claim.
-        let alias_repo = "github.com/org/vps-alias".to_owned();
+        let alias_repo = "github.com/org/svc-alias".to_owned();
         daemon
             .ctx
             .config
             .projects
-            .insert(alias_repo.clone(), vps_dir.clone());
+            .insert(alias_repo.clone(), svc_dir.clone());
         assert_eq!(
             daemon.build_heartbeat_at(t1).repos,
             vec![healthy_repo.clone()]
@@ -15276,19 +15276,19 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
         daemon.ctx.config.board_projects.remove(&feedback_slug);
 
         // Editing `[projects]` in config.toml and calling `reload_config()` clears the backoff.
-        let moved_dir = dir.path().join("Developer").join("vps");
+        let moved_dir = dir.path().join("Developer").join("svc");
         std::fs::create_dir_all(&moved_dir).unwrap();
         std::fs::create_dir_all(home.root()).unwrap();
         std::fs::write(
             home.config_path(),
             format!(
-                "dispatch_mode = \"pull\"\n[projects]\n\"{vps_repo}\" = \"{}\"\n",
+                "dispatch_mode = \"pull\"\n[projects]\n\"{svc_repo}\" = \"{}\"\n",
                 moved_dir.display()
             ),
         )
         .unwrap();
         daemon.reload_config();
-        assert_eq!(daemon.build_heartbeat_at(t1).repos, vec![vps_repo]);
+        assert_eq!(daemon.build_heartbeat_at(t1).repos, vec![svc_repo]);
     }
 
     #[test]
