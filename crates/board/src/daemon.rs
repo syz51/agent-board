@@ -3807,6 +3807,15 @@ impl<T: T3 + 'static> Daemon<T> {
                 }
                 self.state.workers.remove(&task_id);
                 if let Some(wt_id) = worker.worktree_id.as_deref() {
+                    let source_run_id = worker.run_id.as_deref().unwrap_or(wt_id);
+                    self.stash_build_cache_before_cleanup(
+                        wt_id,
+                        std::slice::from_ref(&task_id),
+                        "worker",
+                        source_run_id,
+                        now,
+                    )
+                    .await;
                     self.cleanup_worktree(wt_id, now).await;
                 }
             }
@@ -3850,6 +3859,17 @@ impl<T: T3 + 'static> Daemon<T> {
                             .finish_local_run_by_session(thread, LocalRunState::Finished, now);
                 }
                 if let Some(wt_id) = judge.worktree_id.as_deref() {
+                    if judge.kind == JudgeKind::Review {
+                        let source_run_id = judge.run_id.as_deref().unwrap_or(wt_id);
+                        self.stash_build_cache_before_cleanup(
+                            wt_id,
+                            &judge.tasks,
+                            "review",
+                            source_run_id,
+                            now,
+                        )
+                        .await;
+                    }
                     self.cleanup_worktree(wt_id, now).await;
                 }
             } else {
@@ -4286,6 +4306,12 @@ impl<T: T3 + 'static> Daemon<T> {
                         )
                     });
                     merge_deferred_this_tick.insert(task_id.clone(), stamp);
+                }
+                if matches!(outcome, MergeOutcome::MergedAndDone { .. }) {
+                    let slug = project_for_task_config(&config_snapshot, &board, None)
+                        .map(|(rk, p)| crate::worktree::repo_slug(rk.as_deref(), &p))
+                        .unwrap_or_else(|| crate::worktree::repo_slug(None, &home_root));
+                    let _ = self.worktrees.remove_task_build_cache(&slug, task_id).await;
                 }
                 if let Some(pending) = finish_claimed_merge_run(
                     self.client(),
@@ -5041,7 +5067,7 @@ impl<T: T3 + 'static> Daemon<T> {
                         .ctx
                         .config
                         .base_branch(&board.slug, repo_key.as_deref());
-                    let (wt, worktree_note) = self
+                    let (wt, mut worktree_note) = self
                         .prepare_after_merge_worktree(
                             &detail.task.id,
                             &project,
@@ -5052,6 +5078,19 @@ impl<T: T3 + 'static> Daemon<T> {
                             now,
                         )
                         .await?;
+                    if runner_kind == "t3"
+                        && wt.is_some()
+                        && let Some(cache_note) = self
+                            .t3_review_build_cache_note(
+                                &project,
+                                repo_key.as_deref(),
+                                &tasks,
+                                run_id.as_str(),
+                            )
+                            .await
+                    {
+                        worktree_note = Some(append_worktree_note(worktree_note, &cache_note));
+                    }
                     let brief = crate::brief::judge_brief_with_options(
                         crate::brief::JudgeKind::AfterMerge,
                         &board.slug,
@@ -5085,7 +5124,7 @@ impl<T: T3 + 'static> Daemon<T> {
                         .chain(std::iter::once(detail.task.updated_at))
                         .max()
                         .unwrap_or(detail.task.updated_at);
-                    let (wt, worktree_note, pr_view) = match self
+                    let (wt, mut worktree_note, pr_view) = match self
                         .prepare_claimed_review_worktree(
                             board,
                             detail,
@@ -5272,6 +5311,19 @@ impl<T: T3 + 'static> Daemon<T> {
                             ));
                         }
                     };
+                    if runner_kind == "t3"
+                        && wt.is_some()
+                        && let Some(cache_note) = self
+                            .t3_review_build_cache_note(
+                                &project,
+                                repo_key.as_deref(),
+                                &tasks,
+                                run_id.as_str(),
+                            )
+                            .await
+                    {
+                        worktree_note = Some(append_worktree_note(worktree_note, &cache_note));
+                    }
                     let brief = crate::brief::judge_brief_with_options(
                         crate::brief::JudgeKind::Review,
                         &board.slug,
@@ -5419,6 +5471,22 @@ impl<T: T3 + 'static> Daemon<T> {
                 .create(&project, repo_key.as_deref(), run_id.as_str(), spec, now)
                 .await
                 .context("creating daemon-managed worktree")?;
+            if claimed.run.kind == RunKind::Review {
+                let seed_tasks: Vec<TaskId> = if claimed.tasks.is_empty() {
+                    claimed.task_id.iter().cloned().collect()
+                } else {
+                    claimed.tasks.clone()
+                };
+                self.seed_review_worktree_build_cache(
+                    &project,
+                    repo_key.as_deref(),
+                    &seed_tasks,
+                    run_id.as_str(),
+                    &managed.path,
+                    now,
+                )
+                .await;
+            }
             worktree_id = Some(managed.id);
             worktree_path = Some(managed.path.clone());
             branch = Some(managed.branch);
@@ -6473,6 +6541,21 @@ impl<T: T3 + 'static> Daemon<T> {
                         let _ =
                             self.enqueue_transcript_archive(&run_id, Some(run.board.clone()), now);
                         if let Some(wt_id) = run.worktree_id.as_deref() {
+                            if matches!(run.kind, RunKind::Worker | RunKind::Review) {
+                                let stash_tasks: Vec<TaskId> = if run.tasks.is_empty() {
+                                    run.task_id.iter().cloned().collect()
+                                } else {
+                                    run.tasks.clone()
+                                };
+                                self.stash_build_cache_before_cleanup(
+                                    wt_id,
+                                    &stash_tasks,
+                                    run_kind_str(run.kind),
+                                    run_id.as_str(),
+                                    now,
+                                )
+                                .await;
+                            }
                             self.cleanup_worktree(wt_id, now).await;
                         }
                     }
@@ -6627,6 +6710,21 @@ impl<T: T3 + 'static> Daemon<T> {
                 }
                 let _ = self.enqueue_transcript_archive(&run_id, Some(run.board.clone()), now);
                 if let Some(wt_id) = run.worktree_id.as_deref() {
+                    if matches!(run.kind, RunKind::Worker | RunKind::Review) {
+                        let stash_tasks: Vec<TaskId> = if run.tasks.is_empty() {
+                            run.task_id.iter().cloned().collect()
+                        } else {
+                            run.tasks.clone()
+                        };
+                        self.stash_build_cache_before_cleanup(
+                            wt_id,
+                            &stash_tasks,
+                            run_kind_str(run.kind),
+                            run_id.as_str(),
+                            now,
+                        )
+                        .await;
+                    }
                     self.cleanup_worktree(wt_id, now).await;
                 }
             }
@@ -8841,8 +8939,325 @@ impl<T: T3 + 'static> Daemon<T> {
                     .filter_map(|r| r.worktree_id.clone()),
             )
             .collect();
+        if let Ok(records) = self.worktrees.records() {
+            for record in records {
+                if active.contains(&record.id) || !record.is_cleanup_due(now) {
+                    continue;
+                }
+                if let Ok(Some(local_run)) = self.db.get_local_run(&record.id)
+                    && matches!(local_run.kind.as_str(), "worker" | "review" | "after-merge")
+                    && let Some(task_id) = local_run.task_id.as_ref()
+                {
+                    self.stash_build_cache_before_cleanup(
+                        &record.id,
+                        std::slice::from_ref(task_id),
+                        &local_run.kind,
+                        &local_run.run_id,
+                        now,
+                    )
+                    .await;
+                }
+            }
+        }
         if let Err(err) = self.worktrees.cleanup_ended(&active, now).await {
             tracing::warn!("cleaning up ended worktrees: {err:#}");
+        }
+        if let Err(err) = self.worktrees.prune_build_cache(now).await {
+            tracing::warn!("pruning build cache: {err:#}");
+        }
+    }
+
+    /// Collects candidate `target/` build-cache directories for a review of `tasks`, ordered
+    /// newest-first across `local_runs`, live in-memory runs, and the per-task stashed CoW
+    /// build cache. Never returns `project`'s shared `target/` or `exclude_worktree`'s own
+    /// `target/`.
+    pub(super) async fn collect_review_build_cache_candidates(
+        &self,
+        project: &Path,
+        repo_key: Option<&str>,
+        tasks: &[TaskId],
+        exclude_run_id: &str,
+        exclude_worktree: Option<&Path>,
+    ) -> Vec<crate::worktree::BuildCacheCandidate> {
+        let slug = crate::worktree::repo_slug(repo_key, project);
+        let canon_project = std::fs::canonicalize(project).ok();
+        let canon_exclude = exclude_worktree.and_then(|p| std::fs::canonicalize(p).ok());
+        let is_excluded_wt = |wt: &Path| {
+            let canon_wt = std::fs::canonicalize(wt).ok();
+            let same_project = match (canon_wt.as_deref(), canon_project.as_deref()) {
+                (Some(a), Some(b)) => a == b,
+                _ => wt == project,
+            };
+            let same_exclude = exclude_worktree.is_some_and(|ex| {
+                match (canon_wt.as_deref(), canon_exclude.as_deref()) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => wt == ex,
+                }
+            });
+            same_project || same_exclude
+        };
+
+        let mut candidates: Vec<crate::worktree::BuildCacheCandidate> = Vec::new();
+        for task_id in tasks {
+            if let Ok(rows) = self.db.list_local_runs_for_task(task_id) {
+                for rec in rows {
+                    if !matches!(rec.kind.as_str(), "worker" | "review" | "after-merge") {
+                        continue;
+                    }
+                    if !exclude_run_id.is_empty() && rec.run_id == exclude_run_id {
+                        continue;
+                    }
+                    let mut wt = rec
+                        .worktree_path
+                        .filter(|p| !p.as_os_str().is_empty() && !is_excluded_wt(p));
+                    if wt.is_none()
+                        && rec.runner == "t3"
+                        && let Some(tid) = rec.session_id.as_deref()
+                        && let Ok(Ok(Some(info))) =
+                            tokio::time::timeout(self.timing.thread_check, self.t3.thread_info(tid))
+                                .await
+                    {
+                        wt = info
+                            .worktree
+                            .filter(|p| !p.as_os_str().is_empty() && !is_excluded_wt(p));
+                    }
+                    if let Some(wt_path) = wt {
+                        candidates.push(crate::worktree::BuildCacheCandidate {
+                            target_dir: wt_path.join("target"),
+                            source_label: format!("{} worktree ({})", rec.kind, rec.run_id),
+                            updated_at: rec.updated_at,
+                        });
+                    }
+                }
+            }
+
+            if let Some(worker) = self.state.workers.get(task_id)
+                && worker.run_id.as_deref() != Some(exclude_run_id)
+                && let Some(wt_path) = worker.worktree_path.as_deref()
+                && !is_excluded_wt(wt_path)
+            {
+                candidates.push(crate::worktree::BuildCacheCandidate {
+                    target_dir: wt_path.join("target"),
+                    source_label: format!(
+                        "worker worktree ({})",
+                        worker.run_id.as_deref().unwrap_or("live")
+                    ),
+                    updated_at: worker.started_at,
+                });
+            }
+
+            for judge in &self.state.judges {
+                if judge.kind != JudgeKind::Review || !judge.tasks.contains(task_id) {
+                    continue;
+                }
+                if !exclude_run_id.is_empty() && judge.run_id.as_deref() == Some(exclude_run_id) {
+                    continue;
+                }
+                if let Some(wt_path) = judge.worktree_path.as_deref()
+                    && !is_excluded_wt(wt_path)
+                {
+                    candidates.push(crate::worktree::BuildCacheCandidate {
+                        target_dir: wt_path.join("target"),
+                        source_label: format!(
+                            "review worktree ({})",
+                            judge.run_id.as_deref().unwrap_or("live")
+                        ),
+                        updated_at: judge.started_at,
+                    });
+                }
+            }
+
+            for run in self.state.managed_runs.values() {
+                if !matches!(run.kind, RunKind::Worker | RunKind::Review) {
+                    continue;
+                }
+                if !exclude_run_id.is_empty() && run.run_id.as_str() == exclude_run_id {
+                    continue;
+                }
+                let matches_task =
+                    run.task_id.as_ref() == Some(task_id) || run.tasks.contains(task_id);
+                if !matches_task {
+                    continue;
+                }
+                if let Some(wt_path) = run.worktree_path.as_deref()
+                    && !is_excluded_wt(wt_path)
+                {
+                    candidates.push(crate::worktree::BuildCacheCandidate {
+                        target_dir: wt_path.join("target"),
+                        source_label: format!(
+                            "{} worktree ({})",
+                            run_kind_str(run.kind),
+                            run.run_id
+                        ),
+                        updated_at: run.last_renewed_at.unwrap_or(run.started_at),
+                    });
+                }
+            }
+
+            if let Some(stashed) = self.worktrees.task_build_cache_candidate(&slug, task_id) {
+                candidates.push(stashed);
+            }
+        }
+
+        candidates.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.target_dir.cmp(&b.target_dir))
+        });
+
+        let mut seen = BTreeSet::new();
+        candidates.retain(|c| {
+            let key = std::fs::canonicalize(&c.target_dir).unwrap_or_else(|_| c.target_dir.clone());
+            seen.insert(key)
+        });
+        candidates
+    }
+
+    /// Seeds a freshly created daemon-managed review worktree's `target/` directory via CoW
+    /// clone before spawning the review runner. Best-effort: never blocks or fails the review
+    /// launch when no cache exists or CoW cloning is unsupported.
+    pub(super) async fn seed_review_worktree_build_cache(
+        &self,
+        project: &Path,
+        repo_key: Option<&str>,
+        tasks: &[TaskId],
+        run_id: &str,
+        dst_worktree: &Path,
+        now: Timestamp,
+    ) {
+        if tasks.is_empty() {
+            return;
+        }
+        let candidates = self
+            .collect_review_build_cache_candidates(
+                project,
+                repo_key,
+                tasks,
+                run_id,
+                Some(dst_worktree),
+            )
+            .await;
+        if candidates.is_empty() {
+            return;
+        }
+        match self
+            .worktrees
+            .seed_review_target(dst_worktree, project, &candidates, now)
+            .await
+        {
+            Ok(crate::worktree::BuildCacheSeedOutcome::Seeded {
+                source_target,
+                source_label,
+            }) => {
+                tracing::info!(
+                    "review run {run_id}: seeded {}/target via CoW clone from {source_label} ({})",
+                    dst_worktree.display(),
+                    source_target.display()
+                );
+            }
+            Ok(crate::worktree::BuildCacheSeedOutcome::NotSeeded { reason }) => {
+                tracing::debug!(
+                    "review run {run_id}: build cache not seeded into {} ({reason})",
+                    dst_worktree.display()
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "review run {run_id}: build cache seeding failed for {}: {err:#}; proceeding with empty target/",
+                    dst_worktree.display()
+                );
+            }
+        }
+    }
+
+    /// Returns a brief hint for legacy T3-managed review worktrees pointing at the newest
+    /// existing non-empty `target/` directory for `tasks`, so the T3 judge can CoW-clone it
+    /// before its first build without racing the daemon.
+    pub(super) async fn t3_review_build_cache_note(
+        &self,
+        project: &Path,
+        repo_key: Option<&str>,
+        tasks: &[TaskId],
+        exclude_run_id: &str,
+    ) -> Option<String> {
+        if tasks.is_empty() {
+            return None;
+        }
+        let candidates = self
+            .collect_review_build_cache_candidates(project, repo_key, tasks, exclude_run_id, None)
+            .await;
+        for cand in candidates {
+            let Ok(meta) = tokio::fs::symlink_metadata(&cand.target_dir).await else {
+                continue;
+            };
+            if !meta.file_type().is_dir() {
+                continue;
+            }
+            let Ok(mut rd) = tokio::fs::read_dir(&cand.target_dir).await else {
+                continue;
+            };
+            if matches!(rd.next_entry().await, Ok(Some(_))) {
+                return Some(crate::brief::review_build_cache_note(&cand.target_dir));
+            }
+        }
+        None
+    }
+
+    /// Preserves a worker or review worktree's `target/` directory in the per-task CoW build
+    /// cache right before [`Self::cleanup_worktree`] removes the worktree, so a following
+    /// review or re-review can still seed from it.
+    pub(super) async fn stash_build_cache_before_cleanup(
+        &self,
+        worktree_id: &str,
+        tasks: &[TaskId],
+        source_kind: &str,
+        source_run_id: &str,
+        now: Timestamp,
+    ) {
+        if tasks.is_empty() {
+            return;
+        }
+        let record = match self.worktrees.store().get(worktree_id) {
+            Ok(Some(rec)) => rec,
+            _ => return,
+        };
+        if !record.path.join("target").exists() {
+            return;
+        }
+        for task_id in tasks {
+            match self
+                .worktrees
+                .stash_build_cache(
+                    &record.repo_slug,
+                    task_id,
+                    &record.path,
+                    source_kind,
+                    source_run_id,
+                    now,
+                )
+                .await
+            {
+                Ok(crate::worktree::BuildCacheStashOutcome::Stashed { cache_target }) => {
+                    tracing::debug!(
+                        "stashed build cache for {task_id} from {source_kind} {source_run_id} at {}",
+                        cache_target.display()
+                    );
+                }
+                Ok(
+                    crate::worktree::BuildCacheStashOutcome::NoTarget
+                    | crate::worktree::BuildCacheStashOutcome::Unsupported { .. },
+                ) => {}
+                Ok(crate::worktree::BuildCacheStashOutcome::Failed { error }) => {
+                    tracing::warn!(
+                        "stashing build cache for {task_id} from {worktree_id} failed: {error}"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "stashing build cache for {task_id} from {worktree_id} failed: {err:#}"
+                    );
+                }
+            }
         }
     }
 
@@ -9701,6 +10116,15 @@ impl<T: T3 + 'static> Daemon<T> {
                 }
                 self.sync_resource_ledger(now);
                 if let Some(wt_id) = worker.worktree_id.as_deref() {
+                    let source_run_id = worker.run_id.as_deref().unwrap_or(wt_id);
+                    self.stash_build_cache_before_cleanup(
+                        wt_id,
+                        std::slice::from_ref(&task),
+                        "worker",
+                        source_run_id,
+                        now,
+                    )
+                    .await;
                     self.cleanup_worktree(wt_id, now).await;
                 }
             }
@@ -14355,6 +14779,17 @@ fn run_kind_str(kind: RunKind) -> &'static str {
     }
 }
 
+pub(super) fn append_worktree_note(existing: Option<String>, extra: &str) -> String {
+    match existing {
+        Some(mut prev) if !prev.trim().is_empty() => {
+            prev.push('\n');
+            prev.push_str(extra);
+            prev
+        }
+        _ => extra.to_owned(),
+    }
+}
+
 /// Classifies the reasoning-effort tier for a `RunKind::Review` judge run.
 ///
 /// Conservative policy:
@@ -16340,7 +16775,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
             "status": "active",
             "autopilot": true,
             "coordinator": null,
-            "home_devices": ["test-dev"],
+            "home_devices": ["test-mac"],
             "counts": {
                 "open": 1,
                 "doing": 0,
@@ -16501,7 +16936,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                 board: Some(board_slug.clone()),
                 task_id: Some(task_id.clone()),
                 agent_id: None,
-                device: "test-dev".parse().unwrap(),
+                device: "test-mac".parse().unwrap(),
                 kind: RunKind::Worker,
                 origin: board_proto::RunOrigin::Managed,
                 runner: "acp".to_owned(),
@@ -19602,7 +20037,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                 "status": "active",
                 "autopilot": autopilot,
                 "coordinator": null,
-                "home_devices": ["test-dev"],
+                "home_devices": ["test-mac"],
                 "counts": {
                     "open": 1, "doing": 0, "blocked": 0, "review": 0,
                     "done": 0, "dropped": 0, "ready": 1, "ready_auto": 1,
@@ -19705,7 +20140,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                 board: Some(kb_board.clone()),
                 task_id: None,
                 agent_id: None,
-                device: "test-dev".parse().unwrap(),
+                device: "test-mac".parse().unwrap(),
                 kind: RunKind::Verdict,
                 origin: board_proto::RunOrigin::Managed,
                 runner: "acp".to_owned(),
@@ -19765,7 +20200,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                 board: Some(gone_board.clone()),
                 task_id: None,
                 agent_id: None,
-                device: "test-dev".parse().unwrap(),
+                device: "test-mac".parse().unwrap(),
                 kind: RunKind::Worker,
                 origin: board_proto::RunOrigin::Managed,
                 runner: "acp".to_owned(),
@@ -21322,6 +21757,709 @@ done
         assert!(
             drops.contains("daemon_stop_acp_preempted") && drops.contains(run_id.as_str()),
             "missing daemon_stop_acp_preempted trail entry: {drops}"
+        );
+    }
+
+    #[tokio::test]
+    async fn daemon_review_build_cache_reuse_missing_and_rereview() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let now: Timestamp = "2026-12-22T12:00:00Z".parse().unwrap();
+        let t1 = now + TimeDelta::minutes(1);
+        let t2 = now + TimeDelta::minutes(2);
+        let t3 = now + TimeDelta::minutes(3);
+        let t4 = now + TimeDelta::minutes(4);
+        let t5 = now + TimeDelta::minutes(5);
+        let board_slug: BoardSlug = "agent-board".parse().unwrap();
+        let repo_key = "github.com/org/agent-board";
+
+        // Create bare origin + local project checkout with `.gitignore` (`/target`) and PR branch.
+        let origin = dir.path().join("origin.git");
+        let repo = dir.path().join("project");
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        std::fs::create_dir_all(&origin).unwrap();
+        run_git(&origin, &["init", "--bare", "--initial-branch=main"]);
+        run_git(
+            dir.path(),
+            &["clone", origin.to_str().unwrap(), repo.to_str().unwrap()],
+        );
+        std::fs::write(repo.join(".gitignore"), "/target\n").unwrap();
+        std::fs::write(repo.join("src.txt"), "main-v0\n").unwrap();
+        run_git(&repo, &["add", ".gitignore", "src.txt"]);
+        run_git(&repo, &["commit", "-m", "init"]);
+        run_git(&repo, &["push", "-u", "origin", "main"]);
+        run_git(&repo, &["checkout", "-b", "task/agent-board-506"]);
+        std::fs::write(repo.join("src.txt"), "pr-head-v1\n").unwrap();
+        run_git(&repo, &["add", "src.txt"]);
+        run_git(&repo, &["commit", "-m", "pr head"]);
+        run_git(&repo, &["push", "-u", "origin", "task/agent-board-506"]);
+        run_git(&repo, &["checkout", "main"]);
+
+        let mut cfg = Config::default();
+        cfg.projects.insert(repo_key.to_owned(), repo.clone());
+        let srv = UsageStubServer::start().await;
+        let mut daemon = srv
+            .make_daemon(
+                &home,
+                cfg,
+                UsageSource::Antigravity {
+                    cli_bin: None,
+                    snapshots: vec![],
+                },
+            )
+            .with_clock(Arc::new(move || now));
+        daemon.worktrees = daemon.worktrees.clone().with_test_copy_fallback();
+
+        let task: TaskId = "agent-board-506".parse().unwrap();
+        let task_missing: TaskId = "agent-board-507".parse().unwrap();
+
+        // 1. Live worker worktree exists with `target/` + dirty & untracked source files.
+        let worker1 = daemon
+            .worktrees
+            .create(
+                &repo,
+                Some(repo_key),
+                "run-worker-1",
+                &crate::t3::NewWorktree {
+                    base: "origin/task/agent-board-506".to_owned(),
+                    branch: "task/agent-board-506-w1".to_owned(),
+                },
+                t1,
+            )
+            .await
+            .unwrap();
+        let w1_dep = worker1
+            .path
+            .join("target")
+            .join("debug")
+            .join("deps")
+            .join("libshared.rlib");
+        std::fs::create_dir_all(w1_dep.parent().unwrap()).unwrap();
+        std::fs::write(&w1_dep, b"worker1-compiled").unwrap();
+        std::fs::write(worker1.path.join("src.txt"), "dirty-worker-edit\n").unwrap();
+        std::fs::write(worker1.path.join("untracked_leak.rs"), "leak\n").unwrap();
+        daemon
+            .db
+            .upsert_local_run(&LocalRunRecord {
+                run_id: "run-worker-1".to_owned(),
+                task_id: Some(task.clone()),
+                board: board_slug.clone(),
+                kind: "worker".to_owned(),
+                runner: "acp".to_owned(),
+                session_id: Some("sess-w1".to_owned()),
+                worktree_path: Some(worker1.path.clone()),
+                branch: Some(worker1.branch.clone()),
+                cost_units: 2,
+                pid: None,
+                process_identity: None,
+                state: LocalRunState::Finished,
+                lease_expires_at: None,
+                created_at: t1,
+                updated_at: t1,
+                meta_json: None,
+            })
+            .unwrap();
+
+        // T3 legacy fallback note points at live worker target/ when present, None when missing.
+        let t3_note = daemon
+            .t3_review_build_cache_note(&repo, Some(repo_key), std::slice::from_ref(&task), "")
+            .await
+            .expect("expected T3 build cache hint when worker target/ exists");
+        assert!(
+            t3_note.contains(&worker1.path.join("target").to_string_lossy().to_string()),
+            "unexpected T3 build cache note: {t3_note}"
+        );
+        assert!(
+            daemon
+                .t3_review_build_cache_note(
+                    &repo,
+                    Some(repo_key),
+                    std::slice::from_ref(&task_missing),
+                    "",
+                )
+                .await
+                .is_none(),
+            "expected no T3 build cache hint when worker worktree is missing"
+        );
+
+        // Review #1 starts while worker worktree exists -> seeds target/ ONLY, PR head isolated.
+        let rev1 = daemon
+            .worktrees
+            .prepare_review(
+                &repo,
+                Some(repo_key),
+                &task,
+                "run-review-1",
+                crate::worktree::ReviewTarget::PullRequest("task/agent-board-506"),
+                t2,
+            )
+            .await
+            .unwrap()
+            .expect("review 1 worktree");
+        daemon
+            .seed_review_worktree_build_cache(
+                &repo,
+                Some(repo_key),
+                std::slice::from_ref(&task),
+                "run-review-1",
+                &rev1.handle.path,
+                t2,
+            )
+            .await;
+        assert_eq!(
+            std::fs::read(
+                rev1.handle
+                    .path
+                    .join("target")
+                    .join("debug")
+                    .join("deps")
+                    .join("libshared.rlib")
+            )
+            .unwrap(),
+            b"worker1-compiled"
+        );
+        assert_eq!(
+            std::fs::read_to_string(rev1.handle.path.join("src.txt")).unwrap(),
+            "pr-head-v1\n"
+        );
+        assert!(!rev1.handle.path.join("untracked_leak.rs").exists());
+
+        // 2. Re-review #2 after Review #1 finishes and BOTH worker & review #1 worktrees are
+        //    removed: Review #1 stashes its updated build cache before cleanup, so Review #2
+        //    reuses Review #1's newer output.
+        std::fs::write(
+            rev1.handle
+                .path
+                .join("target")
+                .join("debug")
+                .join("deps")
+                .join("libshared.rlib"),
+            b"review1-updated",
+        )
+        .unwrap();
+        daemon
+            .db
+            .upsert_local_run(&LocalRunRecord {
+                run_id: "run-review-1".to_owned(),
+                task_id: Some(task.clone()),
+                board: board_slug.clone(),
+                kind: "review".to_owned(),
+                runner: "acp".to_owned(),
+                session_id: Some("sess-r1".to_owned()),
+                worktree_path: Some(rev1.handle.path.clone()),
+                branch: Some(rev1.handle.branch.clone()),
+                cost_units: 2,
+                pid: None,
+                process_identity: None,
+                state: LocalRunState::Finished,
+                lease_expires_at: None,
+                created_at: t2,
+                updated_at: t2,
+                meta_json: None,
+            })
+            .unwrap();
+        daemon
+            .stash_build_cache_before_cleanup(
+                &rev1.handle.id,
+                std::slice::from_ref(&task),
+                "review",
+                "run-review-1",
+                t3,
+            )
+            .await;
+        daemon.cleanup_worktree(&rev1.handle.id, t3).await;
+        // Also remove the dirty worker worktree so NO prior worktree exists on disk.
+        std::fs::remove_dir_all(&worker1.path).unwrap();
+        assert!(!rev1.handle.path.exists() && !worker1.path.exists());
+
+        let rev2 = daemon
+            .worktrees
+            .prepare_review(
+                &repo,
+                Some(repo_key),
+                &task,
+                "run-review-2",
+                crate::worktree::ReviewTarget::PullRequest("task/agent-board-506"),
+                t4,
+            )
+            .await
+            .unwrap()
+            .expect("review 2 worktree");
+        daemon
+            .seed_review_worktree_build_cache(
+                &repo,
+                Some(repo_key),
+                std::slice::from_ref(&task),
+                "run-review-2",
+                &rev2.handle.path,
+                t4,
+            )
+            .await;
+        assert_eq!(
+            std::fs::read(
+                rev2.handle
+                    .path
+                    .join("target")
+                    .join("debug")
+                    .join("deps")
+                    .join("libshared.rlib")
+            )
+            .unwrap(),
+            b"review1-updated"
+        );
+
+        // 3. Missing worker worktree (or worker worktree without target/) builds as today.
+        let wt_no_target = dir.path().join("worker-507-no-target");
+        std::fs::create_dir_all(&wt_no_target).unwrap();
+        daemon
+            .db
+            .upsert_local_run(&LocalRunRecord {
+                run_id: "run-worker-507".to_owned(),
+                task_id: Some(task_missing.clone()),
+                board: board_slug.clone(),
+                kind: "worker".to_owned(),
+                runner: "acp".to_owned(),
+                session_id: Some("sess-w507".to_owned()),
+                worktree_path: Some(wt_no_target),
+                branch: None,
+                cost_units: 2,
+                pid: None,
+                process_identity: None,
+                state: LocalRunState::Finished,
+                lease_expires_at: None,
+                created_at: t1,
+                updated_at: t1,
+                meta_json: None,
+            })
+            .unwrap();
+        let rev_missing = daemon
+            .worktrees
+            .prepare_review(
+                &repo,
+                Some(repo_key),
+                &task_missing,
+                "run-review-507",
+                crate::worktree::ReviewTarget::PullRequest("task/agent-board-506"),
+                t5,
+            )
+            .await
+            .unwrap()
+            .expect("missing-target review worktree");
+        daemon
+            .seed_review_worktree_build_cache(
+                &repo,
+                Some(repo_key),
+                std::slice::from_ref(&task_missing),
+                "run-review-507",
+                &rev_missing.handle.path,
+                t5,
+            )
+            .await;
+        assert!(
+            !rev_missing.handle.path.join("target").exists(),
+            "missing/empty worker target/ must leave review target/ absent"
+        );
+
+        // Trail Rule events recorded for stash and seed.
+        let events =
+            std::fs::read_to_string(home.state_dir().join("worktree-events.jsonl")).unwrap();
+        assert!(
+            events.contains("\"action\":\"build_cache_seeded\"")
+                && events.contains("\"action\":\"build_cache_stashed\""),
+            "expected build_cache_seeded and build_cache_stashed Trail Rule entries: {events}"
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_claimed_review_seeds_target_before_spawn_and_across_rereview_cleanup() {
+        use crate::runner::{FakeRunner, RunnerState, RunnerStatus};
+
+        let srv = UsageStubServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let origin = dir.path().join("origin.git");
+        let repo = dir.path().join("project");
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        std::fs::create_dir_all(&origin).unwrap();
+        run_git(&origin, &["init", "--bare", "--initial-branch=main"]);
+        run_git(
+            dir.path(),
+            &["clone", origin.to_str().unwrap(), repo.to_str().unwrap()],
+        );
+        std::fs::write(repo.join(".gitignore"), "/target\n").unwrap();
+        std::fs::write(repo.join("src.txt"), "main-v0\n").unwrap();
+        run_git(&repo, &["add", ".gitignore", "src.txt"]);
+        run_git(&repo, &["commit", "-m", "init"]);
+        run_git(&repo, &["push", "-u", "origin", "main"]);
+        run_git(&repo, &["checkout", "-b", "task/agent-board-506"]);
+        std::fs::write(repo.join("src.txt"), "pr-head-v1\n").unwrap();
+        run_git(&repo, &["add", "src.txt"]);
+        run_git(&repo, &["commit", "-m", "pr head"]);
+        run_git(&repo, &["push", "-u", "origin", "task/agent-board-506"]);
+        run_git(&repo, &["checkout", "main"]);
+
+        let t0: Timestamp = "2026-12-22T13:00:00Z".parse().unwrap();
+        let t1 = t0 + TimeDelta::minutes(1);
+        let t2 = t0 + TimeDelta::minutes(2);
+        let t3 = t0 + TimeDelta::minutes(3);
+        let t4 = t0 + TimeDelta::minutes(4);
+        let board_slug: BoardSlug = "agent-board".parse().unwrap();
+        let task_id: TaskId = "agent-board-506".parse().unwrap();
+        let repo_key = "github.com/org/agent-board".to_owned();
+
+        let board_json = serde_json::json!({
+            "slug": board_slug,
+            "title": "Agent Board",
+            "goal": "",
+            "repos": [repo_key],
+            "status": "active",
+            "autopilot": true,
+            "coordinator": null,
+            "home_devices": ["test-mac"],
+            "counts": {
+                "open": 1,
+                "doing": 0,
+                "blocked": 0,
+                "review": 0,
+                "done": 0,
+                "dropped": 0,
+                "ready": 1,
+                "ready_auto": 1,
+            },
+            "open_asks": 0,
+            "created_at": t0.to_rfc3339(),
+            "updated_at": t0.to_rfc3339(),
+        });
+        srv.responses.lock().unwrap().insert(
+            ("GET".to_owned(), format!("/v1/boards/{board_slug}")),
+            (StatusCode::OK, board_json.clone()),
+        );
+        srv.responses.lock().unwrap().insert(
+            ("GET".to_owned(), "/v1/boards".to_owned()),
+            (StatusCode::OK, serde_json::json!([board_json])),
+        );
+        srv.responses.lock().unwrap().insert(
+            ("GET".to_owned(), "/v1/runs".to_owned()),
+            (StatusCode::OK, serde_json::json!([])),
+        );
+        srv.responses.lock().unwrap().insert(
+            ("POST".to_owned(), "/v1/agents/register".to_owned()),
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "id": "dispatch:test-mac",
+                    "device": "test-mac",
+                    "runtime": "antigravity",
+                    "role": "coordinator",
+                    "state": "running",
+                    "created_at": t0.to_rfc3339(),
+                    "updated_at": t0.to_rfc3339(),
+                }),
+            ),
+        );
+        srv.responses.lock().unwrap().insert(
+            ("POST".to_owned(), format!("/v1/tasks/{task_id}/notes")),
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "id": 1,
+                    "task": task_id,
+                    "agent": "dispatch:test-dev",
+                    "kind": "note",
+                    "text": "started",
+                    "at": t0.to_rfc3339(),
+                }),
+            ),
+        );
+
+        let set_task_status = |status: &str, branch_note: Option<&str>| {
+            let notes = branch_note
+                .map(|b| {
+                    vec![serde_json::json!({
+                        "id": 10,
+                        "task": task_id,
+                        "agent": "dispatch:test-mac",
+                        "kind": "note",
+                        "text": format!("note: the dispatcher started a worker for this task on branch {b}: acp run worker"),
+                        "at": t0.to_rfc3339(),
+                    })]
+                })
+                .unwrap_or_default();
+            srv.responses.lock().unwrap().insert(
+                ("GET".to_owned(), format!("/v1/tasks/{task_id}")),
+                (
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "task": {
+                            "id": task_id,
+                            "board": board_slug,
+                            "parent": null,
+                            "title": "Build cache task",
+                            "body": "",
+                            "acceptance": "",
+                            "priority": "p2",
+                            "status": status,
+                            "blocked_reason": null,
+                            "owner": null,
+                            "owner_stale": false,
+                            "blockers": [],
+                            "ready": true,
+                            "auto": true,
+                            "repo": repo_key,
+                            "version": 1,
+                            "created_by": "t3:user",
+                            "created_at": t0.to_rfc3339(),
+                            "updated_at": t0.to_rfc3339(),
+                        },
+                        "notes": notes,
+                        "evidence": [],
+                        "blocks": [],
+                        "children": [],
+                        "history": [],
+                    }),
+                ),
+            );
+        };
+
+        let stub_run_patch = |rid: &RunId, kind: &str, at: Timestamp| {
+            srv.responses.lock().unwrap().insert(
+                ("PATCH".to_owned(), format!("/v1/runs/{rid}")),
+                (
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "id": rid,
+                        "board": board_slug,
+                        "task_id": task_id,
+                        "device": "test-mac",
+                        "kind": kind,
+                        "origin": "managed",
+                        "runner": "acp",
+                        "state": "running",
+                        "cost_units": 2,
+                        "lease_expires_at": (at + TimeDelta::minutes(3)).to_rfc3339(),
+                        "created_at": at.to_rfc3339(),
+                        "updated_at": at.to_rfc3339(),
+                    }),
+                ),
+            );
+        };
+
+        let make_claimed = |rid: &RunId, kind: RunKind, at: Timestamp| ClaimedRun {
+            run: board_proto::Run {
+                id: rid.clone(),
+                board: Some(board_slug.clone()),
+                task_id: Some(task_id.clone()),
+                agent_id: None,
+                device: "test-mac".parse().unwrap(),
+                kind,
+                origin: board_proto::RunOrigin::Managed,
+                runner: "acp".to_owned(),
+                state: RunState::Leased,
+                cost_units: 2,
+                policy_version: None,
+                title: Some(format!("{rid} test")),
+                worktree_branch: None,
+                cwd: None,
+                attach_hint: None,
+                transcript_uri: None,
+                transcript_sha256: None,
+                conflict_locks: vec![],
+                outcome: None,
+                lease_expires_at: Some(at + TimeDelta::minutes(3)),
+                started_at: None,
+                ended_at: None,
+                created_at: at,
+                updated_at: at,
+            },
+            board: board_slug.clone(),
+            task_id: Some(task_id.clone()),
+            tasks: vec![task_id.clone()],
+            score: 1.0,
+            score_breakdown: board_proto::ScoreBreakdown::default(),
+            conflict_keys: vec![],
+            housekeeping_action: None,
+        };
+
+        let fake_acp = Arc::new(FakeRunner::new("acp"));
+        let mut cfg = Config {
+            dispatch_mode: DispatchMode::Pull,
+            ..Config::default()
+        };
+        cfg.projects.insert(repo_key.clone(), repo.clone());
+        let mut daemon = srv
+            .make_daemon(&home, cfg, UsageSource::Server)
+            .with_clock(Arc::new(move || t0));
+        daemon.runners =
+            RunnerRegistry::new().with_runner(Arc::clone(&fake_acp) as Arc<dyn Runner>);
+        daemon.worktrees = daemon.worktrees.clone().with_test_copy_fallback();
+
+        // Step 1: Claim and run Worker via `execute_claimed_run`, build `target/`, then finish via `renew_runs`.
+        let w_run: RunId = "run-pull-worker-1".parse().unwrap();
+        set_task_status("open", None);
+        stub_run_patch(&w_run, "worker", t0);
+        let mut merge_deferred = BTreeMap::new();
+        daemon
+            .execute_claimed_run(
+                make_claimed(&w_run, RunKind::Worker, t0),
+                t0,
+                &mut merge_deferred,
+            )
+            .await;
+        let w_spawn = fake_acp.spawns().pop().unwrap_or_else(|| {
+            panic!(
+                "worker not spawned; requests={:?} bodies={:?}",
+                srv.requests.lock().unwrap(),
+                srv.bodies.lock().unwrap()
+            );
+        });
+        let w_dep = w_spawn
+            .workdir
+            .join("target")
+            .join("debug")
+            .join("deps")
+            .join("libworker.rlib");
+        std::fs::create_dir_all(w_dep.parent().unwrap()).unwrap();
+        std::fs::write(&w_dep, b"pull-worker-v1").unwrap();
+        fake_acp.set_status(
+            &w_spawn.handle.native_id,
+            RunnerStatus {
+                state: RunnerState::Succeeded,
+                runnable: false,
+                busy: false,
+                runtime: Some(Runtime::Antigravity),
+                workdir: Some(w_spawn.workdir.clone()),
+                runs: Some(1),
+            },
+        );
+        daemon.renew_runs(t1).await.unwrap();
+        // Worker worktree was cleaned up, yet its build cache was stashed automatically!
+        assert!(
+            !w_spawn.workdir.exists(),
+            "clean worker worktree should be removed after renew_runs"
+        );
+
+        // Step 2: Claim and start Review #1 -> `workdir/target` is seeded BEFORE `FakeRunner::spawn`!
+        let r1_run: RunId = "run-pull-review-1".parse().unwrap();
+        set_task_status("review", Some("task/agent-board-506"));
+        stub_run_patch(&r1_run, "review", t2);
+        daemon
+            .execute_claimed_run(
+                make_claimed(&r1_run, RunKind::Review, t2),
+                t2,
+                &mut merge_deferred,
+            )
+            .await;
+        let r1_spawn = fake_acp.spawns().pop().unwrap_or_else(|| {
+            panic!(
+                "review 1 not spawned; requests={:?} bodies={:?}",
+                srv.requests.lock().unwrap(),
+                srv.bodies.lock().unwrap()
+            );
+        });
+        assert_eq!(
+            std::fs::read(
+                r1_spawn
+                    .workdir
+                    .join("target")
+                    .join("debug")
+                    .join("deps")
+                    .join("libworker.rlib")
+            )
+            .unwrap(),
+            b"pull-worker-v1",
+            "Review #1 worktree must already have worker's build cache before spawn"
+        );
+        assert_eq!(
+            std::fs::read_to_string(r1_spawn.workdir.join("src.txt")).unwrap(),
+            "pr-head-v1\n"
+        );
+
+        // Step 3: Review #1 updates `target/` and finishes -> `renew_runs` stashes & cleans up.
+        std::fs::write(
+            r1_spawn
+                .workdir
+                .join("target")
+                .join("debug")
+                .join("deps")
+                .join("libreview1.rlib"),
+            b"pull-review1-v2",
+        )
+        .unwrap();
+        fake_acp.set_status(
+            &r1_spawn.handle.native_id,
+            RunnerStatus {
+                state: RunnerState::Succeeded,
+                runnable: false,
+                busy: false,
+                runtime: Some(Runtime::Antigravity),
+                workdir: Some(r1_spawn.workdir.clone()),
+                runs: Some(1),
+            },
+        );
+        daemon.renew_runs(t3).await.unwrap();
+        assert!(!r1_spawn.workdir.exists());
+
+        // Step 4: Re-review #2 starts via `execute_claimed_run` -> gets Review #1's build output!
+        let r2_run: RunId = "run-pull-review-2".parse().unwrap();
+        stub_run_patch(&r2_run, "review", t4);
+        daemon
+            .execute_claimed_run(
+                make_claimed(&r2_run, RunKind::Review, t4),
+                t4,
+                &mut merge_deferred,
+            )
+            .await;
+        let r2_spawn = fake_acp.spawns().pop().unwrap_or_else(|| {
+            panic!(
+                "review 2 not spawned; requests={:?} bodies={:?}",
+                srv.requests.lock().unwrap(),
+                srv.bodies.lock().unwrap()
+            );
+        });
+        assert_eq!(
+            std::fs::read(
+                r2_spawn
+                    .workdir
+                    .join("target")
+                    .join("debug")
+                    .join("deps")
+                    .join("libreview1.rlib")
+            )
+            .unwrap(),
+            b"pull-review1-v2",
+            "Re-review #2 worktree must reuse Review #1's build output"
         );
     }
 }

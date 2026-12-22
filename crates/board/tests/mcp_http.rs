@@ -1562,3 +1562,118 @@ fn deploy_mcp_http_example_toml_parses_cleanly() {
     assert_eq!(cfg.board_server, "http://127.0.0.1:7377");
     assert!(!cfg.allowed_redirect_prefixes.is_empty());
 }
+
+#[tokio::test]
+async fn board_status_mcp_http_shows_goal_and_bounds_200_ended_agents() {
+    let h = TestHarness::start().await;
+    let (_cid, token, _refresh) = h.complete_dcr_oauth("state-status-goal").await;
+
+    let board_client =
+        board::client::Client::new(&h.board_url, h.user_token.clone(), None, None).unwrap();
+    let slug: BoardSlug = "demo".parse().unwrap();
+    board_client
+        .create_board(&CreateBoard {
+            slug: slug.clone(),
+            title: "Demo Board".to_owned(),
+            goal: "Keep fleet status compact and clear.".to_owned(),
+            repos: vec!["github.com/example/demo".to_owned()],
+            autopilot: true,
+            home_devices: vec!["mac-runner".parse().unwrap()],
+            temporary: false,
+        })
+        .await
+        .unwrap();
+
+    // Register 200 agents on `demo`: 198 ended + 2 live (running).
+    for idx in 0..200 {
+        let agent_id: AgentId = format!("t3:agent-{idx:03}").parse().unwrap();
+        let agent_client = board_client.with_agent(Some(agent_id.clone()));
+        agent_client
+            .register(&RegisterAgent {
+                id: agent_id.clone(),
+                role: AgentRole::Worker,
+                runtime: Runtime::Antigravity,
+                device: "mac-runner".parse().unwrap(),
+                repo: None,
+                branch: None,
+                cwd: None,
+                title: None,
+                forked_from: None,
+                native_ids: Default::default(),
+            })
+            .await
+            .unwrap();
+        agent_client.join(&slug).await.unwrap();
+        if idx < 198 {
+            agent_client
+                .set_state(
+                    &agent_id,
+                    &board_proto::AgentStateUpdate {
+                        state: board_proto::AgentState::Ended,
+                        paused_until: None,
+                        said: None,
+                        token_usage: None,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+    }
+
+    let plain = h
+        .mcp_call(
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "board_status", "arguments": {"board": "demo"}}
+            }),
+        )
+        .await;
+    assert!(
+        !plain["result"]["isError"].as_bool().unwrap_or(false),
+        "{plain}"
+    );
+    let plain_txt = plain["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        plain_txt.contains(board::render::PEER_HEADER)
+            && plain_txt.contains("\"field\":\"goal\"")
+            && plain_txt.contains("Keep fleet status compact and clear."),
+        "plain mcp-http board_status must include the board goal: {plain_txt}"
+    );
+    assert!(
+        plain_txt.lines().count() < 30,
+        "plain mcp-http board_status with 200 agents must stay under 30 lines (got {}):\n{plain_txt}",
+        plain_txt.lines().count()
+    );
+    assert!(
+        plain_txt.contains(
+            "left out 180 ended agents, seen before the ones listed: detailed lists every one"
+        ),
+        "plain mcp-http board_status must bound ended agents: {plain_txt}"
+    );
+
+    let detailed = h
+        .mcp_call(
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "board_status", "arguments": {"board": "demo", "detailed": true}}
+            }),
+        )
+        .await;
+    assert!(
+        !detailed["result"]["isError"].as_bool().unwrap_or(false),
+        "{detailed}"
+    );
+    let detailed_txt = detailed["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        detailed_txt.contains("Keep fleet status compact and clear.")
+            && detailed_txt.lines().count() > 200
+            && !detailed_txt.contains("left out"),
+        "detailed mcp-http board_status must list all 200 agents and the goal"
+    );
+}
