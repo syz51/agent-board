@@ -380,7 +380,7 @@ fn configure(conn: &Connection) -> Result<()> {
         1,
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
         |f| {
-            // Borrowed: bodies run to 4,000 characters, and only the prefix is read.
+            // Borrowed: bodies run to 6,000 characters, and only the prefix is read.
             let body = f
                 .get_raw(0)
                 .as_str()
