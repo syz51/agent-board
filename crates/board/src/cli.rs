@@ -1185,11 +1185,16 @@ pub struct UpdateArgs {
     clear_requires: bool,
     // With `--status dropped`, why it is dropped, kept as a decision note (required to drop
     // a task whose owner has left, on a board nobody runs); otherwise why it is blocked.
-    #[arg(long, help = at_most(
-        "Why it is blocked, only with --status blocked or on a blocked task (leave it out \
-         otherwise), or with --status dropped why it is dropped",
-        limits().note_chars,
-    ))]
+    #[arg(
+        long,
+        visible_alias = "blocked-reason",
+        alias = "blocked_reason",
+        help = at_most(
+            "Why it is blocked, only with --status blocked or on a blocked task (leave it out \
+             otherwise), or with --status dropped why it is dropped",
+            limits().note_chars,
+        )
+    )]
     reason: Option<String>,
     /// May the coordinator start it? Set false only when the user must act or decide, or for
     /// a pending proposal; set a proposal true only on an accept verdict.
@@ -3908,6 +3913,118 @@ mod tests {
             update_help.contains("--blockers <BLOCKERS>")
                 && update_help.contains("[alias: --blocker]"),
             "{update_help}"
+        );
+    }
+
+    #[test]
+    fn update_reason_accepts_blocked_reason_aliases_and_shows_visible_alias() {
+        for argv in [
+            &[
+                "board",
+                "update",
+                "factory-12",
+                "--status",
+                "blocked",
+                "--reason",
+                "waiting on ask #1",
+            ][..],
+            &[
+                "board",
+                "update",
+                "factory-12",
+                "--status",
+                "blocked",
+                "--blocked-reason",
+                "waiting on ask #1",
+            ],
+            &[
+                "board",
+                "update",
+                "factory-12",
+                "--status",
+                "blocked",
+                "--blocked-reason=waiting on ask #1",
+            ],
+            &[
+                "board",
+                "update",
+                "factory-12",
+                "--status",
+                "blocked",
+                "--blocked_reason",
+                "waiting on ask #1",
+            ],
+            &[
+                "board",
+                "update",
+                "factory-12",
+                "--status",
+                "blocked",
+                "--blocked_reason=waiting on ask #1",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            assert!(cli.command.check_cli_guards().is_ok(), "{argv:?}");
+            assert!(cli.command.check_text_limits().is_ok(), "{argv:?}");
+            let Command::Update(update) = cli.command else {
+                panic!("expected update");
+            };
+            assert_eq!(update.id.as_str(), "factory-12", "{argv:?}");
+            assert_eq!(update.status, Some(TaskStatus::Blocked), "{argv:?}");
+            assert_eq!(
+                update.reason.as_deref(),
+                Some("waiting on ask #1"),
+                "{argv:?}"
+            );
+        }
+
+        // Passing the canonical flag alongside an alias (or two aliases) is refused as a duplicate.
+        for bad in [
+            &[
+                "board",
+                "update",
+                "factory-12",
+                "--status",
+                "blocked",
+                "--reason",
+                "a",
+                "--blocked-reason",
+                "b",
+            ][..],
+            &[
+                "board",
+                "update",
+                "factory-12",
+                "--status",
+                "blocked",
+                "--blocked-reason",
+                "a",
+                "--blocked_reason",
+                "b",
+            ],
+        ] {
+            let err = Cli::try_parse_from(bad).unwrap_err().to_string();
+            assert!(
+                err.contains("cannot be used multiple times") && err.contains("--reason"),
+                "{bad:?}: {err}"
+            );
+        }
+
+        // `board update --help` shows `--blocked-reason` as a visible alias on `--reason`,
+        // while keeping `--blocked_reason` hidden.
+        let mut cmd = command();
+        let update_help = cmd
+            .try_get_matches_from_mut(["board", "update", "--help"])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            update_help.contains("--reason <REASON>")
+                && update_help.contains("[alias: --blocked-reason]"),
+            "{update_help}"
+        );
+        assert!(
+            !update_help.contains("--blocked_reason"),
+            "underscore alias should stay hidden from --help: {update_help}"
         );
     }
 }
