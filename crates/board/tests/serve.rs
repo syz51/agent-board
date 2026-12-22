@@ -318,3 +318,135 @@ fn admin_telegram_pair_prints_a_one_time_code() {
     assert!(out.status.success(), "{}", stderr(&out));
     assert_ne!(stdout(&out).trim(), code);
 }
+
+#[test]
+fn admin_backup_serializes_across_processes_and_releases_lock_on_exit() {
+    use std::io::Write as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("board.db");
+    let db_arg = db.to_str().unwrap();
+    let home = dir.path().join("board-home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    // Initialize a real board database.
+    let out = board(
+        &home,
+        dir.path(),
+        &[],
+        &["admin", "device", DEVICE, "--db", db_arg],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    // Hold the advisory lock from this process while spawning `board admin backup`.
+    let lock_path = board_server::backup_lock_path(&db);
+    let mut held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    held.try_lock().unwrap();
+    held.set_len(0).unwrap();
+    writeln!(held, "{}", std::process::id()).unwrap();
+    held.flush().unwrap();
+
+    // --lock-timeout 0 fails immediately with a clear error naming the lock and holder.
+    let immediate = dir.path().join("immediate.db");
+    let out = board(
+        &home,
+        dir.path(),
+        &[],
+        &[
+            "admin",
+            "backup",
+            "--db",
+            db_arg,
+            "--out",
+            immediate.to_str().unwrap(),
+            "--lock-timeout",
+            "0",
+        ],
+        "",
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("timed out"), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains(&format!("pid {}", std::process::id())),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!immediate.exists());
+
+    // A second OS process waits while the lock is held, then writes the backup once released.
+    let waited = dir.path().join("waited.db");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_board"))
+        .args([
+            "admin",
+            "backup",
+            "--db",
+            db_arg,
+            "--out",
+            waited.to_str().unwrap(),
+            "--lock-timeout",
+            "5s",
+        ])
+        .env("BOARD_HOME", &home)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "backup child exited while lock was still held"
+    );
+    assert!(!waited.exists());
+    drop(held);
+
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(std::fs::metadata(&waited).unwrap().len() > 0);
+
+    // A failing backup process releases the lock cleanly on exit.
+    let bad = dir.path().join("missing-dir").join("fail.db");
+    let out = board(
+        &home,
+        dir.path(),
+        &[],
+        &[
+            "admin",
+            "backup",
+            "--db",
+            db_arg,
+            "--out",
+            bad.to_str().unwrap(),
+            "--lock-timeout",
+            "0",
+        ],
+        "",
+    );
+    assert_eq!(out.status.code(), Some(1));
+
+    let after_fail = dir.path().join("after-fail.db");
+    let out = board(
+        &home,
+        dir.path(),
+        &[],
+        &[
+            "admin",
+            "backup",
+            "--db",
+            db_arg,
+            "--out",
+            after_fail.to_str().unwrap(),
+            "--lock-timeout",
+            "0",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(std::fs::metadata(&after_fail).unwrap().len() > 0);
+}

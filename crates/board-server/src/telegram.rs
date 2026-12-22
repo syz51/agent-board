@@ -265,7 +265,7 @@ async fn replay(state: &AppState, bot: &Bot, last: &mut i64, limits: &mut Limits
     loop {
         let since = *last;
         let page = state
-            .read(move |cx| events::page(cx, since, None, events::MAX_LIMIT))
+            .read(move |cx| events::page(cx, since, None, &[], events::MAX_LIMIT))
             .await?;
         let full = page.events.len() == events::MAX_LIMIT as usize;
         for event in &page.events {

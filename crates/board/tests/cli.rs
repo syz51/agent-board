@@ -3,7 +3,8 @@
 mod common;
 
 use board_proto::{
-    Ask, AskKind, AskStatus, EventsPage, Handoff, Note, NoteKind, SnapshotKind, TaskDetail,
+    Ask, AskKind, AskStatus, Event, EventType, EventsPage, Handoff, Note, NoteKind, SnapshotKind,
+    TaskDetail,
 };
 use common::*;
 use serde_json::{Value, json};
@@ -2395,7 +2396,15 @@ fn help_names_the_json_shape_and_sends_nothing() {
         ),
         (
             &["log", "--help"],
-            "Print JSON instead of text: {events: [...], next_since}",
+            "Print JSON instead of text: {events: [{seq, at, actor, board, task, type, payload}], next_since}",
+        ),
+        (
+            &["ls", "--help"],
+            "Print JSON instead of text: a JSON array of task objects [{id, board, title, status, priority, owner, ready, ...}]",
+        ),
+        (
+            &["show", "--help"],
+            "Print JSON instead of text: {task: {id, title, status, ...}, notes, evidence, blocks, children, child_tasks?, history, handles?}",
         ),
         (
             &["--json", "errors", "--help"],
@@ -5914,4 +5923,119 @@ fn claim_take_and_add_claim_remind_that_a_handoff_is_due() {
         Some(EXPECTED_REMINDER),
         "{text}"
     );
+}
+
+#[test]
+fn log_help_names_event_fields_types_and_flags_and_type_filters_events() {
+    let e = env();
+
+    // `board log --help` documents every event field, where to find event types, and every flag.
+    let help_out = e.run(&["log", "--help"]);
+    assert!(help_out.status.success(), "{}", stderr(&help_out));
+    let help = stdout(&help_out);
+    for expected in [
+        "{events: [{seq, at, actor, board, task, type, payload}], next_since}",
+        "see --type for event types and docs/API.md for payloads",
+        "--board <BOARD>",
+        "Only events for this board",
+        "--since <SINCE>",
+        "Only events with sequence number greater than this",
+        "--type <TYPE>",
+        "board_updated",
+        "task_done",
+        "ask_created",
+        "--limit <LIMIT>",
+        "Maximum number of events to return",
+    ] {
+        assert!(help.contains(expected), "missing {expected:?} in:\n{help}");
+    }
+    assert!(e.stub.requests().is_empty(), "help sent a request");
+
+    // Stub returns mixed events (like an older server that ignores `type=`).
+    let mixed = EventsPage {
+        events: vec![
+            Event {
+                seq: 10,
+                at: at(),
+                board: Some("factory".parse().unwrap()),
+                actor: "user".into(),
+                event_type: EventType::BoardUpdated,
+                task: None,
+                payload: json!({"fields": ["status"], "status": "paused"}),
+            },
+            Event {
+                seq: 11,
+                at: at(),
+                board: Some("factory".parse().unwrap()),
+                actor: ME.into(),
+                event_type: EventType::TaskCreated,
+                task: Some("factory-1".parse().unwrap()),
+                payload: json!({"title": "Noise"}),
+            },
+            Event {
+                seq: 12,
+                at: at(),
+                board: Some("factory".parse().unwrap()),
+                actor: ME.into(),
+                event_type: EventType::TaskDone,
+                task: Some("factory-1".parse().unwrap()),
+                payload: json!({}),
+            },
+        ],
+        next_since: 12,
+    };
+    e.stub.on("GET /v1/events", &mixed);
+
+    // Single --type sends type=board_updated and returns only board_updated in JSON and text.
+    let out = e.run(&[
+        "log",
+        "--board",
+        "factory",
+        "--type",
+        "board_updated",
+        "--json",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let page: EventsPage = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(page.next_since, 12);
+    assert_eq!(page.events.len(), 1);
+    assert_eq!(page.events[0].seq, 10);
+    assert_eq!(page.events[0].event_type, EventType::BoardUpdated);
+    let q = e.stub.requests_to("GET /v1/events")[0].query_pairs();
+    assert_eq!(q["board"], "factory");
+    assert_eq!(q["type"], "board_updated");
+
+    let text_out = e.run(&["log", "--type", "board_updated"]);
+    assert!(text_out.status.success(), "{}", stderr(&text_out));
+    let text = stdout(&text_out);
+    assert!(text.contains("board_updated"), "{text}");
+    assert!(!text.contains("task_created"), "{text}");
+    assert!(!text.contains("task_done"), "{text}");
+
+    // Repeatable and comma-separated --type values are deduplicated and return all matching types.
+    let out = e.run(&[
+        "log",
+        "--type",
+        "board_updated",
+        "--type",
+        "task_done,board_updated",
+        "--json",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let page: EventsPage = serde_json::from_str(&stdout(&out)).unwrap();
+    let types: Vec<EventType> = page.events.iter().map(|ev| ev.event_type).collect();
+    assert_eq!(types, [EventType::BoardUpdated, EventType::TaskDone]);
+    let q = e.stub.requests_to("GET /v1/events")[2].query_pairs();
+    assert_eq!(q["type"], "board_updated,task_done");
+
+    // Invalid and `unknown` types are rejected locally with possible values before any request.
+    let before = e.stub.requests().len();
+    for bad in ["bogus", "unknown"] {
+        let out = e.run(&["log", "--type", bad]);
+        assert!(!out.status.success(), "{bad} should fail");
+        let err = stderr(&out);
+        assert!(err.contains("board_updated"), "{bad}: {err}");
+        assert!(err.contains("task_done"), "{bad}: {err}");
+    }
+    assert_eq!(e.stub.requests().len(), before);
 }

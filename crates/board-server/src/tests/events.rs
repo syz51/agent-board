@@ -274,3 +274,134 @@ async fn history_past_the_stats_window_is_pruned_in_batches_keeping_the_newest_e
     t.task(A, "factory", "Next").await;
     assert!(t.count("SELECT MAX(seq) FROM events") > max_seq);
 }
+
+#[tokio::test]
+async fn event_pages_and_stream_filter_by_type() {
+    let t = T::new();
+    t.register(A, None, None).await;
+    t.board("factory", &[]).await;
+    t.board("other", &[]).await;
+    let one = t.task(A, "factory", "One").await;
+    let two = t.task(A, "factory", "Two").await;
+    assert!(t.claim(A, &one).await.0.is_success());
+    t.ok(
+        "PATCH",
+        "/v1/boards/factory",
+        None,
+        Some(json!({"status": "paused"})),
+    )
+    .await;
+    t.task(A, "other", "Three").await;
+
+    // Single type filter returns only matching events.
+    let updated = t
+        .ok("GET", "/v1/events?type=board_updated", None, None)
+        .await;
+    let updated_events = updated["events"].as_array().unwrap();
+    assert_eq!(updated_events.len(), 1);
+    assert_eq!(updated_events[0]["type"], "board_updated");
+    assert_eq!(updated_events[0]["board"], "factory");
+    assert_eq!(updated_events[0]["payload"]["status"], "paused");
+
+    // Comma-separated types filter combines with board, since, and limit.
+    let multi = t
+        .ok(
+            "GET",
+            "/v1/events?board=factory&type=task_created,board_updated",
+            None,
+            None,
+        )
+        .await;
+    let multi_events = multi["events"].as_array().unwrap();
+    let multi_types: Vec<&str> = multi_events
+        .iter()
+        .map(|e| e["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        multi_types,
+        ["task_created", "task_created", "board_updated"]
+    );
+    assert_eq!(multi_events[0]["task"], one);
+    assert_eq!(multi_events[1]["task"], two);
+
+    let first_page = t
+        .ok(
+            "GET",
+            "/v1/events?board=factory&type=task_created,board_updated&limit=2",
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(first_page["events"].as_array().unwrap().len(), 2);
+    let next_since = first_page["next_since"].as_i64().unwrap();
+    let second_page = t
+        .ok(
+            "GET",
+            &format!(
+                "/v1/events?board=factory&type=task_created,board_updated&since={next_since}&limit=2"
+            ),
+            None,
+            None,
+        )
+        .await;
+    let second_events = second_page["events"].as_array().unwrap();
+    assert_eq!(second_events.len(), 1);
+    assert_eq!(second_events[0]["type"], "board_updated");
+
+    // Blank type filter is ignored (returns unfiltered events).
+    let all_count = t.ok("GET", "/v1/events", None, None).await["events"]
+        .as_array()
+        .unwrap()
+        .len();
+    let blank_count = t.ok("GET", "/v1/events?type=", None, None).await["events"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(blank_count, all_count);
+
+    // Unknown, invalid, or empty-segment types are refused with 400 invalid.
+    for bad in ["bogus", "unknown", "board_updated,", ",board_updated"] {
+        let (status, body) = t
+            .send(
+                "GET",
+                &format!("/v1/events?type={bad}"),
+                &[("authorization", &format!("Bearer {}", t.token))],
+                None,
+            )
+            .await;
+        assert_eq!(
+            (status.as_u16(), body["code"].as_str()),
+            (400, Some("invalid")),
+            "bad={bad}: {body}"
+        );
+    }
+
+    // SSE stream also honors type= for both backlog and live events.
+    let request = Request::get("/v1/events?since=0&board=factory&type=board_updated")
+        .header("authorization", format!("Bearer {}", t.token))
+        .header("accept", "text/event-stream")
+        .body(Body::empty())
+        .unwrap();
+    let response = t.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let mut body = response.into_body().into_data_stream();
+    let mut buffer = String::new();
+
+    let backlog = read_events(&mut body, &mut buffer, 1).await;
+    assert_eq!(backlog[0].1["type"], "board_updated");
+    assert_eq!(backlog[0].1["payload"]["status"], "paused");
+
+    // A non-matching live event is skipped; a matching live event is delivered.
+    t.task(A, "factory", "Ignored").await;
+    t.ok(
+        "PATCH",
+        "/v1/boards/factory",
+        None,
+        Some(json!({"status": "active"})),
+    )
+    .await;
+    let live = read_events(&mut body, &mut buffer, 1).await;
+    assert_eq!(live[0].1["type"], "board_updated");
+    assert_eq!(live[0].1["payload"]["status"], "active");
+    t.state.shutdown();
+}

@@ -1205,7 +1205,7 @@ pub const EDIT_OVERLAP_ACTION: &str = "re-read before editing";
 /// What ends the alert line of a peer's lease that overlaps the agent's lease or edit.
 pub const LEASE_OVERLAP_ACTION: &str = "coordinate before editing those files";
 
-/// Answer to `GET /v1/events?since=&board=&limit=`.
+/// Answer to `GET /v1/events?since=&board=&type=&limit=`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EventsPage {
     pub events: Vec<Event>,
