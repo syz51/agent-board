@@ -251,6 +251,7 @@ async fn cli_runs_logs_steer_cancel_and_attach_work_end_to_end() {
             branch: Some("feat/local-run".into()),
             cost_units: 2,
             pid: None,
+            process_identity: None,
             state: LocalRunState::Running,
             lease_expires_at: None,
             created_at: t0(),

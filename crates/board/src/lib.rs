@@ -21,6 +21,7 @@ pub mod local_db;
 pub mod mcp;
 pub mod mcp_http;
 pub mod ops;
+pub mod process_identity;
 pub mod relay;
 pub mod render;
 pub mod runner;

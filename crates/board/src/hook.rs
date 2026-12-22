@@ -6056,6 +6056,7 @@ mod tests {
             branch: None,
             cost_units: 1,
             pid: None,
+            process_identity: None,
             state: crate::local_db::LocalRunState::Running,
             lease_expires_at: None,
             created_at: now,

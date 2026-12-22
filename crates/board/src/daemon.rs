@@ -3881,6 +3881,7 @@ impl<T: T3 + 'static> Daemon<T> {
             branch: None,
             cost_units: claimed.run.cost_units,
             pid: None,
+            process_identity: None,
             state: LocalRunState::Intent,
             lease_expires_at: claimed.run.lease_expires_at,
             created_at: now,
@@ -6459,6 +6460,7 @@ impl<T: T3 + 'static> Daemon<T> {
                             LocalRunState::Cancelled,
                             None,
                             None,
+                            None,
                             true,
                             now,
                         );
@@ -6562,6 +6564,7 @@ impl<T: T3 + 'static> Daemon<T> {
                         local_state,
                         None,
                         None,
+                        None,
                         true,
                         now,
                     );
@@ -6636,6 +6639,7 @@ impl<T: T3 + 'static> Daemon<T> {
                     pending.local_state,
                     None,
                     None,
+                    None,
                     true,
                     now,
                 ) {
@@ -6660,6 +6664,36 @@ impl<T: T3 + 'static> Daemon<T> {
                 continue;
             }
 
+            let acp_guard_ctx = crate::process_identity::ProcessGuardContext {
+                home: &self.ctx.home,
+                now,
+                run_id: &rec.run_id,
+                action: "reconcile_stale_local_runs",
+            };
+            let acp_verification = if rec.runner == "acp" {
+                Some(crate::acp_runner::verify_persisted_process_group(
+                    rec.pid,
+                    rec.process_identity.as_ref(),
+                    &acp_guard_ctx,
+                ))
+            } else {
+                None
+            };
+            let acp_alive = matches!(
+                acp_verification,
+                Some(crate::process_identity::ProcessVerification::Verified(_))
+            );
+            let acp_mismatch_note = match acp_verification {
+                Some(crate::process_identity::ProcessVerification::Mismatch(ref m)) => {
+                    Some(format!(
+                        "; process identity mismatch ({}, trail: state/acp-process-mismatches.jsonl): {}",
+                        m.reason.as_str(),
+                        m.detail
+                    ))
+                }
+                _ => None,
+            };
+
             let mut server_run_for_tokens: Option<board_proto::Run> = None;
             let decision: Option<(Option<RunState>, LocalRunState, String, bool)> = if let Some(
                 ref run_id,
@@ -6674,29 +6708,30 @@ impl<T: T3 + 'static> Daemon<T> {
                             RunState::Orphaned => LocalRunState::Orphaned,
                             _ => LocalRunState::Failed,
                         };
-                        let teardown_acp =
-                            rec.runner == "acp" && crate::acp_runner::process_group_alive(rec.pid);
+                        let teardown_acp = rec.runner == "acp" && acp_alive;
                         let srv_state = server_run.state;
                         server_run_for_tokens = Some(server_run);
+                        let mismatch_suffix = acp_mismatch_note.as_deref().unwrap_or("");
                         Some((
                             None,
                             local_state,
                             format!(
-                                "server run {run_id} is already terminal ({srv_state:?}); reconciling stale local_runs row (was {:?})",
+                                "server run {run_id} is already terminal ({srv_state:?}); reconciling stale local_runs row (was {:?}){mismatch_suffix}",
                                 rec.state
                             ),
                             teardown_acp,
                         ))
                     }
                     Err(err) if error_code(&err) == Some(ErrorCode::NotFound) => {
-                        if rec.runner == "acp" && crate::acp_runner::process_group_alive(rec.pid) {
+                        if rec.runner == "acp" && acp_alive {
                             None
                         } else {
+                            let mismatch_suffix = acp_mismatch_note.as_deref().unwrap_or("");
                             Some((
                                 None,
                                 LocalRunState::Orphaned,
                                 format!(
-                                    "server run {run_id} not found (404); reconciling stale local_runs row (was {:?})",
+                                    "server run {run_id} not found (404); reconciling stale local_runs row (was {:?}){mismatch_suffix}",
                                     rec.state
                                 ),
                                 false,
@@ -6746,14 +6781,15 @@ impl<T: T3 + 'static> Daemon<T> {
                                 false,
                             ))
                         } else if rec.runner == "acp" {
-                            if crate::acp_runner::process_group_alive(rec.pid) {
+                            if acp_alive {
                                 None
                             } else {
+                                let mismatch_suffix = acp_mismatch_note.as_deref().unwrap_or("");
                                 Some((
                                     choose_valid_terminal(srv_state, RunState::Failed),
                                     LocalRunState::Orphaned,
                                     format!(
-                                        "untracked ACP run {run_id} process {:?} is no longer alive (server {srv_state:?})",
+                                        "untracked ACP run {run_id} process {:?} is no longer alive (server {srv_state:?}){mismatch_suffix}",
                                         rec.pid
                                     ),
                                     false,
@@ -6836,13 +6872,14 @@ impl<T: T3 + 'static> Daemon<T> {
             } else if rec.runner == DETERMINISTIC_RUNNER_KIND
                 || rec.state == LocalRunState::Intent
                 || rec.session_id.is_none()
-                || (rec.runner == "acp" && !crate::acp_runner::process_group_alive(rec.pid))
+                || (rec.runner == "acp" && !acp_alive)
             {
+                let mismatch_suffix = acp_mismatch_note.as_deref().unwrap_or("");
                 Some((
                     None,
                     LocalRunState::Orphaned,
                     format!(
-                        "untracked local-only {} run {} has no active handle (was {:?})",
+                        "untracked local-only {} run {} has no active handle (was {:?}){mismatch_suffix}",
                         rec.runner, rec.run_id, rec.state
                     ),
                     false,
@@ -6897,9 +6934,11 @@ impl<T: T3 + 'static> Daemon<T> {
                 now,
             );
             if teardown_acp {
-                crate::acp_runner::terminate_detached_process_group(
+                let _ = crate::acp_runner::terminate_detached_process_group(
                     rec.pid,
+                    rec.process_identity.as_ref(),
                     Duration::from_secs(2),
+                    &acp_guard_ctx,
                 )
                 .await;
             }
@@ -6987,10 +7026,15 @@ impl<T: T3 + 'static> Daemon<T> {
                 )
                 .await;
             }
-            if let Err(err) =
-                self.db
-                    .update_local_run_runtime(&rec.run_id, local_state, None, None, true, now)
-            {
+            if let Err(err) = self.db.update_local_run_runtime(
+                &rec.run_id,
+                local_state,
+                None,
+                None,
+                None,
+                true,
+                now,
+            ) {
                 tracing::warn!(
                     "marking stale local_runs row {} as {:?}: {err:#}",
                     rec.run_id,
@@ -9949,6 +9993,7 @@ impl<T: T3 + 'static> Daemon<T> {
             branch: intended_branch,
             cost_units,
             pid: None,
+            process_identity: None,
             state: LocalRunState::Intent,
             lease_expires_at: None,
             created_at: now,
@@ -14306,6 +14351,7 @@ fn local_run_from_claimed(
         branch: None,
         cost_units: claimed.run.cost_units,
         pid: None,
+        process_identity: None,
         state,
         lease_expires_at: claimed.run.lease_expires_at,
         created_at: now,
@@ -14326,6 +14372,7 @@ fn local_run_from_managed(run: &ManagedRun, now: Timestamp) -> LocalRunRecord {
         branch: run.branch.clone(),
         cost_units: run.cost_units,
         pid: None,
+        process_identity: None,
         state: LocalRunState::Running,
         lease_expires_at: run.lease_expires_at,
         created_at: run.started_at,

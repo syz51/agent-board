@@ -35,6 +35,11 @@ use crate::identity::{
     ANTIGRAVITY_CONVERSATION_ENV, CLAUDE_SESSION_ENV, OPENCODE_SESSION_ENV, T3_THREAD_ENV,
 };
 use crate::local_db::{LocalDb, LocalRunRecord, LocalRunState};
+use crate::process_identity::{
+    ProcessGuardContext, ProcessIdentity, ProcessVerification, capture_process_identity,
+    pgid_has_non_zombie_member, raw_process_group_exists, record_process_identity_mismatch,
+    verify_process_group,
+};
 use crate::runner::{
     Clock, RunEvent, RunEventKind, RunHandle, RunSpec, RunTokenUsage, Runner, RunnerState,
     RunnerStatus, SteerMessage, clip_event_summary, extract_wake_digest, record_cancel_trail,
@@ -205,13 +210,30 @@ impl Drop for AcpRunnerInner {
             guard.values().cloned().collect()
         };
         for slot in slots {
-            let pgid = {
+            let (run_id, pgid, process_identity, detached_from_db) = {
                 let shared = slot.shared.lock().unwrap_or_else(PoisonError::into_inner);
-                shared.pgid
+                (
+                    shared.run_id.clone(),
+                    shared.pgid,
+                    shared.process_identity.clone(),
+                    shared.detached_from_db,
+                )
             };
             #[cfg(unix)]
             if let Some(pg) = pgid {
-                let _ = signal_process_group(pg, rustix::process::Signal::KILL);
+                if detached_from_db {
+                    let ctx = ProcessGuardContext {
+                        home: &self.home,
+                        now: (self.clock)(),
+                        run_id: &run_id,
+                        action: "drop",
+                    };
+                    if process_group_alive(Some(pg), process_identity.as_ref(), &ctx) {
+                        let _ = signal_process_group(pg, rustix::process::Signal::KILL);
+                    }
+                } else {
+                    let _ = signal_process_group(pg, rustix::process::Signal::KILL);
+                }
             }
             if let Ok(mut control) = slot.control.try_lock() {
                 control.cmd_tx = None;
@@ -379,30 +401,49 @@ impl AcpRunner {
             .clone()
             .or(rec.worktree_path.clone())
             .unwrap_or_else(|| PathBuf::from("."));
-        let live_pre_restart = rec.pid.filter(|&pid| process_group_alive(Some(pid)));
-        let (state, runnable, busy, pid, pgid) = match rec.state {
-            LocalRunState::Cancelled => (RunnerState::Cancelled, false, false, None, None),
+        let guard_ctx = ProcessGuardContext {
+            home: &self.inner.home,
+            now: (self.inner.clock)(),
+            run_id: &rec.run_id,
+            action: "recover_slot_from_db",
+        };
+        let live_pre_restart = rec.pid.filter(|&pid| {
+            process_group_alive(Some(pid), rec.process_identity.as_ref(), &guard_ctx)
+        });
+        let (state, runnable, busy, pid, pgid, process_identity, detached_from_db) = match rec.state
+        {
+            LocalRunState::Cancelled => (
+                RunnerState::Cancelled,
+                false,
+                false,
+                None,
+                None,
+                None,
+                false,
+            ),
             LocalRunState::Failed | LocalRunState::Orphaned => {
-                (RunnerState::Failed, false, false, None, None)
+                (RunnerState::Failed, false, false, None, None, None, false)
             }
             LocalRunState::Running | LocalRunState::Starting | LocalRunState::Intent
                 if live_pre_restart.is_some() =>
             {
-                // A process from before restart is still running in its own process group.
-                // Keep its pgid so cancel() terminates it cleanly, and refuse concurrent
-                // respawn in send() until it finishes or is cancelled.
+                // A verified process from before restart is still running in its own process
+                // group. Keep its pgid + identity so cancel()/close() terminate it cleanly, and
+                // refuse concurrent respawn in send() until it finishes or is cancelled.
                 (
                     RunnerState::Running,
                     false,
                     true,
                     live_pre_restart,
                     live_pre_restart,
+                    rec.process_identity,
+                    true,
                 )
             }
             LocalRunState::Finished
             | LocalRunState::Running
             | LocalRunState::Starting
-            | LocalRunState::Intent => (RunnerState::Idle, true, false, None, None),
+            | LocalRunState::Intent => (RunnerState::Idle, true, false, None, None, None, false),
         };
         let active_session_id = rec.session_id.unwrap_or_else(|| handle.native_id.clone());
         // Preserve strictly monotonic event sequence numbers across daemon restarts so
@@ -455,6 +496,8 @@ impl AcpRunner {
                 runs: 1,
                 pid,
                 pgid,
+                process_identity,
+                detached_from_db,
                 next_seq: persisted_seq.saturating_add(1).max(1),
                 events: VecDeque::new(),
                 prompt_usage: RunTokenUsage::default(),
@@ -498,6 +541,8 @@ struct SessionShared {
     runs: u64,
     pid: Option<u32>,
     pgid: Option<u32>,
+    process_identity: Option<ProcessIdentity>,
+    detached_from_db: bool,
     next_seq: u64,
     events: VecDeque<RunEvent>,
     /// Cumulative token usage summed from authoritative `session/prompt` results.
@@ -620,6 +665,7 @@ struct SpawnedProcess {
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
     pid: Option<u32>,
     pgid: Option<u32>,
+    process_identity: Option<ProcessIdentity>,
 }
 
 impl AcpRunner {
@@ -713,6 +759,7 @@ impl AcpRunner {
             stderr_tail,
             pid,
             pgid,
+            process_identity: None,
         })
     }
 
@@ -893,6 +940,7 @@ impl AcpRunner {
         workdir: &Path,
         session_id: &str,
         pid: Option<u32>,
+        process_identity: Option<&ProcessIdentity>,
         now: Timestamp,
     ) -> Result<()> {
         if self.inner.local_db.get_local_run(&spec.run_id)?.is_some() {
@@ -901,6 +949,7 @@ impl AcpRunner {
                 LocalRunState::Running,
                 Some(session_id),
                 pid,
+                process_identity,
                 false,
                 now,
             )?;
@@ -940,6 +989,7 @@ impl AcpRunner {
             branch,
             cost_units,
             pid,
+            process_identity: process_identity.cloned(),
             state: LocalRunState::Running,
             lease_expires_at: None,
             created_at: now,
@@ -999,7 +1049,15 @@ impl Runner for AcpRunner {
                     )
                     .await?;
                 let now = (self.inner.clock)();
-                self.persist_spawn_in_db(spec, workdir, &session_id, proc.pid, now)?;
+                proc.process_identity = proc.pid.and_then(capture_process_identity);
+                self.persist_spawn_in_db(
+                    spec,
+                    workdir,
+                    &session_id,
+                    proc.pid,
+                    proc.process_identity.as_ref(),
+                    now,
+                )?;
                 persisted_in_db = true;
                 send_session_prompt(
                     &mut proc.stdin,
@@ -1029,6 +1087,7 @@ impl Runner for AcpRunner {
                         if let Err(db_err) = self.inner.local_db.update_local_run_runtime(
                             &spec.run_id,
                             LocalRunState::Failed,
+                            None,
                             None,
                             None,
                             true,
@@ -1073,6 +1132,8 @@ impl Runner for AcpRunner {
                     runs: 1,
                     pid: proc.pid,
                     pgid: proc.pgid,
+                    process_identity: proc.process_identity.clone(),
+                    detached_from_db: false,
                     next_seq: 1,
                     events: VecDeque::new(),
                     prompt_usage: RunTokenUsage::default(),
@@ -1174,6 +1235,7 @@ impl Runner for AcpRunner {
                 state,
                 runnable,
                 existing_pgid,
+                existing_identity,
             ) = {
                 let shared = slot.shared.lock().unwrap_or_else(PoisonError::into_inner);
                 (
@@ -1191,16 +1253,30 @@ impl Runner for AcpRunner {
                     shared.state,
                     shared.runnable,
                     shared.pgid,
+                    shared.process_identity.clone(),
                 )
             };
 
-            if process_group_alive(existing_pgid) {
+            let guard_ctx = ProcessGuardContext {
+                home: &self.inner.home,
+                now: (self.inner.clock)(),
+                run_id: &run_id,
+                action: "send",
+            };
+            if process_group_alive(existing_pgid, existing_identity.as_ref(), &guard_ctx) {
                 bail!(
                     "ACP session {} still has a live pre-restart process group ({:?}); cancel it \
                      or wait for it to exit before resuming",
                     handle.native_id,
                     existing_pgid
                 );
+            }
+            if existing_pgid.is_some() {
+                let mut shared = slot.shared.lock().unwrap_or_else(PoisonError::into_inner);
+                shared.pid = None;
+                shared.pgid = None;
+                shared.process_identity = None;
+                shared.detached_from_db = false;
             }
             if !runnable || matches!(state, RunnerState::Cancelled | RunnerState::Failed) {
                 bail!(
@@ -1303,6 +1379,7 @@ impl Runner for AcpRunner {
                 };
 
                 let now = (self.inner.clock)();
+                proc.process_identity = proc.pid.and_then(capture_process_identity);
                 if active_session_id != prev_session_id {
                     self.inner.local_db.record_local_run_session_alias(
                         &run_id,
@@ -1315,6 +1392,7 @@ impl Runner for AcpRunner {
                     LocalRunState::Running,
                     Some(&active_session_id),
                     proc.pid,
+                    proc.process_identity.as_ref(),
                     false,
                     now,
                 )?;
@@ -1425,6 +1503,8 @@ impl Runner for AcpRunner {
                 shared.runs += 1;
                 shared.pid = proc.pid;
                 shared.pgid = proc.pgid;
+                shared.process_identity = proc.process_identity.clone();
+                shared.detached_from_db = false;
                 for ev in handshake_events {
                     shared.push_event(ev.at, ev.kind, ev.summary, ev.metadata);
                 }
@@ -1514,13 +1594,29 @@ impl Runner for AcpRunner {
             }
 
             // If this session was recovered from LocalDb with a still-live pre-restart pgid,
-            // terminate that process group cleanly too.
-            let orphan_pgid = {
+            // verify its process identity before signaling.
+            let (orphan_run_id, orphan_pgid, orphan_identity) = {
                 let shared = slot.shared.lock().unwrap_or_else(PoisonError::into_inner);
-                shared.pgid
+                (
+                    shared.run_id.clone(),
+                    shared.pgid,
+                    shared.process_identity.clone(),
+                )
             };
-            if process_group_alive(orphan_pgid) {
-                terminate_detached_process_group(orphan_pgid, self.inner.cancel_grace).await;
+            if orphan_pgid.is_some() {
+                let guard_ctx = ProcessGuardContext {
+                    home: &self.inner.home,
+                    now,
+                    run_id: &orphan_run_id,
+                    action: "cancel",
+                };
+                let _ = terminate_detached_process_group(
+                    orphan_pgid,
+                    orphan_identity.as_ref(),
+                    self.inner.cancel_grace,
+                    &guard_ctx,
+                )
+                .await;
             }
 
             // Ensure state + LocalDb reflect cancellation even if process had already exited idle.
@@ -1532,6 +1628,8 @@ impl Runner for AcpRunner {
                 shared.busy = false;
                 shared.pid = None;
                 shared.pgid = None;
+                shared.process_identity = None;
+                shared.detached_from_db = false;
                 if !already_cancelled {
                     let mut meta = BTreeMap::new();
                     meta.insert("reason".to_owned(), reason.to_owned());
@@ -1542,6 +1640,7 @@ impl Runner for AcpRunner {
             self.inner.local_db.update_local_run_runtime(
                 &run_id,
                 LocalRunState::Cancelled,
+                None,
                 None,
                 None,
                 true,
@@ -1592,6 +1691,27 @@ impl Runner for AcpRunner {
                 removed
             };
             let Some(slot) = slot else {
+                if let Ok(Some(rec)) = self
+                    .inner
+                    .local_db
+                    .get_local_run_by_session(&handle.native_id)
+                    && rec.runner == self.kind()
+                    && rec.pid.is_some()
+                {
+                    let guard_ctx = ProcessGuardContext {
+                        home: &self.inner.home,
+                        now: (self.inner.clock)(),
+                        run_id: &rec.run_id,
+                        action: "close",
+                    };
+                    let _ = terminate_detached_process_group(
+                        rec.pid,
+                        rec.process_identity.as_ref(),
+                        self.inner.cancel_grace.min(Duration::from_secs(2)),
+                        &guard_ctx,
+                    )
+                    .await;
+                }
                 return;
             };
             let mut control = slot.control.lock().await;
@@ -1603,16 +1723,26 @@ impl Runner for AcpRunner {
                     let _ = task.await;
                 }
             }
-            let orphan_pgid = {
+            let (orphan_run_id, orphan_pgid, orphan_identity) = {
                 let mut shared = slot.shared.lock().unwrap_or_else(PoisonError::into_inner);
                 let pgid = shared.pgid.take();
+                let identity = shared.process_identity.take();
                 shared.pid = None;
-                pgid
+                shared.detached_from_db = false;
+                (shared.run_id.clone(), pgid, identity)
             };
-            if process_group_alive(orphan_pgid) {
-                terminate_detached_process_group(
+            if orphan_pgid.is_some() {
+                let guard_ctx = ProcessGuardContext {
+                    home: &self.inner.home,
+                    now: (self.inner.clock)(),
+                    run_id: &orphan_run_id,
+                    action: "close",
+                };
+                let _ = terminate_detached_process_group(
                     orphan_pgid,
+                    orphan_identity.as_ref(),
                     self.inner.cancel_grace.min(Duration::from_secs(2)),
+                    &guard_ctx,
                 )
                 .await;
             }
@@ -1698,6 +1828,8 @@ async fn run_supervisor(
                                     slot.shared.lock().unwrap_or_else(PoisonError::into_inner);
                                 shared.pid = None;
                                 shared.pgid = None;
+                                shared.process_identity = None;
+                                shared.detached_from_db = false;
                             }
                             break;
                         }
@@ -1726,6 +1858,8 @@ async fn run_supervisor(
                                 shared.busy = false;
                                 shared.pid = None;
                                 shared.pgid = None;
+                                shared.process_identity = None;
+                                shared.detached_from_db = false;
                                 let mut meta = BTreeMap::new();
                                 meta.insert("reason".to_owned(), reason.clone());
                                 meta.insert("teardown".to_owned(), outcome.to_owned());
@@ -1736,6 +1870,7 @@ async fn run_supervisor(
                                 LocalRunState::Cancelled,
                                 None,
                                 None,
+                                None,
                                 true,
                                 now,
                             );
@@ -1744,7 +1879,8 @@ async fn run_supervisor(
                         }
 
                         // Tear down any lingering child or surviving grandchildren in the group.
-                        let had_lingering = exit_status.is_none() || process_group_alive(proc.pgid);
+                        let had_lingering =
+                            exit_status.is_none() || raw_process_group_alive(proc.pgid);
                         if had_lingering {
                             let _ = teardown_process_group(
                                 &mut proc.child,
@@ -1771,6 +1907,8 @@ async fn run_supervisor(
                                 slot.shared.lock().unwrap_or_else(PoisonError::into_inner);
                             shared.pid = None;
                             shared.pgid = None;
+                            shared.process_identity = None;
+                            shared.detached_from_db = false;
                             if in_flight_prompt_id.is_some() {
                                 let detail = format_exit_detail(exit_status, &proc.stderr_tail);
                                 shared.push_event(
@@ -1806,6 +1944,7 @@ async fn run_supervisor(
                         let _ = ctx.local_db.update_local_run_runtime(
                             &run_id,
                             final_db_state,
+                            None,
                             None,
                             None,
                             true,
@@ -1947,6 +2086,7 @@ async fn run_supervisor(
                                     LocalRunState::Failed,
                                     None,
                                     None,
+                                    None,
                                     true,
                                     now,
                                 );
@@ -2063,6 +2203,8 @@ async fn run_supervisor(
                             shared.busy = false;
                             shared.pid = None;
                             shared.pgid = None;
+                            shared.process_identity = None;
+                            shared.detached_from_db = false;
                         }
                         record_dropped_prompts(
                             &ctx,
@@ -2081,6 +2223,7 @@ async fn run_supervisor(
                         let _ = ctx.local_db.update_local_run_runtime(
                             &run_id,
                             LocalRunState::Failed,
+                            None,
                             None,
                             None,
                             true,
@@ -2146,6 +2289,7 @@ async fn run_supervisor(
                                     LocalRunState::Running,
                                     None,
                                     proc.pid,
+                                    proc.process_identity.as_ref(),
                                     false,
                                     now,
                                 );
@@ -2208,6 +2352,8 @@ async fn run_supervisor(
                             shared.busy = false;
                             shared.pid = None;
                             shared.pgid = None;
+                            shared.process_identity = None;
+                            shared.detached_from_db = false;
                             let mut meta = BTreeMap::new();
                             meta.insert("reason".to_owned(), reason.clone());
                             meta.insert("teardown".to_owned(), outcome.to_owned());
@@ -2216,6 +2362,7 @@ async fn run_supervisor(
                         let _ = ctx.local_db.update_local_run_runtime(
                             &run_id,
                             LocalRunState::Cancelled,
+                            None,
                             None,
                             None,
                             true,
@@ -2246,6 +2393,8 @@ async fn run_supervisor(
                                 slot.shared.lock().unwrap_or_else(PoisonError::into_inner);
                             shared.pid = None;
                             shared.pgid = None;
+                            shared.process_identity = None;
+                            shared.detached_from_db = false;
                         }
                         break;
                     }
@@ -2315,10 +2464,13 @@ async fn run_supervisor(
                     shared.busy = false;
                     shared.pid = None;
                     shared.pgid = None;
+                    shared.process_identity = None;
+                    shared.detached_from_db = false;
                 }
                 let _ = ctx.local_db.update_local_run_runtime(
                     &run_id,
                     LocalRunState::Failed,
+                    None,
                     None,
                     None,
                     true,
@@ -3101,14 +3253,14 @@ async fn teardown_process_group(
             }
         }
         if child_reaped {
-            while process_group_alive(pgid) && tokio::time::Instant::now() < deadline {
+            while raw_process_group_alive(pgid) && tokio::time::Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_millis(15)).await;
             }
-            if !process_group_alive(pgid) {
+            if !raw_process_group_alive(pgid) {
                 return "graceful";
             }
         }
-    } else if child_reaped && !process_group_alive(pgid) {
+    } else if child_reaped && !raw_process_group_alive(pgid) {
         return "graceful";
     }
 
@@ -3126,10 +3278,10 @@ async fn teardown_process_group(
         }
     }
     if child_reaped {
-        while process_group_alive(pgid) && tokio::time::Instant::now() < term_deadline {
+        while raw_process_group_alive(pgid) && tokio::time::Instant::now() < term_deadline {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
-        if !process_group_alive(pgid) {
+        if !raw_process_group_alive(pgid) {
             return "sigterm";
         }
     }
@@ -3144,34 +3296,86 @@ async fn teardown_process_group(
         let _ = child.wait().await;
     }
     let kill_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
-    while process_group_alive(pgid) && tokio::time::Instant::now() < kill_deadline {
+    while raw_process_group_alive(pgid) && tokio::time::Instant::now() < kill_deadline {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     "sigkill"
 }
 
+/// Outcome of attempting to terminate a detached PGID recovered from `daemon.db`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminateDetachedOutcome {
+    /// PGID was verified against its persisted boot session and process identity, then signaled.
+    Signaled,
+    /// No live process group existed for this PGID.
+    NotRunning,
+    /// Identity mismatch or missing identity metadata: refused to signal and recorded a Trail
+    /// Rule entry.
+    RefusedMismatch,
+}
+
+/// Verifies a persisted PGID against `expected`, writing a Trail Rule record to
+/// `$BOARD_HOME/state/acp-process-mismatches.jsonl` whenever verification fails.
+pub fn verify_persisted_process_group(
+    pgid: Option<u32>,
+    expected: Option<&ProcessIdentity>,
+    ctx: &ProcessGuardContext<'_>,
+) -> ProcessVerification {
+    let result = verify_process_group(pgid, expected);
+    if let ProcessVerification::Mismatch(ref mismatch) = result {
+        let _ = record_process_identity_mismatch(ctx, mismatch);
+    }
+    result
+}
+
 /// Terminates a detached process group recovered from `daemon.db` after a restart (`SIGTERM`,
-/// grace wait, then `SIGKILL`).
-pub(crate) async fn terminate_detached_process_group(pgid: Option<u32>, grace: Duration) {
+/// grace wait, then `SIGKILL`) only after verifying its current boot session and live process
+/// identity match `expected`. Refuses to signal and writes a Trail Rule record on mismatch.
+pub async fn terminate_detached_process_group(
+    pgid: Option<u32>,
+    expected: Option<&ProcessIdentity>,
+    grace: Duration,
+    ctx: &ProcessGuardContext<'_>,
+) -> TerminateDetachedOutcome {
     #[cfg(unix)]
-    if let Some(pg) = pgid {
+    {
+        let Some(pg) = pgid else {
+            return TerminateDetachedOutcome::NotRunning;
+        };
+        match verify_persisted_process_group(Some(pg), expected, ctx) {
+            ProcessVerification::NotRunning => return TerminateDetachedOutcome::NotRunning,
+            ProcessVerification::Mismatch(_) => return TerminateDetachedOutcome::RefusedMismatch,
+            ProcessVerification::Verified(_) => {}
+        }
         let _ = signal_process_group(pg, rustix::process::Signal::TERM);
         let sigterm_wait = grace.clamp(Duration::from_millis(80), Duration::from_secs(2));
         let deadline = tokio::time::Instant::now() + sigterm_wait;
-        while process_group_alive(Some(pg)) && tokio::time::Instant::now() < deadline {
+        while pgid_has_non_zombie_member(pg) && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
-        if process_group_alive(Some(pg)) {
+        if pgid_has_non_zombie_member(pg) {
+            // Re-verify if the leader PID is still live (non-zombie) before escalating to
+            // SIGKILL, closing any PID-reuse race during the SIGTERM grace window. If the
+            // leader already exited/became zombie while surviving grandchildren remain in our
+            // just-verified PGID, escalate to SIGKILL to clean them up.
+            if let Some(obs) = crate::process_identity::inspect_process(pg)
+                && !obs.is_zombie
+                && !process_group_alive(Some(pg), expected, ctx)
+            {
+                return TerminateDetachedOutcome::RefusedMismatch;
+            }
             let _ = signal_process_group(pg, rustix::process::Signal::KILL);
             let kill_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
-            while process_group_alive(Some(pg)) && tokio::time::Instant::now() < kill_deadline {
+            while pgid_has_non_zombie_member(pg) && tokio::time::Instant::now() < kill_deadline {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }
+        TerminateDetachedOutcome::Signaled
     }
     #[cfg(not(unix))]
     {
-        let _ = (pgid, grace);
+        let _ = (pgid, expected, grace, ctx);
+        TerminateDetachedOutcome::NotRunning
     }
 }
 
@@ -3186,24 +3390,22 @@ fn signal_process_group(pgid: u32, signal: rustix::process::Signal) -> bool {
     rustix::process::kill_process_group(pid, signal).is_ok()
 }
 
-#[cfg(unix)]
-pub(crate) fn process_group_alive(pgid: Option<u32>) -> bool {
-    let Some(raw) = pgid.and_then(|g| i32::try_from(g).ok()).filter(|&p| p > 0) else {
-        return false;
-    };
-    let Some(pid) = rustix::process::Pid::from_raw(raw) else {
-        return false;
-    };
-    match rustix::process::test_kill_process_group(pid) {
-        Ok(()) => true,
-        Err(rustix::io::Errno::SRCH) => false,
-        Err(_) => true,
-    }
+fn raw_process_group_alive(pgid: Option<u32>) -> bool {
+    pgid.is_some_and(raw_process_group_exists)
 }
 
-#[cfg(not(unix))]
-pub(crate) fn process_group_alive(_pgid: Option<u32>) -> bool {
-    false
+/// Returns `true` only when persisted `pgid` is live and matches `expected` on the current boot
+/// session. When a live PGID fails verification (or lacks legacy identity metadata), writes a
+/// Trail Rule record and returns `false` so callers treat the persisted run process as gone.
+pub fn process_group_alive(
+    pgid: Option<u32>,
+    expected: Option<&ProcessIdentity>,
+    ctx: &ProcessGuardContext<'_>,
+) -> bool {
+    matches!(
+        verify_persisted_process_group(pgid, expected, ctx),
+        ProcessVerification::Verified(_)
+    )
 }
 
 #[cfg(test)]
