@@ -21,6 +21,7 @@ mod run_events;
 mod runs;
 mod scheduler_autotune;
 mod scheduler_telemetry;
+mod search;
 mod snapshot;
 mod tasks;
 mod telegram;
