@@ -6891,3 +6891,113 @@ async fn approved_board_update_works_with_approver_only_token_and_records_event(
     state.shutdown();
     handle.abort();
 }
+
+#[test]
+fn add_and_update_accept_blocker_and_blockers_aliases_and_forms() {
+    let e = env();
+    let task = task_fixture("factory-12", "Track blockers");
+    let detail = TaskDetail {
+        task: task.clone(),
+        notes: vec![],
+        evidence: vec![],
+        blocks: vec![],
+        children: vec![],
+        child_tasks: vec![],
+        asks: vec![],
+        history: vec![],
+        handles: Default::default(),
+    };
+    e.stub.on("POST /v1/tasks", &task);
+    e.stub.on("GET /v1/tasks/factory-12", &detail);
+    e.stub.on("PATCH /v1/tasks/factory-12", &task);
+
+    // `board add` accepts `--blockers` (comma-separated with whitespace/empty segments) and
+    // repeated `--blocker`/`--blockers` flags.
+    let out = e.run(&[
+        "add",
+        "Track blockers",
+        "--board",
+        "factory",
+        "--blockers",
+        "factory-1, , factory-2,",
+        "--blocker",
+        "factory-3",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let adds = e.stub.requests_to("POST /v1/tasks");
+    assert_eq!(adds.len(), 1);
+    assert_eq!(
+        adds[0].body["blockers"],
+        json!(["factory-1", "factory-2", "factory-3"])
+    );
+
+    // `board update` accepts repeated `--blocker` and comma-separated `--blockers`.
+    let out = e.run(&[
+        "update",
+        "factory-12",
+        "--blocker",
+        "factory-4",
+        "--blockers",
+        "factory-5, factory-6",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    // Empty `--blocker ""` and `--blockers ""` clear blockers (`"blockers": []`).
+    let out = e.run(&["update", "factory-12", "--blocker", ""]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = e.run(&["update", "factory-12", "--blockers", ""]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    // Omitting both flags leaves `blockers` unset in the PATCH payload.
+    let out = e.run(&["update", "factory-12", "--title", "Renamed"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    let updates = e.stub.requests_to("PATCH /v1/tasks/factory-12");
+    assert_eq!(updates.len(), 4);
+    assert_eq!(
+        updates[0].body["blockers"],
+        json!(["factory-4", "factory-5", "factory-6"])
+    );
+    assert_eq!(updates[1].body["blockers"], json!([]));
+    assert_eq!(updates[2].body["blockers"], json!([]));
+    assert!(
+        updates[3].body["blockers"].is_null(),
+        "omitted blocker flags must leave blockers null: {}",
+        updates[3].body
+    );
+
+    // Invalid blocker ids fail before sending any request.
+    let out = e.run(&[
+        "add",
+        "Bad blocker",
+        "--board",
+        "factory",
+        "--blockers",
+        "factory-1,not_a_task",
+    ]);
+    assert!(!out.status.success());
+    assert_eq!(e.stub.requests_to("POST /v1/tasks").len(), 1);
+
+    let out = e.run(&["update", "factory-12", "--blocker", "not_a_task"]);
+    assert!(!out.status.success());
+    assert_eq!(e.stub.requests_to("PATCH /v1/tasks/factory-12").len(), 4);
+
+    // `--help` on both commands shows the visible aliases.
+    let add_help = e.run(&["add", "--help"]);
+    assert!(add_help.status.success());
+    let add_help_text = stdout(&add_help);
+    assert!(
+        add_help_text.contains("--blocker <BLOCKERS>")
+            && add_help_text.contains("[alias: --blockers]"),
+        "{add_help_text}"
+    );
+
+    let update_help = e.run(&["update", "--help"]);
+    assert!(update_help.status.success());
+    let update_help_text = stdout(&update_help);
+    assert!(
+        update_help_text.contains("--blockers <BLOCKERS>")
+            && update_help_text.contains("[alias: --blocker]"),
+        "{update_help_text}"
+    );
+}

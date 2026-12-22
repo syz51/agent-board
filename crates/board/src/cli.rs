@@ -1106,9 +1106,9 @@ pub struct AddArgs {
     acceptance: String,
     #[arg(long)]
     parent: Option<TaskId>,
-    /// A task that must be done first, on any board; repeat for more.
-    #[arg(long = "blocker")]
-    blockers: Vec<TaskId>,
+    /// Tasks that must be done first, on any board (comma-separated and/or repeated).
+    #[arg(long = "blocker", visible_alias = "blockers")]
+    blockers: Vec<String>,
     /// Hard capability predicate a runner device must advertise (e.g. custody:vps-operator);
     /// repeat for more.
     #[arg(long = "requires", value_name = "CAPABILITY")]
@@ -1169,9 +1169,9 @@ pub struct UpdateArgs {
     /// Task priority (also accepts 1, 2, 3).
     #[arg(long, value_parser = priority_arg())]
     priority: Option<Priority>,
-    /// Comma-separated blockers; an empty value clears them.
-    #[arg(long)]
-    blockers: Option<String>,
+    /// Replace the task's blockers (comma-separated and/or repeated); an empty value clears them.
+    #[arg(long = "blockers", visible_alias = "blocker")]
+    blockers: Option<Vec<String>>,
     /// Replace the task's required runner capabilities (e.g. custody:vps-operator);
     /// repeat for more. Pass `--clear-requires` (or `--requires ""`) to clear them.
     #[arg(
@@ -1225,6 +1225,18 @@ pub struct UpdateArgs {
     /// Fast-lane this task through soft daily usage pace holds (`true` or `false`; user-only).
     #[arg(long, value_parser = clap::builder::BoolishValueParser::new())]
     expedite: Option<bool>,
+}
+
+impl AddArgs {
+    fn parsed_blockers(&self) -> Result<Vec<TaskId>> {
+        parse_task_lists(&self.blockers)
+    }
+}
+
+impl UpdateArgs {
+    fn parsed_blockers(&self) -> Result<Option<Vec<TaskId>>> {
+        self.blockers.as_deref().map(parse_task_lists).transpose()
+    }
 }
 
 #[derive(Debug, Args)]
@@ -1815,10 +1827,16 @@ impl Command {
         })
     }
 
-    /// Refuses accidental CLI misuse (such as `board feedback list` or invalid `board handoff`
-    /// positional arguments) before any request is sent.
+    /// Refuses accidental CLI misuse (such as `board feedback list`, invalid `board handoff`
+    /// positional arguments, or invalid blocker task ids) before any request is sent.
     fn check_cli_guards(&self) -> Result<()> {
         match self {
+            Self::Add(a) => {
+                a.parsed_blockers()?;
+            }
+            Self::Update(a) => {
+                a.parsed_blockers()?;
+            }
             Self::Feedback {
                 about,
                 activity,
@@ -2107,6 +2125,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             ops::tasks_show(&ctx()?, &ids, detailed, since).await?
         }
         Command::Add(a) => {
+            let blockers = a.parsed_blockers()?;
             let (rank, rank_top) = ops::parse_add_rank(a.rank.as_deref())?;
             let new = ops::NewTask {
                 board: a.board,
@@ -2115,7 +2134,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 body: a.body,
                 acceptance: a.acceptance,
                 parent: a.parent,
-                blockers: a.blockers,
+                blockers,
                 requires: a.requires,
                 priority: a.priority,
                 auto: a.auto,
@@ -2139,7 +2158,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Command::Release { id } => ops::task_action(&ctx()?, &id, "release").await?,
         Command::Take { id } => ops::task_action(&ctx()?, &id, "take").await?,
         Command::Update(a) => {
-            let blockers = a.blockers.map(|list| parse_task_list(&list)).transpose()?;
+            let blockers = a.parsed_blockers()?;
             let requires = if a.clear_requires {
                 Some(Vec::new())
             } else if a.requires.is_empty() {
@@ -2662,8 +2681,10 @@ async fn device_wait(home: &Home, args: DeviceWaitArgs) -> Result<Output> {
     })
 }
 
-fn parse_task_list(list: &str) -> Result<Vec<TaskId>> {
-    list.split(',')
+fn parse_task_lists(lists: &[String]) -> Result<Vec<TaskId>> {
+    lists
+        .iter()
+        .flat_map(|list| list.split(','))
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.parse().with_context(|| format!("blocker {s:?}")))
@@ -3701,6 +3722,192 @@ mod tests {
         assert!(
             help.contains(&format!("1-{EVIDENCE_ITEMS_MAX} items total")),
             "board done --help must state the 1-{EVIDENCE_ITEMS_MAX} total evidence limit: {help}"
+        );
+    }
+
+    #[test]
+    fn add_and_update_blocker_and_blockers_flags_parse_all_forms_and_show_aliases() {
+        let ids = |xs: &[&str]| -> Vec<TaskId> { xs.iter().map(|s| s.parse().unwrap()).collect() };
+
+        // `board add`: omitted, single, repeated, comma-separated, mixed, empty segments, and empty string.
+        for (argv, expected) in [
+            (&["board", "add", "T"][..], &[][..]),
+            (
+                &["board", "add", "T", "--blocker", "factory-1"],
+                &["factory-1"],
+            ),
+            (
+                &["board", "add", "T", "--blockers", "factory-1"],
+                &["factory-1"],
+            ),
+            (
+                &[
+                    "board",
+                    "add",
+                    "T",
+                    "--blocker",
+                    "factory-1",
+                    "--blocker",
+                    "factory-2",
+                ],
+                &["factory-1", "factory-2"],
+            ),
+            (
+                &[
+                    "board",
+                    "add",
+                    "T",
+                    "--blockers",
+                    "factory-1",
+                    "--blockers",
+                    "factory-2",
+                ],
+                &["factory-1", "factory-2"],
+            ),
+            (
+                &["board", "add", "T", "--blocker", "factory-1, factory-2"],
+                &["factory-1", "factory-2"],
+            ),
+            (
+                &[
+                    "board",
+                    "add",
+                    "T",
+                    "--blockers",
+                    "factory-1, , factory-2,",
+                    "--blocker",
+                    "factory-3",
+                ],
+                &["factory-1", "factory-2", "factory-3"],
+            ),
+            (&["board", "add", "T", "--blockers", ""], &[]),
+            (&["board", "add", "T", "--blocker", " , "], &[]),
+        ] {
+            let cli = Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            assert!(cli.command.check_cli_guards().is_ok(), "{argv:?}");
+            let Command::Add(add) = cli.command else {
+                panic!("expected add");
+            };
+            assert_eq!(add.parsed_blockers().unwrap(), ids(expected), "{argv:?}");
+        }
+
+        // `board update`: omitted -> None; empty value clears -> Some([]); single/repeated/comma/mixed.
+        let cli = Cli::try_parse_from(["board", "update", "factory-12", "--title", "x"]).unwrap();
+        assert!(cli.command.check_cli_guards().is_ok());
+        let Command::Update(update) = cli.command else {
+            panic!("expected update");
+        };
+        assert_eq!(update.parsed_blockers().unwrap(), None);
+
+        for (argv, expected) in [
+            (
+                &["board", "update", "factory-12", "--blockers", ""][..],
+                &[][..],
+            ),
+            (&["board", "update", "factory-12", "--blocker", ""], &[]),
+            (&["board", "update", "factory-12", "--blockers", " , "], &[]),
+            (
+                &["board", "update", "factory-12", "--blockers", "factory-1"],
+                &["factory-1"],
+            ),
+            (
+                &["board", "update", "factory-12", "--blocker", "factory-1"],
+                &["factory-1"],
+            ),
+            (
+                &[
+                    "board",
+                    "update",
+                    "factory-12",
+                    "--blockers",
+                    "factory-1, factory-2",
+                ],
+                &["factory-1", "factory-2"],
+            ),
+            (
+                &[
+                    "board",
+                    "update",
+                    "factory-12",
+                    "--blocker",
+                    "factory-1, factory-2",
+                ],
+                &["factory-1", "factory-2"],
+            ),
+            (
+                &[
+                    "board",
+                    "update",
+                    "factory-12",
+                    "--blocker",
+                    "factory-1",
+                    "--blocker",
+                    "factory-2",
+                ],
+                &["factory-1", "factory-2"],
+            ),
+            (
+                &[
+                    "board",
+                    "update",
+                    "factory-12",
+                    "--blockers",
+                    "factory-1, , factory-2,",
+                    "--blocker",
+                    "factory-3",
+                ],
+                &["factory-1", "factory-2", "factory-3"],
+            ),
+        ] {
+            let cli = Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            assert!(cli.command.check_cli_guards().is_ok(), "{argv:?}");
+            let Command::Update(update) = cli.command else {
+                panic!("expected update");
+            };
+            assert_eq!(
+                update.parsed_blockers().unwrap(),
+                Some(ids(expected)),
+                "{argv:?}"
+            );
+        }
+
+        // Invalid blocker task ids fail validation before sending any request.
+        for bad in [
+            &["board", "add", "T", "--blocker", "not_a_task"][..],
+            &["board", "add", "T", "--blockers", "factory-1,not_a_task"],
+            &["board", "update", "factory-12", "--blocker", "not_a_task"],
+            &[
+                "board",
+                "update",
+                "factory-12",
+                "--blockers",
+                "factory-1,not_a_task",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(bad).unwrap();
+            let err = cli.command.check_cli_guards().unwrap_err().to_string();
+            assert!(err.contains("blocker \"not_a_task\""), "{bad:?}: {err}");
+        }
+
+        // `board add --help` and `board update --help` show the visible aliases.
+        let mut cmd = command();
+        let add_help = cmd
+            .try_get_matches_from_mut(["board", "add", "--help"])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            add_help.contains("--blocker <BLOCKERS>") && add_help.contains("[alias: --blockers]"),
+            "{add_help}"
+        );
+
+        let update_help = cmd
+            .try_get_matches_from_mut(["board", "update", "--help"])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            update_help.contains("--blockers <BLOCKERS>")
+                && update_help.contains("[alias: --blocker]"),
+            "{update_help}"
         );
     }
 }
