@@ -951,7 +951,7 @@ fn edit_outside_repo_or_without_origin_records_nothing_and_succeeds() {
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(e.stub.requests_to("POST /v1/touches").is_empty());
 
-    // Inside a git repo with no origin remote.
+    // Inside a git repo with no origin remote: derives `local://<name>` for touches.
     let no_origin_dir = tempfile::tempdir().unwrap();
     let no_origin = no_origin_dir.path().join("local-only");
     std::fs::create_dir_all(&no_origin).unwrap();
@@ -978,9 +978,13 @@ fn edit_outside_repo_or_without_origin_records_nothing_and_succeeds() {
         .to_string(),
     );
     assert!(out.status.success(), "{}", stderr(&out));
-    assert!(e.stub.requests_to("POST /v1/touches").is_empty());
+    let touches = e.stub.requests_to("POST /v1/touches");
+    assert_eq!(touches.len(), 1, "{touches:?}");
+    assert_eq!(touches[0].body["repo"], "local://local-only");
+    assert_eq!(touches[0].body["paths"], json!(["README.md"]));
 
     // Also when the session itself runs inside the origin-less repo.
+    e.stub.clear();
     let in_local_only = json!({
         "session_id": SESSION,
         "cwd": no_origin,
@@ -994,6 +998,38 @@ fn edit_outside_repo_or_without_origin_records_nothing_and_succeeds() {
         &[],
         &["hook", "post-tool-use", "--runtime", "claude"],
         &in_local_only.to_string(),
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let touches = e.stub.requests_to("POST /v1/touches");
+    assert_eq!(touches.len(), 1, "{touches:?}");
+    assert_eq!(touches[0].body["repo"], "local://local-only");
+    assert_eq!(touches[0].body["paths"], json!(["README.md"]));
+
+    // An origin-less repo whose folder name has spaces yields no local key, so no touches post.
+    e.stub.clear();
+    let bad_local = no_origin_dir.path().join("bad repo name");
+    std::fs::create_dir_all(&bad_local).unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(&bad_local)
+            .args(["init", "-q", "-b", "main"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let bad_file = bad_local.join("README.md");
+    std::fs::write(&bad_file, "local\n").unwrap();
+    let out = board(
+        &e.home,
+        &e.repo,
+        &[],
+        &["hook", "post-tool-use", "--runtime", "claude"],
+        &e.with(
+            "PostToolUse",
+            json!({"tool_name": "Edit", "tool_input": {"file_path": bad_file}}),
+        )
+        .to_string(),
     );
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(e.stub.requests_to("POST /v1/touches").is_empty());

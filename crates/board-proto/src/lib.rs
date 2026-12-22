@@ -18,7 +18,10 @@ pub use ids::*;
 pub use limits::*;
 pub use model::*;
 pub use redact::{redact_secrets, redact_tail};
-pub use repo::{REPO_KEY_MAX, normalize_repo};
+pub use repo::{
+    LOCAL_REPO_PREFIX, REPO_KEY_MAX, is_local_repo_key, local_repo_key, normalize_remote_repo,
+    normalize_repo,
+};
 
 /// Version prefix of every API path.
 pub const API_PREFIX: &str = "/v1";

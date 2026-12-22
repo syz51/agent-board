@@ -22,7 +22,7 @@ use anyhow::{Context as _, Result};
 use board_proto::{
     AgentId, AgentState, AgentStateUpdate, AgentStopRecord, EDIT_OVERLAP_ACTION,
     LEASE_OVERLAP_ACTION, PATH_CHARS_MAX, Runtime, Snapshot, SnapshotFormat, SnapshotKind,
-    T3_LINK_PREFIX, TOUCH_PATHS_MAX, TaskStatus, Timestamp, Touches, normalize_repo,
+    T3_LINK_PREFIX, TOUCH_PATHS_MAX, TaskStatus, Timestamp, Touches,
 };
 use chrono::{DateTime, Local, NaiveTime, SubsecRound as _, TimeZone, Utc};
 use clap::ValueEnum;
@@ -33,7 +33,10 @@ use tokio::process::Child;
 use crate::acp_runner::{AGENT_BOARD_HOOKS_ENV, BOARD_MANAGED_ENV};
 use crate::client::{Client, RelayFailure, SnapshotQuery, TaskQuery, relay_failure};
 use crate::config::{Config, Home, load_token};
-use crate::identity::{RepoInfo, T3_THREAD_ENV, nested_here, resolve_agent, t3_identity_applies};
+use crate::identity::{
+    RepoInfo, T3_THREAD_ENV, derive_repo_key, nested_here, parse_rev_parse, resolve_agent,
+    t3_identity_applies,
+};
 use crate::local_db::LocalDb;
 use crate::mcp;
 use crate::render;
@@ -4819,11 +4822,14 @@ fn enclosing_git_root(dir: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-/// Detects a foreign file's git top-level root and `origin` repo key asynchronously, using
-/// `kill_on_drop` children so expiring [`OTHER_REPO_BUDGET`] stops `git` immediately.
+/// Detects a foreign file's git top-level root and repo key (`origin` remote key, or
+/// `local://<name>` when origin-less) asynchronously, using `kill_on_drop` children so
+/// expiring [`OTHER_REPO_BUDGET`] stops `git` immediately.
 async fn detect_other_repo(dir: &Path) -> RepoInfo {
-    let (root_out, origin_out) = tokio::join!(
-        git(dir).args(["rev-parse", "--show-toplevel"]).output(),
+    let (rev_out, origin_out) = tokio::join!(
+        git(dir)
+            .args(["rev-parse", "--show-toplevel", "--git-common-dir"])
+            .output(),
         git(dir).args(["remote", "get-url", "origin"]).output(),
     );
     let read = |out: std::io::Result<std::process::Output>| -> Option<String> {
@@ -4832,12 +4838,13 @@ async fn detect_other_repo(dir: &Path) -> RepoInfo {
             .success()
             .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
     };
-    let root = read(root_out)
-        .map(|out| PathBuf::from(out.trim_end_matches('\n')))
-        .filter(|root| !root.as_os_str().is_empty());
-    let key = read(origin_out)
-        .filter(|_| root.is_some())
-        .and_then(|u| normalize_repo(&u));
+    let (root, common_dir) = read(rev_out)
+        .map(|out| parse_rev_parse(&out))
+        .unwrap_or((None, None));
+    let origin = read(origin_out);
+    let key = root
+        .as_deref()
+        .and_then(|r| derive_repo_key(dir, r, common_dir.as_deref(), origin.as_deref()));
     RepoInfo {
         cwd: dir.to_path_buf(),
         key,

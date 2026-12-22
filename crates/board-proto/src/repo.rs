@@ -1,11 +1,60 @@
-//! Repo keys: the normalized form of a git origin URL that boards, agents, leases and
-//! touches are matched by.
+//! Repo keys: the normalized form of a git origin URL, or a local-only repository key
+//! (`local://<name>`), that boards, agents, leases and touches are matched by.
 
 /// The longest repo key accepted.
 pub const REPO_KEY_MAX: usize = 200;
 
-/// Normalizes a git origin URL, or an already normalized key, to a repo key such as
-/// `github.com/owner/repo`.
+/// Prefix of a local-only repository key (`local://<name>`), used for git checkouts
+/// without an `origin` remote.
+///
+/// Remote URLs always normalize to `<host>/<path>` with no `://` prefix, so a local repo
+/// key can never equal any key derived from a remote URL.
+pub const LOCAL_REPO_PREFIX: &str = "local://";
+
+/// Validates and lowercases the single `<name>` segment of a local repo key.
+fn normalize_local_name(raw: &str) -> Option<String> {
+    if raw.is_empty()
+        || raw
+            .chars()
+            .any(|c| matches!(c, '/' | '\\' | ':') || c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    let name = lower.strip_suffix(".git").unwrap_or(&lower);
+    if matches!(name, "" | "." | ".." | "~") {
+        return None;
+    }
+    Some(name.to_owned())
+}
+
+/// Returns `true` when `key` is already a normalized local-only repository key
+/// (`local://<name>`).
+pub fn is_local_repo_key(key: &str) -> bool {
+    key.len() <= REPO_KEY_MAX
+        && key
+            .strip_prefix(LOCAL_REPO_PREFIX)
+            .is_some_and(|name| normalize_local_name(name).is_some_and(|norm| norm == name))
+}
+
+/// Normalizes a single local repository name (such as an origin-less checkout's repository
+/// folder name) into a local repo key `local://<name>`.
+///
+/// Lowercases ASCII, strips a trailing `.git` suffix, and refuses empty names, `.`, `..`,
+/// `~`, path separators (`/` or `\`), colons (`:`), whitespace, control characters, and
+/// keys longer than [`REPO_KEY_MAX`]. Absolute device paths (POSIX `/...` or Windows
+/// `C:\...`) and multi-segment paths are therefore always rejected.
+pub fn local_repo_key(name: &str) -> Option<String> {
+    let normalized = normalize_local_name(name)?;
+    let key = format!("{LOCAL_REPO_PREFIX}{normalized}");
+    (key.len() <= REPO_KEY_MAX).then_some(key)
+}
+
+/// Normalizes a git remote URL, or an already normalized remote key, to `<host>/<path>`
+/// such as `github.com/owner/repo`.
+///
+/// Never returns a local repo key (`local://<name>`); use [`normalize_repo`] to accept
+/// both remote URLs and local repo keys.
 ///
 /// Accepts `scheme://[user[:password]@]host[:port]/path` (`https`, `http`, `ssh`, `git`,
 /// `git+ssh`, …), scp-like `[user@]host:path` and the bare key `host/path`. Only a scheme
@@ -14,18 +63,19 @@ pub const REPO_KEY_MAX: usize = 200;
 /// leading and trailing slashes are dropped, and the whole key is lowercased (ASCII), so
 /// every checkout of a repo yields the same key whatever case its URL was written in.
 ///
-/// A key is its own normalization. Returns `None` for local paths (`/srv/repo.git`,
-/// `./repo`, `../repo`, `file://…`) and anything else
-/// that is not a remote: an empty host or path, `.` or `..` segments, whitespace, control
-/// characters or backslashes, or a key longer than [`REPO_KEY_MAX`].
-pub fn normalize_repo(raw: &str) -> Option<String> {
+/// Returns `None` for local paths (`/srv/repo.git`, `./repo`, `../repo`, `file://…`),
+/// `local://…` keys, and anything else that is not a remote: an empty host or path, `.`
+/// or `..` segments, whitespace, control characters or backslashes, or a key longer than
+/// [`REPO_KEY_MAX`].
+pub fn normalize_remote_repo(raw: &str) -> Option<String> {
     let raw = raw.trim();
     let (host, path) = if let Some((scheme, rest)) = raw.split_once("://") {
         let scheme_ok = !scheme.is_empty()
             && scheme
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
-        if !scheme_ok || scheme.eq_ignore_ascii_case("file") {
+        if !scheme_ok || scheme.eq_ignore_ascii_case("file") || scheme.eq_ignore_ascii_case("local")
+        {
             return None;
         }
         let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
@@ -69,6 +119,21 @@ pub fn normalize_repo(raw: &str) -> Option<String> {
     }
     let key = format!("{host}/{path}").to_ascii_lowercase();
     (key.len() <= REPO_KEY_MAX).then_some(key)
+}
+
+/// Normalizes a git origin URL, an already normalized remote key (`<host>/<path>`), or a
+/// local-only repository key (`local://<name>`).
+///
+/// A normalized key is its own normalization. Local keys (`local://<name>`) are disjoint
+/// from all remote keys and never accept absolute or multi-segment paths.
+pub fn normalize_repo(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if let Some((scheme, rest)) = raw.split_once("://")
+        && scheme.eq_ignore_ascii_case("local")
+    {
+        return local_repo_key(rest);
+    }
+    normalize_remote_repo(raw)
 }
 
 #[cfg(test)]
@@ -183,5 +248,133 @@ mod tests {
             let key = normalize_repo(url).unwrap();
             assert_eq!(normalize_repo(&key).as_deref(), Some(key.as_str()), "{url}");
         }
+    }
+
+    #[test]
+    fn local_repo_keys_normalize_and_are_fixed_points() {
+        for (raw, want) in [
+            ("local://masters", "local://masters"),
+            ("LOCAL://Masters", "local://masters"),
+            ("  local://masters.git\n", "local://masters"),
+            ("local://my-course_work.2026", "local://my-course_work.2026"),
+        ] {
+            let key = normalize_repo(raw).unwrap_or_else(|| panic!("expected key for {raw:?}"));
+            assert_eq!(key, want, "{raw:?}");
+            assert!(is_local_repo_key(&key), "{key:?}");
+            assert_eq!(normalize_repo(&key).as_deref(), Some(key.as_str()));
+        }
+        assert_eq!(
+            local_repo_key("Masters").as_deref(),
+            Some("local://masters")
+        );
+        assert_eq!(
+            local_repo_key("masters.git").as_deref(),
+            Some("local://masters")
+        );
+        assert!(!is_local_repo_key("github.com/o/r"));
+        assert!(!is_local_repo_key("local/masters"));
+        assert!(!is_local_repo_key("local://Masters"));
+        assert!(!is_local_repo_key("local://masters.git"));
+    }
+
+    #[test]
+    fn no_remote_url_maps_to_a_local_repo_key() {
+        let local_key = local_repo_key("masters").unwrap();
+        assert_eq!(local_key, "local://masters");
+        for remote in [
+            "local:masters",
+            "local:masters.git",
+            "git@local:masters",
+            "git@local:masters.git",
+            "https://local/masters",
+            "https://local/masters.git",
+            "http://local:8080/masters",
+            "ssh://git@local/masters.git",
+            "ssh://local/masters",
+            "git://local/masters",
+            "git+ssh://git@local/masters.git",
+            "local/masters",
+            "github.com/local/masters",
+            "https://example.com/local:masters",
+            "git@github.com:syz51/agent-board.git",
+        ] {
+            let norm = normalize_repo(remote).unwrap_or_else(|| panic!("remote {remote:?}"));
+            assert_eq!(
+                normalize_remote_repo(remote).as_deref(),
+                Some(norm.as_str())
+            );
+            assert_ne!(norm, local_key, "remote {remote:?} collided with local key");
+            assert!(
+                !is_local_repo_key(&norm),
+                "remote {remote:?} normalized to local key {norm:?}"
+            );
+            assert!(
+                !norm.starts_with(LOCAL_REPO_PREFIX),
+                "remote {remote:?} started with local prefix: {norm:?}"
+            );
+        }
+        assert_eq!(normalize_repo("https://example.com/local://masters"), None);
+        // `normalize_remote_repo` never accepts a `local://` input.
+        assert_eq!(normalize_remote_repo("local://masters"), None);
+        assert_eq!(normalize_remote_repo("local://host/path"), None);
+        assert_eq!(normalize_remote_repo("LOCAL://masters"), None);
+    }
+
+    #[test]
+    fn local_repo_keys_refuse_absolute_and_multi_segment_paths() {
+        for bad in [
+            "local://",
+            "local://   ",
+            "local://.",
+            "local://..",
+            "local://~",
+            "local://.git",
+            "local://..git",
+            "local://...git",
+            "local:///Users/roy/masters",
+            "local://Users/roy/masters",
+            "local://masters/sub",
+            "local://a/b",
+            "local://../masters",
+            "local://./masters",
+            "local://~/masters",
+            "local://C:\\Users\\roy\\masters",
+            "local://C:/Users/roy/masters",
+            "local://a\\b",
+            "local://host:masters",
+            "local:// masters",
+            "local://a b",
+            "local://a\nb",
+            "local://a\tb",
+            "/Users/roy/masters",
+            "file:///Users/roy/masters",
+        ] {
+            assert_eq!(normalize_repo(bad), None, "{bad:?}");
+        }
+        for bad_name in [
+            "",
+            ".",
+            "..",
+            "~",
+            ".git",
+            "/Users/roy/masters",
+            "a/b",
+            "a\\b",
+            "C:masters",
+            "my project",
+            "a\nb",
+        ] {
+            assert_eq!(local_repo_key(bad_name), None, "{bad_name:?}");
+        }
+        let long_name = "a".repeat(REPO_KEY_MAX - LOCAL_REPO_PREFIX.len() + 1);
+        assert_eq!(local_repo_key(&long_name), None);
+        assert_eq!(
+            normalize_repo(&format!("{LOCAL_REPO_PREFIX}{long_name}")),
+            None
+        );
+        let max_name = "a".repeat(REPO_KEY_MAX - LOCAL_REPO_PREFIX.len());
+        let max_key = local_repo_key(&max_name).unwrap();
+        assert_eq!(max_key.len(), REPO_KEY_MAX);
+        assert!(is_local_repo_key(&max_key));
     }
 }
