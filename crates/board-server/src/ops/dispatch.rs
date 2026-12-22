@@ -489,7 +489,7 @@ pub(crate) fn prepare_claim(cx: &Ctx<'_>, req: ValidatedClaim) -> Result<Prepare
 
     let review_tasks = load_tasks(
         cx,
-        "t.status = 'review' AND EXISTS (SELECT 1 FROM boards b WHERE b.slug = t.board AND b.status = 'active' AND b.autopilot = 1)",
+        "t.status = 'review' AND EXISTS (SELECT 1 FROM boards b WHERE b.slug = t.board AND b.status = 'active')",
         &Vec::new(),
     )?;
     let mut read_review_tasks: HashMap<TaskId, (BoardSlug, i64, bool)> =
@@ -2233,9 +2233,6 @@ fn is_candidate_in_memory_fresh(
             }
         }
         RunKind::Review => {
-            if !board.autopilot {
-                return false;
-            }
             for tid in &cand.tasks {
                 if fresh
                     .active_task_kinds
@@ -2257,9 +2254,6 @@ fn is_candidate_in_memory_fresh(
             }
         }
         RunKind::Merge => {
-            if !board.autopilot {
-                return false;
-            }
             for tid in &cand.tasks {
                 if fresh
                     .active_task_kinds
@@ -3614,7 +3608,7 @@ fn enumerate_candidates(
         });
     }
 
-    // 2 & 3. Review & Merge: tasks in `review` on active autopilot boards.
+    // 2 & 3. Review & Merge: tasks in `review` on active boards (both autopilot and off-autopilot).
     // Collect `awaiting_after_merge` deploy-eligible tasks by `(board, repo)` so sibling merges
     // in a wave ride ONE batched Deploy Train (zero-LLM for standard `deploy/upgrade.sh`, or a
     // single serialized `after-merge` review train for repos like `t3code`, `vps`, `email-agent`).

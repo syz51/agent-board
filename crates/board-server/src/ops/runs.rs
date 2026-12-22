@@ -1334,9 +1334,9 @@ pub(crate) fn sweep_expired(cx: &mut Ctx<'_>) -> Result<usize> {
 
     // 0. Reconcile obsolete managed `waiting_external` `merge` runs BEFORE lease-expiry
     //    orphaning so a parked merge run whose task left `review`, lost its standing pass,
-    //    handed off to the LLM after-merge review judge, or lives on a closed/non-autopilot
-    //    board is cleanly `cancelled` (`cause: "merge_wait_obsolete"`) rather than falsely
-    //    marked `orphaned`.
+    //    handed off to the LLM after-merge review judge, or lives on a closed board is
+    //    cleanly `cancelled` (`cause: "merge_wait_obsolete"`) rather than falsely marked
+    //    `orphaned`.
     let obsolete_waiting_merges = sweep_obsolete_waiting_merge_runs(cx)?;
 
     // 1. Managed live runs whose renewable lease expired (`lease_expires_at <= now`).
@@ -1745,11 +1745,11 @@ fn cancel_waiting_merge_run_row(
 }
 
 fn sweep_obsolete_waiting_merge_runs(cx: &mut Ctx<'_>) -> Result<usize> {
-    type ObsoleteWaitingRow = (Run, Option<String>, Option<String>, Option<bool>);
+    type ObsoleteWaitingRow = (Run, Option<String>, Option<String>);
     let waiting: Vec<ObsoleteWaitingRow> = cx
         .db
         .prepare_cached(&format!(
-            "SELECT {RUN_COLUMNS}, t.status, b.status, b.autopilot FROM runs r \
+            "SELECT {RUN_COLUMNS}, t.status, b.status FROM runs r \
              LEFT JOIN tasks t ON t.id = r.task_id \
              LEFT JOIN boards b ON b.slug = COALESCE(t.board, r.board) \
              WHERE r.origin = 'managed' \
@@ -1757,13 +1757,11 @@ fn sweep_obsolete_waiting_merge_runs(cx: &mut Ctx<'_>) -> Result<usize> {
                AND r.state = 'waiting_external' \
              ORDER BY r.created_at, r.id"
         ))?
-        .query_map([], |r| {
-            Ok((run_row(r)?, r.get(23)?, r.get(24)?, r.get(25)?))
-        })?
+        .query_map([], |r| Ok((run_row(r)?, r.get(23)?, r.get(24)?)))?
         .collect::<rusqlite::Result<_>>()?;
     let now = cx.now_ms();
     let mut cancelled = 0usize;
-    for (run, task_status, board_status, board_autopilot) in waiting {
+    for (run, task_status, board_status) in waiting {
         let obsolete_reason: Option<String> = match (&run.task_id, task_status.as_deref()) {
             (None, _) => Some("waiting merge run has no task_id".to_owned()),
             (Some(tid), None) => Some(format!("task {tid} no longer exists")),
@@ -1772,9 +1770,6 @@ fn sweep_obsolete_waiting_merge_runs(cx: &mut Ctx<'_>) -> Result<usize> {
             }
             (Some(_), Some(_)) if board_status.as_deref() == Some("closed") => {
                 Some("board is closed".to_owned())
-            }
-            (Some(_), Some(_)) if board_autopilot == Some(false) => {
-                Some("board autopilot is off".to_owned())
             }
             (Some(tid), Some(_)) => match standing_review_pass(cx, tid)? {
                 None => Some(format!("task {tid} no longer has a standing review: pass")),
