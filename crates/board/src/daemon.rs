@@ -1418,8 +1418,44 @@ pub trait SelfRestarter: Send + Sync {
     fn trigger_restart(&self, running: &str, installed: &str) -> Result<()>;
 }
 
+/// Builds the detached `/bin/sh -c` script that reloads `board watch` on macOS.
+///
+/// Uses `launchctl bootout` + `launchctl bootstrap` when the LaunchAgent plist exists
+/// so `launchd` drops any BTM-managed LWCR pinning the previous binary's `cdhash`
+/// (plain `launchctl kickstart -k` reuses the stale LWCR and causes AMFI to SIGKILL
+/// the newly signed `board` with `CODESIGNING` code 4, "Launch Constraint Violation").
+/// Traps `TERM`/`HUP` so the detached helper survives `bootout` long enough to run
+/// `bootstrap` after `launchd` finishes tearing down the old job.
+#[cfg(any(target_os = "macos", test))]
+fn macos_self_restart_script(uid: u32, label: &str, default_plist: Option<&Path>) -> String {
+    let domain = format!("gui/{uid}");
+    let service = format!("{domain}/{label}");
+    let plist_expr = match default_plist {
+        Some(p) => format!("'{}'", p.display().to_string().replace('\'', "'\\''")),
+        None => "''".to_string(),
+    };
+    format!(
+        "trap '' TERM HUP; sleep 1; \
+         service='{service}'; domain='{domain}'; plist={plist_expr}; \
+         if [ ! -f \"$plist\" ]; then \
+           printed=$(launchctl print \"$service\" 2>/dev/null | sed -n 's/^[[:space:]]*path = \\(.*\\.plist\\)$/\\1/p' | head -n 1 || true); \
+           [ -z \"$printed\" ] || plist=\"$printed\"; \
+         fi; \
+         if [ -f \"$plist\" ]; then \
+           launchctl bootout \"$service\" >/dev/null 2>&1 || true; \
+           w=0; while [ $w -lt 25 ]; do launchctl print \"$service\" >/dev/null 2>&1 || break; sleep 0.2; w=$((w + 1)); done; \
+           b=0; while [ $b -lt 5 ]; do launchctl bootstrap \"$domain\" \"$plist\" && exit 0; b=$((b + 1)); [ $b -lt 5 ] && sleep 0.5; done; \
+           exit 1; \
+         else \
+           exec launchctl kickstart -k \"$service\"; \
+         fi"
+    )
+}
+
 /// Production [`SelfRestarter`] probing `board --version` on disk and triggering a detached
-/// `launchctl kickstart -k` (macOS) or `systemctl --user restart` (Linux).
+/// `launchctl bootout` + `launchctl bootstrap` (macOS, clearing stale BTM LWCR `cdhash` pins;
+/// falling back to `launchctl kickstart -k` if no plist is found) or `systemctl --user restart`
+/// (Linux).
 #[derive(Debug, Clone, Default)]
 pub struct RealSelfRestarter;
 
@@ -1445,9 +1481,15 @@ impl SelfRestarter for RealSelfRestarter {
             #[cfg(target_os = "macos")]
             let script = {
                 let uid = rustix::process::geteuid().as_raw();
-                format!(
-                    "sleep 1; exec launchctl kickstart -k 'gui/{uid}/{}'",
-                    crate::install::LAUNCHD_LABEL
+                let default_plist = dirs::home_dir().map(|h| {
+                    h.join("Library")
+                        .join("LaunchAgents")
+                        .join(format!("{}.plist", crate::install::LAUNCHD_LABEL))
+                });
+                macos_self_restart_script(
+                    uid,
+                    crate::install::LAUNCHD_LABEL,
+                    default_plist.as_deref(),
                 )
             };
             #[cfg(not(target_os = "macos"))]
@@ -15135,6 +15177,94 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
         assert!(!should_self_restart("abcdef012345", Some("")));
         assert!(!should_self_restart("abcdef012345", Some("abcdef012345")));
         assert!(should_self_restart("111111111111", Some("222222222222")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_self_restart_script_reloads_plist_with_bootout_and_bootstrap_and_falls_back_to_kickstart()
+     {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let log_path = dir.path().join("launchctl.log");
+        let loaded_path = dir.path().join("loaded");
+        let stub = bin_dir.join("launchctl");
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\n\
+                 echo \"$*\" >> '{}'\n\
+                 case \"$1\" in\n\
+                 print) [ -f '{}' ] || exit 113 ;;\n\
+                 bootout) rm -f '{}' ;;\n\
+                 bootstrap) : > '{}' ;;\n\
+                 esac\n",
+                log_path.display(),
+                loaded_path.display(),
+                loaded_path.display(),
+                loaded_path.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let path_env = format!(
+            "{}:{}",
+            bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+
+        // 1. When the LaunchAgent plist exists, reload via bootout + bootstrap (no kickstart).
+        let plist = dir.path().join("dev.agent-board.watch.plist");
+        std::fs::write(&plist, "<plist/>").unwrap();
+        std::fs::write(&loaded_path, "").unwrap();
+        let script = macos_self_restart_script(501, "dev.agent-board.watch", Some(&plist));
+        assert!(script.contains("trap '' TERM HUP"), "{script}");
+        let fast_script = script.replacen("sleep 1; ", "", 1);
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&fast_script)
+            .env("PATH", &path_env)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "script failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            log.contains("bootout gui/501/dev.agent-board.watch"),
+            "{log}"
+        );
+        assert!(
+            log.contains(&format!("bootstrap gui/501 {}", plist.display())),
+            "{log}"
+        );
+        assert!(!log.contains("kickstart"), "{log}");
+
+        // 2. When no plist exists, fall back to kickstart -k.
+        std::fs::remove_file(&plist).unwrap();
+        std::fs::remove_file(&loaded_path).unwrap();
+        std::fs::write(&log_path, "").unwrap();
+        let out2 = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&fast_script)
+            .env("PATH", &path_env)
+            .output()
+            .unwrap();
+        assert!(
+            out2.status.success(),
+            "fallback script failed: {}",
+            String::from_utf8_lossy(&out2.stderr)
+        );
+        let log2 = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            log2.contains("kickstart -k gui/501/dev.agent-board.watch"),
+            "{log2}"
+        );
     }
 
     #[tokio::test]

@@ -393,24 +393,36 @@ while still falling back to an LLM judge on exit 1 (server or non-SSH device fai
 On macOS, `cargo install` leaves an ad-hoc signature, which macOS knows only by the
 binary's hash. Each build then loses the privacy grants of the last one, such as access to
 `~/Documents`, and `board watch` cannot start a thread for a project there: git waits
-on the new prompt until it times out. So step 7 signs `~/.cargo/bin/board` with a
-self-signed identity that stays the same across builds, as `dev.agent-board.board`. The
+on the new prompt until it times out. On Apple Silicon, modifying a signed Mach-O binary
+in place on a live inode also invalidates the kernel AMFI/CS cache, and `launchctl
+kickstart -k` reuses `launchd`'s BTM-managed LWCR (`cdhash` pin) from the previous build,
+causing AMFI to kill the newly launched `board watch` with `CODESIGNING / Launch
+Constraint Violation` (code 4). So step 7 builds into a temporary `--root`, copies `board`
+to a fresh sibling temp file beside `bin/board` (under `CARGO_INSTALL_ROOT`, else
+`CARGO_HOME`, else `~/.cargo`; cargo's `install.root` setting is not followed, so set the
+variable instead), signs and verifies (`codesign --verify --strict` and `--version`) on
+that temp inode with a self-signed identity that stays the same across builds as
+`dev.agent-board.board`, and atomically replaces `bin/board` via `mv -f` — never signing
+live `bin/board` in place and leaving no unsigned/ad-hoc race window. When restarting
+`board watch` on macOS, both `deploy/upgrade-steps.sh` and `board watch`'s self-restarter
+reload the LaunchAgent via `launchctl bootout` + `launchctl bootstrap` (falling back to
+`launchctl kickstart -k` only if no plist exists) so `launchd` drops the stale LWCR. The
 first run makes the identity in its own keychain,
 `~/Library/Application Support/agent-board/signing/signing.keychain-db`, unlocked with a
 random password in the 0600 file `password` beside it, and locked again however the step
-ends. It signs `bin/board` under `CARGO_INSTALL_ROOT`, else `CARGO_HOME`, else `~/.cargo`;
-cargo's `install.root` setting is not followed, so set the variable instead.
-`codesign -d -r- ~/.cargo/bin/board` then shows `certificate leaf`. macOS asks once more
-for the first signed build; allow it, or turn on `board` under System Settings > Privacy
-& Security > Files and Folders. A failed signing step only prints a warning that says
-which part failed. The keychain and its password are made as `making.keychain-db` and
+ends. `codesign -d -r- ~/.cargo/bin/board` then shows `certificate leaf`. macOS asks once
+more for the first signed build; allow it, or turn on `board` under System Settings >
+Privacy & Security > Files and Folders. A failed signing step only prints a warning that
+says which part failed. The keychain and its password are made as `making.keychain-db` and
 `making.password` and moved into place when complete, so a run cut short leaves no
 keychain in place; the next run removes what it left and makes both again. A keychain that
 holds the certificate is never replaced, since a new key loses the grants: when its
 password file is gone, it does not unlock, `security` cannot search it, or codesign
-cannot use it, the warning says so and you fix or remove it. Only
-this step signs: after installing `board` by hand with `cargo install`, run
-`./deploy/upgrade.sh --yes <rev>` with the installed revision, which signs it again
+cannot use it, the warning says so and you fix or remove it. When `bin/board` is already
+at the target revision and validly signed with the leaf identity, signing is skipped so
+its `cdhash` stays unchanged; after installing `board` by hand with `cargo install`
+(ad-hoc signature), run `./deploy/upgrade.sh --yes <rev>` with the installed revision,
+which stages it onto a fresh temp inode, signs it, and atomically replaces `bin/board`
 without rebuilding. Any process of the same user can read that key and sign code that
 macOS then trusts with board's grants. To stop signing, run `security delete-keychain`
 on that keychain and delete the folder; the next upgrade makes a new identity, so remove
