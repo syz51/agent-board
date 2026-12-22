@@ -175,8 +175,11 @@ fn device_matches_worker_task(
     }
     if let Some(repo) = repo {
         let has_warm = device.repos.iter().any(|r| r == repo);
-        let cloneable = device.capabilities.iter().any(|c| c == "git:cloneable");
-        if !has_warm && !cloneable {
+        let can_clone = crate::ops::dispatch::supports_on_demand_clone(
+            &device.capabilities,
+            &device.protocol_features,
+        );
+        if !has_warm && !can_clone {
             return false;
         }
     }

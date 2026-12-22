@@ -1728,8 +1728,10 @@ Section 3.3).
        auto-advertises whenever `${XDG_CONFIG_HOME:-$HOME/.config}/agent-board/upgrade.conf`
        exists), runner compatibility (preferring `"acp"` with graceful `"t3"` fallback for
        headless single-shot judges `verdict`, `triage`, `goal`, and `curate` when no task-level
-       `preferred_runner` overrides it), repo availability (`repos` or `git:cloneable` for runs
-       needing a local checkout), per-`(device, runner, kind, subject)` fast spawn-failure backoff
+       `preferred_runner` overrides it), repo availability (`repos`, or both `git:cloneable`
+       in `capabilities` and `git-clone-on-demand-v1` in `device.protocol_features` for runs
+       needing a local checkout — `board watch` does not yet implement on-demand cloning and
+       withholds both tokens), per-`(device, runner, kind, subject)` fast spawn-failure backoff
        for pull-dispatched LLM runs (`worker`, `review`, `verdict`, `triage`, `goal`, `curate`:
        exponential `30s -> 60s -> 120s -> 300s` after consecutive `failed` runs with
        `started_at IS NULL` or `ended_at - started_at <= 30s`, holding with `spawn_backoff` and

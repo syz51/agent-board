@@ -173,6 +173,11 @@ pub const START_RETRY_MAX: TimeDelta = TimeDelta::minutes(30);
 /// handle its work cleanly instead of stalling reconcile (`agent-board-778`).
 pub const TCC_REPO_BACKOFF_FIRST: TimeDelta = TimeDelta::minutes(5);
 pub const TCC_REPO_BACKOFF_MAX: TimeDelta = TimeDelta::minutes(30);
+/// Initial local hold for a board/repo whose local checkout or `[projects]`/`[board_projects]`
+/// mapping is missing on this device, doubled per consecutive miss up to
+/// [`MISSING_PROJECT_BACKOFF_MAX`] (`agent-board-889`).
+pub const MISSING_PROJECT_BACKOFF_FIRST: TimeDelta = TimeDelta::minutes(5);
+pub const MISSING_PROJECT_BACKOFF_MAX: TimeDelta = TimeDelta::minutes(30);
 /// Initial device-wide backoff for a runner (e.g. `acp`) after a runner-wide authentication
 /// error (`-32000: Authentication required` / `auth_required`), scaling across
 /// [`RUNNER_AUTH_BACKOFF_SECS`] up to [`RUNNER_AUTH_BACKOFF_MAX`] so healthy peer devices
@@ -1663,6 +1668,10 @@ pub struct Daemon<T: T3 + 'static> {
     /// `EPERM`, timeout, or unreadable `.git` on protected folders) so peer devices handle
     /// the repo cleanly instead of stalling reconcile (`agent-board-778`).
     tcc_repo_backoffs: TccRepoBackoff,
+    /// Per-board, per-repo, and per-project-path hold when a claimed run has no local
+    /// `[projects]`/`[board_projects]` entry or its configured folder is missing on disk
+    /// (`agent-board-889`). Cleared on config reload or when the checkout becomes available.
+    missing_project_backoffs: MissingProjectBackoff,
     /// Per-runner device-wide backoff after runner-wide authentication failures (such as ACP
     /// `-32000: Authentication required`) so this device omits the affected runner from
     /// `dispatch/claim` and heartbeats until credentials recover (`agent-board-825`).
@@ -1818,6 +1827,7 @@ impl<T: T3 + 'static> Daemon<T> {
             review_waits: ReviewWaitBackoff::default(),
             llm_spawn_backoffs: LlmSpawnBackoff::default(),
             tcc_repo_backoffs: TccRepoBackoff::default(),
+            missing_project_backoffs: MissingProjectBackoff::default(),
             runner_auth_backoffs: RunnerAuthBackoff::default(),
             sticky_resent: BTreeSet::new(),
             sticky_exhausted: BTreeSet::new(),
@@ -2272,6 +2282,7 @@ impl<T: T3 + 'static> Daemon<T> {
             current.feedback_board = new.feedback_board;
             self.failures.clear();
             self.tcc_repo_backoffs.clear();
+            self.missing_project_backoffs.clear();
             tracing::info!(
                 "re-read {}: projects, base branches, and feedback board updated",
                 path.display()
@@ -2476,21 +2487,137 @@ impl<T: T3 + 'static> Daemon<T> {
         self.tcc_repo_backoffs.clear_for(repos, project);
     }
 
-    /// Configured repositories that are not currently in macOS TCC privacy backoff at `now`
-    /// (checked by both normalized repo key and local checkout path so shared paths or
-    /// `[board_projects]` backoffs also suppress sibling `[projects]` entries).
-    fn available_repos(&self, now: Timestamp) -> Vec<String> {
-        self.tcc_repo_backoffs
-            .filter_projects(&self.ctx.config.projects, now)
+    /// Writes a Trail Rule record to `$BOARD_HOME/state/daemon-drops.jsonl` and holds
+    /// `board`/`repos`/`path` locally when a claimed run has no local `[projects]`/
+    /// `[board_projects]` entry or its configured folder is missing on disk (`agent-board-889`).
+    /// Returns `(hold_until, trail_path)`.
+    #[allow(clippy::too_many_arguments)]
+    fn record_missing_project_hold(
+        &mut self,
+        board: &BoardSlug,
+        claimed: &ClaimedRun,
+        runner: &str,
+        repos: &[String],
+        missing: &MissingLocalProject,
+        now: Timestamp,
+    ) -> (Timestamp, Option<PathBuf>) {
+        if let Some(active) = self
+            .missing_project_backoffs
+            .active_for(board, repos, missing.path(), now)
+            .cloned()
+        {
+            let cause = format!(
+                "{} (held on {} until {}, attempt {})",
+                missing.detail(),
+                self.ctx.device,
+                active.until.to_rfc3339(),
+                active.attempts,
+            );
+            let trail_path = self.record_drop(
+                "missing_local_project_cancelled",
+                Some(board),
+                claimed.task_id.as_ref(),
+                None,
+                &cause,
+                serde_json::json!({
+                    "run_id": claimed.run.id,
+                    "kind": claimed.run.kind,
+                    "runner": runner,
+                    "repos": repos,
+                    "path": missing.path(),
+                    "missing_kind": missing.kind_label(),
+                    "backoff_until": active.until,
+                    "attempts": active.attempts,
+                    "error": missing.detail(),
+                }),
+                now,
+            );
+            return (active.until, trail_path);
+        }
+
+        let (delay, until, attempts) =
+            self.missing_project_backoffs
+                .next_schedule(board, repos, missing.path(), now);
+        let cause = format!(
+            "{} (holding on {} for {}s until {}, attempt {})",
+            missing.detail(),
+            self.ctx.device,
+            delay.num_seconds(),
+            until.to_rfc3339(),
+            attempts,
+        );
+        // Record before acting (Trail Rule).
+        let trail_path = self.record_drop(
+            "missing_local_project",
+            Some(board),
+            claimed.task_id.as_ref(),
+            None,
+            &cause,
+            serde_json::json!({
+                "run_id": claimed.run.id,
+                "kind": claimed.run.kind,
+                "runner": runner,
+                "repos": repos,
+                "path": missing.path(),
+                "missing_kind": missing.kind_label(),
+                "backoff_secs": delay.num_seconds(),
+                "backoff_until": until,
+                "attempts": attempts,
+                "error": missing.detail(),
+            }),
+            now,
+        );
+        self.missing_project_backoffs.record(
+            board.clone(),
+            repos,
+            missing.path().map(Path::to_path_buf),
+            delay,
+            until,
+            attempts,
+            missing.detail().to_owned(),
+        );
+        tracing::warn!(
+            "{}: {} (held for {}s until {}, attempt {}, trail: {})",
+            board,
+            missing.detail(),
+            delay.num_seconds(),
+            until.to_rfc3339(),
+            attempts,
+            trail_path
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "write failed".to_owned()),
+        );
+        (until, trail_path)
     }
 
-    /// Whether any `[board_projects]` checkout is not currently in macOS TCC privacy backoff.
+    /// Configured repositories that are not currently in macOS TCC privacy backoff or
+    /// missing-local-project hold at `now` (checked by both normalized repo key and local
+    /// checkout path so shared paths or `[board_projects]` holds also suppress sibling
+    /// `[projects]` entries).
+    fn available_repos(&self, now: Timestamp) -> Vec<String> {
+        let mut repos = BTreeSet::new();
+        for (key, path) in &self.ctx.config.projects {
+            if let Some(norm) = normalize_repo(key)
+                && !self.tcc_repo_backoffs.is_repo_backed_off(&norm, now)
+                && !self.tcc_repo_backoffs.is_path_backed_off(path, now)
+                && !self.missing_project_backoffs.is_repo_held(&norm, now)
+                && !self.missing_project_backoffs.is_path_held(path, now)
+            {
+                repos.insert(norm);
+            }
+        }
+        repos.into_iter().collect()
+    }
+
+    /// Whether any `[board_projects]` checkout is not currently in macOS TCC privacy backoff
+    /// or missing-local-project hold.
     fn has_healthy_board_project(&self, now: Timestamp) -> bool {
-        self.ctx
-            .config
-            .board_projects
-            .values()
-            .any(|path| !self.tcc_repo_backoffs.is_path_backed_off(path, now))
+        self.ctx.config.board_projects.iter().any(|(slug, path)| {
+            !self.tcc_repo_backoffs.is_path_backed_off(path, now)
+                && !self.missing_project_backoffs.is_board_held(slug, now)
+                && !self.missing_project_backoffs.is_path_held(path, now)
+        })
     }
 
     /// Writes a Trail Rule record to `$BOARD_HOME/state/daemon-drops.jsonl` and backs off
@@ -3225,6 +3352,7 @@ impl<T: T3 + 'static> Daemon<T> {
                 supported_kinds.push(RunKind::Housekeeping);
             }
 
+            let repos_before = available_repos.clone();
             let req = DispatchClaimRequest {
                 device: self.ctx.device.clone(),
                 free_units: if t3_load_unknown && !needs_probe {
@@ -3270,6 +3398,7 @@ impl<T: T3 + 'static> Daemon<T> {
             claimed_any = true;
             let mut stop_pull_tick = false;
             let mut newly_tcc_backed_off = false;
+            let mut newly_missing_project_held = false;
             let mut newly_runner_auth_backed_off = false;
             for claimed in resp.claimed {
                 let exec = self
@@ -3279,17 +3408,22 @@ impl<T: T3 + 'static> Daemon<T> {
                 deferred_review |= exec.deferred_review;
                 deferred_housekeeping |= exec.deferred_housekeeping;
                 newly_tcc_backed_off |= exec.tcc_backed_off;
+                newly_missing_project_held |= exec.missing_project_held;
                 newly_runner_auth_backed_off |= exec.runner_auth_backed_off;
-                heartbeat_dirty |= exec.tcc_backed_off || exec.runner_auth_backed_off;
+                heartbeat_dirty |=
+                    exec.tcc_backed_off || exec.missing_project_held || exec.runner_auth_backed_off;
                 stop_pull_tick |= exec.stop_pull_tick;
             }
             self.sync_resource_ledger(now);
             // Refresh the device heartbeat immediately when a newly triggered runner auth backoff
-            // removes a runner from `device.runners`, or when a newly triggered TCC backoff drops
-            // `available_repos` to empty while a healthy `[board_projects]` remains so stale
-            // `device.repos` on the server cannot re-match backed-off work.
+            // removes a runner from `device.runners`, when a newly triggered TCC backoff drops
+            // `available_repos` to empty while a healthy `[board_projects]` remains, or when a
+            // newly triggered missing-project hold removes a repo from `available_repos` so stale
+            // `device.repos` on the server cannot re-match held work.
+            let repos_after = self.available_repos(now);
             if (newly_runner_auth_backed_off
-                || (newly_tcc_backed_off && self.available_repos(now).is_empty()))
+                || (newly_tcc_backed_off && repos_after.is_empty())
+                || (newly_missing_project_held && repos_after != repos_before))
                 && !self.heartbeat_unsupported
             {
                 let body = self.build_heartbeat_at(now);
@@ -4313,12 +4447,50 @@ impl<T: T3 + 'static> Daemon<T> {
             return Ok(ClaimedExecution::default());
         }
         let (repo_key, project) =
-            self.host_project_for_run(&board, task_detail.as_ref().map(|d| &d.task))?;
+            match self.host_project_for_run(&board, task_detail.as_ref().map(|d| &d.task)) {
+                Ok(found) => found,
+                Err(missing) => {
+                    let repo_keys =
+                        repo_keys_for_run(None, &board, task_detail.as_ref().map(|d| &d.task));
+                    let (until, trail_path) = self.record_missing_project_hold(
+                        &board.slug,
+                        claimed,
+                        &runner_kind,
+                        &repo_keys,
+                        &missing,
+                        now,
+                    );
+                    let trail_note = if trail_path.is_some() {
+                        "; trail: state/daemon-drops.jsonl"
+                    } else {
+                        ""
+                    };
+                    let reason = clip_run_reason(&format!(
+                        "{} (holding on {} until {}{trail_note})",
+                        missing.detail(),
+                        self.ctx.device,
+                        until.to_rfc3339()
+                    ));
+                    tracing::info!(
+                        "{}: {reason}; cancelling claimed {} run {run_id}",
+                        claimed.board,
+                        run_kind_str(claimed.run.kind)
+                    );
+                    self.cancel_claimed_run(claimed, &reason, now).await;
+                    return Ok(ClaimedExecution {
+                        stop_pull_tick: true,
+                        missing_project_held: true,
+                        ..ClaimedExecution::default()
+                    });
+                }
+            };
         let repo_keys = repo_keys_for_run(
             repo_key.as_deref(),
             &board,
             task_detail.as_ref().map(|d| &d.task),
         );
+        self.missing_project_backoffs
+            .clear_for(&board.slug, &repo_keys, &project);
         if let Some(active) = self
             .tcc_repo_backoffs
             .active_for(&repo_keys, &project, now)
@@ -5529,6 +5701,58 @@ impl<T: T3 + 'static> Daemon<T> {
             Err(err) => {
                 tracing::warn!(
                     "cancelling stale worker run {run_id} on server: {err:#}; keeping local_runs row active for retry"
+                );
+                self.defer_local_run_terminal_sync(
+                    run_id,
+                    &PendingTerminalSync {
+                        server_state: RunState::Cancelled,
+                        local_state: LocalRunState::Cancelled,
+                        reason: Some(clipped),
+                        outcome: None,
+                    },
+                    true,
+                    Some(local_run_from_claimed(claimed, LocalRunState::Intent, now)),
+                    now,
+                );
+            }
+        }
+        let _ = self.db.remove_resource(&format!("run:{run_id}"));
+    }
+
+    async fn cancel_claimed_run(&mut self, claimed: &ClaimedRun, reason: &str, now: Timestamp) {
+        let run_id = &claimed.run.id;
+        let clipped = clip_run_reason(reason);
+        match self
+            .client()
+            .update_run(
+                run_id,
+                &UpdateRun {
+                    state: Some(RunState::Cancelled),
+                    reason: Some(clipped.clone()),
+                    ..UpdateRun::default()
+                },
+            )
+            .await
+        {
+            Ok(_) => {
+                let _ = self.db.update_local_run_state(
+                    run_id.as_str(),
+                    LocalRunState::Cancelled,
+                    None,
+                    now,
+                );
+            }
+            Err(err) if is_terminal_patch_settled(&err) => {
+                let _ = self.db.update_local_run_state(
+                    run_id.as_str(),
+                    LocalRunState::Cancelled,
+                    None,
+                    now,
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "cancelling claimed run {run_id} on server: {err:#}; keeping local_runs row active for retry"
                 );
                 self.defer_local_run_terminal_sync(
                     run_id,
@@ -8035,16 +8259,21 @@ impl<T: T3 + 'static> Daemon<T> {
         &self,
         board: &Board,
         task: Option<&Task>,
-    ) -> Result<(Option<String>, PathBuf)> {
-        let (repo, project) = self
-            .project_for_run(board, task)
-            .with_context(|| no_project(board))?;
+    ) -> std::result::Result<(Option<String>, PathBuf), MissingLocalProject> {
+        let Some((repo, project)) = self.project_for_run(board, task) else {
+            return Err(MissingLocalProject::Unconfigured {
+                detail: no_project_for_run(board, task),
+            });
+        };
         if folder_gone(&project) {
-            anyhow::bail!(
-                "the project folder {} of board {} is missing on this device: restore it or update [projects] in config.toml",
-                project.display(),
-                board.slug
-            );
+            return Err(MissingLocalProject::FolderGone {
+                detail: format!(
+                    "the project folder {} of board {} is missing on this device: restore it or update [projects] in config.toml",
+                    project.display(),
+                    board.slug
+                ),
+                path: project,
+            });
         }
         Ok((repo, project))
     }
@@ -11940,6 +12169,19 @@ fn no_project(board: &Board) -> String {
     )
 }
 
+fn no_project_for_run(board: &Board, task: Option<&Task>) -> String {
+    if let Some(repo) = task.and_then(|t| t.repo.as_deref())
+        && !board.repos.iter().any(|r| r == repo)
+    {
+        return format!(
+            "no T3 project for {repo} (board {}) on this device: add it under [projects] \
+             (or the board under [board_projects]) in config.toml; board watch reads it within a minute",
+            board.slug
+        );
+    }
+    no_project(board)
+}
+
 /// Outcome of re-reading a task right before starting a worker.
 enum WorkerRecheck {
     Ready(Box<Task>),
@@ -12466,6 +12708,7 @@ struct ClaimedExecution {
     deferred_review: bool,
     deferred_housekeeping: bool,
     tcc_backed_off: bool,
+    missing_project_held: bool,
     runner_auth_backed_off: bool,
     stop_pull_tick: bool,
 }
@@ -12832,6 +13075,7 @@ impl TccRepoBackoff {
             .max_by_key(|e| e.until)
     }
 
+    #[cfg(test)]
     fn filter_projects(&self, projects: &BTreeMap<String, PathBuf>, now: Timestamp) -> Vec<String> {
         let mut repos = BTreeSet::new();
         for (key, path) in projects {
@@ -12853,6 +13097,154 @@ impl TccRepoBackoff {
     }
 
     fn clear(&mut self) {
+        self.by_repo.clear();
+        self.by_path.clear();
+    }
+}
+
+#[derive(Debug, Clone)]
+enum MissingLocalProject {
+    /// Neither `[projects]` nor `[board_projects]` maps this run's repo/board on this device.
+    Unconfigured { detail: String },
+    /// A mapping exists in `config.toml`, but the configured checkout folder does not exist.
+    FolderGone { path: PathBuf, detail: String },
+}
+
+impl MissingLocalProject {
+    fn detail(&self) -> &str {
+        match self {
+            Self::Unconfigured { detail } | Self::FolderGone { detail, .. } => detail,
+        }
+    }
+
+    fn path(&self) -> Option<&Path> {
+        match self {
+            Self::Unconfigured { .. } => None,
+            Self::FolderGone { path, .. } => Some(path.as_path()),
+        }
+    }
+
+    fn kind_label(&self) -> &'static str {
+        match self {
+            Self::Unconfigured { .. } => "unconfigured",
+            Self::FolderGone { .. } => "folder_gone",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MissingProjectHoldEntry {
+    until: Timestamp,
+    delay: TimeDelta,
+    attempts: u32,
+    error: String,
+}
+
+/// Per-board, per-repo, and per-project-path hold when a claimed run lacks a local checkout
+/// (`agent-board-889`). Excludes missing-folder repos/paths from `available_repos` and
+/// heartbeats, prevents repeated `Failed` runs from tripping `signal:runner:spawn_fail`, and
+/// clears automatically on config reload or when the checkout becomes available again.
+#[derive(Debug, Default)]
+struct MissingProjectBackoff {
+    by_board: BTreeMap<BoardSlug, MissingProjectHoldEntry>,
+    by_repo: BTreeMap<String, MissingProjectHoldEntry>,
+    by_path: BTreeMap<PathBuf, MissingProjectHoldEntry>,
+}
+
+impl MissingProjectBackoff {
+    fn next_schedule(
+        &self,
+        board: &BoardSlug,
+        repos: &[String],
+        path: Option<&Path>,
+        now: Timestamp,
+    ) -> (TimeDelta, Timestamp, u32) {
+        let prev = self
+            .by_board
+            .get(board)
+            .into_iter()
+            .chain(path.and_then(|p| self.by_path.get(p)))
+            .chain(repos.iter().filter_map(|r| self.by_repo.get(r)))
+            .filter(|e| now < e.until + MISSING_PROJECT_BACKOFF_MAX)
+            .max_by_key(|e| (e.attempts, e.delay));
+        match prev {
+            Some(prev) => {
+                let delay = (prev.delay + prev.delay).min(MISSING_PROJECT_BACKOFF_MAX);
+                let attempts = prev.attempts.saturating_add(1);
+                (delay, now + delay, attempts)
+            }
+            None => (
+                MISSING_PROJECT_BACKOFF_FIRST,
+                now + MISSING_PROJECT_BACKOFF_FIRST,
+                1,
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record(
+        &mut self,
+        board: BoardSlug,
+        repos: &[String],
+        path: Option<PathBuf>,
+        delay: TimeDelta,
+        until: Timestamp,
+        attempts: u32,
+        error: String,
+    ) {
+        let entry = MissingProjectHoldEntry {
+            until,
+            delay,
+            attempts,
+            error,
+        };
+        self.by_board.insert(board, entry.clone());
+        if let Some(path) = path {
+            self.by_path.insert(path, entry.clone());
+        }
+        for repo in repos {
+            self.by_repo.insert(repo.clone(), entry.clone());
+        }
+    }
+
+    fn is_board_held(&self, board: &BoardSlug, now: Timestamp) -> bool {
+        self.by_board.get(board).is_some_and(|e| now < e.until)
+    }
+
+    fn is_repo_held(&self, repo: &str, now: Timestamp) -> bool {
+        self.by_repo.get(repo).is_some_and(|e| now < e.until)
+    }
+
+    fn is_path_held(&self, path: &Path, now: Timestamp) -> bool {
+        self.by_path.get(path).is_some_and(|e| now < e.until)
+    }
+
+    fn active_for(
+        &self,
+        board: &BoardSlug,
+        repos: &[String],
+        path: Option<&Path>,
+        now: Timestamp,
+    ) -> Option<&MissingProjectHoldEntry> {
+        self.by_board
+            .get(board)
+            .into_iter()
+            .chain(path.and_then(|p| self.by_path.get(p)))
+            .chain(repos.iter().filter_map(|r| self.by_repo.get(r)))
+            .filter(|e| now < e.until)
+            .max_by_key(|e| e.until)
+    }
+
+    fn clear_for(&mut self, board: &BoardSlug, repos: &[String], path: &Path) {
+        self.by_board.remove(board);
+        self.by_path.remove(path);
+        for repo in repos {
+            self.by_repo.remove(repo);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.by_board.clear();
         self.by_repo.clear();
         self.by_path.clear();
     }
@@ -17955,6 +18347,351 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                 "reasoning_tokens": 300,
                 "warm_cache_hit": true,
             })
+        );
+    }
+
+    #[test]
+    fn missing_project_backoff_schedule_hold_and_clear() {
+        let mut backoff = MissingProjectBackoff::default();
+        let t0: Timestamp = "2026-12-22T09:00:00Z".parse().unwrap();
+        let board: BoardSlug = "kb-rag-2".parse().unwrap();
+        let repos = vec!["github.com/syz51/kb-rag".to_owned()];
+        let gone_path = PathBuf::from("/tmp/missing-kb-rag");
+
+        // 1. First hold starts at MISSING_PROJECT_BACKOFF_FIRST (5m) and doubles up to 30m.
+        let (d1, u1, a1) = backoff.next_schedule(&board, &repos, Some(&gone_path), t0);
+        assert_eq!((d1, a1), (MISSING_PROJECT_BACKOFF_FIRST, 1));
+        backoff.record(
+            board.clone(),
+            &repos,
+            Some(gone_path.clone()),
+            d1,
+            u1,
+            a1,
+            "missing folder".into(),
+        );
+        assert!(backoff.is_board_held(&board, t0));
+        assert!(backoff.is_repo_held(&repos[0], t0));
+        assert!(backoff.is_path_held(&gone_path, t0));
+        assert!(
+            backoff
+                .active_for(&board, &repos, Some(&gone_path), t0)
+                .is_some()
+        );
+
+        // 2. After expiry, consecutive misses double: 10m -> 20m -> 30m cap.
+        let (d2, u2, a2) = backoff.next_schedule(&board, &repos, Some(&gone_path), u1);
+        assert_eq!((d2, a2), (TimeDelta::minutes(10), 2));
+        backoff.record(
+            board.clone(),
+            &repos,
+            Some(gone_path.clone()),
+            d2,
+            u2,
+            a2,
+            "missing folder".into(),
+        );
+        let (d3, u3, a3) = backoff.next_schedule(&board, &repos, Some(&gone_path), u2);
+        assert_eq!((d3, a3), (TimeDelta::minutes(20), 3));
+        backoff.record(
+            board.clone(),
+            &repos,
+            Some(gone_path.clone()),
+            d3,
+            u3,
+            a3,
+            "missing folder".into(),
+        );
+        let (d4, _u4, a4) = backoff.next_schedule(&board, &repos, Some(&gone_path), u3);
+        assert_eq!((d4, a4), (MISSING_PROJECT_BACKOFF_MAX, 4));
+
+        // 3. Clearing releases board, repo, and path holds.
+        backoff.clear_for(&board, &repos, &gone_path);
+        assert!(!backoff.is_board_held(&board, t0));
+        assert!(!backoff.is_repo_held(&repos[0], t0));
+        assert!(!backoff.is_path_held(&gone_path, t0));
+    }
+
+    #[tokio::test]
+    async fn missing_local_project_cancels_run_records_trail_drop_holds_repo_and_never_fails() {
+        use crate::runner::FakeRunner;
+
+        let srv = UsageStubServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let healthy_dir = dir.path().join("healthy");
+        std::fs::create_dir_all(&healthy_dir).unwrap();
+        let missing_dir = dir.path().join("gone-repo");
+        // Intentionally do NOT create `missing_dir` to exercise `FolderGone`.
+        let t0: Timestamp = "2026-12-22T09:05:00Z".parse().unwrap();
+
+        let healthy_repo = "github.com/syz51/agent-board".to_owned();
+        let unconfigured_repo = "github.com/syz51/kb-rag".to_owned();
+        let gone_repo = "github.com/syz51/gone-repo".to_owned();
+
+        let kb_board: BoardSlug = "kb-rag-2".parse().unwrap();
+        let gone_board: BoardSlug = "gone-board".parse().unwrap();
+        let run_unconf: RunId = "run-missing-unconf".parse().unwrap();
+        let run_gone: RunId = "run-missing-gone".parse().unwrap();
+
+        let make_board_json = |slug: &BoardSlug, repo: &str, autopilot: bool| {
+            serde_json::json!({
+                "slug": slug,
+                "title": slug.as_str(),
+                "goal": "",
+                "repos": [repo],
+                "status": "active",
+                "autopilot": autopilot,
+                "coordinator": null,
+                "home_devices": ["test-dev"],
+                "counts": {
+                    "open": 1, "doing": 0, "blocked": 0, "review": 0,
+                    "done": 0, "dropped": 0, "ready": 1, "ready_auto": 1,
+                },
+                "open_asks": 0,
+                "created_at": t0.to_rfc3339(),
+                "updated_at": t0.to_rfc3339(),
+            })
+        };
+
+        {
+            let mut responses = srv.responses.lock().unwrap();
+            responses.insert(
+                ("GET".to_owned(), format!("/v1/boards/{kb_board}")),
+                (
+                    StatusCode::OK,
+                    make_board_json(&kb_board, &unconfigured_repo, false),
+                ),
+            );
+            responses.insert(
+                ("GET".to_owned(), format!("/v1/boards/{gone_board}")),
+                (
+                    StatusCode::OK,
+                    make_board_json(&gone_board, &gone_repo, true),
+                ),
+            );
+            for (rid, bslug, kind) in [
+                (&run_unconf, &kb_board, "verdict"),
+                (&run_gone, &gone_board, "worker"),
+            ] {
+                responses.insert(
+                    ("PATCH".to_owned(), format!("/v1/runs/{rid}")),
+                    (
+                        StatusCode::OK,
+                        serde_json::json!({
+                            "id": rid,
+                            "board": bslug,
+                            "device": "test-dev",
+                            "kind": kind,
+                            "origin": "managed",
+                            "runner": "acp",
+                            "state": "cancelled",
+                            "cost_units": 1,
+                            "created_at": t0.to_rfc3339(),
+                            "updated_at": t0.to_rfc3339(),
+                        }),
+                    ),
+                );
+            }
+            responses.insert(
+                (
+                    "PUT".to_owned(),
+                    "/v1/devices/test-dev/heartbeat".to_owned(),
+                ),
+                (
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "name": "test-dev",
+                        "role": "runner",
+                        "status": "online",
+                        "drain": false,
+                        "capabilities": [],
+                        "runners": ["acp", "deterministic"],
+                        "repos": [healthy_repo],
+                        "taints": [],
+                        "preference": 0,
+                        "protocol_features": ["v1-json"],
+                        "heartbeat_at": t0.to_rfc3339(),
+                    }),
+                ),
+            );
+        }
+
+        let mut cfg = Config {
+            dispatch_mode: DispatchMode::Pull,
+            capabilities: vec!["git:cloneable".into(), "tool:xcode".into()],
+            ..Config::default()
+        };
+        cfg.projects
+            .insert(healthy_repo.clone(), healthy_dir.clone());
+        cfg.projects.insert(gone_repo.clone(), missing_dir.clone());
+
+        let runner = FakeRunner::new("acp");
+        let mut daemon = srv
+            .make_daemon(&home, cfg, UsageSource::Server)
+            .with_runner(runner.clone());
+        daemon.set_dispatch_claim_supported(true);
+
+        // Heartbeat never advertises unimplemented `git:cloneable`, while initially listing
+        // both configured repos before the missing folder is observed.
+        let hb0 = daemon.build_heartbeat_at(t0);
+        assert!(!hb0.capabilities.contains(&"git:cloneable".to_owned()));
+        assert_eq!(hb0.repos, vec![healthy_repo.clone(), gone_repo.clone()]);
+
+        // Case 1: Unconfigured repo (`kb-rag-2`, `RunKind::Verdict`): cancels run with
+        // Trail Rule drop, never invokes runner, never marks `Failed`, and holds locally.
+        let claimed_unconf = ClaimedRun {
+            run: board_proto::Run {
+                id: run_unconf.clone(),
+                board: Some(kb_board.clone()),
+                task_id: None,
+                agent_id: None,
+                device: "test-dev".parse().unwrap(),
+                kind: RunKind::Verdict,
+                origin: board_proto::RunOrigin::Managed,
+                runner: "acp".to_owned(),
+                state: RunState::Leased,
+                cost_units: 1,
+                policy_version: None,
+                title: Some("kb-rag-2 verdict".to_owned()),
+                worktree_branch: None,
+                cwd: None,
+                attach_hint: None,
+                transcript_uri: None,
+                transcript_sha256: None,
+                conflict_locks: vec![],
+                outcome: None,
+                lease_expires_at: Some(t0 + TimeDelta::minutes(3)),
+                started_at: None,
+                ended_at: None,
+                created_at: t0,
+                updated_at: t0,
+            },
+            board: kb_board.clone(),
+            task_id: None,
+            tasks: vec![],
+            score: 1.0,
+            score_breakdown: board_proto::ScoreBreakdown::default(),
+            conflict_keys: vec![],
+            housekeeping_action: None,
+        };
+        let mut merge_deferred = BTreeMap::new();
+        let exec1 = daemon
+            .execute_claimed_run(claimed_unconf, t0, &mut merge_deferred)
+            .await;
+        assert!(exec1.stop_pull_tick);
+        assert!(exec1.missing_project_held);
+        assert!(runner.spawns().is_empty(), "runner must not be spawned");
+        assert!(daemon.missing_project_backoffs.is_board_held(&kb_board, t0));
+        assert!(
+            daemon
+                .missing_project_backoffs
+                .is_repo_held(&unconfigured_repo, t0)
+        );
+        assert_eq!(
+            daemon
+                .db
+                .get_local_run(run_unconf.as_str())
+                .unwrap()
+                .unwrap()
+                .state,
+            LocalRunState::Cancelled
+        );
+
+        // Case 2: Configured repo whose folder vanished on disk (`gone-repo`): cancels run,
+        // records Trail Rule drop, and removes `gone-repo` from `available_repos` / heartbeats.
+        let claimed_gone = ClaimedRun {
+            run: board_proto::Run {
+                id: run_gone.clone(),
+                board: Some(gone_board.clone()),
+                task_id: None,
+                agent_id: None,
+                device: "test-dev".parse().unwrap(),
+                kind: RunKind::Worker,
+                origin: board_proto::RunOrigin::Managed,
+                runner: "acp".to_owned(),
+                state: RunState::Leased,
+                cost_units: 2,
+                policy_version: None,
+                title: Some("gone-board worker".to_owned()),
+                worktree_branch: None,
+                cwd: None,
+                attach_hint: None,
+                transcript_uri: None,
+                transcript_sha256: None,
+                conflict_locks: vec![],
+                outcome: None,
+                lease_expires_at: Some(t0 + TimeDelta::minutes(3)),
+                started_at: None,
+                ended_at: None,
+                created_at: t0,
+                updated_at: t0,
+            },
+            board: gone_board.clone(),
+            task_id: None,
+            tasks: vec![],
+            score: 1.0,
+            score_breakdown: board_proto::ScoreBreakdown::default(),
+            conflict_keys: vec![],
+            housekeeping_action: None,
+        };
+        let exec2 = daemon
+            .execute_claimed_run(claimed_gone, t0, &mut merge_deferred)
+            .await;
+        assert!(exec2.stop_pull_tick);
+        assert!(exec2.missing_project_held);
+        assert!(runner.spawns().is_empty(), "runner must not be spawned");
+        assert_eq!(daemon.available_repos(t0), vec![healthy_repo.clone()]);
+        assert_eq!(daemon.build_heartbeat_at(t0).repos, vec![healthy_repo]);
+
+        // Both runs were PATCHed to `cancelled` (never `failed`)!
+        let bodies = srv.bodies.lock().unwrap();
+        for (rid, expected_snippet) in [
+            (&run_unconf, "no T3 project for github.com/syz51/kb-rag"),
+            (&run_gone, "is missing on this device"),
+        ] {
+            let patches: Vec<_> = bodies
+                .iter()
+                .filter(|(m, p, _)| m == "PATCH" && p == &format!("/v1/runs/{rid}"))
+                .map(|(_, _, b)| b.clone())
+                .collect();
+            assert_eq!(patches.len(), 1, "expected 1 PATCH for {rid}: {patches:?}");
+            assert_eq!(patches[0]["state"], "cancelled");
+            let reason = patches[0]["reason"].as_str().unwrap();
+            assert!(
+                reason.contains(expected_snippet),
+                "unexpected cancel reason for {rid}: {reason}"
+            );
+            assert!(
+                reason.contains("trail: state/daemon-drops.jsonl"),
+                "expected trail path in cancel reason for {rid}: {reason}"
+            );
+        }
+
+        // Trail Rule records written to `$BOARD_HOME/state/daemon-drops.jsonl`.
+        let drops_path = home.state_dir().join("daemon-drops.jsonl");
+        let drops: Vec<serde_json::Value> = std::fs::read_to_string(&drops_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(
+            drops.iter().any(|v| {
+                v["kind"] == "missing_local_project"
+                    && v["board"] == kb_board.as_str()
+                    && v["subject"]["run_id"] == run_unconf.as_str()
+                    && v["subject"]["missing_kind"] == "unconfigured"
+            }),
+            "expected unconfigured missing_local_project trail record: {drops:?}"
+        );
+        assert!(
+            drops.iter().any(|v| {
+                v["kind"] == "missing_local_project"
+                    && v["board"] == gone_board.as_str()
+                    && v["subject"]["run_id"] == run_gone.as_str()
+                    && v["subject"]["missing_kind"] == "folder_gone"
+            }),
+            "expected folder_gone missing_local_project trail record: {drops:?}"
         );
     }
 }
