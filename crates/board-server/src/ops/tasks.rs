@@ -58,6 +58,42 @@ pub(crate) fn status_str(status: TaskStatus) -> &'static str {
     }
 }
 
+fn parse_status_str(raw: &str) -> Option<TaskStatus> {
+    match raw {
+        "open" => Some(TaskStatus::Open),
+        "doing" => Some(TaskStatus::Doing),
+        "blocked" => Some(TaskStatus::Blocked),
+        "review" => Some(TaskStatus::Review),
+        "done" => Some(TaskStatus::Done),
+        "dropped" => Some(TaskStatus::Dropped),
+        _ => None,
+    }
+}
+
+/// Parses `status` from `GET /v1/tasks`: a single status or a comma-separated list of
+/// statuses, deduplicated in order. Empty or unknown entries fail with `400 invalid`.
+pub(crate) fn parse_statuses(raw: Option<&str>) -> Result<Vec<TaskStatus>> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    let mut statuses = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        let status = parse_status_str(trimmed).ok_or_else(|| {
+            invalid(
+                format!(
+                    "invalid status {trimmed:?}; expected one of open, doing, blocked, review, done, dropped"
+                ),
+                "send status=<status> or a comma-separated list such as status=open,doing,blocked",
+            )
+        })?;
+        if !statuses.contains(&status) {
+            statuses.push(status);
+        }
+    }
+    Ok(statuses)
+}
+
 pub(crate) fn priority_str(priority: Priority) -> &'static str {
     match priority {
         Priority::P1 => "p1",
@@ -1300,7 +1336,7 @@ fn to_millis(at: Timestamp) -> Timestamp {
 #[derive(Debug, Default)]
 pub(crate) struct TaskFilter {
     pub board: Option<BoardSlug>,
-    pub status: Option<TaskStatus>,
+    pub statuses: Vec<TaskStatus>,
     pub owner: Option<AgentId>,
     pub ready: Option<bool>,
     /// Only pending proposals (true), or none of them (false).
@@ -1396,7 +1432,13 @@ fn search_query(words: &[String], any: bool) -> Option<String> {
 
 pub(crate) fn list(cx: &Ctx<'_>, filter: TaskFilter) -> Result<Vec<Task>> {
     let board = filter.board.as_ref().map(|b| b.as_str().to_owned());
-    let status = filter.status.map(status_str);
+    let mut status_vals: Vec<&'static str> = Vec::new();
+    for status in filter.statuses {
+        let s = status_str(status);
+        if !status_vals.contains(&s) {
+            status_vals.push(s);
+        }
+    }
     let owner = filter
         .owner
         .as_ref()
@@ -1409,9 +1451,32 @@ pub(crate) fn list(cx: &Ctx<'_>, filter: TaskFilter) -> Result<Vec<Task>> {
         clauses.push("t.board = :board");
         params.push((":board", board));
     }
-    if let Some(status) = &status {
-        clauses.push("t.status = :status");
-        params.push((":status", status));
+    const STATUS_PARAMS: [&str; 6] = [
+        ":status_0",
+        ":status_1",
+        ":status_2",
+        ":status_3",
+        ":status_4",
+        ":status_5",
+    ];
+    let status_clause = match status_vals.len() {
+        0 => None,
+        1 => Some("t.status = :status".to_owned()),
+        n => {
+            debug_assert!(n <= STATUS_PARAMS.len());
+            let placeholders = STATUS_PARAMS[..n].join(", ");
+            Some(format!("t.status IN ({placeholders})"))
+        }
+    };
+    if let Some(clause) = &status_clause {
+        clauses.push(clause);
+        if status_vals.len() == 1 {
+            params.push((":status", &status_vals[0]));
+        } else {
+            for (name, val) in STATUS_PARAMS.iter().zip(status_vals.iter()) {
+                params.push((*name, val));
+            }
+        }
     }
     if let Some(owner) = &owner {
         clauses.push("t.owner = :owner");

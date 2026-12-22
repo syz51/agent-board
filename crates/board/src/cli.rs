@@ -967,8 +967,10 @@ pub struct LsArgs {
     proposals: bool,
     #[arg(long)]
     board: Option<BoardSlug>,
-    #[arg(long, value_parser = enum_arg::<TaskStatus>())]
-    status: Option<TaskStatus>,
+    /// Only tasks with one of these statuses. Accepts comma-separated lists or repeated
+    /// flags (`--status open,doing,blocked`); use `--open` to list all non-closed statuses.
+    #[arg(long, value_delimiter = ',', value_parser = enum_arg::<TaskStatus>())]
+    status: Vec<TaskStatus>,
     #[arg(long)]
     owner: Option<board_proto::AgentId>,
     /// Only the direct children of this task.
@@ -2032,7 +2034,8 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Command::Ls(a) => {
             let query = TaskQuery {
                 board: a.board,
-                status: a.status,
+                status: None,
+                statuses: a.status,
                 owner: a.owner,
                 ready: a.ready.then_some(true),
                 proposal: a.proposals.then_some(true),

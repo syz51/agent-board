@@ -8394,3 +8394,217 @@ async fn done_refuses_unclaimable_unowned_tasks_and_keeps_403_for_other_owners()
         "{v}"
     );
 }
+
+#[tokio::test]
+async fn list_tasks_filters_by_comma_separated_statuses_with_accurate_pagination() {
+    let t = setup().await;
+    let open_p1 = t
+        .task_with(
+            A,
+            json!({ "board": "factory", "title": "Alpha open p1", "priority": "p1" }),
+        )
+        .await;
+    let doing_p1 = t
+        .task_with(
+            A,
+            json!({ "board": "factory", "title": "Alpha doing p1", "priority": "p1" }),
+        )
+        .await;
+    let blocked_p2 = t
+        .task_with(
+            A,
+            json!({ "board": "factory", "title": "Alpha blocked p2", "priority": "p2" }),
+        )
+        .await;
+    let review_p1 = t
+        .task_with(
+            A,
+            json!({ "board": "factory", "title": "Alpha review p1", "priority": "p1" }),
+        )
+        .await;
+    let done_p1 = t
+        .task_with(
+            A,
+            json!({ "board": "factory", "title": "Alpha done p1", "priority": "p1" }),
+        )
+        .await;
+    let dropped_p2 = t
+        .task_with(
+            A,
+            json!({ "board": "factory", "title": "Alpha dropped p2", "priority": "p2" }),
+        )
+        .await;
+    let open_p3 = t
+        .task_with(
+            A,
+            json!({ "board": "factory", "title": "Beta open p3", "priority": "p3" }),
+        )
+        .await;
+
+    // Move tasks into their target statuses.
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{doing_p1}/claim"),
+        Some(A),
+        Some(json!({ "agent": A })),
+    )
+    .await;
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{blocked_p2}/claim"),
+        Some(B),
+        Some(json!({ "agent": B })),
+    )
+    .await;
+    let (s, v) = t
+        .patch(
+            B,
+            &blocked_p2,
+            json!({ "status": "blocked", "blocked_reason": "waiting" }),
+        )
+        .await;
+    assert_eq!(s, 200, "{v}");
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{review_p1}/claim"),
+        Some(B),
+        Some(json!({ "agent": B })),
+    )
+    .await;
+    let (s, v) = t.patch(B, &review_p1, json!({ "status": "review" })).await;
+    assert_eq!(s, 200, "{v}");
+    let claimed_done = t
+        .ok(
+            "POST",
+            &format!("/v1/tasks/{done_p1}/claim"),
+            Some(B),
+            Some(json!({ "agent": B })),
+        )
+        .await;
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{done_p1}/done"),
+        Some(B),
+        Some(json!({
+            "agent": B,
+            "version": claimed_done["version"],
+            "evidence": [{ "kind": "commit", "value": "abc1234" }]
+        })),
+    )
+    .await;
+    let (s, v) = t
+        .patch(
+            A,
+            &dropped_p2,
+            json!({ "status": "dropped", "reason": "superseded" }),
+        )
+        .await;
+    assert_eq!(s, 200, "{v}");
+
+    let expected = vec![
+        open_p1.clone(),
+        doing_p1.clone(),
+        blocked_p2.clone(),
+        open_p3.clone(),
+    ];
+    let matched = listed(
+        &t.ok(
+            "GET",
+            "/v1/tasks?board=factory&status=open,doing,blocked",
+            None,
+            None,
+        )
+        .await,
+    );
+    assert_eq!(matched, expected);
+
+    // Duplicates and whitespace around commas normalize cleanly.
+    let deduped = listed(
+        &t.ok(
+            "GET",
+            "/v1/tasks?board=factory&status=open,%20doing,%20open",
+            None,
+            None,
+        )
+        .await,
+    );
+    assert_eq!(
+        deduped,
+        vec![open_p1.clone(), doing_p1.clone(), open_p3.clone()]
+    );
+
+    // Pagination with limit + after walks every matching task once in list order.
+    let mut paged = Vec::new();
+    loop {
+        let after = paged
+            .last()
+            .map(|id| format!("&after={id}"))
+            .unwrap_or_default();
+        let page = listed(
+            &t.ok(
+                "GET",
+                &format!("/v1/tasks?board=factory&status=open,doing,blocked&limit=2{after}"),
+                None,
+                None,
+            )
+            .await,
+        );
+        if page.is_empty() {
+            break;
+        }
+        assert!(page.len() <= 2);
+        paged.extend(page);
+    }
+    assert_eq!(paged, expected);
+
+    // Combines cleanly with closed=false and q search.
+    let open_only = listed(
+        &t.ok(
+            "GET",
+            "/v1/tasks?board=factory&status=open,done&closed=false",
+            None,
+            None,
+        )
+        .await,
+    );
+    assert_eq!(open_only, vec![open_p1.clone(), open_p3.clone()]);
+
+    let searched = listed(
+        &t.ok(
+            "GET",
+            "/v1/tasks?board=factory&status=open,doing,blocked&q=alpha",
+            None,
+            None,
+        )
+        .await,
+    );
+    assert_eq!(
+        searched,
+        vec![open_p1.clone(), doing_p1.clone(), blocked_p2.clone()]
+    );
+
+    // Invalid or empty entries fail with 400 invalid and a clear message.
+    for (bad, needle) in [
+        ("open,bogus", "bogus"),
+        ("bogus", "bogus"),
+        ("", "invalid status"),
+        ("open,", "invalid status"),
+        (",open", "invalid status"),
+        ("open,,doing", "invalid status"),
+    ] {
+        let (status, code, body) = t
+            .fail(
+                "GET",
+                &format!("/v1/tasks?board=factory&status={bad}"),
+                None,
+                None,
+            )
+            .await;
+        assert_eq!((status, code.as_str()), (400, "invalid"), "{bad}: {body}");
+        let msg = body["message"].as_str().unwrap_or_default();
+        assert!(
+            msg.contains(needle) && msg.contains("open, doing, blocked, review, done, dropped"),
+            "{bad}: {body}"
+        );
+    }
+}
