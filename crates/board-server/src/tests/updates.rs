@@ -957,3 +957,202 @@ async fn detect_drop_burst_counts_agent_drops_and_skips_user_duplicate_and_shipp
         "superseded, user-dropped, and post-update duplicate drops must be excluded: {summary_excl:?}"
     );
 }
+
+#[tokio::test]
+async fn detect_drop_burst_excludes_already_done_and_evidenced_completed_drops() {
+    let t = coordinated().await;
+
+    let excluded_reasons = [
+        "Audit (factory-1): Already implemented in PR #325 (56613e14)",
+        "verdict: decline. Already fixed in PR #348 (0e2691d3)",
+        "Already resolved in PR #344 (b44f9fde)",
+        "Already solved by refactoring",
+        "Already landed on main",
+        "Already merged in PR #99",
+        "Already done",
+        "Already complete",
+        "Already completed",
+        "Already addressed in commit 59824dcc",
+        "Completed: all checks verified in factory-72 and PR #164. Audited 2026-12-22 (factory-423).",
+        "Completed in factory-391 (PR #190, 2026-12-15): live on host. Audited 2026-12-22 (factory-423).",
+        "Completed (code merged in PR #168 d93976eb). Audited 2026-12-22 (factory-423).",
+        "Audit (factory-896): Implemented for multi-repo routing by PR #240",
+        "Audit (factory-896): long complete (commit 9cd75a40)",
+    ];
+    for (i, reason) in excluded_reasons.iter().enumerate() {
+        let tid = t
+            .task(WORKER, "factory", &format!("Already-done audit drop {i}"))
+            .await;
+        let ver = t.get_task(&tid).await["version"].clone();
+        let (s, v) = t
+            .call(
+                "PATCH",
+                &format!("/v1/tasks/{tid}"),
+                Some(COORD),
+                Some(json!({
+                    "agent": COORD,
+                    "version": ver,
+                    "status": "dropped",
+                    "reason": reason
+                })),
+            )
+            .await;
+        assert_eq!(s.as_u16(), 200, "{v}");
+    }
+
+    let summary = t
+        .state
+        .write(crate::ops::pathology::sweep_pathologies)
+        .await
+        .unwrap();
+    assert!(
+        summary.filed.is_empty(),
+        "already-done and evidenced completed drops must not trigger drop_burst: {summary:?}"
+    );
+
+    // Unsubstantiated "Completed" drops, negated phrasing, and unrelated "already ..." phrases
+    // must still count toward drop_burst.
+    let counted_reasons = [
+        "Completed: no longer needed",
+        "Completed",
+        "verdict: decline — not implemented yet (factory-1)",
+        "verdict: decline — not completed in factory-1 (PR #10)",
+        "verdict: decline — already queued during overload",
+    ];
+    for (i, reason) in counted_reasons.iter().enumerate() {
+        let tid = t
+            .task(WORKER, "factory", &format!("Counted non-excluded drop {i}"))
+            .await;
+        let ver = t.get_task(&tid).await["version"].clone();
+        let (s, v) = t
+            .call(
+                "PATCH",
+                &format!("/v1/tasks/{tid}"),
+                Some(COORD),
+                Some(json!({
+                    "agent": COORD,
+                    "version": ver,
+                    "status": "dropped",
+                    "reason": reason
+                })),
+            )
+            .await;
+        assert_eq!(s.as_u16(), 200, "{v}");
+    }
+
+    let summary = t
+        .state
+        .write(crate::ops::pathology::sweep_pathologies)
+        .await
+        .unwrap();
+    assert_eq!(
+        summary.filed.len(),
+        1,
+        "5 unsubstantiated/negated drops must trigger drop_burst: {summary:?}"
+    );
+    let signal_task = t.get_task(summary.filed[0].as_str()).await;
+    assert!(
+        signal_task["title"]
+            .as_str()
+            .unwrap_or("")
+            .contains("5 agent drops"),
+        "{signal_task}"
+    );
+}
+
+#[tokio::test]
+async fn detect_drop_burst_excludes_evidenced_obsolete_audit_drops_only() {
+    let t = coordinated().await;
+
+    let excluded_obsolete = [
+        "Audit (factory-896): Obsolete: coordinator threads were retired",
+        "Obsolete: retired docs/infrastructure-work-plan.md closure gate",
+        "Obsolete: replaced in PR #241",
+        "Obsolete: legacy logic removed in commit e72c2ad7",
+        "Obsolete: expired one-off revisit. Evidence: target cluster decommissioned",
+        "Obsolete: stale Nov 13 audit dump now retired. Audited 2026-12-22.",
+        "Obsolete: prerequisite t3code-29 was declined",
+    ];
+    for (i, reason) in excluded_obsolete.iter().enumerate() {
+        let tid = t
+            .task(WORKER, "factory", &format!("Evidenced obsolete drop {i}"))
+            .await;
+        let ver = t.get_task(&tid).await["version"].clone();
+        let (s, v) = t
+            .call(
+                "PATCH",
+                &format!("/v1/tasks/{tid}"),
+                Some(COORD),
+                Some(json!({
+                    "agent": COORD,
+                    "version": ver,
+                    "status": "dropped",
+                    "reason": reason
+                })),
+            )
+            .await;
+        assert_eq!(s.as_u16(), 200, "{v}");
+    }
+
+    let summary = t
+        .state
+        .write(crate::ops::pathology::sweep_pathologies)
+        .await
+        .unwrap();
+    assert!(
+        summary.filed.is_empty(),
+        "evidence-backed obsolete audit drops must not trigger drop_burst: {summary:?}"
+    );
+
+    // Reasonless, bare obsolete, non-path slash pairs, non-task hyphenated terms, and negated
+    // obsolete phrasing must still trigger drop_burst once >= 5 accumulate.
+    let counted_drops: [Option<&str>; 5] = [
+        None,
+        Some("Obsolete"),
+        Some("Obsolete: stale/unneeded"),
+        Some("Obsolete: low priority phase-2 cleanup"),
+        Some("verdict: decline — not obsolete, dropping under overload (factory-1)"),
+    ];
+    for (i, reason) in counted_drops.iter().enumerate() {
+        let tid = t
+            .task(WORKER, "factory", &format!("Unsubstantiated drop {i}"))
+            .await;
+        let ver = t.get_task(&tid).await["version"].clone();
+        let mut body = json!({
+            "agent": COORD,
+            "version": ver,
+            "status": "dropped"
+        });
+        if let Some(r) = reason {
+            body["reason"] = json!(r);
+        }
+        let (s, v) = t
+            .call(
+                "PATCH",
+                &format!("/v1/tasks/{tid}"),
+                Some(COORD),
+                Some(body),
+            )
+            .await;
+        assert_eq!(s.as_u16(), 200, "{v}");
+    }
+
+    let summary = t
+        .state
+        .write(crate::ops::pathology::sweep_pathologies)
+        .await
+        .unwrap();
+    assert_eq!(
+        summary.filed.len(),
+        1,
+        "5 reasonless/unsubstantiated obsolete drops must trigger drop_burst: {summary:?}"
+    );
+    let signal_task = t.get_task(summary.filed[0].as_str()).await;
+    assert!(
+        signal_task["title"]
+            .as_str()
+            .unwrap_or("")
+            .contains("5 agent drops"),
+        "{signal_task}"
+    );
+}
