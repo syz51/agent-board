@@ -681,6 +681,17 @@ pub async fn status(ctx: &Ctx, board: Option<BoardSlug>, detailed: bool) -> Resu
                 lines.push(warning.format_line(None));
                 json["dispatcher_warning"] = warning.to_json();
             }
+            if let Some(hold) = warnings.device_hold.as_ref() {
+                let w = StatusDispatcherWarning {
+                    at: Some(hold.at),
+                    device: hold.device.clone(),
+                    kind: hold.kind.clone(),
+                    message: hold.message.clone(),
+                    trail_file: hold.trail_file.clone(),
+                };
+                lines.push(w.format_line(None));
+                json["device_dispatcher_warning"] = w.to_json();
+            }
             json
         }
         None => {
@@ -696,6 +707,17 @@ pub async fn status(ctx: &Ctx, board: Option<BoardSlug>, detailed: bool) -> Resu
             }
             if !active_warnings.is_empty() {
                 json["dispatcher_warnings"] = Value::Object(active_warnings);
+            }
+            if let Some(hold) = warnings.device_hold.as_ref() {
+                let w = StatusDispatcherWarning {
+                    at: Some(hold.at),
+                    device: hold.device.clone(),
+                    kind: hold.kind.clone(),
+                    message: hold.message.clone(),
+                    trail_file: hold.trail_file.clone(),
+                };
+                lines.push(w.format_line(None));
+                json["device_dispatcher_warning"] = w.to_json();
             }
             json
         }
@@ -1207,6 +1229,22 @@ async fn board_of_repo(ctx: &Ctx, raw: &str) -> Result<BoardSlug> {
     }
 }
 
+/// Claim a task, optionally accepting a pending proposal atomically (`accept = true`).
+pub async fn task_claim(
+    ctx: &Ctx,
+    id: &TaskId,
+    accept: bool,
+    verdict: Option<String>,
+) -> Result<Output> {
+    let task = ctx.client.claim_task(id, accept, verdict).await?;
+    let verb = if accept {
+        "accepted and claimed"
+    } else {
+        "claimed"
+    };
+    format_claim_or_take(ctx, id, &task, verb, "claim").await
+}
+
 /// `claim`, `release` or `take`.
 pub async fn task_action(ctx: &Ctx, id: &TaskId, action: &str) -> Result<Output> {
     // A release reads the task first, to know whether the agent gives up work in `doing`.
@@ -1228,26 +1266,38 @@ pub async fn task_action(ctx: &Ctx, id: &TaskId, action: &str) -> Result<Output>
         "release" => "released",
         _ => "took",
     };
+    if action != "release" {
+        return format_claim_or_take(ctx, id, &task, verb, action).await;
+    }
     let mut text = format!("{verb} {}", render::task_line(&task));
     if gave_up {
         text.push('\n');
         text.push_str(RELEASE_REMINDER);
     }
-    if action != "release" {
-        // The task is the agent's now either way, so a failed read only loses the count.
-        let notes = match ctx.client.task(id).await {
-            Ok(detail) => render::claim_notes(&detail),
-            Err(err) => {
-                tracing::warn!("reading {id}'s notes after the {action}: {err:#}");
-                format!("task_show {id} and read every note before starting")
-            }
-        };
-        text.push('\n');
-        text.push_str(&notes);
-        text.push('\n');
-        text.push_str(CLAIM_HANDOFF_REMINDER);
-    }
     Ok(Output::new(text, &task))
+}
+
+async fn format_claim_or_take(
+    ctx: &Ctx,
+    id: &TaskId,
+    task: &board_proto::Task,
+    verb: &str,
+    action: &str,
+) -> Result<Output> {
+    let mut text = format!("{verb} {}", render::task_line(task));
+    // The task is the agent's now either way, so a failed read only loses the count.
+    let notes = match ctx.client.task(id).await {
+        Ok(detail) => render::claim_notes(&detail),
+        Err(err) => {
+            tracing::warn!("reading {id}'s notes after the {action}: {err:#}");
+            format!("task_show {id} and read every note before starting")
+        }
+    };
+    text.push('\n');
+    text.push_str(&notes);
+    text.push('\n');
+    text.push_str(CLAIM_HANDOFF_REMINDER);
+    Ok(Output::new(text, task))
 }
 
 /// Orders `tasks` inside their priority levels, first to start first. They are on one

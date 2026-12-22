@@ -162,39 +162,60 @@ fn task_row(r: &Row<'_>) -> rusqlite::Result<Task> {
 /// control characters.
 const FOUND_START: char = '\u{1}';
 const FOUND_END: char = '\u{2}';
-/// Longest snippet of a search result, in characters.
-const SNIPPET_CHARS_MAX: usize = 200;
+
+fn format_fts_snippet(text: &str) -> Option<String> {
+    if !text.contains(FOUND_START) {
+        return None;
+    }
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut open = false;
+    let mut snippet: String = line
+        .chars()
+        .take(crate::search::SNIPPET_CHARS_MAX)
+        .map(|c| match c {
+            FOUND_START => {
+                open = true;
+                '['
+            }
+            FOUND_END => {
+                open = false;
+                ']'
+            }
+            c => c,
+        })
+        .collect();
+    // The cut fell inside a found word: close its mark.
+    if open {
+        snippet.push(']');
+    }
+    Some(snippet)
+}
 
 /// A search result: the task, with the piece of its own text, or else of its notes, that
 /// holds a found word. Words found only in the id or title need none: the line shows them.
-fn found_task_row(r: &Row<'_>) -> rusqlite::Result<Task> {
+fn found_task_row(r: &Row<'_>, han_terms: &[Vec<char>]) -> rusqlite::Result<Task> {
     let mut task = task_row(r)?;
-    for column in [TASK_COLUMN_COUNT, TASK_COLUMN_COUNT + 1] {
-        let text: String = r.get(column)?;
-        if text.contains(FOUND_START) {
-            let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            let mut open = false;
-            let mut snippet: String = line
-                .chars()
-                .take(SNIPPET_CHARS_MAX)
-                .map(|c| match c {
-                    FOUND_START => {
-                        open = true;
-                        '['
-                    }
-                    FOUND_END => {
-                        open = false;
-                        ']'
-                    }
-                    c => c,
-                })
-                .collect();
-            // The cut fell inside a found word: close its mark.
-            if open {
-                snippet.push(']');
-            }
+    let body_fts: String = r.get(TASK_COLUMN_COUNT)?;
+    if let Some(snippet) = format_fts_snippet(&body_fts) {
+        task.snippet = Some(snippet);
+        return Ok(task);
+    }
+    if !han_terms.is_empty() {
+        let raw_body: String = r.get(TASK_COLUMN_COUNT + 2)?;
+        if let Some(snippet) = crate::search::han_snippet(&raw_body, han_terms) {
             task.snippet = Some(snippet);
-            break;
+            return Ok(task);
+        }
+    }
+    let notes_fts: String = r.get(TASK_COLUMN_COUNT + 1)?;
+    if let Some(snippet) = format_fts_snippet(&notes_fts) {
+        task.snippet = Some(snippet);
+        return Ok(task);
+    }
+    if !han_terms.is_empty() {
+        let raw_notes: String = r.get(TASK_COLUMN_COUNT + 3)?;
+        if let Some(snippet) = crate::search::han_snippet(&raw_notes, han_terms) {
+            task.snippet = Some(snippet);
         }
     }
     Ok(task)
@@ -206,15 +227,17 @@ fn found_task_row(r: &Row<'_>) -> rusqlite::Result<Task> {
 /// the document's length, so a short note would pass a long body. The place of the best
 /// column sets a step (a `bm25` of columns that hold no word is 0, of others below 0), far
 /// larger than any score, and the score orders the tasks of one step.
+///
+/// Columns: `id, title, body, notes, title_han, body_han, notes_han`.
 pub(crate) const SEARCH_RANK: &str = "(CASE \
-     WHEN bm25(task_search, 1.0, 1.0, 0.0, 0.0) < 0 THEN -2000000.0 \
-     WHEN bm25(task_search, 0.0, 0.0, 1.0, 0.0) < 0 THEN -1000000.0 \
+     WHEN bm25(task_search, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0) < 0 THEN -2000000.0 \
+     WHEN bm25(task_search, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0) < 0 THEN -1000000.0 \
      ELSE 0.0 END \
-     + bm25(task_search, 4.0, 4.0, 2.0, 1.0))";
+     + bm25(task_search, 4.0, 4.0, 2.0, 1.0, 4.0, 2.0, 1.0))";
 
 /// The rank among tasks that hold only some of the words: the words a task holds, rare
 /// ones above all, count before the column they are in, so there is no step.
-pub(crate) const SEARCH_RANK_ANY: &str = "bm25(task_search, 4.0, 4.0, 2.0, 1.0)";
+pub(crate) const SEARCH_RANK_ANY: &str = "bm25(task_search, 4.0, 4.0, 2.0, 1.0, 4.0, 2.0, 1.0)";
 
 /// Loads tasks matching `filter` (SQL over alias `t`, may use `:now` and `:cutoff`), in
 /// list order ([`LIST_ORDER`]).
@@ -244,18 +267,26 @@ pub(crate) fn load_tasks_found(
     filter: &str,
     extra: &NamedParams<'_>,
     limit: usize,
+    han_terms: &[Vec<char>],
 ) -> Result<Vec<Task>> {
+    let raw_cols = if han_terms.is_empty() {
+        ""
+    } else {
+        ", task_search.body, task_search.notes"
+    };
     let sql = format!(
         "SELECT {TASK_COLUMNS}, \
                 snippet(task_search, 2, char(1), char(2), '…', 12), \
-                snippet(task_search, 3, char(1), char(2), '…', 12) \
+                snippet(task_search, 3, char(1), char(2), '…', 12){raw_cols} \
          FROM task_search \
          JOIN task_search_docs d ON d.doc = task_search.rowid \
          JOIN tasks t ON t.id = d.task \
          WHERE task_search MATCH :match AND {filter} \
          ORDER BY {rank}, {LIST_ORDER} LIMIT :limit"
     );
-    query_tasks(cx, &sql, filter, extra, Some(limit), found_task_row)
+    query_tasks(cx, &sql, filter, extra, Some(limit), |r| {
+        found_task_row(r, han_terms)
+    })
 }
 
 fn query_tasks(
@@ -264,7 +295,7 @@ fn query_tasks(
     filter: &str,
     extra: &NamedParams<'_>,
     limit: Option<usize>,
-    row: fn(&Row<'_>) -> rusqlite::Result<Task>,
+    row: impl FnMut(&Row<'_>) -> rusqlite::Result<Task>,
 ) -> Result<Vec<Task>> {
     let now = cx.now_ms();
     let cutoff = cx.stale_cutoff();

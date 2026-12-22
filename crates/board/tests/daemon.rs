@@ -2277,6 +2277,7 @@ fn following_env(request: Duration) -> Env {
         stop_budget: Duration::from_secs(1),
         thread_check: Duration::from_secs(10),
         reconnect_first: Duration::from_secs(1),
+        drain_poll_every: Duration::from_millis(50),
     };
     stub.on("GET /v1/boards", Vec::<Board>::new());
     Env {
@@ -6669,10 +6670,10 @@ async fn a_passed_task_with_after_merge_checks_runs_after_merge_judge_before_fin
     // uses its own retry key and starts immediately once the PR merges.
     e.daemon.state.judge_retry.insert(
         "review:factory-4".to_owned(),
-        board::daemon::judges::JudgeRetry {
-            until: at() + chrono::Duration::minutes(30),
-            updated_at: Some(task.updated_at),
-        },
+        board::daemon::judges::JudgeRetry::timed(
+            at() + chrono::Duration::minutes(30),
+            Some(task.updated_at),
+        ),
     );
     e.t3.gh.put(open_pr(MergeState::Clean, Checks::Passed));
 
@@ -10460,4 +10461,1278 @@ async fn follow_fast_syncs_interrupted_local_t3_thread_before_reconcile_every() 
             .any(|r| r.method == "POST" && r.path == busy_path),
         "genuinely busy local T3 thread must remain untouched"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn external_drain_over_hook_sock_blocks_pull_claims_and_completes_when_acp_finishes() {
+    use board::daemon::ManagedRun;
+    use board::relay::{self, DrainStatus};
+    use board::runner::{FakeRunner, RunnerState, RunnerStatus};
+    use board_proto::{Run, RunId, RunKind, RunOrigin, RunState};
+
+    let mut e = following_env(Duration::from_secs(2));
+    // Short reconcile_every so at least one full pull reconcile executes while draining.
+    e.daemon.timing.reconcile_every = Duration::from_millis(120);
+    e.daemon.timing.drain_poll_every = Duration::from_millis(40);
+    e.daemon.set_dispatch_claim_supported(true);
+
+    let home = Home::at(e._dir.path().join("home"));
+    let fake = FakeRunner::new("acp").with_home(home.clone());
+    let run_id: RunId = "run-acp-live-e2e".parse().unwrap();
+    let sess = "sess-live-e2e";
+    fake.set_status(
+        sess,
+        RunnerStatus {
+            state: RunnerState::Running,
+            runnable: true,
+            busy: true,
+            runtime: Some(Runtime::Antigravity),
+            workdir: None,
+            runs: Some(1),
+        },
+    );
+    e.daemon = e.daemon.with_runner(fake.clone());
+    e.daemon.state.managed_runs.insert(
+        run_id.clone(),
+        ManagedRun {
+            run_id: run_id.clone(),
+            board: "agent-board".parse().unwrap(),
+            task_id: None,
+            tasks: vec![],
+            kind: RunKind::Review,
+            runner: "acp".into(),
+            native_id: Some(sess.to_owned()),
+            agent_id: None,
+            worktree_id: None,
+            worktree_path: None,
+            branch: None,
+            cost_units: 2,
+            title: "e2e review".into(),
+            started_at: chrono::Utc::now(),
+            last_renewed_at: None,
+            lease_expires_at: None,
+            noted: false,
+            waiting_external: false,
+            last_event_seq: 0,
+        },
+    );
+
+    let now = chrono::Utc::now();
+    let run_fixture = Run {
+        id: run_id.clone(),
+        board: Some("agent-board".parse().unwrap()),
+        task_id: None,
+        kind: RunKind::Review,
+        origin: RunOrigin::Managed,
+        device: DEVICE.parse().unwrap(),
+        runner: "acp".into(),
+        agent_id: None,
+        state: RunState::Running,
+        cost_units: 2,
+        policy_version: None,
+        worktree_branch: None,
+        cwd: None,
+        title: Some("e2e review".into()),
+        attach_hint: None,
+        transcript_uri: None,
+        transcript_sha256: None,
+        conflict_locks: vec![],
+        lease_expires_at: Some(now + chrono::TimeDelta::seconds(180)),
+        created_at: now,
+        started_at: Some(now),
+        ended_at: None,
+        updated_at: now,
+        outcome: None,
+    };
+    let patch_route = format!("PATCH /v1/runs/{}", run_id.as_str());
+    e.stub.on(&patch_route, run_fixture);
+    e.stub.on(
+        "POST /v1/dispatch/claim",
+        json!({ "runs": [], "holds": [], "next_poll_ms": 5000 }),
+    );
+    e.stub
+        .on(&format!("GET /v1/devices/{DEVICE}/wakes"), json!([]));
+    e.stub.on_stream("GET /v1/events", vec![]);
+
+    let _relay = relay::start_with_drain(
+        &home,
+        &e.stub.url,
+        TOKEN.to_owned(),
+        e.daemon.drain_control(),
+    )
+    .unwrap();
+    let http = reqwest::Client::builder()
+        .unix_socket(relay::socket_path(&home))
+        .build()
+        .unwrap();
+
+    let (stopper, mut shutdown) = board::daemon::Shutdown::manual();
+    let stub = e.stub.clone();
+    let test_driver = async {
+        // Wait briefly for initial follow() startup reconcile, then clear recorded requests.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        stub.clear();
+
+        // 1. Request external drain over hook.sock while ACP run is active.
+        let st: DrainStatus = http
+            .post("http://localhost/relay/drain")
+            .json(&json!({
+                "timeout_secs": 240,
+                "target_commit": "deadbeef1234",
+                "reason": "upgrade",
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            st.draining && st.acknowledged && !st.ready_to_restart && st.active_acp_count == 1,
+            "unexpected initial drain status: {st:?}"
+        );
+        assert_eq!(st.active_acp_runs, vec!["run-acp-live-e2e".to_owned()]);
+
+        // 2. Let at least one reconcile tick pass while draining: zero new pull claims!
+        tokio::time::sleep(Duration::from_millis(260)).await;
+        assert!(
+            stub.requests_to("POST /v1/dispatch/claim").is_empty(),
+            "drain mode must block POST /v1/dispatch/claim while waiting for active ACP runs"
+        );
+        assert!(
+            !stub.requests_to(&patch_route).is_empty(),
+            "active ACP run lease must still be renewed while draining"
+        );
+
+        // 3. Complete the in-flight ACP run; Step::DrainPoll reaps it within milliseconds.
+        fake.set_status(
+            sess,
+            RunnerStatus {
+                state: RunnerState::Succeeded,
+                runnable: false,
+                busy: false,
+                runtime: Some(Runtime::Antigravity),
+                workdir: None,
+                runs: Some(1),
+            },
+        );
+
+        let mut final_st = None;
+        for _ in 0..50 {
+            let st: DrainStatus = http
+                .get("http://localhost/relay/drain")
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if st.ready_to_restart {
+                final_st = Some(st);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let final_st = final_st.expect("drain must flip ready_to_restart once ACP run finishes");
+        assert!(final_st.drained && !final_st.timed_out && final_st.active_acp_count == 0);
+
+        // Claims stay blocked during post-drain restart grace window too.
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        assert!(
+            stub.requests_to("POST /v1/dispatch/claim").is_empty(),
+            "post-drain restart grace window must continue blocking new claims"
+        );
+        assert!(
+            stub.requests_to(&patch_route)
+                .iter()
+                .any(|r| r.body["state"] == "succeeded"),
+            "completed ACP run must be patched to succeeded before ready_to_restart"
+        );
+        stopper.stop();
+    };
+
+    let (followed, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(e.daemon.follow(&mut shutdown), test_driver)
+    })
+    .await
+    .expect("daemon follow loop did not exit");
+    followed.unwrap();
+
+    let trail =
+        std::fs::read_to_string(home.state_dir().join("self-restart-drains.jsonl")).unwrap();
+    assert!(
+        trail.contains("\"trigger\":\"external_drain\"")
+            && trail.contains("\"outcome\":\"started\"")
+            && trail.contains("\"outcome\":\"drained\"")
+            && trail.contains("\"installed_commit\":\"deadbeef1234\""),
+        "{trail}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn external_drain_poll_is_not_starved_by_faster_loop_ticks() {
+    use board::daemon::ManagedRun;
+    use board::relay::{self, DrainStatus};
+    use board::runner::{FakeRunner, RunnerState, RunnerStatus};
+    use board_proto::{Run, RunId, RunKind, RunOrigin, RunState};
+
+    let mut e = following_env(Duration::from_secs(2));
+    // Reconcile is far away (60s), while flush_every (15ms) fires much faster than
+    // drain_poll_every (80ms). A per-iteration sleep inside select! would reset every 15ms
+    // and starve Step::DrainPoll until reconcile_every; an interval outside the loop must fire.
+    e.daemon.timing.reconcile_every = Duration::from_secs(60);
+    e.daemon.timing.flush_every = Duration::from_millis(15);
+    e.daemon.timing.drain_poll_every = Duration::from_millis(80);
+    e.daemon.set_dispatch_claim_supported(true);
+
+    let home = Home::at(e._dir.path().join("home"));
+    let fake = FakeRunner::new("acp").with_home(home.clone());
+    let run_id: RunId = "run-acp-starve-check".parse().unwrap();
+    let sess = "sess-starve-check";
+    fake.set_status(
+        sess,
+        RunnerStatus {
+            state: RunnerState::Running,
+            runnable: true,
+            busy: true,
+            runtime: Some(Runtime::Antigravity),
+            workdir: None,
+            runs: Some(1),
+        },
+    );
+    e.daemon = e.daemon.with_runner(fake.clone());
+    e.daemon.state.managed_runs.insert(
+        run_id.clone(),
+        ManagedRun {
+            run_id: run_id.clone(),
+            board: "agent-board".parse().unwrap(),
+            task_id: None,
+            tasks: vec![],
+            kind: RunKind::Review,
+            runner: "acp".into(),
+            native_id: Some(sess.to_owned()),
+            agent_id: None,
+            worktree_id: None,
+            worktree_path: None,
+            branch: None,
+            cost_units: 2,
+            title: "starvation check".into(),
+            started_at: chrono::Utc::now(),
+            last_renewed_at: None,
+            lease_expires_at: None,
+            noted: false,
+            waiting_external: false,
+            last_event_seq: 0,
+        },
+    );
+    let now = chrono::Utc::now();
+    let run_fixture = Run {
+        id: run_id.clone(),
+        board: Some("agent-board".parse().unwrap()),
+        task_id: None,
+        kind: RunKind::Review,
+        origin: RunOrigin::Managed,
+        device: DEVICE.parse().unwrap(),
+        runner: "acp".into(),
+        agent_id: None,
+        state: RunState::Running,
+        cost_units: 2,
+        policy_version: None,
+        worktree_branch: None,
+        cwd: None,
+        title: Some("starvation check".into()),
+        attach_hint: None,
+        transcript_uri: None,
+        transcript_sha256: None,
+        conflict_locks: vec![],
+        lease_expires_at: Some(now + chrono::TimeDelta::seconds(180)),
+        created_at: now,
+        started_at: Some(now),
+        ended_at: None,
+        updated_at: now,
+        outcome: None,
+    };
+    e.stub
+        .on(&format!("PATCH /v1/runs/{}", run_id.as_str()), run_fixture);
+    e.stub.on(
+        "POST /v1/dispatch/claim",
+        json!({ "runs": [], "holds": [], "next_poll_ms": 5000 }),
+    );
+    e.stub
+        .on(&format!("GET /v1/devices/{DEVICE}/wakes"), json!([]));
+    e.stub.on_stream("GET /v1/events", vec![]);
+
+    let _relay = relay::start_with_drain(
+        &home,
+        &e.stub.url,
+        TOKEN.to_owned(),
+        e.daemon.drain_control(),
+    )
+    .unwrap();
+    let http = reqwest::Client::builder()
+        .unix_socket(relay::socket_path(&home))
+        .build()
+        .unwrap();
+
+    let (stopper, mut shutdown) = board::daemon::Shutdown::manual();
+    let test_driver = async {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let st: DrainStatus = http
+            .post("http://localhost/relay/drain")
+            .json(&json!({ "timeout_secs": 240, "reason": "upgrade" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(st.draining && st.acknowledged && !st.ready_to_restart);
+
+        // Complete the ACP run while 15ms flush ticks keep firing inside select!.
+        fake.set_status(
+            sess,
+            RunnerStatus {
+                state: RunnerState::Succeeded,
+                runnable: false,
+                busy: false,
+                runtime: Some(Runtime::Antigravity),
+                workdir: None,
+                runs: Some(1),
+            },
+        );
+
+        let mut drained = false;
+        for _ in 0..30 {
+            let st: DrainStatus = http
+                .get("http://localhost/relay/drain")
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if st.ready_to_restart {
+                drained = st.drained && !st.timed_out && st.active_acp_count == 0;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        stopper.stop();
+        assert!(
+            drained,
+            "Step::DrainPoll was starved by faster loop ticks instead of completing drain within 1s"
+        );
+    };
+
+    let (followed, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(e.daemon.follow(&mut shutdown), test_driver)
+    })
+    .await
+    .expect("daemon follow loop did not exit");
+    followed.unwrap();
+}
+
+/// Sets up a real git repo (`origin` with `trunk` plus optional `fork` and extra branches
+/// carrying marker files) and a push-mode daemon-dispatch board with one open ready task.
+fn git_worker_push_env(
+    task: &board_proto::Task,
+    notes: Vec<Note>,
+    base_branch: Option<&str>,
+    branch_files: &[(&str, &str, &str)],
+) -> (tempfile::TempDir, Env, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let origin = dir.path().join("origin");
+    std::fs::create_dir(&origin).unwrap();
+    git(&origin, &["init", "--quiet", "--initial-branch=trunk"]);
+    std::fs::write(origin.join("base.txt"), "trunk\n").unwrap();
+    git(&origin, &["add", "base.txt"]);
+    git(&origin, &["commit", "--quiet", "-m", "trunk commit"]);
+    for (branch, file, contents) in branch_files {
+        git(&origin, &["checkout", "--quiet", "-b", branch, "trunk"]);
+        std::fs::write(origin.join(file), contents).unwrap();
+        git(&origin, &["add", file]);
+        git(
+            &origin,
+            &["commit", "--quiet", "-m", &format!("commit on {branch}")],
+        );
+    }
+    git(&origin, &["checkout", "--quiet", "trunk"]);
+    git(dir.path(), &["clone", "--quiet", "origin", "repo"]);
+    let repo = dir.path().join("repo");
+
+    let stub = Stub::start();
+    let t3 = FakeT3::default();
+    let mut config = Config {
+        server: Some(stub.url.clone()),
+        device: Some(DEVICE.parse().unwrap()),
+        projects: [(REPO.to_owned(), repo.clone())].into(),
+        ..Config::default()
+    };
+    if let Some(base) = base_branch {
+        config
+            .project_base_branches
+            .insert(REPO.to_owned(), base.to_owned());
+    }
+    let daemon = daemon_configured(dir.path(), &stub, &t3, None, config);
+    let e = Env {
+        _dir: tempfile::tempdir().unwrap(),
+        stub,
+        t3,
+        daemon,
+    };
+    e.stub.on("GET /v1/boards", [daemon_board(None)]);
+    e.stub.on(
+        "POST /v1/boards/factory/coordinator",
+        daemon_board(Some(DISPATCH)),
+    );
+    e.stub.on(
+        "POST /v1/agents",
+        agent_fixture(DISPATCH, DEVICE, AgentState::Running),
+    );
+    e.stub.on("GET /v1/tasks", std::slice::from_ref(task));
+    review_detail(&e, task, notes);
+    e.stub
+        .on(&format!("POST /v1/tasks/{}/notes", task.id), note(&task.id));
+    judges_at_work(&e, &[]);
+    (dir, e, repo)
+}
+
+/// Runs one pull-loop `RunKind::Worker` dispatch with a real git repo and daemon-managed ACP
+/// worktree, returning the spawned worktree path and captured warnings.
+async fn run_pull_worker_dispatch(
+    task: &board_proto::Task,
+    notes: Vec<Note>,
+    pr: Option<PullRequest>,
+    base_branch: Option<&str>,
+    branch_files: &[(&str, &str, &str)],
+    pre_create_local_branch: Option<&str>,
+) -> (tempfile::TempDir, PathBuf, PathBuf) {
+    use board::config::DispatchMode;
+    use board::runner::FakeRunner;
+    use board_proto::{
+        ClaimedRun, DispatchClaimResponse, Run, RunId, RunKind, RunOrigin, RunState, ScoreBreakdown,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let origin = dir.path().join("origin");
+    std::fs::create_dir(&origin).unwrap();
+    git(&origin, &["init", "--quiet", "--initial-branch=trunk"]);
+    std::fs::write(origin.join("base.txt"), "trunk\n").unwrap();
+    git(&origin, &["add", "base.txt"]);
+    git(&origin, &["commit", "--quiet", "-m", "trunk commit"]);
+    for (branch, file, contents) in branch_files {
+        git(&origin, &["checkout", "--quiet", "-b", branch, "trunk"]);
+        std::fs::write(origin.join(file), contents).unwrap();
+        git(&origin, &["add", file]);
+        git(
+            &origin,
+            &["commit", "--quiet", "-m", &format!("commit on {branch}")],
+        );
+    }
+    git(&origin, &["checkout", "--quiet", "trunk"]);
+    git(dir.path(), &["clone", "--quiet", "origin", "repo"]);
+    let repo = dir.path().join("repo");
+    if let Some(local_branch) = pre_create_local_branch {
+        git(&repo, &["branch", local_branch, "origin/trunk"]);
+    }
+
+    let stub = Stub::start();
+    let t3 = FakeT3::default();
+    if let Some(pr) = pr {
+        t3.gh.put(pr);
+    }
+    let home = Home::at(dir.path().join("home"));
+    let mut config = Config {
+        server: Some(stub.url.clone()),
+        device: Some(DEVICE.parse().unwrap()),
+        projects: [(REPO.to_owned(), repo.clone())].into(),
+        dispatch_mode: DispatchMode::Pull,
+        ..Config::default()
+    };
+    if let Some(base) = base_branch {
+        config
+            .project_base_branches
+            .insert(REPO.to_owned(), base.to_owned());
+    }
+    let fake = FakeRunner::new("acp")
+        .with_home(home)
+        .with_clock(std::sync::Arc::new(at));
+    let mut daemon =
+        daemon_configured(dir.path(), &stub, &t3, None, config).with_runner(fake.clone());
+    daemon.set_dispatch_claim_supported(true);
+
+    let board = daemon_board(None);
+    stub.on("GET /v1/boards", [&board]);
+    stub.on(&format!("GET /v1/devices/{DEVICE}/wakes"), json!([]));
+    stub.on(&format!("POST /v1/tasks/{}/notes", task.id), note(&task.id));
+
+    let run_id: RunId = format!("run-worker-{}", task.id).parse().unwrap();
+    let leased_run = Run {
+        id: run_id.clone(),
+        board: Some(factory()),
+        task_id: Some(task.id.clone()),
+        origin: RunOrigin::Managed,
+        kind: RunKind::Worker,
+        state: RunState::Leased,
+        device: DEVICE.parse().unwrap(),
+        runner: "acp".to_owned(),
+        agent_id: None,
+        worktree_branch: None,
+        cwd: None,
+        title: Some(format!("{} {}", task.id, task.title)),
+        attach_hint: None,
+        cost_units: 2,
+        outcome: None,
+        transcript_uri: None,
+        transcript_sha256: None,
+        conflict_locks: vec![],
+        policy_version: None,
+        lease_expires_at: Some(at() + chrono::Duration::minutes(3)),
+        created_at: at(),
+        started_at: None,
+        updated_at: at(),
+        ended_at: None,
+    };
+    let claimed = ClaimedRun {
+        run: leased_run.clone(),
+        board: factory(),
+        task_id: Some(task.id.clone()),
+        tasks: vec![task.id.clone()],
+        score: 1.0,
+        score_breakdown: ScoreBreakdown::default(),
+        conflict_keys: vec![],
+        housekeeping_action: None,
+    };
+    stub.once(
+        "POST /v1/dispatch/claim",
+        DispatchClaimResponse {
+            claimed: vec![claimed],
+            holds_summary: vec![],
+        },
+    );
+    stub.on(
+        "POST /v1/dispatch/claim",
+        DispatchClaimResponse {
+            claimed: vec![],
+            holds_summary: vec![],
+        },
+    );
+    let mut d = detail(task.id.as_str(), false, &[]);
+    d.task = task.clone();
+    d.notes = notes;
+    stub.on(&format!("GET /v1/tasks/{}", task.id), d);
+    let mut running_run = leased_run.clone();
+    running_run.state = RunState::Running;
+    stub.on(&format!("PATCH /v1/runs/{run_id}"), running_run);
+
+    daemon.reconcile(at()).await.unwrap();
+    let spawns = fake.spawns();
+    assert_eq!(spawns.len(), 1, "expected exactly one ACP worker spawn");
+    (dir, repo, spawns[0].workdir.clone())
+}
+
+#[tokio::test]
+async fn reopened_worker_starts_from_open_pr_branch_in_push_and_pull_dispatch() {
+    use board_proto::Priority::P1;
+
+    let task = ready_task("factory-4", P1, 0);
+    let pr_url = PR;
+    let notes = vec![
+        task_note(
+            1,
+            &task,
+            DISPATCH,
+            "note",
+            "note: the dispatcher started a worker for this task on branch task/factory-4: https://t3.example.test/threads/w1",
+        ),
+        task_note(
+            2,
+            &task,
+            "t3:worker",
+            "note",
+            &format!("Opened draft PR {pr_url}"),
+        ),
+        task_note(
+            3,
+            &task,
+            JUDGE,
+            "decision",
+            "review: fail. Address edge case on existing PR.",
+        ),
+    ];
+    let mut pr = open_pr(MergeState::Clean, Checks::Passed);
+    pr.base_ref = "fork".to_owned();
+    pr.head_ref = "task/factory-4".to_owned();
+
+    // 1. Push-mode `start_worker`: even with configured `base_branch = "fork"` and an
+    // existing local `task/factory-4` branch, fetches `origin/task/factory-4`, bases the
+    // new worktree on it, and chooses a fresh timestamp-suffixed local branch name.
+    let (_dir, mut e, repo) = git_worker_push_env(
+        &task,
+        notes.clone(),
+        Some("fork"),
+        &[
+            ("fork", "fork.txt", "fork-base\n"),
+            ("task/factory-4", "pr-work.txt", "prior-pr-commits\n"),
+        ],
+    );
+    git(&repo, &["branch", "task/factory-4", "origin/trunk"]);
+    e.t3.gh.put(pr.clone());
+
+    e.daemon.reconcile(at()).await.unwrap();
+    let starts = started_reviews(&e.t3);
+    assert_eq!(starts.len(), 1);
+    assert_eq!(
+        starts[0].0,
+        Some(NewWorktree {
+            base: "origin/task/factory-4".into(),
+            branch: "task/factory-4-20261106-120000".into(),
+        })
+    );
+    assert_eq!(
+        git_output(&repo, &["show", "origin/task/factory-4:pr-work.txt"]),
+        "prior-pr-commits\n"
+    );
+
+    // 2. Pull-loop `RunKind::Worker` (daemon-managed worktree): created worktree is checked
+    // out at `origin/task/factory-4` with the existing PR commits intact.
+    let (_pull_dir, pull_repo, wt_path) = run_pull_worker_dispatch(
+        &task,
+        notes,
+        Some(pr),
+        Some("fork"),
+        &[
+            ("fork", "fork.txt", "fork-base\n"),
+            ("task/factory-4", "pr-work.txt", "prior-pr-commits\n"),
+        ],
+        Some("task/factory-4"),
+    )
+    .await;
+    assert_eq!(
+        std::fs::read_to_string(wt_path.join("pr-work.txt")).unwrap(),
+        "prior-pr-commits\n",
+        "pull-loop reopened worker worktree must include existing PR commits"
+    );
+    assert_eq!(
+        git_output(&wt_path, &["branch", "--show-current"]).trim(),
+        "task/factory-4-20261106-120000"
+    );
+    assert_eq!(
+        git_output(&wt_path, &["rev-parse", "HEAD"]).trim(),
+        git_output(&pull_repo, &["rev-parse", "origin/task/factory-4"]).trim()
+    );
+}
+
+#[tokio::test]
+async fn reopened_worker_ignores_merged_closed_cross_repo_and_invalid_prs() {
+    use board_proto::Priority::P1;
+
+    let task = ready_task("factory-4", P1, 0);
+    let notes = vec![
+        task_note(1, &task, "t3:worker", "note", &format!("PR {PR}")),
+        task_note(2, &task, JUDGE, "decision", "review: fail. Reopened."),
+    ];
+
+    let mut merged = open_pr(MergeState::Clean, Checks::Passed);
+    merged.state = PrState::Merged;
+    merged.head_ref = "task/factory-4".to_owned();
+
+    let mut closed = open_pr(MergeState::Clean, Checks::Passed);
+    closed.state = PrState::Closed;
+    closed.head_ref = "task/factory-4".to_owned();
+
+    let mut cross_repo = open_pr(MergeState::Clean, Checks::Passed);
+    cross_repo.cross_repository = true;
+    cross_repo.head_ref = "task/factory-4".to_owned();
+
+    let mut invalid_ref = open_pr(MergeState::Clean, Checks::Passed);
+    invalid_ref.head_ref = "--upload-pack=evil".to_owned();
+
+    for (label, pr) in [
+        ("merged", merged.clone()),
+        ("closed", closed),
+        ("cross_repository", cross_repo),
+        ("invalid_head_ref", invalid_ref),
+    ] {
+        // Even though `origin/task/factory-4` still exists on origin, ignored PRs must fall
+        // back to the board's configured base branch (`origin/fork`).
+        let (_dir, mut e, _repo) = git_worker_push_env(
+            &task,
+            notes.clone(),
+            Some("fork"),
+            &[
+                ("fork", "fork.txt", "fork-base\n"),
+                ("task/factory-4", "stale.txt", "stale-pr\n"),
+            ],
+        );
+        e.t3.gh.put(pr);
+        e.daemon.reconcile(at()).await.unwrap();
+        let starts = started_reviews(&e.t3);
+        assert_eq!(starts.len(), 1, "{label}");
+        assert_eq!(
+            starts[0].0,
+            Some(NewWorktree {
+                base: "origin/fork".into(),
+                branch: "task/factory-4".into(),
+            }),
+            "{label} PR must fall back to configured base branch"
+        );
+    }
+
+    // Also verify merged PR fallback in pull-loop `RunKind::Worker` path.
+    let (_pull_dir, _pull_repo, wt_path) = run_pull_worker_dispatch(
+        &task,
+        notes,
+        Some(merged),
+        Some("fork"),
+        &[
+            ("fork", "fork.txt", "fork-base\n"),
+            ("task/factory-4", "stale.txt", "stale-pr\n"),
+        ],
+        None,
+    )
+    .await;
+    assert!(
+        wt_path.join("fork.txt").exists(),
+        "merged PR in pull-loop must fall back to configured fork base"
+    );
+    assert!(
+        !wt_path.join("stale.txt").exists(),
+        "merged PR in pull-loop must not inherit stale remote task branch commits"
+    );
+}
+
+#[tokio::test]
+async fn reopened_worker_without_pr_uses_remote_task_branch_and_respects_pr_none() {
+    use board_proto::Priority::P1;
+
+    // 1. Push mode: no PR recorded yet, previously noted suffixed worker branch exists on origin.
+    let task_noted = ready_task("factory-4", P1, 0);
+    let noted_branch = "task/factory-4-20261108-120000";
+    let notes_noted = vec![task_note(
+        1,
+        &task_noted,
+        DISPATCH,
+        "note",
+        &format!(
+            "note: the dispatcher started a worker for this task on branch {noted_branch}: https://t3.example.test/threads/w1"
+        ),
+    )];
+    let (_dir, mut e, _repo) = git_worker_push_env(
+        &task_noted,
+        notes_noted,
+        Some("fork"),
+        &[
+            ("fork", "fork.txt", "fork-base\n"),
+            (noted_branch, "wip.txt", "noted-wip\n"),
+            ("task/factory-4", "canonical.txt", "canonical-wip\n"),
+        ],
+    );
+    e.daemon.reconcile(at()).await.unwrap();
+    let starts = started_reviews(&e.t3);
+    assert_eq!(starts.len(), 1);
+    assert_eq!(
+        starts[0].0,
+        Some(NewWorktree {
+            base: format!("origin/{noted_branch}"),
+            branch: "task/factory-4".into(),
+        })
+    );
+
+    // 2. Pull-loop `RunKind::Worker`: no PR recorded and no dispatcher note, canonical
+    // `origin/task/<id>` exists on origin -> fetches and bases worktree on it.
+    let task_canonical = ready_task("factory-5", P1, 0);
+    let (_pull_dir, _pull_repo, wt_path) = run_pull_worker_dispatch(
+        &task_canonical,
+        vec![],
+        None,
+        Some("fork"),
+        &[
+            ("fork", "fork.txt", "fork-base\n"),
+            ("task/factory-5", "wip.txt", "canonical-wip\n"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        std::fs::read_to_string(wt_path.join("wip.txt")).unwrap(),
+        "canonical-wip\n",
+        "pull-loop worker without PR must inherit existing origin/task/<id> commits"
+    );
+
+    // 3. When notes declare `pr: none`, remote task branch is ignored and default base is used.
+    let task_no_code = ready_task("factory-6", P1, 0);
+    let notes_no_code = vec![task_note(
+        1,
+        &task_no_code,
+        "t3:worker",
+        "note",
+        "Ops check only.\npr: none",
+    )];
+    let (_dir3, mut e3, _repo3) = git_worker_push_env(
+        &task_no_code,
+        notes_no_code,
+        None,
+        &[("task/factory-6", "wip.txt", "ignored\n")],
+    );
+    e3.daemon.reconcile(at()).await.unwrap();
+    let starts3 = started_reviews(&e3.t3);
+    assert_eq!(starts3.len(), 1);
+    assert_eq!(
+        starts3[0].0,
+        Some(NewWorktree {
+            base: "origin/trunk".into(),
+            branch: "task/factory-6".into(),
+        })
+    );
+}
+
+#[tokio::test]
+async fn reopened_worker_fetch_failure_warns_and_falls_back_and_fresh_task_uses_default_base() {
+    use board_proto::Priority::P1;
+
+    let task = ready_task("factory-4", P1, 0);
+    let notes = vec![
+        task_note(1, &task, "t3:worker", "note", &format!("Opened PR {PR}")),
+        task_note(2, &task, JUDGE, "decision", "review: fail. Fix tests."),
+    ];
+    let mut pr = open_pr(MergeState::Clean, Checks::Passed);
+    pr.head_ref = "feat/pr-62".to_owned();
+
+    // 1. Fetch failure with an existing local `origin/<head>` tracking ref: logs a warning and
+    // reuses local `origin/feat/pr-62` rather than discarding prior work.
+    let (dir, mut e, repo) = git_worker_push_env(
+        &task,
+        notes.clone(),
+        None,
+        &[("feat/pr-62", "pr.txt", "local-cached-pr\n")],
+    );
+    git(&repo, &["fetch", "--quiet", "origin", "feat/pr-62"]);
+    git(
+        &repo,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            &dir.path().join("broken-origin").to_string_lossy(),
+        ],
+    );
+    e.t3.gh.put(pr);
+    let (logs, guard) = capture_warns();
+    e.daemon.reconcile(at()).await.unwrap();
+    drop(guard);
+    let warn_text = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+    assert!(
+        warn_text.contains("origin/feat/pr-62"),
+        "expected tracing::warn! on PR branch fetch failure, got: {warn_text:?}"
+    );
+    let starts = started_reviews(&e.t3);
+    assert_eq!(starts.len(), 1);
+    assert_eq!(
+        starts[0].0,
+        Some(NewWorktree {
+            base: "origin/feat/pr-62".into(),
+            branch: "task/factory-4".into(),
+        })
+    );
+
+    // 2. Fetch failure without a local `origin/<head>` tracking ref: logs a warning and falls
+    // back cleanly to `default_base` (`origin/trunk`).
+    let mut missing_pr = open_pr(MergeState::Clean, Checks::Passed);
+    missing_pr.head_ref = "feat/never-fetched".to_owned();
+    let (dir2, mut e2, repo2) = git_worker_push_env(&task, notes, None, &[]);
+    git(
+        &repo2,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            &dir2.path().join("broken-origin").to_string_lossy(),
+        ],
+    );
+    e2.t3.gh.put(missing_pr);
+    let (logs2, guard2) = capture_warns();
+    e2.daemon.reconcile(at()).await.unwrap();
+    drop(guard2);
+    let warn_text2 = String::from_utf8(logs2.lock().unwrap().clone()).unwrap();
+    assert!(
+        warn_text2.contains("origin/feat/never-fetched"),
+        "expected tracing::warn! on missing PR branch fetch failure, got: {warn_text2:?}"
+    );
+    let starts2 = started_reviews(&e2.t3);
+    assert_eq!(starts2.len(), 1);
+    assert_eq!(
+        starts2[0].0,
+        Some(NewWorktree {
+            base: "origin/trunk".into(),
+            branch: "task/factory-4".into(),
+        })
+    );
+
+    // 3. Fresh task with no PR and no remote task branch: falls back to default base with no warn.
+    let fresh_task = ready_task("factory-9", P1, 0);
+    let (_dir3, mut e3, _repo3) = git_worker_push_env(&fresh_task, vec![], None, &[]);
+    let (logs3, guard3) = capture_warns();
+    e3.daemon.reconcile(at()).await.unwrap();
+    drop(guard3);
+    let warn_text3 = String::from_utf8(logs3.lock().unwrap().clone()).unwrap();
+    assert!(
+        warn_text3.is_empty(),
+        "fresh task must not log warnings when no remote task branch exists: {warn_text3:?}"
+    );
+    let starts3 = started_reviews(&e3.t3);
+    assert_eq!(starts3.len(), 1);
+    assert_eq!(
+        starts3[0].0,
+        Some(NewWorktree {
+            base: "origin/trunk".into(),
+            branch: "task/factory-9".into(),
+        })
+    );
+}
+
+#[tokio::test]
+async fn verdict_judge_holds_unchanged_pending_proposal_past_judge_retry_with_board_record() {
+    let p_noted = proposal("factory-10", None, 0);
+    let p_silent = proposal("factory-11", None, 1);
+    let tasks = [p_noted.clone(), p_silent.clone()];
+    let mut e = judges_env(&tasks);
+    e.t3.ids
+        .lock()
+        .unwrap()
+        .extend([J1.to_owned(), J2.to_owned()]);
+
+    // Start first verdict judge for both proposals.
+    e.daemon.reconcile(at()).await.unwrap();
+    assert_eq!(worker_starts(&e.t3).len(), 1);
+    assert_eq!(registered(&e).len(), 1);
+
+    // Judge ends: left a pending note on `factory-10`, left NO note on `factory-11`.
+    let pending_note = task_note(
+        1,
+        &p_noted,
+        &format!("t3:{J1}"),
+        "decision",
+        "No verdict yet; it stays pending while blocker is open.",
+    );
+    review_detail(&e, &p_noted, vec![pending_note]);
+    review_detail(&e, &p_silent, vec![]);
+    let dispatcher_note = task_note(
+        2,
+        &p_silent,
+        DISPATCH,
+        "note",
+        "note: holding verdict judges for factory-11",
+    );
+    e.stub
+        .on("POST /v1/tasks/factory-11/notes", &dispatcher_note);
+    judges_at_work(
+        &e,
+        &[judge(J1, "verdict", &["factory-10", "factory-11"], false)],
+    );
+
+    let minute = chrono::Duration::minutes(1);
+    e.daemon.reconcile(at() + minute).await.unwrap();
+    assert_eq!(worker_starts(&e.t3).len(), 1);
+
+    // Trail Rule: `factory-10` already had the judge's pending note (no extra dispatcher note);
+    // `factory-11` got one dispatcher hold note, and `GET /v1/tasks/factory-11` now returns it.
+    assert!(
+        e.stub
+            .requests_to("POST /v1/tasks/factory-10/notes")
+            .is_empty(),
+        "factory-10 already has the judge's pending note"
+    );
+    assert_eq!(
+        e.stub.requests_to("POST /v1/tasks/factory-11/notes").len(),
+        1,
+        "factory-11 must record one dispatcher hold note when judge left none"
+    );
+    review_detail(&e, &p_silent, vec![dispatcher_note]);
+
+    // Even well past JUDGE_RETRY (30 min and 2 hours), no second verdict judge starts.
+    e.daemon
+        .reconcile(at() + minute + board::daemon::JUDGE_RETRY)
+        .await
+        .unwrap();
+    e.daemon
+        .reconcile(at() + chrono::Duration::hours(2))
+        .await
+        .unwrap();
+    assert_eq!(
+        worker_starts(&e.t3).len(),
+        1,
+        "unchanged pending proposals must not re-dispatch past JUDGE_RETRY"
+    );
+    assert_eq!(
+        e.stub.requests_to("POST /v1/tasks/factory-11/notes").len(),
+        1,
+        "dispatcher hold note must be written once per cause"
+    );
+}
+
+#[tokio::test]
+async fn held_proposal_becomes_eligible_when_note_body_blockers_or_blocker_done_changes() {
+    let minute = chrono::Duration::minutes(1);
+
+    // Helper: set up a pending proposal with open blocker `factory-9`, run one verdict judge
+    // that leaves a pending note and ends, and confirm it stays held past JUDGE_RETRY.
+    async fn setup_held(blocker_status: TaskStatus) -> (Env, board_proto::Task, board_proto::Task) {
+        let mut p = proposal("factory-10", None, 0);
+        p.blockers = vec!["factory-9".parse().unwrap()];
+        let mut blk = ready_task("factory-9", board_proto::Priority::P2, -10);
+        blk.status = blocker_status;
+        let mut e = judges_env(std::slice::from_ref(&p));
+        e.t3.ids
+            .lock()
+            .unwrap()
+            .extend([J1.to_owned(), J2.to_owned()]);
+        e.daemon.reconcile(at()).await.unwrap();
+        assert_eq!(worker_starts(&e.t3).len(), 1);
+
+        let pending = task_note(
+            1,
+            &p,
+            &format!("t3:{J1}"),
+            "decision",
+            "No verdict yet; waiting on factory-9.",
+        );
+        review_detail(&e, &p, vec![pending]);
+        review_detail(&e, &blk, vec![]);
+        judges_at_work(&e, &[judge(J1, "verdict", &["factory-10"], false)]);
+        e.daemon
+            .reconcile(at() + chrono::Duration::minutes(1))
+            .await
+            .unwrap();
+        e.daemon
+            .reconcile(at() + chrono::Duration::minutes(1) + board::daemon::JUDGE_RETRY)
+            .await
+            .unwrap();
+        assert_eq!(
+            worker_starts(&e.t3).len(),
+            1,
+            "must stay held past JUDGE_RETRY"
+        );
+        (e, p, blk)
+    }
+
+    // 1. New note added on the proposal -> eligible again.
+    {
+        let (mut e, p, _) = setup_held(TaskStatus::Open).await;
+        let n1 = task_note(1, &p, &format!("t3:{J1}"), "decision", "No verdict yet.");
+        let n2 = task_note(2, &p, WORKER, "note", "Added missing benchmark counts.");
+        review_detail(&e, &p, vec![n1, n2]);
+        e.daemon.reconcile(at() + minute * 40).await.unwrap();
+        assert_eq!(
+            worker_starts(&e.t3).len(),
+            2,
+            "new note must wake held proposal"
+        );
+    }
+
+    // 2. Body updated (`updated_at` advances) -> eligible again.
+    {
+        let (mut e, mut p, _) = setup_held(TaskStatus::Open).await;
+        p.body = "Proposal: updated body with evidence.".into();
+        p.updated_at = at() + minute * 40;
+        e.stub.on("GET /v1/tasks", std::slice::from_ref(&p));
+        review_detail(&e, &p, vec![]);
+        e.daemon.reconcile(at() + minute * 40).await.unwrap();
+        assert_eq!(
+            worker_starts(&e.t3).len(),
+            2,
+            "body/updated_at change must wake held proposal"
+        );
+    }
+
+    // 3. Blockers list changed -> eligible again.
+    {
+        let (mut e, mut p, _) = setup_held(TaskStatus::Open).await;
+        p.blockers.clear();
+        e.stub.on("GET /v1/tasks", std::slice::from_ref(&p));
+        review_detail(&e, &p, vec![]);
+        e.daemon.reconcile(at() + minute * 40).await.unwrap();
+        assert_eq!(
+            worker_starts(&e.t3).len(),
+            2,
+            "blockers change must wake held proposal"
+        );
+    }
+
+    // 4. An undone blocker (`factory-9`) becomes `done` -> eligible again.
+    {
+        let (mut e, _p, mut blk) = setup_held(TaskStatus::Open).await;
+        blk.status = TaskStatus::Done;
+        review_detail(&e, &blk, vec![]);
+        e.daemon.reconcile(at() + minute * 40).await.unwrap();
+        assert_eq!(
+            worker_starts(&e.t3).len(),
+            2,
+            "done blocker must wake held proposal"
+        );
+    }
+}
+
+#[tokio::test]
+async fn verdict_judge_retries_after_judge_retry_when_task_unreadable_after_end() {
+    let p = proposal("factory-10", None, 0);
+    let mut e = judges_env(std::slice::from_ref(&p));
+    e.t3.ids
+        .lock()
+        .unwrap()
+        .extend([J1.to_owned(), J2.to_owned()]);
+    e.daemon.reconcile(at()).await.unwrap();
+    assert_eq!(worker_starts(&e.t3).len(), 1);
+
+    // Judge ends, but reading the task back fails with HTTP 500.
+    e.stub.on_status(
+        "GET /v1/tasks/factory-10",
+        500,
+        json!({ "code": "internal", "message": "db busy", "next": "retry" }),
+    );
+    judges_at_work(&e, &[judge(J1, "verdict", &["factory-10"], false)]);
+    let minute = chrono::Duration::minutes(1);
+    e.daemon.reconcile(at() + minute).await.unwrap();
+    assert_eq!(worker_starts(&e.t3).len(), 1);
+    assert!(
+        !e.daemon.state.judge_retry["verdict:factory-10"].hold_until_changed,
+        "unreadable task must fall back to timed JUDGE_RETRY, not indefinite hold"
+    );
+
+    // Before JUDGE_RETRY passes, no retry starts.
+    e.daemon
+        .reconcile(at() + minute + board::daemon::JUDGE_RETRY - minute)
+        .await
+        .unwrap();
+    assert_eq!(worker_starts(&e.t3).len(), 1);
+
+    // Once JUDGE_RETRY has passed, the proposal is retried as before.
+    e.daemon
+        .reconcile(at() + minute + board::daemon::JUDGE_RETRY)
+        .await
+        .unwrap();
+    assert_eq!(
+        worker_starts(&e.t3).len(),
+        2,
+        "unreadable proposal must be retried after JUDGE_RETRY"
+    );
+}
+
+#[tokio::test]
+async fn verdict_judge_holds_proposal_with_already_dropped_blocker() {
+    let minute = chrono::Duration::minutes(1);
+
+    // 1. Proposal whose blocker is ALREADY `dropped` when the verdict judge finishes must
+    //    stay held (not enter an infinite re-dispatch loop on every reconcile tick).
+    {
+        let mut p = proposal("factory-10", None, 0);
+        p.blockers = vec!["factory-9".parse().unwrap()];
+        let mut blk = ready_task("factory-9", board_proto::Priority::P2, -10);
+        blk.status = TaskStatus::Dropped;
+        let mut e = judges_env(std::slice::from_ref(&p));
+        e.t3.ids
+            .lock()
+            .unwrap()
+            .extend([J1.to_owned(), J2.to_owned()]);
+
+        e.daemon.reconcile(at()).await.unwrap();
+        assert_eq!(worker_starts(&e.t3).len(), 1);
+
+        let pending = task_note(
+            1,
+            &p,
+            &format!("t3:{J1}"),
+            "decision",
+            "No verdict yet; waiting on follow-up.",
+        );
+        review_detail(&e, &p, vec![pending]);
+        review_detail(&e, &blk, vec![]);
+        judges_at_work(&e, &[judge(J1, "verdict", &["factory-10"], false)]);
+
+        e.daemon.reconcile(at() + minute).await.unwrap();
+        assert_eq!(worker_starts(&e.t3).len(), 1);
+        assert!(
+            e.daemon.state.judge_retry["verdict:factory-10"]
+                .undone_blockers
+                .is_empty(),
+            "already-dropped blocker must not be recorded in undone_blockers"
+        );
+
+        // Next tick and past JUDGE_RETRY must NOT re-dispatch another verdict judge.
+        e.daemon.reconcile(at() + minute * 2).await.unwrap();
+        e.daemon
+            .reconcile(at() + minute + board::daemon::JUDGE_RETRY)
+            .await
+            .unwrap();
+        assert_eq!(
+            worker_starts(&e.t3).len(),
+            1,
+            "proposal with already-dropped blocker must stay held, not re-dispatch"
+        );
+    }
+
+    // 2. An `open` blocker that later becomes `dropped` DOES wake the held proposal once,
+    //    and if the next judge still leaves it pending, it stays held thereafter.
+    {
+        let mut p = proposal("factory-10", None, 0);
+        p.blockers = vec!["factory-9".parse().unwrap()];
+        let mut blk = ready_task("factory-9", board_proto::Priority::P2, -10);
+        blk.status = TaskStatus::Open;
+        let mut e = judges_env(std::slice::from_ref(&p));
+        e.t3.ids
+            .lock()
+            .unwrap()
+            .extend([J1.to_owned(), J2.to_owned()]);
+
+        e.daemon.reconcile(at()).await.unwrap();
+        assert_eq!(worker_starts(&e.t3).len(), 1);
+
+        let n1 = task_note(
+            1,
+            &p,
+            &format!("t3:{J1}"),
+            "decision",
+            "No verdict yet; waiting on factory-9.",
+        );
+        review_detail(&e, &p, vec![n1.clone()]);
+        review_detail(&e, &blk, vec![]);
+        judges_at_work(&e, &[judge(J1, "verdict", &["factory-10"], false)]);
+        e.daemon.reconcile(at() + minute).await.unwrap();
+        assert_eq!(
+            e.daemon.state.judge_retry["verdict:factory-10"].undone_blockers,
+            vec!["factory-9".parse::<board_proto::TaskId>().unwrap()]
+        );
+
+        // Transition blocker from Open -> Dropped -> wakes proposal once.
+        blk.status = TaskStatus::Dropped;
+        review_detail(&e, &blk, vec![]);
+        e.daemon.reconcile(at() + minute * 2).await.unwrap();
+        assert_eq!(
+            worker_starts(&e.t3).len(),
+            2,
+            "open blocker transitioning to dropped must wake held proposal"
+        );
+
+        // Second judge also leaves pending while blocker is now already dropped -> stays held.
+        let n2 = task_note(
+            2,
+            &p,
+            &format!("t3:{J2}"),
+            "decision",
+            "No verdict yet; still pending.",
+        );
+        review_detail(&e, &p, vec![n1, n2]);
+        judges_at_work(&e, &[judge(J2, "verdict", &["factory-10"], false)]);
+        e.daemon.reconcile(at() + minute * 3).await.unwrap();
+        e.daemon.reconcile(at() + minute * 4).await.unwrap();
+        e.daemon
+            .reconcile(at() + minute * 3 + board::daemon::JUDGE_RETRY)
+            .await
+            .unwrap();
+        assert_eq!(
+            worker_starts(&e.t3).len(),
+            2,
+            "second judge leaving pending with now-dropped blocker must stay held"
+        );
+    }
 }

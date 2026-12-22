@@ -518,6 +518,8 @@ struct PrevScheduledJob {
     consecutive_failures: u32,
     failure_filed_streak: u32,
     overdue_filed_at: Option<i64>,
+    unhealthy_reports: u32,
+    unhealthy_since: Option<i64>,
 }
 
 struct ResolvedScheduleTimes {
@@ -533,6 +535,27 @@ fn earlier_opt(a: Option<i64>, b: Option<i64>) -> Option<i64> {
         (Some(x), Some(y)) => Some(x.min(y)),
         (Some(x), None) | (None, Some(x)) => Some(x),
         (None, None) => None,
+    }
+}
+
+fn is_pure_launchd_calendar(schedule_raw: &str) -> bool {
+    schedule_raw.contains("StartCalendarInterval=") && !schedule_raw.contains("StartInterval=")
+}
+
+/// Resolves the next launchd run candidate. Pure `StartCalendarInterval` jobs fire only on
+/// explicit calendar slots (never on an `observed + expected_interval_secs` timer), so clamping
+/// them by `interval_next` falsely flags 31-day monthly, multi-slot, and DST-spanning schedules
+/// overdue; `StartInterval` and combined jobs clamp by `interval_next` to catch stalls.
+fn bound_launchd_next_run(
+    pure_calendar: bool,
+    candidate: Option<i64>,
+    interval_next: Option<i64>,
+    fallback: Option<i64>,
+) -> Option<i64> {
+    if pure_calendar {
+        candidate.or(interval_next).or(fallback)
+    } else {
+        earlier_opt(candidate, interval_next).or(fallback)
     }
 }
 
@@ -618,14 +641,18 @@ fn resolve_schedule_timestamps(
     let interval_ms = expected_secs
         .filter(|&s| s > 0)
         .map(|s| s.saturating_mul(1_000));
+    let pure_calendar = is_pure_launchd_calendar(schedule_raw);
 
     // A job that has never run (or was reloaded/rebooted back to runs=0).
     // When `prev` already recorded a prior run, preserve `last_run_at`, and bound `next_run_at`
     // to a fresh post-boot observation window (anchored at `observed`) so a host rebooted after
     // being off/asleep is not falsely flagged `overdue` before its post-boot interval elapses.
     if new_rc == 0 {
+        let schedule_unchanged = prev.is_some_and(|p| {
+            p.expected_interval_secs == expected_secs && p.schedule_raw == schedule_raw
+        });
         let observed = prev
-            .filter(|p| p.enabled && p.run_count == Some(0))
+            .filter(|p| p.enabled && p.run_count == Some(0) && schedule_unchanged)
             .and_then(|p| p.run_count_observed_at)
             .unwrap_or(reported_ms);
         let last_run_ms = match (prev.and_then(|p| p.last_run_at), incoming_last_run_ms) {
@@ -642,9 +669,18 @@ fn resolve_schedule_timestamps(
         });
         let next_run_ms = if had_prior_run {
             let incoming_future = incoming_next_run_ms.filter(|&n| n > observed);
-            let prev_future = prev.and_then(|p| p.next_run_at).filter(|&n| n > observed);
+            let prev_future = if schedule_unchanged {
+                prev.and_then(|p| p.next_run_at).filter(|&n| n > observed)
+            } else {
+                None
+            };
             let interval_next = interval_ms.map(|iv| observed.saturating_add(iv));
-            earlier_opt(incoming_future.or(prev_future), interval_next).or(incoming_next_run_ms)
+            bound_launchd_next_run(
+                pure_calendar,
+                incoming_future.or(prev_future),
+                interval_next,
+                incoming_next_run_ms,
+            )
         } else {
             incoming_next_run_ms
         };
@@ -668,7 +704,12 @@ fn resolve_schedule_timestamps(
         let next_run_ms = if healthy_ok {
             let incoming_future = incoming_next_run_ms.filter(|&n| n > reported_ms);
             let interval_next = interval_ms.map(|iv| reported_ms.saturating_add(iv));
-            earlier_opt(incoming_future, interval_next).or(incoming_next_run_ms)
+            bound_launchd_next_run(
+                pure_calendar,
+                incoming_future,
+                interval_next,
+                incoming_next_run_ms,
+            )
         } else {
             incoming_next_run_ms
         };
@@ -716,11 +757,21 @@ fn resolve_schedule_timestamps(
             let interval_next = last_run_ms
                 .zip(interval_ms)
                 .map(|(l, iv)| l.saturating_add(iv));
-            earlier_opt(incoming_after_last, interval_next).or(incoming_next_run_ms)
+            bound_launchd_next_run(
+                pure_calendar,
+                incoming_after_last,
+                interval_next,
+                incoming_next_run_ms,
+            )
         } else {
             let incoming_future = incoming_next_run_ms.filter(|&n| n > reported_ms);
             let interval_next = interval_ms.map(|iv| reported_ms.saturating_add(iv));
-            earlier_opt(incoming_future, interval_next).or(incoming_next_run_ms)
+            bound_launchd_next_run(
+                pure_calendar,
+                incoming_future,
+                interval_next,
+                incoming_next_run_ms,
+            )
         };
         return ResolvedScheduleTimes {
             last_run_ms,
@@ -741,7 +792,12 @@ fn resolve_schedule_timestamps(
         let interval_next = last_run_ms
             .zip(interval_ms)
             .map(|(l, iv)| l.saturating_add(iv));
-        let next_run_ms = earlier_opt(incoming_after_last, interval_next).or(incoming_next_run_ms);
+        let next_run_ms = bound_launchd_next_run(
+            pure_calendar,
+            incoming_after_last,
+            interval_next,
+            incoming_next_run_ms,
+        );
         return ResolvedScheduleTimes {
             last_run_ms,
             next_run_ms,
@@ -768,7 +824,12 @@ fn resolve_schedule_timestamps(
         if healthy_ok {
             let incoming_future = incoming_next_run_ms.filter(|&n| n > reported_ms);
             let interval_next = interval_ms.map(|iv| reported_ms.saturating_add(iv));
-            let next_run_ms = earlier_opt(incoming_future, interval_next).or(incoming_next_run_ms);
+            let next_run_ms = bound_launchd_next_run(
+                pure_calendar,
+                incoming_future,
+                interval_next,
+                incoming_next_run_ms,
+            );
             return ResolvedScheduleTimes {
                 last_run_ms,
                 next_run_ms,
@@ -792,6 +853,7 @@ fn resolve_schedule_timestamps(
     // slot while `runs` stays stuck.
     let schedule_unchanged =
         p.expected_interval_secs == expected_secs && p.schedule_raw == schedule_raw;
+    let obs = if schedule_unchanged { obs } else { reported_ms };
     let next_run_ms = if schedule_unchanged && let Some(prev_next) = p.next_run_at {
         match incoming_next_run_ms {
             Some(n) if n > reported_ms && n < prev_next => Some(n),
@@ -805,7 +867,12 @@ fn resolve_schedule_timestamps(
                 .unwrap_or(obs);
             anchor.saturating_add(iv)
         });
-        earlier_opt(incoming_future, interval_next).or(incoming_next_run_ms)
+        bound_launchd_next_run(
+            pure_calendar,
+            incoming_future,
+            interval_next,
+            incoming_next_run_ms,
+        )
     };
 
     ResolvedScheduleTimes {
@@ -871,7 +938,8 @@ pub(crate) fn upsert_host_schedules(
             "SELECT job_key, state, enabled, schedule_human, schedule_raw, last_run_at, \
                     next_run_at, expected_interval_secs, last_exit_code, run_count, \
                     run_count_observed_at, last_error, reported_at, \
-                    consecutive_failures, failure_filed_streak, overdue_filed_at \
+                    consecutive_failures, failure_filed_streak, overdue_filed_at, \
+                    unhealthy_reports, unhealthy_since \
              FROM scheduled_jobs WHERE host = ?1 AND source = ?2",
         )?
         .query_map(params![host.as_str(), source_str], |r| {
@@ -893,6 +961,8 @@ pub(crate) fn upsert_host_schedules(
                     consecutive_failures: r.get::<_, i64>(13)?.max(0) as u32,
                     failure_filed_streak: r.get::<_, i64>(14)?.max(0) as u32,
                     overdue_filed_at: r.get(15)?,
+                    unhealthy_reports: r.get::<_, i64>(16)?.max(0) as u32,
+                    unhealthy_since: r.get(17)?,
                 },
             ))
         })?
@@ -1083,10 +1153,14 @@ pub(crate) fn upsert_host_schedules(
             && (prev.is_none() || state_changed || run_advanced || resolved.run_observed);
         let (consecutive_failures, mut failure_filed_streak, mut overdue_filed_at) = if !job.enabled
             || effective_job_state == ScheduleState::Disabled
-            || effective_job_state == ScheduleState::Ok
             || job.category == ScheduleCategory::Os
         {
             (0, 0, None)
+        } else if effective_job_state == ScheduleState::Ok {
+            // Reset failure streak on `ok`, but keep `overdue_filed_at` until
+            // `effective_schedule_state` below checks whether the job is still dynamically
+            // overdue (otherwise every poll wipes the 1h repeat cooldown).
+            (0, 0, prev_overdue_filed_at)
         } else if effective_job_state == ScheduleState::Failing {
             let next_failures = if new_failure {
                 prev_failures.saturating_add(1)
@@ -1127,6 +1201,37 @@ pub(crate) fn upsert_host_schedules(
             overdue_filed_at = None;
         }
 
+        let prev_unhealthy_reports = prev.as_ref().map_or(0, |p| p.unhealthy_reports);
+        let prev_unhealthy_since = prev.as_ref().and_then(|p| p.unhealthy_since);
+        let (unhealthy_reports, unhealthy_since) = if !job.enabled
+            || matches!(
+                effective_now,
+                ScheduleState::Disabled | ScheduleState::Ok | ScheduleState::NeverRun
+            ) {
+            (0, None)
+        } else if effective_now == ScheduleState::Failing {
+            (
+                prev_unhealthy_reports.saturating_add(1),
+                Some(prev_unhealthy_since.unwrap_or(now_ms)),
+            )
+        } else if effective_now == ScheduleState::Overdue {
+            if !host_stale && !host_asleep {
+                (
+                    prev_unhealthy_reports.saturating_add(1),
+                    Some(prev_unhealthy_since.unwrap_or(now_ms)),
+                )
+            } else {
+                // Do not accumulate overdue reports while the host is stale or asleep.
+                (0, None)
+            }
+        } else if effective_now == ScheduleState::Running {
+            // Preserve the current unhealthy streak across `failing -> running -> failing`
+            // without counting `running` as another unhealthy report.
+            (prev_unhealthy_reports, prev_unhealthy_since)
+        } else {
+            (0, None)
+        };
+
         cx.db.execute(
             "INSERT INTO scheduled_jobs ( \
                  job_key, host, source, job_id, name, category, enabled, \
@@ -1134,8 +1239,9 @@ pub(crate) fn upsert_host_schedules(
                  last_run_at, next_run_at, last_duration_ms, last_exit_code, \
                  run_count, run_count_observed_at, last_error, command_preview, \
                  deep_link, reported_at, updated_at, \
-                 consecutive_failures, failure_filed_streak, overdue_filed_at \
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25) \
+                 consecutive_failures, failure_filed_streak, overdue_filed_at, \
+                 unhealthy_reports, unhealthy_since \
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27) \
              ON CONFLICT (job_key) DO UPDATE SET \
                  name = excluded.name, \
                  category = excluded.category, \
@@ -1157,7 +1263,9 @@ pub(crate) fn upsert_host_schedules(
                  updated_at = excluded.updated_at, \
                  consecutive_failures = excluded.consecutive_failures, \
                  failure_filed_streak = excluded.failure_filed_streak, \
-                 overdue_filed_at = excluded.overdue_filed_at",
+                 overdue_filed_at = excluded.overdue_filed_at, \
+                 unhealthy_reports = excluded.unhealthy_reports, \
+                 unhealthy_since = excluded.unhealthy_since",
             params![
                 &job_key,
                 host.as_str(),
@@ -1184,8 +1292,16 @@ pub(crate) fn upsert_host_schedules(
                 i64::from(consecutive_failures),
                 i64::from(failure_filed_streak),
                 overdue_filed_at,
+                i64::from(unhealthy_reports),
+                unhealthy_since,
             ],
         )?;
+        if prev_unhealthy_since.is_some() && unhealthy_since.is_none() {
+            cx.db.execute(
+                "DELETE FROM telegram_schedule_alerts WHERE job_key = ?1",
+                [&job_key],
+            )?;
+        }
 
         if cx.s.health_feedback_enabled && job.enabled && job.category != ScheduleCategory::Os {
             if effective_job_state == ScheduleState::Failing
@@ -1406,7 +1522,7 @@ fn load_sleepable_hosts(cx: &Ctx<'_>) -> Result<HashSet<DeviceName>> {
     Ok(set)
 }
 
-fn load_all_schedules(cx: &Ctx<'_>) -> Result<Vec<ScheduledJobSnapshot>> {
+pub(crate) fn load_all_schedules(cx: &Ctx<'_>) -> Result<Vec<ScheduledJobSnapshot>> {
     let now_ms = cx.now_ms();
     let freshness = load_host_freshness(cx)?;
     let sleepable_hosts = load_sleepable_hosts(cx)?;

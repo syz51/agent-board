@@ -265,6 +265,46 @@ case "$*" in
 *:7378/healthz*)
     printf '{"ok":true,"service":"agent-board-mcp-http","version":"0.1.0","commit":"%s"}' "$(cat "$STATE/mcp-running")"
     ;;
+*--unix-socket*/relay/drain*)
+    host="${STUB_HOST:-local}"
+    echo "$host drain $*" >> "$STATE/drain-args"
+    if [ -f "$STATE/drain-fail-$host" ]; then
+        exit 22
+    fi
+    if [ -f "$STATE/drain-polls-$host" ]; then
+        rem=$(cat "$STATE/drain-polls-$host")
+        case "$*" in
+        *"-X POST"*)
+            echo "$host drain-post" >> "$STATE/log"
+            if [ "$rem" -gt 0 ]; then
+                printf '{"draining":true,"acknowledged":true,"ready_to_restart":false,"drained":false,"timed_out":false,"active_acp_runs":["run-acp-1"],"active_acp_count":1,"waited_secs":0,"timeout_secs":300}'
+            else
+                printf '{"draining":true,"acknowledged":true,"ready_to_restart":true,"drained":true,"timed_out":false,"active_acp_runs":[],"active_acp_count":0,"waited_secs":0,"timeout_secs":300}'
+            fi
+            ;;
+        *)
+            echo "$host drain-poll rem=$rem" >> "$STATE/log"
+            next=$((rem - 1))
+            if [ "$next" -le 0 ]; then
+                echo 0 > "$STATE/drain-polls-$host"
+                if [ -f "$STATE/drain-self-restart-$host" ]; then
+                    cat "$STATE/drain-self-restart-$host" > "$STATE/watch-running-$host"
+                fi
+                if [ -f "$STATE/drain-timeout-$host" ]; then
+                    printf '{"draining":true,"acknowledged":true,"ready_to_restart":true,"drained":false,"timed_out":true,"active_acp_runs":["run-acp-stuck"],"active_acp_count":1,"waited_secs":300,"timeout_secs":300}'
+                else
+                    printf '{"draining":true,"acknowledged":true,"ready_to_restart":true,"drained":true,"timed_out":false,"active_acp_runs":[],"active_acp_count":0,"waited_secs":42,"timeout_secs":300}'
+                fi
+            else
+                echo "$next" > "$STATE/drain-polls-$host"
+                printf '{"draining":true,"acknowledged":true,"ready_to_restart":false,"drained":false,"timed_out":false,"active_acp_runs":["run-acp-1"],"active_acp_count":1,"waited_secs":10,"timeout_secs":300}'
+            fi
+            ;;
+        esac
+    else
+        printf '{"draining":true,"acknowledged":true,"ready_to_restart":true,"drained":true,"timed_out":false,"active_acp_runs":[],"active_acp_count":0,"waited_secs":0,"timeout_secs":300}'
+    fi
+    ;;
 *--unix-socket*/relay*)
     f="$STATE/watch-running-${STUB_HOST:-local}"
     [ -s "$f" ] || exit 1
@@ -572,6 +612,9 @@ impl Env {
         for var in [
             "BOARD_HOME",
             "BOARD_IMAGE",
+            "BOARD_WATCH_DRAIN_SECS",
+            "BOARD_WATCH_DRAIN_POLL_SECS",
+            "BOARD_WATCH_DRAIN_GRACE_SECS",
             "STUB_DIGEST",
             "STUB_GH_LOGGED_OUT",
             "STUB_GH_OFFLINE",
@@ -2940,6 +2983,230 @@ fn server_upgrade_includes_host_compose_overrides_when_present() {
                 .all(|l| l.starts_with(&generic_prefix) && !l.contains("compose.host.yaml")),
         "expected only compose.override.yaml:\n{args}"
     );
+}
+
+#[test]
+fn upgrade_drains_remote_board_watch_before_bootout_and_restart() {
+    use std::os::unix::net::UnixListener;
+
+    let env = Env::new();
+    let (old, new) = (&env.main[0], &env.main[1]);
+    let (o, n) = (&old[..12], &new[..12]);
+    // Both devices already have `new` installed on disk, but `laptop` is still running `old`
+    // with an active ACP run that finishes after 2 drain polls.
+    env.at(new);
+
+    let board_home = env.root.join("bh");
+    let run_dir = board_home.join("run");
+    fs::create_dir_all(&run_dir).unwrap();
+    let _listener = UnixListener::bind(run_dir.join("hook.sock")).unwrap();
+    let bh_str = board_home.display().to_string();
+
+    // Create LaunchAgent plist so Darwin path executes `launchctl bootout` + `bootstrap`.
+    let plist_dir = env.root.join("home/Library/LaunchAgents");
+    fs::create_dir_all(&plist_dir).unwrap();
+    fs::write(plist_dir.join("dev.agent-board.watch.plist"), "<plist/>").unwrap();
+    fs::write(env.state("launchd-loaded-laptop"), "").unwrap();
+
+    // Seed signed binary at `new` for macOS `device-status` / `device-upgrade`.
+    for host in ["local", "laptop"] {
+        let cargo_bin = env.root.join(format!("state/cargo-home-{host}/bin"));
+        fs::create_dir_all(&cargo_bin).unwrap();
+        common::script::write_script(
+            &cargo_bin.join("board"),
+            &format!("#!/bin/sh\n# sig=leaf\necho \"board 0.1.0 ({n})\"\n"),
+        );
+    }
+    let local_cargo_bin = env.root.join("home/.cargo/bin");
+    fs::create_dir_all(&local_cargo_bin).unwrap();
+    common::script::write_script(
+        &local_cargo_bin.join("board"),
+        &format!("#!/bin/sh\n# sig=leaf\necho \"board 0.1.0 ({n})\"\n"),
+    );
+
+    // 1. macOS remote drain: `laptop` polls `/relay/drain` until `ready_to_restart: true`
+    //    BEFORE `launchctl bootout` + `bootstrap`. `local` is already running `new` (skipped).
+    fs::write(env.state("watch-running-local"), n).unwrap();
+    fs::write(env.state("watch-running-laptop"), o).unwrap();
+    fs::write(env.state("drain-polls-laptop"), "2").unwrap();
+    env.clear_log();
+    let out = env.run(
+        &["--yes", new],
+        &[
+            ("STUB_OS", "Darwin"),
+            ("BOARD_HOME", &bh_str),
+            ("BOARD_WATCH_DRAIN_SECS", "240"),
+            ("BOARD_WATCH_DRAIN_POLL_SECS", "0.02"),
+        ],
+    );
+    let (_stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stderr}");
+    let log = env.read("log");
+    let post_pos = log
+        .find("laptop drain-post")
+        .unwrap_or_else(|| panic!("expected laptop drain-post:\n{log}"));
+    let poll2_pos = log
+        .find("laptop drain-poll rem=2")
+        .unwrap_or_else(|| panic!("expected first poll:\n{log}"));
+    let poll1_pos = log
+        .find("laptop drain-poll rem=1")
+        .unwrap_or_else(|| panic!("expected second poll:\n{log}"));
+    let bootout_pos = log
+        .find("laptop bootout")
+        .unwrap_or_else(|| panic!("expected laptop bootout after drain:\n{log}"));
+    let bootstrap_pos = log
+        .find("laptop bootstrap")
+        .unwrap_or_else(|| panic!("expected laptop bootstrap after bootout:\n{log}"));
+    assert!(
+        post_pos < poll2_pos
+            && poll2_pos < poll1_pos
+            && poll1_pos < bootout_pos
+            && bootout_pos < bootstrap_pos,
+        "drain must complete before launchctl bootout + bootstrap:\n{log}"
+    );
+    assert!(
+        stderr.contains("draining 1 active ACP run(s) on board watch before restart (limit 240s)")
+            && stderr.contains("drained active ACP runs in 42s; restarting"),
+        "{stderr}"
+    );
+    let drain_args = env.read("drain-args");
+    assert!(
+        drain_args.contains(&format!(
+            "\"timeout_secs\":240,\"target_commit\":\"{n}\",\"reason\":\"upgrade\""
+        )),
+        "{drain_args}"
+    );
+
+    // 2. Bounded timeout: drain hits `timed_out: true`, logs warning, and still restarts.
+    fs::write(env.state("launchd-loaded-laptop"), "").unwrap();
+    fs::write(env.state("drain-polls-laptop"), "1").unwrap();
+    fs::write(env.state("drain-timeout-laptop"), "1").unwrap();
+    env.clear_log();
+    let out = env.run(
+        &["--yes", new],
+        &[
+            ("STUB_OS", "Darwin"),
+            ("BOARD_HOME", &bh_str),
+            ("BOARD_WATCH_DRAIN_POLL_SECS", "0.02"),
+        ],
+    );
+    let (_stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stderr}");
+    let log = env.read("log");
+    assert!(
+        log.contains("laptop drain-post") && log.contains("laptop bootout"),
+        "{log}"
+    );
+    assert!(
+        stderr.contains("drain timed out after 300s (1 active ACP run(s) remaining); restarting"),
+        "{stderr}"
+    );
+    fs::remove_file(env.state("drain-timeout-laptop")).unwrap();
+
+    // 3. If remote `board watch` self-restarts to target commit while draining, skip bootout.
+    fs::write(env.state("launchd-loaded-laptop"), "").unwrap();
+    fs::write(env.state("watch-running-laptop"), o).unwrap();
+    fs::write(env.state("drain-polls-laptop"), "1").unwrap();
+    fs::write(env.state("drain-self-restart-laptop"), n).unwrap();
+    env.clear_log();
+    let out = env.run(
+        &["--yes", new],
+        &[
+            ("STUB_OS", "Darwin"),
+            ("BOARD_HOME", &bh_str),
+            ("BOARD_WATCH_DRAIN_POLL_SECS", "0.02"),
+        ],
+    );
+    let (_stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stderr}");
+    let log = env.read("log");
+    assert!(
+        log.contains("laptop drain-post") && !log.contains("laptop bootout"),
+        "must skip bootout once board watch already self-restarted to target commit:\n{log}"
+    );
+    fs::remove_file(env.state("drain-self-restart-laptop")).unwrap();
+
+    // 4. Older daemon rejecting `/relay/drain` (HTTP 400 / curl exit 22) falls back cleanly.
+    fs::write(env.state("launchd-loaded-laptop"), "").unwrap();
+    fs::write(env.state("watch-running-laptop"), o).unwrap();
+    fs::write(env.state("drain-fail-laptop"), "1").unwrap();
+    env.clear_log();
+    let out = env.run(
+        &["--yes", new],
+        &[("STUB_OS", "Darwin"), ("BOARD_HOME", &bh_str)],
+    );
+    let (_stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        env.read("log").contains("laptop bootout"),
+        "{}",
+        env.read("log")
+    );
+    fs::remove_file(env.state("drain-fail-laptop")).unwrap();
+
+    // 5. `BOARD_WATCH_DRAIN_SECS=0` skips `/relay/drain` completely; Linux `device-restart-watch`
+    //    with drain enabled drains before `systemctl --user restart`.
+    let bin = env.root.join("state/board-img");
+    common::script::write_script(&bin, &format!("#!/bin/sh\necho \"board 0.1.0 ({n})\"\n"));
+    fs::write(
+        env.root.join("hosts.conf"),
+        format!(
+            "server board-host clone={} db={} port=7377\n\
+             device laptop install=image bin={}\n",
+            env.root.join("server").display(),
+            env.root.join("data/board.db").display(),
+            bin.display(),
+        ),
+    )
+    .unwrap();
+    fs::write(env.state("watch-running-laptop"), o).unwrap();
+    fs::write(env.state("drain-polls-laptop"), "1").unwrap();
+    fs::write(env.state("drain-args"), "").unwrap();
+    env.clear_log();
+    succeeds(env.run(
+        &["--yes", new],
+        &[("BOARD_HOME", &bh_str), ("BOARD_WATCH_DRAIN_SECS", "0")],
+    ));
+    assert_eq!(
+        env.read("drain-args"),
+        "",
+        "BOARD_WATCH_DRAIN_SECS=0 must skip /relay/drain"
+    );
+    assert!(
+        env.read("log").contains("laptop restart"),
+        "{}",
+        env.read("log")
+    );
+
+    // Linux `device-restart-watch` drains before `systemctl --user restart`.
+    fs::write(env.state("drain-polls-laptop"), "1").unwrap();
+    env.clear_log();
+    succeeds(env.run(
+        &["--yes", new],
+        &[
+            ("BOARD_HOME", &bh_str),
+            ("BOARD_WATCH_DRAIN_POLL_SECS", "0.02"),
+        ],
+    ));
+    let log = env.read("log");
+    let post_pos = log
+        .find("laptop drain-post")
+        .unwrap_or_else(|| panic!("expected drain-post on Linux:\n{log}"));
+    let restart_pos = log
+        .find("laptop restart")
+        .unwrap_or_else(|| panic!("expected systemctl restart after drain:\n{log}"));
+    assert!(post_pos < restart_pos, "{log}");
+
+    // 6. Invalid `BOARD_WATCH_DRAIN_SECS` fails fast before any remote command.
+    for bad in ["-1", "abc", "601"] {
+        env.clear_log();
+        let err = fails(env.run(&[new], &[("BOARD_WATCH_DRAIN_SECS", bad)]));
+        assert!(
+            err.contains("BOARD_WATCH_DRAIN_SECS must be an integer between 0 and 600 seconds"),
+            "bad={bad}: {err}"
+        );
+        assert_eq!(env.read("log"), "", "invalid drain secs reached a host");
+    }
 }
 
 #[test]

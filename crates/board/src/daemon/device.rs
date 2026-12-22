@@ -649,11 +649,36 @@ pub struct Running {
     /// The projects T3 could not list, each with the error. While one is here the count
     /// is a lower bound, and the device's load is unknown.
     pub unread: Vec<String>,
+    /// Structured `(project, error)` hold entries corresponding to [`Self::unread`].
+    pub holds: Vec<board_proto::T3ListHold>,
 }
 
 /// How much of the first unlisted project and its error [`Running::unknown`] quotes; a
 /// record's `unread` list has every project in full.
 pub const UNREAD_CHARS: usize = 240;
+/// Maximum characters for a heartbeat `T3ListHold::project` field.
+const HEARTBEAT_HOLD_PROJECT_CHARS: usize = 512;
+/// Maximum characters for a heartbeat `T3ListHold::error` field.
+const HEARTBEAT_HOLD_ERROR_CHARS: usize = 512;
+/// Maximum number of T3 list holds sent on one heartbeat.
+const HEARTBEAT_HOLDS_MAX: usize = 200;
+
+fn sanitize_hold_field(raw: &str, max_chars: usize, fallback: &str) -> String {
+    let single_line: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = single_line.trim();
+    if trimmed.is_empty() {
+        return fallback.to_owned();
+    }
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_owned();
+    }
+    let mut cut: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+    cut.push('…');
+    cut
+}
 
 impl Running {
     /// Why the count is not whole, in words short enough for a note; `None` when T3 listed
@@ -677,6 +702,48 @@ impl Running {
         );
         Some(text)
     }
+
+    /// Structured, bounded, single-line T3 list holds safe to report on `DeviceHeartbeat`.
+    pub fn t3_list_holds(&self) -> Vec<board_proto::T3ListHold> {
+        let raw_holds: Vec<board_proto::T3ListHold> = if !self.holds.is_empty() {
+            self.holds.clone()
+        } else {
+            self.unread
+                .iter()
+                .map(|entry| {
+                    if let Some((proj, rest)) = entry.split_once(" (")
+                        && let Some(err) = rest.strip_suffix(')')
+                    {
+                        board_proto::T3ListHold {
+                            project: proj.to_owned(),
+                            error: err.to_owned(),
+                        }
+                    } else {
+                        board_proto::T3ListHold {
+                            project: "T3 server".to_owned(),
+                            error: entry.clone(),
+                        }
+                    }
+                })
+                .collect()
+        };
+        let mut out: Vec<board_proto::T3ListHold> = Vec::with_capacity(raw_holds.len());
+        for hold in raw_holds {
+            let project =
+                sanitize_hold_field(&hold.project, HEARTBEAT_HOLD_PROJECT_CHARS, "T3 server");
+            let error = sanitize_hold_field(
+                &hold.error,
+                HEARTBEAT_HOLD_ERROR_CHARS,
+                "T3 thread list failed",
+            );
+            if let Some(existing) = out.iter_mut().find(|h| h.project == project) {
+                existing.error = error;
+            } else if out.len() < HEARTBEAT_HOLDS_MAX {
+                out.push(board_proto::T3ListHold { project, error });
+            }
+        }
+        out
+    }
 }
 
 /// The threads with a run in progress in the T3 projects of `config`, whoever started
@@ -698,6 +765,7 @@ pub async fn running_threads<T: T3>(t3: &T, config: &Config) -> Running {
         return Running {
             threads: batch.threads,
             unread: batch.unread,
+            holds: batch.holds,
         };
     }
     let lists = projects.iter().map(|project| t3.running_threads(project));
@@ -706,9 +774,15 @@ pub async fn running_threads<T: T3>(t3: &T, config: &Config) -> Running {
     for (project, list) in projects.iter().zip(lists) {
         match list {
             Ok(threads) => running.threads.extend(threads),
-            Err(err) => running
-                .unread
-                .push(format!("{} ({err:#})", project.display())),
+            Err(err) => {
+                let proj = project.display().to_string();
+                let msg = format!("{err:#}");
+                running.unread.push(format!("{proj} ({msg})"));
+                running.holds.push(board_proto::T3ListHold {
+                    project: proj,
+                    error: msg,
+                });
+            }
         }
     }
     running
@@ -793,12 +867,56 @@ mod tests {
         let running = Running {
             threads: BTreeSet::new(),
             unread: unread.collect(),
+            holds: Vec::new(),
         };
         let text = running.unknown().unwrap();
         assert!(text.contains("/projects/0 (eee"), "{text}");
         assert!(text.contains("and of 14 more projects"), "{text}");
         assert!(text.contains("config.toml"), "{text}");
         assert!(text.chars().count() < 450, "{text}");
+    }
+
+    #[test]
+    fn t3_list_holds_sanitizes_control_chars_caps_length_and_deduplicates() {
+        let running = Running {
+            threads: BTreeSet::new(),
+            unread: Vec::new(),
+            holds: vec![
+                board_proto::T3ListHold {
+                    project: "/work/my app\n".into(),
+                    error: "line1\nline2\tboom".into(),
+                },
+                board_proto::T3ListHold {
+                    project: "/work/my app".into(),
+                    error: format!("updated\r\n{}", "x".repeat(600)),
+                },
+            ],
+        };
+        let holds = running.t3_list_holds();
+        assert_eq!(holds.len(), 1);
+        assert_eq!(holds[0].project, "/work/my app");
+        assert!(!holds[0].error.chars().any(char::is_control));
+        assert!(
+            holds[0].error.starts_with("updated  xxx"),
+            "{}",
+            holds[0].error
+        );
+        assert!(holds[0].error.ends_with('…'));
+        assert!(holds[0].error.chars().count() <= HEARTBEAT_HOLD_ERROR_CHARS);
+
+        // Fallback parsing when only `unread` was populated.
+        let fallback = Running {
+            threads: BTreeSet::new(),
+            unread: vec!["/work/legacy (connection refused)".into()],
+            holds: Vec::new(),
+        };
+        assert_eq!(
+            fallback.t3_list_holds(),
+            vec![board_proto::T3ListHold {
+                project: "/work/legacy".into(),
+                error: "connection refused".into(),
+            }]
+        );
     }
 
     #[test]

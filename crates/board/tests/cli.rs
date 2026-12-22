@@ -2287,7 +2287,7 @@ fn ls_proposals_filters_and_marks_by_the_shared_rule() {
     );
     assert_eq!(
         stdout(&out).trim(),
-        "factory-12 open p1 \"Cache builds\" proposal"
+        "factory-12 open p1 \"Cache builds\" [unaccepted proposal — accept before claiming]"
     );
 
     // Filing one prints that it is not ready work.
@@ -2303,7 +2303,9 @@ fn ls_proposals_filters_and_marks_by_the_shared_rule() {
     assert!(out.status.success(), "{}", stderr(&out));
     let text = stdout(&out);
     assert!(
-        text.contains("added factory-12 open p1 \"Cache builds\" proposal"),
+        text.contains(
+            "added factory-12 open p1 \"Cache builds\" [unaccepted proposal — accept before claiming]"
+        ),
         "{text}"
     );
     assert!(text.contains("pending proposal: not ready work."), "{text}");
@@ -6574,4 +6576,79 @@ fn status_shows_goal_with_bounded_agents_and_prompts_drop_detailed() {
             "prompt `{name}` must not tell agents to use detailed board_status for the goal"
         );
     }
+}
+
+#[test]
+fn claim_with_accept_sends_verdict_and_show_renders_unaccepted_proposal_banner() {
+    let e = env();
+    let mut proposal = task_fixture("factory-41", "Highlight proposals");
+    proposal.body = "Proposal: highlight unaccepted proposals.".into();
+    proposal.auto = false;
+    proposal.ready = false;
+
+    // `board show` clearly labels an unaccepted proposal with actionable accept commands.
+    let detail = TaskDetail {
+        task: proposal.clone(),
+        notes: vec![],
+        evidence: vec![],
+        asks: vec![],
+        blocks: vec![],
+        children: vec![],
+        child_tasks: vec![],
+        history: vec![],
+        handles: Default::default(),
+    };
+    e.stub.on("GET /v1/tasks/factory-41", &detail);
+    let out = e.run(&["show", "factory-41"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let shown = stdout(&out);
+    assert!(
+        shown.contains("[unaccepted proposal — accept before claiming]"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("board claim factory-41 --accept --verdict"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("board approved accept factory-41 --said"),
+        "{shown}"
+    );
+
+    // `board claim --accept` without `--verdict` is rejected by CLI argument validation.
+    let missing_verdict = e.run(&["claim", "factory-41", "--accept"]);
+    assert!(!missing_verdict.status.success());
+    assert!(
+        stderr(&missing_verdict).contains("--verdict"),
+        "{}",
+        stderr(&missing_verdict)
+    );
+
+    // `board claim --accept --verdict` sends `accept: true` and `verdict` on `/claim`.
+    let mut claimed = proposal;
+    claimed.auto = true;
+    claimed.status = board_proto::TaskStatus::Doing;
+    claimed.owner = Some(ME.parse().unwrap());
+    e.stub.on("POST /v1/tasks/factory-41/claim", &claimed);
+    let out = e.run(&[
+        "claim",
+        "factory-41",
+        "--accept",
+        "--verdict",
+        "confirmed on main, size S",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).starts_with("accepted and claimed factory-41 doing"),
+        "{}",
+        stdout(&out)
+    );
+    assert_eq!(
+        e.stub.requests_to("POST /v1/tasks/factory-41/claim")[0].body,
+        json!({
+            "agent": ME,
+            "accept": true,
+            "verdict": "confirmed on main, size S",
+        })
+    );
 }

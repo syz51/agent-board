@@ -8825,15 +8825,23 @@ async fn waiting_external_merge_obsolete_sweep_rank_filter_and_deploy_train_coal
 
     // 2. Obsolete sweep runs BEFORE lease expiry: voiding the pass and advancing 45m (>30m wait
     //    lease) must cancel r1 with `cause: "merge_wait_obsolete"`, NOT orphan it!
-    t.ok(
-        "POST",
-        &format!("/v1/tasks/{t_rank}/notes"),
-        Some(REVIEWER),
-        Some(
-            json!({ "agent": REVIEWER, "kind": "decision", "text": "review: void. Needs rework." }),
-        ),
-    )
-    .await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "POST",
+            &format!("/v1/tasks/{t_rank}/notes"),
+            Some(disp_agent),
+            Some(json!({
+                "agent": disp_agent,
+                "kind": "decision",
+                "text": "review: void. Needs rework."
+            })),
+        )
+        .await
+        .0,
+        200
+    );
     t.advance(TimeDelta::minutes(45));
     t.sweep_runs();
     let r1_after = t.ok("GET", &format!("/v1/runs/{r1}"), None, None).await;
@@ -11857,5 +11865,1003 @@ async fn load_spread_does_not_double_subtract_post_heartbeat_claims() {
         c_post_run["claimed"].as_array().unwrap().len(),
         1,
         "post-heartbeat POST /v1/runs must still be subtracted once from runner-b's free_units: {c_post_run}"
+    );
+}
+
+#[tokio::test]
+async fn verdict_hold_skips_unchanged_pending_proposal_until_change_or_blocker_done() {
+    let t = T::new();
+    let tok = create_device(&t, "mac-pro").await;
+    t.register(WORKER, Some(REPO), None).await;
+    t.register(REVIEWER, Some(REPO), None).await;
+    let judge2 = "t3:judge-two";
+    let judge3 = "t3:judge-three";
+    t.register(judge2, Some(REPO), None).await;
+    t.register(judge3, Some(REPO), None).await;
+
+    // 1. Off-autopilot board with `verdict_judges: true`.
+    let (s, v) = t
+        .as_user(
+            "POST",
+            "/v1/boards",
+            Some(json!({
+                "slug": "manual",
+                "title": "Manual",
+                "repos": [REPO],
+                "autopilot": false,
+                "verdict_judges": true,
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+
+    let blocker1 = t.task(WORKER, "manual", "Compute counts first").await;
+    let prop1 = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "manual",
+                "title": "Proposal: Act on counts",
+                "body": "Proposal: use counts from blocker1",
+                "priority": "p2",
+                "auto": false,
+                "blockers": [blocker1],
+            }),
+        )
+        .await;
+    let prop2 = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "manual",
+                "title": "Proposal: Second in batch",
+                "body": "Proposal: second pending item in same batch",
+                "priority": "p2",
+                "auto": false,
+            }),
+        )
+        .await;
+
+    let claim_verdict = || {
+        json!({
+            "device": "mac-pro",
+            "free_units": 8,
+            "runners": ["acp", "t3", "deterministic"],
+            "repos": [REPO],
+            "supported_kinds": ["verdict"],
+            "max_claims": 2,
+        })
+    };
+
+    // Advance past the 90s batch-coalescing debounce window.
+    t.advance(TimeDelta::seconds(95));
+    let (s, c1) = claim_as(&t, &tok, claim_verdict()).await;
+    assert_eq!(s, 200, "{c1}");
+    assert_eq!(c1["claimed"].as_array().unwrap().len(), 1, "{c1}");
+    let run1 = c1["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(c1["claimed"][0]["tasks"], json!([prop1, prop2]));
+
+    // Judge runs, writes a pending note on `prop1` (like guwen-192) and NO note on `prop2`,
+    // then finishes `succeeded` leaving both pending.
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{run1}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": REVIEWER })),
+        )
+        .await
+        .0,
+        200
+    );
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{prop1}/notes"),
+        Some(REVIEWER),
+        Some(json!({
+            "agent": REVIEWER,
+            "kind": "decision",
+            "text": "No verdict yet; it stays pending while blocker1 is open."
+        })),
+    )
+    .await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{run1}"),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // Immediately AND past 30m / 2h, neither `prop1` nor `prop2` gets another verdict judge.
+    for step_mins in [0, 35, 120] {
+        if step_mins > 0 {
+            t.advance(TimeDelta::minutes(step_mins));
+        }
+        let (s, r) = claim_as(&t, &tok, claim_verdict()).await;
+        assert_eq!(s, 200, "{r}");
+        assert!(
+            r["claimed"].as_array().unwrap().is_empty(),
+            "unchanged pending proposals must stay held at +{step_mins}m: {r}"
+        );
+    }
+
+    // Trail Rule: `prop1` keeps the judge's pending note with NO extra dispatcher note;
+    // `prop2` (where the judge left no note) gets EXACTLY ONE dispatcher hold note.
+    let prop1_detail = t
+        .ok("GET", &format!("/v1/tasks/{prop1}"), Some(WORKER), None)
+        .await;
+    let prop1_notes = prop1_detail["notes"].as_array().unwrap();
+    assert_eq!(
+        prop1_notes.len(),
+        1,
+        "prop1 already has judge's pending note; no duplicate note expected: {prop1_notes:?}"
+    );
+    assert!(
+        prop1_notes[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("No verdict yet"),
+        "{prop1_notes:?}"
+    );
+
+    let prop2_detail = t
+        .ok("GET", &format!("/v1/tasks/{prop2}"), Some(WORKER), None)
+        .await;
+    let prop2_notes = prop2_detail["notes"].as_array().unwrap();
+    assert_eq!(
+        prop2_notes.len(),
+        1,
+        "prop2 must receive exactly one dispatcher hold note across repeated polls: {prop2_notes:?}"
+    );
+    assert!(
+        prop2_notes[0]["text"].as_str().unwrap().contains(&run1),
+        "dispatcher hold note must name run id {run1}: {prop2_notes:?}"
+    );
+
+    // Pure rank update on `prop1` must NOT wake it.
+    assert_eq!(
+        t.patch(WORKER, &prop1, json!({ "rank": 1 }))
+            .await
+            .0
+            .as_u16(),
+        200
+    );
+    let (s, r_rank) = claim_as(&t, &tok, claim_verdict()).await;
+    assert_eq!(s, 200, "{r_rank}");
+    assert!(
+        r_rank["claimed"].as_array().unwrap().is_empty(),
+        "rank-only update must not wake held proposal: {r_rank}"
+    );
+
+    // 2. A brand-new sibling proposal on the same board/parent dispatches WITHOUT the held ones,
+    //    and a cancelled/failed verdict run does NOT hold it.
+    let prop3 = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "manual",
+                "title": "Proposal: Fresh sibling",
+                "body": "Proposal: fresh item",
+                "priority": "p1",
+                "auto": false,
+            }),
+        )
+        .await;
+    let (s, c_sib) = claim_as(&t, &tok, claim_verdict()).await;
+    assert_eq!(s, 200, "{c_sib}");
+    assert_eq!(c_sib["claimed"][0]["tasks"], json!([prop3]));
+    let run_sib = c_sib["claimed"][0]["run"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{run_sib}"),
+            None,
+            Some(json!({ "state": "cancelled" })),
+        )
+        .await
+        .0,
+        200
+    );
+    let (s, c_sib_retry) = claim_as(&t, &tok, claim_verdict()).await;
+    assert_eq!(s, 200, "{c_sib_retry}");
+    assert_eq!(
+        c_sib_retry["claimed"][0]["tasks"],
+        json!([prop3]),
+        "cancelled verdict run must be retried immediately: {c_sib_retry}"
+    );
+    let run_sib2 = c_sib_retry["claimed"][0]["run"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{run_sib2}"),
+            None,
+            Some(json!({ "state": "cancelled" })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        t.patch(
+            WORKER,
+            &prop3,
+            json!({ "status": "dropped", "reason": "cleanup sibling" })
+        )
+        .await
+        .0
+        .as_u16(),
+        200
+    );
+
+    // 3. Finishing `blocker1` (`task_done`) wakes `prop1` (and leaves `prop2` held).
+    assert_eq!(t.claim(WORKER, &blocker1).await.0, 200);
+    assert_eq!(t.done(WORKER, &blocker1, check(0)).await.0.as_u16(), 200);
+    let (s, c_unblocked) = claim_as(&t, &tok, claim_verdict()).await;
+    assert_eq!(s, 200, "{c_unblocked}");
+    assert_eq!(
+        c_unblocked["claimed"][0]["tasks"],
+        json!([prop1]),
+        "done blocker must wake prop1 while prop2 stays held: {c_unblocked}"
+    );
+    let run_u = c_unblocked["claimed"][0]["run"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{run_u}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": REVIEWER })),
+        )
+        .await
+        .0,
+        200
+    );
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{prop1}/notes"),
+        Some(REVIEWER),
+        Some(json!({
+            "agent": REVIEWER,
+            "kind": "decision",
+            "text": "verdict: pending — still waiting on follow-up note"
+        })),
+    )
+    .await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{run_u}"),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await
+        .0,
+        200
+    );
+    let (s, r_reheld) = claim_as(&t, &tok, claim_verdict()).await;
+    assert_eq!(s, 200, "{r_reheld}");
+    assert!(r_reheld["claimed"].as_array().unwrap().is_empty());
+
+    // 4. Adding a note on `prop1` wakes `prop1`.
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{prop1}/notes"),
+        Some(WORKER),
+        Some(json!({
+            "agent": WORKER,
+            "kind": "note",
+            "text": "Added updated benchmark counts."
+        })),
+    )
+    .await;
+    let (s, c_note) = claim_as(&t, &tok, claim_verdict()).await;
+    assert_eq!(s, 200, "{c_note}");
+    assert_eq!(c_note["claimed"][0]["tasks"], json!([prop1]));
+    let run_n = c_note["claimed"][0]["run"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for st in ["running", "succeeded"] {
+        assert_eq!(
+            send_as(
+                &t,
+                &tok,
+                "PATCH",
+                &format!("/v1/runs/{run_n}"),
+                None,
+                Some(json!({ "state": st })),
+            )
+            .await
+            .0,
+            200
+        );
+    }
+
+    // 5. Updating body wakes `prop1`, and updating blockers wakes `prop2`.
+    assert_eq!(
+        t.patch(
+            WORKER,
+            &prop1,
+            json!({ "body": "Proposal: updated body with counts" })
+        )
+        .await
+        .0
+        .as_u16(),
+        200
+    );
+    let (s, c_body) = claim_as(&t, &tok, claim_verdict()).await;
+    assert_eq!(s, 200, "{c_body}");
+    assert_eq!(c_body["claimed"][0]["tasks"], json!([prop1]));
+    let run_b = c_body["claimed"][0]["run"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for st in ["running", "succeeded"] {
+        assert_eq!(
+            send_as(
+                &t,
+                &tok,
+                "PATCH",
+                &format!("/v1/runs/{run_b}"),
+                None,
+                Some(json!({ "state": st })),
+            )
+            .await
+            .0,
+            200
+        );
+    }
+
+    assert_eq!(
+        t.patch(WORKER, &prop2, json!({ "blockers": [blocker1] }))
+            .await
+            .0
+            .as_u16(),
+        200
+    );
+    let (s, c_blk) = claim_as(&t, &tok, claim_verdict()).await;
+    assert_eq!(s, 200, "{c_blk}");
+    assert_eq!(c_blk["claimed"][0]["tasks"], json!([prop2]));
+    let run_blk = c_blk["claimed"][0]["run"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for st in ["running", "succeeded"] {
+        assert_eq!(
+            send_as(
+                &t,
+                &tok,
+                "PATCH",
+                &format!("/v1/runs/{run_blk}"),
+                None,
+                Some(json!({ "state": st })),
+            )
+            .await
+            .0,
+            200
+        );
+    }
+
+    // Clean up `prop1` and `prop2` before testing two-judge / tie-breaker flow.
+    for id in [&prop1, &prop2] {
+        assert_eq!(
+            t.patch(
+                WORKER,
+                id,
+                json!({ "status": "dropped", "reason": "done testing hold" })
+            )
+            .await
+            .0
+            .as_u16(),
+            200
+        );
+    }
+
+    // 6. Two-judge handoff (`verdict: accept` leaving pending) -> 2nd judge runs;
+    //    disagreement (`verdict: decline`) -> 3rd tie-breaker runs; 3rd leaving pending -> held.
+    let big_prop = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "manual",
+                "title": "Proposal: Large security change",
+                "body": "Proposal: two-judge flow",
+                "priority": "p1",
+                "size": "l",
+                "auto": false,
+            }),
+        )
+        .await;
+    // Judge 1 accepts (1/2) and leaves pending.
+    let (s, cj1) = claim_as(&t, &tok, claim_verdict()).await;
+    assert_eq!(s, 200, "{cj1}");
+    let rj1 = cj1["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{rj1}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": REVIEWER })),
+        )
+        .await
+        .0,
+        200
+    );
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{big_prop}/notes"),
+        Some(REVIEWER),
+        Some(json!({
+            "agent": REVIEWER,
+            "kind": "decision",
+            "text": "verdict: accept (1/2) — size L, waiting for second independent judge"
+        })),
+    )
+    .await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{rj1}"),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // 2nd judge dispatches immediately; judge2 disagrees -> 3rd judge dispatches.
+    let (s, cj2) = claim_as(&t, &tok, claim_verdict()).await;
+    assert_eq!(s, 200, "{cj2}");
+    assert_eq!(
+        cj2["claimed"][0]["tasks"],
+        json!([big_prop]),
+        "first judge's `verdict: accept` must allow 2nd independent judge: {cj2}"
+    );
+    let rj2 = cj2["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{rj2}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": judge2 })),
+        )
+        .await
+        .0,
+        200
+    );
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{big_prop}/notes"),
+        Some(judge2),
+        Some(json!({
+            "agent": judge2,
+            "kind": "decision",
+            "text": "verdict: decline — disagree on scope"
+        })),
+    )
+    .await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{rj2}"),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // 3rd tie-breaking judge dispatches; if it leaves pending, further runs are held.
+    let (s, cj3) = claim_as(&t, &tok, claim_verdict()).await;
+    assert_eq!(s, 200, "{cj3}");
+    assert_eq!(
+        cj3["claimed"][0]["tasks"],
+        json!([big_prop]),
+        "1-vs-1 disagreement must allow 3rd tie-breaking judge: {cj3}"
+    );
+    let rj3 = cj3["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{rj3}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": judge3 })),
+        )
+        .await
+        .0,
+        200
+    );
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{big_prop}/notes"),
+        Some(judge3),
+        Some(json!({
+            "agent": judge3,
+            "kind": "decision",
+            "text": "verdict: accept — still forgot to flip auto"
+        })),
+    )
+    .await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{rj3}"),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await
+        .0,
+        200
+    );
+    let (s, cj4) = claim_as(&t, &tok, claim_verdict()).await;
+    assert_eq!(s, 200, "{cj4}");
+    assert!(
+        cj4["claimed"].as_array().unwrap().is_empty(),
+        "must not spin a 4th judge after 3rd judge leaves proposal pending: {cj4}"
+    );
+
+    // 7. Fast-lane P1 proposal on an autopilot project board with curate enabled:
+    //    held unchanged proposal neither re-dispatches Verdict nor blocks Goal review.
+    autopilot_board(&t, "fast", &[REPO], 1).await;
+    assert_eq!(
+        t.as_user(
+            "PATCH",
+            "/v1/boards/fast",
+            Some(json!({ "goal": "Keep verdict loop quiet", "curate_every_secs": 86_400 })),
+        )
+        .await
+        .0
+        .as_u16(),
+        200
+    );
+    let done_task = t.task(WORKER, "fast", "Shipped item").await;
+    assert_eq!(t.claim(WORKER, &done_task).await.0, 200);
+    assert_eq!(t.done(WORKER, &done_task, check(0)).await.0.as_u16(), 200);
+    let fast_prop = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "fast",
+                "title": "Proposal: Fast-lane P1",
+                "body": "Proposal: fast-lane p1 waiting on blocker",
+                "priority": "p1",
+                "auto": false,
+            }),
+        )
+        .await;
+    let (s, cf1) = claim_as(&t, &tok, claim_verdict()).await;
+    assert_eq!(s, 200, "{cf1}");
+    assert_eq!(cf1["claimed"][0]["tasks"], json!([fast_prop]));
+    let rf1 = cf1["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{rf1}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": REVIEWER })),
+        )
+        .await
+        .0,
+        200
+    );
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{fast_prop}/notes"),
+        Some(REVIEWER),
+        Some(json!({
+            "agent": REVIEWER,
+            "kind": "decision",
+            "text": "No verdict yet; waiting on external evidence."
+        })),
+    )
+    .await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{rf1}"),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await
+        .0,
+        200
+    );
+    t.advance(TimeDelta::hours(2));
+    let (s, cf_hold) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-pro",
+            "free_units": 8,
+            "runners": ["acp", "t3", "deterministic"],
+            "repos": [REPO],
+            "supported_kinds": ["verdict", "goal"],
+            "max_claims": 2,
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{cf_hold}");
+    let claimed = cf_hold["claimed"].as_array().unwrap();
+    assert_eq!(claimed.len(), 1, "{cf_hold}");
+    assert_eq!(
+        claimed[0]["run"]["kind"], "goal",
+        "held fast-lane proposal must neither re-dispatch verdict nor starve goal review: {cf_hold}"
+    );
+}
+
+#[tokio::test]
+async fn verdict_hold_post_terminal_run_patch_does_not_swallow_waking_changes() {
+    let t = T::new();
+    let tok = create_device(&t, "mac-pro").await;
+    t.register(WORKER, Some(REPO), None).await;
+    t.register(REVIEWER, Some(REPO), None).await;
+
+    let (s, v) = t
+        .as_user(
+            "POST",
+            "/v1/boards",
+            Some(json!({
+                "slug": "manual",
+                "title": "Manual",
+                "repos": [REPO],
+                "autopilot": false,
+                "verdict_judges": true,
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+
+    let blocker = t.task(WORKER, "manual", "Compute counts first").await;
+    let prop = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "manual",
+                "title": "Proposal: Act on counts",
+                "body": "Proposal: wait for counts",
+                "priority": "p2",
+                "auto": false,
+                "blockers": [blocker],
+            }),
+        )
+        .await;
+
+    let claim_verdict = || {
+        json!({
+            "device": "mac-pro",
+            "free_units": 8,
+            "runners": ["acp", "t3", "deterministic"],
+            "repos": [REPO],
+            "supported_kinds": ["verdict"],
+            "max_claims": 2,
+        })
+    };
+
+    t.advance(TimeDelta::seconds(95));
+    let (s, c1) = claim_as(&t, &tok, claim_verdict()).await;
+    assert_eq!(s, 200, "{c1}");
+    let run1 = c1["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{run1}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": REVIEWER })),
+        )
+        .await
+        .0,
+        200
+    );
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{prop}/notes"),
+        Some(REVIEWER),
+        Some(json!({
+            "agent": REVIEWER,
+            "kind": "decision",
+            "text": "No verdict yet; waiting on blocker."
+        })),
+    )
+    .await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{run1}"),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // 1. A waking note arrives AFTER `run1` succeeded, followed by an async post-terminal
+    //    `transcript_uri`/`transcript_sha256` PATCH on `run1`. The post-terminal PATCH must
+    //    NOT advance `end_seq` past the waking note.
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{prop}/notes"),
+        Some(WORKER),
+        Some(json!({
+            "agent": WORKER,
+            "kind": "note",
+            "text": "Added new evidence after run1 succeeded."
+        })),
+    )
+    .await;
+    let (ps, pv) = send_as(
+        &t,
+        &tok,
+        "PATCH",
+        &format!("/v1/runs/{run1}"),
+        None,
+        Some(json!({
+            "transcript_uri": "s3://bucket/run1.jsonl",
+            "transcript_sha256": "deadbeef0123456789"
+        })),
+    )
+    .await;
+    assert_eq!(ps, 200, "{pv}");
+
+    let (s, c2) = claim_as(&t, &tok, claim_verdict()).await;
+    assert_eq!(s, 200, "{c2}");
+    assert_eq!(
+        c2["claimed"][0]["tasks"],
+        json!([prop]),
+        "post-terminal transcript_uri PATCH must not swallow intervening waking note: {c2}"
+    );
+    let run2 = c2["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+
+    // 2. Same check for a blocker finishing (`task_done`) followed by a post-terminal
+    //    `transcript_uri` PATCH (and with the judge leaving no note during `run2`, then
+    //    a note from the same agent after `succeeded` must NOT be misclassified as in-run).
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{run2}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": REVIEWER })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{run2}"),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    assert_eq!(t.claim(WORKER, &blocker).await.0, 200);
+    assert_eq!(t.done(WORKER, &blocker, check(0)).await.0.as_u16(), 200);
+    let (ps, pv) = send_as(
+        &t,
+        &tok,
+        "PATCH",
+        &format!("/v1/runs/{run2}"),
+        None,
+        Some(json!({
+            "transcript_uri": "s3://bucket/run2.jsonl",
+            "transcript_sha256": "0123456789abcdef"
+        })),
+    )
+    .await;
+    assert_eq!(ps, 200, "{pv}");
+
+    let (s, c3) = claim_as(&t, &tok, claim_verdict()).await;
+    assert_eq!(s, 200, "{c3}");
+    assert_eq!(
+        c3["claimed"][0]["tasks"],
+        json!([prop]),
+        "post-terminal transcript_uri PATCH must not swallow intervening blocker task_done: {c3}"
+    );
+}
+
+#[tokio::test]
+async fn revalidate_verdict_rejects_stale_candidate_after_concurrent_batched_verdict_run() {
+    use board_proto::{DispatchClaimRequest, RunKind};
+
+    let t = T::new();
+    let tok_a = create_device(&t, "runner-a").await;
+    create_device(&t, "runner-b").await;
+    t.register(WORKER, Some(REPO), None).await;
+    t.register(REVIEWER, Some(REPO), None).await;
+
+    let (s, v) = t
+        .as_user(
+            "POST",
+            "/v1/boards",
+            Some(json!({
+                "slug": "manual",
+                "title": "Manual",
+                "repos": [REPO],
+                "autopilot": false,
+                "verdict_judges": true,
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+
+    // Start with `prop2` alone so `runner-b`'s `prepare_claim` produces a verdict candidate
+    // covering `[prop2]`.
+    let prop2 = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "manual",
+                "title": "Proposal: Secondary batch item",
+                "body": "Proposal: p2 item",
+                "priority": "p2",
+                "auto": false,
+            }),
+        )
+        .await;
+    t.advance(TimeDelta::seconds(95));
+
+    let req_b = crate::ops::dispatch::validate_claim(DispatchClaimRequest {
+        device: "runner-b".parse().unwrap(),
+        free_units: 8,
+        runners: vec![
+            "acp".to_owned(),
+            "t3".to_owned(),
+            "deterministic".to_owned(),
+        ],
+        capabilities: Vec::new(),
+        repos: vec![REPO.to_owned()],
+        supported_kinds: vec![RunKind::Verdict],
+        quota_bucket: None,
+        max_claims: Some(1),
+    })
+    .unwrap();
+    let db = t.state.db();
+    let prep_b = db
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::prepare_claim(cx, req_b)
+        })
+        .unwrap();
+
+    // Between `runner-b`'s `prepare_claim` and `commit_claim`, a higher-priority `prop1`
+    // appears and `runner-a` claims and completes a batched verdict run `[prop1, prop2]`
+    // whose `runs.task_id` / `events.task` is `prop1` (so `prop2` is non-primary).
+    let prop1 = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "manual",
+                "title": "Proposal: Primary batch item",
+                "body": "Proposal: p1 item",
+                "priority": "p1",
+                "auto": false,
+            }),
+        )
+        .await;
+    t.advance(TimeDelta::seconds(95));
+    let (s, c_a) = claim_as(
+        &t,
+        &tok_a,
+        json!({
+            "device": "runner-a",
+            "free_units": 8,
+            "runners": ["acp", "t3", "deterministic"],
+            "repos": [REPO],
+            "supported_kinds": ["verdict"],
+            "max_claims": 1,
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{c_a}");
+    assert_eq!(c_a["claimed"][0]["tasks"], json!([prop1, prop2]));
+    assert_eq!(c_a["claimed"][0]["run"]["task_id"], json!(prop1));
+    let run_a = c_a["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_a,
+            "PATCH",
+            &format!("/v1/runs/{run_a}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": REVIEWER })),
+        )
+        .await
+        .0,
+        200
+    );
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{prop2}/notes"),
+        Some(REVIEWER),
+        Some(json!({
+            "agent": REVIEWER,
+            "kind": "decision",
+            "text": "No verdict yet; waiting on external evidence."
+        })),
+    )
+    .await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_a,
+            "PATCH",
+            &format!("/v1/runs/{run_a}"),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // `runner-b` now commits its stale `PreparedClaim` for `[prop2]`. Because `run_a`
+    // created/updated a verdict run on the same board since `prep_b`'s snapshot (even though
+    // `run_a`'s `events.task` was `prop1`, not `prop2`), revalidation must reject the stale
+    // candidate instead of double-dispatching `prop2`.
+    let res_b = db
+        .write(
+            || t.state.now(),
+            t.state.settings(),
+            |cx| crate::ops::dispatch::commit_claim(cx, "dispatch:runner-b", prep_b),
+        )
+        .unwrap();
+    assert!(
+        res_b.claimed.is_empty(),
+        "stale verdict candidate for non-primary batched task {prop2} must be rejected: {res_b:?}"
     );
 }

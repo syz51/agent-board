@@ -3254,3 +3254,419 @@ async fn external_alert_feedback_persistence_watchdog_pending_dedup_and_recovery
     assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 1);
     assert_eq!(t.get_task(&mem_id).await["feedback"]["reports"], 3);
 }
+
+#[tokio::test]
+async fn launchd_runs_zero_schedule_change_and_pure_calendar_never_falsely_overdue() {
+    let t = T::new();
+    let base = t.clock.now();
+    let nov30_last_run = base - TimeDelta::days(9);
+
+    // 1. Exact `sai-storage.repack` scenario: pure StartCalendarInterval job at runs=0 starts
+    //    monthly (Day=1 05:00, expected_interval_secs=None), then 13 days later switches to weekly
+    //    Sunday 05:00 (expected_interval_secs=604800) while still at runs=0.
+    //    Must reset run_count_observed_at and trust incoming next_run_at instead of clamping to
+    //    old_observed + 604800s (6 days in the past).
+    t.ok(
+        "POST",
+        "/v1/hosts/mac/schedules",
+        None,
+        Some(json!({
+            "source": "launchd",
+            "jobs": [{
+                "id": "com.syz51.sai-storage.repack",
+                "name": "com.syz51.sai-storage.repack",
+                "category": "backup",
+                "enabled": true,
+                "schedule_human": "Monthly day 1 05:00",
+                "schedule_raw": "StartCalendarInterval={\"Day\":1,\"Hour\":5,\"Minute\":0}",
+                "state": "ok",
+                "last_run_at": iso(nov30_last_run),
+                "next_run_at": iso(base + TimeDelta::days(23)),
+                "run_count": 0
+            }]
+        })),
+    )
+    .await;
+
+    t.advance(TimeDelta::days(13));
+    let switch_at = t.clock.now();
+    let next_sunday = switch_at + TimeDelta::days(5);
+    t.ok(
+        "POST",
+        "/v1/hosts/mac/schedules",
+        None,
+        Some(json!({
+            "source": "launchd",
+            "jobs": [{
+                "id": "com.syz51.sai-storage.repack",
+                "name": "com.syz51.sai-storage.repack",
+                "category": "backup",
+                "enabled": true,
+                "schedule_human": "Sun 05:00",
+                "schedule_raw": "StartCalendarInterval={\"Hour\":5,\"Minute\":0,\"Weekday\":0}",
+                "expected_interval_secs": 604_800,
+                "state": "ok",
+                "last_run_at": iso(nov30_last_run),
+                "next_run_at": iso(next_sunday),
+                "run_count": 0
+            }]
+        })),
+    )
+    .await;
+
+    let switched = t
+        .ok("GET", "/v1/schedules?q=sai-storage.repack", None, None)
+        .await;
+    assert_eq!(
+        switched["jobs"][0]["state"], "ok",
+        "schedule switch at runs=0 must not falsely mark overdue: {switched:?}"
+    );
+    assert_eq!(switched["jobs"][0]["next_run_at"], iso(next_sunday));
+    let observed_ms: i64 = t.count(
+        "SELECT run_count_observed_at FROM scheduled_jobs \
+         WHERE job_key = 'mac:launchd:com.syz51.sai-storage.repack'",
+    );
+    assert_eq!(observed_ms, switch_at.timestamp_millis());
+
+    // 2. Healing an already-stale DB row (where the schedule already changed before deploy, leaving
+    //    run_count_observed_at 13 days old and next_run_at clamped to observed + 7d = 6 days past).
+    let stale_obs_ms = (switch_at - TimeDelta::days(13)).timestamp_millis();
+    let stale_next_ms = (switch_at - TimeDelta::days(6)).timestamp_millis();
+    t.exec(&format!(
+        "UPDATE scheduled_jobs \
+         SET run_count_observed_at = {stale_obs_ms}, next_run_at = {stale_next_ms} \
+         WHERE job_key = 'mac:launchd:com.syz51.sai-storage.repack'"
+    ));
+    let before_heal = t
+        .ok("GET", "/v1/schedules?q=sai-storage.repack", None, None)
+        .await;
+    assert_eq!(before_heal["jobs"][0]["state"], "overdue");
+
+    // Next normal poll with unchanged weekly schedule heals automatically to incoming next_run_at.
+    t.advance(TimeDelta::minutes(1));
+    t.ok(
+        "POST",
+        "/v1/hosts/mac/schedules",
+        None,
+        Some(json!({
+            "source": "launchd",
+            "jobs": [{
+                "id": "com.syz51.sai-storage.repack",
+                "name": "com.syz51.sai-storage.repack",
+                "category": "backup",
+                "enabled": true,
+                "schedule_human": "Sun 05:00",
+                "schedule_raw": "StartCalendarInterval={\"Hour\":5,\"Minute\":0,\"Weekday\":0}",
+                "expected_interval_secs": 604_800,
+                "state": "ok",
+                "last_run_at": iso(nov30_last_run),
+                "next_run_at": iso(next_sunday),
+                "run_count": 0
+            }]
+        })),
+    )
+    .await;
+    let healed = t
+        .ok("GET", "/v1/schedules?q=sai-storage.repack", None, None)
+        .await;
+    assert_eq!(healed["jobs"][0]["state"], "ok");
+    assert_eq!(healed["jobs"][0]["next_run_at"], iso(next_sunday));
+
+    // 3. Pure StartCalendarInterval schedules where the next slot exceeds expected_interval_secs
+    //    (e.g. 31-day monthly with 30-day expected_interval_secs, or multi-slot Mon/Fri with 1-day
+    //    expected_interval_secs) must NOT be clamped to observed + expected_interval_secs.
+    let cal_now = t.clock.now();
+    let cal_31d = cal_now + TimeDelta::days(31);
+    let cal_4d = cal_now + TimeDelta::days(4);
+    t.ok(
+        "POST",
+        "/v1/hosts/mac/schedules",
+        None,
+        Some(json!({
+            "source": "launchd",
+            "jobs": [
+                {
+                    "id": "com.example.monthly31",
+                    "name": "Monthly 31d",
+                    "category": "backup",
+                    "enabled": true,
+                    "schedule_human": "Monthly day 1 05:00",
+                    "schedule_raw": "StartCalendarInterval={\"Day\":1,\"Hour\":5,\"Minute\":0}",
+                    "expected_interval_secs": 2_592_000,
+                    "state": "ok",
+                    "last_run_at": iso(cal_now - TimeDelta::hours(1)),
+                    "next_run_at": iso(cal_31d),
+                    "run_count": 0
+                },
+                {
+                    "id": "com.example.monfri",
+                    "name": "Mon/Fri calendar",
+                    "category": "agent_ops",
+                    "enabled": true,
+                    "schedule_human": "Calendar (2 slots)",
+                    "schedule_raw": "StartCalendarInterval=[{\"Hour\":9,\"Minute\":0,\"Weekday\":1},{\"Hour\":9,\"Minute\":0,\"Weekday\":5}]",
+                    "expected_interval_secs": 86_400,
+                    "state": "ok",
+                    "last_run_at": iso(cal_now - TimeDelta::hours(1)),
+                    "next_run_at": iso(cal_4d),
+                    "last_exit_code": 0,
+                    "run_count": 1
+                }
+            ]
+        })),
+    )
+    .await;
+    // Second poll (prev now has had_prior_run=true at runs=0) + advance 2 days (past 1d interval).
+    t.advance(TimeDelta::days(2));
+    t.ok(
+        "POST",
+        "/v1/hosts/mac/schedules",
+        None,
+        Some(json!({
+            "source": "launchd",
+            "jobs": [
+                {
+                    "id": "com.example.monthly31",
+                    "name": "Monthly 31d",
+                    "category": "backup",
+                    "enabled": true,
+                    "schedule_human": "Monthly day 1 05:00",
+                    "schedule_raw": "StartCalendarInterval={\"Day\":1,\"Hour\":5,\"Minute\":0}",
+                    "expected_interval_secs": 2_592_000,
+                    "state": "ok",
+                    "last_run_at": iso(cal_now - TimeDelta::hours(1)),
+                    "next_run_at": iso(cal_31d),
+                    "run_count": 0
+                },
+                {
+                    "id": "com.example.monfri",
+                    "name": "Mon/Fri calendar",
+                    "category": "agent_ops",
+                    "enabled": true,
+                    "schedule_human": "Calendar (2 slots)",
+                    "schedule_raw": "StartCalendarInterval=[{\"Hour\":9,\"Minute\":0,\"Weekday\":1},{\"Hour\":9,\"Minute\":0,\"Weekday\":5}]",
+                    "expected_interval_secs": 86_400,
+                    "state": "ok",
+                    "last_run_at": iso(cal_now - TimeDelta::hours(1)),
+                    "next_run_at": iso(cal_4d),
+                    "last_exit_code": 0,
+                    "run_count": 1
+                }
+            ]
+        })),
+    )
+    .await;
+    let monthly = t
+        .ok("GET", "/v1/schedules?q=com.example.monthly31", None, None)
+        .await;
+    assert_eq!(monthly["jobs"][0]["state"], "ok");
+    assert_eq!(monthly["jobs"][0]["next_run_at"], iso(cal_31d));
+    let monfri = t
+        .ok("GET", "/v1/schedules?q=com.example.monfri", None, None)
+        .await;
+    assert_eq!(monfri["jobs"][0]["state"], "ok");
+    assert_eq!(monfri["jobs"][0]["next_run_at"], iso(cal_4d));
+
+    // 4. StartInterval job changing cadence at runs=0 (86400s -> 3600s after 5h) resets its
+    //    observation window to change time, and still detects a real stall after 1h + 15m grace.
+    let iv_start = t.clock.now();
+    t.ok(
+        "POST",
+        "/v1/hosts/mac/schedules",
+        None,
+        Some(json!({
+            "source": "launchd",
+            "jobs": [{
+                "id": "com.example.iv-change",
+                "name": "Interval change",
+                "category": "sync",
+                "enabled": true,
+                "schedule_human": "Daily",
+                "schedule_raw": "StartInterval=86400",
+                "expected_interval_secs": 86_400,
+                "state": "ok",
+                "last_run_at": iso(iv_start - TimeDelta::days(2)),
+                "run_count": 0
+            }]
+        })),
+    )
+    .await;
+    t.advance(TimeDelta::hours(5));
+    let iv_switched = t.clock.now();
+    t.ok(
+        "POST",
+        "/v1/hosts/mac/schedules",
+        None,
+        Some(json!({
+            "source": "launchd",
+            "jobs": [{
+                "id": "com.example.iv-change",
+                "name": "Interval change",
+                "category": "sync",
+                "enabled": true,
+                "schedule_human": "Hourly",
+                "schedule_raw": "StartInterval=3600",
+                "expected_interval_secs": 3600,
+                "state": "ok",
+                "last_run_at": iso(iv_start - TimeDelta::days(2)),
+                "run_count": 0
+            }]
+        })),
+    )
+    .await;
+    let iv_ok = t
+        .ok("GET", "/v1/schedules?q=com.example.iv-change", None, None)
+        .await;
+    assert_eq!(iv_ok["jobs"][0]["state"], "ok");
+    assert_eq!(
+        iv_ok["jobs"][0]["next_run_at"],
+        iso(iv_switched + TimeDelta::hours(1))
+    );
+
+    t.advance(TimeDelta::minutes(80));
+    t.ok(
+        "POST",
+        "/v1/hosts/mac/schedules",
+        None,
+        Some(json!({
+            "source": "launchd",
+            "jobs": [{
+                "id": "com.example.iv-change",
+                "name": "Interval change",
+                "category": "sync",
+                "enabled": true,
+                "schedule_human": "Hourly",
+                "schedule_raw": "StartInterval=3600",
+                "expected_interval_secs": 3600,
+                "state": "ok",
+                "last_run_at": iso(iv_start - TimeDelta::days(2)),
+                "run_count": 0
+            }]
+        })),
+    )
+    .await;
+    let iv_stalled = t
+        .ok("GET", "/v1/schedules?q=com.example.iv-change", None, None)
+        .await;
+    assert_eq!(iv_stalled["jobs"][0]["state"], "overdue");
+}
+
+#[tokio::test]
+async fn schedule_overdue_feedback_preserves_cooldown_across_ok_polls_and_clears_on_recovery() {
+    let t = T::with(|c| {
+        c.defaults.health_feedback_enabled = true;
+    });
+
+    let t0 = t.clock.now();
+    let refresh_health = || async {
+        t.ok(
+            "POST",
+            "/v1/hosts/mac/health",
+            None,
+            Some(json!({ "collector": "host", "ttl_secs": 300 })),
+        )
+        .await;
+    };
+    refresh_health().await;
+
+    let post_job = |last_run: chrono::DateTime<chrono::Utc>,
+                    next_run: chrono::DateTime<chrono::Utc>,
+                    run_count: u64| {
+        let t = &t;
+        async move {
+            t.ok(
+                "POST",
+                "/v1/hosts/mac/schedules",
+                None,
+                Some(json!({
+                    "source": "launchd",
+                    "jobs": [{
+                        "id": "com.example.cooldown",
+                        "name": "Cooldown job",
+                        "category": "sync",
+                        "enabled": true,
+                        "schedule_human": "Hourly",
+                        "schedule_raw": "StartInterval=3600",
+                        "expected_interval_secs": 3600,
+                        "state": "ok",
+                        "last_run_at": iso(last_run),
+                        "next_run_at": iso(next_run),
+                        "last_exit_code": 0,
+                        "run_count": run_count
+                    }]
+                })),
+            )
+            .await;
+        }
+    };
+
+    // Seed healthy job with next_run_at = t0 + 1h.
+    post_job(t0, t0 + TimeDelta::hours(1), 5).await;
+    assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 0);
+
+    // Advance 80m (past next_run_at + 15m grace): stored state is still "ok", effective is overdue.
+    t.advance(TimeDelta::minutes(80));
+    refresh_health().await;
+    post_job(t0, t0 + TimeDelta::hours(1), 5).await;
+
+    let items = t
+        .ok("GET", "/v1/tasks?board=board-feedback", None, None)
+        .await
+        .as_array()
+        .cloned()
+        .unwrap();
+    assert_eq!(items.len(), 1);
+    let fb_id = items[0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(items[0]["feedback"]["reports"], 1);
+    assert_eq!(
+        t.count(
+            "SELECT COUNT(*) FROM scheduled_jobs \
+             WHERE job_key = 'mac:launchd:com.example.cooldown' AND overdue_filed_at IS NOT NULL"
+        ),
+        1
+    );
+
+    // Repeated 60s schedule polls reporting stored state "ok" while still overdue must preserve
+    // `overdue_filed_at` and respect HEALTH_FEEDBACK_REPEAT_COOLDOWN_MS (1h) without report storms.
+    for _ in 0..4 {
+        t.advance(TimeDelta::minutes(1));
+        refresh_health().await;
+        post_job(t0, t0 + TimeDelta::hours(1), 5).await;
+    }
+    assert_eq!(
+        t.get_task(&fb_id).await["feedback"]["reports"],
+        1,
+        "repeat Ok->Overdue polls within 1h cooldown must not inflate feedback reports"
+    );
+
+    // After 1h cooldown elapses, the next overdue poll records one repeat report and starts a fresh
+    // 1h cooldown.
+    t.advance(TimeDelta::minutes(60));
+    refresh_health().await;
+    post_job(t0, t0 + TimeDelta::hours(1), 5).await;
+    assert_eq!(t.get_task(&fb_id).await["feedback"]["reports"], 2);
+
+    t.advance(TimeDelta::minutes(1));
+    refresh_health().await;
+    post_job(t0, t0 + TimeDelta::hours(1), 5).await;
+    assert_eq!(t.get_task(&fb_id).await["feedback"]["reports"], 2);
+
+    // Recovery (job runs -> effective_now == Ok) clears `overdue_filed_at`.
+    t.advance(TimeDelta::minutes(1));
+    let recovered_at = t.clock.now();
+    refresh_health().await;
+    post_job(recovered_at, recovered_at + TimeDelta::hours(1), 6).await;
+    assert_eq!(
+        t.count(
+            "SELECT COUNT(*) FROM scheduled_jobs \
+             WHERE job_key = 'mac:launchd:com.example.cooldown' AND overdue_filed_at IS NULL"
+        ),
+        1
+    );
+
+    // Becoming overdue again after recovery files immediately (not blocked by prior cooldown).
+    t.advance(TimeDelta::minutes(80));
+    refresh_health().await;
+    post_job(recovered_at, recovered_at + TimeDelta::hours(1), 6).await;
+    assert_eq!(t.get_task(&fb_id).await["feedback"]["reports"], 3);
+}

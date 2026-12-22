@@ -2,7 +2,7 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use board_proto::{AutotuneMode, BoardSlug};
+use board_proto::{AutotuneMode, BoardSlug, ScheduleCategory};
 use chrono::{FixedOffset, NaiveTime};
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -23,8 +23,11 @@ pub const TELEGRAM_TOKEN_ENV: &str = "BOARD_TELEGRAM_TOKEN";
 /// chat_id = 123456789          # optional; else paired with `board admin telegram-pair`
 /// stuck_after_secs = 14400      # 0 turns the stuck-task alert off
 /// stalled_after_secs = 7200     # 0 turns the stalled-board alert off
+/// t3_hold_after_secs = 900      # 0 turns the sustained T3 list-hold alert off
 /// digest_at = "09:00"           # daily Needs you digest, local time; "off" turns it off
 /// utc_offset = "+00:00"         # the local time's offset from UTC
+/// schedule_alert_categories = ["backup", "security"] # opt-in; empty turns it off
+/// schedule_alert_consecutive = 2                     # consecutive failing/overdue reports
 ///
 /// [defaults]
 /// owner_stale_after_secs = 86400
@@ -123,13 +126,8 @@ impl ServerConfig {
                 "public_url must start with http:// or https://".into(),
             ));
         }
-        if let Some(telegram) = &self.telegram
-            && !(telegram.api_base.starts_with("http://")
-                || telegram.api_base.starts_with("https://"))
-        {
-            return Err(Error::Config(
-                "telegram.api_base must start with http:// or https://".into(),
-            ));
+        if let Some(telegram) = &self.telegram {
+            telegram.check()?;
         }
         self.scheduler.check()?;
         self.defaults.check()
@@ -315,6 +313,11 @@ pub struct TelegramConfig {
     /// move. 0 turns the alert off. Default 2 hours.
     #[serde(default = "default_stalled_after")]
     pub stalled_after_secs: u64,
+    /// A configured project that T3 cannot list on a device for this long is reported once
+    /// per hold spell, and again only after T3 lists it (or it is removed from
+    /// `config.toml`) and fails anew. 0 turns the alert off. Default 15 minutes.
+    #[serde(default = "default_t3_hold_after")]
+    pub t3_hold_after_secs: u64,
     /// Local time of the daily Needs you digest (`HH:MM`, at `utc_offset`); `None`
     /// (`"off"` in the file) sends none. Default 09:00.
     #[serde(default = "default_digest_at", deserialize_with = "digest_time")]
@@ -323,6 +326,19 @@ pub struct TelegramConfig {
     /// moves the digest by an hour. Default `+00:00`.
     #[serde(default = "utc", deserialize_with = "utc_offset")]
     pub utc_offset: FixedOffset,
+    /// Opt-in scheduled-job categories that send a deduplicated Telegram alert after
+    /// `schedule_alert_consecutive` consecutive failing or overdue reports. Empty (off) by
+    /// default.
+    #[serde(default)]
+    pub schedule_alert_categories: Vec<ScheduleCategory>,
+    /// Consecutive failing or overdue reports required before an opted-in scheduled job
+    /// triggers a Telegram alert. Default 2 (must be >= 1).
+    #[serde(default = "default_schedule_alert_consecutive")]
+    pub schedule_alert_consecutive: u32,
+}
+
+fn default_schedule_alert_consecutive() -> u32 {
+    2
 }
 
 fn default_stuck_after() -> u64 {
@@ -331,6 +347,10 @@ fn default_stuck_after() -> u64 {
 
 fn default_stalled_after() -> u64 {
     2 * 3600
+}
+
+fn default_t3_hold_after() -> u64 {
+    15 * 60
 }
 
 fn default_digest_at() -> Option<NaiveTime> {
@@ -375,13 +395,41 @@ impl Default for TelegramConfig {
             api_base: default_telegram_api(),
             stuck_after_secs: default_stuck_after(),
             stalled_after_secs: default_stalled_after(),
+            t3_hold_after_secs: default_t3_hold_after(),
             digest_at: default_digest_at(),
             utc_offset: utc(),
+            schedule_alert_categories: Vec::new(),
+            schedule_alert_consecutive: default_schedule_alert_consecutive(),
         }
     }
 }
 
 impl TelegramConfig {
+    pub(crate) fn check(&self) -> Result<(), Error> {
+        if !(self.api_base.starts_with("http://") || self.api_base.starts_with("https://")) {
+            return Err(Error::Config(
+                "telegram.api_base must start with http:// or https://".into(),
+            ));
+        }
+        if self.schedule_alert_consecutive == 0 {
+            return Err(Error::Config(
+                "telegram.schedule_alert_consecutive must be at least 1".into(),
+            ));
+        }
+        if self
+            .schedule_alert_categories
+            .contains(&ScheduleCategory::Unknown)
+        {
+            return Err(Error::Config(
+                "telegram.schedule_alert_categories contains an unknown category; \
+                 valid values: backup, monitoring, agent_ops, sync, security, \
+                 maintenance, research, app, os, other"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Settings with a configured chat.
     pub fn new(chat_id: i64) -> Self {
         Self {
@@ -407,8 +455,14 @@ impl fmt::Debug for TelegramConfig {
             .field("api_base", &self.api_base)
             .field("stuck_after_secs", &self.stuck_after_secs)
             .field("stalled_after_secs", &self.stalled_after_secs)
+            .field("t3_hold_after_secs", &self.t3_hold_after_secs)
             .field("digest_at", &self.digest_at)
             .field("utc_offset", &self.utc_offset)
+            .field("schedule_alert_categories", &self.schedule_alert_categories)
+            .field(
+                "schedule_alert_consecutive",
+                &self.schedule_alert_consecutive,
+            )
             .finish()
     }
 }
@@ -881,11 +935,12 @@ mod tests {
         assert_eq!(paired.chat_id, None);
         assert_eq!(paired.stuck_after_secs, 4 * 3600);
         assert_eq!(paired.stalled_after_secs, 2 * 3600);
+        assert_eq!(paired.t3_hold_after_secs, 15 * 60);
         assert_eq!(paired.digest_at, NaiveTime::from_hms_opt(9, 0, 0));
         assert_eq!(paired.utc_offset, FixedOffset::east_opt(0).unwrap());
         let alerts = ServerConfig::from_toml(
             "db = \"b\"\n[telegram]\nstuck_after_secs = 0\nstalled_after_secs = 0\n\
-             digest_at = \"off\"\nutc_offset = \"+08:00\"",
+             t3_hold_after_secs = 0\ndigest_at = \"off\"\nutc_offset = \"+08:00\"",
         )
         .unwrap()
         .telegram
@@ -894,10 +949,11 @@ mod tests {
             (
                 alerts.stuck_after_secs,
                 alerts.stalled_after_secs,
+                alerts.t3_hold_after_secs,
                 alerts.digest_at,
                 alerts.utc_offset
             ),
-            (0, 0, None, FixedOffset::east_opt(8 * 3600).unwrap())
+            (0, 0, 0, None, FixedOffset::east_opt(8 * 3600).unwrap())
         );
         let at = ServerConfig::from_toml("db = \"b\"\n[telegram]\ndigest_at = \"18:30\"").unwrap();
         assert_eq!(
@@ -1112,5 +1168,42 @@ mod tests {
         assert!(!custom.defaults.schedule_overdue_feedback);
         assert_eq!(custom.defaults.alert_firing_after_secs, 900);
         assert_eq!(custom.defaults.alert_firing_after_ms(), 900_000);
+    }
+
+    #[test]
+    fn parses_and_validates_telegram_schedule_alerts() {
+        let minimal = ServerConfig::from_toml("db = \"b\"\n[telegram]\n")
+            .unwrap()
+            .telegram
+            .unwrap();
+        assert!(minimal.schedule_alert_categories.is_empty());
+        assert_eq!(minimal.schedule_alert_consecutive, 2);
+
+        let custom = ServerConfig::from_toml(
+            r#"
+            db = "b"
+            [telegram]
+            schedule_alert_categories = ["backup", "security"]
+            schedule_alert_consecutive = 3
+            "#,
+        )
+        .unwrap()
+        .telegram
+        .unwrap();
+        assert_eq!(
+            custom.schedule_alert_categories,
+            vec![ScheduleCategory::Backup, ScheduleCategory::Security]
+        );
+        assert_eq!(custom.schedule_alert_consecutive, 3);
+
+        for bad in [
+            "schedule_alert_categories = [\"not_a_category\"]",
+            "schedule_alert_consecutive = 0",
+        ] {
+            assert!(
+                ServerConfig::from_toml(&format!("db = \"b\"\n[telegram]\n{bad}")).is_err(),
+                "{bad}"
+            );
+        }
     }
 }

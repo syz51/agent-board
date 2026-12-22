@@ -640,7 +640,23 @@ fn default_priority() -> Priority {
     Priority::P2
 }
 
-/// `POST /v1/tasks/{id}/claim`, `/release` and `/take` (take a stale-owner task).
+/// `POST /v1/tasks/{id}/claim`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClaimTask {
+    pub agent: AgentId,
+    /// Accept a pending proposal and claim it in one transaction (non-proposers only).
+    /// Requires `verdict`: writes a `verdict: accept` decision note holding that text, sets
+    /// `auto = true`, and claims the task atomically. Records one accept, so proposals
+    /// requiring two judges must not use it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub accept: bool,
+    /// Required when `accept` is true: the verdict reasoning written to the `decision` note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<String>,
+}
+
+/// `POST /v1/tasks/{id}/release`, `/take` (take a stale-owner task), and
+/// `POST /v1/asks/{id}/withdraw`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TaskAction {
     pub agent: AgentId,
@@ -1280,6 +1296,17 @@ pub struct DeviceInfo {
     pub revoked_at: Option<Timestamp>,
 }
 
+/// One T3 project (or the T3 server batch endpoint) whose running threads a device daemon
+/// could not list, holding LLM dispatch on that device until T3 lists it again
+/// (`agent-board-582`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct T3ListHold {
+    /// Configured project path, or `"T3 server"` when the batch MCP query fails.
+    pub project: String,
+    /// Single-line error reported by T3.
+    pub error: String,
+}
+
 /// `PUT /v1/devices/{name}/heartbeat`: device-self live capability and capacity report.
 /// Only the device's own bearer token (or a `--user` token) may send it. Admin fields
 /// (`role`, `taints`, `preference`, `drain`) are never accepted here.
@@ -1301,6 +1328,11 @@ pub struct DeviceHeartbeat {
     pub repos: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub protocol_features: Vec<String>,
+    /// Active T3 thread-listing failures holding dispatch on this device. `None` when T3
+    /// was not checked on this heartbeat (or sent by an older daemon), leaving server hold
+    /// state unchanged; `Some([])` clears active holds for the device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t3_list_holds: Option<Vec<T3ListHold>>,
 }
 
 /// `PATCH /v1/admin/devices/{name}` (user only): updates a device's plane isolation and
@@ -3213,5 +3245,40 @@ mod tests {
             "extra": true,
         }));
         assert!(unknown.is_err());
+    }
+
+    #[test]
+    fn claim_task_accept_and_verdict_are_optional_on_the_wire() {
+        let minimal: ClaimTask =
+            serde_json::from_value(serde_json::json!({ "agent": "t3:1111" })).unwrap();
+        assert_eq!(
+            minimal,
+            ClaimTask {
+                agent: "t3:1111".parse().unwrap(),
+                accept: false,
+                verdict: None,
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(&minimal).unwrap(),
+            serde_json::json!({ "agent": "t3:1111" })
+        );
+
+        let full = ClaimTask {
+            agent: "t3:2222".parse().unwrap(),
+            accept: true,
+            verdict: Some("confirmed live bug, size S".to_owned()),
+        };
+        let encoded = serde_json::to_value(&full).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "agent": "t3:2222",
+                "accept": true,
+                "verdict": "confirmed live bug, size S",
+            })
+        );
+        let decoded: ClaimTask = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, full);
     }
 }

@@ -1931,10 +1931,62 @@ fn task_claim_describes_pending_proposals_and_task_update_auto_true_sends_auto()
     assert!(claim_desc.contains("Pending proposals"), "{claim_desc}");
     assert!(claim_desc.contains("proposals to review"), "{claim_desc}");
     assert!(claim_desc.contains("cannot be claimed"), "{claim_desc}");
+    assert!(claim_desc.contains("accept=true"), "{claim_desc}");
+    assert!(claim_desc.contains("two-judge"), "{claim_desc}");
     assert!(claim_desc.contains("verdict:"), "{claim_desc}");
     assert!(claim_desc.contains("auto=true"), "{claim_desc}");
 
-    let updated = mcp.call(3, "task_update", json!({"id": "factory-20", "auto": true}));
+    // `task_show` clearly labels unaccepted proposals with actionable banner text.
+    let show_res = mcp.call(3, "task_show", json!({"id": "factory-20"}));
+    assert_ne!(show_res["isError"], true, "{show_res}");
+    let shown = text(&show_res);
+    assert!(
+        shown.contains("[unaccepted proposal — accept before claiming]"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("task_claim factory-20 accept=true"),
+        "{shown}"
+    );
+
+    // Combining take=true with accept=true is rejected before sending.
+    let bad_combo = mcp.call(
+        4,
+        "task_claim",
+        json!({"id": "factory-20", "take": true, "accept": true, "verdict": "ok"}),
+    );
+    assert_eq!(bad_combo["isError"], true, "{bad_combo}");
+    assert!(
+        text(&bad_combo).contains("take=true cannot be combined with accept=true"),
+        "{bad_combo}"
+    );
+
+    // `task_claim accept=true` sends accept and verdict to `/v1/tasks/{id}/claim`.
+    let accept_claim = mcp.call(
+        5,
+        "task_claim",
+        json!({"id": "factory-20", "accept": true, "verdict": "verified on main, size S"}),
+    );
+    assert_ne!(accept_claim["isError"], true, "{accept_claim}");
+    assert!(
+        text(&accept_claim).starts_with("accepted and claimed factory-20"),
+        "{accept_claim}"
+    );
+    let claim_body = stub
+        .requests_to("POST /v1/tasks/factory-20/claim")
+        .pop()
+        .unwrap()
+        .body;
+    assert_eq!(
+        claim_body,
+        json!({
+            "agent": "t3:thread-1",
+            "accept": true,
+            "verdict": "verified on main, size S",
+        })
+    );
+
+    let updated = mcp.call(6, "task_update", json!({"id": "factory-20", "auto": true}));
     assert_ne!(updated["isError"], true, "{updated}");
     let patch_body = stub
         .requests_to("PATCH /v1/tasks/factory-20")
@@ -1943,7 +1995,7 @@ fn task_claim_describes_pending_proposals_and_task_update_auto_true_sends_auto()
         .body;
     assert_eq!(patch_body["auto"], json!(true), "{patch_body}");
 
-    let claim_res = mcp.call(4, "task_claim", json!({"id": "factory-20"}));
+    let claim_res = mcp.call(7, "task_claim", json!({"id": "factory-20"}));
     assert_ne!(claim_res["isError"], true, "{claim_res}");
     assert!(
         text(&claim_res).starts_with("claimed factory-20"),

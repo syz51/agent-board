@@ -2873,6 +2873,220 @@ pub async fn worker_worktree_with_base(
     new_worktree_with_base(project, worker_branch(task), base_branch, now).await
 }
 
+/// What existing branch [`worker_worktree_with_target`] should try to fetch from `origin`
+/// before falling back to the repository's configured working branch or default base.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerTarget<'a> {
+    /// An open same-repo pull request's head branch.
+    PullRequest(&'a str),
+    /// Candidate remote task branches (for example a previously noted worker branch and/or
+    /// `task/<id>`) when no pull request is recorded yet (and not `pr: none`).
+    TaskBranches(&'a [String]),
+    /// No existing PR or remote task branch should be reused (for example `pr: none`, a
+    /// merged/closed/cross-repository/invalid PR, or a fresh start on the default base).
+    None,
+}
+
+/// How [`worker_worktree_with_target`] chose its worktree's base ref.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerBase {
+    /// Started on the open pull request's head branch (`origin/<head>`).
+    PullRequest,
+    /// Started on an existing remote task branch (`origin/<branch>`).
+    TaskBranch,
+    /// Fell back to the repository's configured working branch or default base.
+    DefaultBase,
+}
+
+/// The worktree prepared for a worker, and how its base ref was chosen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerWorktree {
+    pub worktree: NewWorktree,
+    pub source: WorkerBase,
+    /// Fetch failure message when fetching an existing PR/task branch (or default base)
+    /// failed, whether worktree setup reused an existing local `origin/<head>` tracking ref
+    /// or fell back to `default_base`.
+    pub fetch_error: Option<String>,
+}
+
+/// Like [`worker_worktree_with_base`], first trying `target` (an open same-repo PR head
+/// branch or an existing remote task branch on `origin`) so reopened tasks keep their prior
+/// commits instead of starting over from the default base.
+///
+/// If fetching the existing PR/task branch fails, logs a `tracing::warn!` and falls back to
+/// an existing local `origin/<head>` remote-tracking ref when present, or otherwise to
+/// `base_branch` / `default_base`.
+pub async fn worker_worktree_with_target(
+    project: &Path,
+    task: &TaskId,
+    target: WorkerTarget<'_>,
+    base_branch: Option<&str>,
+    now: Timestamp,
+) -> Result<Option<WorkerWorktree>> {
+    if !is_repo_top(project).await? {
+        return Ok(None);
+    }
+    match target {
+        WorkerTarget::PullRequest(head) => {
+            if !valid_branch_name(head) {
+                let err = format!("invalid PR head branch name {head:?}");
+                tracing::warn!("{err} for {task}; falling back to default base");
+                let (base, _) = resolve_base_with_fetch(project, base_branch).await?;
+                let branch = unique_branch(project, worker_branch(task), now).await?;
+                return Ok(Some(WorkerWorktree {
+                    worktree: NewWorktree { base, branch },
+                    source: WorkerBase::DefaultBase,
+                    fetch_error: Some(err),
+                }));
+            }
+            let remote_ref = format!("origin/{head}");
+            let remote_full = format!("refs/remotes/origin/{head}");
+            let refspec = format!("+refs/heads/{head}:{remote_full}");
+            let err = match git(project, &["fetch", "--quiet", "origin", &refspec], FETCH).await {
+                Ok(out) if out.ok => {
+                    if has_ref(project, &remote_full).await? {
+                        let branch = unique_branch(project, worker_branch(task), now).await?;
+                        return Ok(Some(WorkerWorktree {
+                            worktree: NewWorktree {
+                                base: remote_ref,
+                                branch,
+                            },
+                            source: WorkerBase::PullRequest,
+                            fetch_error: None,
+                        }));
+                    }
+                    format!(
+                        "fetching {remote_ref} in {} succeeded without creating {remote_full}",
+                        project.display()
+                    )
+                }
+                Ok(out) => format!(
+                    "fetching {remote_ref} in {}: {}",
+                    project.display(),
+                    out.stderr.trim()
+                ),
+                Err(err) => format!("fetching {remote_ref} in {}: {err:#}", project.display()),
+            };
+            if has_ref(project, &remote_full).await? {
+                tracing::warn!(
+                    "{err}; starting worker for {task} from existing local {remote_ref}"
+                );
+                let branch = unique_branch(project, worker_branch(task), now).await?;
+                return Ok(Some(WorkerWorktree {
+                    worktree: NewWorktree {
+                        base: remote_ref,
+                        branch,
+                    },
+                    source: WorkerBase::PullRequest,
+                    fetch_error: Some(err),
+                }));
+            }
+            tracing::warn!("{err}; falling back to default base for {task}");
+            let (base, _) = resolve_base_with_fetch(project, base_branch).await?;
+            let branch = unique_branch(project, worker_branch(task), now).await?;
+            Ok(Some(WorkerWorktree {
+                worktree: NewWorktree { base, branch },
+                source: WorkerBase::DefaultBase,
+                fetch_error: Some(err),
+            }))
+        }
+        WorkerTarget::TaskBranches(candidates) => {
+            let mut seen = BTreeSet::new();
+            let valid_candidates: Vec<&str> = candidates
+                .iter()
+                .map(String::as_str)
+                .filter(|name| valid_branch_name(name) && seen.insert(*name))
+                .collect();
+            if !valid_candidates.is_empty() && has_origin_remote(project).await? {
+                for (idx, head) in valid_candidates.iter().enumerate() {
+                    let remote_ref = format!("origin/{head}");
+                    let remote_full = format!("refs/remotes/origin/{head}");
+                    let refspec = format!("+refs/heads/{head}:{remote_full}");
+                    let err = match git(project, &["fetch", "--quiet", "origin", &refspec], FETCH)
+                        .await
+                    {
+                        Ok(out) if out.ok => {
+                            if has_ref(project, &remote_full).await? {
+                                let branch =
+                                    unique_branch(project, worker_branch(task), now).await?;
+                                return Ok(Some(WorkerWorktree {
+                                    worktree: NewWorktree {
+                                        base: remote_ref,
+                                        branch,
+                                    },
+                                    source: WorkerBase::TaskBranch,
+                                    fetch_error: None,
+                                }));
+                            }
+                            format!(
+                                "fetching {remote_ref} in {} succeeded without creating {remote_full}",
+                                project.display()
+                            )
+                        }
+                        Ok(out) if is_missing_remote_ref(&out.stderr) => {
+                            continue;
+                        }
+                        Ok(out) => format!(
+                            "fetching {remote_ref} in {}: {}",
+                            project.display(),
+                            out.stderr.trim()
+                        ),
+                        Err(err) => {
+                            format!("fetching {remote_ref} in {}: {err:#}", project.display())
+                        }
+                    };
+                    // Remote fetch failed for a reason other than the ref not existing (e.g.
+                    // offline/broken remote or timeout). Reuse an existing local remote-tracking
+                    // ref for this or any remaining candidate rather than silently discarding
+                    // prior work or triggering another slow fetch against the same remote.
+                    for fallback_head in &valid_candidates[idx..] {
+                        let fallback_full = format!("refs/remotes/origin/{fallback_head}");
+                        if has_ref(project, &fallback_full).await? {
+                            let fallback_ref = format!("origin/{fallback_head}");
+                            tracing::warn!(
+                                "{err}; starting worker for {task} from existing local {fallback_ref}"
+                            );
+                            let branch = unique_branch(project, worker_branch(task), now).await?;
+                            return Ok(Some(WorkerWorktree {
+                                worktree: NewWorktree {
+                                    base: fallback_ref,
+                                    branch,
+                                },
+                                source: WorkerBase::TaskBranch,
+                                fetch_error: Some(err),
+                            }));
+                        }
+                    }
+                    tracing::warn!("{err}; falling back to default base for {task}");
+                    let (base, _) = resolve_base_with_fetch(project, base_branch).await?;
+                    let branch = unique_branch(project, worker_branch(task), now).await?;
+                    return Ok(Some(WorkerWorktree {
+                        worktree: NewWorktree { base, branch },
+                        source: WorkerBase::DefaultBase,
+                        fetch_error: Some(err),
+                    }));
+                }
+            }
+            let (base, default_fetch_error) = resolve_base_with_fetch(project, base_branch).await?;
+            let branch = unique_branch(project, worker_branch(task), now).await?;
+            Ok(Some(WorkerWorktree {
+                worktree: NewWorktree { base, branch },
+                source: WorkerBase::DefaultBase,
+                fetch_error: default_fetch_error,
+            }))
+        }
+        WorkerTarget::None => {
+            let (base, default_fetch_error) = resolve_base_with_fetch(project, base_branch).await?;
+            let branch = unique_branch(project, worker_branch(task), now).await?;
+            Ok(Some(WorkerWorktree {
+                worktree: NewWorktree { base, branch },
+                source: WorkerBase::DefaultBase,
+                fetch_error: default_fetch_error,
+            }))
+        }
+    }
+}
+
 /// The branch the review judge of `task` runs on when it is free.
 pub fn review_branch(task: &TaskId) -> String {
     format!("review/{task}")
@@ -3232,6 +3446,17 @@ async fn default_base_with_fetch(project: &Path) -> Result<(String, Option<Strin
 async fn has_ref(project: &Path, full: &str) -> Result<bool> {
     let out = git(project, &["rev-parse", "--verify", "--quiet", full], LOCAL).await?;
     Ok(out.ok)
+}
+
+async fn has_origin_remote(project: &Path) -> Result<bool> {
+    let out = git(project, &["remote", "get-url", "origin"], LOCAL).await?;
+    Ok(out.ok)
+}
+
+/// Whether `git fetch` failed solely because the requested ref does not exist on the remote
+/// (`LC_ALL=C` is forced by [`git`]).
+fn is_missing_remote_ref(stderr: &str) -> bool {
+    stderr.contains("couldn't find remote ref")
 }
 
 struct GitOutput {
@@ -5843,5 +6068,323 @@ mod tests {
         let events =
             std::fs::read_to_string(home.state_dir().join("worktree-events.jsonl")).unwrap();
         assert!(events.contains("\"action\":\"empty_worker_cleanup_failed\""));
+    }
+
+    #[derive(Clone, Default)]
+    struct TestLogBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for TestLogBuf {
+        type Writer = TestLogWriter;
+        fn make_writer(&'a self) -> Self::Writer {
+            TestLogWriter(Arc::clone(&self.0))
+        }
+    }
+
+    struct TestLogWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for TestLogWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn capture_test_warns() -> (Arc<Mutex<Vec<u8>>>, tracing::subscriber::DefaultGuard) {
+        let buf = TestLogBuf::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(buf.clone())
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        (buf.0, guard)
+    }
+
+    #[tokio::test]
+    async fn worker_worktree_with_target_prefers_pr_head_and_task_branches_over_default_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = clone(dir.path(), "main");
+        let origin = dir.path().join("origin");
+
+        // Create a configured working branch `fork`, a PR head branch `feat/pr-62`,
+        // a noted timestamped branch, and a canonical task branch on origin only.
+        run(&origin, &["checkout", "-b", "fork"]);
+        std::fs::write(origin.join("fork.txt"), "fork\n").unwrap();
+        run(&origin, &["add", "fork.txt"]);
+        run(&origin, &["commit", "--quiet", "-m", "fork commit"]);
+
+        run(&origin, &["checkout", "-b", "feat/pr-62"]);
+        std::fs::write(origin.join("pr.txt"), "pr-62\n").unwrap();
+        run(&origin, &["add", "pr.txt"]);
+        run(&origin, &["commit", "--quiet", "-m", "pr commit"]);
+
+        run(&origin, &["checkout", "-b", "task/app-30", "fork"]);
+        std::fs::write(origin.join("task.txt"), "canonical\n").unwrap();
+        run(&origin, &["add", "task.txt"]);
+        run(
+            &origin,
+            &["commit", "--quiet", "-m", "canonical task commit"],
+        );
+
+        run(
+            &origin,
+            &["checkout", "-b", "task/app-30-20261108-120000", "fork"],
+        );
+        std::fs::write(origin.join("noted.txt"), "noted\n").unwrap();
+        run(&origin, &["add", "noted.txt"]);
+        run(&origin, &["commit", "--quiet", "-m", "noted task commit"]);
+        run(&origin, &["checkout", "main"]);
+
+        // Pre-create local `task/app-30` to confirm collision suffixing still applies.
+        run(&repo, &["branch", "task/app-30", "origin/main"]);
+
+        let task: TaskId = "app-30".parse().unwrap();
+
+        // 1. Open PR target beats configured `base_branch = Some("fork")`.
+        let on_pr = worker_worktree_with_target(
+            &repo,
+            &task,
+            WorkerTarget::PullRequest("feat/pr-62"),
+            Some("fork"),
+            at(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(on_pr.source, WorkerBase::PullRequest);
+        assert_eq!(on_pr.fetch_error, None);
+        assert_eq!(on_pr.worktree.base, "origin/feat/pr-62");
+        assert_eq!(on_pr.worktree.branch, "task/app-30-20261108-132005");
+        run(&repo, &["rev-parse", "--verify", "origin/feat/pr-62"]);
+
+        // 2. Noted worker branch takes precedence over canonical `task/<id>` when both exist.
+        let candidates = vec![
+            "task/app-30-20261108-120000".to_owned(),
+            "task/app-30".to_owned(),
+        ];
+        let on_noted = worker_worktree_with_target(
+            &repo,
+            &task,
+            WorkerTarget::TaskBranches(&candidates),
+            Some("fork"),
+            at(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(on_noted.source, WorkerBase::TaskBranch);
+        assert_eq!(on_noted.fetch_error, None);
+        assert_eq!(on_noted.worktree.base, "origin/task/app-30-20261108-120000");
+
+        // 3. When noted branch is absent on origin, falls back to canonical `origin/task/<id>`.
+        let missing_noted = vec![
+            "task/app-30-20261108-000000".to_owned(),
+            "task/app-30".to_owned(),
+        ];
+        let on_canonical = worker_worktree_with_target(
+            &repo,
+            &task,
+            WorkerTarget::TaskBranches(&missing_noted),
+            Some("fork"),
+            at(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(on_canonical.source, WorkerBase::TaskBranch);
+        assert_eq!(on_canonical.fetch_error, None);
+        assert_eq!(on_canonical.worktree.base, "origin/task/app-30");
+
+        // 4. Fresh task whose remote branch does not exist falls back cleanly to configured base
+        // without warning.
+        let fresh_task: TaskId = "app-99".parse().unwrap();
+        let fresh_candidates = vec!["task/app-99".to_owned()];
+        let (logs, guard) = capture_test_warns();
+        let fresh = worker_worktree_with_target(
+            &repo,
+            &fresh_task,
+            WorkerTarget::TaskBranches(&fresh_candidates),
+            Some("fork"),
+            at(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        drop(guard);
+        let warn_text = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        assert!(
+            warn_text.is_empty(),
+            "fresh task without remote branch should not warn: {warn_text:?}"
+        );
+        assert_eq!(fresh.source, WorkerBase::DefaultBase);
+        assert_eq!(fresh.fetch_error, None);
+        assert_eq!(fresh.worktree.base, "origin/fork");
+        assert_eq!(fresh.worktree.branch, "task/app-99");
+
+        // 5. Invalid PR head name warns and falls back to configured base.
+        let (logs, guard) = capture_test_warns();
+        let invalid = worker_worktree_with_target(
+            &repo,
+            &fresh_task,
+            WorkerTarget::PullRequest("--upload-pack=evil"),
+            Some("fork"),
+            at(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        drop(guard);
+        let warn_text = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        assert!(
+            warn_text.contains("invalid PR head branch name"),
+            "expected warning for invalid PR head branch name, got: {warn_text:?}"
+        );
+        assert_eq!(invalid.source, WorkerBase::DefaultBase);
+        assert!(invalid.fetch_error.is_some());
+        assert_eq!(invalid.worktree.base, "origin/fork");
+    }
+
+    #[tokio::test]
+    async fn worker_worktree_with_target_warns_and_falls_back_cleanly_on_fetch_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = clone(dir.path(), "main");
+        let origin = dir.path().join("origin");
+
+        run(&origin, &["checkout", "-b", "fork"]);
+        run(
+            &origin,
+            &["commit", "--quiet", "--allow-empty", "-m", "fork"],
+        );
+        run(&origin, &["checkout", "-b", "feat/pr-62"]);
+        run(
+            &origin,
+            &["commit", "--quiet", "--allow-empty", "-m", "pr-62"],
+        );
+        run(&origin, &["checkout", "-b", "task/app-40", "fork"]);
+        run(
+            &origin,
+            &["commit", "--quiet", "--allow-empty", "-m", "task-40"],
+        );
+        run(&origin, &["checkout", "main"]);
+
+        // Populate local remote-tracking refs for `fork`, `feat/pr-62`, and `task/app-40`,
+        // then break the `origin` remote URL so subsequent fetches fail.
+        run(
+            &repo,
+            &[
+                "fetch",
+                "--quiet",
+                "origin",
+                "fork",
+                "feat/pr-62",
+                "task/app-40",
+            ],
+        );
+        run(
+            &repo,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                &dir.path().join("missing-origin").to_string_lossy(),
+            ],
+        );
+
+        let task: TaskId = "app-40".parse().unwrap();
+
+        // 1. PR fetch failure with existing local `origin/<head>`: warns and reuses local ref.
+        let (logs, guard) = capture_test_warns();
+        let pr_local = worker_worktree_with_target(
+            &repo,
+            &task,
+            WorkerTarget::PullRequest("feat/pr-62"),
+            Some("fork"),
+            at(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        drop(guard);
+        let warn_text = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        assert!(
+            warn_text.contains("origin/feat/pr-62") && warn_text.contains("existing local"),
+            "expected warn mentioning local fallback ref, got: {warn_text:?}"
+        );
+        assert_eq!(pr_local.source, WorkerBase::PullRequest);
+        assert_eq!(pr_local.worktree.base, "origin/feat/pr-62");
+        assert!(pr_local.fetch_error.is_some());
+
+        // 2. PR fetch failure without local `origin/<head>`: warns and falls back to default/base.
+        let (logs, guard) = capture_test_warns();
+        let pr_default = worker_worktree_with_target(
+            &repo,
+            &task,
+            WorkerTarget::PullRequest("feat/unfetched"),
+            Some("fork"),
+            at(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        drop(guard);
+        let warn_text = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        assert!(
+            warn_text.contains("origin/feat/unfetched")
+                && warn_text.contains("falling back to default base"),
+            "expected warn mentioning default base fallback, got: {warn_text:?}"
+        );
+        assert_eq!(pr_default.source, WorkerBase::DefaultBase);
+        assert_eq!(pr_default.worktree.base, "origin/fork");
+        assert!(pr_default.fetch_error.is_some());
+
+        // 3. TaskBranch fetch failure with existing local `origin/task/<id>`: warns and reuses it.
+        let task_candidates = vec!["task/app-40".to_owned()];
+        let (logs, guard) = capture_test_warns();
+        let tb_local = worker_worktree_with_target(
+            &repo,
+            &task,
+            WorkerTarget::TaskBranches(&task_candidates),
+            Some("fork"),
+            at(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        drop(guard);
+        let warn_text = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        assert!(
+            warn_text.contains("origin/task/app-40") && warn_text.contains("existing local"),
+            "expected warn mentioning local task branch fallback, got: {warn_text:?}"
+        );
+        assert_eq!(tb_local.source, WorkerBase::TaskBranch);
+        assert_eq!(tb_local.worktree.base, "origin/task/app-40");
+        assert!(tb_local.fetch_error.is_some());
+
+        // 4. TaskBranch fetch failure without local `origin/task/<id>`: warns and falls back to base.
+        let missing_candidates = vec!["task/app-99".to_owned()];
+        let (logs, guard) = capture_test_warns();
+        let tb_default = worker_worktree_with_target(
+            &repo,
+            &task,
+            WorkerTarget::TaskBranches(&missing_candidates),
+            Some("fork"),
+            at(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        drop(guard);
+        let warn_text = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        assert!(
+            warn_text.contains("origin/task/app-99")
+                && warn_text.contains("falling back to default base"),
+            "expected warn mentioning default base fallback, got: {warn_text:?}"
+        );
+        assert_eq!(tb_default.source, WorkerBase::DefaultBase);
+        assert_eq!(tb_default.worktree.base, "origin/fork");
+        assert!(tb_default.fetch_error.is_some());
     }
 }
