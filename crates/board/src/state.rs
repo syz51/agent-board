@@ -75,6 +75,11 @@ pub struct AgentLocal {
     /// Cleared at turn boundaries ([`AgentLocal::end_turn_hold`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_halt: Option<String>,
+    /// One-step closing window active before a mid-turn hook halt ends the turn
+    /// (`agent-board-619`). While set, `PreToolUse` allows only `handoff_set`, `task_note`,
+    /// and `task_add` and refuses every other tool; cleared at turn boundaries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closing_step: Option<ClosingStep>,
     /// Active primary Antigravity `conversationId` recorded at `SessionStart`, used to
     /// distinguish mid-turn `invoke_subagent` conversations sharing the parent's `T3CODE_THREAD_ID`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -110,6 +115,30 @@ pub struct AgentLocal {
     pub registered: bool,
 }
 
+/// One-step closing window before a mid-turn hook halt ends the turn (`agent-board-619`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClosingStep {
+    /// Human-readable cause of the hold (e.g. `factory paused`).
+    pub cause: String,
+    /// Halt reason shown when the closing step finishes and the turn stops.
+    pub halt_reason: String,
+    /// When the hold that triggered this closing step started (`held_since`), if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_since: Option<Timestamp>,
+    /// Paused board slugs that triggered this hold (empty for stand-down/usage-only holds).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boards: Vec<BoardSlug>,
+    /// Whether the closing-step hold message has been delivered to the model.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prompt_delivered: bool,
+    /// Whether at least one closing-step board write tool has passed `PreToolUse`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub used: bool,
+    /// Whether the server stop record has already been sent for this halt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stop_recorded: bool,
+}
+
 /// An overlap alert the hooks showed: a peer's lease or edit of a path in a repo, as of `at`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ShownOverlap {
@@ -142,6 +171,7 @@ impl AgentLocal {
         self.last_turn_seen_at = None;
         self.last_turn_hold_told = false;
         self.pending_halt = None;
+        self.closing_step = None;
     }
 
     /// Ends the active turn at `Stop`, clearing `turn_seen_at`, `hold_told`, and
@@ -157,6 +187,7 @@ impl AgentLocal {
         self.turn_active_at = None;
         self.hold_told = false;
         self.pending_halt = None;
+        self.closing_step = None;
     }
 
     /// Queues mid-turn context for delivery on the next `UserPromptSubmit` / `PreInvocation`

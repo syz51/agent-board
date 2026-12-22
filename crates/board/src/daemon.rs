@@ -424,8 +424,18 @@ pub struct WatchState {
     pub pause_interrupts: BTreeMap<BoardSlug, PauseInterruptState>,
 }
 
+/// A live T3 thread stopped during a board's pause spell (by daemon interrupt or hook
+/// halt), queued for a resume wake-up when the board returns to `active` (`agent-board-619`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoppedThread {
+    pub stopped_at: Timestamp,
+    pub cause: String,
+    #[serde(default)]
+    pub closing_step_ran: bool,
+}
+
 /// Which active runs and held T3 threads on this device have already been cancelled or
-/// interrupted for a board's current pause spell (`agent-board-696`).
+/// interrupted for a board's current pause spell (`agent-board-696`, `agent-board-619`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PauseInterruptState {
     /// When this pause spell began (from the `board_updated` event or `Board::paused_at`).
@@ -434,9 +444,18 @@ pub struct PauseInterruptState {
     /// Managed run ids already cancelled during this pause spell.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub runs: BTreeSet<RunId>,
-    /// Held T3 thread ids already interrupted during this pause spell.
+    /// Held T3 thread ids already interrupted (or cancelled as managed runs) during this
+    /// pause spell.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub threads: BTreeSet<String>,
+    /// T3 thread ids of cancelled managed runs whose worktrees were cleaned up (skipped by
+    /// `board resume` wake-ups).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub cancelled_run_threads: BTreeSet<String>,
+    /// Live T3 threads stopped during this pause spell (by daemon interrupt or hook halt)
+    /// to wake when the board returns to `active`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub stopped_threads: BTreeMap<AgentId, StoppedThread>,
 }
 
 /// One pull-claimed managed [`board_proto::Run`] currently supervised by this daemon.
@@ -790,6 +809,15 @@ pub enum WakeAbout {
     /// A server-routed sticky wake (`GET /v1/devices/{name}/wakes`) persisted in
     /// `daemon.db`'s `unsure_sends` before delivery via `Runner::send`.
     Sticky { wake_id: i64, wake_kind: String },
+    /// For a T3 thread stopped while `board` was paused (by daemon interrupt or hook halt):
+    /// wakes it on `board resume` so its first step is to write its handoff and file
+    /// findings from its transcript before continuing (`agent-board-619`).
+    Resumed {
+        stopped_at: Timestamp,
+        cause: String,
+        #[serde(default)]
+        closing_step_ran: bool,
+    },
 }
 
 impl WakeAbout {
@@ -800,6 +828,7 @@ impl WakeAbout {
             Self::Answered { .. } => "answered",
             Self::Idle { .. } => "idle",
             Self::Sticky { .. } => "sticky",
+            Self::Resumed { .. } => "resumed",
         }
     }
 
@@ -1090,7 +1119,8 @@ impl Seen {
         self.agent.state == AgentState::Ended
             && self.thread == ThreadCheck::NotAsked
             && &self.agent.device == device
-            && self.agent.id.source() == runner_source
+            && (self.agent.id.source() == runner_source
+                || self.agent.id.source() == AgentSource::T3)
     }
 }
 
@@ -1170,7 +1200,7 @@ impl Reach {
         if &agent.device != device {
             return Self::Never(Unreachable::Elsewhere);
         }
-        if agent.id.source() != runner_source {
+        if agent.id.source() != runner_source && agent.id.source() != AgentSource::T3 {
             return Self::Never(Unreachable::NotT3);
         }
         if seen.thread == ThreadCheck::Gone {
@@ -8337,6 +8367,7 @@ impl<T: T3 + 'static> Daemon<T> {
                 paused_until: None,
                 said: None,
                 token_usage,
+                stop: None,
             };
             match self
                 .client()
@@ -8851,17 +8882,111 @@ impl<T: T3 + 'static> Daemon<T> {
         true
     }
 
-    /// Re-arms pause-interruption state for boards that left [`BoardStatus::Paused`] and
-    /// cancels/interrupts active managed runs and held T3 threads on this device for every
-    /// currently paused board (`agent-board-696`).
-    async fn reconcile_paused_boards(&mut self, boards: &[Board], now: Timestamp) {
-        let before = self.state.pause_interrupts.len();
-        self.state.pause_interrupts.retain(|slug, _| {
-            self.boards
-                .get(slug)
-                .is_some_and(|b| b.status == BoardStatus::Paused)
+    /// Sends a best-effort stop record to `POST /v1/agents/{id}/state` so the server updates
+    /// the interrupted agent to `state` (`ended` for cancelled ACP managed runs, `idle` for
+    /// T3 runs and threads) and adds a durable stop note (time, cause, thread link,
+    /// `closing step ran: no`) to every task the agent owns in `doing` (`agent-board-619`).
+    async fn record_agent_stop_on_server(
+        &self,
+        agent_id: &AgentId,
+        state: AgentState,
+        board: &BoardSlug,
+        cause: &str,
+        thread_link: Option<String>,
+        now: Timestamp,
+    ) {
+        let valid_link = thread_link.filter(|link| {
+            link.starts_with(board_proto::T3_LINK_PREFIX)
+                && link.len() > board_proto::T3_LINK_PREFIX.len()
+                && !link.chars().any(char::is_whitespace)
         });
-        if self.state.pause_interrupts.len() != before {
+        let update = board_proto::AgentStateUpdate {
+            state,
+            paused_until: None,
+            said: None,
+            token_usage: None,
+            stop: Some(board_proto::AgentStopRecord {
+                cause: cause.to_owned(),
+                closing_step_ran: false,
+                at: Some(now),
+                thread_link: valid_link,
+                boards: vec![board.clone()],
+            }),
+        };
+        if let Err(err) = self
+            .client()
+            .with_agent(Some(agent_id.clone()))
+            .set_state(agent_id, &update)
+            .await
+        {
+            tracing::warn!(
+                "recording stop note on server for interrupted agent {agent_id} on {board}: {err:#}"
+            );
+        }
+    }
+
+    /// Re-arms `pause_interrupts` for `slug` when it returns to [`BoardStatus::Active`] and
+    /// queues a [`WakeAbout::Resumed`] wake-up for each live stopped thread (`agent-board-619`).
+    fn resume_stopped_threads(&mut self, slug: &BoardSlug, now: Timestamp) {
+        let Some(entry) = self.state.pause_interrupts.remove(slug) else {
+            return;
+        };
+        let _ = self
+            .db
+            .save_kv_json("pause_interrupts", &self.state.pause_interrupts, now);
+        for (agent, stopped) in entry.stopped_threads {
+            if entry.cancelled_run_threads.contains(agent.native()) {
+                continue;
+            }
+            self.queue(
+                agent,
+                Wake {
+                    board: slug.clone(),
+                    about: WakeAbout::Resumed {
+                        stopped_at: stopped.stopped_at,
+                        cause: stopped.cause,
+                        closing_step_ran: stopped.closing_step_ran,
+                    },
+                    queued_at: now,
+                    forwarded: false,
+                    resent: false,
+                },
+            );
+        }
+    }
+
+    /// Re-arms pause-interruption state for boards that left [`BoardStatus::Paused`] (queuing
+    /// resume wake-ups for boards that returned to [`BoardStatus::Active`]) and cancels or
+    /// interrupts active managed runs and held T3 threads on this device for every currently
+    /// paused board (`agent-board-696`, `agent-board-619`).
+    async fn reconcile_paused_boards(&mut self, boards: &[Board], now: Timestamp) {
+        let left_pause: Vec<(BoardSlug, bool)> = self
+            .state
+            .pause_interrupts
+            .keys()
+            .filter(|slug| {
+                !self
+                    .boards
+                    .get(*slug)
+                    .is_some_and(|b| b.status == BoardStatus::Paused)
+            })
+            .map(|slug| {
+                let active = self
+                    .boards
+                    .get(slug)
+                    .is_some_and(|b| b.status == BoardStatus::Active);
+                (slug.clone(), active)
+            })
+            .collect();
+        let mut removed_non_active = false;
+        for (slug, became_active) in left_pause {
+            if became_active {
+                self.resume_stopped_threads(&slug, now);
+            } else if self.state.pause_interrupts.remove(&slug).is_some() {
+                removed_non_active = true;
+            }
+        }
+        if removed_non_active {
             let _ = self
                 .db
                 .save_kv_json("pause_interrupts", &self.state.pause_interrupts, now);
@@ -8895,6 +9020,8 @@ impl<T: T3 + 'static> Daemon<T> {
                         paused_at: observed_paused_at,
                         runs: BTreeSet::new(),
                         threads: BTreeSet::new(),
+                        cancelled_run_threads: BTreeSet::new(),
+                        stopped_threads: BTreeMap::new(),
                     }
                 });
             if let Some(ts) = observed_paused_at {
@@ -8903,6 +9030,8 @@ impl<T: T3 + 'static> Daemon<T> {
                         entry.paused_at = Some(ts);
                         entry.runs.clear();
                         entry.threads.clear();
+                        entry.cancelled_run_threads.clear();
+                        entry.stopped_threads.clear();
                         pause_state_dirty = true;
                     }
                     None => {
@@ -8940,6 +9069,7 @@ impl<T: T3 + 'static> Daemon<T> {
                     && let Some(ref nid) = run.native_id
                 {
                     entry.threads.insert(nid.clone());
+                    entry.cancelled_run_threads.insert(nid.clone());
                 }
                 pause_state_dirty = true;
             }
@@ -9102,6 +9232,15 @@ impl<T: T3 + 'static> Daemon<T> {
                 }
             }
             let _ = self.db.remove_resource(&format!("run:{run_id}"));
+            if let Some(ref agent_id) = run.agent_id {
+                let target_state = if run.runner == "acp" {
+                    AgentState::Ended
+                } else {
+                    AgentState::Idle
+                };
+                self.record_agent_stop_on_server(agent_id, target_state, board, &reason, None, now)
+                    .await;
+            }
             self.state.managed_runs.remove(&run_id);
             managed_changed = true;
             let _ = self.enqueue_transcript_archive(&run_id, Some(run.board.clone()), now);
@@ -9303,16 +9442,23 @@ impl<T: T3 + 'static> Daemon<T> {
                     }),
                     now,
                 );
-                match tokio::time::timeout(WAKE_SEND_TIMEOUT, self.t3.interrupt(&thread_id)).await {
+                let interrupted_ok = match tokio::time::timeout(
+                    WAKE_SEND_TIMEOUT,
+                    self.t3.interrupt(&thread_id),
+                )
+                .await
+                {
                     Ok(Ok(())) => {
                         tracing::info!(
                             "interrupted held T3 thread {thread_id} because board {board} paused"
                         );
+                        true
                     }
                     Ok(Err(err)) => {
                         tracing::warn!(
                             "interrupting held T3 thread {thread_id} on paused board {board}: {err:#}"
                         );
+                        false
                     }
                     Err(_) => {
                         tracing::warn!(
@@ -9320,7 +9466,38 @@ impl<T: T3 + 'static> Daemon<T> {
                              timed out after {}s",
                             WAKE_SEND_TIMEOUT.as_secs()
                         );
+                        false
                     }
+                };
+                if interrupted_ok {
+                    if let Some(entry) = self.state.pause_interrupts.get_mut(board) {
+                        entry.stopped_threads.insert(
+                            agent_id.clone(),
+                            StoppedThread {
+                                stopped_at: now,
+                                cause: reason.clone(),
+                                closing_step_ran: false,
+                            },
+                        );
+                        pause_state_dirty = true;
+                    }
+                    let link = tokio::time::timeout(
+                        self.timing.thread_check,
+                        self.t3.thread_link(&thread_id),
+                    )
+                    .await
+                    .ok()
+                    .and_then(std::result::Result::ok)
+                    .flatten();
+                    self.record_agent_stop_on_server(
+                        &agent_id,
+                        AgentState::Idle,
+                        board,
+                        &reason,
+                        link,
+                        now,
+                    )
+                    .await;
                 }
                 self.t3.invalidate_running_cache();
             }
@@ -10130,6 +10307,45 @@ impl<T: T3 + 'static> Daemon<T> {
         }
     }
 
+    async fn agent_thread_status(
+        &self,
+        agent: &AgentId,
+        project: Option<&Path>,
+    ) -> Result<RunnerStatus> {
+        if agent.source() == AgentSource::T3 && self.runner.kind() != "t3" {
+            let thread = agent.native();
+            return match tokio::time::timeout(self.timing.thread_check, self.t3.thread_info(thread))
+                .await
+            {
+                Ok(Ok(Some(info))) => Ok(RunnerStatus {
+                    state: if info.archived {
+                        crate::runner::RunnerState::Gone
+                    } else if info.busy {
+                        crate::runner::RunnerState::Running
+                    } else {
+                        crate::runner::RunnerState::Idle
+                    },
+                    runnable: info.runnable(project),
+                    busy: info.busy,
+                    runtime: Some(info.runtime),
+                    workdir: info.worktree,
+                    runs: info.runs,
+                }),
+                Ok(Ok(None)) => Ok(RunnerStatus {
+                    state: crate::runner::RunnerState::Gone,
+                    runnable: false,
+                    busy: false,
+                    runtime: None,
+                    workdir: None,
+                    runs: None,
+                }),
+                Ok(Err(err)) => Err(err),
+                Err(_) => Err(TimedOut(format!("t3 status {thread}")).into()),
+            };
+        }
+        self.thread_status(agent.native(), project).await
+    }
+
     /// Safely cleans up a daemon-managed worktree once its run has ended, logging errors
     /// without failing the reconcile.
     pub(super) async fn cleanup_worktree(&self, worktree_id: &str, now: Timestamp) {
@@ -10503,7 +10719,7 @@ impl<T: T3 + 'static> Daemon<T> {
     /// [`Timing::thread_check`]; `None` when the runner no longer knows the run/thread.
     async fn read_messages(&self, agent: &AgentId) -> Result<Option<crate::t3::RecentMessages>> {
         let (runner, handle) = self.resolve_runner_for_agent(agent);
-        if runner.kind() == "t3" {
+        if runner.kind() == "t3" || agent.source() == AgentSource::T3 {
             return tokio::time::timeout(
                 self.timing.thread_check,
                 self.t3.recent_messages(&handle.native_id),
@@ -11914,6 +12130,80 @@ impl<T: T3 + 'static> Daemon<T> {
                 let at = self.state.usage_stops.entry(agent).or_insert(event.at);
                 *at = (*at).max(event.at);
             }
+            // Track local T3 threads halted by hooks while a board is paused so `board resume`
+            // wakes them too (`agent-board-619`).
+            if let Some(stop) = event.payload.get("stop").filter(|v| v.is_object())
+                && let Ok(agent) = event.actor.parse::<AgentId>()
+                && agent.source() == AgentSource::T3
+            {
+                let same_device = stop
+                    .get("device")
+                    .and_then(|v| v.as_str())
+                    .map(|d| d == self.ctx.device.as_str())
+                    .unwrap_or_else(|| {
+                        self.agents
+                            .get(&agent)
+                            .is_some_and(|s| s.agent.device == self.ctx.device)
+                    });
+                if same_device {
+                    let stopped_at = stop
+                        .get("at")
+                        .and_then(|v| serde_json::from_value::<Timestamp>(v.clone()).ok())
+                        .unwrap_or(event.at);
+                    let cause = stop
+                        .get("cause")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("board paused")
+                        .to_owned();
+                    let closing_step_ran = stop
+                        .get("closing_step_ran")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let mut dirty = false;
+                    if let Some(boards) = stop.get("boards").and_then(|v| v.as_array()) {
+                        for slug in boards
+                            .iter()
+                            .filter_map(|v| v.as_str())
+                            .filter_map(|s| s.parse::<BoardSlug>().ok())
+                        {
+                            let paused_at = match self.boards.get(&slug) {
+                                Some(b) if b.status == BoardStatus::Paused => b.paused_at,
+                                _ => continue,
+                            };
+                            let entry =
+                                self.state.pause_interrupts.entry(slug).or_insert_with(|| {
+                                    PauseInterruptState {
+                                        paused_at,
+                                        ..Default::default()
+                                    }
+                                });
+                            if entry.cancelled_run_threads.contains(agent.native()) {
+                                continue;
+                            }
+                            entry
+                                .stopped_threads
+                                .entry(agent.clone())
+                                .and_modify(|existing| {
+                                    existing.stopped_at = existing.stopped_at.max(stopped_at);
+                                    existing.closing_step_ran |= closing_step_ran;
+                                })
+                                .or_insert_with(|| StoppedThread {
+                                    stopped_at,
+                                    cause: cause.clone(),
+                                    closing_step_ran,
+                                });
+                            dirty = true;
+                        }
+                    }
+                    if dirty {
+                        let _ = self.db.save_kv_json(
+                            "pause_interrupts",
+                            &self.state.pause_interrupts,
+                            now,
+                        );
+                    }
+                }
+            }
             // Back at work: a notice that it was away no longer holds.
             if event.payload["to"] == "running"
                 && let Ok(agent) = event.actor.parse::<AgentId>()
@@ -11953,7 +12243,9 @@ impl<T: T3 + 'static> Daemon<T> {
                     }
                     board.paused_at = None;
                 }
-                if self.state.pause_interrupts.remove(slug).is_some() {
+                if status_str == "active" {
+                    self.resume_stopped_threads(slug, now);
+                } else if self.state.pause_interrupts.remove(slug).is_some() {
                     let _ =
                         self.db
                             .save_kv_json("pause_interrupts", &self.state.pause_interrupts, now);
@@ -12914,7 +13206,7 @@ impl<T: T3 + 'static> Daemon<T> {
             // Its folder: the worktree T3 names, else the one its session registered from.
             let _permit = reads.acquire().await;
             seen.thread = match self
-                .thread_status(agent.native(), registered.as_deref().map(Path::new))
+                .agent_thread_status(agent, registered.as_deref().map(Path::new))
                 .await
             {
                 Ok(status) => {
@@ -12956,7 +13248,7 @@ impl<T: T3 + 'static> Daemon<T> {
                     Some(status) => Ok(status),
                     None => {
                         let _permit = reads.acquire().await;
-                        self.thread_status(agent.native(), registered.as_deref().map(Path::new))
+                        self.agent_thread_status(agent, registered.as_deref().map(Path::new))
                             .await
                     }
                 };
@@ -13334,10 +13626,37 @@ impl<T: T3 + 'static> Daemon<T> {
         unheard
     }
 
-    /// Sends `message` to `agent`'s run through the active [`Runner`] with `mode`; on a
-    /// failure, asks [`Runner::status`] whether the run is gone.
+    /// Sends `message` to `agent`'s run through the active [`Runner`] (or directly through
+    /// `self.t3` for local `t3:` threads when the default managed runner is not `t3`) with
+    /// `mode`; on a failure, checks whether the thread/run is gone.
     async fn send_wake(&self, agent: &AgentId, message: &str, mode: SendMode) -> Sent {
         let thread = agent.native();
+        if agent.source() == AgentSource::T3 && self.runner.kind() != "t3" {
+            let err = match tokio::time::timeout(
+                WAKE_SEND_TIMEOUT,
+                self.t3.send_with_mode(thread, message, mode),
+            )
+            .await
+            {
+                Ok(Ok(())) => {
+                    self.t3.invalidate_running_cache();
+                    return Sent::Delivered;
+                }
+                Ok(Err(err)) if err.downcast_ref::<TimedOut>().is_some() => {
+                    return Sent::MaybeDelivered(err);
+                }
+                Ok(Err(err)) => err,
+                Err(_) => {
+                    return Sent::MaybeDelivered(TimedOut(format!("t3 send {thread}")).into());
+                }
+            };
+            return match tokio::time::timeout(WAKE_SEND_TIMEOUT, self.t3.thread_info(thread)).await
+            {
+                Ok(Ok(Some(info))) if !info.runnable(None) => Sent::Gone(err),
+                Ok(Ok(None)) => Sent::Gone(err),
+                _ => Sent::Failed(err),
+            };
+        }
         let handle = RunHandle::new(self.runner.kind(), thread).with_agent_id(agent.clone());
         let msg = SteerMessage::new(message).with_mode(mode);
         let err =
@@ -13970,6 +14289,25 @@ impl<T: T3 + 'static> Daemon<T> {
                         task.id
                     )
                 })
+            }
+            WakeAbout::Resumed {
+                stopped_at,
+                cause,
+                closing_step_ran,
+            } => {
+                let at = stopped_at.format("%Y-%m-%d %H:%MZ");
+                let closing = if *closing_step_ran {
+                    "Your closing step ran before stopping; still verify your handoff and any \
+                     unfiled findings from your transcript first."
+                } else {
+                    "No closing step ran before stopping."
+                };
+                Some(format!(
+                    "board {slug} resumed (stopped at {at}: {cause}; {closing}). First, before \
+                     continuing your work, review your transcript from before the stop, write \
+                     your handoff (handoff_set), and file any unfiled findings or sub-tasks \
+                     (task_note, task_add). Then continue."
+                ))
             }
             // Queued for another agent than the one it is about (or handled via sticky wakes).
             WakeAbout::Idle { .. } | WakeAbout::Answered { .. } | WakeAbout::Sticky { .. } => None,
@@ -20019,6 +20357,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                     paused_until: None,
                     said: None,
                     token_usage: None,
+                    stop: None,
                 },
             )
             .await
@@ -20173,6 +20512,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                             paused_until: None,
                             said: None,
                             token_usage: None,
+                            stop: None,
                         },
                     )
                     .await

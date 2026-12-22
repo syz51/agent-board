@@ -491,6 +491,7 @@ async fn make_reviewed_task(
                 paused_until: None,
                 said: None,
                 token_usage: None,
+                stop: None,
             },
         )
         .await
@@ -908,6 +909,7 @@ async fn deterministic_runner_merges_and_housekeeping_with_zero_llm_spawns() {
                 paused_until: None,
                 said: None,
                 token_usage: None,
+                stop: None,
             },
         )
         .await
@@ -1043,6 +1045,7 @@ async fn housekeeping_answer_gone_asker_reopens_ownerless_blocked_task() {
                 paused_until: None,
                 said: None,
                 token_usage: None,
+                stop: None,
             },
         )
         .await
@@ -3106,6 +3109,7 @@ async fn pull_dispatch_prepacks_worker_review_verdict_and_goal_with_static_prefi
                 paused_until: None,
                 said: None,
                 token_usage: None,
+                stop: None,
             },
         )
         .await
@@ -3755,6 +3759,7 @@ async fn shared_pr_holds_merge_until_every_task_passes_same_head_and_holds_on_fa
                 paused_until: None,
                 said: None,
                 token_usage: None,
+                stop: None,
             },
         )
         .await
@@ -4072,6 +4077,7 @@ async fn shared_pr_holds_merge_until_every_task_passes_same_head_and_holds_on_fa
                 paused_until: None,
                 said: None,
                 token_usage: None,
+                stop: None,
             },
         )
         .await
@@ -4318,6 +4324,7 @@ async fn pull_review_fast_spawn_failure_backs_off_across_ticks_clears_on_update_
                 paused_until: None,
                 said: None,
                 token_usage: None,
+                stop: None,
             },
         )
         .await
@@ -4400,6 +4407,7 @@ async fn pull_review_fast_spawn_failure_backs_off_across_ticks_clears_on_update_
                 paused_until: None,
                 said: None,
                 token_usage: None,
+                stop: None,
             },
         )
         .await
@@ -4478,6 +4486,7 @@ async fn pull_review_fast_spawn_failure_backs_off_across_ticks_clears_on_update_
                 paused_until: None,
                 said: None,
                 token_usage: None,
+                stop: None,
             },
         )
         .await
@@ -5265,6 +5274,7 @@ async fn pull_review_skips_acp_judge_on_conflicting_pr_and_bounces_to_conflict_r
                 paused_until: None,
                 said: None,
                 token_usage: None,
+                stop: None,
             },
         )
         .await
@@ -5482,6 +5492,7 @@ async fn pull_review_does_not_bounce_clean_unknown_merged_or_gh_error_prs() {
                 paused_until: None,
                 said: None,
                 token_usage: None,
+                stop: None,
             },
         )
         .await
@@ -5652,6 +5663,7 @@ async fn legacy_review_skips_judge_on_conflicting_pr_and_reopens_for_rework() {
                 paused_until: None,
                 said: None,
                 token_usage: None,
+                stop: None,
             },
         )
         .await
