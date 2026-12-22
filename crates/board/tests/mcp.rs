@@ -1925,3 +1925,272 @@ fn task_claim_and_task_add_claim_remind_that_a_handoff_is_due() {
         "{added_open}"
     );
 }
+
+#[test]
+fn lease_paths_accepts_paths_and_id_aliases_while_rejecting_unknown_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start();
+    stub.on(
+        &format!("GET /v1/agents/{}", enc("t3:thread-1")),
+        agent_fixture("t3:thread-1", DEVICE, board_proto::AgentState::Running),
+    );
+    let lease = board_proto::Lease {
+        id: 11,
+        agent: "t3:thread-1".parse().unwrap(),
+        task: Some("factory-12".parse().unwrap()),
+        repo: "github.com/acme/dotfiles".to_owned(),
+        glob: "crates/board/src/mcp.rs".into(),
+        expires_at: at(),
+        created_at: None,
+    };
+    stub.on(
+        "POST /v1/leases",
+        json!({"leases": [lease], "conflicts": []}),
+    );
+
+    let home = home_for(dir.path(), &stub.url);
+    let cwd = git_repo(dir.path(), "git@github.com:acme/dotfiles.git");
+    let mut mcp = Mcp::start(&home, &cwd);
+    mcp.request(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}),
+    );
+    mcp.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    // Canonical schema names remain `globs` and `task`; aliases are not advertised.
+    let list = mcp.request(2, "tools/list", json!({}));
+    let lease_tool = list["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "lease_paths")
+        .unwrap();
+    let props = &lease_tool["inputSchema"]["properties"];
+    assert!(props["globs"].is_object());
+    assert!(props["task"].is_object());
+    assert!(props["paths"].is_null());
+    assert!(props["id"].is_null());
+    assert_eq!(lease_tool["inputSchema"]["additionalProperties"], false);
+    assert_eq!(lease_tool["inputSchema"]["required"], json!(["globs"]));
+
+    // `paths` aliases `globs` (without task).
+    let by_paths = mcp.call(
+        3,
+        "lease_paths",
+        json!({"paths": ["crates/board/src/mcp.rs"]}),
+    );
+    assert_ne!(by_paths["isError"], true, "{by_paths}");
+    let req = stub.requests_to("POST /v1/leases").pop().unwrap();
+    assert_eq!(req.body["globs"], json!(["crates/board/src/mcp.rs"]));
+    assert!(req.body.get("task").is_none() || req.body["task"].is_null());
+
+    // `paths` + `id` both map to canonical `globs` + `task`.
+    let by_both = mcp.call(
+        4,
+        "lease_paths",
+        json!({"paths": ["crates/board/src/mcp.rs"], "id": "factory-12"}),
+    );
+    assert_ne!(by_both["isError"], true, "{by_both}");
+    let req = stub.requests_to("POST /v1/leases").pop().unwrap();
+    assert_eq!(req.body["globs"], json!(["crates/board/src/mcp.rs"]));
+    assert_eq!(req.body["task"], json!("factory-12"));
+
+    // Canonical `globs` + alias `id`.
+    let by_id = mcp.call(
+        5,
+        "lease_paths",
+        json!({"globs": ["crates/board/tests/mcp.rs"], "id": "factory-12"}),
+    );
+    assert_ne!(by_id["isError"], true, "{by_id}");
+    let req = stub.requests_to("POST /v1/leases").pop().unwrap();
+    assert_eq!(req.body["globs"], json!(["crates/board/tests/mcp.rs"]));
+    assert_eq!(req.body["task"], json!("factory-12"));
+
+    // Alias `paths` + canonical `task`.
+    let by_paths_task = mcp.call(
+        6,
+        "lease_paths",
+        json!({"paths": ["crates/board/src/mcp.rs"], "task": "factory-12"}),
+    );
+    assert_ne!(by_paths_task["isError"], true, "{by_paths_task}");
+    let req = stub.requests_to("POST /v1/leases").pop().unwrap();
+    assert_eq!(req.body["globs"], json!(["crates/board/src/mcp.rs"]));
+    assert_eq!(req.body["task"], json!("factory-12"));
+
+    let sent_before_errors = stub.requests_to("POST /v1/leases").len();
+    assert_eq!(sent_before_errors, 4);
+
+    // Passing both canonical and alias for the same field is rejected.
+    let dup_globs = mcp.call(7, "lease_paths", json!({"globs": ["a"], "paths": ["b"]}));
+    assert_eq!(dup_globs["isError"], true, "{dup_globs}");
+    assert!(text(&dup_globs).contains("duplicate field"), "{dup_globs}");
+
+    let dup_task = mcp.call(
+        8,
+        "lease_paths",
+        json!({"globs": ["a"], "task": "factory-12", "id": "factory-13"}),
+    );
+    assert_eq!(dup_task["isError"], true, "{dup_task}");
+    assert!(text(&dup_task).contains("duplicate field"), "{dup_task}");
+
+    // Invalid task id via alias `id` still fails TaskId validation.
+    let bad_id = mcp.call(9, "lease_paths", json!({"paths": ["a"], "id": "not an id"}));
+    assert_eq!(bad_id["isError"], true, "{bad_id}");
+    assert!(
+        text(&bad_id).starts_with("error: invalid arguments:"),
+        "{bad_id}"
+    );
+
+    // Other unknown fields are still refused before hitting the server, listing canonical args.
+    for (req_id, args, bad_key) in [
+        (10, json!({"paths": ["a"], "bogus": true}), "bogus"),
+        (
+            11,
+            json!({"globs": ["a"], "task_id": "factory-12"}),
+            "task_id",
+        ),
+    ] {
+        let refused = mcp.call(req_id, "lease_paths", args);
+        assert_eq!(refused["isError"], true, "{refused}");
+        let msg = text(&refused);
+        assert!(
+            msg.contains(&format!("lease_paths has no argument `{bad_key}`")),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("it accepts globs, task, dir, ttl_secs, agent."),
+            "{msg}"
+        );
+    }
+    assert_eq!(
+        stub.requests_to("POST /v1/leases").len(),
+        sent_before_errors
+    );
+}
+
+#[test]
+fn handoff_set_ignores_optional_task_id_aliases_while_rejecting_unknown_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start();
+    let agent_path = enc("t3:thread-1");
+    stub.on(
+        &format!("GET /v1/agents/{agent_path}"),
+        agent_fixture("t3:thread-1", DEVICE, board_proto::AgentState::Running),
+    );
+    stub.on_status(
+        &format!("GET /v1/agents/{agent_path}/handoff"),
+        404,
+        json!({"code": "not_found", "message": "no handoff", "next": "set one"}),
+    );
+    let saved = board_proto::Handoff {
+        agent: "t3:thread-1".parse().unwrap(),
+        now: "working".into(),
+        next: "run tests".into(),
+        blockers: String::new(),
+        version: 1,
+        updated_at: at(),
+        last_change_at: None,
+    };
+    stub.on(&format!("PUT /v1/agents/{agent_path}/handoff"), &saved);
+
+    let home = home_for(dir.path(), &stub.url);
+    let cwd = dir.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let mut mcp = Mcp::start(&home, &cwd);
+    mcp.request(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}),
+    );
+    mcp.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    // Canonical schema names remain `now`, `next`, `blockers`; ignored keys are not advertised.
+    let list = mcp.request(2, "tools/list", json!({}));
+    let handoff_tool = list["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "handoff_set")
+        .unwrap();
+    let props = &handoff_tool["inputSchema"]["properties"];
+    assert!(props["now"].is_object());
+    assert!(props["next"].is_object());
+    assert!(props["blockers"].is_object());
+    assert!(props["task"].is_null());
+    assert!(props["id"].is_null());
+    assert!(props["task_id"].is_null());
+    assert_eq!(handoff_tool["inputSchema"]["additionalProperties"], false);
+    assert_eq!(
+        handoff_tool["inputSchema"]["required"],
+        json!(["now", "next"])
+    );
+
+    // Optional `task`, `id`, and `task_id` are accepted and ignored.
+    let cases = [
+        (
+            3,
+            json!({"now": "working", "next": "run tests", "task": "factory-12"}),
+        ),
+        (
+            4,
+            json!({"now": "working", "next": "run tests", "id": "factory-12"}),
+        ),
+        (
+            5,
+            json!({"now": "working", "next": "run tests", "task_id": "factory-12"}),
+        ),
+        (
+            6,
+            json!({
+                "now": "working",
+                "next": "run tests",
+                "blockers": "waiting on CI",
+                "task": "factory-12",
+                "id": null,
+                "task_id": 42,
+            }),
+        ),
+    ];
+    let put_route = format!("PUT /v1/agents/{agent_path}/handoff");
+    for (req_id, args) in cases {
+        let res = mcp.call(req_id, "handoff_set", args);
+        assert_ne!(res["isError"], true, "{res}");
+        assert!(text(&res).contains("handoff saved (version 1)"), "{res}");
+        let req = stub.requests_to(&put_route).pop().unwrap();
+        assert_eq!(req.body["now"], json!("working"));
+        assert_eq!(req.body["next"], json!("run tests"));
+        assert!(req.body.get("task").is_none());
+        assert!(req.body.get("id").is_none());
+        assert!(req.body.get("task_id").is_none());
+    }
+    let puts_before_errors = stub.requests_to(&put_route).len();
+    assert_eq!(puts_before_errors, 4);
+
+    // Other unknown fields are still refused before hitting the server, listing canonical args.
+    for (req_id, args, bad_key) in [
+        (
+            7,
+            json!({"now": "working", "next": "run tests", "task_id": "factory-12", "bogus": true}),
+            "bogus",
+        ),
+        (
+            8,
+            json!({"now": "working", "next": "run tests", "paths": ["src/lib.rs"]}),
+            "paths",
+        ),
+    ] {
+        let refused = mcp.call(req_id, "handoff_set", args);
+        assert_eq!(refused["isError"], true, "{refused}");
+        let msg = text(&refused);
+        assert!(
+            msg.contains(&format!("handoff_set has no argument `{bad_key}`")),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("it accepts now, next, blockers, agent."),
+            "{msg}"
+        );
+    }
+    assert_eq!(stub.requests_to(&put_route).len(), puts_before_errors);
+}

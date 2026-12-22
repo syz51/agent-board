@@ -518,6 +518,21 @@ approval for another board is not one. An agent that has no such approval asks (
    owner's leases on that task (recording `lease_released` events), records a `task_taken` event with actor = that agent and payload `{from, from_status, status:
    "doing", approved: "said", said, device}` (not counted in `tasks_taken_stale`), and is
    called by `board approved take <id> --said "<the user's words>"`.
+   For accepting/promoting a pending proposal (and optionally setting its priority, placing
+   it at rank 1 in `(board, priority)`, or atomically claiming it into `doing`) when the
+   user explicitly approved it in chat, `POST /v1/tasks/{id}/approved-accept`
+   `[ApprovedProposalAccept]` `{said, priority?, rank_top?, claim?}` → `[Task]` applies the
+   same user-token, registered-agent and `deny_unknown_fields` rules, refuses tasks that are
+   not pending proposals (already accepted, non-proposal, or closed) with 400
+   `invalid_transition`, allows the original proposer to promote/claim under the user's
+   login, enforces all standard claim checks (live owner, open ask, blockers, `not_before`,
+   `doing` limit) atomically in the same transaction when `claim: true` so a refused claim
+   leaves `auto`, `priority` and `rank` unchanged, records a `task_updated` audit event
+   with actor = that agent and payload `{fields, auto: true, approved: "said", said,
+   device?, priority?, rank?, claimed?}` (plus `task_claimed` with `approved: "said"`,
+   `said`, `device?` when `claim: true`), and is called by
+   `board approved accept <id> --said "<the user's words>" [--priority p1|p2|p3] [--rank-top]
+   [--claim]`.
    All `board approved` commands send the token of the user's login on the
    device, not the session's: the login in the user home, `$BOARD_USER_HOME`, else the
    default home's path with `-user` added (`~/.local/share/agent-board-user`), never
@@ -865,11 +880,29 @@ approval for another board is not one. An agent that has no such approval asks (
   with `approved: "said"` (not counted in `tasks_taken_stale`), and refuses closed tasks,
   unaccepted proposals, tasks with open asks, and non-blocked tasks whose non-stale owner
   is actively working.
+- `POST /v1/tasks/{id}/approved-accept` `[ApprovedProposalAccept]` `{said, priority?,
+  rank_top?, claim?}` → `[Task]` with `auto: true` (and status `doing` with the caller as
+  owner when `claim: true`). Applies a user-approved proposal accept/promote (see "Approved
+  board changes"); requires a user token and registered `X-Board-Agent`, rejects unknown
+  fields, refuses tasks that are not pending proposals with 400 `invalid_transition`,
+  enforces all standard claim checks atomically when `claim: true`, and records an
+  immutable `task_updated` (and `task_claimed` when claimed) audit event with
+  `approved: "said"`, `said`, `actor = agent` and `device`.
 - `POST /v1/tasks/{id}/done` `[DoneTask]` → `[Task]`. Owner, or an agent standing in for
-  the owner (see "Standing in for an owner" below), only (403 `forbidden` otherwise, also
-  for a task nobody owns; for the board's coordinator, once the owner's session has ended,
-  `next` names the handover to itself first), from
-  `doing`, `review` or `blocked`, else 400 `invalid_transition`. The owner closes its
+  the owner (see "Standing in for an owner" below), only (403 `forbidden` otherwise; for
+  the board's coordinator, once the owner's session has ended, `next` names the handover to
+  itself first), from `doing`, `review` or `blocked`, else 400 `invalid_transition`. When
+  nobody owns the task, the caller may close it in one step whenever `POST
+  /v1/tasks/{id}/claim` would succeed for that caller (an `open`, `review` or `blocked`
+  task that is not an unaccepted proposal, whose blockers do not hold it, whose
+  `not_before` has passed, and — for a parked `review` or `blocked` task — with no
+  `blocked_reason` and no open ask; a `blocked` task also keeps its own no-undone-blocker
+  guard): the server claims the task for
+  the caller and closes it in the same transaction, recording `task_claimed`
+  (`previous_owner: null`) and `task_done` as two events, without applying the caller's
+  `doing` limit since the task leaves `doing` at once (400 `invalid_transition` when a
+  claim guard or closed status refuses it; servers before this change answered 403
+  `forbidden` for any unowned task). The owner closes its
   `blocked` task directly, also while it has another task in `doing`, since a wait often
   ends off the board; this clears
   `blocked_reason`. A `blocked` task with an open ask or a blocker that is not done is
@@ -898,7 +931,8 @@ approval for another board is not one. An agent that has no such approval asks (
   `review` task qualifies after managed work as above.
   A stale owner's task in another status than `review` is refused with 400
   `invalid_transition`, since `/take` starts such work and keeps the limit. `take`
-  changes nothing for the task's owner or an agent standing in for it. Servers that
+  changes nothing for the task's owner, an agent standing in for it, or an unowned task
+  (which claims and closes as above). Servers that
   predate it ignore it. (Servers before the left-owner drop closed a left owner's task
   only in `review`, and judged it left after twice `doing_idle_secs`.)
 - `POST /v1/tasks/{id}/notes` `[AddNote]` → `[Note]`. Kind `feedback` is still accepted;
@@ -1003,12 +1037,14 @@ pending proposal is never `ready` and cannot be claimed. No other path takes an
 unaccepted proposal (not `auto`, with the prefix, whatever its status) into `doing`:
 `PATCH` to `doing`, from `blocked` say, is refused with 400 `invalid_transition` unless
 the same request sets `auto`. `review` and `done` follow `doing` (an unowned `blocked`
-task cannot move to `review`, and only the owner marks a task done), so a proposal is
-not finished without a verdict. The snapshot lists pending proposals under `proposals`,
+task cannot move to `review`, and `done` refuses unaccepted proposals even when unowned),
+so a proposal is not finished without a verdict. The snapshot lists pending proposals under `proposals`,
 apart from ready work, with who filed each (an agent does not review its own); one held by
 a `not_before` still ahead is listed under `waiting` instead. A proposal becomes work when
 another agent records a `verdict:` note and an accept sets `auto` (`DESIGN.md`,
-"Proposals and triage").
+"Proposals and triage"), or when an interactive user-directed session runs
+`POST /v1/tasks/{id}/approved-accept` (`board approved accept`) with the user's login and
+quoted approval words.
 
 `blocked` needs `blocked_reason` or at least one blocker that is not done. A
 `blocked_reason` that is not blank is accepted only with status `blocked` (400 `invalid`
@@ -1317,8 +1353,19 @@ use, autopilot off). Items get `auto` from that board's autopilot.
   line, at most 280 characters) is required for forwarded, declined and fixed. Any other
   `kind` is 400 `invalid`. The item moves to
   `done` with artifact evidence naming the resolution (`feedback routed to factory-12`), and
-  its `task_done` event carries `resolution`. 400 `invalid_transition` when the item is
-  already done or dropped (reopen it first; reopening clears the resolution); 400 `invalid`
+  its `task_done` event carries `resolution`. A `done` item whose existing resolution is
+  `routed`, `duplicate` or `declined` may be re-resolved in one call without reopening it
+  (so it never passes through `open` and no triage can start on it) by its resolver, a
+  coordinator or live judge of the feedback board or of the currently routed task's board
+  (for example, a verdict judge merging a proposal and re-routing its feedback item onto the
+  merge target), or the user: the item stays `done` (`done_at` unchanged; `owner` updated
+  when an agent re-resolves it), a new artifact evidence row naming the new and previous
+  resolutions is appended, and a `task_updated` event records `fields` (`["feedback"]`, plus
+  `"resolution_reason"` when `reason` is set), `re_resolved: true`, `previous_resolution`,
+  `resolution` and `evidence` (with `previous_owner` when the owner changes). Other callers
+  get 403 `forbidden` naming the existing resolution. 400 `invalid_transition` (naming the
+  existing resolution when present) when the item is `dropped`, or `done` with `forwarded`,
+  `fixed` or no resolution (reopen it first; reopening clears the resolution); 400 `invalid`
   when the task is not a feedback item or `task` does not exist. A plain task on the
   feedback board (added with `task_add`, or filed before feedback items existed) is resolved
   as an item about `other`, reported once by its creator, with the signature of its title.

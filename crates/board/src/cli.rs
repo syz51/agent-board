@@ -142,6 +142,10 @@ const JSON_SHAPES: &[(&str, &str)] = &[
         "the ask object {id, status, answer, ...}",
     ),
     ("approved take", "the task object {id, status, owner, ...}"),
+    (
+        "approved accept",
+        "the task object {id, status, priority, auto, ...}",
+    ),
     ("log", "{events: [...], next_since}"),
     (
         "stats",
@@ -565,7 +569,7 @@ pub enum Command {
         #[arg(help = at_most("The first line becomes the title", limits().body_chars))]
         text: String,
     },
-    /// Resolve a feedback item you own or an open one nobody owns (or as the user); it moves to done.
+    /// Resolve a feedback item you own or an open one nobody owns, or re-resolve a done routed/duplicate/declined item in one call.
     #[command(group(clap::ArgGroup::new("resolution").required(true)))]
     Resolve {
         id: TaskId,
@@ -1339,6 +1343,24 @@ pub enum ApprovedCommand {
         id: TaskId,
         #[arg(long, help = at_most(
             "The user's words that approve taking this task, quoted",
+            board_proto::APPROVAL_SAID_CHARS_MAX,
+        ))]
+        said: String,
+    },
+    /// Accept/promote a pending proposal as the user approved, quoting the user's words.
+    Accept {
+        id: TaskId,
+        /// Priority to set when promoting the proposal (also accepts 1, 2, 3).
+        #[arg(long, value_parser = priority_arg())]
+        priority: Option<Priority>,
+        /// Place at rank 1 inside its priority level, shifting existing ranked tasks down.
+        #[arg(long)]
+        rank_top: bool,
+        /// Atomically claim the accepted proposal into doing.
+        #[arg(long)]
+        claim: bool,
+        #[arg(long, help = at_most(
+            "The user's words that approve accepting this proposal, quoted",
             board_proto::APPROVAL_SAID_CHARS_MAX,
         ))]
         said: String,
@@ -2292,6 +2314,17 @@ async fn dispatch(cli: Cli) -> Result<()> {
             // The user's login, not the session's device token; the agent is recorded.
             let ctx = Ctx::load_user_login(agent()?)?;
             ops::task_approved_take(&ctx, &id, said).await?
+        }
+        Command::Approved(ApprovedCommand::Accept {
+            id,
+            priority,
+            rank_top,
+            claim,
+            said,
+        }) => {
+            // The user's login, not the session's device token; the agent is recorded.
+            let ctx = Ctx::load_user_login(agent()?)?;
+            ops::task_approved_accept(&ctx, &id, priority, rank_top, claim, said).await?
         }
         Command::Log {
             board,
