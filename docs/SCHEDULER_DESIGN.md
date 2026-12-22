@@ -330,7 +330,10 @@ arbiter, and directly resolves the write-after-act crash gaps identified in `age
   leaking unnamed branches or double-spawning.
 - **`resource_ledger`:** Tracks live weighted units consumed by both `managed` runs and
   locally detected `interactive` sessions (reported by `board hook` through the local
-  `hook.sock` relay), computing `free_units = max_units - reserve_units - active_units`.
+  `hook.sock` relay), computing
+  `free_units = max_units - managed_units - max(interactive_units, reserve_units)` so
+  `reserve_units` acts as an interactive headroom floor rather than double-charging active
+  interactive turns.
 - **`sticky_wakes` & `unsure_sends`:** Durable wake-up queue with write-before-send digest
   tracking so a hard kill mid-send never drops or duplicates a wake-up.
 - **`worktrees`:** Tracks daemon-managed git worktrees, last-used timestamps, and safe cleanup
