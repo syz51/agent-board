@@ -347,9 +347,10 @@ while [ $i -lt ${#devices[@]} ]; do
         read -r prev running <<<"$dev_status"
         : "${prev:=unknown}"
         : "${running:=none}"
-        if [ "${device_install[$i]}" = image ] && [ "$prev" != unknown ]; then
-            # Expand a 12-char commit from `board --version` to a full SHA when known in git
-            # so equality and ancestor checks behave identically to `cargo install --list`.
+        if [ "$prev" != unknown ]; then
+            # Expand a 12-char commit from `board --version` (image installs and macOS
+            # staged cargo installs) to a full SHA when known in git so equality and
+            # ancestor checks behave identically to `cargo install --list`.
             resolved=$(git -C "$repo" rev-parse --verify --quiet "$prev^{commit}" 2>/dev/null || true)
             [ -z "$resolved" ] || prev=$resolved
         fi
