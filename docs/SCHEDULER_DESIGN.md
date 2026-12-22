@@ -706,9 +706,12 @@ stability, CoDel AQM + WSJF + RTOS priority inheritance, and single authoritativ
   30 days with no active run (`cooled_at = now`, Trail Rule `task_updated` event with
   `reason = "ttl_cooled"`). Explicitly exempt from cooling: `p1`, `p2`, `origin = 'user'`,
   `origin = 'feedback'`, any ranked task (`rank IS NOT NULL`), tasks blocking open/active work,
-  and tasks with future `not_before`. Standard mechanical `deploy/upgrade.sh --yes <sha>`
-  after-merge checks route to `DeterministicRunner` (`RunKind::Merge`, 0 LLM tokens), which waits
-  for `main` CI `image` job success, runs `deploy/upgrade.sh --yes --skip-unreachable --no-restart-local <sha>`,
+  and tasks with future `not_before`. Routine `agent-board` fleet deploys run explicitly in
+  batches via `deploy/upgrade.sh --yes --ci main` (decoupled from PR merges, with `main` CI
+  running on `workflow_dispatch` only). When a task explicitly carries standard mechanical
+  `deploy/upgrade.sh --yes <sha>` after-merge checks, it routes to `DeterministicRunner`
+  (`RunKind::Merge`, 0 LLM tokens), which waits for a `workflow_dispatch` `main` CI `image`
+  check covering the commit, runs `deploy/upgrade.sh --yes --skip-unreachable --no-restart-local --at-least <sha>`,
   treats exit `0` and exit `3` (reachable hosts upgraded while sleeping/offline SSH device(s) were
   skipped, writing a Trail Rule skip note naming the skipped host(s) and catch-up command before
   closing) as a successful deploy, records `review: pass` + check evidence, and closes the task;
