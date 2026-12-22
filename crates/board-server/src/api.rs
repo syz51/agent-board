@@ -301,8 +301,11 @@ async fn register_agent(
     caller.act_as(&req.id)?;
     caller.act_for_device(&req.device)?;
     let reg = agents::validate_register(req)?;
+    let allow_device_move = caller.is_user();
     Ok(Json(
-        state.write(move |cx| agents::register(cx, reg)).await?,
+        state
+            .write(move |cx| agents::register(cx, reg, allow_device_move))
+            .await?,
     ))
 }
 

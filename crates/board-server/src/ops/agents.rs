@@ -1,11 +1,11 @@
 use board_proto::{
-    Agent, AgentId, AgentRole, AgentSource, AgentState, AgentStateUpdate, EventType, Handoff,
-    PutHandoff, RegisterAgent,
+    Agent, AgentId, AgentRole, AgentSource, AgentState, AgentStateUpdate, DeviceName, EventType,
+    Handoff, PutHandoff, RegisterAgent,
 };
 use rusqlite::{OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
-use crate::auth::hex;
+use crate::auth::{cross_device_agent_forbidden, hex};
 use crate::db::{Ctx, enum_str, parse_id, ts};
 use crate::error::{Result, conflict, invalid};
 use crate::ops::{expires, join_board, note_agent_seen, touch_agent};
@@ -93,9 +93,13 @@ fn new_handle(cx: &Ctx<'_>, id: &AgentId) -> Result<String> {
     unreachable!("a full SHA-256 is unique among agents with distinct ids")
 }
 
-pub(crate) fn register(cx: &mut Ctx<'_>, reg: Registration) -> Result<Agent> {
+pub(crate) fn register(
+    cx: &mut Ctx<'_>,
+    reg: Registration,
+    allow_device_move: bool,
+) -> Result<Agent> {
     struct PreviousAgent {
-        device: String,
+        device: DeviceName,
         repo: Option<String>,
         branch: Option<String>,
         state: String,
@@ -111,7 +115,7 @@ pub(crate) fn register(cx: &mut Ctx<'_>, reg: Registration) -> Result<Agent> {
             [req.id.as_str()],
             |r| {
                 Ok(PreviousAgent {
-                    device: r.get(0)?,
+                    device: parse_id(&r.get::<_, String>(0)?)?,
                     repo: r.get(1)?,
                     branch: r.get(2)?,
                     state: r.get(3)?,
@@ -120,6 +124,18 @@ pub(crate) fn register(cx: &mut Ctx<'_>, reg: Registration) -> Result<Agent> {
             },
         )
         .optional()?;
+    // Close the read-to-write TOCTOU window after `Caller::from_request_parts`:
+    // a non-user device token cannot move an existing agent to another device.
+    if let Some(prev) = &previous
+        && prev.device != req.device
+        && !allow_device_move
+    {
+        return Err(cross_device_agent_forbidden(
+            &req.id,
+            &prev.device,
+            &req.device,
+        ));
+    }
     // The session-start hook registers every agent as a worker; an agent named as a
     // board's coordinator keeps that role, and the title its device's daemon gave it (the
     // board's name), which a worker's registration (the thread's own title) would replace.
@@ -208,9 +224,8 @@ pub(crate) fn register(cx: &mut Ctx<'_>, reg: Registration) -> Result<Agent> {
             }),
         )?;
     }
-    let moved = previous.is_some_and(|p| {
-        p.device != req.device.as_str() || p.repo != repo || p.branch != req.branch
-    });
+    let moved = previous
+        .is_some_and(|p| p.device != req.device || p.repo != repo || p.branch != req.branch);
     if is_new || moved {
         cx.emit(
             None,
@@ -517,4 +532,144 @@ pub(crate) fn put_handoff(cx: &mut Ctx<'_>, id: &AgentId, req: PutHandoff) -> Re
         serde_json::json!({ "version": version }),
     )?;
     Ok(find_handoff(cx, id)?.expect("just written"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use axum::http::StatusCode;
+    use board_proto::{ErrorCode, Runtime};
+
+    use super::*;
+    use crate::config::Settings;
+    use crate::db::Db;
+    use crate::error::{Error, status_of};
+    use crate::tests::start;
+
+    fn registration(id: &str, device: &str, branch: &str) -> Registration {
+        validate_register(RegisterAgent {
+            id: id.parse().unwrap(),
+            runtime: Runtime::Claude,
+            device: device.parse().unwrap(),
+            role: AgentRole::Worker,
+            title: None,
+            repo: None,
+            branch: Some(branch.to_owned()),
+            cwd: None,
+            native_ids: BTreeMap::new(),
+            forked_from: None,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn register_refuses_cross_device_move_unless_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("board.db")).unwrap();
+        let settings = Settings::default();
+        let now = start();
+        let id: AgentId = "t3:race".parse().unwrap();
+
+        // Initial registration on `mac` succeeds with `allow_device_move = false`.
+        let created = db
+            .write(
+                || now,
+                &settings,
+                |cx| register(cx, registration("t3:race", "mac", "main"), false),
+            )
+            .unwrap();
+        assert_eq!(created.device.as_str(), "mac");
+        assert_eq!(created.branch.as_deref(), Some("main"));
+
+        // Same-device re-registration succeeds with `allow_device_move = false`.
+        let refreshed = db
+            .write(
+                || now,
+                &settings,
+                |cx| register(cx, registration("t3:race", "mac", "feat"), false),
+            )
+            .unwrap();
+        assert_eq!(refreshed.device.as_str(), "mac");
+        assert_eq!(refreshed.branch.as_deref(), Some("feat"));
+
+        let events_before_refusal: i64 = db
+            .read(now, &settings, |cx| {
+                Ok(cx
+                    .db
+                    .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?)
+            })
+            .unwrap();
+
+        // Cross-device re-registration with `allow_device_move = false` is refused with 403
+        // naming the current owning device and leaves the stored row untouched.
+        let err = db
+            .write(
+                || now,
+                &settings,
+                |cx| register(cx, registration("t3:race", "air", "stolen"), false),
+            )
+            .unwrap_err();
+        let Error::Api(api) = err else {
+            panic!("expected Api error, got {err:?}");
+        };
+        assert_eq!(api.code, ErrorCode::Forbidden);
+        assert_eq!(status_of(api.code), StatusCode::FORBIDDEN);
+        assert!(
+            api.message.contains("mac") && api.message.contains("air"),
+            "unexpected message: {}",
+            api.message
+        );
+        let next = api.next.as_deref().unwrap_or("");
+        assert!(
+            next.contains("mac") && next.contains("user token"),
+            "unexpected next: {next}"
+        );
+
+        let (stored, events_after_refusal) = db
+            .read(now, &settings, |cx| {
+                let agent = get_agent(cx, &id)?;
+                let events: i64 = cx
+                    .db
+                    .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?;
+                Ok((agent, events))
+            })
+            .unwrap();
+        assert_eq!(stored.device.as_str(), "mac");
+        assert_eq!(stored.branch.as_deref(), Some("feat"));
+        assert_eq!(events_after_refusal, events_before_refusal);
+
+        // Cross-device re-registration with `allow_device_move = true` succeeds and moves device.
+        let moved = db
+            .write(
+                || now,
+                &settings,
+                |cx| register(cx, registration("t3:race", "air", "moved"), true),
+            )
+            .unwrap();
+        assert_eq!(moved.device.as_str(), "air");
+        assert_eq!(moved.branch.as_deref(), Some("moved"));
+
+        // Once moved to `air`, `mac` with `allow_device_move = false` is refused naming `air`.
+        let err = db
+            .write(
+                || now,
+                &settings,
+                |cx| register(cx, registration("t3:race", "mac", "stale"), false),
+            )
+            .unwrap_err();
+        let Error::Api(api) = err else {
+            panic!("expected Api error, got {err:?}");
+        };
+        assert_eq!(api.code, ErrorCode::Forbidden);
+        assert_eq!(status_of(api.code), StatusCode::FORBIDDEN);
+        assert!(
+            api.message.contains("air") && api.message.contains("mac"),
+            "unexpected message: {}",
+            api.message
+        );
+        let stored = db.read(now, &settings, |cx| get_agent(cx, &id)).unwrap();
+        assert_eq!(stored.device.as_str(), "air");
+        assert_eq!(stored.branch.as_deref(), Some("moved"));
+    }
 }
