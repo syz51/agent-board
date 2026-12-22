@@ -364,11 +364,13 @@ struct AfterMergeHandoff {
     merge_commit: Option<String>,
 }
 
-/// Whether `start_judge` actually launched a judge thread or deferred it for a tick.
+/// Whether `start_judge` actually launched a judge thread, deferred it for a tick, or
+/// deterministically bounced a conflicting PR back to `open` without spawning a judge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StartOutcome {
     Started,
     Waited,
+    Bounced,
 }
 
 /// A judgment the board needs.
@@ -1992,6 +1994,10 @@ impl<T: T3 + 'static> Daemon<T> {
                     waited = None;
                 }
                 Ok(StartOutcome::Waited) => {}
+                Ok(StartOutcome::Bounced) => {
+                    self.hold_ended("judge", &names);
+                    self.hold_ended("review_wait", &names);
+                }
                 Err(err) => {
                     self.hold_ended("judge", &names);
                     self.hold_ended("review_wait", &names);
@@ -2426,6 +2432,32 @@ impl<T: T3 + 'static> Daemon<T> {
                 use crate::worktree::{ReviewBase, ReviewTarget};
                 let (pr_ref, fallback_reason) = if let Some(pr_url) = pr {
                     match self.gh.view(project, pr_url).await {
+                        // Explicit CONFLICTING/DIRTY on an open PR: skip spawning an LLM
+                        // review judge, record a Trail Rule `review: fail` decision note,
+                        // and reopen the task directly for worker conflict rework. Never
+                        // short-circuit on transient UNKNOWN (`MergeState::Waits`) or errors.
+                        Ok(pr)
+                            if pr.state == PrState::Open
+                                && pr.merge_state == MergeState::Conflict =>
+                        {
+                            let detail = client.task(task).await.with_context(|| {
+                                format!("reading {task} before bouncing conflicting PR {pr_url}")
+                            })?;
+                            let dispatch_agent = self.dispatch_agent();
+                            if reopen_conflicting_review_task(
+                                &dispatch_agent,
+                                client,
+                                &detail,
+                                pr_url,
+                                &pr,
+                                None,
+                            )
+                            .await?
+                            {
+                                self.state.merges.remove(task);
+                            }
+                            return Ok(StartOutcome::Bounced);
+                        }
                         // A merged pull request's head branch may be deleted or pre-squash:
                         // review the landed code on its base branch instead.
                         Ok(pr) if pr.state == PrState::Merged => {
@@ -3266,6 +3298,76 @@ pub(crate) async fn reopen_passed_task(
         .with_context(|| format!("setting {} open", task.id))?;
     tracing::info!("{}: set open: {why}", task.id);
     Ok(())
+}
+
+/// Formats the Trail Rule `decision` note recorded when the dispatcher skips spawning an LLM
+/// review judge for an open pull request whose GitHub merge state is explicitly
+/// `CONFLICTING`/`DIRTY`.
+pub(crate) fn conflicting_review_note(
+    url: &str,
+    pr: &PullRequest,
+    run_id: Option<&RunId>,
+) -> String {
+    let short_head: String = pr.head_oid.chars().take(12).collect();
+    let base = if pr.base_ref.is_empty() {
+        "its base branch".to_owned()
+    } else {
+        format!("`{}`", pr.base_ref)
+    };
+    let head_part = if short_head.is_empty() {
+        String::new()
+    } else {
+        format!(" at commit {short_head}")
+    };
+    let branch_hint = if pr.head_ref.is_empty() {
+        String::new()
+    } else {
+        format!(" on branch `{}`", pr.head_ref)
+    };
+    let run_part = run_id.map(|id| format!(" (run {id})")).unwrap_or_default();
+    clip_note(format!(
+        "decision: review: fail (conflict rework){run_part}. Skipped LLM review judge: pull request {url}{head_part} reports CONFLICTING/DIRTY merge state against {base}. Resolve the merge conflict{branch_hint}, push, verify checks, and park the task in review again."
+    ))
+}
+
+/// Deterministically bounces a task in `review` whose open pull request explicitly reports
+/// `CONFLICTING`/`DIRTY` (`MergeState::Conflict`) back to `open` for worker conflict rework,
+/// without spawning an LLM review judge.
+///
+/// Follows the Trail Rule: records a deduplicated `decision: review: fail (conflict rework)`
+/// note before reopening the task. Returns `Ok(false)` without acting when the task is no
+/// longer in `review`.
+pub(crate) async fn reopen_conflicting_review_task(
+    agent: &AgentId,
+    client: &Client,
+    detail: &TaskDetail,
+    url: &str,
+    pr: &PullRequest,
+    run_id: Option<&RunId>,
+) -> Result<bool> {
+    if detail.task.status != TaskStatus::Review {
+        return Ok(false);
+    }
+    let short_head: String = pr.head_oid.chars().take(12).collect();
+    let parked_at = parked_in_review_at(detail);
+    let already_noted = detail.notes.iter().any(|n| {
+        n.kind == NoteKind::Decision
+            && n.agent == *agent
+            && n.at >= parked_at
+            && review_verdict(&n.text) == Some(ReviewVerdict::Fail)
+            && n.text.contains(url)
+            && (short_head.is_empty() || n.text.contains(&short_head))
+    });
+    if !already_noted {
+        let text = conflicting_review_note(url, pr, run_id);
+        add_note(client, &detail.task.id, agent, NoteKind::Decision, text).await?;
+    }
+    reopen_held_task(client, agent, &detail.task).await?;
+    tracing::info!(
+        "{}: skipped LLM review judge for conflicting PR {url} ({short_head}) and reopened for conflict rework",
+        detail.task.id
+    );
+    Ok(true)
 }
 
 /// Creates (or reuses an existing open) action ask waking the user for a required human
@@ -4411,5 +4513,38 @@ mod tests {
         assert!(!task_shares_pr(&done, pr58, head, &repos, None));
         done.task.status = TaskStatus::Dropped;
         assert!(!task_shares_pr(&done, pr58, head, &repos, None));
+    }
+
+    #[test]
+    fn conflicting_review_note_records_fail_verdict_and_trail_context() {
+        let url = "https://github.com/o/r/pull/331";
+        let pr = PullRequest {
+            url: url.to_owned(),
+            state: PrState::Open,
+            draft: true,
+            base_ref: "main".to_owned(),
+            head_ref: "task/agent-board-825".to_owned(),
+            head_oid: "fcd5a5e01234567890abcdef".to_owned(),
+            cross_repository: false,
+            merge_commit: None,
+            merge_state: MergeState::Conflict,
+            review_decision: ReviewDecision::None,
+            checks: Checks::Passed,
+            passed_checks: Vec::new(),
+        };
+        let run_id: RunId = "run-73f3188c6bc3".parse().unwrap();
+        let with_run = conflicting_review_note(url, &pr, Some(&run_id));
+        assert_eq!(review_verdict(&with_run), Some(ReviewVerdict::Fail));
+        assert!(with_run.contains("conflict rework"));
+        assert!(with_run.contains("run-73f3188c6bc3"));
+        assert!(with_run.contains(url));
+        assert!(with_run.contains("fcd5a5e01234"));
+        assert!(with_run.contains("CONFLICTING/DIRTY"));
+        assert!(with_run.contains("`main`"));
+        assert!(with_run.contains("`task/agent-board-825`"));
+
+        let without_run = conflicting_review_note(url, &pr, None);
+        assert_eq!(review_verdict(&without_run), Some(ReviewVerdict::Fail));
+        assert!(!without_run.contains("(run "));
     }
 }
