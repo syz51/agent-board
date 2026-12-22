@@ -790,6 +790,11 @@ pub(crate) fn commit_claim(
     let mut stale_keys: HashSet<String> = HashSet::new();
     let mut claimed: Vec<ClaimedRun> = Vec::new();
     let mut first_pass_holds: Vec<HoldRecord> = Vec::new();
+    let soft_throttled = state
+        .usage
+        .as_ref()
+        .is_some_and(|u| u.soft_throttled(cx.now));
+    let mut yielded_scopes = YieldedScopes::default();
 
     for claim_round in 0..req.max_claims {
         let (req_eff_free, req_cap, req_free_ratio) =
@@ -893,9 +898,10 @@ pub(crate) fn commit_claim(
             eligible.push((pc, chosen_runner, breakdown));
         }
 
-        // Capacity partition + cross-device load spreading + Slurm backfill bonus.
+        // Capacity partition + Slurm backfill bonus before ranking so cross-device load
+        // spreading evaluates candidates in deterministic score order (highest score first).
         let mut max_blocked_score = f64::NEG_INFINITY;
-        let mut fitting: Vec<(&PreparedCandidate, String, ScoreBreakdown)> = Vec::new();
+        let mut capacity_fitting: Vec<(&PreparedCandidate, String, ScoreBreakdown)> = Vec::new();
         for (pc, runner, breakdown) in eligible {
             let cand = &pc.cand;
             if cand.cost_units > remaining_units {
@@ -914,7 +920,46 @@ pub(crate) fn commit_claim(
                     ),
                     conflict_key: None,
                 });
-            } else if let Some(detail) = should_yield_to_peer(
+            } else {
+                capacity_fitting.push((pc, runner, breakdown));
+            }
+        }
+
+        // Apply backfill bonus when a higher-scoring heavier candidate couldn't fit.
+        for (pc, _, breakdown) in &mut capacity_fitting {
+            if max_blocked_score.is_finite() && max_blocked_score > breakdown.total() {
+                breakdown.backfill =
+                    active_policy.weights.w_backfill / f64::from(pc.cand.cost_units.max(1));
+            }
+        }
+
+        // Stage 4: Rank fitting candidates deterministically (highest score first).
+        capacity_fitting.sort_by(|(a, _, sa), (b, _, sb)| {
+            sb.total()
+                .total_cmp(&sa.total())
+                .then_with(|| a.cand.created_at.cmp(&b.cand.created_at))
+                .then_with(|| a.cand.board.cmp(&b.cand.board))
+                .then_with(|| a.cand.task_id.cmp(&b.cand.task_id))
+                .then_with(|| a.cand.key.cmp(&b.cand.key))
+        });
+
+        // Stage 4b + Stage 5: Cross-device load spreading and DB revalidation in descending
+        // score order. Once a higher-ranked candidate yields via `load_spread`, lower-ranked
+        // candidates sharing its board concurrency pool or any `conflict_key` are skipped for
+        // the rest of this claim call so they cannot steal the reserved slot (e.g. via a stale
+        // grace hold or on a later round after `remaining_units` shrinks) or accumulate
+        // premature `load_spread` holds while shadowed.
+        let mut granted_winner: Option<(&Candidate, ClaimedRun)> = None;
+        for (pc, chosen_runner, breakdown) in capacity_fitting {
+            let cand = &pc.cand;
+            let Some(board) = state.boards.get(&cand.board) else {
+                stale_keys.insert(cand.key.clone());
+                continue;
+            };
+            if yielded_scopes.blocks(cand, board, &state, soft_throttled) {
+                continue;
+            }
+            if let Some(detail) = should_yield_to_peer(
                 cx,
                 pc,
                 &device,
@@ -927,6 +972,10 @@ pub(crate) fn commit_claim(
                 &online_peers,
                 &ready.checked_peers,
             )? {
+                if !revalidate_candidate_db(cx, cand, board, &fresh)? {
+                    stale_keys.insert(cand.key.clone());
+                    continue;
+                }
                 round_holds.push(HoldRecord {
                     key: cand.key.clone(),
                     board: cand.board.clone(),
@@ -935,56 +984,9 @@ pub(crate) fn commit_claim(
                     detail,
                     conflict_key: None,
                 });
-            } else {
-                fitting.push((pc, runner, breakdown));
-            }
-        }
-
-        if claim_round == 0 {
-            first_pass_holds = round_holds;
-        } else {
-            // Preserve quota and load-spread holds triggered on follow-up rounds of a
-            // multi-claim burst so Trail Rule `scheduler_holds` and `holds_summary` always
-            // record the throttle or peer yield.
-            first_pass_holds.extend(round_holds.into_iter().filter(|h| {
-                matches!(
-                    h.reason,
-                    DispatchHoldReason::Quota | DispatchHoldReason::LoadSpread
-                )
-            }));
-        }
-
-        if fitting.is_empty() {
-            break;
-        }
-
-        // Apply backfill bonus when a higher-scoring heavier candidate couldn't fit.
-        for (pc, _, breakdown) in &mut fitting {
-            if max_blocked_score.is_finite() && max_blocked_score > breakdown.total() {
-                breakdown.backfill =
-                    active_policy.weights.w_backfill / f64::from(pc.cand.cost_units.max(1));
-            }
-        }
-
-        // Stage 4: Rank fitting candidates deterministically (highest score first).
-        fitting.sort_by(|(a, _, sa), (b, _, sb)| {
-            sb.total()
-                .total_cmp(&sa.total())
-                .then_with(|| a.cand.created_at.cmp(&b.cand.created_at))
-                .then_with(|| a.cand.board.cmp(&b.cand.board))
-                .then_with(|| a.cand.task_id.cmp(&b.cand.task_id))
-                .then_with(|| a.cand.key.cmp(&b.cand.key))
-        });
-
-        // Stage 5: Revalidate the winning candidate's DB rows inside `BEGIN IMMEDIATE` before
-        // granting; if it mutated between read and write, skip it and try the next candidate.
-        let mut granted_winner: Option<(&Candidate, ClaimedRun)> = None;
-        for (pc, chosen_runner, breakdown) in fitting {
-            let cand = &pc.cand;
-            let Some(board) = state.boards.get(&cand.board) else {
-                stale_keys.insert(cand.key.clone());
+                yielded_scopes.record(cand, board, soft_throttled);
                 continue;
-            };
+            }
             if !revalidate_candidate_db(cx, cand, board, &fresh)? {
                 stale_keys.insert(cand.key.clone());
                 continue;
@@ -1000,6 +1002,25 @@ pub(crate) fn commit_claim(
             )?;
             granted_winner = Some((cand, granted));
             break;
+        }
+
+        if claim_round == 0 {
+            first_pass_holds = round_holds;
+        } else {
+            // Preserve quota and load-spread holds triggered on follow-up rounds of a
+            // multi-claim burst so Trail Rule `scheduler_holds` and `holds_summary` always
+            // record the throttle or peer yield (deduplicated per `(key, reason)`).
+            for hold in round_holds {
+                if matches!(
+                    hold.reason,
+                    DispatchHoldReason::Quota | DispatchHoldReason::LoadSpread
+                ) && !first_pass_holds
+                    .iter()
+                    .any(|existing| existing.key == hold.key && existing.reason == hold.reason)
+                {
+                    first_pass_holds.push(hold);
+                }
+            }
         }
 
         let Some((winner, granted)) = granted_winner else {
@@ -1415,6 +1436,78 @@ fn should_yield_to_peer(
         peer.active_managed_units,
         cand.cost_units,
     )))
+}
+
+/// Concurrency scopes for which a higher-ranked candidate already yielded via `load_spread`
+/// during the current claim call. Lower-ranked candidates sharing any of these scopes must
+/// neither claim the reserved slot nor accumulate premature `load_spread` holds/grace,
+/// including across follow-up `claim_round`s when `remaining_units` shrinks below the
+/// yielded candidate's `cost_units`.
+#[derive(Default)]
+struct YieldedScopes<'a> {
+    worker_boards: HashSet<&'a BoardSlug>,
+    judge_boards: HashSet<&'a BoardSlug>,
+    conflict_keys: HashSet<&'a str>,
+    soft_throttled_worker: bool,
+    off_autopilot_verdicts: usize,
+}
+
+impl<'a> YieldedScopes<'a> {
+    fn blocks(
+        &self,
+        cand: &Candidate,
+        board: &Board,
+        state: &SchedulerState,
+        soft_throttled: bool,
+    ) -> bool {
+        if cand.kind == RunKind::Worker {
+            if self.worker_boards.contains(&cand.board) {
+                return true;
+            }
+            if self.soft_throttled_worker
+                && soft_throttled
+                && !cand.zero_llm
+                && !board.reserve_exempt
+            {
+                return true;
+            }
+        }
+        if is_judge_kind(cand.kind) {
+            if self.judge_boards.contains(&cand.board) {
+                return true;
+            }
+            if cand.kind == RunKind::Verdict
+                && !board.autopilot
+                && state
+                    .off_autopilot_verdicts
+                    .saturating_add(self.off_autopilot_verdicts)
+                    >= HOME_VERDICTS_AT_ONCE
+            {
+                return true;
+            }
+        }
+        cand.conflict_keys
+            .iter()
+            .any(|spec| self.conflict_keys.contains(spec.key.as_str()))
+    }
+
+    fn record(&mut self, cand: &'a Candidate, board: &Board, soft_throttled: bool) {
+        if cand.kind == RunKind::Worker {
+            self.worker_boards.insert(&cand.board);
+            if soft_throttled && !cand.zero_llm && !board.reserve_exempt {
+                self.soft_throttled_worker = true;
+            }
+        }
+        if is_judge_kind(cand.kind) {
+            self.judge_boards.insert(&cand.board);
+            if cand.kind == RunKind::Verdict && !board.autopilot {
+                self.off_autopilot_verdicts = self.off_autopilot_verdicts.saturating_add(1);
+            }
+        }
+        for spec in &cand.conflict_keys {
+            self.conflict_keys.insert(spec.key.as_str());
+        }
+    }
 }
 
 struct HoldRecord {
