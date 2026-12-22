@@ -6666,10 +6666,10 @@ async fn a_passed_task_with_after_merge_checks_runs_after_merge_judge_before_fin
     // uses its own retry key and starts immediately once the PR merges.
     e.daemon.state.judge_retry.insert(
         "review:factory-4".to_owned(),
-        board::daemon::judges::JudgeRetry {
-            until: at() + chrono::Duration::minutes(30),
-            updated_at: Some(task.updated_at),
-        },
+        board::daemon::judges::JudgeRetry::timed(
+            at() + chrono::Duration::minutes(30),
+            Some(task.updated_at),
+        ),
     );
     e.t3.gh.put(open_pr(MergeState::Clean, Checks::Passed));
 
@@ -10452,5 +10452,232 @@ async fn follow_fast_syncs_interrupted_local_t3_thread_before_reconcile_every() 
             .iter()
             .any(|r| r.method == "POST" && r.path == busy_path),
         "genuinely busy local T3 thread must remain untouched"
+    );
+}
+
+#[tokio::test]
+async fn verdict_judge_holds_unchanged_pending_proposal_past_judge_retry_with_board_record() {
+    let p_noted = proposal("factory-10", None, 0);
+    let p_silent = proposal("factory-11", None, 1);
+    let tasks = [p_noted.clone(), p_silent.clone()];
+    let mut e = judges_env(&tasks);
+    e.t3.ids
+        .lock()
+        .unwrap()
+        .extend([J1.to_owned(), J2.to_owned()]);
+
+    // Start first verdict judge for both proposals.
+    e.daemon.reconcile(at()).await.unwrap();
+    assert_eq!(worker_starts(&e.t3).len(), 1);
+    assert_eq!(registered(&e).len(), 1);
+
+    // Judge ends: left a pending note on `factory-10`, left NO note on `factory-11`.
+    let pending_note = task_note(
+        1,
+        &p_noted,
+        &format!("t3:{J1}"),
+        "decision",
+        "No verdict yet; it stays pending while blocker is open.",
+    );
+    review_detail(&e, &p_noted, vec![pending_note]);
+    review_detail(&e, &p_silent, vec![]);
+    let dispatcher_note = task_note(
+        2,
+        &p_silent,
+        DISPATCH,
+        "note",
+        "note: holding verdict judges for factory-11",
+    );
+    e.stub
+        .on("POST /v1/tasks/factory-11/notes", &dispatcher_note);
+    judges_at_work(
+        &e,
+        &[judge(J1, "verdict", &["factory-10", "factory-11"], false)],
+    );
+
+    let minute = chrono::Duration::minutes(1);
+    e.daemon.reconcile(at() + minute).await.unwrap();
+    assert_eq!(worker_starts(&e.t3).len(), 1);
+
+    // Trail Rule: `factory-10` already had the judge's pending note (no extra dispatcher note);
+    // `factory-11` got one dispatcher hold note, and `GET /v1/tasks/factory-11` now returns it.
+    assert!(
+        e.stub
+            .requests_to("POST /v1/tasks/factory-10/notes")
+            .is_empty(),
+        "factory-10 already has the judge's pending note"
+    );
+    assert_eq!(
+        e.stub.requests_to("POST /v1/tasks/factory-11/notes").len(),
+        1,
+        "factory-11 must record one dispatcher hold note when judge left none"
+    );
+    review_detail(&e, &p_silent, vec![dispatcher_note]);
+
+    // Even well past JUDGE_RETRY (30 min and 2 hours), no second verdict judge starts.
+    e.daemon
+        .reconcile(at() + minute + board::daemon::JUDGE_RETRY)
+        .await
+        .unwrap();
+    e.daemon
+        .reconcile(at() + chrono::Duration::hours(2))
+        .await
+        .unwrap();
+    assert_eq!(
+        worker_starts(&e.t3).len(),
+        1,
+        "unchanged pending proposals must not re-dispatch past JUDGE_RETRY"
+    );
+    assert_eq!(
+        e.stub.requests_to("POST /v1/tasks/factory-11/notes").len(),
+        1,
+        "dispatcher hold note must be written once per cause"
+    );
+}
+
+#[tokio::test]
+async fn held_proposal_becomes_eligible_when_note_body_blockers_or_blocker_done_changes() {
+    let minute = chrono::Duration::minutes(1);
+
+    // Helper: set up a pending proposal with open blocker `factory-9`, run one verdict judge
+    // that leaves a pending note and ends, and confirm it stays held past JUDGE_RETRY.
+    async fn setup_held(blocker_status: TaskStatus) -> (Env, board_proto::Task, board_proto::Task) {
+        let mut p = proposal("factory-10", None, 0);
+        p.blockers = vec!["factory-9".parse().unwrap()];
+        let mut blk = ready_task("factory-9", board_proto::Priority::P2, -10);
+        blk.status = blocker_status;
+        let mut e = judges_env(std::slice::from_ref(&p));
+        e.t3.ids
+            .lock()
+            .unwrap()
+            .extend([J1.to_owned(), J2.to_owned()]);
+        e.daemon.reconcile(at()).await.unwrap();
+        assert_eq!(worker_starts(&e.t3).len(), 1);
+
+        let pending = task_note(
+            1,
+            &p,
+            &format!("t3:{J1}"),
+            "decision",
+            "No verdict yet; waiting on factory-9.",
+        );
+        review_detail(&e, &p, vec![pending]);
+        review_detail(&e, &blk, vec![]);
+        judges_at_work(&e, &[judge(J1, "verdict", &["factory-10"], false)]);
+        e.daemon
+            .reconcile(at() + chrono::Duration::minutes(1))
+            .await
+            .unwrap();
+        e.daemon
+            .reconcile(at() + chrono::Duration::minutes(1) + board::daemon::JUDGE_RETRY)
+            .await
+            .unwrap();
+        assert_eq!(
+            worker_starts(&e.t3).len(),
+            1,
+            "must stay held past JUDGE_RETRY"
+        );
+        (e, p, blk)
+    }
+
+    // 1. New note added on the proposal -> eligible again.
+    {
+        let (mut e, p, _) = setup_held(TaskStatus::Open).await;
+        let n1 = task_note(1, &p, &format!("t3:{J1}"), "decision", "No verdict yet.");
+        let n2 = task_note(2, &p, WORKER, "note", "Added missing benchmark counts.");
+        review_detail(&e, &p, vec![n1, n2]);
+        e.daemon.reconcile(at() + minute * 40).await.unwrap();
+        assert_eq!(
+            worker_starts(&e.t3).len(),
+            2,
+            "new note must wake held proposal"
+        );
+    }
+
+    // 2. Body updated (`updated_at` advances) -> eligible again.
+    {
+        let (mut e, mut p, _) = setup_held(TaskStatus::Open).await;
+        p.body = "Proposal: updated body with evidence.".into();
+        p.updated_at = at() + minute * 40;
+        e.stub.on("GET /v1/tasks", std::slice::from_ref(&p));
+        review_detail(&e, &p, vec![]);
+        e.daemon.reconcile(at() + minute * 40).await.unwrap();
+        assert_eq!(
+            worker_starts(&e.t3).len(),
+            2,
+            "body/updated_at change must wake held proposal"
+        );
+    }
+
+    // 3. Blockers list changed -> eligible again.
+    {
+        let (mut e, mut p, _) = setup_held(TaskStatus::Open).await;
+        p.blockers.clear();
+        e.stub.on("GET /v1/tasks", std::slice::from_ref(&p));
+        review_detail(&e, &p, vec![]);
+        e.daemon.reconcile(at() + minute * 40).await.unwrap();
+        assert_eq!(
+            worker_starts(&e.t3).len(),
+            2,
+            "blockers change must wake held proposal"
+        );
+    }
+
+    // 4. An undone blocker (`factory-9`) becomes `done` -> eligible again.
+    {
+        let (mut e, _p, mut blk) = setup_held(TaskStatus::Open).await;
+        blk.status = TaskStatus::Done;
+        review_detail(&e, &blk, vec![]);
+        e.daemon.reconcile(at() + minute * 40).await.unwrap();
+        assert_eq!(
+            worker_starts(&e.t3).len(),
+            2,
+            "done blocker must wake held proposal"
+        );
+    }
+}
+
+#[tokio::test]
+async fn verdict_judge_retries_after_judge_retry_when_task_unreadable_after_end() {
+    let p = proposal("factory-10", None, 0);
+    let mut e = judges_env(std::slice::from_ref(&p));
+    e.t3.ids
+        .lock()
+        .unwrap()
+        .extend([J1.to_owned(), J2.to_owned()]);
+    e.daemon.reconcile(at()).await.unwrap();
+    assert_eq!(worker_starts(&e.t3).len(), 1);
+
+    // Judge ends, but reading the task back fails with HTTP 500.
+    e.stub.on_status(
+        "GET /v1/tasks/factory-10",
+        500,
+        json!({ "code": "internal", "message": "db busy", "next": "retry" }),
+    );
+    judges_at_work(&e, &[judge(J1, "verdict", &["factory-10"], false)]);
+    let minute = chrono::Duration::minutes(1);
+    e.daemon.reconcile(at() + minute).await.unwrap();
+    assert_eq!(worker_starts(&e.t3).len(), 1);
+    assert!(
+        !e.daemon.state.judge_retry["verdict:factory-10"].hold_until_changed,
+        "unreadable task must fall back to timed JUDGE_RETRY, not indefinite hold"
+    );
+
+    // Before JUDGE_RETRY passes, no retry starts.
+    e.daemon
+        .reconcile(at() + minute + board::daemon::JUDGE_RETRY - minute)
+        .await
+        .unwrap();
+    assert_eq!(worker_starts(&e.t3).len(), 1);
+
+    // Once JUDGE_RETRY has passed, the proposal is retried as before.
+    e.daemon
+        .reconcile(at() + minute + board::daemon::JUDGE_RETRY)
+        .await
+        .unwrap();
+    assert_eq!(
+        worker_starts(&e.t3).len(),
+        2,
+        "unreadable proposal must be retried after JUDGE_RETRY"
     );
 }

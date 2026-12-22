@@ -1915,10 +1915,7 @@ mod tests {
         );
         legacy_watch.judge_retry.insert(
             "review:factory-42".into(),
-            JudgeRetry {
-                until: at(900),
-                updated_at: Some(at(12)),
-            },
+            JudgeRetry::timed(at(900), Some(at(12))),
         );
         legacy_watch.merges.insert(
             task.clone(),
