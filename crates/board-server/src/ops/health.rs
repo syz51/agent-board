@@ -538,6 +538,27 @@ fn earlier_opt(a: Option<i64>, b: Option<i64>) -> Option<i64> {
     }
 }
 
+fn is_pure_launchd_calendar(schedule_raw: &str) -> bool {
+    schedule_raw.contains("StartCalendarInterval=") && !schedule_raw.contains("StartInterval=")
+}
+
+/// Resolves the next launchd run candidate. Pure `StartCalendarInterval` jobs fire only on
+/// explicit calendar slots (never on an `observed + expected_interval_secs` timer), so clamping
+/// them by `interval_next` falsely flags 31-day monthly, multi-slot, and DST-spanning schedules
+/// overdue; `StartInterval` and combined jobs clamp by `interval_next` to catch stalls.
+fn bound_launchd_next_run(
+    pure_calendar: bool,
+    candidate: Option<i64>,
+    interval_next: Option<i64>,
+    fallback: Option<i64>,
+) -> Option<i64> {
+    if pure_calendar {
+        candidate.or(interval_next).or(fallback)
+    } else {
+        earlier_opt(candidate, interval_next).or(fallback)
+    }
+}
+
 /// Resolves effective `(last_run_at, next_run_at, run_count_observed_at)` for a reported job.
 ///
 /// For `launchd`, `launchctl print` exposes a monotonic `runs` counter and `last exit code`, but
@@ -620,14 +641,18 @@ fn resolve_schedule_timestamps(
     let interval_ms = expected_secs
         .filter(|&s| s > 0)
         .map(|s| s.saturating_mul(1_000));
+    let pure_calendar = is_pure_launchd_calendar(schedule_raw);
 
     // A job that has never run (or was reloaded/rebooted back to runs=0).
     // When `prev` already recorded a prior run, preserve `last_run_at`, and bound `next_run_at`
     // to a fresh post-boot observation window (anchored at `observed`) so a host rebooted after
     // being off/asleep is not falsely flagged `overdue` before its post-boot interval elapses.
     if new_rc == 0 {
+        let schedule_unchanged = prev.is_some_and(|p| {
+            p.expected_interval_secs == expected_secs && p.schedule_raw == schedule_raw
+        });
         let observed = prev
-            .filter(|p| p.enabled && p.run_count == Some(0))
+            .filter(|p| p.enabled && p.run_count == Some(0) && schedule_unchanged)
             .and_then(|p| p.run_count_observed_at)
             .unwrap_or(reported_ms);
         let last_run_ms = match (prev.and_then(|p| p.last_run_at), incoming_last_run_ms) {
@@ -644,9 +669,18 @@ fn resolve_schedule_timestamps(
         });
         let next_run_ms = if had_prior_run {
             let incoming_future = incoming_next_run_ms.filter(|&n| n > observed);
-            let prev_future = prev.and_then(|p| p.next_run_at).filter(|&n| n > observed);
+            let prev_future = if schedule_unchanged {
+                prev.and_then(|p| p.next_run_at).filter(|&n| n > observed)
+            } else {
+                None
+            };
             let interval_next = interval_ms.map(|iv| observed.saturating_add(iv));
-            earlier_opt(incoming_future.or(prev_future), interval_next).or(incoming_next_run_ms)
+            bound_launchd_next_run(
+                pure_calendar,
+                incoming_future.or(prev_future),
+                interval_next,
+                incoming_next_run_ms,
+            )
         } else {
             incoming_next_run_ms
         };
@@ -670,7 +704,12 @@ fn resolve_schedule_timestamps(
         let next_run_ms = if healthy_ok {
             let incoming_future = incoming_next_run_ms.filter(|&n| n > reported_ms);
             let interval_next = interval_ms.map(|iv| reported_ms.saturating_add(iv));
-            earlier_opt(incoming_future, interval_next).or(incoming_next_run_ms)
+            bound_launchd_next_run(
+                pure_calendar,
+                incoming_future,
+                interval_next,
+                incoming_next_run_ms,
+            )
         } else {
             incoming_next_run_ms
         };
@@ -718,11 +757,21 @@ fn resolve_schedule_timestamps(
             let interval_next = last_run_ms
                 .zip(interval_ms)
                 .map(|(l, iv)| l.saturating_add(iv));
-            earlier_opt(incoming_after_last, interval_next).or(incoming_next_run_ms)
+            bound_launchd_next_run(
+                pure_calendar,
+                incoming_after_last,
+                interval_next,
+                incoming_next_run_ms,
+            )
         } else {
             let incoming_future = incoming_next_run_ms.filter(|&n| n > reported_ms);
             let interval_next = interval_ms.map(|iv| reported_ms.saturating_add(iv));
-            earlier_opt(incoming_future, interval_next).or(incoming_next_run_ms)
+            bound_launchd_next_run(
+                pure_calendar,
+                incoming_future,
+                interval_next,
+                incoming_next_run_ms,
+            )
         };
         return ResolvedScheduleTimes {
             last_run_ms,
@@ -743,7 +792,12 @@ fn resolve_schedule_timestamps(
         let interval_next = last_run_ms
             .zip(interval_ms)
             .map(|(l, iv)| l.saturating_add(iv));
-        let next_run_ms = earlier_opt(incoming_after_last, interval_next).or(incoming_next_run_ms);
+        let next_run_ms = bound_launchd_next_run(
+            pure_calendar,
+            incoming_after_last,
+            interval_next,
+            incoming_next_run_ms,
+        );
         return ResolvedScheduleTimes {
             last_run_ms,
             next_run_ms,
@@ -770,7 +824,12 @@ fn resolve_schedule_timestamps(
         if healthy_ok {
             let incoming_future = incoming_next_run_ms.filter(|&n| n > reported_ms);
             let interval_next = interval_ms.map(|iv| reported_ms.saturating_add(iv));
-            let next_run_ms = earlier_opt(incoming_future, interval_next).or(incoming_next_run_ms);
+            let next_run_ms = bound_launchd_next_run(
+                pure_calendar,
+                incoming_future,
+                interval_next,
+                incoming_next_run_ms,
+            );
             return ResolvedScheduleTimes {
                 last_run_ms,
                 next_run_ms,
@@ -794,6 +853,7 @@ fn resolve_schedule_timestamps(
     // slot while `runs` stays stuck.
     let schedule_unchanged =
         p.expected_interval_secs == expected_secs && p.schedule_raw == schedule_raw;
+    let obs = if schedule_unchanged { obs } else { reported_ms };
     let next_run_ms = if schedule_unchanged && let Some(prev_next) = p.next_run_at {
         match incoming_next_run_ms {
             Some(n) if n > reported_ms && n < prev_next => Some(n),
@@ -807,7 +867,12 @@ fn resolve_schedule_timestamps(
                 .unwrap_or(obs);
             anchor.saturating_add(iv)
         });
-        earlier_opt(incoming_future, interval_next).or(incoming_next_run_ms)
+        bound_launchd_next_run(
+            pure_calendar,
+            incoming_future,
+            interval_next,
+            incoming_next_run_ms,
+        )
     };
 
     ResolvedScheduleTimes {
@@ -1088,10 +1153,14 @@ pub(crate) fn upsert_host_schedules(
             && (prev.is_none() || state_changed || run_advanced || resolved.run_observed);
         let (consecutive_failures, mut failure_filed_streak, mut overdue_filed_at) = if !job.enabled
             || effective_job_state == ScheduleState::Disabled
-            || effective_job_state == ScheduleState::Ok
             || job.category == ScheduleCategory::Os
         {
             (0, 0, None)
+        } else if effective_job_state == ScheduleState::Ok {
+            // Reset failure streak on `ok`, but keep `overdue_filed_at` until
+            // `effective_schedule_state` below checks whether the job is still dynamically
+            // overdue (otherwise every poll wipes the 1h repeat cooldown).
+            (0, 0, prev_overdue_filed_at)
         } else if effective_job_state == ScheduleState::Failing {
             let next_failures = if new_failure {
                 prev_failures.saturating_add(1)
