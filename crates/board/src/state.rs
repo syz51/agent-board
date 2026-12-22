@@ -873,11 +873,15 @@ pub struct DispatcherWarning {
     pub trail_file: Option<String>,
 }
 
-/// Active per-board dispatcher warnings on this device, keyed by board slug.
+/// Active per-board and device-wide dispatcher warnings on this device.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DispatcherWarnings {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub boards: BTreeMap<BoardSlug, DispatcherWarning>,
+    /// Active device-wide dispatcher hold (such as a T3 list failure holding all LLM
+    /// dispatch on this device; `agent-board-582` / `agent-board-588`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_hold: Option<DispatcherWarning>,
 }
 
 /// Loads the active per-board dispatcher warnings for this device (`$BOARD_HOME/state/dispatcher-warnings.json`).

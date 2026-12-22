@@ -1310,6 +1310,7 @@ esac
                 runners: vec!["t3".into()],
                 repos: vec!["github.com/syz51/agent-board".into()],
                 protocol_features: vec!["v1-json".into(), "device-rpc-v1".into()],
+                t3_list_holds: None,
             },
         )
         .await
@@ -1330,6 +1331,7 @@ esac
                 runners: vec!["t3".into()],
                 repos: Vec::new(),
                 protocol_features: vec!["v1-json".into(), "device-rpc-v1".into()],
+                t3_list_holds: None,
             },
         )
         .await

@@ -271,6 +271,18 @@ pub struct RunningBatch {
     pub threads: BTreeSet<String>,
     /// Projects (or T3 server error) that could not be listed; non-empty means unknown load.
     pub unread: Vec<String>,
+    /// Structured `(project, error)` hold entries corresponding to [`Self::unread`].
+    pub holds: Vec<board_proto::T3ListHold>,
+}
+
+impl RunningBatch {
+    /// Records one project (or the T3 server batch endpoint) that T3 could not list.
+    pub fn push_unread(&mut self, project: impl Into<String>, error: impl Into<String>) {
+        let project = project.into();
+        let error = error.into();
+        self.unread.push(format!("{project} ({error})"));
+        self.holds.push(board_proto::T3ListHold { project, error });
+    }
 }
 
 pub trait T3: Send + Sync {

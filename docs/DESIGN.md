@@ -23,6 +23,10 @@ A later investigation must be able to reconstruct what happened, when, why, and 
 - **Never prune decision records:** only caches and superseded marks expire by age.
 - **Once per cause:** a sustained hold records once when it begins, not on every poll.
 
+## Scheduled alerts
+
+The server's Telegram notifier runs periodic scheduled checks from durable SQLite state so restarts never drop or duplicate an alert: quiet tasks (`stuck_after_secs`), idle autopilot boards (`stalled_after_secs`), daily open-ask digests (`digest_at`), opted-in failing/overdue scheduled jobs (`schedule_alert_categories`), and sustained device T3 thread-listing holds (`t3_hold_after_secs`, default 15 minutes). Because an unlisted project stops all LLM dispatch on its device, a project that remains unlisted past `t3_hold_after_secs` sends one Telegram alert per hold spell naming the device, project, error, and fix (`start T3, or take this entry out of config.toml`). The spell ends only when the device reports T3 listing the project again (or removing it from `config.toml`), and sent alerts are recorded in SQLite so neither daemon nor server restarts send a second message.
+
 ## Key architectural choices & rejected alternatives
 
 - **Why Rust (+ TypeScript web view):** single ~27 MB static binary, ~2 ms hook startup (vs ~6 ms Bun), low VPS memory footprint; `web/` stays TypeScript/React embedded via `rust-embed`.

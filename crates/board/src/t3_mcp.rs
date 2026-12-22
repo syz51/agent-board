@@ -275,6 +275,7 @@ struct RunningCache {
 #[derive(Debug, Clone)]
 struct NegativeProbe {
     probed_at: Timestamp,
+    project: String,
     error: String,
 }
 
@@ -1675,28 +1676,28 @@ impl T3Mcp {
             {
                 let age = now.signed_duration_since(neg.probed_at);
                 if age >= chrono::TimeDelta::zero() && age < cooldown {
-                    return RunningBatch {
-                        threads: BTreeSet::new(),
-                        unread: vec![neg.error.clone()],
-                    };
+                    let mut batch = RunningBatch::default();
+                    batch.push_unread(neg.project.clone(), neg.error.clone());
+                    return batch;
                 }
             }
             // Probe only the first project before fanning out across all N projects.
             match self.inner.cli.running_threads(projects[0]).await {
                 Err(err) => {
-                    let msg = format!("{} ({err:#})", projects[0].display());
+                    let project = projects[0].display().to_string();
+                    let error = format!("{err:#}");
                     *self
                         .inner
                         .negative_probe
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner) = Some(NegativeProbe {
                         probed_at: (self.inner.clock)(),
-                        error: msg.clone(),
+                        project: project.clone(),
+                        error: error.clone(),
                     });
-                    return RunningBatch {
-                        threads: BTreeSet::new(),
-                        unread: vec![msg],
-                    };
+                    let mut batch = RunningBatch::default();
+                    batch.push_unread(project, error);
+                    return batch;
                 }
                 Ok(first_threads) => {
                     *self
@@ -1707,6 +1708,7 @@ impl T3Mcp {
                     let mut batch = RunningBatch {
                         threads: first_threads.into_iter().collect(),
                         unread: Vec::new(),
+                        holds: Vec::new(),
                     };
                     if projects.len() > 1 {
                         let rest = projects[1..]
@@ -1717,8 +1719,7 @@ impl T3Mcp {
                             match list {
                                 Ok(threads) => batch.threads.extend(threads),
                                 Err(err) => batch
-                                    .unread
-                                    .push(format!("{} ({err:#})", project.display())),
+                                    .push_unread(project.display().to_string(), format!("{err:#}")),
                             }
                         }
                     }
@@ -1738,9 +1739,7 @@ impl T3Mcp {
         for (project, list) in projects.iter().zip(lists) {
             match list {
                 Ok(threads) => batch.threads.extend(threads),
-                Err(err) => batch
-                    .unread
-                    .push(format!("{} ({err:#})", project.display())),
+                Err(err) => batch.push_unread(project.display().to_string(), format!("{err:#}")),
             }
         }
         if batch.unread.is_empty() {
@@ -1872,6 +1871,7 @@ impl T3 for T3Mcp {
             return Some(RunningBatch {
                 threads: cached,
                 unread: Vec::new(),
+                holds: Vec::new(),
             });
         }
 
@@ -1881,6 +1881,7 @@ impl T3 for T3Mcp {
             return Some(RunningBatch {
                 threads: cached,
                 unread: Vec::new(),
+                holds: Vec::new(),
             });
         }
 
@@ -1891,6 +1892,7 @@ impl T3 for T3Mcp {
                 Some(RunningBatch {
                     threads,
                     unread: Vec::new(),
+                    holds: Vec::new(),
                 })
             }
             Err(McpError::RuntimeStateMissing(_)) => Some(
@@ -1904,10 +1906,11 @@ impl T3 for T3Mcp {
                     .await,
             ),
             // Fail-closed: dead PID, unreachable live server, timeout, 5xx, 401-after-refresh.
-            Err(err) => Some(RunningBatch {
-                threads: BTreeSet::new(),
-                unread: vec![format!("T3 server ({err})")],
-            }),
+            Err(err) => {
+                let mut batch = RunningBatch::default();
+                batch.push_unread("T3 server", format!("{err}"));
+                Some(batch)
+            }
         }
     }
 

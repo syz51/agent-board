@@ -46,6 +46,8 @@ pub use ops::pathology::PathologySweepSummary;
 pub use ops::replay::{ReplayOptions, load_policy_config, replay_schedule};
 pub use ops::runs::is_standard_upgrade_deploy_check;
 pub use state::AppState;
+#[doc(hidden)]
+pub use telegram::run_telegram_checks_once;
 pub use telegram::spawn_telegram;
 pub use text::frame_peer_text;
 

@@ -8,9 +8,11 @@
 //! Every minute it also reports tasks in doing or review that went quiet past
 //! `stuck_after_secs`, in one message per check and once until they change; reports active
 //! autopilot boards whose ready work sat unclaimed past `stalled_after_secs`, once until
-//! the board stalls anew; and sends a daily Needs you digest at
-//! `digest_at` (skipped when there is nothing to list). Each is recorded only once sent, so
-//! an alert is never lost; a crash between the send and the record repeats it once.
+//! the board stalls anew; reports configured device projects that T3 cannot list past
+//! `t3_hold_after_secs`, once per hold spell until T3 lists them again; and sends a daily
+//! Needs you digest at `digest_at` (skipped when there is nothing to list). Each is
+//! recorded only once sent, so an alert is never lost; a crash between the send and the
+//! record repeats it once.
 //!
 //! The chat is `[telegram] chat_id` when configured, else the one paired in the database:
 //! the first private chat that sends `/start <code>` with a live code from `board admin
@@ -61,6 +63,8 @@ struct Schedule {
     stuck_after_secs: u64,
     /// 0 turns the stalled-board alert off.
     stalled_after_secs: u64,
+    /// 0 turns the sustained T3 list-hold alert off.
+    t3_hold_after_secs: u64,
     digest_at: Option<NaiveTime>,
     /// Opt-in scheduled-job categories that alert after `schedule_alert_consecutive` reports.
     schedule_alert_categories: BTreeSet<ScheduleCategory>,
@@ -205,6 +209,7 @@ pub(crate) fn spawn_with(
     let schedule = Schedule {
         stuck_after_secs: config.stuck_after_secs,
         stalled_after_secs: config.stalled_after_secs,
+        t3_hold_after_secs: config.t3_hold_after_secs,
         digest_at: config.digest_at,
         schedule_alert_categories: config
             .schedule_alert_categories
@@ -218,6 +223,7 @@ pub(crate) fn spawn_with(
     // With every alert off there is nothing to check.
     let alerts = (schedule.stuck_after_secs > 0
         || schedule.stalled_after_secs > 0
+        || schedule.t3_hold_after_secs > 0
         || schedule.digest_at.is_some()
         || !schedule.schedule_alert_categories.is_empty())
     .then(|| {
@@ -238,6 +244,40 @@ pub(crate) fn spawn_with(
         };
         let _ = tokio::join!(notify, alerts, poll);
     })))
+}
+
+/// Runs one scheduled Telegram alert check pass synchronously against `config`.
+/// Intended for cross-crate integration tests using a [`crate::ManualClock`].
+#[doc(hidden)]
+pub async fn run_telegram_checks_once(state: &AppState, config: &TelegramConfig) -> Result<()> {
+    let Some(token) = config.token() else {
+        return Ok(());
+    };
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(POLL_SECS + 15))
+        .build()
+        .map_err(|e| Error::Internal(format!("telegram client: {}", e.without_url())))?;
+    let bot = Bot {
+        http,
+        base: format!("{}/bot{token}", config.api_base.trim_end_matches('/')),
+        configured: config.chat_id,
+        utc_offset: config.utc_offset,
+    };
+    let schedule = Schedule {
+        stuck_after_secs: config.stuck_after_secs,
+        stalled_after_secs: config.stalled_after_secs,
+        t3_hold_after_secs: config.t3_hold_after_secs,
+        digest_at: config.digest_at,
+        schedule_alert_categories: config
+            .schedule_alert_categories
+            .iter()
+            .copied()
+            .filter(|c| *c != ScheduleCategory::Unknown)
+            .collect(),
+        schedule_alert_consecutive: config.schedule_alert_consecutive.max(1),
+    };
+    check(state, &bot, &schedule).await;
+    Ok(())
 }
 
 /// Notifies each event after `last` once. When the live feed lags, the missed events are
@@ -550,6 +590,11 @@ async fn check(state: &AppState, bot: &Bot, schedule: &Schedule) {
         && let Err(error) = send_stalled(state, bot, chat, schedule).await
     {
         tracing::error!(%error, "telegram: the stalled-board alert failed; retrying at the next check");
+    }
+    if schedule.t3_hold_after_secs > 0
+        && let Err(error) = send_t3_holds(state, bot, chat, schedule).await
+    {
+        tracing::error!(%error, "telegram: the T3 hold alert failed; retrying at the next check");
     }
     if let Some(at) = schedule.digest_at
         && let Err(error) = send_digest(state, bot, chat, at, bot.utc_offset).await
@@ -891,6 +936,80 @@ fn schedule_alert_text(
             text.push_str(&format!(
                 "\n… and {} more in the next message.",
                 due.len() - shown
+            ));
+            break;
+        }
+        text.push_str(&item);
+        shown += 1;
+    }
+    let mut out = text.trim_end().to_owned();
+    out.push_str(&footer);
+    (out, shown)
+}
+
+/// Reports configured projects that T3 could not list on a device for at least
+/// `t3_hold_after_secs`, in one message per check, once per hold spell until T3 lists the
+/// project again (or it is removed from `config.toml`). Only what was sent is recorded, so a
+/// failed send, or holds past the message's length, go in the next check's message.
+async fn send_t3_holds(state: &AppState, bot: &Bot, chat: i64, schedule: &Schedule) -> Result<()> {
+    let hold_ms =
+        i64::try_from(schedule.t3_hold_after_secs.saturating_mul(1000)).unwrap_or(i64::MAX);
+    let holds = state
+        .read(move |cx| telegram_ops::due_t3_holds(cx, hold_ms))
+        .await?;
+    if holds.is_empty() {
+        return Ok(());
+    }
+    let (text, shown) = t3_hold_text(state, &holds, schedule, bot.utc_offset);
+    bot.send(json!({ "chat_id": chat, "text": text })).await?;
+    let sent: Vec<_> = holds
+        .into_iter()
+        .take(shown)
+        .map(|h| (h.device, h.project, h.since))
+        .collect();
+    state
+        .write(move |cx| telegram_ops::record_t3_holds(cx, &sent))
+        .await
+}
+
+/// The T3 list-hold alert message, and how many of `holds` it lists: per hold, the device,
+/// the project, how long it has been held, the error, and the fix.
+fn t3_hold_text(
+    state: &AppState,
+    holds: &[telegram_ops::T3Hold],
+    schedule: &Schedule,
+    offset: FixedOffset,
+) -> (String, usize) {
+    let threshold =
+        TimeDelta::seconds(i64::try_from(schedule.t3_hold_after_secs).unwrap_or(i64::MAX));
+    let mut text = format!(
+        "T3 hold: {} {} unlisted for {} or more (dispatch is held while T3 cannot list it).\n",
+        holds.len(),
+        plural(holds.len(), "project", "projects"),
+        span(threshold),
+    );
+    let footer = state
+        .public_url()
+        .map(|url| format!("\n\n{url}/fleet"))
+        .unwrap_or_default();
+    let footer_chars = footer.chars().count();
+    let mut shown = 0;
+    for hold in holds {
+        let error = redact_tail(&hold.error, 1, 512)
+            .map(|line| cut(line.trim()))
+            .unwrap_or_else(|| cut(&hold.error));
+        let item = format!(
+            "\n{} · {}: held for {} (since {}).\nError: {error}\nFix: start T3, or take this entry out of config.toml.\n",
+            hold.device,
+            cut(&hold.project),
+            span(state.now() - hold.since),
+            local(hold.since, offset),
+        );
+        // The first hold always fits: project and error are cut, and the cap leaves room.
+        if shown > 0 && text.chars().count() + item.chars().count() + footer_chars > DIGEST_CHARS {
+            text.push_str(&format!(
+                "\n… and {} more in the next message.",
+                holds.len() - shown
             ));
             break;
         }

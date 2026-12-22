@@ -110,6 +110,8 @@ pub(crate) fn redeem(cx: &mut Ctx<'_>, code: &str, chat_id: i64) -> Result<bool>
     cx.db.execute("DELETE FROM telegram_schedule_alerts", [])?;
     cx.db
         .execute("UPDATE telegram_stalled SET sent_at = NULL", [])?;
+    cx.db
+        .execute("UPDATE telegram_t3_holds SET sent_at = NULL", [])?;
     Ok(true)
 }
 
@@ -539,6 +541,64 @@ pub(crate) fn record_schedule_alerts(cx: &mut Ctx<'_>, sent: &[(String, Timestam
                  unhealthy_since = excluded.unhealthy_since, \
                  sent_at = excluded.sent_at",
             params![job_key, unhealthy_since.timestamp_millis(), now],
+        )?;
+    }
+    Ok(())
+}
+
+/// A configured T3 project (or the T3 server batch endpoint) that a device daemon has failed
+/// to list for at least `t3_hold_after_secs`, as the T3 hold alert reports it.
+#[derive(Debug)]
+pub(crate) struct T3Hold {
+    pub device: DeviceName,
+    pub project: String,
+    pub error: String,
+    /// When the server first saw this `(device, project)` unlisted in the current spell.
+    pub since: Timestamp,
+}
+
+/// Returns active T3 list holds that have lasted at least `hold_ms` and have not yet been
+/// alerted for their current spell. Sleepable devices currently stale/asleep are suppressed
+/// until they wake and report again; revoked devices are excluded.
+pub(crate) fn due_t3_holds(cx: &Ctx<'_>, hold_ms: i64) -> Result<Vec<T3Hold>> {
+    let now = cx.now_ms();
+    let stale_ms = cx.s.device_stale_ms();
+    Ok(cx
+        .db
+        .prepare_cached(
+            "SELECT h.device, h.project, h.error, h.since \
+             FROM telegram_t3_holds h \
+             JOIN devices d ON d.name = h.device \
+             WHERE d.revoked_at IS NULL \
+               AND h.sent_at IS NULL \
+               AND h.since <= ?1 \
+               AND NOT (d.sleepable != 0 \
+                 AND (d.heartbeat_at IS NULL OR ?2 - d.heartbeat_at > ?3)) \
+             ORDER BY h.device, h.project",
+        )?
+        .query_map(params![now - hold_ms, now, stale_ms], |r| {
+            Ok(T3Hold {
+                device: parse_id(&r.get::<_, String>(0)?)?,
+                project: r.get(1)?,
+                error: r.get(2)?,
+                since: ts(r.get(3)?),
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// Records the T3 list-hold alerts sent, each against its `(device, project, since)` spell,
+/// so daemon or server restarts repeat none and a new spell after recovery may alert again.
+pub(crate) fn record_t3_holds(
+    cx: &mut Ctx<'_>,
+    sent: &[(DeviceName, String, Timestamp)],
+) -> Result<()> {
+    let now = cx.now_ms();
+    for (device, project, since) in sent {
+        cx.db.execute(
+            "UPDATE telegram_t3_holds SET sent_at = ?1 \
+             WHERE device = ?2 AND project = ?3 AND since = ?4",
+            params![now, device.as_str(), project, since.timestamp_millis()],
         )?;
     }
     Ok(())

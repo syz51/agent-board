@@ -681,6 +681,17 @@ pub async fn status(ctx: &Ctx, board: Option<BoardSlug>, detailed: bool) -> Resu
                 lines.push(warning.format_line(None));
                 json["dispatcher_warning"] = warning.to_json();
             }
+            if let Some(hold) = warnings.device_hold.as_ref() {
+                let w = StatusDispatcherWarning {
+                    at: Some(hold.at),
+                    device: hold.device.clone(),
+                    kind: hold.kind.clone(),
+                    message: hold.message.clone(),
+                    trail_file: hold.trail_file.clone(),
+                };
+                lines.push(w.format_line(None));
+                json["device_dispatcher_warning"] = w.to_json();
+            }
             json
         }
         None => {
@@ -696,6 +707,17 @@ pub async fn status(ctx: &Ctx, board: Option<BoardSlug>, detailed: bool) -> Resu
             }
             if !active_warnings.is_empty() {
                 json["dispatcher_warnings"] = Value::Object(active_warnings);
+            }
+            if let Some(hold) = warnings.device_hold.as_ref() {
+                let w = StatusDispatcherWarning {
+                    at: Some(hold.at),
+                    device: hold.device.clone(),
+                    kind: hold.kind.clone(),
+                    message: hold.message.clone(),
+                    trail_file: hold.trail_file.clone(),
+                };
+                lines.push(w.format_line(None));
+                json["device_dispatcher_warning"] = w.to_json();
             }
             json
         }

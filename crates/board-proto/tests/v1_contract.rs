@@ -652,3 +652,44 @@ fn every_public_enum_in_board_proto_is_classified_open_or_closed() {
         "open enum(s) missing #[serde(other)] Unknown: {open_missing_serde_other:?}"
     );
 }
+
+#[test]
+fn device_heartbeat_t3_list_holds_is_strictly_additive() {
+    // Older daemon payload without `t3_list_holds` decodes as `None`.
+    let legacy: DeviceHeartbeat = serde_json::from_value(json!({
+        "os": "macos",
+        "free_units": 4,
+    }))
+    .expect("legacy heartbeat without t3_list_holds must deserialize");
+    assert_eq!(legacy.t3_list_holds, None);
+
+    // `None` is omitted on serialization so older servers/fixtures see no extra field.
+    let encoded_none = serde_json::to_value(&legacy).expect("serialize heartbeat");
+    assert!(
+        encoded_none.get("t3_list_holds").is_none(),
+        "None t3_list_holds must be omitted: {encoded_none}"
+    );
+
+    // `Some([])` serializes explicitly so the server can clear an ended hold spell.
+    let cleared = DeviceHeartbeat {
+        t3_list_holds: Some(Vec::new()),
+        ..DeviceHeartbeat::default()
+    };
+    let encoded_cleared = serde_json::to_value(&cleared).expect("serialize cleared heartbeat");
+    assert_eq!(encoded_cleared["t3_list_holds"], json!([]));
+    let decoded_cleared: DeviceHeartbeat =
+        serde_json::from_value(encoded_cleared).expect("decode cleared heartbeat");
+    assert_eq!(decoded_cleared.t3_list_holds, Some(Vec::new()));
+
+    // Populated holds round-trip cleanly.
+    let held = DeviceHeartbeat {
+        t3_list_holds: Some(vec![T3ListHold {
+            project: "/work/app".into(),
+            error: "connection refused".into(),
+        }]),
+        ..DeviceHeartbeat::default()
+    };
+    let round_trip: DeviceHeartbeat =
+        serde_json::from_value(serde_json::to_value(&held).unwrap()).unwrap();
+    assert_eq!(round_trip, held);
+}

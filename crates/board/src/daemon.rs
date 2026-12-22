@@ -48,8 +48,8 @@ use board_proto::{
     ClaimCoordinator, ClaimedRun, DeviceHeartbeat, DeviceName, DispatchClaimRequest, ErrorCode,
     Event, EventType, JudgeKind, NewRunEvent, NoteKind, PushRunEvents, RUN_EVENTS_BATCH_MAX,
     RUN_LEASE_TTL_SECS_DEFAULT, RegisterAgent, RunEventKind as ProtoRunEventKind, RunId, RunKind,
-    RunState, Runtime, StickyWake, Task, TaskId, TaskStatus, Timestamp, UpdateRun, UpdateTask,
-    Usage, normalize_repo,
+    RunState, Runtime, StickyWake, T3ListHold, Task, TaskId, TaskStatus, Timestamp, UpdateRun,
+    UpdateTask, Usage, normalize_repo,
 };
 use chrono::{TimeDelta, Utc};
 use eventsource_stream::Eventsource as _;
@@ -1697,6 +1697,10 @@ pub struct Daemon<T: T3 + 'static> {
     /// alongside their Trail Rule records so `board status --board <slug>` surfaces why dispatch
     /// is held on this device (`agent-board-594`).
     dispatcher_warnings: state::DispatcherWarnings,
+    /// Last `t3_list_holds` list accepted by the server via `PUT /v1/devices/{name}/heartbeat`,
+    /// used to trigger an immediate heartbeat refresh when a T3 list hold starts, changes, or
+    /// clears (`agent-board-582`).
+    last_reported_t3_holds: Option<Vec<T3ListHold>>,
     /// Per-runner device-wide backoff after runner-wide authentication failures (such as ACP
     /// `-32000: Authentication required`) so this device omits the affected runner from
     /// `dispatch/claim` and heartbeats until credentials recover (`agent-board-825`).
@@ -1857,6 +1861,7 @@ impl<T: T3 + 'static> Daemon<T> {
             tcc_repo_backoffs: TccRepoBackoff::default(),
             missing_project_backoffs: MissingProjectBackoff::default(),
             dispatcher_warnings,
+            last_reported_t3_holds: None,
             runner_auth_backoffs: RunnerAuthBackoff::default(),
             sticky_resent: BTreeSet::new(),
             sticky_exhausted: BTreeSet::new(),
@@ -2136,6 +2141,7 @@ impl<T: T3 + 'static> Daemon<T> {
                 tracing::warn!("{unknown}; the dispatcher starts nothing in this pass");
             }
             self.running = Some(running);
+            self.sync_t3_hold_warning((self.clock)());
         }
     }
 
@@ -2450,6 +2456,81 @@ impl<T: T3 + 'static> Daemon<T> {
             {
                 tracing::warn!("saving dispatcher warnings after clearing {board}: {err:#}");
             }
+        }
+    }
+
+    /// Persists or clears the device-wide T3 list-hold warning in
+    /// `$BOARD_HOME/state/dispatcher-warnings.json` so `board status` surfaces an active T3
+    /// hold alongside `state/device-holds.jsonl` (`agent-board-582` / `agent-board-588`).
+    fn sync_t3_hold_warning(&mut self, now: Timestamp) {
+        if let Some(message) = self.load_unknown() {
+            let mut changed = true;
+            if let Some(existing) = self.dispatcher_warnings.device_hold.as_mut()
+                && existing.kind == "t3_list_hold"
+                && existing.device == self.ctx.device
+            {
+                if existing.message == message
+                    && existing.trail_file.as_deref() == Some("state/device-holds.jsonl")
+                {
+                    changed = false;
+                } else {
+                    existing.message = message;
+                    existing.trail_file = Some("state/device-holds.jsonl".to_owned());
+                }
+            } else {
+                self.dispatcher_warnings.device_hold = Some(state::DispatcherWarning {
+                    at: now,
+                    device: self.ctx.device.clone(),
+                    kind: "t3_list_hold".to_owned(),
+                    message,
+                    trail_file: Some("state/device-holds.jsonl".to_owned()),
+                });
+            }
+            if changed
+                && let Err(err) =
+                    state::save_dispatcher_warnings(&self.ctx.home, &self.dispatcher_warnings)
+            {
+                tracing::warn!("saving device T3 hold warning: {err:#}");
+            }
+        } else if self.running.is_some()
+            && self
+                .dispatcher_warnings
+                .device_hold
+                .as_ref()
+                .is_some_and(|w| w.kind == "t3_list_hold")
+        {
+            self.dispatcher_warnings.device_hold = None;
+            if let Err(err) =
+                state::save_dispatcher_warnings(&self.ctx.home, &self.dispatcher_warnings)
+            {
+                tracing::warn!("saving dispatcher warnings after clearing T3 hold: {err:#}");
+            }
+        }
+    }
+
+    /// Current T3 thread-listing holds from the most recent `running_threads` check on a T3
+    /// runner (`None` when this device is not running T3 or has not checked T3 yet).
+    fn current_t3_list_holds(&self) -> Option<Vec<T3ListHold>> {
+        if self.runner.kind() == "t3" && self.runners.get("t3").is_some() {
+            self.running.as_ref().map(device::Running::t3_list_holds)
+        } else {
+            None
+        }
+    }
+
+    /// True when the current T3 list-hold state needs an immediate heartbeat refresh: either
+    /// a hold is active and differs from what was last reported, or a previously reported
+    /// hold just cleared.
+    fn t3_holds_heartbeat_dirty(&self) -> bool {
+        let Some(holds) = self.current_t3_list_holds() else {
+            return false;
+        };
+        if !holds.is_empty() {
+            self.last_reported_t3_holds.as_ref() != Some(&holds)
+        } else {
+            self.last_reported_t3_holds
+                .as_ref()
+                .is_some_and(|prev| !prev.is_empty())
         }
     }
 
@@ -3130,6 +3211,7 @@ impl<T: T3 + 'static> Daemon<T> {
             runners: self.available_advertised_runners(now),
             repos: self.available_repos(now),
             protocol_features: device::effective_protocol_features(&self.ctx.config),
+            t3_list_holds: self.current_t3_list_holds(),
         }
     }
 
@@ -3150,9 +3232,8 @@ impl<T: T3 + 'static> Daemon<T> {
         }
         if self.runner.kind() == "t3" && self.runners.get("t3").is_some() {
             let running = device::running_threads(&*self.t3, &self.ctx.config).await;
-            if running.unknown().is_none() {
-                self.running = Some(running);
-            }
+            self.running = Some(running);
+            self.sync_t3_hold_warning(now);
         }
         self.sync_resource_ledger(now);
         let body = self.build_heartbeat_at(now);
@@ -3161,7 +3242,12 @@ impl<T: T3 + 'static> Daemon<T> {
             .device_heartbeat(&self.ctx.device, &body)
             .await
         {
-            Ok(_) => Ok(true),
+            Ok(_) => {
+                if let Some(holds) = body.t3_list_holds {
+                    self.last_reported_t3_holds = Some(holds);
+                }
+                Ok(true)
+            }
             Err(err) if is_heartbeat_unsupported(&err) => {
                 self.heartbeat_unsupported = true;
                 tracing::warn!(
@@ -3502,6 +3588,7 @@ impl<T: T3 + 'static> Daemon<T> {
                 );
             }
             self.running = Some(running);
+            self.sync_t3_hold_warning(now);
         }
         let t3_load_unknown = self.load_unknown().is_some();
         self.sync_resource_ledger(now);
@@ -3512,7 +3599,7 @@ impl<T: T3 + 'static> Daemon<T> {
         let mut deferred_review = self.review_waits.has_active_wait(now);
         let mut deferred_housekeeping = false;
         let mut claimed_any = false;
-        let mut heartbeat_dirty = false;
+        let mut heartbeat_dirty = self.t3_holds_heartbeat_dirty();
 
         for _ in 0..PULL_CLAIMS_PER_TICK_MAX {
             if self.self_restart_draining(now) {
@@ -3662,7 +3749,12 @@ impl<T: T3 + 'static> Daemon<T> {
                     .device_heartbeat(&self.ctx.device, &body)
                     .await
                 {
-                    Ok(_) => heartbeat_dirty = false,
+                    Ok(_) => {
+                        heartbeat_dirty = false;
+                        if let Some(holds) = body.t3_list_holds {
+                            self.last_reported_t3_holds = Some(holds);
+                        }
+                    }
                     Err(err) if is_heartbeat_unsupported(&err) => {
                         self.heartbeat_unsupported = true;
                         heartbeat_dirty = false;
@@ -3678,15 +3770,22 @@ impl<T: T3 + 'static> Daemon<T> {
         }
         if heartbeat_dirty && !self.heartbeat_unsupported {
             let body = self.build_heartbeat_at(now);
-            if let Err(err) = self
+            match self
                 .client()
                 .device_heartbeat(&self.ctx.device, &body)
                 .await
             {
-                if is_heartbeat_unsupported(&err) {
-                    self.heartbeat_unsupported = true;
-                } else {
-                    tracing::warn!("refreshing device heartbeat after device backoff: {err:#}");
+                Ok(_) => {
+                    if let Some(holds) = body.t3_list_holds {
+                        self.last_reported_t3_holds = Some(holds);
+                    }
+                }
+                Err(err) => {
+                    if is_heartbeat_unsupported(&err) {
+                        self.heartbeat_unsupported = true;
+                    } else {
+                        tracing::warn!("refreshing device heartbeat after device backoff: {err:#}");
+                    }
                 }
             }
         }
@@ -20782,6 +20881,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                 .map(str::to_owned)
                 .collect(),
             unread: Vec::new(),
+            holds: Vec::new(),
         });
         daemon.sync_resource_ledger(now);
         assert_eq!(daemon.free_units_for_claim(), 2);
@@ -20806,6 +20906,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
         daemon.running = Some(device::Running {
             threads: ["int-1".to_owned()].into_iter().collect(),
             unread: Vec::new(),
+            holds: Vec::new(),
         });
         daemon.sync_resource_ledger(now);
         assert_eq!(daemon.free_units_for_claim(), 4);

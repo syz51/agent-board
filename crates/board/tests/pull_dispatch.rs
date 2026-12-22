@@ -5988,3 +5988,269 @@ async fn reconcile_stale_local_runs_verifies_acp_process_identity_before_signali
         "matching live PGID must not write a mismatch trail entry: {entries:?}"
     );
 }
+
+#[derive(Clone, Default)]
+struct ToggleT3 {
+    fail_error: Arc<Mutex<Option<String>>>,
+}
+
+impl T3 for ToggleT3 {
+    async fn start_thread(
+        &self,
+        _: &Path,
+        _: &str,
+        _: &str,
+        _: Option<&NewWorktree>,
+        _: Option<&board::config::ThreadModel>,
+    ) -> Result<String> {
+        anyhow::bail!("unexpected start_thread in T3 hold alert test")
+    }
+
+    async fn send(&self, _: &str, _: &str) -> Result<()> {
+        anyhow::bail!("unexpected send in T3 hold alert test")
+    }
+
+    async fn thread_info(&self, _: &str) -> Result<Option<ThreadInfo>> {
+        Ok(None)
+    }
+
+    async fn recent_messages(&self, _: &str) -> Result<Option<RecentMessages>> {
+        Ok(None)
+    }
+
+    async fn thread_link(&self, _: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    async fn threads_titled(&self, _: &Path, _: &str) -> Result<Vec<ListedThread>> {
+        Ok(Vec::new())
+    }
+
+    async fn running_threads(&self, _project: &Path) -> Result<Vec<String>> {
+        if let Some(err) = self.fail_error.lock().unwrap().clone() {
+            anyhow::bail!("{err}");
+        }
+        Ok(Vec::new())
+    }
+}
+
+#[tokio::test]
+async fn t3_list_hold_alerts_telegram_once_across_daemon_and_server_restarts() {
+    use axum::extract::State;
+    use axum::routing::post;
+    use board_server::{TelegramConfig, run_telegram_checks_once};
+
+    // Fake Telegram Bot API capturing every `sendMessage` text.
+    let tg_messages: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let tg_app = axum::Router::new()
+        .route(
+            "/botsecret-test-token/sendMessage",
+            post(
+                |State(msgs): State<Arc<Mutex<Vec<String>>>>,
+                 axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    let text = body["text"].as_str().unwrap_or_default().to_owned();
+                    msgs.lock().unwrap().push(text);
+                    axum::Json(serde_json::json!({
+                        "ok": true,
+                        "result": {
+                            "message_id": 1,
+                            "chat": { "id": 12345, "type": "private" }
+                        }
+                    }))
+                },
+            ),
+        )
+        .with_state(Arc::clone(&tg_messages));
+    let tg_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tg_base = format!("http://{}", tg_listener.local_addr().unwrap());
+    let tg_task = tokio::spawn(async move {
+        let _ = axum::serve(tg_listener, tg_app).await;
+    });
+
+    let mut tg_cfg = TelegramConfig::new(12345);
+    tg_cfg.bot_token = Some("secret-test-token".into());
+    tg_cfg.api_base = tg_base;
+    tg_cfg.stuck_after_secs = 0;
+    tg_cfg.stalled_after_secs = 0;
+    tg_cfg.digest_at = None;
+
+    // Shared on-disk SQLite DB and clock so we can restart the server mid-spell.
+    let srv_dir = tempfile::tempdir().unwrap();
+    let db_path = srv_dir.path().join("board.db");
+    let clock = ManualClock::new(t0());
+    let start_server = |db_path: &PathBuf, clock: &ManualClock| {
+        let db = Db::open(db_path).unwrap();
+        let mut cfg = ServerConfig::new(db_path.clone());
+        cfg.defaults.sweeper_initial_delay_secs = 0;
+        AppState::new(db, &cfg, Arc::new(clock.clone()))
+    };
+
+    let state1 = start_server(&db_path, &clock);
+    let dev_name: DeviceName = "mac-t3".parse().unwrap();
+    let dev_token = state1.create_device(&dev_name, false).unwrap();
+    let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url1 = format!("http://{}", listener1.local_addr().unwrap());
+    let app1 = board_server::app(state1.clone());
+    let srv_task1 = tokio::spawn(async move {
+        let _ = axum::serve(listener1, app1).await;
+    });
+
+    // Shared device home & configured project folder.
+    let dev_dir = tempfile::tempdir().unwrap();
+    let project = dev_dir.path().join("app-repo");
+    std::fs::create_dir_all(&project).unwrap();
+    let home = Home::at(dev_dir.path().join("home"));
+    let t3 = ToggleT3::default();
+
+    let build_daemon = |server_url: &str| {
+        let mut projects = BTreeMap::new();
+        projects.insert(REPO.to_owned(), project.clone());
+        let config = Config {
+            server: Some(server_url.to_owned()),
+            device: Some(dev_name.clone()),
+            weight_units: Some(8),
+            reserve_runs: Some(1),
+            projects,
+            dispatch_mode: DispatchMode::Pull,
+            ..Config::default()
+        };
+        let ctx = Ctx {
+            home: home.clone(),
+            device: dev_name.clone(),
+            client: Client::new(server_url, dev_token.clone(), None, None).unwrap(),
+            config,
+            repo: RepoInfo::default(),
+            known: None,
+        };
+        let clock_ref = clock.clone();
+        let daemon_clock: Arc<dyn Fn() -> Timestamp + Send + Sync> =
+            Arc::new(move || clock_ref.now());
+        let runner = FakeRunner::new("t3")
+            .with_home(home.clone())
+            .with_clock(Arc::clone(&daemon_clock));
+        let registry = RunnerRegistry::new().with_runner(Arc::new(runner));
+        Daemon::new(ctx, t3.clone())
+            .with_runner_registry(registry)
+            .with_clock(daemon_clock)
+    };
+
+    let mut daemon1 = build_daemon(&url1);
+    let project_display = project.display().to_string();
+
+    // 1. Short T3 outage (10 min < 15 min) sends no Telegram message.
+    *t3.fail_error.lock().unwrap() = Some("T3 server unreachable".into());
+    assert!(daemon1.send_heartbeat(clock.now()).await.unwrap());
+    run_telegram_checks_once(&state1, &tg_cfg).await.unwrap();
+    clock.advance(TimeDelta::minutes(10));
+    assert!(daemon1.send_heartbeat(clock.now()).await.unwrap());
+    run_telegram_checks_once(&state1, &tg_cfg).await.unwrap();
+    assert!(
+        tg_messages.lock().unwrap().is_empty(),
+        "short outage must not alert"
+    );
+
+    // T3 recovers before 15 minutes -> clears the spell and device warning.
+    *t3.fail_error.lock().unwrap() = None;
+    assert!(daemon1.send_heartbeat(clock.now()).await.unwrap());
+    assert!(
+        board::state::load_dispatcher_warnings(&home)
+            .device_hold
+            .is_none()
+    );
+    clock.advance(TimeDelta::minutes(20));
+    run_telegram_checks_once(&state1, &tg_cfg).await.unwrap();
+    assert!(tg_messages.lock().unwrap().is_empty());
+
+    // 2. Lasting T3 outage (>= 15 min) sends one Telegram message naming device, project,
+    //    error, and fix, and persists a device hold warning in dispatcher-warnings.json.
+    *t3.fail_error.lock().unwrap() = Some("ECONNREFUSED 127.0.0.1:4100".into());
+    assert!(daemon1.send_heartbeat(clock.now()).await.unwrap());
+    let warn = board::state::load_dispatcher_warnings(&home)
+        .device_hold
+        .expect("active T3 hold should be saved in dispatcher-warnings.json");
+    assert_eq!(warn.kind, "t3_list_hold");
+    assert_eq!(warn.trail_file.as_deref(), Some("state/device-holds.jsonl"));
+    assert!(warn.message.contains(&project_display), "{}", warn.message);
+
+    clock.advance(TimeDelta::minutes(15));
+    assert!(daemon1.send_heartbeat(clock.now()).await.unwrap());
+    run_telegram_checks_once(&state1, &tg_cfg).await.unwrap();
+    {
+        let msgs = tg_messages.lock().unwrap();
+        assert_eq!(msgs.len(), 1, "expected 1 alert: {msgs:?}");
+        assert!(msgs[0].contains("mac-t3"), "{}", msgs[0]);
+        assert!(msgs[0].contains(&project_display), "{}", msgs[0]);
+        assert!(
+            msgs[0].contains("ECONNREFUSED 127.0.0.1:4100"),
+            "{}",
+            msgs[0]
+        );
+        assert!(
+            msgs[0].contains("Fix: start T3, or take this entry out of config.toml."),
+            "{}",
+            msgs[0]
+        );
+    }
+
+    // 3. Daemon restart during the spell sends no second message.
+    drop(daemon1);
+    let mut daemon2 = build_daemon(&url1);
+    clock.advance(TimeDelta::minutes(20));
+    assert!(daemon2.send_heartbeat(clock.now()).await.unwrap());
+    run_telegram_checks_once(&state1, &tg_cfg).await.unwrap();
+    assert_eq!(
+        tg_messages.lock().unwrap().len(),
+        1,
+        "daemon restart during an active spell must not send a second message"
+    );
+
+    // 4. Server restart during the spell (reopening same SQLite file) sends no second message.
+    drop(daemon2);
+    state1.shutdown();
+    srv_task1.abort();
+    drop(state1);
+
+    let state2 = start_server(&db_path, &clock);
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url2 = format!("http://{}", listener2.local_addr().unwrap());
+    let app2 = board_server::app(state2.clone());
+    let srv_task2 = tokio::spawn(async move {
+        let _ = axum::serve(listener2, app2).await;
+    });
+    let mut daemon3 = build_daemon(&url2);
+    clock.advance(TimeDelta::minutes(20));
+    assert!(daemon3.send_heartbeat(clock.now()).await.unwrap());
+    run_telegram_checks_once(&state2, &tg_cfg).await.unwrap();
+    assert_eq!(
+        tg_messages.lock().unwrap().len(),
+        1,
+        "server restart during an active spell must not send a second message"
+    );
+
+    // 5. T3 lists the project again -> ends the spell; a new spell lasting >= 15 min alerts again.
+    *t3.fail_error.lock().unwrap() = None;
+    assert!(daemon3.send_heartbeat(clock.now()).await.unwrap());
+    assert!(
+        board::state::load_dispatcher_warnings(&home)
+            .device_hold
+            .is_none()
+    );
+    run_telegram_checks_once(&state2, &tg_cfg).await.unwrap();
+    assert_eq!(tg_messages.lock().unwrap().len(), 1);
+
+    clock.advance(TimeDelta::minutes(5));
+    *t3.fail_error.lock().unwrap() = Some("timeout listing threads".into());
+    assert!(daemon3.send_heartbeat(clock.now()).await.unwrap());
+    clock.advance(TimeDelta::minutes(15));
+    assert!(daemon3.send_heartbeat(clock.now()).await.unwrap());
+    run_telegram_checks_once(&state2, &tg_cfg).await.unwrap();
+    {
+        let msgs = tg_messages.lock().unwrap();
+        assert_eq!(msgs.len(), 2, "new spell after recovery should alert again");
+        assert!(msgs[1].contains("timeout listing threads"), "{}", msgs[1]);
+    }
+
+    state2.shutdown();
+    srv_task2.abort();
+    tg_task.abort();
+}

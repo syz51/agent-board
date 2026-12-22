@@ -1296,6 +1296,17 @@ pub struct DeviceInfo {
     pub revoked_at: Option<Timestamp>,
 }
 
+/// One T3 project (or the T3 server batch endpoint) whose running threads a device daemon
+/// could not list, holding LLM dispatch on that device until T3 lists it again
+/// (`agent-board-582`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct T3ListHold {
+    /// Configured project path, or `"T3 server"` when the batch MCP query fails.
+    pub project: String,
+    /// Single-line error reported by T3.
+    pub error: String,
+}
+
 /// `PUT /v1/devices/{name}/heartbeat`: device-self live capability and capacity report.
 /// Only the device's own bearer token (or a `--user` token) may send it. Admin fields
 /// (`role`, `taints`, `preference`, `drain`) are never accepted here.
@@ -1317,6 +1328,11 @@ pub struct DeviceHeartbeat {
     pub repos: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub protocol_features: Vec<String>,
+    /// Active T3 thread-listing failures holding dispatch on this device. `None` when T3
+    /// was not checked on this heartbeat (or sent by an older daemon), leaving server hold
+    /// state unchanged; `Some([])` clears active holds for the device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t3_list_holds: Option<Vec<T3ListHold>>,
 }
 
 /// `PATCH /v1/admin/devices/{name}` (user only): updates a device's plane isolation and
