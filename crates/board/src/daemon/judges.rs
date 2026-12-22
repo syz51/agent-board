@@ -3322,6 +3322,7 @@ impl<T: T3 + 'static> Daemon<T> {
                         before: None,
                         after: None,
                         expedited: None,
+                        wait_for_device: None,
                     },
                 )
                 .await
@@ -3757,6 +3758,7 @@ async fn ask_for_human_review(
                 before: None,
                 after: None,
                 expedited: None,
+                wait_for_device: None,
             },
         )
         .await
@@ -3855,6 +3857,7 @@ pub(crate) async fn handle_dispatch_ask_answer(
                 before: None,
                 after: None,
                 expedited: None,
+                wait_for_device: None,
             },
         )
         .await

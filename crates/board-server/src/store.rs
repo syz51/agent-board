@@ -75,10 +75,10 @@ const TASK_COLUMNS: &str = "t.id, t.board, t.parent, t.title, t.body, t.acceptan
      (SELECT a.handle FROM agents a WHERE a.id = t.owner), t.rank, \
      t.repo, t.weight, t.resource_units, t.requires_json, t.tolerations_json, \
      t.conflict_keys_json, t.affinity_json, t.preferred_runner, \
-     t.origin, t.size, t.cooled_at, t.ready_at, t.expedited";
+     t.origin, t.size, t.cooled_at, t.ready_at, t.expedited, t.wait_for_device";
 
 /// Number of columns in [`TASK_COLUMNS`]; search queries append two snippet columns after it.
-const TASK_COLUMN_COUNT: usize = 32;
+const TASK_COLUMN_COUNT: usize = 33;
 
 /// List order over alias `t`: priority, then ranked tasks by rank, then the rest by number.
 pub(crate) const LIST_ORDER: &str = "t.priority, t.rank IS NULL, t.rank, t.number, t.board";
@@ -155,6 +155,10 @@ fn task_row(r: &Row<'_>) -> rusqlite::Result<Task> {
         report_count: 0,
         effective_priority: None,
         expedited: r.get(31)?,
+        wait_for_device: r
+            .get::<_, Option<String>>(32)?
+            .map(|d| parse_id(&d))
+            .transpose()?,
     })
 }
 
@@ -481,6 +485,7 @@ fn complete_tasks(cx: &Ctx<'_>, mut tasks: Vec<Task>) -> Result<Vec<Task>> {
         );
         task.ready = task.status == TaskStatus::Open
             && task.cooled_at.is_none()
+            && task.wait_for_device.is_none()
             && all_done
             && !owner_live
             && !waiting

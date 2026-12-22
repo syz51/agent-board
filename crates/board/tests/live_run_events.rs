@@ -229,6 +229,7 @@ impl TestServer {
             origin: None,
             size: None,
             expedited: None,
+            wait_for_device: None,
         })
         .await
         .unwrap()
@@ -1402,6 +1403,7 @@ async fn board_pause_via_event_and_reconcile_cancels_managed_runs_and_interrupts
                 origin: None,
                 size: None,
                 expedited: None,
+                wait_for_device: None,
             })
             .await
             .unwrap();
@@ -1701,6 +1703,7 @@ async fn board_pause_interrupts_once_per_pause_rearms_on_resume_and_respects_use
                 origin: None,
                 size: None,
                 expedited: None,
+                wait_for_device: None,
             })
             .await
             .unwrap();

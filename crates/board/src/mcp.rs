@@ -273,13 +273,13 @@ const TOOLS: &[ToolSpec] = &[
                 ),
                 (
                     "detailed",
-                    b("All notes and history (one id only; not with ids or since)."),
+                    b("All notes/history (one id only; not with ids or since)."),
                     false,
                 ),
                 (
                     "since",
                     s(
-                        "Changes since last seq (one id only; not with ids or detailed).",
+                        "Changes since seq (one id only; not with ids or detailed).",
                         TIME_MAX,
                     ),
                     false,
@@ -346,26 +346,29 @@ const TOOLS: &[ToolSpec] = &[
                 (
                     "requires",
                     strings(
-                        "Required runner capabilities (e.g. custody:vps-operator).",
+                        "Required capabilities (e.g. custody:vps-operator).",
                         CAPABILITY_MAX,
                     ),
                     false,
                 ),
                 ("priority", one_of(PRIORITIES, "Default p2."), false),
                 ("size", one_of(SIZES, "Size: xs|s|m|l."), false),
-                ("rank_top", b("Rank 1; use for user-asked work."), false),
-                ("before", task_arg("Place before this task."), false),
-                ("after", task_arg("Place after this task."), false),
+                ("rank_top", b("Rank 1 (user work)."), false),
+                ("before", task_arg("Before this task."), false),
+                ("after", task_arg("After this task."), false),
                 (
                     "auto",
-                    b(
-                        "Coordinator may start it? Default: board autopilot. Proposals stay false until accepted.",
-                    ),
+                    b("Autopilot start? Default: board autopilot. Proposals stay false."),
                     false,
                 ),
                 (
                     "not_before",
                     s("Not ready before YYYY-MM-DD or RFC 3339.", TIME_MAX),
+                    false,
+                ),
+                (
+                    "wait_for_device",
+                    s("Device to wait for online.", SLUG_MAX),
                     false,
                 ),
                 ("claim", b("Start in doing owned by you."), false),
@@ -450,7 +453,7 @@ const TOOLS: &[ToolSpec] = &[
                     json!({
                         "type": ["integer", "null"],
                         "minimum": 0,
-                        "description": "Order inside its priority level, lower first; null clears it.",
+                        "description": "Order in priority level (lower first); null clears.",
                     }),
                     false,
                 ),
@@ -485,7 +488,7 @@ const TOOLS: &[ToolSpec] = &[
                 ),
                 (
                     "auto",
-                    b("Coordinator may start it? False for user-only or pending proposals."),
+                    b("Autopilot start? False for user-only/proposals."),
                     false,
                 ),
                 (
@@ -494,11 +497,13 @@ const TOOLS: &[ToolSpec] = &[
                     false,
                 ),
                 (
+                    "wait_for_device",
+                    s("Device to wait for; none clears.", SLUG_MAX),
+                    false,
+                ),
+                (
                     "owner",
-                    s(
-                        "Hand over to this agent id (not open/closed).",
-                        AGENT_ID_MAX,
-                    ),
+                    s("Hand over to agent id (not open/closed).", AGENT_ID_MAX),
                     false,
                 ),
                 (
@@ -540,14 +545,14 @@ const TOOLS: &[ToolSpec] = &[
                     json!({
                         "type": "array",
                         "description": format!(
-                            "Commands run with exit codes; each command at most {EVIDENCE_VALUE_CHARS_MAX} characters (or link a log/artifact)."
+                            "Commands with exit codes (at most {EVIDENCE_VALUE_CHARS_MAX} characters each)."
                         ),
                         "items": {
                             "type": "object",
                             "properties": {
                                 "command": s(
                                     &format!(
-                                        "Command run; at most {EVIDENCE_VALUE_CHARS_MAX} characters (or link a log/artifact)."
+                                        "Command run (at most {EVIDENCE_VALUE_CHARS_MAX} characters)."
                                     ),
                                     EVIDENCE_VALUE_CHARS_MAX,
                                 ),
@@ -601,9 +606,7 @@ const TOOLS: &[ToolSpec] = &[
                 ),
                 (
                     "take",
-                    b(
-                        "Close a review task (stale/left, managed worker done, or review pass); needs PR/check.",
-                    ),
+                    b("Close review task (stale/left/worker done/pass); needs PR/check."),
                     false,
                 ),
             ]
@@ -784,7 +787,7 @@ const TOOLS: &[ToolSpec] = &[
                 ("task", task_arg("The task it is about."), false),
                 (
                     "board",
-                    board_arg("Board slug; defaults to the task's board or this repo's board."),
+                    board_arg("Board slug (default: task's or repo's board)."),
                     false,
                 ),
                 (
@@ -809,12 +812,12 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "ask_withdraw",
         description: ToolDescription::Static(
-            "Withdraw an open ask you made, such as a duplicate or one you no longer need; it leaves the user's queue.",
+            "Withdraw an open ask you made (duplicate or unneeded).",
         ),
         params: || {
             vec![(
                 "id",
-                json!({"type": "integer", "description": "The ask number, such as 12 for ask #12."}),
+                json!({"type": "integer", "description": "Ask number (e.g. 12)."}),
                 true,
             )]
         },
@@ -1209,6 +1212,8 @@ impl BoardMcp {
                     origin: None,
                     size: a.size,
                     expedited: None,
+                    wait_for_device: ops::parse_wait_for_device(a.wait_for_device.as_deref())?
+                        .flatten(),
                 };
                 ops::task_add(&ctx, new).await?
             }
@@ -1249,6 +1254,7 @@ impl BoardMcp {
                     before: a.before,
                     after: a.after,
                     expedited: None,
+                    wait_for_device: ops::parse_wait_for_device(a.wait_for_device.as_deref())?,
                 };
                 ops::task_update(&ctx, &a.id, changes).await?
             }
@@ -1544,6 +1550,7 @@ struct AddArgs {
     after: Option<TaskId>,
     auto: Option<bool>,
     not_before: Option<String>,
+    wait_for_device: Option<String>,
     #[serde(default)]
     claim: bool,
 }
@@ -1575,6 +1582,9 @@ struct UpdateArgs {
     /// `null` clears it, as `none` does.
     #[serde(default, deserialize_with = "null_as_none")]
     not_before: Option<String>,
+    /// `null` clears it, as `none` does.
+    #[serde(default, deserialize_with = "null_as_none")]
+    wait_for_device: Option<String>,
     /// `null` clears it.
     #[serde(default, deserialize_with = "board_proto::present")]
     rank: Option<Option<u32>>,

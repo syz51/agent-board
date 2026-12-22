@@ -3134,6 +3134,7 @@ impl DeterministicRunner {
                         before: None,
                         after: None,
                         expedited: None,
+                        wait_for_device: None,
                     },
                 )
                 .await
@@ -3499,6 +3500,7 @@ mod tests {
                         before: None,
                         after: None,
                         expedited: None,
+                        wait_for_device: None,
                     })
                     .await
                     .unwrap();
@@ -3533,6 +3535,7 @@ mod tests {
                             before: None,
                             after: None,
                             expedited: None,
+                            wait_for_device: None,
                         },
                     )
                     .await
@@ -4496,6 +4499,7 @@ mod tests {
                         before: None,
                         after: None,
                         expedited: None,
+                        wait_for_device: None,
                     })
                     .await
                     .unwrap();
@@ -4530,6 +4534,7 @@ mod tests {
                             before: None,
                             after: None,
                             expedited: None,
+                            wait_for_device: None,
                         },
                     )
                     .await
@@ -5010,6 +5015,7 @@ mod tests {
                         before: None,
                         after: None,
                         expedited: None,
+                        wait_for_device: None,
                     })
                     .await
                     .unwrap();
@@ -5044,6 +5050,7 @@ mod tests {
                             before: None,
                             after: None,
                             expedited: None,
+                            wait_for_device: None,
                         },
                     )
                     .await
@@ -5560,6 +5567,7 @@ mod tests {
                         before: None,
                         after: None,
                         expedited: None,
+                        wait_for_device: None,
                     })
                     .await
                     .unwrap();
@@ -5594,6 +5602,7 @@ mod tests {
                             before: None,
                             after: None,
                             expedited: None,
+                            wait_for_device: None,
                         },
                     )
                     .await
@@ -6254,6 +6263,7 @@ mod tests {
                         before: None,
                         after: None,
                         expedited: None,
+                        wait_for_device: None,
                     })
                     .await
                     .unwrap();
@@ -6288,6 +6298,7 @@ mod tests {
                             before: None,
                             after: None,
                             expedited: None,
+                            wait_for_device: None,
                         },
                     )
                     .await

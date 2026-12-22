@@ -1535,6 +1535,12 @@ pub struct Task {
     /// older servers (defaults to false).
     #[serde(default)]
     pub expedited: bool,
+    /// Device whose next online heartbeat (`PUT /v1/devices/{name}/heartbeat`) automatically
+    /// unparks this task (clearing this wait and returning a parked task to `open` or `review`
+    /// when no open ask or undone blocker holds it). Excluded from `ready` while set. Absent
+    /// when unset or from older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_for_device: Option<DeviceName>,
 }
 
 fn is_zero(n: &u32) -> bool {

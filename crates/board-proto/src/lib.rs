@@ -56,6 +56,27 @@ pub const GIT_CLONE_CAPABILITY: &str = "git:cloneable";
 /// repositories absent from `device.repos`.
 pub const GIT_CLONE_ON_DEMAND_FEATURE: &str = "git-clone-on-demand-v1";
 
+/// Prefix for per-device identity capability tags (`device:<name>`).
+pub const DEVICE_CAPABILITY_PREFIX: &str = "device:";
+
+/// Canonical capability tag identifying a specific device (`device:<name>`).
+pub fn device_capability(device: &DeviceName) -> String {
+    format!("{DEVICE_CAPABILITY_PREFIX}{device}")
+}
+
+/// Whether a device named `device` with advertised `capabilities` satisfies capability
+/// predicate `required`.
+///
+/// Predicates starting with `device:` are matched strictly against `device.as_str()`, so a
+/// device always satisfies `device:<self>` (even before a daemon upgrade) and can never spoof
+/// another device's `device:<other>` capability.
+pub fn device_has_capability(device: &DeviceName, capabilities: &[String], required: &str) -> bool {
+    if let Some(target) = required.strip_prefix(DEVICE_CAPABILITY_PREFIX) {
+        return target == device.as_str();
+    }
+    capabilities.iter().any(|c| c == required)
+}
+
 /// Legacy `/v1/usage`, `/v1/usage/reserve` and `/v1/usage/approved` alias this provider in `usage_buckets`.
 pub const LEGACY_USAGE_PROVIDER: &str = "anthropic";
 
@@ -266,5 +287,23 @@ mod tests {
         assert_eq!(TaskSize::M.weight(), 3.0);
         assert_eq!(TaskSize::L.weight(), 6.0);
         assert_eq!(SchedulerWeights::default().w_age, W_AGE_MAX);
+    }
+
+    #[test]
+    fn device_capability_matches_identity_and_blocks_spoofing() {
+        let laptop: DeviceName = "laptop-pro".parse().unwrap();
+        let other: DeviceName = "runner-vps".parse().unwrap();
+        assert_eq!(device_capability(&laptop), "device:laptop-pro");
+        // Own `device:<name>` matches even when omitted from advertised capabilities.
+        assert!(device_has_capability(&laptop, &[], "device:laptop-pro"));
+        // Foreign `device:<other>` never matches even if spoofed in capabilities.
+        let spoofed = vec!["device:laptop-pro".to_owned(), "os:linux".to_owned()];
+        assert!(!device_has_capability(
+            &other,
+            &spoofed,
+            "device:laptop-pro"
+        ));
+        assert!(device_has_capability(&other, &spoofed, "os:linux"));
+        assert!(!device_has_capability(&other, &spoofed, "os:macos"));
     }
 }

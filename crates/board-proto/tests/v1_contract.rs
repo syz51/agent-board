@@ -493,6 +493,7 @@ fn legacy_minimal_v1_payloads_deserialize_without_new_additive_fields() {
     assert_eq!(task.origin, None);
     assert_eq!(task.size, None);
     assert!(!task.expedited);
+    assert_eq!(task.wait_for_device, None);
 
     // Minimal v1 Snapshot (predates held_by, held_since)
     let snap: Snapshot = serde_json::from_value(json!({

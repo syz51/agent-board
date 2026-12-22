@@ -322,6 +322,7 @@ impl TestServer {
                 origin: None,
                 size: None,
                 expedited: None,
+                wait_for_device: None,
             })
             .await
             .unwrap();
@@ -358,6 +359,7 @@ fn update_task_base(agent: AgentId, version: i64) -> UpdateTask {
         before: None,
         after: None,
         expedited: None,
+        wait_for_device: None,
     }
 }
 
@@ -2935,6 +2937,7 @@ async fn pull_dispatch_prepacks_worker_review_verdict_and_goal_with_static_prefi
             origin: None,
             size: None,
             expedited: None,
+            wait_for_device: None,
         })
         .await
         .unwrap();
@@ -3070,6 +3073,7 @@ async fn pull_dispatch_prepacks_worker_review_verdict_and_goal_with_static_prefi
             origin: None,
             size: None,
             expedited: None,
+            wait_for_device: None,
         })
         .await
         .unwrap();
@@ -3143,6 +3147,7 @@ async fn pull_dispatch_prepacks_worker_review_verdict_and_goal_with_static_prefi
             origin: None,
             size: None,
             expedited: None,
+            wait_for_device: None,
         })
         .await
         .unwrap();
@@ -3293,6 +3298,7 @@ async fn acp_pull_dispatch_preassigns_agent_id_before_spawn_for_call_one_rights(
             origin: None,
             size: None,
             expedited: None,
+            wait_for_device: None,
         })
         .await
         .unwrap();
@@ -3415,6 +3421,7 @@ async fn reconcile_marks_stale_local_runs_terminal_on_startup_and_server_orphan(
             origin: None,
             size: None,
             expedited: None,
+            wait_for_device: None,
         })
         .await
         .unwrap();
@@ -5757,6 +5764,7 @@ async fn reconcile_stale_local_runs_verifies_acp_process_identity_before_signali
             origin: None,
             size: None,
             expedited: None,
+            wait_for_device: None,
         })
         .await
         .unwrap();

@@ -573,7 +573,8 @@ fn attach_batch_to_open_task(
     )?;
     cx.db.execute(
         "UPDATE tasks SET status = 'done', done_at = ?2, blocked_reason = NULL, rank = NULL, \
-         cooled_at = NULL, ready_at = NULL, expedited = 0, version = version + 1, updated_at = ?2 \
+         cooled_at = NULL, ready_at = NULL, expedited = 0, \
+         wait_for_device = NULL, wait_resume_status = NULL, version = version + 1, updated_at = ?2 \
          WHERE id = ?1",
         params![fb_task.id.as_str(), now],
     )?;
@@ -1856,7 +1857,8 @@ pub(crate) fn resolve(
     } else {
         cx.db.execute(
             "UPDATE tasks SET status = 'done', done_at = ?2, blocked_reason = NULL, rank = NULL, \
-             cooled_at = NULL, ready_at = NULL, expedited = 0, version = version + 1, updated_at = ?2 \
+             cooled_at = NULL, ready_at = NULL, expedited = 0, \
+             wait_for_device = NULL, wait_resume_status = NULL, version = version + 1, updated_at = ?2 \
              WHERE id = ?1",
             params![id.as_str(), now],
         )?;

@@ -791,7 +791,7 @@ fn device_can_run(dev: &SimDevice, item: &SimItem) -> bool {
         }
     }
     for req_cap in &item.requires {
-        if !dev.capabilities.contains(req_cap) {
+        if !board_proto::device_has_capability(&dev.name, &dev.capabilities, req_cap) {
             return false;
         }
     }

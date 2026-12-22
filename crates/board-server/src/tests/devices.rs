@@ -682,3 +682,590 @@ async fn devices_distinguish_telemetry_control_hosts_token_identities_and_offlin
     assert_eq!(by_name(&list, "sai")["status_source"], "telemetry");
     assert_eq!(by_name(&list, "svps")["status"], "offline");
 }
+
+#[tokio::test]
+async fn wait_for_device_parks_excludes_ready_and_auto_unparks_on_heartbeat_online() {
+    let t = T::new();
+    t.register(ME, Some(REPO), None).await;
+    t.board("dev-wait", &[REPO]).await;
+    let (s, _) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/dev-wait",
+            Some(json!({ "autopilot": true, "parallel_tasks": 4 })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+
+    let create_dev = |name: &'static str, sleepable: bool| {
+        let t = &t;
+        async move {
+            let created = t
+                .as_user("POST", "/v1/admin/devices", Some(json!({ "name": name })))
+                .await
+                .1;
+            let token = created["token"].as_str().unwrap().to_owned();
+            if sleepable {
+                let (s, upd) = t
+                    .as_user(
+                        "PATCH",
+                        &format!("/v1/admin/devices/{name}"),
+                        Some(json!({ "sleepable": true })),
+                    )
+                    .await;
+                assert_eq!(s.as_u16(), 200, "{upd}");
+            }
+            format!("Bearer {token}")
+        }
+    };
+
+    let laptop_auth = create_dev("laptop-pro", true).await;
+    let vps_auth = create_dev("runner-vps", false).await;
+    let sleep_mac_auth = create_dev("sleep-mac", true).await;
+    let guard_mac_auth = create_dev("guard-mac", true).await;
+    let stale_mac_auth = create_dev("stale-mac", true).await;
+
+    // Online VPS runner (cannot spoof `device:laptop-pro`).
+    let (s, _) = t
+        .send(
+            "PUT",
+            "/v1/devices/runner-vps/heartbeat",
+            &[("authorization", vps_auth.as_str())],
+            Some(json!({
+                "os": "linux",
+                "arch": "x86_64",
+                "capacity": { "weight_units": 8 },
+                "free_units": 8,
+                "capabilities": ["os:linux", "device:laptop-pro"],
+                "runners": ["acp", "deterministic"],
+                "repos": [REPO]
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+
+    // 1. Validation: unknown device, claim+wait_for_device, wait_for_device on doing/closed.
+    let (code, err, v) = t
+        .fail(
+            "POST",
+            "/v1/tasks",
+            Some(ME),
+            Some(json!({
+                "board": "dev-wait",
+                "agent": ME,
+                "title": "Bad device wait",
+                "wait_for_device": "no-such-device"
+            })),
+        )
+        .await;
+    assert_eq!((code, err.as_str()), (400, "invalid"), "{v}");
+
+    let (code, err, v) = t
+        .fail(
+            "POST",
+            "/v1/tasks",
+            Some(ME),
+            Some(json!({
+                "board": "dev-wait",
+                "agent": ME,
+                "title": "Cannot claim while waiting",
+                "claim": true,
+                "wait_for_device": "laptop-pro"
+            })),
+        )
+        .await;
+    assert_eq!((code, err.as_str()), (400, "invalid_transition"), "{v}");
+
+    // 2. Worker claims task, parks as `blocked` with `wait_for_device` (no `blocked_reason`
+    //    needed, preserving `auto = true`) and a second task with an optional `blocked_reason`.
+    let t_blocked = t.task(ME, "dev-wait", "Needs sleeping laptop").await;
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{t_blocked}/claim"),
+        Some(ME),
+        Some(json!({ "agent": ME })),
+    )
+    .await;
+    // Refuses setting wait_for_device while remaining in `doing`.
+    let doing_ver = t.get_task(&t_blocked).await["version"].as_i64().unwrap();
+    let (code, err, v) = t
+        .fail(
+            "PATCH",
+            &format!("/v1/tasks/{t_blocked}"),
+            Some(ME),
+            Some(json!({
+                "agent": ME,
+                "version": doing_ver,
+                "wait_for_device": "laptop-pro"
+            })),
+        )
+        .await;
+    assert_eq!((code, err.as_str()), (400, "invalid"), "{v}");
+
+    // Park doing -> blocked with `wait_for_device` + `requires: ["device:laptop-pro"]` (no reason).
+    let (s, parked) = t
+        .patch(
+            ME,
+            &t_blocked,
+            json!({
+                "status": "blocked",
+                "wait_for_device": "laptop-pro",
+                "requires": ["device:laptop-pro"]
+            }),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{parked}");
+    assert_eq!(parked["status"], "blocked");
+    assert_eq!(parked["wait_for_device"], "laptop-pro");
+    assert_eq!(parked["auto"], true);
+    assert_eq!(parked["ready"], false);
+
+    // Park a second task with `blocked_reason` + `wait_for_device` (also auto=true).
+    let t_blocked_reason = t.task(ME, "dev-wait", "Needs laptop with note").await;
+    let (s, parked_reason) = t
+        .patch(
+            ME,
+            &t_blocked_reason,
+            json!({
+                "status": "blocked",
+                "blocked_reason": "laptop-pro is asleep",
+                "wait_for_device": "laptop-pro"
+            }),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{parked_reason}");
+    assert_eq!(parked_reason["blocked_reason"], "laptop-pro is asleep");
+    assert_eq!(parked_reason["wait_for_device"], "laptop-pro");
+
+    // Open task with `wait_for_device`: excluded from `ready` and cannot be claimed.
+    let t_open_wait = t
+        .ok(
+            "POST",
+            "/v1/tasks",
+            Some(ME),
+            Some(json!({
+                "board": "dev-wait",
+                "agent": ME,
+                "title": "Open wait on laptop",
+                "wait_for_device": "laptop-pro"
+            })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let open_wait = t.get_task(&t_open_wait).await;
+    assert_eq!(open_wait["status"], "open");
+    assert_eq!(open_wait["ready"], false);
+    assert_eq!(open_wait["wait_for_device"], "laptop-pro");
+
+    let ready_list = t
+        .ok("GET", "/v1/tasks?board=dev-wait&ready=true", None, None)
+        .await;
+    assert_eq!(ready_list.as_array().unwrap().len(), 0, "{ready_list}");
+
+    let (code, err, v) = t
+        .fail(
+            "POST",
+            &format!("/v1/tasks/{t_open_wait}/claim"),
+            Some(ME),
+            Some(json!({ "agent": ME })),
+        )
+        .await;
+    assert_eq!((code, err.as_str()), (400, "invalid_transition"), "{v}");
+
+    // Dispatch claim from online `runner-vps` claims nothing while tasks wait on `laptop-pro`.
+    let (s, claim_vps) = t
+        .send(
+            "POST",
+            "/v1/dispatch/claim",
+            &[("authorization", vps_auth.as_str())],
+            Some(json!({
+                "device": "runner-vps",
+                "free_units": 8,
+                "max_claims": 4,
+                "supported_kinds": ["worker"],
+                "capabilities": ["os:linux", "device:laptop-pro"],
+                "runners": ["acp"],
+                "repos": [REPO]
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{claim_vps}");
+    assert_eq!(claim_vps["claimed"], json!([]));
+
+    // `laptop-pro` heartbeats online (without sending `device:laptop-pro` explicitly —
+    // verifying server-side `device:<name>` identity matching too!).
+    let (s, hb) = t
+        .send(
+            "PUT",
+            "/v1/devices/laptop-pro/heartbeat",
+            &[("authorization", laptop_auth.as_str())],
+            Some(json!({
+                "os": "macos",
+                "arch": "arm64",
+                "capacity": { "weight_units": 8 },
+                "free_units": 8,
+                "capabilities": ["os:macos", "arch:arm64"],
+                "runners": ["acp", "deterministic"],
+                "repos": [REPO]
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{hb}");
+    assert_eq!(hb["status"], "online");
+
+    // All three tasks waiting on `laptop-pro` automatically unparked!
+    for tid in [&t_blocked, &t_blocked_reason, &t_open_wait] {
+        let after = t.get_task(tid).await;
+        assert_eq!(after["status"], "open", "{tid}: {after}");
+        assert_eq!(after["owner"], Value::Null, "{tid}: {after}");
+        assert_eq!(after["blocked_reason"], Value::Null, "{tid}: {after}");
+        assert!(after.get("wait_for_device").is_none(), "{tid}: {after}");
+        assert_eq!(after["auto"], true, "{tid}: {after}");
+        assert_eq!(after["ready"], true, "{tid}: {after}");
+    }
+
+    // Trail Rule: `task_updated` event recorded with `device`, `reason = "device_online"`,
+    // `previous_device_status = "offline"`, and changed fields.
+    let events = t
+        .ok(
+            "GET",
+            "/v1/events?board=dev-wait&since=0&limit=200",
+            None,
+            None,
+        )
+        .await["events"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let unpark_ev = events
+        .iter()
+        .find(|e| {
+            e["type"] == "task_updated"
+                && e["task"] == t_blocked
+                && e["payload"]["reason"] == "device_online"
+        })
+        .expect("Trail Rule task_updated event for unparked task");
+    assert_eq!(unpark_ev["actor"], "server");
+    assert_eq!(unpark_ev["payload"]["device"], "laptop-pro");
+    assert_eq!(unpark_ev["payload"]["previous_device_status"], "offline");
+    assert_eq!(unpark_ev["payload"]["from"], "blocked");
+    assert_eq!(unpark_ev["payload"]["to"], "open");
+    assert_eq!(unpark_ev["payload"]["wait_for_device"], Value::Null);
+
+    // `runner-vps` STILL cannot claim `t_blocked` (even with spoofed `device:laptop-pro`)
+    // whereas `laptop-pro` CAN claim `t_blocked`!
+    let (s, claim_vps2) = t
+        .send(
+            "POST",
+            "/v1/dispatch/claim",
+            &[("authorization", vps_auth.as_str())],
+            Some(json!({
+                "device": "runner-vps",
+                "free_units": 8,
+                "max_claims": 1,
+                "supported_kinds": ["worker"],
+                "capabilities": ["os:linux", "device:laptop-pro"],
+                "runners": ["acp"],
+                "repos": [REPO]
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{claim_vps2}");
+    let vps_claimed_ids: Vec<&str> = claim_vps2["claimed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["task_id"].as_str())
+        .collect();
+    assert!(
+        !vps_claimed_ids.contains(&t_blocked.as_str()),
+        "runner-vps must never claim device:laptop-pro task even with spoofed cap: {claim_vps2}"
+    );
+
+    let (s, claim_laptop) = t
+        .send(
+            "POST",
+            "/v1/dispatch/claim",
+            &[("authorization", laptop_auth.as_str())],
+            Some(json!({
+                "device": "laptop-pro",
+                "free_units": 8,
+                "max_claims": 4,
+                "supported_kinds": ["worker"],
+                "capabilities": ["os:macos", "arch:arm64"],
+                "runners": ["acp"],
+                "repos": [REPO]
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{claim_laptop}");
+    let laptop_claimed_ids: Vec<&str> = claim_laptop["claimed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["task_id"].as_str())
+        .collect();
+    assert!(
+        laptop_claimed_ids.contains(&t_blocked.as_str()),
+        "laptop-pro must claim unparked device:laptop-pro task: {claim_laptop}"
+    );
+
+    // 3. `review` tasks (both `review -> blocked` and `review` with `wait_for_device`) return
+    //    to `review` with owner preserved; `auto=false` tasks preserve `auto=false`.
+    let t_rev_blocked = t.task(ME, "dev-wait", "Review parked as blocked").await;
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{t_rev_blocked}/claim"),
+        Some(ME),
+        Some(json!({ "agent": ME })),
+    )
+    .await;
+    t.patch(ME, &t_rev_blocked, json!({ "status": "review" }))
+        .await;
+    let (s, rb) = t
+        .patch(
+            ME,
+            &t_rev_blocked,
+            json!({ "status": "blocked", "wait_for_device": "sleep-mac" }),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{rb}");
+    assert_eq!(rb["status"], "blocked");
+    assert_eq!(rb["owner"], ME);
+
+    let t_rev_stay = t.task(ME, "dev-wait", "Review staying in review").await;
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{t_rev_stay}/claim"),
+        Some(ME),
+        Some(json!({ "agent": ME })),
+    )
+    .await;
+    t.patch(ME, &t_rev_stay, json!({ "status": "review" }))
+        .await;
+    let (s, rs) = t
+        .patch(ME, &t_rev_stay, json!({ "wait_for_device": "sleep-mac" }))
+        .await;
+    assert_eq!(s.as_u16(), 200, "{rs}");
+    assert_eq!(rs["status"], "review");
+    assert_eq!(rs["wait_for_device"], "sleep-mac");
+
+    let t_manual = t
+        .ok(
+            "POST",
+            "/v1/tasks",
+            Some(ME),
+            Some(json!({
+                "board": "dev-wait",
+                "agent": ME,
+                "title": "Manual auto=false wait",
+                "auto": false,
+                "wait_for_device": "sleep-mac"
+            })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // `sleep-mac` wakes up -> review tasks return/stay in `review`, `auto=false` stays false.
+    let (s, _) = t
+        .send(
+            "PUT",
+            "/v1/devices/sleep-mac/heartbeat",
+            &[("authorization", sleep_mac_auth.as_str())],
+            Some(json!({ "os": "macos", "arch": "arm64" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+
+    let rb_after = t.get_task(&t_rev_blocked).await;
+    assert_eq!(rb_after["status"], "review", "{rb_after}");
+    assert_eq!(rb_after["owner"], ME);
+    assert!(rb_after.get("wait_for_device").is_none());
+    assert_eq!(rb_after["auto"], true);
+
+    let rs_after = t.get_task(&t_rev_stay).await;
+    assert_eq!(rs_after["status"], "review", "{rs_after}");
+    assert!(rs_after.get("wait_for_device").is_none());
+
+    let manual_after = t.get_task(&t_manual).await;
+    assert_eq!(manual_after["status"], "open");
+    assert_eq!(
+        manual_after["auto"], false,
+        "must never flip auto=false to true"
+    );
+    assert!(manual_after.get("wait_for_device").is_none());
+
+    // 4. Safety guards: tasks with an open `ask_user`, an undone blocker, or a dropped blocker
+    //    are NEVER prematurely resumed when the device heartbeats online.
+    let t_with_ask = t.task(ME, "dev-wait", "Held by ask and sleep").await;
+    let ask_id = t
+        .ok(
+            "POST",
+            "/v1/asks",
+            Some(ME),
+            Some(json!({
+                "board": "dev-wait",
+                "task": t_with_ask,
+                "agent": ME,
+                "kind": "decision",
+                "question": "Proceed after wake?",
+                "options": ["Yes", "No"]
+            })),
+        )
+        .await["id"]
+        .as_i64()
+        .unwrap();
+    t.patch(
+        ME,
+        &t_with_ask,
+        json!({ "status": "blocked", "wait_for_device": "guard-mac" }),
+    )
+    .await;
+
+    let blocker_open = t.task(ME, "dev-wait", "Undone blocker").await;
+    let t_with_blocker = t.task(ME, "dev-wait", "Held by undone blocker").await;
+    t.patch(
+        ME,
+        &t_with_blocker,
+        json!({
+            "status": "blocked",
+            "blockers": [blocker_open],
+            "wait_for_device": "guard-mac"
+        }),
+    )
+    .await;
+
+    let blocker_dropped = t.task(ME, "dev-wait", "Dropped blocker").await;
+    t.patch(
+        ME,
+        &blocker_dropped,
+        json!({ "status": "dropped", "reason": "obsolete" }),
+    )
+    .await;
+    let t_with_dropped = t.task(ME, "dev-wait", "Held by dropped blocker").await;
+    t.patch(
+        ME,
+        &t_with_dropped,
+        json!({
+            "status": "blocked",
+            "blockers": [blocker_dropped],
+            "wait_for_device": "guard-mac"
+        }),
+    )
+    .await;
+
+    // `guard-mac` heartbeats online -> none of the 3 guarded tasks may resume!
+    let (s, _) = t
+        .send(
+            "PUT",
+            "/v1/devices/guard-mac/heartbeat",
+            &[("authorization", guard_mac_auth.as_str())],
+            Some(json!({ "os": "macos", "arch": "arm64" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+    for tid in [&t_with_ask, &t_with_blocker, &t_with_dropped] {
+        let cur = t.get_task(tid).await;
+        assert_eq!(cur["status"], "blocked", "must not resume {tid}: {cur}");
+        assert_eq!(cur["wait_for_device"], "guard-mac", "{tid}: {cur}");
+    }
+
+    // Answer the ask and complete `blocker_open` -> next heartbeat unparks those two, while
+    // `t_with_dropped` STILL remains blocked because dropped blockers never auto-unblock.
+    let (s, _) = t
+        .as_user(
+            "POST",
+            &format!("/v1/asks/{ask_id}/answer"),
+            Some(json!({ "answer": "Yes" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{blocker_open}/claim"),
+        Some(ME),
+        Some(json!({ "agent": ME })),
+    )
+    .await;
+    let blocker_ver = t.get_task(&blocker_open).await["version"].as_i64().unwrap();
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{blocker_open}/done"),
+        Some(ME),
+        Some(json!({
+            "agent": ME,
+            "version": blocker_ver,
+            "evidence": [{ "kind": "check", "value": "cargo test", "exit_code": 0 }]
+        })),
+    )
+    .await;
+
+    let (s, _) = t
+        .send(
+            "PUT",
+            "/v1/devices/guard-mac/heartbeat",
+            &[("authorization", guard_mac_auth.as_str())],
+            Some(json!({ "os": "macos", "arch": "arm64" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+    assert_eq!(t.get_task(&t_with_ask).await["status"], "open");
+    assert_eq!(t.get_task(&t_with_blocker).await["status"], "open");
+    assert_eq!(t.get_task(&t_with_dropped).await["status"], "blocked");
+
+    // 5. Stale -> online transition with injectable clock + drain gating.
+    let (s, _) = t
+        .send(
+            "PUT",
+            "/v1/devices/stale-mac/heartbeat",
+            &[("authorization", stale_mac_auth.as_str())],
+            Some(json!({ "os": "macos", "arch": "arm64" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+    t.advance(TimeDelta::seconds(120));
+    let t_stale = t
+        .task(ME, "dev-wait", "Parked while stale-mac asleep")
+        .await;
+    t.patch(
+        ME,
+        &t_stale,
+        json!({ "status": "blocked", "wait_for_device": "stale-mac" }),
+    )
+    .await;
+    // Mark `stale-mac` draining -> heartbeat while draining must not unpark yet.
+    let (s, _) = t
+        .as_user(
+            "PATCH",
+            "/v1/admin/devices/stale-mac",
+            Some(json!({ "drain": true })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+    let (s, _) = t
+        .send(
+            "PUT",
+            "/v1/devices/stale-mac/heartbeat",
+            &[("authorization", stale_mac_auth.as_str())],
+            Some(json!({ "os": "macos", "arch": "arm64" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+    assert_eq!(t.get_task(&t_stale).await["status"], "blocked");
+    // Clearing `drain` while online unparks the waiting task immediately.
+    let (s, _) = t
+        .as_user(
+            "PATCH",
+            "/v1/admin/devices/stale-mac",
+            Some(json!({ "drain": false })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+    let stale_after = t.get_task(&t_stale).await;
+    assert_eq!(stale_after["status"], "open", "{stale_after}");
+    assert!(stale_after.get("wait_for_device").is_none());
+}
