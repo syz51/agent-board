@@ -4986,3 +4986,493 @@ async fn reconcile_pull_stops_claiming_when_reconcile_budget_nearly_exhausted() 
     mac_pro.daemon.reconcile(server.now()).await.unwrap();
     assert_eq!(mac_pro.runner.spawns().len(), 2);
 }
+
+#[tokio::test]
+async fn pull_review_skips_acp_judge_on_conflicting_pr_and_bounces_to_conflict_rework() {
+    let server = TestServer::start().await;
+    let board = server.create_autopilot_board("factory", 2).await;
+
+    let pr_url = format!("https://{REPO}/pull/8431");
+    let head_oid = "fcd5a5e01234567890abcdef1234567890abcdef";
+    let mut conflicting_pr = open_pr(&pr_url, head_oid, MergeState::Conflict, Checks::Passed);
+    conflicting_pr.draft = true;
+    conflicting_pr.head_ref = "task/conflict-843".to_owned();
+    let shared_gh = FakeGh::default();
+    shared_gh.put(conflicting_pr);
+
+    let mut mac_pro = spawn_device_node(&server, "mac-pro", 12, 2, Some(shared_gh));
+    assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
+
+    let worker_agent: AgentId = "claude:worker-843".parse().unwrap();
+    let worker_client = server.device_client(&mac_pro.token, Some(worker_agent.clone()));
+    worker_client
+        .register(&RegisterAgent {
+            id: worker_agent.clone(),
+            device: "mac-pro".parse().unwrap(),
+            runtime: Runtime::Claude,
+            role: AgentRole::Worker,
+            repo: Some(REPO.to_owned()),
+            branch: Some("task/conflict-843".to_owned()),
+            cwd: None,
+            title: None,
+            forked_from: None,
+            native_ids: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+
+    let task_id = server
+        .add_ready_task(&board, "Task with conflicting draft PR")
+        .await;
+    let claimed = worker_client.task_action(&task_id, "claim").await.unwrap();
+    worker_client
+        .add_note(
+            &task_id,
+            &AddNote {
+                agent: worker_agent.clone(),
+                kind: NoteKind::Note,
+                text: format!("Opened draft PR: {pr_url}"),
+            },
+        )
+        .await
+        .unwrap();
+    worker_client
+        .update_task(
+            &task_id,
+            &UpdateTask {
+                status: Some(TaskStatus::Review),
+                ..update_task_base(worker_agent.clone(), claimed.version)
+            },
+        )
+        .await
+        .unwrap();
+    worker_client
+        .set_state(
+            &worker_agent,
+            &AgentStateUpdate {
+                state: AgentState::Ended,
+                paused_until: None,
+                said: None,
+                token_usage: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Single reconcile tick: claims Review, sees explicit CONFLICTING/DIRTY via gh, skips
+    // spawning the ACP review judge, records a Trail Rule `decision: review: fail (conflict
+    // rework)` note, reopens the task, and routes straight to a Worker conflict-rework run.
+    mac_pro.daemon.reconcile(server.now()).await.unwrap();
+
+    let review_runs = server
+        .user_client()
+        .list_runs(&RunFilter {
+            task: Some(task_id.clone()),
+            kind: Some(RunKind::Review),
+            ..RunFilter::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        review_runs.len(),
+        1,
+        "expected exactly one cancelled review run: {review_runs:?}"
+    );
+    assert_eq!(review_runs[0].state, RunState::Cancelled);
+    assert!(
+        review_runs[0].started_at.is_none(),
+        "bounced review run must never transition to running: {:?}",
+        review_runs[0]
+    );
+    let outcome = review_runs[0]
+        .outcome
+        .as_ref()
+        .expect("bounced review run must carry structured outcome");
+    assert_eq!(outcome["status"], "conflict_rework_bounced");
+    assert_eq!(outcome["skipped_llm"], true);
+    assert_eq!(outcome["pr_url"], pr_url);
+
+    let detail = server.user_client().task(&task_id).await.unwrap();
+    assert_eq!(
+        detail.task.status,
+        TaskStatus::Open,
+        "conflicting PR must reopen task for worker conflict rework: {:?}",
+        detail.task
+    );
+    assert!(
+        detail.task.owner.is_none(),
+        "reopened task must clear previous owner"
+    );
+    let fail_note = detail
+        .notes
+        .iter()
+        .find(|n| {
+            n.kind == NoteKind::Decision
+                && n.agent.as_str() == "dispatch:mac-pro"
+                && n.text
+                    .starts_with("decision: review: fail (conflict rework)")
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "expected Trail Rule review: fail decision note from dispatch:mac-pro: {:?}",
+                detail.notes
+            )
+        });
+    assert!(fail_note.text.contains(&pr_url));
+    assert!(fail_note.text.contains("fcd5a5e01234"));
+    assert!(fail_note.text.contains("CONFLICTING/DIRTY"));
+    assert!(fail_note.text.contains("`task/conflict-843`"));
+
+    // Verify ZERO review judge spawns occurred and the task immediately routed to a worker
+    // conflict-rework spawn carrying the conflict note in its pre-packed prompt.
+    let spawns = mac_pro.runner.spawns();
+    assert_eq!(
+        spawns.len(),
+        1,
+        "expected only the worker conflict-rework spawn (0 review judge spawns): {spawns:?}"
+    );
+    assert!(
+        !spawns[0].spec.title.starts_with("review "),
+        "must not spawn an ACP review judge for a CONFLICTING/DIRTY PR: {:?}",
+        spawns[0]
+    );
+    assert!(
+        spawns[0]
+            .spec
+            .prompt
+            .contains("review: fail (conflict rework)"),
+        "worker conflict-rework prompt must carry the Trail Rule conflict note: {}",
+        spawns[0].spec.prompt
+    );
+
+    let worker_runs = server
+        .user_client()
+        .list_runs(&RunFilter {
+            task: Some(task_id.clone()),
+            kind: Some(RunKind::Worker),
+            ..RunFilter::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        worker_runs.len(),
+        1,
+        "expected conflict rework worker run to be claimed immediately: {worker_runs:?}"
+    );
+    assert_eq!(worker_runs[0].state, RunState::Running);
+}
+
+#[tokio::test]
+async fn pull_review_does_not_bounce_clean_unknown_merged_or_gh_error_prs() {
+    let server = TestServer::start().await;
+    // Two boards because per-board judge concurrency caps at JUDGES_AT_ONCE (2).
+    let board_a = server.create_autopilot_board("factory-a", 4).await;
+    let board_b = server.create_autopilot_board("factory-b", 4).await;
+
+    let pr_unknown_url = format!("https://{REPO}/pull/8432");
+    let pr_clean_url = format!("https://{REPO}/pull/8433");
+    let pr_merged_url = format!("https://{REPO}/pull/8434");
+    let pr_missing_url = format!("https://{REPO}/pull/8435");
+
+    let shared_gh = FakeGh::default();
+    // 1. Transient UNKNOWN right after a push (`MergeState::Waits`, draft): MUST NOT bounce.
+    let mut unknown_pr = open_pr(
+        &pr_unknown_url,
+        "aaaa1111aaaa1111",
+        MergeState::Waits,
+        Checks::Pending,
+    );
+    unknown_pr.draft = true;
+    shared_gh.put(unknown_pr);
+
+    // 2. Clean open PR (`MergeState::Clean`): MUST NOT bounce.
+    shared_gh.put(open_pr(
+        &pr_clean_url,
+        "bbbb2222bbbb2222",
+        MergeState::Clean,
+        Checks::Passed,
+    ));
+
+    // 3. Already-merged PR defensively carrying `MergeState::Conflict`: MUST NOT bounce.
+    let mut merged_pr = open_pr(
+        &pr_merged_url,
+        "cccc3333cccc3333",
+        MergeState::Conflict,
+        Checks::Passed,
+    );
+    merged_pr.state = PrState::Merged;
+    merged_pr.merge_commit = Some("dddd4444dddd4444".to_owned());
+    shared_gh.put(merged_pr);
+
+    // 4. `pr_missing_url` is omitted from FakeGh so `gh.view` errors: MUST NOT bounce.
+
+    let mut mac_pro = spawn_device_node(&server, "mac-pro", 20, 4, Some(shared_gh));
+    assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
+
+    let worker_agent: AgentId = "claude:worker-843-fb".parse().unwrap();
+    let worker_client = server.device_client(&mac_pro.token, Some(worker_agent.clone()));
+    worker_client
+        .register(&RegisterAgent {
+            id: worker_agent.clone(),
+            device: "mac-pro".parse().unwrap(),
+            runtime: Runtime::Claude,
+            role: AgentRole::Worker,
+            repo: Some(REPO.to_owned()),
+            branch: Some("task/fallback-843".to_owned()),
+            cwd: None,
+            title: None,
+            forked_from: None,
+            native_ids: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+
+    let mut tasks = Vec::new();
+    for (board, title, pr_url) in [
+        (&board_a, "Transient unknown PR", &pr_unknown_url),
+        (&board_a, "Clean open PR", &pr_clean_url),
+        (
+            &board_b,
+            "Merged PR with stale conflict state",
+            &pr_merged_url,
+        ),
+        (&board_b, "Unreadable PR (gh view error)", &pr_missing_url),
+    ] {
+        let task_id = server.add_ready_task(board, title).await;
+        let claimed = worker_client.task_action(&task_id, "claim").await.unwrap();
+        worker_client
+            .add_note(
+                &task_id,
+                &AddNote {
+                    agent: worker_agent.clone(),
+                    kind: NoteKind::Note,
+                    text: format!("pr: {pr_url}"),
+                },
+            )
+            .await
+            .unwrap();
+        worker_client
+            .update_task(
+                &task_id,
+                &UpdateTask {
+                    status: Some(TaskStatus::Review),
+                    ..update_task_base(worker_agent.clone(), claimed.version)
+                },
+            )
+            .await
+            .unwrap();
+        tasks.push(task_id);
+    }
+    worker_client
+        .set_state(
+            &worker_agent,
+            &AgentStateUpdate {
+                state: AgentState::Ended,
+                paused_until: None,
+                said: None,
+                token_usage: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    mac_pro.daemon.reconcile(server.now()).await.unwrap();
+
+    assert_eq!(
+        mac_pro.runner.spawns().len(),
+        4,
+        "all four non-conflicting/unknown/merged/error PRs must spawn ACP review judges: {:?}",
+        mac_pro.runner.spawns()
+    );
+    for task_id in &tasks {
+        let detail = server.user_client().task(task_id).await.unwrap();
+        assert_eq!(
+            detail.task.status,
+            TaskStatus::Review,
+            "{task_id} must remain in review when PR is not explicitly open+CONFLICTING/DIRTY"
+        );
+        assert!(
+            !detail
+                .notes
+                .iter()
+                .any(|n| n.text.contains("conflict rework")),
+            "{task_id} must not receive a conflict-rework bounce note: {:?}",
+            detail.notes
+        );
+        let runs = server
+            .user_client()
+            .list_runs(&RunFilter {
+                task: Some(task_id.clone()),
+                kind: Some(RunKind::Review),
+                ..RunFilter::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].state, RunState::Running);
+    }
+}
+
+#[tokio::test]
+async fn legacy_review_skips_judge_on_conflicting_pr_and_reopens_for_rework() {
+    let server = TestServer::start().await;
+    let board = server.create_autopilot_board("legacy-rev", 2).await;
+    // Register mac-pro as a home device for legacy board-lease dispatch.
+    server
+        .user_client()
+        .update_board(
+            &board,
+            &UpdateBoard {
+                title: None,
+                goal: None,
+                repos: None,
+                status: None,
+                autopilot: Some(true),
+                home_devices: Some(vec!["mac-pro".parse().unwrap()]),
+                parallel_tasks: None,
+                usage_stop_at: None,
+                reserve_exempt: None,
+                until: None,
+                temporary: None,
+                verdict_judges: None,
+                goal_review_every_secs: None,
+                kind: None,
+                curate_every_secs: None,
+                dispatch: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let pr_url = format!("https://{REPO}/pull/8439");
+    let mut conflicting_pr = open_pr(
+        &pr_url,
+        "9999aaaa9999aaaa9999aaaa9999aaaa9999aaaa",
+        MergeState::Conflict,
+        Checks::Passed,
+    );
+    conflicting_pr.draft = true;
+    conflicting_pr.head_ref = "task/legacy-conflict".to_owned();
+    let shared_gh = FakeGh::default();
+    shared_gh.put(conflicting_pr);
+
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("repo");
+    std::fs::create_dir_all(&project).unwrap();
+    let home = Home::at(dir.path().join("home"));
+    let token = server.create_device("mac-pro");
+    let mut projects = BTreeMap::new();
+    projects.insert(REPO.to_owned(), project);
+    let config = Config {
+        server: Some(server.url.clone()),
+        device: Some("mac-pro".parse().unwrap()),
+        weight_units: Some(12),
+        reserve_runs: Some(2),
+        projects,
+        dispatch_mode: DispatchMode::Legacy,
+        ..Config::default()
+    };
+    let ctx = Ctx {
+        home: home.clone(),
+        device: "mac-pro".parse().unwrap(),
+        client: Client::new(&server.url, token.clone(), None, None).unwrap(),
+        config,
+        repo: RepoInfo::default(),
+        known: None,
+    };
+    let clock_ref = server.clock.clone();
+    let daemon_clock: Arc<dyn Fn() -> Timestamp + Send + Sync> = Arc::new(move || clock_ref.now());
+    let runner = FakeRunner::new("acp")
+        .with_home(home)
+        .with_clock(Arc::clone(&daemon_clock));
+    let mut daemon = Daemon::new(ctx, NoopT3)
+        .with_runner(runner.clone())
+        .with_gh(shared_gh)
+        .with_clock(daemon_clock);
+
+    let worker_agent: AgentId = "claude:worker-legacy-843".parse().unwrap();
+    let worker_client = server.device_client(&token, Some(worker_agent.clone()));
+    worker_client
+        .register(&RegisterAgent {
+            id: worker_agent.clone(),
+            device: "mac-pro".parse().unwrap(),
+            runtime: Runtime::Claude,
+            role: AgentRole::Worker,
+            repo: Some(REPO.to_owned()),
+            branch: Some("task/legacy-conflict".to_owned()),
+            cwd: None,
+            title: None,
+            forked_from: None,
+            native_ids: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+
+    let task_id = server
+        .add_ready_task(&board, "Legacy conflicting review task")
+        .await;
+    let claimed = worker_client.task_action(&task_id, "claim").await.unwrap();
+    worker_client
+        .add_note(
+            &task_id,
+            &AddNote {
+                agent: worker_agent.clone(),
+                kind: NoteKind::Note,
+                text: format!("pr: {pr_url}"),
+            },
+        )
+        .await
+        .unwrap();
+    worker_client
+        .update_task(
+            &task_id,
+            &UpdateTask {
+                status: Some(TaskStatus::Review),
+                ..update_task_base(worker_agent.clone(), claimed.version)
+            },
+        )
+        .await
+        .unwrap();
+    worker_client
+        .set_state(
+            &worker_agent,
+            &AgentStateUpdate {
+                state: AgentState::Ended,
+                paused_until: None,
+                said: None,
+                token_usage: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    daemon.reconcile(server.now()).await.unwrap();
+
+    let detail = server.user_client().task(&task_id).await.unwrap();
+    assert_eq!(
+        detail.task.status,
+        TaskStatus::Open,
+        "legacy review judge path must reopen conflicting PR task to open: {:?}",
+        detail.task
+    );
+    assert!(
+        detail.notes.iter().any(|n| {
+            n.kind == NoteKind::Decision
+                && n.agent.as_str() == "dispatch:mac-pro"
+                && n.text
+                    .starts_with("decision: review: fail (conflict rework)")
+                && n.text.contains(&pr_url)
+                && n.text.contains("9999aaaa9999")
+        }),
+        "expected Trail Rule review: fail (conflict rework) note: {:?}",
+        detail.notes
+    );
+    assert!(
+        runner
+            .spawns()
+            .iter()
+            .all(|s| !s.spec.title.starts_with("review ")),
+        "legacy path must not spawn a review judge for a CONFLICTING/DIRTY PR: {:?}",
+        runner.spawns()
+    );
+}

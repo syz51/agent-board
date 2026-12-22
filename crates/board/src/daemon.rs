@@ -4857,6 +4857,113 @@ impl<T: T3 + 'static> Daemon<T> {
                         .await?
                     {
                         ReviewPrep::Ready(wt, note, pr) => (wt, note, pr),
+                        ReviewPrep::ConflictingPr { url, pr } => {
+                            let dispatch_agent = self.ensure_dispatch_registered().await?;
+                            // Attach `dispatch:<device>` to this leased review run so the server
+                            // grants coordinator rights (`LIVE_RUN_RIGHTS`) to record the Trail
+                            // Rule decision note and reopen the task without starting an LLM run.
+                            self.client()
+                                .update_run(
+                                    run_id,
+                                    &UpdateRun {
+                                        agent_id: Some(Some(dispatch_agent.clone())),
+                                        ..UpdateRun::default()
+                                    },
+                                )
+                                .await
+                                .with_context(|| {
+                                    format!(
+                                        "attaching {dispatch_agent} to review run {run_id} for conflict bounce"
+                                    )
+                                })?;
+                            let agent_client =
+                                self.client().with_agent(Some(dispatch_agent.clone()));
+                            let bounced = judges::reopen_conflicting_review_task(
+                                &dispatch_agent,
+                                &agent_client,
+                                detail,
+                                &url,
+                                &pr,
+                                Some(run_id),
+                            )
+                            .await?;
+                            if bounced {
+                                self.state.merges.remove(&detail.task.id);
+                            }
+                            let reason = clip_run_reason(&format!(
+                                "skipped LLM review judge: {url} reports CONFLICTING/DIRTY merge state; {}",
+                                if bounced {
+                                    format!("reopened {} for conflict rework", detail.task.id)
+                                } else {
+                                    format!("{} was no longer in review", detail.task.id)
+                                }
+                            ));
+                            let outcome = serde_json::json!({
+                                "status": if bounced {
+                                    "conflict_rework_bounced"
+                                } else {
+                                    "noop"
+                                },
+                                "pr_url": url,
+                                "head_oid": pr.head_oid,
+                                "head_ref": pr.head_ref,
+                                "base_ref": pr.base_ref,
+                                "skipped_llm": true,
+                            });
+                            match self
+                                .client()
+                                .update_run(
+                                    run_id,
+                                    &UpdateRun {
+                                        state: Some(RunState::Cancelled),
+                                        reason: Some(reason.clone()),
+                                        outcome: Some(Some(outcome.clone())),
+                                        ..UpdateRun::default()
+                                    },
+                                )
+                                .await
+                            {
+                                Ok(_) => {
+                                    let _ = self.db.update_local_run_state(
+                                        run_id.as_str(),
+                                        LocalRunState::Cancelled,
+                                        None,
+                                        now,
+                                    );
+                                }
+                                Err(err) if is_terminal_patch_settled(&err) => {
+                                    let _ = self.db.update_local_run_state(
+                                        run_id.as_str(),
+                                        LocalRunState::Cancelled,
+                                        None,
+                                        now,
+                                    );
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        "cancelling conflict-bounced review run {run_id} on server: {err:#}; keeping local_runs row active for retry"
+                                    );
+                                    self.defer_local_run_terminal_sync(
+                                        run_id,
+                                        &PendingTerminalSync {
+                                            server_state: RunState::Cancelled,
+                                            local_state: LocalRunState::Cancelled,
+                                            reason: Some(reason),
+                                            outcome: Some(outcome),
+                                        },
+                                        true,
+                                        Some(local_run_from_claimed(
+                                            claimed,
+                                            LocalRunState::Intent,
+                                            now,
+                                        )),
+                                        now,
+                                    );
+                                }
+                            }
+                            let _ = self.db.remove_resource(&format!("run:{run_id}"));
+                            return Ok((ClaimedExecution::default(), false));
+                        }
                         ReviewPrep::WaitForPr(until) => {
                             let reason = format!(
                                 "waiting for PR or branch push for {} until {}",
@@ -5394,6 +5501,18 @@ impl<T: T3 + 'static> Daemon<T> {
         };
         let (pr_ref, pr_view) = if let Some(pr_url) = &pr {
             match self.gh.view(project, pr_url).await {
+                // Only short-circuit when GitHub explicitly reports CONFLICTING/DIRTY on an
+                // open PR; transient UNKNOWN (`MergeState::Waits`), BEHIND, CLEAN, or `gh`
+                // errors fall through to normal review-judge dispatch.
+                Ok(view)
+                    if view.state == PrState::Open
+                        && view.merge_state == crate::gh::MergeState::Conflict =>
+                {
+                    return Ok(ReviewPrep::ConflictingPr {
+                        url: pr_url.clone(),
+                        pr: Box::new(view),
+                    });
+                }
                 Ok(view) => {
                     let ref_name = if view.state == PrState::Merged && !view.base_ref.is_empty() {
                         Some(view.base_ref.clone())
@@ -12601,6 +12720,10 @@ enum ReviewPrep {
         Option<Box<crate::gh::PullRequest>>,
     ),
     WaitForPr(Timestamp),
+    ConflictingPr {
+        url: String,
+        pr: Box<crate::gh::PullRequest>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
