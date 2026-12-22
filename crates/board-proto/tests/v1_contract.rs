@@ -514,3 +514,140 @@ fn wire_prefix_and_header_names_stay_stable() {
     assert_eq!(BUILT_HEADER, "x-board-built");
     assert_eq!(FEATURES_HEADER, "x-board-features");
 }
+
+/// Mechanized from recurring ablation defect (A1, A2 creating a closed enum without
+/// `#[serde(other)] Unknown`): every `pub enum` declared in `crates/board-proto/src/` must be
+/// explicitly classified here as open (with `#[serde(other)]`) or closed (or non-wire).
+#[test]
+fn every_public_enum_in_board_proto_is_classified_open_or_closed() {
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::path::PathBuf;
+
+    let src_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let open_enums: BTreeSet<&str> = [
+        "BoardKind",
+        "TaskOrigin",
+        "TaskSize",
+        "DeviceRole",
+        "DeviceStatus",
+        "ResourceWeight",
+        "TaintEffect",
+        "RunKind",
+        "RunOrigin",
+        "RunState",
+        "RunEventKind",
+        "HousekeepingAction",
+        "DispatchHoldReason",
+        "AutotuneMode",
+        "AutotuneDecision",
+        "ResolutionKind",
+        "EventType",
+        "HealthPosture",
+        "AlertSeverity",
+        "ServiceState",
+        "BackupState",
+        "ScheduleSource",
+        "ScheduleCategory",
+        "ScheduleState",
+    ]
+    .into_iter()
+    .collect();
+
+    let closed_or_nonwire_enums: BTreeSet<&str> = [
+        "BoardStatus",
+        "Dispatch",
+        "JudgeKind",
+        "UsageWindowKind",
+        "TaskStatus",
+        "Priority",
+        "FeedbackActivity",
+        "FeedbackSource",
+        "Runtime",
+        "AgentState",
+        "AgentRole",
+        "NoteKind",
+        "EvidenceKind",
+        "AskKind",
+        "AskStatus",
+        "SnapshotKind",
+        "SnapshotFormat",
+        "ErrorCode",
+        "AgentSource",
+        "RequestActor",
+    ]
+    .into_iter()
+    .collect();
+
+    let mut discovered = BTreeSet::new();
+    let mut open_missing_serde_other = Vec::new();
+
+    for entry in fs::read_dir(&src_dir).expect("read board-proto/src") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let content = fs::read_to_string(&path).expect("read rs file");
+        let lines: Vec<&str> = content.lines().collect();
+        for (i, line) in lines.iter().enumerate() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("pub enum ") {
+                let name = rest
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .next()
+                    .unwrap_or("");
+                if name.is_empty() {
+                    continue;
+                }
+                discovered.insert(name.to_owned());
+
+                if open_enums.contains(name) {
+                    // Scan the enum's brace-delimited body for `#[serde(other)]`.
+                    let mut depth = 0usize;
+                    let mut started = false;
+                    let mut has_other = false;
+                    for body_line in &lines[i..] {
+                        if body_line.contains("#[serde(other)]") {
+                            has_other = true;
+                        }
+                        for ch in body_line.chars() {
+                            if ch == '{' {
+                                depth += 1;
+                                started = true;
+                            } else if ch == '}' {
+                                depth = depth.saturating_sub(1);
+                            }
+                        }
+                        if started && depth == 0 {
+                            break;
+                        }
+                    }
+                    if !has_other {
+                        open_missing_serde_other.push(name.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    let classified: BTreeSet<String> = open_enums
+        .iter()
+        .chain(closed_or_nonwire_enums.iter())
+        .map(|s| (*s).to_owned())
+        .collect();
+    let unclassified: Vec<_> = discovered.difference(&classified).cloned().collect();
+    let stale: Vec<_> = classified.difference(&discovered).cloned().collect();
+
+    assert!(
+        unclassified.is_empty(),
+        "new pub enum(s) in board-proto must be added to v1_contract.rs (default to open with #[serde(other)] Unknown for /v1 forward compatibility): {unclassified:?}"
+    );
+    assert!(
+        stale.is_empty(),
+        "v1_contract.rs lists removed enum(s): {stale:?}"
+    );
+    assert!(
+        open_missing_serde_other.is_empty(),
+        "open enum(s) missing #[serde(other)] Unknown: {open_missing_serde_other:?}"
+    );
+}
