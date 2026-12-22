@@ -1263,9 +1263,20 @@ impl BoardMcp {
     }
 }
 
-/// Refuses an unknown tool, and arguments the tool's schema does not declare, before
-/// anything is loaded or sent: a guessed name fails instead of being dropped while the
-/// call answers ok.
+/// Argument aliases accepted in addition to a tool's canonical schema parameters.
+/// Kept out of `inputSchema` so canonical names stay preferred while common guessed keys
+/// still work.
+fn accepted_aliases(name: &str) -> &'static [&'static str] {
+    match name {
+        "lease_paths" => &["paths", "id"],
+        "handoff_set" => &["task", "id", "task_id"],
+        _ => &[],
+    }
+}
+
+/// Refuses an unknown tool, and arguments the tool's schema (or its accepted aliases) does
+/// not declare, before anything is loaded or sent: a guessed name fails instead of being
+/// dropped while the call answers ok.
 fn refuse_unknown_args(name: &str, args: &Value) -> Result<()> {
     let Some(spec) = TOOLS.iter().find(|spec| spec.name == name) else {
         anyhow::bail!("unknown tool {name:?}; see tools/list");
@@ -1275,11 +1286,12 @@ fn refuse_unknown_args(name: &str, args: &Value) -> Result<()> {
         .map(|(name, ..)| name)
         .chain(["agent"])
         .collect();
+    let aliases = accepted_aliases(name);
     let unknown: Vec<String> = args
         .as_object()
         .into_iter()
         .flat_map(|map| map.keys())
-        .filter(|key| !accepted.contains(&key.as_str()))
+        .filter(|key| !accepted.contains(&key.as_str()) && !aliases.contains(&key.as_str()))
         .map(|key| format!("`{key}`"))
         .collect();
     if unknown.is_empty() {
@@ -1518,12 +1530,21 @@ struct HandoffArgs {
     next: String,
     #[serde(default)]
     blockers: String,
+    /// Accepted and ignored so agents passing a task id do not fail; handoffs are per-agent.
+    #[serde(default, rename = "task")]
+    _task: Option<serde::de::IgnoredAny>,
+    #[serde(default, rename = "id")]
+    _id: Option<serde::de::IgnoredAny>,
+    #[serde(default, rename = "task_id")]
+    _task_id: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LeaseArgs {
+    #[serde(alias = "paths")]
     globs: Vec<String>,
+    #[serde(alias = "id")]
     task: Option<TaskId>,
     dir: Option<std::path::PathBuf>,
     ttl_secs: Option<u32>,
@@ -1905,6 +1926,13 @@ mod tests {
                 .cloned()
                 .collect();
             declared.sort();
+            for alias in accepted_aliases(&tool.name) {
+                assert!(
+                    !declared.iter().any(|name| name == alias),
+                    "{} schema should keep {alias} out of canonical properties",
+                    tool.name
+                );
+            }
             // serde names the unknown field, then the type's fields, each in backticks.
             let err = parse_for(&tool.name, json!({"\u{1}": 0}))
                 .unwrap_err()
@@ -1917,7 +1945,14 @@ mod tests {
                 .map(str::to_owned)
                 .collect();
             read.sort();
-            assert_eq!(declared, read, "{}: {err}", tool.name);
+            let mut expected = declared;
+            expected.extend(
+                accepted_aliases(&tool.name)
+                    .iter()
+                    .map(|name| (*name).to_owned()),
+            );
+            expected.sort();
+            assert_eq!(expected, read, "{}: {err}", tool.name);
         }
         let done = tools().into_iter().find(|t| t.name == "task_done").unwrap();
         assert_eq!(
