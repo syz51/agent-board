@@ -537,10 +537,21 @@ kind, also when nothing else changed. The hooks act on it:
   turn begun on a board already paused therefore goes on when the agent claims the
   board's work mid-turn, and after a compaction; the `hold:` line at each heartbeat tells
   it to go on only for the user's own request, since a T3 notification also arrives as a
-  prompt. A later pause still ends it. Without either time (an older server, a prompt the
+  prompt. A later pause still ends it. On Antigravity, `Stop` preserves the turn's
+  pause-comparison anchor until the next prompt or session start, so a background tool's
+  `PostToolUse` heartbeat arriving after Antigravity's pre-wait `Stop` still compares
+  against when the turn began instead of falsely halting on a pre-existing pause. Without
+  either time (an older server, a prompt the
   server did not answer, or a turn with no prompt), a held turn is ended unless its
   prompt's snapshot showed the hold. The turn's time and that mark are cleared at each
   prompt and when the turn ends.
+- **T3 scheduled-task threads** (standing daily/weekly jobs such as fork syncs and sweeps,
+  detected read-only from T3 Code's `statev2.sqlite` via `scheduled_tasks.thread_id`,
+  `scheduled_tasks.pending_outcome_thread_id`, scheduled `user_message` turn items, or a
+  child thread's `lineage.rootThreadId` / `lineage.parentThreadId` / `delegatedFrom.threadId`
+  ancestry) are exempt from board-pause and usage-reserve holds: the hook strips
+  pause/usage holds from their snapshots so they are neither told to stop nor halted
+  mid-turn or on automatic wake-ups. Coordinator stand-downs still apply.
 - `UserPromptSubmit` while held injects the `hold:` line (do the work when the user's
   own message asks for it; in every other turn, end the turn) and does not stop the turn,
   since the hook cannot in general tell the user's message from another sender's. That turn
