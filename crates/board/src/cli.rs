@@ -1094,6 +1094,18 @@ pub struct UpdateArgs {
 #[derive(Debug, Args)]
 pub struct DoneArgs {
     id: TaskId,
+    #[arg(
+        value_name = "SUMMARY",
+        conflicts_with = "summary",
+        help = at_most(
+            &format!(
+                "For the user: what changed and what they should know (same as --summary). \
+                 Aim for about {SUMMARY_AIM_CHARS} characters"
+            ),
+            SUMMARY_CHARS_MAX,
+        )
+    )]
+    summary_pos: Option<String>,
     #[arg(long = "check", help = at_most(
         "A check command that was run; pair each with --exit",
         EVIDENCE_VALUE_CHARS_MAX,
@@ -1111,18 +1123,29 @@ pub struct DoneArgs {
         EVIDENCE_VALUE_CHARS_MAX,
     ))]
     artifacts: Vec<String>,
-    #[arg(long, help = at_most(
-        &format!(
-            "For the user: what changed and what they should know. Aim for about {SUMMARY_AIM_CHARS} characters"
-        ),
-        SUMMARY_CHARS_MAX,
-    ))]
+    #[arg(
+        long,
+        visible_alias = "note",
+        conflicts_with = "summary_pos",
+        help = at_most(
+            &format!(
+                "For the user: what changed and what they should know. Aim for about {SUMMARY_AIM_CHARS} characters"
+            ),
+            SUMMARY_CHARS_MAX,
+        )
+    )]
     summary: Option<String>,
     /// Close a task in review whose owner is stale, whose managed worker finished or review
     /// passed, or whose owner has left a board that nobody runs (its session ended, or stopped
     /// without an end), in one step and outside your doing limit. Needs a --pr or a --check.
     #[arg(long)]
     take: bool,
+}
+
+impl DoneArgs {
+    fn resolved_summary(&self) -> Option<&str> {
+        self.summary.as_deref().or(self.summary_pos.as_deref())
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -1525,7 +1548,9 @@ impl Command {
                 for values in [&a.checks, &a.commits, &a.prs, &a.artifacts] {
                     check_all("evidence value", values, EVIDENCE_VALUE_CHARS_MAX)?;
                 }
-                check_opt("summary", &a.summary, SUMMARY_CHARS_MAX)?;
+                if let Some(summary) = a.resolved_summary() {
+                    check_chars("summary", summary, SUMMARY_CHARS_MAX)?;
+                }
             }
             Self::Note { text, .. } => check_chars("text", text, l.note_chars)?,
             Self::Handoff {
@@ -1994,7 +2019,8 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 prs: a.prs,
                 artifacts: a.artifacts,
             };
-            ops::task_done(&ctx()?, &a.id, evidence, a.summary, a.take).await?
+            let summary = a.summary.or(a.summary_pos);
+            ops::task_done(&ctx()?, &a.id, evidence, summary, a.take).await?
         }
         Command::Note { id, text, kind } => ops::task_note(&ctx()?, &id, kind, text).await?,
         Command::Handoff {
@@ -2559,6 +2585,7 @@ mod tests {
             &["update", "factory-1", "--title", long],
             &["done", "factory-1", "--pr", long],
             &["done", "factory-1", "--pr", "x", "--summary", long],
+            &["done", "factory-1", long, "--pr", "x"],
             &["note", "factory-1", long],
             &["handoff", "--now", long, "--next", "x"],
             &["ask", long],
@@ -3126,5 +3153,126 @@ mod tests {
             let cli = Cli::try_parse_from(args).unwrap();
             assert!(cli.command.check_cli_guards().is_ok(), "{args:?}");
         }
+    }
+
+    #[test]
+    fn done_accepts_optional_positional_summary_and_rejects_duplicate_summary() {
+        for args in [
+            &[
+                "board",
+                "done",
+                "factory-12",
+                "Shipped it",
+                "--commit",
+                "abc",
+            ][..],
+            &[
+                "board",
+                "done",
+                "factory-12",
+                "--commit",
+                "abc",
+                "Shipped it",
+            ],
+            &[
+                "board",
+                "done",
+                "factory-12",
+                "--summary",
+                "Shipped it",
+                "--commit",
+                "abc",
+            ],
+            &[
+                "board",
+                "done",
+                "factory-12",
+                "--note",
+                "Shipped it",
+                "--commit",
+                "abc",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            let Command::Done(done) = cli.command else {
+                panic!("expected done");
+            };
+            assert_eq!(done.id.as_str(), "factory-12");
+            assert_eq!(done.resolved_summary(), Some("Shipped it"), "{args:?}");
+        }
+
+        let cli = Cli::try_parse_from(["board", "done", "factory-12", "--commit", "abc"]).unwrap();
+        let Command::Done(done) = cli.command else {
+            panic!("expected done");
+        };
+        assert_eq!(done.resolved_summary(), None);
+
+        // Passing both positional summary and --summary/--note is refused with a clear conflict.
+        for bad in [
+            &[
+                "board",
+                "done",
+                "factory-12",
+                "pos",
+                "--summary",
+                "flag",
+                "--commit",
+                "abc",
+            ][..],
+            &[
+                "board",
+                "done",
+                "factory-12",
+                "--summary",
+                "flag",
+                "pos",
+                "--commit",
+                "abc",
+            ],
+            &[
+                "board",
+                "done",
+                "factory-12",
+                "pos",
+                "--note",
+                "flag",
+                "--commit",
+                "abc",
+            ],
+        ] {
+            let err = Cli::try_parse_from(bad).unwrap_err().to_string();
+            assert!(
+                err.contains("cannot be used with") && err.contains("--summary"),
+                "{bad:?}: {err}"
+            );
+        }
+
+        // Passing both --summary and --note is refused as duplicate --summary.
+        let err = Cli::try_parse_from([
+            "board",
+            "done",
+            "factory-12",
+            "--summary",
+            "a",
+            "--note",
+            "b",
+            "--commit",
+            "abc",
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("cannot be used multiple times") && err.contains("--summary"),
+            "{err}"
+        );
+
+        let mut cmd = command();
+        let help = cmd
+            .try_get_matches_from_mut(["board", "done", "--help"])
+            .unwrap_err()
+            .to_string();
+        assert!(help.contains("[SUMMARY]"), "{help}");
+        assert!(help.contains("--summary"), "{help}");
+        assert!(help.contains("note"), "{help}");
     }
 }
