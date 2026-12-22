@@ -353,6 +353,12 @@ directory is not writable by the SSH user):
 `db` is the server's database (`db` in `server.toml`); it must sit in the directory
 `compose.yaml` mounts, which has the same path inside the container.
 
+When `/etc/agent-board/compose.override.yaml` or `/etc/agent-board/compose.sai.yaml`
+exists on the server host, `deploy/upgrade-steps.sh` automatically passes it to
+`docker compose` (`-f deploy/compose.yaml -f ...`, with `compose.sai.yaml` last if both
+exist), so host-specific overrides such as `cgroup_parent`, `mem_limit`, and `pids_limit`
+are preserved across upgrades without dirtying `/opt/agent-board`.
+
 Without `--yes` the script prints each host's current and new revision and changes
 nothing. With `--yes` it:
 

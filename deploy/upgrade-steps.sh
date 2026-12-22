@@ -54,7 +54,22 @@ health() {
     curl -fsS --max-time 3 "http://127.0.0.1:$1/healthz" 2>/dev/null || true
 }
 compose() {
-    docker compose -f deploy/compose.yaml "$@"
+    # Include host-specific Compose override(s) under /etc/agent-board without
+    # dirtying the server clone (e.g., sai's prod-board.slice, memory, and PID limits).
+    override_dir=${BOARD_COMPOSE_OVERRIDE_DIR:-/etc/agent-board}
+    if [ -f "$override_dir/compose.override.yaml" ] && [ -f "$override_dir/compose.sai.yaml" ]; then
+        docker compose -f deploy/compose.yaml \
+            -f "$override_dir/compose.override.yaml" \
+            -f "$override_dir/compose.sai.yaml" "$@"
+    elif [ -f "$override_dir/compose.override.yaml" ]; then
+        docker compose -f deploy/compose.yaml \
+            -f "$override_dir/compose.override.yaml" "$@"
+    elif [ -f "$override_dir/compose.sai.yaml" ]; then
+        docker compose -f deploy/compose.yaml \
+            -f "$override_dir/compose.sai.yaml" "$@"
+    else
+        docker compose -f deploy/compose.yaml "$@"
+    fi
 }
 # Signs a staged board binary on a fresh temp inode with this Mac's own code-signing
 # identity, made on first use, so macOS privacy grants survive upgrades and live `$bin`

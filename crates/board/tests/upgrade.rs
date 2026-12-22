@@ -90,6 +90,9 @@ docker_available() {
     *) return 1 ;;
     esac
 }
+if [ "${1:-}" = "compose" ]; then
+    echo "$*" >> "$STATE/docker-compose-args"
+fi
 case "$*" in
 info)
     docker_available || { echo "Cannot connect to the Docker daemon" >&2; exit 1; }
@@ -526,6 +529,7 @@ impl Env {
             .env("HOME", self.root.join("home"))
             .env("STATE", self.root.join("state"))
             .env("BOARD_GIT_URL", self.root.join("origin.git"))
+            .env("BOARD_COMPOSE_OVERRIDE_DIR", self.root.join("etc"))
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1");
         for var in [
@@ -2707,5 +2711,110 @@ fn install_image_mirror_pulls_verified_digest_and_falls_back_cleanly() {
     assert!(
         err.contains("mirror= is only valid with install=image"),
         "{err}"
+    );
+}
+
+#[test]
+fn server_upgrade_includes_host_compose_overrides_when_present() {
+    let env = Env::new();
+    let (old, new) = (&env.main[0], &env.main[1]);
+    let etc = env.root.join("etc");
+    fs::create_dir_all(&etc).unwrap();
+
+    // 1. Without host override files, docker compose uses only deploy/compose.yaml.
+    fs::write(env.state("mcp-running"), &old[..12]).unwrap();
+    succeeds(env.run(&["--yes", new], &[]));
+    let args = env.read("docker-compose-args");
+    assert!(
+        !args.is_empty()
+            && args
+                .lines()
+                .all(|l| l.starts_with("compose -f deploy/compose.yaml ")
+                    && !l.contains("compose.sai.yaml")
+                    && !l.contains("compose.override.yaml")),
+        "expected only deploy/compose.yaml without overrides:\n{args}"
+    );
+    assert!(
+        args.lines()
+            .any(|l| l == "compose -f deploy/compose.yaml up -d --no-build board")
+            && args.lines().any(|l| {
+                l == "compose -f deploy/compose.yaml --profile mcp-http up -d --no-build board-mcp"
+            }),
+        "expected board and board-mcp up calls:\n{args}"
+    );
+
+    // 2. With compose.sai.yaml present, every compose call (including --build, backup, board,
+    //    and board-mcp) passes -f <etc>/compose.sai.yaml.
+    let sai_override = etc.join("compose.sai.yaml");
+    fs::write(
+        &sai_override,
+        "services:\n  board:\n    cgroup_parent: prod-board.slice\n",
+    )
+    .unwrap();
+    env.at(old);
+    fs::write(env.state("mcp-running"), &old[..12]).unwrap();
+    fs::write(env.state("docker-compose-args"), "").unwrap();
+    succeeds(env.run(&["--build", "--yes", new], &[]));
+    let args = env.read("docker-compose-args");
+    let expected_prefix = format!(
+        "compose -f deploy/compose.yaml -f {} ",
+        sai_override.display()
+    );
+    assert!(
+        !args.is_empty() && args.lines().all(|l| l.starts_with(&expected_prefix)),
+        "expected compose.sai.yaml on every compose call:\n{args}"
+    );
+    assert!(
+        args.lines()
+            .any(|l| l == format!("{expected_prefix}build board"))
+            && args
+                .lines()
+                .any(|l| l == format!("{expected_prefix}up -d --no-build board"))
+            && args.lines().any(|l| {
+                l == format!("{expected_prefix}--profile mcp-http up -d --no-build board-mcp")
+            }),
+        "expected build, board up, and board-mcp up with compose.sai.yaml:\n{args}"
+    );
+
+    // 3. With both compose.override.yaml and compose.sai.yaml present, compose.sai.yaml is
+    //    passed last so host-specific settings take precedence.
+    let generic_override = etc.join("compose.override.yaml");
+    fs::write(
+        &generic_override,
+        "services:\n  board:\n    mem_limit: 512m\n",
+    )
+    .unwrap();
+    env.at(old);
+    fs::write(env.state("mcp-running"), &old[..12]).unwrap();
+    fs::write(env.state("docker-compose-args"), "").unwrap();
+    succeeds(env.run(&["--yes", new], &[]));
+    let args = env.read("docker-compose-args");
+    let both_prefix = format!(
+        "compose -f deploy/compose.yaml -f {} -f {} ",
+        generic_override.display(),
+        sai_override.display()
+    );
+    assert!(
+        !args.is_empty() && args.lines().all(|l| l.starts_with(&both_prefix)),
+        "expected compose.override.yaml then compose.sai.yaml on every compose call:\n{args}"
+    );
+
+    // 4. With only compose.override.yaml present, only that override is passed.
+    fs::remove_file(&sai_override).unwrap();
+    env.at(old);
+    fs::write(env.state("mcp-running"), &old[..12]).unwrap();
+    fs::write(env.state("docker-compose-args"), "").unwrap();
+    succeeds(env.run(&["--yes", new], &[]));
+    let args = env.read("docker-compose-args");
+    let generic_prefix = format!(
+        "compose -f deploy/compose.yaml -f {} ",
+        generic_override.display()
+    );
+    assert!(
+        !args.is_empty()
+            && args
+                .lines()
+                .all(|l| l.starts_with(&generic_prefix) && !l.contains("compose.sai.yaml")),
+        "expected only compose.override.yaml:\n{args}"
     );
 }
