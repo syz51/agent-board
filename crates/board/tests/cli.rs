@@ -1670,73 +1670,8 @@ fn not_before_takes_a_date_or_a_time_and_none_clears_it() {
 #[test]
 fn over_long_text_fails_before_any_request() {
     let e = env();
-    let cases: [(Vec<String>, &str); 11] = [
-        (
-            vec!["note".into(), "factory-12".into(), "x".repeat(1501)],
-            "text is 1501 characters; the limit is 1500 (not sent)",
-        ),
-        (
-            vec!["add".into(), "x".repeat(121)],
-            "title is 121 characters; the limit is 120 (not sent)",
-        ),
-        (
-            vec!["add".into(), "t".into(), "--body".into(), "x".repeat(6001)],
-            "body is 6001 characters; the limit is 6000 (not sent)",
-        ),
-        (
-            vec![
-                "update".into(),
-                "factory-12".into(),
-                "--title".into(),
-                "x".repeat(121),
-            ],
-            "title is 121 characters; the limit is 120 (not sent)",
-        ),
-        (
-            vec![
-                "update".into(),
-                "factory-12".into(),
-                "--body".into(),
-                "x".repeat(6001),
-            ],
-            "body is 6001 characters; the limit is 6000 (not sent)",
-        ),
-        (
-            vec![
-                "handoff".into(),
-                "--now".into(),
-                "x".repeat(801),
-                "--next".into(),
-                "x".into(),
-            ],
-            "now is 801 characters; the limit is 800 (not sent)",
-        ),
-        (
-            vec![
-                "handoff".into(),
-                "--now".into(),
-                "x".into(),
-                "--next".into(),
-                "x".repeat(601),
-            ],
-            "next is 601 characters; the limit is 600 (not sent)",
-        ),
-        (
-            vec![
-                "handoff".into(),
-                "--now".into(),
-                "x".into(),
-                "--next".into(),
-                "x".into(),
-                "--blockers".into(),
-                "x".repeat(601),
-            ],
-            "blockers is 601 characters; the limit is 600 (not sent)",
-        ),
-        (
-            vec!["ask".into(), "x".repeat(1501)],
-            "question is 1501 characters; the limit is 1500 (not sent)",
-        ),
+    // Protocol-fixed limits are still rejected client-side before sending.
+    let cases: [(Vec<String>, &str); 3] = [
         (
             vec![
                 "done".into(),
@@ -1744,9 +1679,9 @@ fn over_long_text_fails_before_any_request() {
                 "--pr".into(),
                 "x".into(),
                 "--summary".into(),
-                "x".repeat(1501),
+                "x".repeat(16001),
             ],
-            "summary is 1501 characters; the limit is 1500 (not sent)",
+            "summary is 16001 characters; the limit is 16000 (not sent)",
         ),
         (
             vec![
@@ -1756,6 +1691,15 @@ fn over_long_text_fails_before_any_request() {
                 "x".repeat(61),
             ],
             "option is 61 characters; the limit is 60 (not sent)",
+        ),
+        (
+            vec![
+                "resolve".into(),
+                "board-feedback-1".into(),
+                "--declined".into(),
+                "x".repeat(2001),
+            ],
+            "reason is 2001 characters; the limit is 2000 (not sent)",
         ),
     ];
     for (args, message) in cases {
@@ -1768,52 +1712,60 @@ fn over_long_text_fails_before_any_request() {
         assert_only_the_refusal_was_sent(&e, &args);
     }
 
-    let at_limit: [Vec<String>; 8] = [
-        vec!["note".into(), "factory-12".into(), "x".repeat(1500)],
-        vec!["add".into(), "x".repeat(120)],
-        vec!["add".into(), "t".into(), "--body".into(), "x".repeat(6000)],
+    // Server-configurable [defaults] fields are NOT pre-rejected by CLI, even above
+    // compiled-in defaults, so server `[defaults]` overrides govern writes directly.
+    let sent_to_server: [Vec<String>; 10] = [
+        vec!["note".into(), "factory-12".into(), "x".repeat(16001)],
+        vec!["add".into(), "x".repeat(301)],
+        vec!["add".into(), "t".into(), "--body".into(), "x".repeat(32001)],
         vec![
             "update".into(),
             "factory-12".into(),
             "--title".into(),
-            "x".repeat(120),
+            "x".repeat(301),
         ],
         vec![
             "update".into(),
             "factory-12".into(),
             "--body".into(),
-            "x".repeat(6000),
+            "x".repeat(32001),
         ],
         vec![
             "handoff".into(),
             "--now".into(),
-            "x".repeat(800),
+            "x".repeat(4001),
             "--next".into(),
-            "x".repeat(600),
+            "x".repeat(2001),
             "--blockers".into(),
-            "x".repeat(600),
+            "x".repeat(2001),
         ],
-        vec!["ask".into(), "x".repeat(1500)],
+        vec!["ask".into(), "x".repeat(1501)],
         vec![
             "done".into(),
             "factory-12".into(),
             "--pr".into(),
             "x".into(),
             "--summary".into(),
-            "x".repeat(1500),
+            "x".repeat(16000),
+        ],
+        vec!["feedback".into(), "x".repeat(32001)],
+        vec![
+            "board".into(),
+            "create".into(),
+            "factory".into(),
+            "--title".into(),
+            "x".repeat(301),
         ],
     ];
-    for args in at_limit {
+    for args in sent_to_server {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let out = e.run(&args);
         assert!(
             !stderr(&out).contains("(not sent)"),
-            "{:?} is within the limit: {}",
+            "{:?} must not be pre-rejected by CLI: {}",
             &args[..2],
             stderr(&out)
         );
-        // It went on to the server, and no refusal was recorded. `add` resolves the board
-        // first, which the stub does not answer, so only some commands reach their POST.
         let sent = e.stub.requests();
         assert!(!sent.is_empty(), "{:?}: nothing was sent", &args[..2]);
         assert!(
@@ -1830,22 +1782,22 @@ fn help_states_text_limits_and_enum_values() {
     let e = env();
     let help = |args: &[&str]| stdout(&e.run(args));
     let add = help(&["add", "--help"]);
-    assert!(add.contains("At most 120 characters"), "{add}");
+    assert!(add.contains("At most 300 characters"), "{add}");
     assert!(add.contains("[possible values: p1, p2, p3]"), "{add}");
     assert!(add.contains("Aim for about 60 characters"), "{add}");
     let add_words = add.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
-        add_words.contains("Aim for about 3000 characters. At most 6000 characters"),
+        add_words.contains("Aim for about 3000 characters. At most 32000 characters"),
         "{add}"
     );
     let update = help(&["update", "--help"]);
     assert!(
-        update.contains("Aim for about 60 characters. At most 120 characters"),
+        update.contains("Aim for about 60 characters. At most 300 characters"),
         "{update}"
     );
     let update_words = update.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
-        update_words.contains("Aim for about 3000 characters. At most 6000 characters"),
+        update_words.contains("Aim for about 3000 characters. At most 32000 characters"),
         "{update}"
     );
     // Agents sent a blocked reason with other statuses and were refused: the help says when
@@ -1859,7 +1811,7 @@ fn help_states_text_limits_and_enum_values() {
         "{update}"
     );
     let note = help(&["note", "--help"]);
-    assert!(note.contains("At most 1500 characters"), "{note}");
+    assert!(note.contains("At most 16000 characters"), "{note}");
     assert!(note.contains("Aim for about 800 characters"), "{note}");
     assert!(
         note.contains("[possible values: note, finding, decision]"),
@@ -1867,7 +1819,7 @@ fn help_states_text_limits_and_enum_values() {
     );
     let handoff = help(&["handoff", "--help"]);
     assert_eq!(
-        handoff.matches("At most 800 characters").count(),
+        handoff.matches("At most 4000 characters").count(),
         1,
         "{handoff}"
     );
@@ -1877,7 +1829,7 @@ fn help_states_text_limits_and_enum_values() {
         "{handoff}"
     );
     assert_eq!(
-        handoff.matches("At most 600 characters").count(),
+        handoff.matches("At most 2000 characters").count(),
         2,
         "{handoff}"
     );
@@ -1889,7 +1841,7 @@ fn help_states_text_limits_and_enum_values() {
     let ask = help(&["ask", "--help"]);
     assert!(ask.contains("At most 1500 characters"), "{ask}");
     let done = help(&["done", "--help"]);
-    assert!(done.contains("At most 1500 characters"), "{done}");
+    assert!(done.contains("At most 16000 characters"), "{done}");
     assert!(done.contains("Aim for about 800 characters"), "{done}");
     assert!(ask.contains("At most 60 characters"), "{ask}");
 }
@@ -1943,59 +1895,26 @@ fn an_unknown_enum_value_lists_the_accepted_ones() {
 fn other_over_long_text_fails_before_any_request() {
     let e = env();
     let long = |n: usize| "x".repeat(n);
-    let cases: [(Vec<String>, &str, &str); 6] = [
+    let cases: [(Vec<String>, &str, &str); 2] = [
         (
-            vec!["done".into(), "factory-12".into(), "--pr".into(), long(501)],
-            "evidence value is 501 characters; the limit is 500",
+            vec![
+                "done".into(),
+                "factory-12".into(),
+                "--pr".into(),
+                long(2101),
+            ],
+            "evidence value is 2101 characters; the limit is 2100",
             "link to the log or artifact instead",
-        ),
-        (
-            vec![
-                "update".into(),
-                "factory-12".into(),
-                "--reason".into(),
-                long(1501),
-            ],
-            "blocked_reason is 1501 characters; the limit is 1500",
-            "split it across notes",
-        ),
-        (
-            vec![
-                "update".into(),
-                "factory-12".into(),
-                "--status".into(),
-                "dropped".into(),
-                "--reason".into(),
-                long(1501),
-            ],
-            "reason is 1501 characters; the limit is 1500",
-            "put the detail in a note",
-        ),
-        (
-            vec!["feedback".into(), long(6001)],
-            "text is 6001 characters; the limit is 6000",
-            "keep to what happened and what it cost",
         ),
         (
             vec![
                 "resolve".into(),
                 "board-feedback-1".into(),
                 "--declined".into(),
-                long(281),
+                long(2001),
             ],
-            "reason is 281 characters; the limit is 280",
+            "reason is 2001 characters; the limit is 2000",
             "put the detail in a note on the item",
-        ),
-        (
-            vec![
-                "board".into(),
-                "create".into(),
-                "factory".into(),
-                "--title".into(),
-                long(121),
-            ],
-            "title is 121 characters; the limit is 120",
-            "put the detail in the goal",
         ),
     ];
     for (args, message, goes) in cases {
@@ -2020,31 +1939,26 @@ fn assert_only_the_refusal_was_sent(e: &Env, args: &[&str]) {
     e.stub.clear();
 }
 
-const REFUSED_NOTE: &str = "board: text is 1501 characters; the limit is 1500 (not sent)\n\
-    next: shorten text to at most 1500 characters, or split it across notes and put the \
-    detail in the task body or task_done evidence\n";
+const REFUSED_OPTION: &str = "board: option is 61 characters; the limit is 60 (not sent)\n\
+    next: shorten option to at most 60 characters, or explain the options in the question\n";
 
 #[test]
-fn a_refused_note_is_recorded_on_the_server_and_never_sent() {
+fn a_refused_protocol_cap_is_recorded_on_the_server_and_never_sent() {
     let e = env();
     e.stub.on_status("POST /v1/errors", 204, ());
-    let out = e.run(&["note", "factory-12", &"x".repeat(1501)]);
+    let out = e.run(&["ask", "Which?", "--option", &"x".repeat(61)]);
     assert_eq!(out.status.code(), Some(1));
-    assert_eq!(stderr(&out), REFUSED_NOTE);
+    assert_eq!(stderr(&out), REFUSED_OPTION);
     assert!(stdout(&out).is_empty());
-    assert!(
-        e.stub
-            .requests_to("POST /v1/tasks/factory-12/notes")
-            .is_empty()
-    );
+    assert!(e.stub.requests_to("POST /v1/asks").is_empty());
     let sent = e.stub.requests_to("POST /v1/errors");
     assert_eq!(sent.len(), 1);
     assert_eq!(
         sent[0].body,
         json!({
             "code": "invalid",
-            "route": "POST /v1/tasks/{id}/notes",
-            "message": "text is 1501 characters; the limit is 1500",
+            "route": "POST /v1/asks",
+            "message": "option is 61 characters; the limit is 60",
         })
     );
     assert_eq!(sent[0].agent.as_deref(), Some(ME));
@@ -2056,8 +1970,8 @@ fn a_refused_note_is_recorded_on_the_server_and_never_sent() {
 
 #[test]
 fn a_refusal_prints_the_same_whether_or_not_the_server_records_it() {
-    let note = "x".repeat(1501);
-    let args = ["note", "factory-12", note.as_str()];
+    let opt = "x".repeat(61);
+    let args = ["ask", "Which?", "--option", opt.as_str()];
 
     // A server of another build: its build headers add no warning.
     let e = env();
@@ -2066,7 +1980,7 @@ fn a_refusal_prints_the_same_whether_or_not_the_server_records_it() {
     let out = e.run(&args);
     assert_eq!(
         (out.status.code(), stderr(&out)),
-        (Some(1), REFUSED_NOTE.into())
+        (Some(1), REFUSED_OPTION.into())
     );
     assert_eq!(e.stub.requests_to("POST /v1/errors").len(), 1);
 
@@ -2077,7 +1991,7 @@ fn a_refusal_prints_the_same_whether_or_not_the_server_records_it() {
     let out = e.run(&args);
     assert_eq!(
         (out.status.code(), stderr(&out)),
-        (Some(1), REFUSED_NOTE.into())
+        (Some(1), REFUSED_OPTION.into())
     );
 
     // An unreachable server: nothing listens on the port.
@@ -2097,7 +2011,7 @@ fn a_refusal_prints_the_same_whether_or_not_the_server_records_it() {
     );
     assert_eq!(
         (out.status.code(), stderr(&out)),
-        (Some(1), REFUSED_NOTE.into())
+        (Some(1), REFUSED_OPTION.into())
     );
     assert!(stdout(&out).is_empty());
 
@@ -2113,7 +2027,7 @@ fn a_refusal_prints_the_same_whether_or_not_the_server_records_it() {
     );
     assert_eq!(
         (out.status.code(), stderr(&out)),
-        (Some(1), REFUSED_NOTE.into())
+        (Some(1), REFUSED_OPTION.into())
     );
 }
 
@@ -5841,11 +5755,11 @@ fn done_accepts_positional_summary_and_note_alias_and_rejects_duplicates() {
     );
 
     // Over-long positional summary is refused before sending and reported like `--summary`.
-    let out = e.run(&["done", "factory-12", &"x".repeat(1501), "--pr", "x"]);
+    let out = e.run(&["done", "factory-12", &"x".repeat(16001), "--pr", "x"]);
     assert_eq!(out.status.code(), Some(1));
     let err = stderr(&out);
     assert!(
-        err.contains("summary is 1501 characters; the limit is 1500 (not sent)"),
+        err.contains("summary is 16001 characters; the limit is 16000 (not sent)"),
         "{err}"
     );
     assert_only_the_refusal_was_sent(&e, &["done", "factory-12", "<long>", "--pr", "x"]);
@@ -6399,4 +6313,187 @@ fn board_update_autopilot_and_status_warn_on_missing_project_and_stay_quiet_when
     let out = e.run(&["board", "update", "board-feedback", "--autopilot", "true"]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(!stdout(&out).contains("warning:"), "{}", stdout(&out));
+}
+
+#[test]
+fn custom_server_defaults_govern_cli_writes_and_soft_aim_nudges_leave_zero_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("board.db");
+    let db = board_server::Db::open(&db_path).unwrap();
+    let user_token =
+        board_server::create_device(&db_path, &"admin".parse().unwrap(), true).unwrap();
+    let dev_token = board_server::create_device(&db_path, &"mac".parse().unwrap(), false).unwrap();
+
+    // Custom [defaults] higher than compiled-in defaults (title_chars 400 vs 300, note_chars 20000 vs 16000).
+    let mut cfg = board_server::ServerConfig::new(&db_path);
+    cfg.defaults.title_chars = 400;
+    cfg.defaults.note_chars = 20_000;
+    let clock = std::sync::Arc::new(board_server::SystemClock);
+    let state = board_server::AppState::new(db, &cfg, clock);
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (server_url, _server) = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, board_server::app(state)).await;
+        });
+        (format!("http://{addr}"), handle)
+    });
+
+    // Seed board + agent on the live server.
+    rt.block_on(async {
+        let http = reqwest::Client::new();
+        let r = http
+            .post(format!("{server_url}/v1/boards"))
+            .bearer_auth(&user_token)
+            .json(&json!({ "slug": "factory", "title": "Factory", "repos": [] }))
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success());
+        let r = http
+            .post(format!("{server_url}/v1/agents"))
+            .bearer_auth(&dev_token)
+            .header("X-Board-Agent", ME)
+            .json(&json!({ "id": ME, "runtime": "claude", "device": "mac" }))
+            .send()
+            .await
+            .unwrap();
+        let status = r.status();
+        let body = r.text().await.unwrap();
+        assert!(status.is_success(), "{status}: {body}");
+    });
+
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.join("config.toml"),
+        format!("server = \"{server_url}\"\ndevice = \"mac\"\n"),
+    )
+    .unwrap();
+    let env_vars = [
+        ("T3CODE_THREAD_ID", "thread-1"),
+        ("BOARD_TOKEN", dev_token.as_str()),
+    ];
+
+    // 1. 350-char title exceeds compiled-in 300 default, succeeds under custom server title_chars=400,
+    //    and emits a single-line non-blocking advisory nudge.
+    let long_title = "t".repeat(350);
+    let out = board(
+        &home,
+        dir.path(),
+        &env_vars,
+        &["add", &long_title, "--board", "factory"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out_text = stdout(&out);
+    assert!(
+        out_text.contains("hint: saved in full, but title (350 chars; aim ~60) ran long"),
+        "{out_text}"
+    );
+
+    // 2. --json keeps the wire JSON response shape completely unchanged (no hint injected in JSON).
+    let out = board(
+        &home,
+        dir.path(),
+        &env_vars,
+        &["add", &long_title, "--board", "factory", "--json"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let parsed: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(parsed["title"].as_str().unwrap().chars().count(), 350);
+
+    // 3. 17,000-char note exceeds compiled-in 16,000 default, succeeds under custom server note_chars=20000,
+    //    emits a single-line advisory nudge, and leaves ZERO api_errors.
+    let note_tail = "END_OF_17K_NOTE";
+    let long_note = format!("{}{note_tail}", "n".repeat(17_000 - note_tail.len()));
+    let out = board(
+        &home,
+        dir.path(),
+        &env_vars,
+        &["note", "factory-1", &long_note],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out_text = stdout(&out);
+    assert!(
+        out_text.contains("hint: saved in full, but text (17000 chars; aim ~800) ran long"),
+        "{out_text}"
+    );
+
+    // Verify ZERO api_errors recorded for all soft-nudge writes.
+    let errors_before: board_proto::ErrorLog = rt.block_on(async {
+        reqwest::Client::new()
+            .get(format!("{server_url}/v1/errors"))
+            .bearer_auth(&dev_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    });
+    assert!(
+        errors_before.signatures.is_empty(),
+        "soft-nudge writes must record zero api_errors: {errors_before:?}"
+    );
+
+    // 4. Compact `board show` clips the 17,000-char note with a --detailed pointer, while
+    //    `board show --detailed` returns the full note losslessly.
+    let compact = board(&home, dir.path(), &env_vars, &["show", "factory-1"], "");
+    assert!(compact.status.success(), "{}", stderr(&compact));
+    let compact_text = stdout(&compact);
+    assert!(!compact_text.contains(note_tail), "{compact_text}");
+    assert!(compact_text.contains("--detailed"), "{compact_text}");
+
+    let detailed = board(
+        &home,
+        dir.path(),
+        &env_vars,
+        &["show", "factory-1", "--detailed"],
+        "",
+    );
+    assert!(detailed.status.success(), "{}", stderr(&detailed));
+    assert!(stdout(&detailed).contains(note_tail));
+
+    // 5. Exceeding the server's custom ceiling (20,001 > 20,000) is rejected by the server
+    //    and automatically recorded in api_errors by server-side middleware.
+    let too_long_note = "n".repeat(20_001);
+    let out = board(
+        &home,
+        dir.path(),
+        &env_vars,
+        &["note", "factory-1", &too_long_note],
+        "",
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("text is 20001 characters; the limit is 20000"),
+        "{}",
+        stderr(&out)
+    );
+    let errors_after: board_proto::ErrorLog = rt.block_on(async {
+        reqwest::Client::new()
+            .get(format!("{server_url}/v1/errors"))
+            .bearer_auth(&dev_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    });
+    assert_eq!(errors_after.signatures.len(), 1, "{errors_after:?}");
+    assert_eq!(
+        errors_after.signatures[0].route,
+        "POST /v1/tasks/{id}/notes"
+    );
+    assert_eq!(errors_after.signatures[0].count, 1);
+    assert_eq!(
+        errors_after.signatures[0].template,
+        "text is N characters; the limit is N"
+    );
 }

@@ -890,9 +890,10 @@ mod tests {
                 && review.contains("deploy/upgrade.sh --yes --ci main"),
             "review prompt must decouple routine agent-board deploys from PR merge: {review}"
         );
+        let l = crate::ops::limits();
         assert!(
-            review.contains("title <= 120 chars")
-                && review.contains("note <= 1500 chars")
+            review.contains(&format!("title <= {} chars", l.title_chars))
+                && review.contains(&format!("note <= {} chars", l.note_chars))
                 && review.contains(&format!(
                     "resolve reason <= {} chars",
                     board_proto::RESOLUTION_REASON_CHARS_MAX
@@ -908,7 +909,8 @@ mod tests {
         );
         let worker = flat(&worker_brief(&board(), &task(1000), ""));
         assert!(
-            worker.contains("title <= 120 chars") && worker.contains("note <= 1500 chars"),
+            worker.contains(&format!("title <= {} chars", l.title_chars))
+                && worker.contains(&format!("note <= {} chars", l.note_chars)),
             "worker prompt must state title and note limits: {worker}"
         );
     }
