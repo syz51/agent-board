@@ -703,14 +703,32 @@ pub enum DeviceRole {
     Unknown,
 }
 
-/// Live connectivity state of a device computed from its `heartbeat_at` against the server
-/// clock. Open enum for forward compatibility.
+/// Live connectivity state of a device computed from its `heartbeat_at` (or host telemetry
+/// snapshots for non-heartbeating `control`/`service_host` devices) against the server clock.
+/// Open enum for forward compatibility.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeviceStatus {
     Online,
     Stale,
     Offline,
+    #[serde(other)]
+    Unknown,
+}
+
+/// How [`DeviceEntry::status`] was determined. Open enum for forward compatibility.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceStatusSource {
+    /// Liveness comes from `PUT /v1/devices/{name}/heartbeat` (`board watch`).
+    #[default]
+    Heartbeat,
+    /// Liveness comes from `POST /v1/hosts/{host}/health` telemetry snapshots for a
+    /// non-heartbeating `control` or `service_host` device.
+    Telemetry,
+    /// Static API token identity (`heartbeat_at` absent and no host telemetry rows, such as
+    /// `mcp-http` or `*-user`).
+    TokenOnly,
     #[serde(other)]
     Unknown,
 }
@@ -811,6 +829,8 @@ pub struct DeviceEntry {
     pub role: DeviceRole,
     pub status: DeviceStatus,
     #[serde(default)]
+    pub status_source: DeviceStatusSource,
+    #[serde(default)]
     pub drain: bool,
     /// True for intermittent/laptop hosts that legitimately sleep offline (excluded from
     /// stale-host and overdue-job degradation while asleep).
@@ -838,6 +858,8 @@ pub struct DeviceEntry {
     pub protocol_features: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heartbeat_at: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry_at: Option<Timestamp>,
 }
 
 /// What kind of execution a [`Run`] performs (`docs/SCHEDULER_DESIGN.md`, Section 3.3).

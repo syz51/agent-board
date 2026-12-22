@@ -1110,6 +1110,7 @@ export function createFixtures(now: number): Fixtures {
       name: "control-host",
       role: "control",
       status: "online",
+      status_source: "heartbeat",
       drain: false,
       sleepable: false,
       os: "linux",
@@ -1123,11 +1124,13 @@ export function createFixtures(now: number): Fixtures {
       preference: -100,
       protocol_features: ["v1-json", "sse-v1", "runs-v1", "run-events-v1"],
       heartbeat_at: ago(0.2),
+      telemetry_at: null,
     },
     {
       name: "mac-pro",
       role: "runner",
       status: "online",
+      status_source: "heartbeat",
       drain: false,
       sleepable: false,
       os: "macos",
@@ -1141,11 +1144,13 @@ export function createFixtures(now: number): Fixtures {
       preference: 20,
       protocol_features: ["v1-json", "sse-v1", "runs-v1", "run-events-v1"],
       heartbeat_at: ago(0.3),
+      telemetry_at: null,
     },
     {
       name: "runner-linux-1",
       role: "runner",
       status: "online",
+      status_source: "heartbeat",
       drain: false,
       sleepable: false,
       os: "linux",
@@ -1159,6 +1164,7 @@ export function createFixtures(now: number): Fixtures {
       preference: 10,
       protocol_features: ["v1-json", "sse-v1", "runs-v1", "run-events-v1"],
       heartbeat_at: ago(0.4),
+      telemetry_at: null,
     },
   ];
 

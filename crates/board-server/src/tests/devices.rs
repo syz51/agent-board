@@ -546,3 +546,139 @@ async fn unrelated_updates_preserve_unknown_future_open_enum_values_on_rollback(
     assert!(audit["payload"].get("role").is_none(), "{audit}");
     assert!(audit["payload"].get("taints").is_none(), "{audit}");
 }
+
+#[tokio::test]
+async fn devices_distinguish_telemetry_control_hosts_token_identities_and_offline_runners() {
+    let t = T::new();
+
+    // Register a control host (`sai`), a service_host (`svps`), token-only identities
+    // (`mcp-http` via `--user` + `control`, `air-user` via `--user` with default runner role),
+    // and an enrolled runner (`linux-idle`) with no heartbeat.
+    for (name, user, role, taint) in [
+        ("sai", false, Some("control"), true),
+        ("svps", false, Some("service_host"), true),
+        ("mcp-http", true, Some("control"), true),
+        ("air-user", true, None, false),
+        ("linux-idle", false, None, false),
+    ] {
+        if user {
+            t.state
+                .create_device(&name.parse().unwrap(), true)
+                .expect("create --user device");
+        } else {
+            let (s, created) = t
+                .as_user("POST", "/v1/admin/devices", Some(json!({ "name": name })))
+                .await;
+            assert_eq!(s.as_u16(), 200, "{name}: {created}");
+        }
+        if let Some(role) = role {
+            let mut body = json!({ "role": role });
+            if taint {
+                body["taints"] = json!([{
+                    "key": "role",
+                    "value": role,
+                    "effect": "no_schedule"
+                }]);
+            }
+            let (s, patched) = t
+                .as_user("PATCH", &format!("/v1/admin/devices/{name}"), Some(body))
+                .await;
+            assert_eq!(s.as_u16(), 200, "{name}: {patched}");
+        }
+    }
+
+    // Push fresh host telemetry for `sai` (control, ttl 300s), `svps` (service_host, ttl 300s),
+    // and `linux-idle` (runner, ttl 300s — runner must still stay offline without `board watch`).
+    for host in ["sai", "svps", "linux-idle"] {
+        t.as_user(
+            "POST",
+            &format!("/v1/hosts/{host}/health"),
+            Some(json!({
+                "collector": "host",
+                "ttl_secs": 300
+            })),
+        )
+        .await;
+    }
+
+    let by_name = |list: &Value, name: &str| -> Value {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["name"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing device {name} in {list}"))
+    };
+
+    // At T+0: telemetry control/service_host are online with status_source="telemetry",
+    // token-only identities are status_source="token_only", and non-heartbeating runners stay
+    // status_source="heartbeat" + status="offline".
+    let list = t.ok("GET", "/v1/devices", None, None).await;
+    for (host, expected_role) in [("sai", "control"), ("svps", "service_host")] {
+        let d = by_name(&list, host);
+        assert_eq!(d["role"], expected_role);
+        assert_eq!(d["status"], "online", "{d}");
+        assert_eq!(d["status_source"], "telemetry", "{d}");
+        assert!(d.get("heartbeat_at").is_none(), "{d}");
+        assert!(d["telemetry_at"].is_string(), "{d}");
+        assert_eq!(d["runners"], json!([]), "{d}");
+        assert_eq!(
+            d["taints"],
+            json!([{ "key": "role", "value": expected_role, "effect": "no_schedule" }]),
+            "{d}"
+        );
+    }
+    for name in ["mcp-http", "air-user", "phone"] {
+        let d = by_name(&list, name);
+        assert_eq!(d["status"], "offline", "{d}");
+        assert_eq!(d["status_source"], "token_only", "{d}");
+        assert!(d.get("heartbeat_at").is_none(), "{d}");
+        assert!(d.get("telemetry_at").is_none(), "{d}");
+    }
+    let runner_with_telemetry = by_name(&list, "linux-idle");
+    assert_eq!(runner_with_telemetry["role"], "runner");
+    assert_eq!(runner_with_telemetry["status"], "offline");
+    assert_eq!(runner_with_telemetry["status_source"], "heartbeat");
+    assert!(runner_with_telemetry["telemetry_at"].is_string());
+
+    let plain_runner = by_name(&list, "mac");
+    assert_eq!(plain_runner["status"], "offline");
+    assert_eq!(plain_runner["status_source"], "heartbeat");
+    assert!(plain_runner.get("telemetry_at").is_none());
+
+    // POST /v1/health/refresh must NOT attempt device RPC against telemetry-only hosts.
+    let (s, refreshed) = t.as_user("POST", "/v1/health/refresh", None).await;
+    assert_eq!(s.as_u16(), 200, "{refreshed}");
+    assert_eq!(refreshed["triggered"], json!([]), "{refreshed}");
+    assert_eq!(refreshed["failed"], json!([]), "{refreshed}");
+
+    // At T+301s (past 1x ttl_secs, within 3x ttl_secs grace): telemetry hosts flip to stale.
+    t.advance(TimeDelta::seconds(301));
+    let list = t.ok("GET", "/v1/devices", None, None).await;
+    for host in ["sai", "svps"] {
+        let d = by_name(&list, host);
+        assert_eq!(d["status"], "stale", "{d}");
+        assert_eq!(d["status_source"], "telemetry", "{d}");
+    }
+
+    // At T+901s (past 3x ttl_secs grace): telemetry hosts flip to offline.
+    t.advance(TimeDelta::seconds(600));
+    let list = t.ok("GET", "/v1/devices", None, None).await;
+    for host in ["sai", "svps"] {
+        let d = by_name(&list, host);
+        assert_eq!(d["status"], "offline", "{d}");
+        assert_eq!(d["status_source"], "telemetry", "{d}");
+    }
+
+    // Fresh telemetry brings `sai` right back to online.
+    t.as_user(
+        "POST",
+        "/v1/hosts/sai/health",
+        Some(json!({ "collector": "host", "ttl_secs": 300 })),
+    )
+    .await;
+    let list = t.ok("GET", "/v1/devices", None, None).await;
+    assert_eq!(by_name(&list, "sai")["status"], "online");
+    assert_eq!(by_name(&list, "sai")["status_source"], "telemetry");
+    assert_eq!(by_name(&list, "svps")["status"], "offline");
+}

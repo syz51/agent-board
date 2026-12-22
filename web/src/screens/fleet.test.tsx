@@ -200,4 +200,151 @@ describe("Fleet redirect to HealthScreen", () => {
     expect(screen.getByText("Hard line")).toBeTruthy();
     expect(screen.getByText("Hard line 95.0% · holds until weekly reset")).toBeTruthy();
   });
+
+  test("distinguishes telemetry-only control hosts and token-only identities from offline runners on /fleet", async () => {
+    const baseOverview = state.healthOverview(new URLSearchParams());
+    const baseDevices = state.devices();
+    const { container } = await renderRoute("/fleet", {
+      seed(client) {
+        seed(client);
+        client.setQueryData(queries.devices().queryKey, [
+          ...baseDevices,
+          {
+            name: "sai",
+            role: "control",
+            status: "online",
+            status_source: "telemetry",
+            drain: false,
+            sleepable: false,
+            os: null,
+            arch: null,
+            capacity: null,
+            free_units: null,
+            capabilities: [],
+            runners: [],
+            repos: [],
+            taints: [{ key: "role", value: "control", effect: "no_schedule" }],
+            preference: 0,
+            protocol_features: [],
+            heartbeat_at: null,
+            telemetry_at: "2026-11-06T11:59:30Z",
+          },
+          {
+            name: "svps",
+            role: "service_host",
+            status: "stale",
+            status_source: "telemetry",
+            drain: false,
+            sleepable: false,
+            os: null,
+            arch: null,
+            capacity: null,
+            free_units: null,
+            capabilities: [],
+            runners: [],
+            repos: [],
+            taints: [{ key: "role", value: "service_host", effect: "no_schedule" }],
+            preference: 0,
+            protocol_features: [],
+            heartbeat_at: null,
+            telemetry_at: "2026-11-06T11:50:00Z",
+          },
+          {
+            name: "edge-ctrl",
+            role: "control",
+            status: "offline",
+            status_source: "telemetry",
+            drain: false,
+            sleepable: false,
+            os: null,
+            arch: null,
+            capacity: null,
+            free_units: null,
+            capabilities: [],
+            runners: [],
+            repos: [],
+            taints: [{ key: "role", value: "control", effect: "no_schedule" }],
+            preference: 0,
+            protocol_features: [],
+            heartbeat_at: null,
+            telemetry_at: "2026-11-06T10:00:00Z",
+          },
+          {
+            name: "mcp-http",
+            role: "control",
+            status: "offline",
+            status_source: "token_only",
+            drain: false,
+            sleepable: false,
+            os: null,
+            arch: null,
+            capacity: null,
+            free_units: null,
+            capabilities: [],
+            runners: [],
+            repos: [],
+            taints: [{ key: "role", value: "control", effect: "no_schedule" }],
+            preference: 0,
+            protocol_features: [],
+            heartbeat_at: null,
+            telemetry_at: null,
+          },
+          {
+            name: "sunmacbook-air-user",
+            role: "control",
+            status: "offline",
+            status_source: "token_only",
+            drain: false,
+            sleepable: false,
+            os: null,
+            arch: null,
+            capacity: null,
+            free_units: null,
+            capabilities: [],
+            runners: [],
+            repos: [],
+            taints: [],
+            preference: 0,
+            protocol_features: [],
+            heartbeat_at: null,
+            telemetry_at: null,
+          },
+        ]);
+        client.setQueryData(queries.healthOverview(7).queryKey, {
+          ...baseOverview,
+          hosts: [
+            ...baseOverview.hosts,
+            {
+              host: "sai",
+              device_role: "control",
+              status: "online",
+              sleepable: false,
+              asleep: false,
+              os: "linux",
+              arch: "amd64",
+              uptime_secs: 86400,
+              reported_at: "2026-11-06T11:59:30Z",
+              collectors: ["host"],
+              resources: null,
+              network: null,
+              versions: {},
+              containers: [],
+              services: [],
+              samples: [],
+            },
+          ],
+        });
+      },
+    });
+
+    expect(screen.getByText("Online (telemetry)")).toBeTruthy();
+    expect(screen.getByText("Stale (telemetry)")).toBeTruthy();
+    expect(screen.getByText("Offline (telemetry)")).toBeTruthy();
+    expect(screen.getByText("Token-only API identities")).toBeTruthy();
+    expect(screen.getByText("mcp-http")).toBeTruthy();
+    expect(screen.getByText("sunmacbook-air-user")).toBeTruthy();
+    expect(screen.getAllByText("Token-only")).toHaveLength(2);
+    expect(screen.queryByText("Offline")).toBeNull();
+    expect(container.querySelectorAll("[style]").length).toBe(0);
+  });
 });

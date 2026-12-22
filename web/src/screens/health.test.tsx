@@ -70,7 +70,7 @@ describe("HealthScreen", () => {
     expect(container.querySelectorAll("[style]").length).toBe(0);
   });
 
-  test("omits token-only offline control devices from host cards and excludes clean-exited containers from problems", async () => {
+  test("separates token-only control identities from host cards and excludes clean-exited containers from problems", async () => {
     const baseOverview = state.healthOverview(new URLSearchParams());
     const baseDevices = state.devices();
     await renderRoute("/health", {
@@ -82,6 +82,7 @@ describe("HealthScreen", () => {
             name: "mcp-http",
             role: "control",
             status: "offline",
+            status_source: "token_only",
             drain: false,
             sleepable: false,
             os: null,
@@ -95,6 +96,7 @@ describe("HealthScreen", () => {
             preference: 0,
             protocol_features: [],
             heartbeat_at: null,
+            telemetry_at: null,
           },
         ]);
         client.setQueryData(queries.healthOverview(7).queryKey, {
@@ -126,7 +128,10 @@ describe("HealthScreen", () => {
 
     expect(screen.getByText("Incident cause:")).toBeTruthy();
     expect(screen.getByText("Control host offline: ctrl-real")).toBeTruthy();
-    expect(screen.queryByText("mcp-http")).toBeNull();
+    expect(screen.getByText("Token-only API identities")).toBeTruthy();
+    expect(screen.getByText("mcp-http")).toBeTruthy();
+    expect(screen.getByText("Token-only")).toBeTruthy();
+    expect(screen.queryByText("Offline")).toBeNull();
     expect(screen.getByText("dokploy.1.old-task")).toBeTruthy();
     expect(screen.getByText("exited (0)")).toBeTruthy();
 

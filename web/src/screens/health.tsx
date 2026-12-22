@@ -37,12 +37,14 @@ import {
   DeviceStatusPill,
   formatPct,
   formatTokens,
+  isTokenOnlyDevice,
   MeterBar,
   MetricTile,
   PolicyCard,
   QuotaBucketCard,
   SchedulerAutotuneView,
   SchedulerTelemetryView,
+  TokenIdentitiesPanel,
 } from "./fleet.tsx";
 
 const healthRoute = getRouteApi("/health");
@@ -538,7 +540,11 @@ function HostHealthCard({
         <div className="grid gap-1">
           <div className="flex flex-wrap items-center gap-2">
             <h3 className="ident text-sm font-semibold text-foreground">{host.host}</h3>
-            <DeviceStatusPill status={host.status} asleep={host.asleep} />
+            <DeviceStatusPill
+              status={host.status}
+              asleep={host.asleep}
+              statusSource={device?.status_source ?? "heartbeat"}
+            />
             {(host.device_role ?? device?.role) && (
               <Badge variant="outline" shape="tag">
                 {host.device_role ?? device?.role}
@@ -874,15 +880,16 @@ export function HealthScreen() {
   );
 
   // Devices not represented in `overview.hosts` yet (fallback to Fleet DeviceCard).
-  // Omit token-only control identities (e.g. `mcp-http`, `*-user`) that have never sent a
-  // daemon heartbeat so they do not inflate the host node count or look like offline hosts.
+  // Separate token-only API identities (e.g. `mcp-http`, `*-user`) into their own strip so
+  // they do not inflate the host node count or look like offline hosts.
   const unmergedDevices = useMemo(() => {
     const known = new Set((overview?.hosts ?? []).map((h) => h.host));
-    return devices.filter(
-      (d) =>
-        !known.has(d.name) &&
-        !(d.role === "control" && d.heartbeat_at === null && d.status === "offline"),
-    );
+    return devices.filter((d) => !known.has(d.name) && !isTokenOnlyDevice(d));
+  }, [devices, overview?.hosts]);
+
+  const tokenOnlyDevices = useMemo(() => {
+    const known = new Set((overview?.hosts ?? []).map((h) => h.host));
+    return devices.filter((d) => !known.has(d.name) && isTokenOnlyDevice(d));
   }, [devices, overview?.hosts]);
 
   const isWatchdog = (a: { is_watchdog: boolean; name: string }) =>
@@ -1216,6 +1223,7 @@ export function HealthScreen() {
                   ))}
                 </div>
               )}
+              <TokenIdentitiesPanel identities={tokenOnlyDevices} />
             </section>
 
             {/* Pillar 2: Services & Containers Matrix */}
