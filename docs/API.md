@@ -90,16 +90,20 @@ probe for them), `claim_refused` from `POST /v1/tasks/{id}/claim` when another a
 starting `claim refused:`; agents race for tasks, and stats count refusals as
 `claims_refused`) and `claim_refused` from
 `POST /v1/boards/{slug}/coordinator` (the daemon renews it). It records the code, the
-route template (`POST /v1/tasks/{id}/claim`) and the message normalized (numbers become
-`N`, task ids `ID`, agent ids `AGENT`, quoted text `"…"`), with the source `server`. It also
+route template (`POST /v1/tasks/{id}/claim`), the message normalized (numbers become
+`N`, task ids `ID`, agent ids `AGENT`, quoted text `"…"`), the target `{id}` path
+parameter when the route names a task (`/v1/tasks/{id}`, `/v1/tasks/{id}/…`,
+`/v1/feedback/{id}/resolve`), and the source `server`. The task id stays out of the
+signature hash, so clustering does not change. It also
 records the refusals a client made before sending (`POST /v1/errors`), with the source
 `client`, under the signature its own answer would get, so both count towards signals and
 `GET /v1/errors`. Once the same code, route and template reach
 `signal_min_reports` errors from at least `signal_min_agents` agents within
 `signal_window_days`, the server files feedback itself (see "Feedback") with source
 `signal`, about `board` and signature `signal:<code>:<hash>`, giving the count, the agents,
-the window, the route and the template. Later errors add reports to that item while it is
-live. Once it is no longer live (its fix is done), only errors after its last report count
+the window, the route, the template and, when present, the distinct failing task ids (newest
+hit first). Later errors add reports to that item while it is
+live, naming the recent failing task ids in repeat notes when the route carries one. Once it is no longer live (its fix is done), only errors after its last report count
 towards a new item, which `recurs` it; when it was resolved as a duplicate, errors after the
 last report of the items its duplicate links lead to. Records are kept `error_retention_days`, and never less than the window,
 so `GET /v1/errors` can count errors under the threshold, such as since a fix deployed; the
@@ -389,9 +393,11 @@ server's minute sweep deletes older ones.
   signatures}`: the API errors recorded for signals (see "Signals") at or after `since`,
   one row per signature, most errors first. A row `[ErrorSignature]` has `signature`
   (`signal:<code>:<hash>`), `code`, `route` (the template), `template` (the normalized
-  message), `count`, `agents` (distinct), `first_at`, `last_at` and `item`: the newest
+  message), `count`, `agents` (distinct), `first_at`, `last_at`, `item` (the newest
   feedback item with that signature, or `null` when none was filed, as for errors under
-  the signal threshold. `since` is an RFC 3339 time, default `signal_window_days` back from
+  the signal threshold), and `tasks`: distinct target task ids recorded in the window,
+  newest hit first (capped at 50; empty when the route names no task id or from servers
+  that predate it). `since` is an RFC 3339 time, default `signal_window_days` back from
   now; the server keeps records `error_retention_days`, so an earlier `since` reads from the
   oldest kept, and the answer's `since` says so. `code` is an error code (400 `invalid`
   otherwise) and `route` a route template, matched exactly; `q` (at most 200 characters)
@@ -2032,7 +2038,8 @@ review, may rely on these shapes, which follow `/v1`'s compatibility rules:
   `[ErrorLog]` from `GET /v1/errors`. `--since` takes an RFC 3339 time, a date
   (`YYYY-MM-DD`, midnight UTC) or a duration back from now (`30m`, `12h`, `14d`); `--grep`
   is sent as `q`. Without `--json` it prints a header naming the window, then one line per
-  signature: count, code, distinct agents, route, item, template and last time.
+  signature: count, code, distinct agents, route, item, template, last time and, when
+  present, the newest failing task ids.
 - `board ls --board <slug> --json` (alias `board list`) → `[Task]` list from `GET /v1/tasks?board=<slug>`, for
   example `board ls --board board-feedback --json` for the feedback items. It returns at
   most 200 tasks; pass `--limit <n>` (up to 1,000) for more. When more tasks match than
@@ -2106,8 +2113,9 @@ review, may rely on these shapes, which follow `/v1`'s compatibility rules:
   `--acceptance` aliases `--accept` on `board add` and `board update`, `--priority` accepts
   `1|2|3` (and `P1|P2|P3`) as aliases for `p1|p2|p3`, `board done` accepts an optional
   positional summary argument and `--note` as aliases for `--summary` (rejecting duplicate
-  summaries), and `board handoff` accepts an optional positional task id (ignored with a
-  stderr note that handoffs are per-agent).
+  summaries), and `board handoff` accepts an optional leading `set` alias (requiring `--now`
+  and `--next`) and/or an optional positional task id (ignored with a stderr note that handoffs
+  are per-agent).
 - `board resolve <id> (--routed <task> | --duplicate <task> | --forwarded <reason> |
   --declined <reason> | --fixed <what changed>) --json` → `[Task]` from `POST /v1/feedback/{id}/resolve`.
 - `board runs [--board <slug>] [--task <id>] [--device <name>] [--kind <k>] [--origin
