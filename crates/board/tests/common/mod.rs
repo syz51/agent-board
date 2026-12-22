@@ -593,6 +593,7 @@ pub fn board_fixture(slug: &str, repos: &[&str]) -> Board {
         home_devices: Vec::new(),
         counts: StatusCounts::default(),
         open_asks: 0,
+        paused_at: None,
         created_at: at(),
         updated_at: at(),
     }

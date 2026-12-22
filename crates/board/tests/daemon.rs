@@ -47,6 +47,9 @@ enum Call {
         message: String,
         mode: SendMode,
     },
+    Interrupt {
+        thread: String,
+    },
     List {
         project: PathBuf,
         title: String,
@@ -358,6 +361,17 @@ impl T3 for FakeT3 {
             if t.id == thread {
                 t.ran = true;
             }
+        }
+        Ok(())
+    }
+
+    async fn interrupt(&self, thread: &str) -> Result<()> {
+        self.calls.lock().unwrap().push(Call::Interrupt {
+            thread: thread.to_owned(),
+        });
+        self.running.lock().unwrap().retain(|t| t != thread);
+        if let Some(info) = self.threads.lock().unwrap().get_mut(thread) {
+            info.busy = false;
         }
         Ok(())
     }

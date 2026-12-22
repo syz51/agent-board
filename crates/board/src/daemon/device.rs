@@ -1055,6 +1055,10 @@ mod tests {
             unimplemented!()
         }
 
+        async fn interrupt(&self, _: &str) -> anyhow::Result<()> {
+            unimplemented!()
+        }
+
         async fn thread_info(&self, _: &str) -> anyhow::Result<Option<ThreadInfo>> {
             unimplemented!()
         }

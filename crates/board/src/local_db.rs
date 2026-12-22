@@ -592,6 +592,7 @@ impl LocalDb {
             "judge_retry",
             "merges",
             "managed_runs",
+            "pause_interrupts",
         ] {
             let Some(raw) = get_kv_raw(&conn, key)? else {
                 continue;
@@ -626,6 +627,7 @@ impl LocalDb {
                 "judge_retry" => state.judge_retry = partial.judge_retry,
                 "merges" => state.merges = partial.merges,
                 "managed_runs" => state.managed_runs = partial.managed_runs,
+                "pause_interrupts" => state.pause_interrupts = partial.pause_interrupts,
                 _ => {}
             }
         }
@@ -1809,6 +1811,7 @@ fn write_watch_state_tx(
     set_kv_json(tx, "merges", &state.merges, now_ms)?;
     set_kv_json(tx, "managed_runs", &state.managed_runs, now_ms)?;
     set_kv_json(tx, "goal_due", &state.goal_due, now_ms)?;
+    set_kv_json(tx, "pause_interrupts", &state.pause_interrupts, now_ms)?;
     Ok(())
 }
 
