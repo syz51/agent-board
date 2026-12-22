@@ -20,10 +20,13 @@
 //! The bot token is part of every Bot API URL, so request errors are logged without their
 //! URL and the token never reaches the log.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::time::Duration;
 
-use board_proto::{AgentRole, AskStatus, Event, EventType, Runtime, Timestamp};
+use board_proto::{
+    AgentRole, AskStatus, Event, EventType, Runtime, ScheduleCategory, ScheduleState, Timestamp,
+    redact_tail,
+};
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime, TimeDelta};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -31,6 +34,7 @@ use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 
 use crate::config::TelegramConfig;
+use crate::db::enum_str;
 use crate::error::{Error, Result};
 use crate::events;
 use crate::ops::asks;
@@ -51,13 +55,17 @@ const DIGEST_GRACE_MINS: i64 = 60;
 const DIGEST_LINE_CHARS: usize = 140;
 
 /// When the scheduled alerts go out, from `[telegram]`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Schedule {
     /// 0 turns the stuck alert off.
     stuck_after_secs: u64,
     /// 0 turns the stalled-board alert off.
     stalled_after_secs: u64,
     digest_at: Option<NaiveTime>,
+    /// Opt-in scheduled-job categories that alert after `schedule_alert_consecutive` reports.
+    schedule_alert_categories: BTreeSet<ScheduleCategory>,
+    /// Consecutive failing/overdue reports before alerting (>= 1).
+    schedule_alert_consecutive: u32,
 }
 
 #[derive(Clone)]
@@ -198,12 +206,20 @@ pub(crate) fn spawn_with(
         stuck_after_secs: config.stuck_after_secs,
         stalled_after_secs: config.stalled_after_secs,
         digest_at: config.digest_at,
+        schedule_alert_categories: config
+            .schedule_alert_categories
+            .iter()
+            .copied()
+            .filter(|c| *c != ScheduleCategory::Unknown)
+            .collect(),
+        schedule_alert_consecutive: config.schedule_alert_consecutive.max(1),
     };
     let notify = tokio::spawn(notify_loop(state.clone(), bot.clone(), events, since));
     // With every alert off there is nothing to check.
     let alerts = (schedule.stuck_after_secs > 0
         || schedule.stalled_after_secs > 0
-        || schedule.digest_at.is_some())
+        || schedule.digest_at.is_some()
+        || !schedule.schedule_alert_categories.is_empty())
     .then(|| {
         tokio::spawn(alert_loop(
             state.clone(),
@@ -540,6 +556,11 @@ async fn check(state: &AppState, bot: &Bot, schedule: &Schedule) {
     {
         tracing::error!(%error, "telegram: the digest failed; retrying at the next check");
     }
+    if !schedule.schedule_alert_categories.is_empty()
+        && let Err(error) = send_schedule_alerts(state, bot, chat, schedule).await
+    {
+        tracing::error!(%error, "telegram: the scheduled-job alert failed; retrying at the next check");
+    }
 }
 
 /// Reports the tasks that went quiet past the threshold in one message, each once until it
@@ -761,6 +782,124 @@ fn digest_text(state: &AppState, digest: &telegram_ops::Digest, day: &str) -> St
         text.push_str(&format!("\n{url}/asks"));
     }
     text
+}
+
+/// Reports opted-in scheduled jobs that stayed failing or overdue for at least
+/// `schedule_alert_consecutive` consecutive reports, in one message, each once until it
+/// recovers. Only what was sent is recorded, so a failed send, or jobs past the message's
+/// length, go in the next check's message.
+async fn send_schedule_alerts(
+    state: &AppState,
+    bot: &Bot,
+    chat: i64,
+    schedule: &Schedule,
+) -> Result<()> {
+    let categories = schedule.schedule_alert_categories.clone();
+    let min_consecutive = schedule.schedule_alert_consecutive;
+    let due = state
+        .read(move |cx| telegram_ops::due_schedule_alerts(cx, &categories, min_consecutive))
+        .await?;
+    if due.is_empty() {
+        return Ok(());
+    }
+    let (text, shown) = schedule_alert_text(state, &due, schedule, bot.utc_offset);
+    bot.send(json!({ "chat_id": chat, "text": text })).await?;
+    let sent: Vec<_> = due
+        .into_iter()
+        .take(shown)
+        .map(|job| (job.job_key, job.unhealthy_since))
+        .collect();
+    state
+        .write(move |cx| telegram_ops::record_schedule_alerts(cx, &sent))
+        .await
+}
+
+/// The scheduled-job alert message, and how many of `due` it lists.
+fn schedule_alert_text(
+    state: &AppState,
+    due: &[telegram_ops::ScheduleAlert],
+    schedule: &Schedule,
+    offset: FixedOffset,
+) -> (String, usize) {
+    let mut text = format!(
+        "Scheduled jobs: {} {} failing or overdue ({}+ consecutive {}).\n",
+        due.len(),
+        plural(due.len(), "job", "jobs"),
+        schedule.schedule_alert_consecutive,
+        plural(
+            schedule.schedule_alert_consecutive as usize,
+            "report",
+            "reports"
+        ),
+    );
+    let footer = state
+        .public_url()
+        .map(|url| format!("\n\n{url}/schedules"))
+        .unwrap_or_default();
+    let footer_chars = footer.chars().count();
+    let mut shown = 0;
+    for job in due {
+        let state_label = match job.state {
+            ScheduleState::Failing => "failing",
+            ScheduleState::Overdue => "overdue",
+            _ => "unhealthy",
+        };
+        let category_label = enum_str(&job.category);
+        let since = local(job.unhealthy_since, offset);
+        let mut item = format!(
+            "\n{} · {} ({category_label}, {}): {state_label} ({} consecutive {}, since {since})\n",
+            job.host,
+            cut(&job.name),
+            job.source.as_str(),
+            job.unhealthy_reports,
+            plural(job.unhealthy_reports as usize, "report", "reports"),
+        );
+        if job.state == ScheduleState::Failing {
+            let tail = job
+                .last_error
+                .as_deref()
+                .and_then(|err| redact_tail(err, 1, 512))
+                .map(|line| cut(line.trim()));
+            match (job.last_exit_code, tail) {
+                (Some(code), Some(err)) => item.push_str(&format!("Exit {code}: {err}\n")),
+                (Some(code), None) => item.push_str(&format!("Exit {code}.\n")),
+                (None, Some(err)) => item.push_str(&format!("Error: {err}\n")),
+                (None, None) => {
+                    if let Some(last_run) = job.last_run_at {
+                        item.push_str(&format!("Last run at {}.\n", local(last_run, offset)));
+                    }
+                }
+            }
+        } else if job.state == ScheduleState::Overdue {
+            match (job.next_run_at, job.last_run_at) {
+                (Some(due_at), Some(last_run)) => item.push_str(&format!(
+                    "Due {} (last run {}).\n",
+                    local(due_at, offset),
+                    local(last_run, offset)
+                )),
+                (Some(due_at), None) => {
+                    item.push_str(&format!("Due {} (never ran).\n", local(due_at, offset)));
+                }
+                (None, Some(last_run)) => {
+                    item.push_str(&format!("Last run at {}.\n", local(last_run, offset)));
+                }
+                (None, None) => {}
+            }
+        }
+        // The first job always fits: names and errors are cut, and the cap leaves room.
+        if shown > 0 && text.chars().count() + item.chars().count() + footer_chars > DIGEST_CHARS {
+            text.push_str(&format!(
+                "\n… and {} more in the next message.",
+                due.len() - shown
+            ));
+            break;
+        }
+        text.push_str(&item);
+        shown += 1;
+    }
+    let mut out = text.trim_end().to_owned();
+    out.push_str(&footer);
+    (out, shown)
 }
 
 fn plural<'a>(n: usize, one: &'a str, many: &'a str) -> &'a str {

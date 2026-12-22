@@ -518,6 +518,8 @@ struct PrevScheduledJob {
     consecutive_failures: u32,
     failure_filed_streak: u32,
     overdue_filed_at: Option<i64>,
+    unhealthy_reports: u32,
+    unhealthy_since: Option<i64>,
 }
 
 struct ResolvedScheduleTimes {
@@ -871,7 +873,8 @@ pub(crate) fn upsert_host_schedules(
             "SELECT job_key, state, enabled, schedule_human, schedule_raw, last_run_at, \
                     next_run_at, expected_interval_secs, last_exit_code, run_count, \
                     run_count_observed_at, last_error, reported_at, \
-                    consecutive_failures, failure_filed_streak, overdue_filed_at \
+                    consecutive_failures, failure_filed_streak, overdue_filed_at, \
+                    unhealthy_reports, unhealthy_since \
              FROM scheduled_jobs WHERE host = ?1 AND source = ?2",
         )?
         .query_map(params![host.as_str(), source_str], |r| {
@@ -893,6 +896,8 @@ pub(crate) fn upsert_host_schedules(
                     consecutive_failures: r.get::<_, i64>(13)?.max(0) as u32,
                     failure_filed_streak: r.get::<_, i64>(14)?.max(0) as u32,
                     overdue_filed_at: r.get(15)?,
+                    unhealthy_reports: r.get::<_, i64>(16)?.max(0) as u32,
+                    unhealthy_since: r.get(17)?,
                 },
             ))
         })?
@@ -1127,6 +1132,37 @@ pub(crate) fn upsert_host_schedules(
             overdue_filed_at = None;
         }
 
+        let prev_unhealthy_reports = prev.as_ref().map_or(0, |p| p.unhealthy_reports);
+        let prev_unhealthy_since = prev.as_ref().and_then(|p| p.unhealthy_since);
+        let (unhealthy_reports, unhealthy_since) = if !job.enabled
+            || matches!(
+                effective_now,
+                ScheduleState::Disabled | ScheduleState::Ok | ScheduleState::NeverRun
+            ) {
+            (0, None)
+        } else if effective_now == ScheduleState::Failing {
+            (
+                prev_unhealthy_reports.saturating_add(1),
+                Some(prev_unhealthy_since.unwrap_or(now_ms)),
+            )
+        } else if effective_now == ScheduleState::Overdue {
+            if !host_stale && !host_asleep {
+                (
+                    prev_unhealthy_reports.saturating_add(1),
+                    Some(prev_unhealthy_since.unwrap_or(now_ms)),
+                )
+            } else {
+                // Do not accumulate overdue reports while the host is stale or asleep.
+                (0, None)
+            }
+        } else if effective_now == ScheduleState::Running {
+            // Preserve the current unhealthy streak across `failing -> running -> failing`
+            // without counting `running` as another unhealthy report.
+            (prev_unhealthy_reports, prev_unhealthy_since)
+        } else {
+            (0, None)
+        };
+
         cx.db.execute(
             "INSERT INTO scheduled_jobs ( \
                  job_key, host, source, job_id, name, category, enabled, \
@@ -1134,8 +1170,9 @@ pub(crate) fn upsert_host_schedules(
                  last_run_at, next_run_at, last_duration_ms, last_exit_code, \
                  run_count, run_count_observed_at, last_error, command_preview, \
                  deep_link, reported_at, updated_at, \
-                 consecutive_failures, failure_filed_streak, overdue_filed_at \
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25) \
+                 consecutive_failures, failure_filed_streak, overdue_filed_at, \
+                 unhealthy_reports, unhealthy_since \
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27) \
              ON CONFLICT (job_key) DO UPDATE SET \
                  name = excluded.name, \
                  category = excluded.category, \
@@ -1157,7 +1194,9 @@ pub(crate) fn upsert_host_schedules(
                  updated_at = excluded.updated_at, \
                  consecutive_failures = excluded.consecutive_failures, \
                  failure_filed_streak = excluded.failure_filed_streak, \
-                 overdue_filed_at = excluded.overdue_filed_at",
+                 overdue_filed_at = excluded.overdue_filed_at, \
+                 unhealthy_reports = excluded.unhealthy_reports, \
+                 unhealthy_since = excluded.unhealthy_since",
             params![
                 &job_key,
                 host.as_str(),
@@ -1184,8 +1223,16 @@ pub(crate) fn upsert_host_schedules(
                 i64::from(consecutive_failures),
                 i64::from(failure_filed_streak),
                 overdue_filed_at,
+                i64::from(unhealthy_reports),
+                unhealthy_since,
             ],
         )?;
+        if prev_unhealthy_since.is_some() && unhealthy_since.is_none() {
+            cx.db.execute(
+                "DELETE FROM telegram_schedule_alerts WHERE job_key = ?1",
+                [&job_key],
+            )?;
+        }
 
         if cx.s.health_feedback_enabled && job.enabled && job.category != ScheduleCategory::Os {
             if effective_job_state == ScheduleState::Failing
@@ -1406,7 +1453,7 @@ fn load_sleepable_hosts(cx: &Ctx<'_>) -> Result<HashSet<DeviceName>> {
     Ok(set)
 }
 
-fn load_all_schedules(cx: &Ctx<'_>) -> Result<Vec<ScheduledJobSnapshot>> {
+pub(crate) fn load_all_schedules(cx: &Ctx<'_>) -> Result<Vec<ScheduledJobSnapshot>> {
     let now_ms = cx.now_ms();
     let freshness = load_host_freshness(cx)?;
     let sleepable_hosts = load_sleepable_hosts(cx)?;

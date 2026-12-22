@@ -11,7 +11,7 @@ Authoritative configuration templates, scripts, and CLI options live in `deploy/
   ```
 - **Security invariant:** Never expose `127.0.0.1:7377` outside loopback while `trust_identity_header = true`, or any caller can forge `Tailscale-User-Login`.
 - Bootstrap host directories owned by UID `10001:10001` (`0700` for `/var/lib/agent-board` and `/etc/agent-board`, `0600` for `secrets.env` containing `BOARD_TELEGRAM_TOKEN`), copy `deploy/server.example.toml` to `/etc/agent-board/server.toml`, and start `deploy/compose.yaml`.
-- Pair Telegram notifications using @BotFather + `board admin telegram-pair` (`/start <code>` within 15 minutes). Three scheduled alerts (`stuck_after_secs`, `stalled_after_secs`, `digest_at`) are enabled by default in `ServerConfig`.
+- Pair Telegram notifications using @BotFather + `board admin telegram-pair` (`/start <code>` within 15 minutes). Three scheduled alerts (`stuck_after_secs`, `stalled_after_secs`, `digest_at`) are enabled by default in `ServerConfig`, and `schedule_alert_categories` (default `[]`, threshold `schedule_alert_consecutive = 2`) enables opt-in deduplicated alerts for repeated failing/overdue scheduled jobs.
 
 ## 2. Device onboarding & externally managed settings
 
