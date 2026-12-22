@@ -1763,6 +1763,97 @@ impl FleetMcp {
         Ok(resp.result.unwrap_or(Value::Null))
     }
 
+    /// Parallel fallback for read-only device RPCs (`t3.threads.list`, `t3.thread.read`).
+    /// Mutating RPCs stay on sequential [`Self::call_device_rpc_with_fallback`].
+    async fn call_readonly_device_rpc_with_fallback(
+        &self,
+        explicit_device: Option<DeviceName>,
+        project_hint: Option<&str>,
+        method: &str,
+        params: Value,
+        timeout_secs: u64,
+        prefer_order: bool,
+    ) -> Result<(DeviceName, Value)> {
+        use futures_util::StreamExt as _;
+        use futures_util::stream::{FuturesOrdered, FuturesUnordered};
+
+        if let Some(device) = explicit_device {
+            let val = self
+                .call_device_rpc_ok(&device, method, params, timeout_secs)
+                .await?;
+            return Ok((device, val));
+        }
+        let candidates = self.rpc_candidates(project_hint).await?;
+        if candidates.len() <= 1 {
+            let Some(device) = candidates.into_iter().next() else {
+                bail!("target not found on any online device");
+            };
+            let val = self
+                .call_device_rpc_ok(&device, method, params, timeout_secs)
+                .await?;
+            return Ok((device, val));
+        }
+
+        let is_fallback_err = |err: &anyhow::Error| {
+            let msg = format!("{err:#}").to_ascii_lowercase();
+            msg.contains("not found") || msg.contains("unknown project")
+        };
+
+        if prefer_order {
+            let mut futs: FuturesOrdered<_> = candidates
+                .into_iter()
+                .map(|device| {
+                    let params = params.clone();
+                    async move {
+                        let res = self
+                            .call_device_rpc_ok(&device, method, params, timeout_secs)
+                            .await;
+                        (device, res)
+                    }
+                })
+                .collect();
+            let mut last_not_found = None;
+            while let Some((device, res)) = futs.next().await {
+                match res {
+                    Ok(val) => return Ok((device, val)),
+                    Err(err) if is_fallback_err(&err) => last_not_found = Some(err),
+                    Err(err) => return Err(err),
+                }
+            }
+            return Err(last_not_found
+                .unwrap_or_else(|| anyhow::anyhow!("target not found on any online device")));
+        }
+
+        let mut futs: FuturesUnordered<_> = candidates
+            .into_iter()
+            .map(|device| {
+                let params = params.clone();
+                async move {
+                    let res = self
+                        .call_device_rpc_ok(&device, method, params, timeout_secs)
+                        .await;
+                    (device, res)
+                }
+            })
+            .collect();
+        let mut first_hard_err = None;
+        let mut last_not_found = None;
+        while let Some((device, res)) = futs.next().await {
+            match res {
+                Ok(val) => return Ok((device, val)),
+                Err(err) if is_fallback_err(&err) => last_not_found = Some(err),
+                Err(err) => {
+                    if first_hard_err.is_none() {
+                        first_hard_err = Some(err);
+                    }
+                }
+            }
+        }
+        Err(first_hard_err
+            .or(last_not_found)
+            .unwrap_or_else(|| anyhow::anyhow!("target not found on any online device")))
+    }
+
     async fn call_device_rpc_with_fallback(
         &self,
         explicit_device: Option<DeviceName>,
@@ -1839,13 +1930,15 @@ impl FleetMcp {
         if let Some(limit) = a.limit {
             params["limit"] = json!(limit);
         }
+        let prefer_order = project_hint.is_none();
         let (device, val) = self
-            .call_device_rpc_with_fallback(
+            .call_readonly_device_rpc_with_fallback(
                 a.device,
                 project_hint.as_deref(),
                 "t3.threads.list",
                 params,
                 20,
+                prefer_order,
             )
             .await?;
         let unread = val["unread_projects"].as_u64().unwrap_or(0);
@@ -1904,7 +1997,14 @@ impl FleetMcp {
             params["max_chars"] = json!(c);
         }
         let (device, val) = self
-            .call_device_rpc_with_fallback(a.device, None, "t3.thread.read", params, 20)
+            .call_readonly_device_rpc_with_fallback(
+                a.device,
+                None,
+                "t3.thread.read",
+                params,
+                20,
+                false,
+            )
             .await?;
         let id = val["thread_id"].as_str().unwrap_or("?");
         let status = val["status"].as_str().unwrap_or("?");

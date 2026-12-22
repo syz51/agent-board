@@ -92,12 +92,75 @@ pub fn load_file_config(path: &Path) -> Result<HostReportFileConfig> {
 }
 
 /// Collects host health and schedules according to `telemetry` and `schedules` configs.
+/// Independent subprocess probes run in parallel on scoped threads.
 pub fn collect(
     telemetry: Option<&TelemetryConfig>,
     schedules: Option<&SchedulesConfig>,
     now: Timestamp,
 ) -> CollectedHostReport {
     let tel = telemetry.cloned().unwrap_or_default();
+    let active_schedules = schedules.filter(|sc| sc.enabled);
+
+    let (
+        uptime_secs,
+        resources,
+        network,
+        versions,
+        containers,
+        services,
+        launchd_jobs,
+        systemd_jobs,
+        cron_jobs,
+        t3_jobs,
+    ) = std::thread::scope(|s| {
+        let uptime_h = s.spawn(collect_uptime_secs);
+        let resources_h = tel.resources.then(|| {
+            let cap = tel.cpu_cap_slice.as_deref();
+            s.spawn(move || collect_host_resources(cap))
+        });
+        let network_h = tel.tailscale.then(|| s.spawn(collect_tailscale_status));
+        let versions_h = s.spawn(|| collect_versions(&tel.version_probes));
+        let containers_h = tel.docker.then(|| s.spawn(collect_docker_containers));
+        let services_h = s.spawn(|| collect_services(&tel));
+
+        let launchd_h = active_schedules
+            .filter(|sc| sc.launchd)
+            .map(|sc| s.spawn(move || collect_launchd_schedules(sc, now)));
+        let systemd_h = active_schedules
+            .filter(|sc| sc.systemd_timers)
+            .map(|sc| s.spawn(move || collect_systemd_timers(sc)));
+        let cron_h = active_schedules
+            .filter(|sc| sc.crontab)
+            .map(|sc| s.spawn(move || collect_crontab_schedules(sc)));
+        let t3_h = active_schedules.and_then(|sc| {
+            sc.t3_state_db.as_deref().map(|db_path| {
+                s.spawn(move || match collect_t3_schedules(db_path, sc) {
+                    Ok(jobs) => Some(jobs),
+                    Err(err) => {
+                        tracing::debug!(
+                            "reading T3 scheduled_tasks {}: {err:#}",
+                            db_path.display()
+                        );
+                        None
+                    }
+                })
+            })
+        });
+
+        (
+            uptime_h.join().unwrap_or(None),
+            resources_h.and_then(|h| h.join().unwrap_or(None)),
+            network_h.and_then(|h| h.join().unwrap_or(None)),
+            versions_h.join().unwrap_or_default(),
+            containers_h.map_or_else(Vec::new, |h| h.join().unwrap_or_default()),
+            services_h.join().unwrap_or_default(),
+            launchd_h.map(|h| h.join().unwrap_or_default()),
+            systemd_h.map(|h| h.join().unwrap_or_default()),
+            cron_h.map(|h| h.join().unwrap_or_default()),
+            t3_h.and_then(|h| h.join().unwrap_or(None)),
+        )
+    });
+
     let mut health = HostHealthReport {
         collector: if tel.collector.trim().is_empty() {
             "host".to_owned()
@@ -112,24 +175,12 @@ pub fn collect(
         os: Some(crate::daemon::device::host_os().to_owned()),
         arch: Some(crate::daemon::device::host_arch().to_owned()),
         sleepable: tel.sleepable.then_some(true),
-        uptime_secs: collect_uptime_secs(),
-        resources: if tel.resources {
-            collect_host_resources(tel.cpu_cap_slice.as_deref())
-        } else {
-            None
-        },
-        network: if tel.tailscale {
-            collect_tailscale_status()
-        } else {
-            None
-        },
-        versions: collect_versions(&tel.version_probes),
-        containers: if tel.docker {
-            collect_docker_containers()
-        } else {
-            Vec::new()
-        },
-        services: collect_services(&tel),
+        uptime_secs,
+        resources,
+        network,
+        versions,
+        containers,
+        services,
         ..HostHealthReport::default()
     };
     if health.versions.is_empty() && crate::COMMIT != "unknown" {
@@ -139,45 +190,33 @@ pub fn collect(
     }
 
     let mut schedule_batches = Vec::new();
-    if let Some(sc) = schedules
-        && sc.enabled
-    {
-        if sc.launchd {
-            let jobs = collect_launchd_schedules(sc, now);
-            schedule_batches.push(PostHostSchedules {
-                source: ScheduleSource::Launchd,
-                reported_at: Some(now),
-                jobs,
-            });
-        }
-        if sc.systemd_timers {
-            let jobs = collect_systemd_timers(sc);
-            schedule_batches.push(PostHostSchedules {
-                source: ScheduleSource::Systemd,
-                reported_at: Some(now),
-                jobs,
-            });
-        }
-        if sc.crontab {
-            let jobs = collect_crontab_schedules(sc);
-            schedule_batches.push(PostHostSchedules {
-                source: ScheduleSource::Cron,
-                reported_at: Some(now),
-                jobs,
-            });
-        }
-        if let Some(db_path) = &sc.t3_state_db {
-            match collect_t3_schedules(db_path, sc) {
-                Ok(jobs) => schedule_batches.push(PostHostSchedules {
-                    source: ScheduleSource::T3,
-                    reported_at: Some(now),
-                    jobs,
-                }),
-                Err(err) => {
-                    tracing::debug!("reading T3 scheduled_tasks {}: {err:#}", db_path.display());
-                }
-            }
-        }
+    if let Some(jobs) = launchd_jobs {
+        schedule_batches.push(PostHostSchedules {
+            source: ScheduleSource::Launchd,
+            reported_at: Some(now),
+            jobs,
+        });
+    }
+    if let Some(jobs) = systemd_jobs {
+        schedule_batches.push(PostHostSchedules {
+            source: ScheduleSource::Systemd,
+            reported_at: Some(now),
+            jobs,
+        });
+    }
+    if let Some(jobs) = cron_jobs {
+        schedule_batches.push(PostHostSchedules {
+            source: ScheduleSource::Cron,
+            reported_at: Some(now),
+            jobs,
+        });
+    }
+    if let Some(jobs) = t3_jobs {
+        schedule_batches.push(PostHostSchedules {
+            source: ScheduleSource::T3,
+            reported_at: Some(now),
+            jobs,
+        });
     }
 
     CollectedHostReport {
@@ -186,7 +225,7 @@ pub fn collect(
     }
 }
 
-/// Collects and pushes health + schedule batches to the server.
+/// Collects and pushes health + schedule batches to the server concurrently.
 #[allow(clippy::disallowed_methods)] // host collector wall-clock boundary
 pub async fn collect_and_push(
     client: &Client,
@@ -201,18 +240,29 @@ pub async fn collect_and_push(
             .await
             .context("host report collector task failed")?;
 
-    let mut health_pushed = false;
-    if telemetry.is_some_and(|t| t.enabled) || schedules.is_none_or(|s| !s.enabled) {
-        client.post_host_health(host, &collected.health).await?;
-        health_pushed = true;
-    }
+    let push_health = telemetry.is_some_and(|t| t.enabled) || schedules.is_none_or(|s| !s.enabled);
+    let health_fut = async {
+        if push_health {
+            client.post_host_health(host, &collected.health).await?;
+        }
+        Ok::<bool, anyhow::Error>(push_health)
+    };
+    let schedules_fut =
+        futures_util::future::try_join_all(collected.schedules.iter().map(|batch| async move {
+            client.post_host_schedules(host, batch).await?;
+            Ok::<(String, usize), anyhow::Error>((
+                batch.source.as_str().to_owned(),
+                batch.jobs.len(),
+            ))
+        }));
+    let (health_pushed, pushed_batches) =
+        futures_util::future::try_join(health_fut, schedules_fut).await?;
 
-    let mut schedule_sources = Vec::new();
+    let mut schedule_sources = Vec::with_capacity(pushed_batches.len());
     let mut total_jobs = 0usize;
-    for batch in &collected.schedules {
-        client.post_host_schedules(host, batch).await?;
-        schedule_sources.push(batch.source.as_str().to_owned());
-        total_jobs += batch.jobs.len();
+    for (source, jobs) in pushed_batches {
+        schedule_sources.push(source);
+        total_jobs += jobs;
     }
 
     Ok(ReportPushSummary {
@@ -382,24 +432,33 @@ fn collect_versions(probes: &BTreeMap<String, Vec<String>>) -> BTreeMap<String, 
     if crate::COMMIT != "unknown" {
         versions.insert("board".to_owned(), crate::COMMIT.to_owned());
     }
-    for (comp, argv) in probes {
-        let Some((bin, args)) = argv.split_first() else {
-            continue;
-        };
-        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        if let Some(raw) = run_cmd(bin, &arg_refs) {
-            let line = raw
-                .lines()
-                .map(str::trim)
-                .find(|l| !l.is_empty())
-                .unwrap_or("")
-                .chars()
-                .take(80)
-                .collect::<String>();
-            if !line.is_empty() {
-                versions.insert(comp.clone(), line);
-            }
-        }
+    let probed: Vec<(String, String)> = std::thread::scope(|s| {
+        let handles: Vec<_> = probes
+            .iter()
+            .filter_map(|(comp, argv)| {
+                let (bin, args) = argv.split_first()?;
+                Some(s.spawn(move || {
+                    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                    let raw = run_cmd(bin, &arg_refs)?;
+                    let line = raw
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .unwrap_or("")
+                        .chars()
+                        .take(80)
+                        .collect::<String>();
+                    (!line.is_empty()).then(|| (comp.clone(), line))
+                }))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok().flatten())
+            .collect()
+    });
+    for (comp, line) in probed {
+        versions.insert(comp, line);
     }
     versions
 }

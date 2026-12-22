@@ -194,6 +194,7 @@ pub fn spawn_sweeper(state: AppState) -> JoinHandle<()> {
                             ops::runs::prune_run_events(cx)?;
                             ops::health::prune_samples(cx)?;
                             ops::feedback::prune_signals(cx)?;
+                            ops::stats::prune_operational_tables(cx)?;
                             Ok(())
                         })
                         .await;
