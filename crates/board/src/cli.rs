@@ -913,17 +913,28 @@ pub struct RunsArgs {
 
 #[derive(Debug, Args)]
 pub struct LogsArgs {
-    /// Run id whose structured events to read.
+    /// Run id whose structured events or transcript to read.
     id: RunId,
     /// Tail live events over SSE until Ctrl-C or the run finishes.
-    #[arg(short = 'f', long)]
+    #[arg(short = 'f', long, conflicts_with_all = ["transcript", "entry", "raw"])]
     follow: bool,
     /// Return only events with `seq` strictly greater than this value.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["transcript", "entry", "raw"])]
     after_seq: Option<i64>,
     /// Maximum events to return in non-follow mode (1 to 200).
-    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=i64::from(RUN_EVENTS_LIMIT_MAX)))]
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=i64::from(RUN_EVENTS_LIMIT_MAX)), conflicts_with_all = ["transcript", "entry", "raw"])]
     limit: Option<u32>,
+    /// Read the ACP run transcript coalesced into numbered bounded entries (fetches archived
+    /// `transcript_uri` via `storagectl get` when absent locally).
+    #[arg(long)]
+    transcript: bool,
+    /// Print one coalesced transcript entry (`#N`, 1-based) completely unclipped (implies
+    /// `--transcript`).
+    #[arg(long, value_name = "N", conflicts_with = "raw")]
+    entry: Option<std::num::NonZeroUsize>,
+    /// Print the raw JSONL transcript verbatim (implies `--transcript`).
+    #[arg(long, conflicts_with = "entry")]
+    raw: bool,
 }
 
 /// The briefs `board brief` prints.
@@ -1012,8 +1023,10 @@ pub struct LsArgs {
     proposals: bool,
     #[arg(long)]
     board: Option<BoardSlug>,
-    #[arg(long, value_parser = enum_arg::<TaskStatus>())]
-    status: Option<TaskStatus>,
+    /// Only tasks with one of these statuses. Accepts comma-separated lists or repeated
+    /// flags (`--status open,doing,blocked`); use `--open` to list all non-closed statuses.
+    #[arg(long, value_delimiter = ',', value_parser = enum_arg::<TaskStatus>())]
+    status: Vec<TaskStatus>,
     #[arg(long)]
     owner: Option<board_proto::AgentId>,
     /// Only the direct children of this task.
@@ -1676,17 +1689,13 @@ fn admin(cmd: AdminCommand, json: bool) -> anyhow::Result<()> {
 }
 
 impl Command {
-    /// Refuses text over the server's limits before any request is sent.
+    /// Refuses text over fixed protocol-level limits before any request is sent.
+    ///
+    /// Server-configurable `[defaults]` text fields (`title_chars`, `body_chars`, `note_chars`,
+    /// `handoff_now_chars`, `handoff_field_chars`, `question_chars`) are NOT pre-rejected here:
+    /// the server is the single source of truth so `[defaults]` overrides take effect without
+    /// rebuilding clients, and server-side `record_errors` middleware records violations.
     fn check_text_limits(&self) -> Result<()> {
-        let l = limits();
-        let check_board_title = |title: &str| {
-            ops::check_chars_or(
-                "title",
-                title,
-                l.title_chars,
-                Some(board_proto::BOARD_TITLE_LONGER_TEXT_GOES),
-            )
-        };
         let check_all = |field, values: &[String], max| {
             values
                 .iter()
@@ -1698,23 +1707,6 @@ impl Command {
                 .map_or(Ok(()), |value| check_chars(field, value, max))
         };
         match self {
-            Self::Add(a) => {
-                check_chars("title", &a.title, l.title_chars)?;
-                check_chars("body", &a.body, l.body_chars)?;
-                check_chars("acceptance", &a.acceptance, l.body_chars)?;
-            }
-            Self::Update(a) => {
-                check_opt("title", &a.title, l.title_chars)?;
-                check_opt("body", &a.body, l.body_chars)?;
-                check_opt("acceptance", &a.acceptance, l.body_chars)?;
-                // Named as sent: a drop's reason, otherwise the blocked reason.
-                let reason = if a.status == Some(TaskStatus::Dropped) {
-                    "reason"
-                } else {
-                    "blocked_reason"
-                };
-                check_opt(reason, &a.reason, l.note_chars)?;
-            }
             Self::Done(a) => {
                 for values in [&a.checks, &a.commits, &a.prs, &a.artifacts] {
                     check_all("evidence value", values, EVIDENCE_VALUE_CHARS_MAX)?;
@@ -1723,31 +1715,13 @@ impl Command {
                     check_chars("summary", summary, SUMMARY_CHARS_MAX)?;
                 }
             }
-            Self::Note { text, .. } => check_chars("text", text, l.note_chars)?,
-            Self::Handoff {
-                now,
-                next,
-                blockers,
-                ..
-            } => {
-                check_opt("now", now, l.handoff_now_max())?;
-                check_opt("next", next, l.handoff_field_chars)?;
-                check_chars("blockers", blockers, l.handoff_field_chars)?;
-            }
-            Self::Ask {
-                question, options, ..
-            } => {
-                check_chars("question", question, l.question_chars)?;
+            Self::Ask { options, .. } => {
                 check_all("option", options, ASK_OPTION_CHARS_MAX)?;
             }
-            Self::Answer { answer, .. } => check_chars("answer", answer, l.question_chars)?,
             Self::Errors { grep, .. } => check_opt("q", grep, board_proto::ERRORS_Q_CHARS_MAX)?,
             Self::Ls(a) => check_opt("q", &a.search, board_proto::TASKS_Q_CHARS_MAX)?,
             Self::Feedback {
-                about,
-                signature,
-                text,
-                ..
+                about, signature, ..
             } => {
                 // A plain error, not reported: the server answers an over-long about
                 // with `about "…" is not a setup name`, under another signature.
@@ -1756,12 +1730,6 @@ impl Command {
                         .map_err(|err| anyhow::anyhow!("{err}"))?;
                 }
                 check_opt("signature", signature, FEEDBACK_SIGNATURE_MAX)?;
-                ops::check_chars_or(
-                    "text",
-                    text.trim(),
-                    l.body_chars,
-                    Some(board_proto::FEEDBACK_LONGER_TEXT_GOES),
-                )?;
             }
             Self::Resolve {
                 forwarded,
@@ -1772,16 +1740,6 @@ impl Command {
                 check_opt("reason", forwarded, RESOLUTION_REASON_CHARS_MAX)?;
                 check_opt("reason", declined, RESOLUTION_REASON_CHARS_MAX)?;
                 check_opt("reason", fixed, RESOLUTION_REASON_CHARS_MAX)?;
-            }
-            Self::Board(BoardCommand::Create { title, goal, .. }) => {
-                check_board_title(title)?;
-                check_chars("goal", goal, l.body_chars)?;
-            }
-            Self::Board(BoardCommand::Update { title, goal, .. }) => {
-                if let Some(title) = title {
-                    check_board_title(title)?;
-                }
-                check_opt("goal", goal, l.body_chars)?;
             }
             Self::Steer { message, .. } => {
                 check_chars(
@@ -1809,23 +1767,11 @@ impl Command {
     /// the server records its errors.
     fn checked_route(&self) -> Option<&'static str> {
         Some(match self {
-            Self::Add(_) => "POST /v1/tasks",
-            Self::Update(_) => "PATCH /v1/tasks/{id}",
             Self::Done(_) => "POST /v1/tasks/{id}/done",
-            Self::Note { .. } => "POST /v1/tasks/{id}/notes",
-            // Without both, it shows the handoff and sends no text.
-            Self::Handoff {
-                now: Some(_),
-                next: Some(_),
-                ..
-            } => "PUT /v1/agents/{id}/handoff",
             Self::Ask { .. } => "POST /v1/asks",
-            Self::Answer { .. } => "POST /v1/asks/{id}/answer",
             Self::Errors { .. } => "GET /v1/errors",
             Self::Feedback { .. } => "POST /v1/feedback",
             Self::Resolve { .. } => "POST /v1/feedback/{id}/resolve",
-            Self::Board(BoardCommand::Create { .. }) => "POST /v1/boards",
-            Self::Board(BoardCommand::Update { .. }) => "PATCH /v1/boards/{slug}",
             Self::Steer { .. } => "POST /v1/runs/{id}/steer",
             Self::Cancel { .. } => "POST /v1/runs/{id}/cancel",
             _ => return None,
@@ -2042,10 +1988,17 @@ async fn dispatch(cli: Cli) -> Result<()> {
             ops::runs(&ctx()?, &filter, chrono::Utc::now()).await?
         }
         Command::Logs(a) => {
-            if a.follow {
-                return ops::run_logs_follow(&ctx()?, &a.id, a.after_seq, a.limit, json).await;
+            if a.raw {
+                return ops::run_logs_transcript_raw(&ctx()?, &a.id).await;
             }
-            ops::run_logs(&ctx()?, &a.id, a.after_seq, a.limit).await?
+            if a.transcript || a.entry.is_some() {
+                ops::run_logs_transcript(&ctx()?, &a.id, a.entry.map(std::num::NonZeroUsize::get))
+                    .await?
+            } else if a.follow {
+                return ops::run_logs_follow(&ctx()?, &a.id, a.after_seq, a.limit, json).await;
+            } else {
+                ops::run_logs(&ctx()?, &a.id, a.after_seq, a.limit).await?
+            }
         }
         Command::Steer { id, message } => ops::steer_run(&ctx()?, &id, message).await?,
         Command::Cancel { id, reason } => ops::cancel_run(&ctx()?, &id, reason).await?,
@@ -2079,7 +2032,8 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Command::Ls(a) => {
             let query = TaskQuery {
                 board: a.board,
-                status: a.status,
+                status: None,
+                statuses: a.status,
                 owner: a.owner,
                 ready: a.ready.then_some(true),
                 proposal: a.proposals.then_some(true),
@@ -2801,24 +2755,15 @@ mod tests {
     fn every_refusal_names_a_route_the_server_records() {
         let long = "x".repeat(limits().body_chars + 1);
         let long = long.as_str();
+        // Fixed protocol-level limits are still checked before sending and name a route.
         let cases: &[&[&str]] = &[
-            &["add", long],
-            &["add", "t", "--body", long],
-            &["update", "factory-1", "--title", long],
-            &["update", "factory-1", "--body", long],
             &["done", "factory-1", "--pr", long],
             &["done", "factory-1", "--pr", "x", "--summary", long],
             &["done", "factory-1", long, "--pr", "x"],
-            &["note", "factory-1", long],
-            &["handoff", "--now", long, "--next", "x"],
-            &["handoff", "set", "--now", long, "--next", "x"],
-            &["ask", long],
-            &["answer", "7", long],
+            &["ask", "Which?", "--option", long],
             &["errors", "--grep", long],
-            &["feedback", long],
+            &["feedback", "--signature", long, "x"],
             &["resolve", "board-feedback-1", "--declined", long],
-            &["board", "create", "factory", "--title", long],
-            &["board", "update", "factory", "--goal", long],
         ];
         let parse = |args: &[&str]| Cli::try_parse_from([&["board"][..], args].concat()).unwrap();
         for args in cases {
@@ -2836,11 +2781,33 @@ mod tests {
             );
         }
 
-        // Not reported: a handoff that only shows, and an about the server refuses with
-        // another message.
-        let show = parse(&["handoff", "--blockers", long]);
-        assert!(show.command.check_text_limits().is_err());
-        assert_eq!(show.command.checked_route(), None);
+        // Server-configurable [defaults] fields are NOT pre-rejected by the CLI, so a server
+        // with custom [defaults] limits governs writes directly without rebuilding clients.
+        let server_governed: &[&[&str]] = &[
+            &["add", long],
+            &["add", "t", "--body", long],
+            &["update", "factory-1", "--title", long],
+            &["update", "factory-1", "--body", long],
+            &["update", "factory-1", "--reason", long],
+            &["note", "factory-1", long],
+            &["handoff", "--now", long, "--next", "x"],
+            &["handoff", "set", "--now", "x", "--next", long],
+            &["handoff", "--blockers", long],
+            &["ask", long],
+            &["answer", "7", long],
+            &["feedback", long],
+            &["board", "create", "factory", "--title", long],
+            &["board", "update", "factory", "--goal", long],
+        ];
+        for args in server_governed {
+            let cli = parse(args);
+            assert!(
+                cli.command.check_text_limits().is_ok(),
+                "{args:?}: server-configurable field must not be pre-rejected by CLI"
+            );
+        }
+
+        // Not reported: an over-long `about` (server refuses it with a different message).
         let about = parse(&["feedback", "--about", long, "x"]);
         let err = about.command.check_text_limits().unwrap_err();
         assert!(err.downcast_ref::<ops::Refused>().is_none(), "{err}");
@@ -3121,6 +3088,51 @@ mod tests {
         assert!(logs.follow);
         assert_eq!(logs.after_seq, Some(5));
         assert_eq!(logs.limit, Some(100));
+        assert!(!logs.transcript);
+        assert_eq!(logs.entry, None);
+        assert!(!logs.raw);
+
+        let cli = Cli::try_parse_from([
+            "board",
+            "logs",
+            "run-01a2b3",
+            "--transcript",
+            "--entry",
+            "3",
+        ])
+        .unwrap();
+        let Command::Logs(logs) = cli.command else {
+            panic!("expected logs");
+        };
+        assert!(logs.transcript);
+        assert_eq!(logs.entry.map(std::num::NonZeroUsize::get), Some(3));
+        assert!(!logs.raw);
+
+        let cli =
+            Cli::try_parse_from(["board", "logs", "run-01a2b3", "--transcript", "--raw"]).unwrap();
+        let Command::Logs(logs) = cli.command else {
+            panic!("expected logs");
+        };
+        assert!(logs.transcript);
+        assert!(logs.raw);
+
+        assert!(
+            Cli::try_parse_from([
+                "board",
+                "logs",
+                "run-01a2b3",
+                "--transcript",
+                "--entry",
+                "0"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["board", "logs", "run-01a2b3", "-f", "--transcript"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["board", "logs", "run-01a2b3", "--entry", "1", "--raw"]).is_err()
+        );
 
         let cli = Cli::try_parse_from(["board", "steer", "run-01a2b3", "focus on tests"]).unwrap();
         assert!(matches!(cli.command, Command::Steer { .. }));

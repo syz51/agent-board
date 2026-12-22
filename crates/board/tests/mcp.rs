@@ -2311,6 +2311,115 @@ fn handoff_set_ignores_optional_task_id_aliases_while_rejecting_unknown_fields()
 }
 
 #[test]
+fn task_list_accepts_comma_separated_and_array_statuses_and_validates_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start();
+    let mut me = agent_fixture("t3:thread-1", DEVICE, board_proto::AgentState::Running);
+    me.boards = vec!["factory".parse().unwrap()];
+    stub.on(&format!("GET /v1/agents/{}", enc("t3:thread-1")), me);
+    stub.on("GET /v1/boards", [board_fixture("factory", &[])]);
+    let mut doing = task_fixture("factory-13", "Second task");
+    doing.status = board_proto::TaskStatus::Doing;
+    stub.on(
+        "GET /v1/tasks",
+        [task_fixture("factory-12", "First task"), doing],
+    );
+
+    let home = home_for(dir.path(), &stub.url);
+    let cwd = dir.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let mut mcp = Mcp::start(&home, &cwd);
+    mcp.request(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}),
+    );
+    mcp.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    // Schema documents comma-separated multi-status filtering and --open.
+    let list = mcp.request(2, "tools/list", json!({}));
+    let task_list = list["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "task_list")
+        .unwrap();
+    let status_schema = &task_list["inputSchema"]["properties"]["status"];
+    assert_eq!(status_schema["type"], "string", "{status_schema}");
+    assert!(
+        status_schema["maxLength"].as_u64().is_some_and(|n| n >= 38),
+        "{status_schema}"
+    );
+    let desc = status_schema["description"].as_str().unwrap_or_default();
+    assert!(
+        desc.contains("comma-separated")
+            && desc.contains("open, doing, blocked, review, done, dropped")
+            && desc.contains("--open"),
+        "{desc}"
+    );
+
+    // Comma-separated statuses send status=open,doing,blocked and omit closed=false.
+    let res = mcp.call(3, "task_list", json!({"status": "open,doing,blocked"}));
+    assert_ne!(res["isError"], true, "{res}");
+    let q = stub
+        .requests_to("GET /v1/tasks")
+        .last()
+        .unwrap()
+        .query_pairs();
+    assert_eq!(
+        q.get("status").map(String::as_str),
+        Some("open,doing,blocked")
+    );
+    assert_eq!(q.get("closed"), None);
+
+    // Spaces around commas and duplicates are normalized.
+    let res = mcp.call(4, "task_list", json!({"status": "open, doing, open"}));
+    assert_ne!(res["isError"], true, "{res}");
+    let q = stub
+        .requests_to("GET /v1/tasks")
+        .last()
+        .unwrap()
+        .query_pairs();
+    assert_eq!(q.get("status").map(String::as_str), Some("open,doing"));
+
+    // Array of statuses also works, alongside pagination params.
+    let res = mcp.call(
+        5,
+        "task_list",
+        json!({"status": ["open", "blocked"], "limit": 2, "after": "factory-11"}),
+    );
+    assert_ne!(res["isError"], true, "{res}");
+    let q = stub
+        .requests_to("GET /v1/tasks")
+        .last()
+        .unwrap()
+        .query_pairs();
+    assert_eq!(q.get("status").map(String::as_str), Some("open,blocked"));
+    assert_eq!(q.get("after").map(String::as_str), Some("factory-11"));
+    assert_eq!(q.get("limit").map(String::as_str), Some("3"));
+    assert_eq!(q.get("closed"), None);
+
+    // Invalid entries fail before sending any HTTP request.
+    let before = stub.requests_to("GET /v1/tasks").len();
+    for (id, bad_args, needle) in [
+        (6, json!({"status": "open,bogus"}), "bogus"),
+        (7, json!({"status": ""}), "invalid status"),
+        (8, json!({"status": "open,"}), "invalid status"),
+        (9, json!({"status": []}), "empty list"),
+        (10, json!({"status": ["open", "bogus"]}), "bogus"),
+    ] {
+        let err = mcp.call(id, "task_list", bad_args.clone());
+        assert_eq!(err["isError"], true, "{bad_args}: {err}");
+        let msg = text(&err);
+        assert!(
+            msg.contains(needle) && msg.contains("open, doing, blocked, review, done, dropped"),
+            "{bad_args}: {msg}"
+        );
+    }
+    assert_eq!(stub.requests_to("GET /v1/tasks").len(), before);
+}
+
+#[test]
 fn task_show_displays_answered_asks_and_handles_missing_asks_field() {
     let dir = tempfile::tempdir().unwrap();
     let stub = Stub::start();

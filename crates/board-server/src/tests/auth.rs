@@ -721,3 +721,250 @@ async fn device_token_still_requires_valid_agent_and_matching_header_on_patch_an
         .collect();
     assert_eq!(update_actors, [A, A]);
 }
+
+#[tokio::test]
+async fn device_token_cannot_act_for_or_reregister_another_devices_agent() {
+    let t = T::new();
+    t.register(A, Some(super::REPO), Some("main")).await;
+    t.board("factory", &[super::REPO]).await;
+
+    // Mint a second non-user device token (`air`).
+    let air = t
+        .as_user("POST", "/v1/admin/devices", Some(json!({ "name": "air" })))
+        .await
+        .1;
+    let air_bearer = format!("Bearer {}", air["token"].as_str().unwrap());
+    let user_bearer = format!("Bearer {}", t.user_token);
+
+    let as_air = |agent: Option<&'static str>| {
+        let mut h = vec![("authorization", air_bearer.as_str())];
+        if let Some(a) = agent {
+            h.push(("x-board-agent", a));
+        }
+        h
+    };
+    let assert_refused_naming = |s: axum::http::StatusCode, v: &serde_json::Value, owner: &str| {
+        assert_eq!(
+            (s.as_u16(), v["code"].as_str()),
+            (403, Some("forbidden")),
+            "{v}"
+        );
+        let msg = v["message"].as_str().unwrap();
+        let next = v["next"].as_str().unwrap();
+        assert!(msg.contains(owner), "message should name {owner}: {v}");
+        assert!(next.contains(owner), "next should name {owner}: {v}");
+        assert!(
+            next.contains("user token"),
+            "next should mention moving with a user token: {v}"
+        );
+    };
+
+    // 1. Standard body-carrying endpoint refused with 403 naming `mac`.
+    let (s, v) = t
+        .send(
+            "POST",
+            "/v1/tasks",
+            &as_air(Some(A)),
+            Some(json!({ "agent": A, "board": "factory", "title": "Spoofed" })),
+        )
+        .await;
+    assert_refused_naming(s, &v, "mac");
+
+    // 2. Header-only endpoints (`DELETE /v1/leases/{id}`, `POST /v1/feedback`,
+    //    `GET /v1/tasks?mine=true`, `GET /v1/snapshot`) refuse another device's agent.
+    let leased = t
+        .ok(
+            "POST",
+            "/v1/leases",
+            Some(A),
+            Some(json!({ "agent": A, "repo": super::REPO, "globs": ["src/auth.rs"] })),
+        )
+        .await;
+    let lease_id = leased["leases"][0]["id"].as_i64().unwrap();
+    let (s, v) = t
+        .send(
+            "DELETE",
+            &format!("/v1/leases/{lease_id}"),
+            &as_air(Some(A)),
+            None,
+        )
+        .await;
+    assert_refused_naming(s, &v, "mac");
+
+    let (s, v) = t
+        .send(
+            "POST",
+            "/v1/feedback",
+            &as_air(Some(A)),
+            Some(json!({ "about": "board", "text": "Spoofed feedback" })),
+        )
+        .await;
+    assert_refused_naming(s, &v, "mac");
+
+    let (s, v) = t
+        .send("GET", "/v1/tasks?mine=true", &as_air(Some(A)), None)
+        .await;
+    assert_refused_naming(s, &v, "mac");
+
+    let (s, v) = t.send("GET", "/v1/snapshot", &as_air(Some(A)), None).await;
+    assert_refused_naming(s, &v, "mac");
+
+    let (s, v) = t
+        .send(
+            "POST",
+            "/v1/boards",
+            &as_air(Some(A)),
+            Some(json!({ "slug": "spoof", "title": "Spoof" })),
+        )
+        .await;
+    assert_refused_naming(s, &v, "mac");
+
+    let (s, v) = t
+        .send(
+            "DELETE",
+            "/v1/boards/factory/coordinator",
+            &as_air(Some(A)),
+            None,
+        )
+        .await;
+    assert_refused_naming(s, &v, "mac");
+
+    // Same device (`mac`) can still release its own lease and post feedback.
+    let (s, _) = t
+        .call("DELETE", &format!("/v1/leases/{lease_id}"), Some(A), None)
+        .await;
+    assert_eq!(s.as_u16(), 204);
+    let (s, fb) = t
+        .call(
+            "POST",
+            "/v1/feedback",
+            Some(A),
+            Some(json!({ "about": "board", "text": "Own device feedback" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{fb}");
+    let fb_id = fb["task"]["id"].as_str().unwrap();
+    let (s, v) = t
+        .send(
+            "POST",
+            &format!("/v1/feedback/{fb_id}/resolve"),
+            &as_air(Some(A)),
+            Some(json!({ "kind": "dismissed", "reason": "spoof" })),
+        )
+        .await;
+    assert_refused_naming(s, &v, "mac");
+
+    // Refused cross-device attempts do not record api_errors under the victim agent.
+    assert_eq!(t.count("SELECT COUNT(*) FROM api_errors"), 0);
+
+    // 3. Device token cannot re-register another device's agent to steal it.
+    let (s, v) = t
+        .send(
+            "POST",
+            "/v1/agents",
+            &as_air(Some(A)),
+            Some(json!({ "id": A, "runtime": "claude", "device": "air" })),
+        )
+        .await;
+    assert_refused_naming(s, &v, "mac");
+    // Sending another header id to bypass the extractor is still refused by `act_as`.
+    let (s, v) = t
+        .send(
+            "POST",
+            "/v1/agents",
+            &as_air(Some("t3:air-other")),
+            Some(json!({ "id": A, "runtime": "claude", "device": "air" })),
+        )
+        .await;
+    assert_eq!((s.as_u16(), v["code"].as_str()), (403, Some("forbidden")));
+    assert_eq!(
+        t.ok("GET", &format!("/v1/agents/{A}"), None, None).await["device"],
+        "mac"
+    );
+
+    // 4. Both a `--user` device token and a Tailscale browser session can act as `A`
+    //    and move `A` between devices.
+    let (s, v) = t
+        .send(
+            "GET",
+            "/v1/tasks?mine=true",
+            &[
+                ("authorization", user_bearer.as_str()),
+                ("x-board-agent", A),
+            ],
+            None,
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    let (s, v) = t
+        .send(
+            "GET",
+            "/v1/tasks?mine=true",
+            &[("tailscale-user-login", USER), ("x-board-agent", A)],
+            None,
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+
+    // Move `A` from `mac` to `air` with the `--user` token.
+    let (s, moved) = t
+        .send(
+            "POST",
+            "/v1/agents",
+            &[
+                ("authorization", user_bearer.as_str()),
+                ("x-board-agent", A),
+            ],
+            Some(json!({
+                "id": A, "runtime": "claude", "device": "air",
+                "repo": super::REPO, "branch": "main",
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{moved}");
+    assert_eq!(moved["device"], "air");
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM events WHERE type = 'agent_registered'"),
+        2,
+        "moving an agent to another device emits agent_registered"
+    );
+
+    // Now `air` can act as `A`, and `mac` is refused with 403 naming `air`.
+    let (s, v) = t
+        .send("GET", "/v1/tasks?mine=true", &as_air(Some(A)), None)
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    let (s, v) = t.call("GET", "/v1/tasks?mine=true", Some(A), None).await;
+    assert_refused_naming(s, &v, "air");
+
+    // Tailscale browser user can move `A` back to `mac`.
+    let (s, moved_back) = t
+        .send(
+            "POST",
+            "/v1/agents",
+            &[("tailscale-user-login", USER), ("x-board-agent", A)],
+            Some(json!({ "id": A, "runtime": "claude", "device": "mac" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{moved_back}");
+    assert_eq!(moved_back["device"], "mac");
+    let (s, v) = t.call("GET", "/v1/tasks?mine=true", Some(A), None).await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+
+    // 5. An unregistered agent id can still register on any device, which then owns it.
+    let fresh = "t3:fresh-on-air";
+    let (s, registered) = t
+        .send(
+            "POST",
+            "/v1/agents",
+            &as_air(Some(fresh)),
+            Some(json!({ "id": fresh, "runtime": "claude", "device": "air" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{registered}");
+    assert_eq!(registered["device"], "air");
+    let (s, v) = t
+        .call("GET", "/v1/tasks?mine=true", Some(fresh), None)
+        .await;
+    assert_refused_naming(s, &v, "air");
+}

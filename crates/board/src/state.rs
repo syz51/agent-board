@@ -521,6 +521,13 @@ pub fn append_acp_drop<T: Serialize>(home: &Home, record: &T) -> Result<PathBuf>
     append_line(home, "acp-dropped-prompts.jsonl", record)
 }
 
+/// Adds `record` as one line to `acp-process-mismatches.jsonl` in the state directory, and gives
+/// its path: the Trail Rule record when a persisted ACP PGID fails boot-session or live-process
+/// identity verification and signaling is refused. Nothing prunes it.
+pub fn append_acp_process_mismatch<T: Serialize>(home: &Home, record: &T) -> Result<PathBuf> {
+    append_line(home, "acp-process-mismatches.jsonl", record)
+}
+
 /// Path to the local raw JSONL transcript for `run_id` under
 /// `$BOARD_HOME/state/transcripts/<run-id>.jsonl`.
 pub fn transcript_path(home: &Home, run_id: &str) -> PathBuf {

@@ -45,7 +45,9 @@ const CURATE_GIT_LOG_BUDGET: usize = 3_000;
 const MAX_PLAIN_NOTES_BATCH: usize = 4;
 const MAX_PLAIN_NOTES_REVIEW: usize = 6;
 const MAX_PLAIN_NOTE_CHARS: usize = 450;
-/// Full server note length (1,500 chars) so `decision` and `finding` notes are never clipped.
+/// Read-side cap for `decision` and `finding` notes in prepack. Intentionally decoupled from
+/// the server's 16,000-char write ceiling so prepack stays within `SOFT_TOTAL_BUDGET`; any
+/// clipped note emits an explicit `board show <id> --detailed` pointer.
 const MAX_KEY_NOTE_CHARS: usize = 1_500;
 
 /// Soft character budget for the pre-packed body before `brief::append_prepacked_context`'s
@@ -1815,7 +1817,7 @@ fn format_verdict_index_section(
 }
 
 /// Writes task notes in chronological order, ALWAYS preserving every `decision` and `finding`
-/// note (unclipped up to `MAX_KEY_NOTE_CHARS`, matching the server's 1,500-char limit) alongside
+/// note (clipped at `MAX_KEY_NOTE_CHARS`, decoupled from the server's write ceiling) alongside
 /// the most recent plain `note` entries that fit within `budget`. When older plain notes are
 /// omitted or any note is clipped, emits an explicit pointer to `board show <id> --detailed`.
 fn write_notes_preserving_key_kinds(
@@ -3282,6 +3284,47 @@ channel = "board"
             wrapped.contains("factory-50 [blocked p2]")
                 && wrapped.contains("Waiting for external credential rotation"),
             "trailing Open/active tasks and blocked reason must survive intact: {wrapped}"
+        );
+    }
+
+    #[test]
+    fn key_note_budget_stays_decoupled_and_clips_with_detailed_pointer() {
+        assert!(
+            (1_500..=2_000).contains(&MAX_KEY_NOTE_CHARS),
+            "MAX_KEY_NOTE_CHARS ({MAX_KEY_NOTE_CHARS}) must stay decoupled from write ceiling ({})",
+            crate::ops::limits().note_chars
+        );
+        assert!(MAX_KEY_NOTE_CHARS < crate::ops::limits().note_chars);
+
+        let now = ts("2026-12-22T12:00:00Z");
+        let tid: TaskId = "factory-99".parse().unwrap();
+        let long_decision = format!("verdict: accept. {}", "d".repeat(5_000));
+        let notes = vec![Note {
+            id: 1,
+            task: tid.clone(),
+            agent: "t3:judge".parse().unwrap(),
+            kind: NoteKind::Decision,
+            text: long_decision,
+            at: now,
+        }];
+        let mut out = String::new();
+        write_notes_preserving_key_kinds(
+            &mut out,
+            &tid,
+            &notes,
+            &BTreeMap::new(),
+            MAX_PLAIN_NOTES_BATCH,
+            3_000,
+        );
+        assert!(
+            out.contains("board show factory-99 --detailed"),
+            "clipped key note must emit --detailed pointer: {out}"
+        );
+        assert!(out.contains("verdict: accept."), "{out}");
+        assert!(
+            out.chars().count() < MAX_KEY_NOTE_CHARS + 300,
+            "prepack note output must stay bounded: {} chars",
+            out.chars().count()
         );
     }
 }

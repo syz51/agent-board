@@ -2065,6 +2065,17 @@ impl<T: T3 + 'static> Daemon<T> {
         }
         self.sync_resource_ledger(now);
         if let Some(wt_id) = run.worktree_id.as_deref() {
+            if run.kind == JudgeKind::Review {
+                let source_run_id = run.run_id.as_deref().unwrap_or(wt_id);
+                self.stash_build_cache_before_cleanup(
+                    wt_id,
+                    &run.tasks,
+                    run.kind_name(),
+                    source_run_id,
+                    now,
+                )
+                .await;
+            }
             self.cleanup_worktree(wt_id, now).await;
         }
         let until = now + wait;
@@ -2391,7 +2402,7 @@ impl<T: T3 + 'static> Daemon<T> {
         } else {
             brief_kind(want.kind)
         };
-        let (worktree, worktree_note) = match (want.kind, want.tasks.first(), &want.review) {
+        let (worktree, mut worktree_note) = match (want.kind, want.tasks.first(), &want.review) {
             (
                 JudgeKind::Review,
                 Some(task),
@@ -2593,6 +2604,15 @@ impl<T: T3 + 'static> Daemon<T> {
             let repo_keys = super::repo_keys_for_run(repo_key, board, None);
             self.clear_tcc_repo_backoff(&repo_keys, project);
         }
+        if want.kind == JudgeKind::Review
+            && !self.daemon_worktrees
+            && worktree.is_some()
+            && let Some(cache_note) = self
+                .t3_review_build_cache_note(project, repo_key, &want.tasks, "")
+                .await
+        {
+            worktree_note = Some(super::append_worktree_note(worktree_note, &cache_note));
+        }
         let brief = crate::brief::judge_brief_with_options(
             want_brief_kind,
             &board.slug,
@@ -2645,6 +2665,7 @@ impl<T: T3 + 'static> Daemon<T> {
             branch: intended_branch,
             cost_units,
             pid: None,
+            process_identity: None,
             state: LocalRunState::Intent,
             lease_expires_at: None,
             created_at: now,
@@ -2671,6 +2692,17 @@ impl<T: T3 + 'static> Daemon<T> {
                 .await
             {
                 Ok(managed) => {
+                    if run.kind == JudgeKind::Review {
+                        self.seed_review_worktree_build_cache(
+                            project,
+                            repo_key,
+                            &run.tasks,
+                            &run_id,
+                            &managed.path,
+                            now,
+                        )
+                        .await;
+                    }
                     run.worktree_id = Some(managed.id);
                     run.worktree_path = Some(managed.path.clone());
                     local_run.branch = Some(managed.branch);
@@ -3054,6 +3086,16 @@ impl<T: T3 + 'static> Daemon<T> {
             .await
             .with_context(|| format!("finishing {}", task.id))?;
         self.state.merges.remove(&task.id);
+        let slug = match self.host_project_for_run(board, Some(task)) {
+            Ok((repo_key, host_project)) => {
+                crate::worktree::repo_slug(repo_key.as_deref(), &host_project)
+            }
+            Err(_) => crate::worktree::repo_slug(None, project),
+        };
+        let _ = self
+            .worktrees
+            .remove_task_build_cache(&slug, &task.id)
+            .await;
         match &merged {
             Some(pr) => tracing::info!(
                 "{}: finished after its review pass; {} is merged",

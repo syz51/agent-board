@@ -1959,3 +1959,58 @@ async fn stalled_alert_fires_for_reserve_exempt_board_under_pace_hold_but_skips_
     .await;
     assert!(stalled_now(&t).await.is_empty());
 }
+
+#[tokio::test]
+async fn ask_text_truncates_long_task_title_under_telegram_limit() {
+    let (fake, api_base) = fake_api().await;
+    let t = T::with(|c| c.public_url = Some("https://board.example".to_owned()));
+    let mut config = TelegramConfig::new(CHAT);
+    config.bot_token = Some(TOKEN.to_owned());
+    config.api_base = api_base;
+    let notifier = spawn_telegram(t.state.clone(), config)
+        .unwrap()
+        .expect("a token is set");
+
+    t.register(A, None, None).await;
+    t.board("factory", &[]).await;
+    let title = format!("Long title prefix {}", "t".repeat(282));
+    assert_eq!(title.chars().count(), 300);
+    let task = t.task(A, "factory", &title).await;
+    let question = "q".repeat(1500);
+    t.ok(
+        "POST",
+        "/v1/asks",
+        Some(A),
+        Some(json!({
+            "agent": A, "board": "factory", "task": task, "kind": "decision",
+            "question": question, "options": ["Approve", "Reject"],
+        })),
+    )
+    .await;
+
+    let sent = fake.wait("sendMessage", 1).await;
+    let text = sent[0]["text"].as_str().unwrap();
+    assert!(
+        text.chars().count() < 4096,
+        "Telegram ask message must fit under 4096 chars (got {})",
+        text.chars().count()
+    );
+    let task_line = text
+        .lines()
+        .find(|line| line.starts_with("Task factory-1: "))
+        .expect("ask message should include task line");
+    let shown_title = task_line.strip_prefix("Task factory-1: ").unwrap();
+    assert_eq!(shown_title.chars().count(), 140, "{task_line}");
+    assert!(shown_title.ends_with('…'), "{task_line}");
+    assert!(
+        !text.contains(&title),
+        "full 300-char title must be truncated"
+    );
+    assert!(
+        text.contains(&question),
+        "1500-char question must stay intact"
+    );
+
+    t.state.shutdown();
+    notifier.await.unwrap();
+}

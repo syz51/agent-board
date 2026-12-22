@@ -2282,16 +2282,19 @@ async fn titles_and_text_are_checked() {
         )
         .await;
     assert_eq!(s.as_u16(), 400);
-    // Notes take 1,500 characters and titles take 120 (ask #216).
-    assert_eq!((defaults().note_chars, defaults().title_chars), (1500, 120));
-    t.task(A, "factory", &"x".repeat(120)).await;
+    // Safety ceilings: notes take 16,000 characters and titles take 300.
+    assert_eq!(
+        (defaults().note_chars, defaults().title_chars),
+        (16000, 300)
+    );
+    t.task(A, "factory", &"x".repeat(300)).await;
     let (s, v) = t
         .call(
             "PATCH",
             &format!("/v1/tasks/{id}"),
             Some(A),
             Some(json!({
-                "agent": A, "version": t.get_task(&id).await["version"], "title": "y".repeat(120),
+                "agent": A, "version": t.get_task(&id).await["version"], "title": "y".repeat(300),
             })),
         )
         .await;
@@ -2300,7 +2303,7 @@ async fn titles_and_text_are_checked() {
         "POST",
         &format!("/v1/tasks/{id}/notes"),
         Some(A),
-        Some(json!({ "agent": A, "kind": "finding", "text": "x".repeat(1500) })),
+        Some(json!({ "agent": A, "kind": "finding", "text": "x".repeat(16000) })),
     )
     .await;
     let note = t
@@ -3393,6 +3396,248 @@ async fn a_proposal_cannot_be_created_claimed() {
         "{v}"
     );
     assert!(v["next"].as_str().unwrap().contains("without claim"), "{v}");
+}
+
+#[tokio::test]
+async fn task_update_auto_true_on_unaccepted_proposal_requires_non_proposer_verdict_or_user() {
+    let t = T::new();
+    let c = "t3:ccc";
+    t.register(A, None, None).await;
+    t.register(B, None, None).await;
+    t.register(c, None, None).await;
+    t.board("factory", &[]).await;
+
+    let open_prop = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Proposal: open auto guard",
+                "body": "Proposal: guard auto=true on open proposals"
+            }),
+        )
+        .await;
+
+    // Non-proposer without any note is refused with an actionable hint.
+    let (s, v) = t.patch(B, &open_prop, json!({ "auto": true })).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{v}"
+    );
+    let next = v["next"].as_str().unwrap();
+    assert!(next.contains("verdict: accept"), "{v}");
+    assert!(next.contains("board approved accept"), "{v}");
+    assert_eq!(t.get_task(&open_prop).await["auto"], json!(false));
+
+    // Proposer cannot accept their own proposal even before any verdict note.
+    let (s, v) = t.patch(A, &open_prop, json!({ "auto": true })).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (403, Some("forbidden")),
+        "{v}"
+    );
+    assert!(v["message"].as_str().unwrap().contains("proposer"), "{v}");
+    assert!(
+        v["next"]
+            .as_str()
+            .unwrap()
+            .contains("board approved accept"),
+        "{v}"
+    );
+    assert_eq!(t.get_task(&open_prop).await["auto"], json!(false));
+
+    // Plain notes, findings, non-accept verdicts, and proposer self-verdicts do not satisfy
+    // the non-proposer `verdict:` accept decision note requirement.
+    for (author, kind, text) in [
+        (B, "note", "verdict: accept"),
+        (B, "finding", "verdict: accept"),
+        (B, "decision", "verdict: decline — cannot accept"),
+        (B, "decision", "verdict: tentative decline"),
+        (B, "decision", "verdict: merge factory-1"),
+        (B, "decision", "looks good, verdict: accept"),
+        (A, "decision", "verdict: accept"),
+    ] {
+        t.ok(
+            "POST",
+            &format!("/v1/tasks/{open_prop}/notes"),
+            Some(author),
+            Some(json!({ "agent": author, "kind": kind, "text": text })),
+        )
+        .await;
+        let (s, v) = t.patch(B, &open_prop, json!({ "auto": true })).await;
+        assert_eq!(
+            (s.as_u16(), v["code"].as_str()),
+            (400, Some("invalid_transition")),
+            "note ({author}, {kind}, {text:?}) must not unlock auto=true: {v}"
+        );
+    }
+
+    // Once a non-proposer records a case-insensitive `verdict:` accept decision note,
+    // the proposer is STILL refused from flipping auto=true.
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{open_prop}/notes"),
+        Some(B),
+        Some(json!({
+            "agent": B,
+            "kind": "decision",
+            "text": "  Verdict: ACCEPT — looks solid"
+        })),
+    )
+    .await;
+    let (s, v) = t.patch(A, &open_prop, json!({ "auto": true })).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (403, Some("forbidden")),
+        "proposer must stay refused even after another agent recorded verdict: accept: {v}"
+    );
+    assert_eq!(t.get_task(&open_prop).await["auto"], json!(false));
+
+    // A non-proposer (here C, or B) can now flip auto=true.
+    let (s, v) = t.patch(c, &open_prop, json!({ "auto": true })).await;
+    assert!(s.is_success(), "{v}");
+    assert_eq!(t.get_task(&open_prop).await["auto"], json!(true));
+    assert_eq!(t.get_task(&open_prop).await["proposal"], json!(false));
+
+    // Blocked unaccepted proposal is also guarded, including combined status=doing + auto=true.
+    let blocked_prop = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Proposal: blocked auto guard",
+                "body": "Proposal: guard auto=true when blocked"
+            }),
+        )
+        .await;
+    let (s, v) = t
+        .patch(
+            A,
+            &blocked_prop,
+            json!({ "status": "blocked", "blocked_reason": "waiting on context" }),
+        )
+        .await;
+    assert!(s.is_success(), "{v}");
+
+    for payload in [
+        json!({ "auto": true }),
+        json!({ "status": "doing", "auto": true }),
+        json!({ "status": "open", "auto": true }),
+    ] {
+        let (s, v) = t.patch(B, &blocked_prop, payload.clone()).await;
+        assert_eq!(
+            (s.as_u16(), v["code"].as_str()),
+            (400, Some("invalid_transition")),
+            "blocked proposal {payload} without verdict must be refused: {v}"
+        );
+    }
+    let (s, v) = t.patch(A, &blocked_prop, json!({ "auto": true })).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (403, Some("forbidden")),
+        "{v}"
+    );
+
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{blocked_prop}/notes"),
+        Some(B),
+        Some(json!({
+            "agent": B,
+            "kind": "decision",
+            "text": "verdict: accept, size S"
+        })),
+    )
+    .await;
+    let (s, v) = t.patch(A, &blocked_prop, json!({ "auto": true })).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (403, Some("forbidden")),
+        "{v}"
+    );
+    let (s, v) = t.patch(B, &blocked_prop, json!({ "auto": true })).await;
+    assert!(s.is_success(), "{v}");
+    assert_eq!(t.get_task(&blocked_prop).await["auto"], json!(true));
+
+    // User (`by_user`) can flip both open and blocked unaccepted proposals without a note.
+    for make_blocked in [false, true] {
+        let user_prop = t
+            .task_with(
+                A,
+                json!({
+                    "board": "factory",
+                    "title": "Proposal: user override",
+                    "body": "Proposal: user flips auto=true directly"
+                }),
+            )
+            .await;
+        if make_blocked {
+            let (s, v) = t
+                .patch(
+                    A,
+                    &user_prop,
+                    json!({ "status": "blocked", "blocked_reason": "paused" }),
+                )
+                .await;
+            assert!(s.is_success(), "{v}");
+        }
+        let version = t.get_task(&user_prop).await["version"].clone();
+        let (s, v) = t
+            .as_user(
+                "PATCH",
+                &format!("/v1/tasks/{user_prop}"),
+                Some(json!({ "version": version, "auto": true })),
+            )
+            .await;
+        assert!(s.is_success(), "by_user (blocked={make_blocked}): {v}");
+        assert_eq!(t.get_task(&user_prop).await["auto"], json!(true));
+    }
+
+    // Ordinary non-proposal tasks remain unaffected even for the creator.
+    let ordinary = t.task(A, "factory", "Ordinary task").await;
+    let (s, v) = t.patch(A, &ordinary, json!({ "auto": true })).await;
+    assert!(s.is_success(), "{v}");
+    assert_eq!(t.get_task(&ordinary).await["auto"], json!(true));
+}
+
+#[test]
+fn verdict_accept_note_matching_handles_case_boundaries_and_utf8() {
+    use crate::ops::tasks::is_verdict_accept_note;
+
+    for valid in [
+        "verdict: accept",
+        "Verdict: Accept",
+        "VERDICT: ACCEPT — looks good",
+        "  verdict:   accept, size S",
+        "verdict:accept (p2)",
+        "verdict: accept\ncut: a -> factory-9",
+        "verdict: accepted",
+        "verdict: accepted.",
+    ] {
+        assert!(
+            is_verdict_accept_note(valid),
+            "expected match for {valid:?}"
+        );
+    }
+    for invalid in [
+        "",
+        "verdict:",
+        "verdict: decline",
+        "verdict: decline — cannot accept",
+        "verdict: tentative accept",
+        "verdict: acceptable",
+        "verdict: merge factory-1",
+        "decision: verdict: accept",
+        "looks good, verdict: accept",
+        "🎉 verdict: accept",
+        "提案: accept",
+    ] {
+        assert!(
+            !is_verdict_accept_note(invalid),
+            "expected non-match for {invalid:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -8393,4 +8638,218 @@ async fn done_refuses_unclaimable_unowned_tasks_and_keeps_403_for_other_owners()
         v["message"].as_str().unwrap().contains("nobody owns"),
         "{v}"
     );
+}
+
+#[tokio::test]
+async fn list_tasks_filters_by_comma_separated_statuses_with_accurate_pagination() {
+    let t = setup().await;
+    let open_p1 = t
+        .task_with(
+            A,
+            json!({ "board": "factory", "title": "Alpha open p1", "priority": "p1" }),
+        )
+        .await;
+    let doing_p1 = t
+        .task_with(
+            A,
+            json!({ "board": "factory", "title": "Alpha doing p1", "priority": "p1" }),
+        )
+        .await;
+    let blocked_p2 = t
+        .task_with(
+            A,
+            json!({ "board": "factory", "title": "Alpha blocked p2", "priority": "p2" }),
+        )
+        .await;
+    let review_p1 = t
+        .task_with(
+            A,
+            json!({ "board": "factory", "title": "Alpha review p1", "priority": "p1" }),
+        )
+        .await;
+    let done_p1 = t
+        .task_with(
+            A,
+            json!({ "board": "factory", "title": "Alpha done p1", "priority": "p1" }),
+        )
+        .await;
+    let dropped_p2 = t
+        .task_with(
+            A,
+            json!({ "board": "factory", "title": "Alpha dropped p2", "priority": "p2" }),
+        )
+        .await;
+    let open_p3 = t
+        .task_with(
+            A,
+            json!({ "board": "factory", "title": "Beta open p3", "priority": "p3" }),
+        )
+        .await;
+
+    // Move tasks into their target statuses.
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{doing_p1}/claim"),
+        Some(A),
+        Some(json!({ "agent": A })),
+    )
+    .await;
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{blocked_p2}/claim"),
+        Some(B),
+        Some(json!({ "agent": B })),
+    )
+    .await;
+    let (s, v) = t
+        .patch(
+            B,
+            &blocked_p2,
+            json!({ "status": "blocked", "blocked_reason": "waiting" }),
+        )
+        .await;
+    assert_eq!(s, 200, "{v}");
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{review_p1}/claim"),
+        Some(B),
+        Some(json!({ "agent": B })),
+    )
+    .await;
+    let (s, v) = t.patch(B, &review_p1, json!({ "status": "review" })).await;
+    assert_eq!(s, 200, "{v}");
+    let claimed_done = t
+        .ok(
+            "POST",
+            &format!("/v1/tasks/{done_p1}/claim"),
+            Some(B),
+            Some(json!({ "agent": B })),
+        )
+        .await;
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{done_p1}/done"),
+        Some(B),
+        Some(json!({
+            "agent": B,
+            "version": claimed_done["version"],
+            "evidence": [{ "kind": "commit", "value": "abc1234" }]
+        })),
+    )
+    .await;
+    let (s, v) = t
+        .patch(
+            A,
+            &dropped_p2,
+            json!({ "status": "dropped", "reason": "superseded" }),
+        )
+        .await;
+    assert_eq!(s, 200, "{v}");
+
+    let expected = vec![
+        open_p1.clone(),
+        doing_p1.clone(),
+        blocked_p2.clone(),
+        open_p3.clone(),
+    ];
+    let matched = listed(
+        &t.ok(
+            "GET",
+            "/v1/tasks?board=factory&status=open,doing,blocked",
+            None,
+            None,
+        )
+        .await,
+    );
+    assert_eq!(matched, expected);
+
+    // Duplicates and whitespace around commas normalize cleanly.
+    let deduped = listed(
+        &t.ok(
+            "GET",
+            "/v1/tasks?board=factory&status=open,%20doing,%20open",
+            None,
+            None,
+        )
+        .await,
+    );
+    assert_eq!(
+        deduped,
+        vec![open_p1.clone(), doing_p1.clone(), open_p3.clone()]
+    );
+
+    // Pagination with limit + after walks every matching task once in list order.
+    let mut paged = Vec::new();
+    loop {
+        let after = paged
+            .last()
+            .map(|id| format!("&after={id}"))
+            .unwrap_or_default();
+        let page = listed(
+            &t.ok(
+                "GET",
+                &format!("/v1/tasks?board=factory&status=open,doing,blocked&limit=2{after}"),
+                None,
+                None,
+            )
+            .await,
+        );
+        if page.is_empty() {
+            break;
+        }
+        assert!(page.len() <= 2);
+        paged.extend(page);
+    }
+    assert_eq!(paged, expected);
+
+    // Combines cleanly with closed=false and q search.
+    let open_only = listed(
+        &t.ok(
+            "GET",
+            "/v1/tasks?board=factory&status=open,done&closed=false",
+            None,
+            None,
+        )
+        .await,
+    );
+    assert_eq!(open_only, vec![open_p1.clone(), open_p3.clone()]);
+
+    let searched = listed(
+        &t.ok(
+            "GET",
+            "/v1/tasks?board=factory&status=open,doing,blocked&q=alpha",
+            None,
+            None,
+        )
+        .await,
+    );
+    assert_eq!(
+        searched,
+        vec![open_p1.clone(), doing_p1.clone(), blocked_p2.clone()]
+    );
+
+    // Invalid or empty entries fail with 400 invalid and a clear message.
+    for (bad, needle) in [
+        ("open,bogus", "bogus"),
+        ("bogus", "bogus"),
+        ("", "invalid status"),
+        ("open,", "invalid status"),
+        (",open", "invalid status"),
+        ("open,,doing", "invalid status"),
+    ] {
+        let (status, code, body) = t
+            .fail(
+                "GET",
+                &format!("/v1/tasks?board=factory&status={bad}"),
+                None,
+                None,
+            )
+            .await;
+        assert_eq!((status, code.as_str()), (400, "invalid"), "{bad}: {body}");
+        let msg = body["message"].as_str().unwrap_or_default();
+        assert!(
+            msg.contains(needle) && msg.contains("open, doing, blocked, review, done, dropped"),
+            "{bad}: {body}"
+        );
+    }
 }

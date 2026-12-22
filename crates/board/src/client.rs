@@ -406,49 +406,197 @@ pub struct LeaseQuery {
     pub task: Option<TaskId>,
 }
 
+/// Maximum length of a comma-separated status filter string (all 6 statuses joined with
+/// commas is 38 characters; allow room for spaces or repeated names).
+pub const STATUS_LIST_MAX: usize = 64;
+
+fn task_status_str(status: TaskStatus) -> &'static str {
+    match status {
+        TaskStatus::Open => "open",
+        TaskStatus::Doing => "doing",
+        TaskStatus::Blocked => "blocked",
+        TaskStatus::Review => "review",
+        TaskStatus::Done => "done",
+        TaskStatus::Dropped => "dropped",
+    }
+}
+
+fn parse_task_status(raw: &str) -> Option<TaskStatus> {
+    match raw {
+        "open" => Some(TaskStatus::Open),
+        "doing" => Some(TaskStatus::Doing),
+        "blocked" => Some(TaskStatus::Blocked),
+        "review" => Some(TaskStatus::Review),
+        "done" => Some(TaskStatus::Done),
+        "dropped" => Some(TaskStatus::Dropped),
+        _ => None,
+    }
+}
+
+/// Parses a single status or a comma-separated list of statuses, deduplicating in order.
+pub fn parse_status_list(raw: &str) -> std::result::Result<Vec<TaskStatus>, String> {
+    let mut statuses = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        let status = parse_task_status(trimmed).ok_or_else(|| {
+            format!(
+                "invalid status {trimmed:?}; expected one of open, doing, blocked, review, done, dropped (comma-separated allowed)"
+            )
+        })?;
+        if !statuses.contains(&status) {
+            statuses.push(status);
+        }
+    }
+    Ok(statuses)
+}
+
+/// Deserializes a status filter from `null`/absent, a status or comma-separated status
+/// string (`"open"` or `"open,doing,blocked"`), or a non-empty array of status strings.
+pub fn deserialize_status_list<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<TaskStatus>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct StatusListVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for StatusListVisitor {
+        type Value = Vec<TaskStatus>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(
+                "a status (open, doing, blocked, review, done, dropped), a comma-separated list of statuses, or an array of statuses",
+            )
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+
+        fn visit_some<D: serde::Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> std::result::Result<Self::Value, D::Error> {
+            deserializer.deserialize_any(self)
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+            parse_status_list(v).map_err(E::custom)
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut statuses = Vec::new();
+            let mut saw_any = false;
+            while let Some(item) = seq.next_element::<String>()? {
+                saw_any = true;
+                for status in parse_status_list(&item).map_err(serde::de::Error::custom)? {
+                    if !statuses.contains(&status) {
+                        statuses.push(status);
+                    }
+                }
+            }
+            if !saw_any {
+                return Err(serde::de::Error::custom(
+                    "invalid status: empty list; expected one of open, doing, blocked, review, done, dropped",
+                ));
+            }
+            Ok(statuses)
+        }
+    }
+
+    deserializer.deserialize_option(StatusListVisitor)
+}
+
 /// Query filters for `GET /v1/tasks`.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default)]
 pub struct TaskQuery {
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub board: Option<BoardSlug>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<TaskStatus>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Multi-status filter (`GET /v1/tasks?status=open,doing,blocked`). Merged with
+    /// `status` when both are set; a single status serializes as `status=<status>` for
+    /// backward compatibility with older servers.
+    pub statuses: Vec<TaskStatus>,
     pub owner: Option<AgentId>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub ready: Option<bool>,
     /// Only pending proposals (true), or none of them (false); servers before it ignore it.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub proposal: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub mine: Option<bool>,
     /// Only the direct children of this task; servers before it ignore it.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub parent: Option<TaskId>,
     /// Only feedback items that take reports (true), or none of them (false); servers
     /// before it ignore it.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub live: Option<bool>,
     /// Only done and dropped tasks (true), or none of them (false); servers before it
     /// ignore it.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub closed: Option<bool>,
     /// Only cooled Icebox tasks (`Some(true)`), or exclude Icebox (`None | Some(false)`).
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub icebox: Option<bool>,
     /// Only tasks whose id, title, body, acceptance or notes hold every word; servers
     /// before it ignore it.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub q: Option<String>,
     /// Only tasks changed after this event sequence number or RFC 3339 time; servers
     /// before it ignore it.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub since: Option<String>,
     /// Only the tasks that follow this one in list order; servers before it ignore it.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub after: Option<TaskId>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
+}
+
+impl TaskQuery {
+    fn wire_status(&self) -> Option<String> {
+        let mut combined = Vec::new();
+        for status in self.status.into_iter().chain(self.statuses.iter().copied()) {
+            if !combined.contains(&status) {
+                combined.push(status);
+            }
+        }
+        (!combined.is_empty()).then(|| {
+            combined
+                .into_iter()
+                .map(task_status_str)
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+    }
+}
+
+#[derive(Serialize)]
+struct WireTaskQuery<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    board: &'a Option<BoardSlug>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owner: &'a Option<AgentId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ready: &'a Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proposal: &'a Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mine: &'a Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent: &'a Option<TaskId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    live: &'a Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    closed: &'a Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    icebox: &'a Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    q: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    since: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    after: &'a Option<TaskId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limit: &'a Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1220,7 +1368,23 @@ impl Client {
     // Tasks
 
     pub async fn tasks(&self, q: &TaskQuery) -> Result<Vec<Task>> {
-        let mut tasks: Vec<Task> = self.get_query("/v1/tasks", q).await?;
+        let wire = WireTaskQuery {
+            board: &q.board,
+            status: q.wire_status(),
+            owner: &q.owner,
+            ready: &q.ready,
+            proposal: &q.proposal,
+            mine: &q.mine,
+            parent: &q.parent,
+            live: &q.live,
+            closed: &q.closed,
+            icebox: &q.icebox,
+            q: &q.q,
+            since: &q.since,
+            after: &q.after,
+            limit: &q.limit,
+        };
+        let mut tasks: Vec<Task> = self.get_query("/v1/tasks", &wire).await?;
         let listed = tasks.len();
         // Servers that predate the `proposal` filter ignore it and return every task.
         if let Some(want) = q.proposal {

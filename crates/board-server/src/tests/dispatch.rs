@@ -2873,7 +2873,24 @@ async fn dispatch_claim_routes_after_merge_checks_from_merge_to_review_and_back_
 
     // After-merge judge starts, posts a clean `review: pass` (no `after merge:` lines), ends.
     let after_reviewer = "t3:after-reviewer";
-    t.register(after_reviewer, Some(REPO), None).await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "POST",
+            "/v1/agents",
+            Some(after_reviewer),
+            Some(json!({
+                "id": after_reviewer,
+                "runtime": "claude",
+                "device": "mac-after",
+                "repo": REPO,
+            })),
+        )
+        .await
+        .0,
+        200
+    );
     let (s, _) = send_as(
         &t,
         &tok,
@@ -5191,6 +5208,13 @@ async fn lazy_proposal_admission_quarantines_p2_p3_and_fast_lanes_p1_user_and_hi
             200
         );
     }
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{p1_prop}/notes"),
+        Some(REVIEWER),
+        Some(json!({ "agent": REVIEWER, "kind": "decision", "text": "verdict: accept" })),
+    )
+    .await;
     assert_eq!(
         t.patch(REVIEWER, &p1_prop, json!({ "auto": true })).await.0,
         200
@@ -5230,6 +5254,13 @@ async fn lazy_proposal_admission_quarantines_p2_p3_and_fast_lanes_p1_user_and_hi
             200
         );
     }
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{user_prop}/notes"),
+        Some(REVIEWER),
+        Some(json!({ "agent": REVIEWER, "kind": "decision", "text": "verdict: accept" })),
+    )
+    .await;
     assert_eq!(
         t.patch(REVIEWER, &user_prop, json!({ "auto": true }))
             .await
@@ -5349,6 +5380,15 @@ async fn curate_run_kind_enumerates_on_cadence_and_frontier_refill_and_grants_co
         .0,
         200
     );
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{prop}/notes"),
+        Some(curate_agent),
+        Some(
+            json!({ "agent": curate_agent, "kind": "decision", "text": "verdict: accept, size S" }),
+        ),
+    )
+    .await;
     let (s, accepted) = t
         .patch(
             curate_agent,
@@ -10248,7 +10288,25 @@ async fn after_merge_deploy_does_not_block_pre_merge_and_review_cap_separates_po
     t.register(WORKER, Some(REPO), Some("main")).await;
     let reviewer = "t3:reviewer-backlog";
     let dispatch_agent = "dispatch:mac-pro";
-    t.register(reviewer, Some(REPO), Some("main")).await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "POST",
+            "/v1/agents",
+            Some(reviewer),
+            Some(json!({
+                "id": reviewer,
+                "runtime": "claude",
+                "device": "mac-pro",
+                "repo": REPO,
+                "branch": "main",
+            })),
+        )
+        .await
+        .0,
+        200
+    );
     assert_eq!(
         send_as(
             &t,
@@ -10303,15 +10361,7 @@ async fn after_merge_deploy_does_not_block_pre_merge_and_review_cap_separates_po
         async move {
             let tid = t.task(WORKER, "proj", &title).await;
             t.claim(WORKER, &tid).await;
-            let (s, body) = send_as(
-                t,
-                tok,
-                "PATCH",
-                &format!("/v1/tasks/{tid}"),
-                Some(WORKER),
-                Some(json!({ "agent": WORKER, "version": 2, "status": "review" })),
-            )
-            .await;
+            let (s, body) = t.patch(WORKER, &tid, json!({ "status": "review" })).await;
             assert_eq!(s, 200, "{body}");
             let (s, run) = send_as(
                 t,
@@ -10517,7 +10567,25 @@ async fn serialized_pre_merge_head_blocks_sibling_stampede_polls_fast_and_releas
     t.register(WORKER, Some(REPO), Some("main")).await;
     let reviewer = "t3:reviewer-mqueue";
     let dispatch_agent = "dispatch:mac-pro";
-    t.register(reviewer, Some(REPO), Some("main")).await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "POST",
+            "/v1/agents",
+            Some(reviewer),
+            Some(json!({
+                "id": reviewer,
+                "runtime": "claude",
+                "device": "mac-pro",
+                "repo": REPO,
+                "branch": "main",
+            })),
+        )
+        .await
+        .0,
+        200
+    );
     assert_eq!(
         send_as(
             &t,
@@ -10569,16 +10637,7 @@ async fn serialized_pre_merge_head_blocks_sibling_stampede_polls_fast_and_releas
             let tid = t.task(WORKER, "mqueue", &title).await;
             t.claim(WORKER, &tid).await;
             assert_eq!(
-                send_as(
-                    t,
-                    tok,
-                    "PATCH",
-                    &format!("/v1/tasks/{tid}"),
-                    Some(WORKER),
-                    Some(json!({ "agent": WORKER, "version": 2, "status": "review" })),
-                )
-                .await
-                .0,
+                t.patch(WORKER, &tid, json!({ "status": "review" })).await.0,
                 200
             );
             let (s, run) = send_as(
