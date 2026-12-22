@@ -8825,15 +8825,23 @@ async fn waiting_external_merge_obsolete_sweep_rank_filter_and_deploy_train_coal
 
     // 2. Obsolete sweep runs BEFORE lease expiry: voiding the pass and advancing 45m (>30m wait
     //    lease) must cancel r1 with `cause: "merge_wait_obsolete"`, NOT orphan it!
-    t.ok(
-        "POST",
-        &format!("/v1/tasks/{t_rank}/notes"),
-        Some(REVIEWER),
-        Some(
-            json!({ "agent": REVIEWER, "kind": "decision", "text": "review: void. Needs rework." }),
-        ),
-    )
-    .await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "POST",
+            &format!("/v1/tasks/{t_rank}/notes"),
+            Some(disp_agent),
+            Some(json!({
+                "agent": disp_agent,
+                "kind": "decision",
+                "text": "review: void. Needs rework."
+            })),
+        )
+        .await
+        .0,
+        200
+    );
     t.advance(TimeDelta::minutes(45));
     t.sweep_runs();
     let r1_after = t.ok("GET", &format!("/v1/runs/{r1}"), None, None).await;
