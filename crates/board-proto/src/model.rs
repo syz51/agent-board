@@ -1097,6 +1097,7 @@ pub enum DispatchHoldReason {
     Runner,
     Repo,
     SpawnBackoff,
+    LoadSpread,
     #[serde(other)]
     Unknown,
 }
