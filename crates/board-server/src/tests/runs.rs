@@ -1673,3 +1673,167 @@ async fn waiting_external_releases_repo_write_locks_reacquires_on_resume_and_rec
         "expected Trail Rule event for swept waiting_external write lock: {events_after:?}"
     );
 }
+
+#[tokio::test]
+async fn cancel_requested_while_live_does_not_mask_terminal_settlement() {
+    use crate::ops::runs::{is_finished_managed_agent, resumed_after_terminal_run};
+    use board_proto::{AgentId, RunId};
+
+    let t = T::new();
+    t.board("factory", &[REPO]).await;
+    let worker = "t3:cancel-req-worker";
+    t.register(worker, Some(REPO), Some("task/factory-1")).await;
+    let task = t
+        .task(worker, "factory", "Cancel requested while live")
+        .await;
+
+    // 1. Start a live managed run linked to `worker`.
+    let run = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            Some(DISPATCH_MAC),
+            Some(json!({
+                "task_id": task,
+                "kind": "worker",
+                "origin": "managed",
+                "device": "mac",
+                "runner": "t3",
+                "agent_id": worker,
+                "state": "running",
+                "lease_ttl_secs": 300
+            })),
+        )
+        .await;
+    let run_id = run["id"].as_str().unwrap().to_owned();
+
+    // 2. Request cancellation while the run is still live: emits `run_cancelled` with
+    //    `status: "cancel_requested"` and leaves the run in `running`.
+    let cancel_resp = t
+        .ok(
+            "POST",
+            &format!("/v1/runs/{run_id}/cancel"),
+            Some(DISPATCH_MAC),
+            Some(json!({ "reason": "stop after turn" })),
+        )
+        .await;
+    assert_eq!(cancel_resp["state"], "running", "{cancel_resp}");
+    assert!(cancel_resp["wake_id"].is_number(), "{cancel_resp}");
+
+    // 3. While the run is still live, the agent emits an `agent_state_changed` (`to: "running"`)
+    //    event with seq > the `cancel_requested` event.
+    t.ok(
+        "POST",
+        &format!("/v1/agents/{worker}/state"),
+        Some(worker),
+        Some(json!({ "state": "idle" })),
+    )
+    .await;
+    t.ok(
+        "POST",
+        &format!("/v1/agents/{worker}/state"),
+        Some(worker),
+        Some(json!({ "state": "running" })),
+    )
+    .await;
+
+    // 4. Mark the run row terminal at the same timestamp (without a newer terminal event
+    //    masking the earlier `cancel_requested` event): `cancel_requested` must NOT be treated
+    //    as a terminal event, so `resumed_after_terminal_run` stays false and settlement runs.
+    let now_ms = t.state.now().timestamp_millis();
+    t.exec(&format!(
+        "UPDATE runs SET state = 'succeeded', ended_at = {now_ms}, updated_at = {now_ms}, \
+         lease_expires_at = NULL WHERE id = '{run_id}'"
+    ));
+    let worker_id: AgentId = worker.parse().unwrap();
+    let parsed_run_id: RunId = run_id.parse().unwrap();
+    let (resumed, finished) = t
+        .state
+        .db()
+        .read(t.state.now(), t.state.settings(), |cx| {
+            Ok((
+                resumed_after_terminal_run(cx, &worker_id, &parsed_run_id, now_ms, now_ms)?,
+                is_finished_managed_agent(cx, &worker_id)?,
+            ))
+        })
+        .unwrap();
+    assert!(
+        !resumed,
+        "live cancel_requested event must not be treated as a terminal event"
+    );
+    assert!(
+        finished,
+        "cancel_requested while live must not mask is_finished_managed_agent"
+    );
+    assert!(
+        t.sweep_runs() >= 1,
+        "sweep_runs must settle worker when only cancel_requested preceded live running state"
+    );
+    assert_eq!(t.state_of(worker), "idle");
+
+    // 5. Positive control: a real terminal `run_cancelled` event followed by `agent_state_changed`
+    //    `to = 'running'` at the same timestamp DOES count as an interactive resume and blocks
+    //    settlement.
+    let worker2 = "t3:terminal-cancel-resumed";
+    t.register(worker2, Some(REPO), Some("task/factory-2"))
+        .await;
+    let task2 = t
+        .task(worker2, "factory", "Real terminal cancel then resume")
+        .await;
+    let run2 = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            Some(DISPATCH_MAC),
+            Some(json!({
+                "task_id": task2,
+                "kind": "worker",
+                "origin": "managed",
+                "device": "mac",
+                "runner": "t3",
+                "agent_id": worker2,
+                "state": "running",
+                "lease_ttl_secs": 300
+            })),
+        )
+        .await;
+    let run2_id = run2["id"].as_str().unwrap().to_owned();
+    // Terminal cancel via PATCH emits terminal `run_cancelled` (no `cancel_requested`) and settles
+    // `worker2` to `idle`.
+    t.ok(
+        "PATCH",
+        &format!("/v1/runs/{run2_id}"),
+        Some(DISPATCH_MAC),
+        Some(json!({ "state": "cancelled", "reason": "stopped" })),
+    )
+    .await;
+    assert_eq!(t.state_of(worker2), "idle");
+    // Interactive resume at the same timestamp emits `agent_state_changed` (`to: "running"`)
+    // with seq > terminal `run_cancelled`.
+    t.ok(
+        "POST",
+        &format!("/v1/agents/{worker2}/state"),
+        Some(worker2),
+        Some(json!({ "state": "running" })),
+    )
+    .await;
+    let worker2_id: AgentId = worker2.parse().unwrap();
+    let parsed_run2_id: RunId = run2_id.parse().unwrap();
+    let (resumed2, finished2) = t
+        .state
+        .db()
+        .read(t.state.now(), t.state.settings(), |cx| {
+            Ok((
+                resumed_after_terminal_run(cx, &worker2_id, &parsed_run2_id, now_ms, now_ms)?,
+                is_finished_managed_agent(cx, &worker2_id)?,
+            ))
+        })
+        .unwrap();
+    assert!(
+        resumed2,
+        "real terminal run_cancelled followed by running state must count as resumed"
+    );
+    assert!(!finished2);
+    assert_eq!(t.sweep_runs(), 0);
+    assert_eq!(t.state_of(worker2), "running");
+}

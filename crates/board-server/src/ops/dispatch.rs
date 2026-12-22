@@ -28,7 +28,7 @@ use crate::ops::judges::LIVE as LIVE_JUDGE;
 use crate::ops::runs::{
     RUN_COLUMNS, acquire_conflict_locks, after_merge_ready_at, get as get_run,
     has_after_merge_checks, has_det_after_merge_fallback_note, is_standard_upgrade_deploy_pass,
-    new_run_id, run_row, standing_review_pass,
+    new_run_id, run_row, standing_review_pass_for_task,
 };
 use crate::ops::tasks::{ENTERED_DOING, LAST_RUN, delegate_at_work};
 use crate::ops::usage::{get_bucket, validate_bucket_key};
@@ -1833,7 +1833,7 @@ fn enumerate_candidates(
         let repo = task.repo.clone().or_else(|| board.repos.first().cloned());
         let eff_prio = task.effective_priority.unwrap_or(task.priority);
         let blocker_fanout = review_blocker_fanout.get(&task.id).copied().unwrap_or(0);
-        if let Some(pass_note) = standing_review_pass(cx, &task.id)? {
+        if let Some(pass_note) = standing_review_pass_for_task(cx, task)? {
             let ready_at_ms = if has_after_merge_checks(&pass_note.text) {
                 after_merge_ready_at(cx, &task.id, pass_note.id)?
             } else {
@@ -3187,6 +3187,15 @@ fn board_curate_metrics(cx: &Ctx<'_>, board: &BoardSlug) -> Result<BoardCurateMe
     })
 }
 
+/// Query for a board's latest `curate` run timestamps (`runs_board_kind_state_ended`).
+pub(crate) const LATEST_BOARD_CURATE_TIMES_SQL: &str = "\
+    SELECT \
+        MAX(CASE WHEN state = 'succeeded' THEN COALESCE(ended_at, started_at, created_at) END), \
+        MAX(CASE WHEN state IN ('succeeded', 'failed', 'orphaned', 'preempted') \
+            THEN COALESCE(ended_at, started_at, created_at) END) \
+    FROM runs \
+    WHERE board = ?1 AND kind = 'curate'";
+
 /// Returns `(last_succeeded_ms, last_attempt_ms)` for `RunKind::Curate` runs on `board`.
 fn latest_board_curate_times(
     cx: &Ctx<'_>,
@@ -3194,14 +3203,7 @@ fn latest_board_curate_times(
 ) -> Result<(Option<i64>, Option<i64>)> {
     let row: (Option<i64>, Option<i64>) = cx
         .db
-        .prepare_cached(
-            "SELECT \
-                 MAX(CASE WHEN state = 'succeeded' THEN COALESCE(ended_at, started_at, created_at) END), \
-                 MAX(CASE WHEN state IN ('succeeded', 'failed', 'orphaned', 'preempted') \
-                     THEN COALESCE(ended_at, started_at, created_at) END) \
-             FROM runs \
-             WHERE board = ?1 AND kind = 'curate'",
-        )?
+        .prepare_cached(LATEST_BOARD_CURATE_TIMES_SQL)?
         .query_row([board.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))?;
     Ok(row)
 }
@@ -3243,6 +3245,17 @@ fn task_has_goal_review_note_since(cx: &Ctx<'_>, task: &TaskId, since_ms: i64) -
         .query_row(params![task.as_str(), since_ms], |r| r.get(0))?)
 }
 
+/// Query for a board's latest `goal` run timestamps (`runs_board_kind_state_ended`).
+pub(crate) const LATEST_BOARD_GOAL_REVIEW_TIMES_SQL: &str = "\
+    SELECT \
+        MAX(CASE WHEN state = 'succeeded' \
+            THEN COALESCE(started_at, created_at) END), \
+        MAX(CASE WHEN state IN ('succeeded', 'orphaned', 'preempted') \
+                      OR (state IN ('failed', 'cancelled') AND started_at IS NOT NULL) \
+            THEN COALESCE(ended_at, started_at, created_at) END) \
+    FROM runs \
+    WHERE board = ?1 AND kind = 'goal'";
+
 /// Returns `(last_succeeded_started_ms, last_cooldown_ms)` for goal reviews on `board`:
 /// - `last_succeeded_started_ms` combines succeeded managed `goal` runs
 ///   (`COALESCE(started_at, created_at)`) with legacy `board_updated` goal events so
@@ -3259,16 +3272,7 @@ fn latest_board_goal_review_times(
 ) -> Result<(Option<i64>, Option<i64>)> {
     let (run_started, run_cooldown): (Option<i64>, Option<i64>) = cx
         .db
-        .prepare_cached(
-            "SELECT \
-                 MAX(CASE WHEN state = 'succeeded' \
-                     THEN COALESCE(started_at, created_at) END), \
-                 MAX(CASE WHEN state IN ('succeeded', 'orphaned', 'preempted') \
-                               OR (state IN ('failed', 'cancelled') AND started_at IS NOT NULL) \
-                     THEN COALESCE(ended_at, started_at, created_at) END) \
-             FROM runs \
-             WHERE board = ?1 AND kind = 'goal'",
-        )?
+        .prepare_cached(LATEST_BOARD_GOAL_REVIEW_TIMES_SQL)?
         .query_row([board.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))?;
     let event_at: Option<i64> = cx
         .db
@@ -3321,7 +3325,7 @@ pub(crate) fn count_review_and_deploy_backlogs(
     let mut pre_merge: HashMap<BoardSlug, usize> = HashMap::new();
     let mut post_merge_deploy: HashMap<BoardSlug, usize> = HashMap::new();
     for task in review_tasks {
-        let is_post_merge_deploy = match standing_review_pass(cx, &task.id)? {
+        let is_post_merge_deploy = match standing_review_pass_for_task(cx, task)? {
             Some(pass) => {
                 has_after_merge_checks(&pass.text)
                     && after_merge_ready_at(cx, &task.id, pass.id)?.is_some()
@@ -3847,6 +3851,14 @@ fn load_latest_succeeded_run(
     Ok(row)
 }
 
+/// Query for a board's latest succeeded managed run of a given kind
+/// (`runs_board_kind_state_ended`).
+pub(crate) const LATEST_BOARD_SUCCEEDED_RUN_SQL: &str = "\
+    SELECT id, board, task_id, COALESCE(ended_at, updated_at) AS ended_at, rowid \
+    FROM runs \
+    WHERE origin = 'managed' AND board = ?1 AND kind = ?2 AND state = 'succeeded' \
+    ORDER BY COALESCE(ended_at, updated_at) DESC, rowid DESC LIMIT 1";
+
 fn succeeded_is_after_fail(
     cx: &Ctx<'_>,
     succ: &SucceededRunRef,
@@ -4002,10 +4014,7 @@ fn llm_spawn_fail_backoff(
     } else {
         load_latest_succeeded_run(
             cx,
-            "SELECT id, board, task_id, COALESCE(ended_at, updated_at) AS ended_at, rowid \
-             FROM runs \
-             WHERE origin = 'managed' AND board = ?1 AND kind = ?2 AND state = 'succeeded' \
-             ORDER BY COALESCE(ended_at, updated_at) DESC, rowid DESC LIMIT 1",
+            LATEST_BOARD_SUCCEEDED_RUN_SQL,
             cand.board.as_str(),
             &kind_str,
         )?

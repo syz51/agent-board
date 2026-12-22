@@ -828,7 +828,17 @@ coordinator lease, and its holder the board's coordinator.
 
 Threads start in the board's project: the device's `[projects]` folder for the task's
 repo; a board none of whose repos is mapped there, such as a feedback board with no repo,
-uses the folder `[board_projects]` names for its slug. Optional `[project_base_branches]`
+uses the folder `[board_projects]` names for its slug. When `board board update <slug>
+--autopilot true` turns autopilot on, it checks this device's `config.toml` for each of
+the board's repositories (and `[board_projects]`) and prints the missing-project warning
+naming the missing repository and `config.toml` path when absent or gone on disk. When
+the dispatcher (`board watch`, in either legacy board-lease or pull-dispatch mode) holds
+dispatch for a board because this device lacks its local project folder, it writes a Trail
+Rule hold once per spell (`$BOARD_HOME/state/device-holds.jsonl` with `kind:
+"missing_project"`, or `$BOARD_HOME/state/daemon-drops.jsonl` when cancelling a pull-claimed
+run) and keeps the active warning in `$BOARD_HOME/state/dispatcher-warnings.json` until the
+folder resolves; `board status --board <slug>` (and `board status`) surfaces that warning
+and clears it as soon as the path is present. Optional `[project_base_branches]`
 overrides the base branch per normalized repo key (or board slug as fallback) for fork
 repositories whose `origin/HEAD` mirrors an upstream branch. Each reconcile first re-reads
 `config.toml` when its text changed: new `[projects]`, `[board_projects]`,

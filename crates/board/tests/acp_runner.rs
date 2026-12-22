@@ -37,6 +37,8 @@ fn fixed_clock(ts: &str) -> Clock {
 /// - `FAKE_ACP_IGNORE_CANCEL=1`: traps `SIGTERM`, spawns a `SIGTERM`-ignoring grandchild, logs
 ///   `cancel.seen` on `session/cancel`, and refuses to exit until `SIGKILL`.
 /// - `FAKE_ACP_HANG_PROMPT=1`: spawns a grandchild and never answers `session/prompt`.
+/// - `FAKE_ACP_CLOSE_STDIN_ON_SESSION_NEW=1`: closes stdin before replying to `session/new`
+///   (and sleeps until torn down) so `send_session_prompt` deterministically hits `EPIPE`.
 fn write_fake_acp_server(dir: &Path) -> PathBuf {
     let path = dir.join("fake-acp-agent");
     let script = r#"#!/bin/sh
@@ -101,6 +103,13 @@ while IFS= read -r line; do
             printf '%s\n' "$n" > "$STATE_DIR/session_seq"
             current_session="acp-sess-$n"
             printf '%s\n' "$current_session" >> "$STATE_DIR/sessions"
+            if [ "${FAKE_ACP_CLOSE_STDIN_ON_SESSION_NEW:-0}" = "1" ]; then
+                printf '%s\n' "$$" > "$STATE_DIR/child.pid"
+                exec <&-
+                printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$id" "$current_session"
+                sleep 30
+                exit 0
+            fi
             printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$id" "$current_session"
             ;;
         *'"method":"session/load"'*)
@@ -1378,4 +1387,118 @@ async fn close_tears_down_idle_acp_child_process_and_evicts_session_slot() {
         !home.state_dir().join("runner-cancels.jsonl").exists(),
         "normal Runner::close must not write runner-cancels.jsonl"
     );
+}
+
+#[tokio::test]
+async fn spawn_marks_local_run_failed_with_no_pid_when_send_session_prompt_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    let workdir = dir.path().join("work");
+    let fake_state = dir.path().join("fake-state");
+    std::fs::create_dir_all(&workdir).unwrap();
+    std::fs::create_dir_all(&fake_state).unwrap();
+    let script = write_fake_acp_server(dir.path());
+    let db = LocalDb::open_for_home(&home).unwrap();
+
+    let mut env = BTreeMap::new();
+    env.insert(
+        "FAKE_ACP_DIR".to_owned(),
+        fake_state.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "FAKE_ACP_CLOSE_STDIN_ON_SESSION_NEW".to_owned(),
+        "1".to_owned(),
+    );
+
+    let runner = AcpRunner::new(
+        AcpRunnerConfig {
+            bin: Some(script),
+            args: vec![],
+            env,
+            ..AcpRunnerConfig::default()
+        },
+        home.clone(),
+        db.clone(),
+    )
+    .with_clock(fixed_clock("2026-11-26T09:00:00Z"))
+    .with_cancel_grace(Duration::from_millis(100));
+
+    let spec = RunSpec {
+        run_id: "run-prompt-send-fail".to_owned(),
+        title: "Prompt send failure".to_owned(),
+        prompt: "This write must hit broken pipe".to_owned(),
+        model: None,
+        worktree: None,
+        metadata: BTreeMap::from([
+            ("board".to_owned(), "agent-board".to_owned()),
+            ("kind".to_owned(), "worker".to_owned()),
+        ]),
+    };
+
+    let err = runner
+        .spawn(&spec, &workdir)
+        .await
+        .expect_err("spawn must fail when send_session_prompt hits closed stdin");
+    assert!(
+        format!("{err:#}").contains("writing ACP JSON-RPC message to stdin")
+            || format!("{err:#}").contains("flushing ACP JSON-RPC stdin"),
+        "unexpected spawn error: {err:#}"
+    );
+
+    // Child process must have been torn down cleanly.
+    let child_pid: u32 = std::fs::read_to_string(fake_state.join("child.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        !pid_alive(child_pid),
+        "ACP child pid {child_pid} should be dead after failed spawn teardown"
+    );
+
+    // local_runs must not remain Running with a dead PID; it must be Failed with pid = None.
+    let rec = db
+        .get_local_run("run-prompt-send-fail")
+        .unwrap()
+        .expect("persist_spawn_in_db created the local_runs row before send_session_prompt");
+    assert_eq!(rec.state, LocalRunState::Failed);
+    assert_eq!(rec.pid, None);
+    assert_eq!(rec.session_id.as_deref(), Some("acp-sess-1"));
+
+    // Also verify the pre-inserted Starting row path (such as start_worker).
+    let pre_run_id = "run-prompt-send-fail-preexisting";
+    let pre_ts: Timestamp = "2026-11-26T08:59:00Z".parse().unwrap();
+    db.upsert_local_run(&board::local_db::LocalRunRecord {
+        run_id: pre_run_id.to_owned(),
+        task_id: None,
+        board: "agent-board".parse().unwrap(),
+        kind: "worker".to_owned(),
+        runner: "acp".to_owned(),
+        session_id: None,
+        worktree_path: Some(workdir.clone()),
+        branch: None,
+        cost_units: 2,
+        pid: None,
+        state: LocalRunState::Starting,
+        lease_expires_at: None,
+        created_at: pre_ts,
+        updated_at: pre_ts,
+        meta_json: None,
+    })
+    .unwrap();
+    let pre_spec = RunSpec {
+        run_id: pre_run_id.to_owned(),
+        ..spec
+    };
+    runner
+        .spawn(&pre_spec, &workdir)
+        .await
+        .expect_err("spawn must fail on pre-existing row too");
+    let pre_rec = db
+        .get_local_run(pre_run_id)
+        .unwrap()
+        .expect("pre-existing local_runs row remains present");
+    assert_eq!(pre_rec.state, LocalRunState::Failed);
+    assert_eq!(pre_rec.pid, None);
+    assert_eq!(pre_rec.session_id.as_deref(), Some("acp-sess-2"));
 }
