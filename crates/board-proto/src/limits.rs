@@ -7,6 +7,8 @@ pub const ASK_OPTION_CHARS_MAX: usize = 60;
 pub const APPROVAL_SAID_CHARS_MAX: usize = 500;
 /// Longest evidence value (a check command, commit, PR or artifact), in characters.
 pub const EVIDENCE_VALUE_CHARS_MAX: usize = 500;
+/// Most evidence items (checks, commits, PRs and artifacts combined) accepted by `task_done`.
+pub const EVIDENCE_ITEMS_MAX: usize = 20;
 /// Longest agent title (a thread's title), in characters.
 pub const AGENT_TITLE_CHARS_MAX: usize = 200;
 /// Longest native id value, in characters.

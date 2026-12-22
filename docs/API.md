@@ -870,7 +870,8 @@ approval for another board is not one. An agent that has no such approval asks (
   refused with 400 `invalid_transition` until the ask is answered or withdrawn and the
   blocker is done or removed, so no ask stays open and no waiting task becomes ready
   early. 400 `evidence_required` without evidence, or with `check` evidence missing
-  `exit_code`. The `task_done` event carries the evidence. An optional `summary` (1 to 1,500
+  `exit_code`; 400 `invalid` with more than 20 evidence items (`EVIDENCE_ITEMS_MAX`).
+  The `task_done` event carries the evidence. An optional `summary` (1 to 1,500
   characters, `SUMMARY_CHARS_MAX`) tells the user what changed and what they should know;
   it is stored on the task (`Task.summary`, absent without one) and listed in "Updates".
   It is not in the event; `task_show` shows it among the text written by other agents.

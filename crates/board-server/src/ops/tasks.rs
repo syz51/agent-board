@@ -2,10 +2,10 @@ use std::collections::{HashSet, VecDeque};
 
 use board_proto::{
     AddNote, AgentId, AgentState, ApprovedTaskTake, Board, BoardSlug, BoardStatus, ConflictKeySpec,
-    CreateTask, DeviceName, DoneTask, ErrorCode, EventType, EvidenceKind, Note, NoteKind, Priority,
-    RankTasks, RankedTasks, ResourceWeight, SUMMARY_CHARS_MAX, TASKS_Q_CHARS_MAX,
-    TASKS_Q_WORDS_MAX, TaintEffect, TaintToleration, Task, TaskAffinity, TaskId, TaskOrigin,
-    TaskSize, TaskStatus, Timestamp, UpdateTask,
+    CreateTask, DeviceName, DoneTask, EVIDENCE_ITEMS_MAX, ErrorCode, EventType, EvidenceKind, Note,
+    NoteKind, Priority, RankTasks, RankedTasks, ResourceWeight, SUMMARY_CHARS_MAX,
+    TASKS_Q_CHARS_MAX, TASKS_Q_WORDS_MAX, TaintEffect, TaintToleration, Task, TaskAffinity, TaskId,
+    TaskOrigin, TaskSize, TaskStatus, Timestamp, UpdateTask,
 };
 use chrono::{DateTime, TimeDelta};
 use rusqlite::{OptionalExtension, params};
@@ -335,9 +335,9 @@ pub(crate) fn validate_done(req: &DoneTask, id: &TaskId) -> Result<()> {
             "send at least one evidence item: a check with its exit_code, a commit, a pr or an artifact",
         ));
     }
-    if req.evidence.len() > 20 {
+    if req.evidence.len() > EVIDENCE_ITEMS_MAX {
         return Err(invalid(
-            "at most 20 evidence items",
+            format!("at most {EVIDENCE_ITEMS_MAX} evidence items"),
             "send the checks and commits that show the acceptance is met",
         ));
     }

@@ -1,4 +1,4 @@
-use board_proto::TaskStatus;
+use board_proto::{EVIDENCE_ITEMS_MAX, TaskStatus};
 use chrono::TimeDelta;
 use serde_json::{Value, json};
 
@@ -641,6 +641,36 @@ async fn done_requires_evidence() {
     let detail = t.ok("GET", &format!("/v1/tasks/{id}"), None, None).await;
     assert_eq!(detail["evidence"][0]["exit_code"], 0);
     assert_eq!(detail["evidence"][0]["agent"], A);
+}
+
+#[tokio::test]
+async fn done_enforces_evidence_items_max() {
+    let t = setup().await;
+    let id = task_in(&t, TaskStatus::Doing).await;
+
+    let mut over: Vec<Value> = (0..EVIDENCE_ITEMS_MAX)
+        .map(|i| json!({ "kind": "commit", "value": format!("abc{i:04}") }))
+        .collect();
+    over.push(json!({ "kind": "artifact", "value": "target/report.html" }));
+
+    let (s, v) = t.done(A, &id, Value::Array(over)).await;
+    assert_eq!((s.as_u16(), v["code"].as_str()), (400, Some("invalid")));
+    assert_eq!(
+        v["message"].as_str(),
+        Some(format!("at most {EVIDENCE_ITEMS_MAX} evidence items").as_str())
+    );
+
+    let at_cap: Vec<Value> = (0..EVIDENCE_ITEMS_MAX)
+        .map(|i| match i % 4 {
+            0 => json!({ "kind": "check", "value": format!("check {i}"), "exit_code": 0 }),
+            1 => json!({ "kind": "commit", "value": format!("abc{i:04}") }),
+            2 => json!({ "kind": "pr", "value": format!("https://example.com/pr/{i}") }),
+            _ => json!({ "kind": "artifact", "value": format!("target/out-{i}.txt") }),
+        })
+        .collect();
+    let (s, v) = t.done(A, &id, Value::Array(at_cap)).await;
+    assert!(s.is_success(), "{v}");
+    assert_eq!(v["status"], "done");
 }
 
 #[tokio::test]
