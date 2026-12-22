@@ -225,6 +225,10 @@ const LLM_SPAWN_BACKOFF_STREAK_RESET: TimeDelta = TimeDelta::hours(1);
 pub struct Timing {
     /// The boards are reconciled this often.
     pub reconcile_every: Duration,
+    /// Local `t3:` interactive agents marked `running` are synced against T3's live thread
+    /// status this often so interrupted or archived threads flip to `idle`/`ended` within
+    /// seconds instead of waiting for `reconcile_every`.
+    pub local_t3_sync_every: Duration,
     /// Queued wake-ups are sent this often.
     pub flush_every: Duration,
     /// Device heartbeats (`PUT /v1/devices/{name}/heartbeat`) are sent this often.
@@ -249,6 +253,7 @@ impl Default for Timing {
     fn default() -> Self {
         Self {
             reconcile_every: Duration::from_secs(60),
+            local_t3_sync_every: Duration::from_secs(5),
             flush_every: Duration::from_secs(3),
             heartbeat_every: HEARTBEAT_EVERY,
             stream_idle: Duration::from_secs(45),
@@ -3206,7 +3211,7 @@ impl<T: T3 + 'static> Daemon<T> {
         self.dispatch_renewed
             .retain(|slug, _| boards.contains_key(slug));
         self.reconcile_stale_local_runs(now).await;
-        self.reconcile_local_t3_agents_budgeted(now, reconcile_deadline)
+        self.reconcile_local_t3_agents_budgeted(now, reconcile_deadline, true)
             .await;
         self.sync_resource_ledger(now);
         self.save_at(now)
@@ -3525,7 +3530,7 @@ impl<T: T3 + 'static> Daemon<T> {
             tracing::warn!("flushing telemetry outbox: {err:#}");
         }
         self.cleanup_ended_worktrees(now).await;
-        self.reconcile_local_t3_agents_budgeted(now, reconcile_deadline)
+        self.reconcile_local_t3_agents_budgeted(now, reconcile_deadline, true)
             .await;
         self.state
             .merges
@@ -7021,8 +7026,8 @@ impl<T: T3 + 'static> Daemon<T> {
 
     /// Reconciles local `t3:` interactive agents registered on this device against T3's live
     /// thread status so interrupted, archived, or deleted T3 threads transition to `ended` or
-    /// `idle` within one reconcile pass instead of waiting `owner_left_secs` (1 hour) for
-    /// server-side `end_unseen`.
+    /// `idle` promptly instead of waiting `owner_left_secs` (1 hour) for server-side
+    /// `end_unseen`.
     ///
     /// Covers both:
     /// - Local `t3:` agents currently marked `running` on the server (excluding active managed
@@ -7032,15 +7037,28 @@ impl<T: T3 + 'static> Daemon<T> {
     pub async fn reconcile_local_t3_agents(&mut self, now: Timestamp) -> usize {
         const LOCAL_T3_SYNC_BUDGET: Duration = Duration::from_secs(10);
         let deadline = tokio::time::Instant::now() + LOCAL_T3_SYNC_BUDGET;
-        self.reconcile_local_t3_agents_budgeted(now, deadline).await
+        self.reconcile_local_t3_agents_budgeted(now, deadline, true)
+            .await
+    }
+
+    /// Fast-cadence local T3 sync for `running` local `t3:` interactive agents only (a single
+    /// `GET /v1/agents?state=running` probe when none are running), called on
+    /// [`Timing::local_t3_sync_every`] so interrupted or archived threads flip to `idle`/`ended`
+    /// within seconds.
+    pub async fn reconcile_local_t3_running_agents(&mut self, now: Timestamp) -> usize {
+        const FAST_SYNC_BUDGET: Duration = Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + FAST_SYNC_BUDGET;
+        self.reconcile_local_t3_agents_budgeted(now, deadline, false)
+            .await
     }
 
     async fn reconcile_local_t3_agents_budgeted(
         &mut self,
         now: Timestamp,
         reconcile_deadline: tokio::time::Instant,
+        include_idle_owners: bool,
     ) -> usize {
-        const LOCAL_T3_IDLE_GRACE: TimeDelta = TimeDelta::seconds(30);
+        const LOCAL_T3_IDLE_GRACE: TimeDelta = TimeDelta::seconds(5);
         const LOCAL_T3_SYNC_LIMIT: usize = 32;
         const LOCAL_T3_SYNC_BUDGET: Duration = Duration::from_secs(10);
         let sync_deadline =
@@ -7072,49 +7090,52 @@ impl<T: T3 + 'static> Daemon<T> {
             .collect();
         let mut seen_ids: BTreeSet<AgentId> = candidates.iter().map(|a| a.id.clone()).collect();
 
-        // Also check `idle` local T3 agents that still own an active task (`doing`, `review`,
-        // or `blocked`) so archiving an idle thread in T3 marks it `ended` promptly too.
-        // Batch via a single `GET /v1/agents?state=idle` rather than N per-owner lookups.
-        let mut idle_owners: BTreeSet<AgentId> = BTreeSet::new();
-        for status in [TaskStatus::Doing, TaskStatus::Review, TaskStatus::Blocked] {
-            if let Ok(tasks) = self
-                .client()
-                .tasks(&TaskQuery {
-                    status: Some(status),
-                    limit: Some(200),
-                    ..Default::default()
-                })
-                .await
-            {
-                for task in tasks {
-                    if let Some(owner) = task.owner
-                        && owner.source() == AgentSource::T3
-                        && !seen_ids.contains(&owner)
-                        && !self.is_tracked_managed_agent(&owner)
-                    {
-                        idle_owners.insert(owner);
+        // On full reconcile passes, also check `idle` local T3 agents that still own an active
+        // task (`doing`, `review`, or `blocked`) so archiving an idle thread in T3 marks it
+        // `ended` promptly too. Batch via a single `GET /v1/agents?state=idle` rather than N
+        // per-owner lookups.
+        if include_idle_owners {
+            let mut idle_owners: BTreeSet<AgentId> = BTreeSet::new();
+            for status in [TaskStatus::Doing, TaskStatus::Review, TaskStatus::Blocked] {
+                if let Ok(tasks) = self
+                    .client()
+                    .tasks(&TaskQuery {
+                        status: Some(status),
+                        limit: Some(200),
+                        ..Default::default()
+                    })
+                    .await
+                {
+                    for task in tasks {
+                        if let Some(owner) = task.owner
+                            && owner.source() == AgentSource::T3
+                            && !seen_ids.contains(&owner)
+                            && !self.is_tracked_managed_agent(&owner)
+                        {
+                            idle_owners.insert(owner);
+                        }
                     }
                 }
             }
-        }
-        if !idle_owners.is_empty()
-            && candidates.len() < LOCAL_T3_SYNC_LIMIT
-            && let Ok(idle_agents) = self
-                .client()
-                .agents_with_state(None, Some(AgentState::Idle))
-                .await
-        {
-            for info in idle_agents {
-                if candidates.len() >= LOCAL_T3_SYNC_LIMIT {
-                    break;
-                }
-                if info.device == self.ctx.device
-                    && info.state == AgentState::Idle
-                    && idle_owners.contains(&info.id)
-                    && info.paused_until.is_none_or(|until| until <= now)
-                    && seen_ids.insert(info.id.clone())
-                {
-                    candidates.push(info);
+            if !idle_owners.is_empty()
+                && candidates.len() < LOCAL_T3_SYNC_LIMIT
+                && let Ok(idle_agents) = self
+                    .client()
+                    .agents_with_state(None, Some(AgentState::Idle))
+                    .await
+            {
+                for info in idle_agents {
+                    if candidates.len() >= LOCAL_T3_SYNC_LIMIT {
+                        break;
+                    }
+                    if info.device == self.ctx.device
+                        && info.state == AgentState::Idle
+                        && idle_owners.contains(&info.id)
+                        && info.paused_until.is_none_or(|until| until <= now)
+                        && seen_ids.insert(info.id.clone())
+                    {
+                        candidates.push(info);
+                    }
                 }
             }
         }
@@ -12648,6 +12669,7 @@ impl Shutdown {
 enum Step {
     Event(String),
     Flush,
+    LocalT3Sync,
     Reconcile,
     Heartbeat,
 }
@@ -12661,6 +12683,8 @@ impl<T: T3 + 'static> Daemon<T> {
         let first = self.timing.reconnect_first;
         let mut delay = first;
         let mut reconcile_tick = tokio::time::interval(self.timing.reconcile_every);
+        let mut local_t3_sync_tick = tokio::time::interval(self.timing.local_t3_sync_every);
+        local_t3_sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut flush_tick = tokio::time::interval(self.timing.flush_every);
         let mut heartbeat_tick = tokio::time::interval(self.timing.heartbeat_every);
         let mut reconcile_needed = false;
@@ -12677,6 +12701,7 @@ impl<T: T3 + 'static> Daemon<T> {
             return self.stop().await;
         }
         reconcile_tick.reset();
+        local_t3_sync_tick.reset();
         heartbeat_tick.reset();
         loop {
             let client = self.client().clone();
@@ -12716,6 +12741,7 @@ impl<T: T3 + 'static> Daemon<T> {
                                 None => break,
                             },
                             _ = flush_tick.tick() => Step::Flush,
+                            _ = local_t3_sync_tick.tick() => Step::LocalT3Sync,
                             _ = reconcile_tick.tick() => Step::Reconcile,
                             _ = heartbeat_tick.tick() => Step::Heartbeat,
                             () = shutdown.wait() => return self.stop().await,
@@ -12744,6 +12770,7 @@ impl<T: T3 + 'static> Daemon<T> {
                 let step = tokio::select! {
                     () = &mut reopen => break,
                     _ = flush_tick.tick() => Step::Flush,
+                    _ = local_t3_sync_tick.tick() => Step::LocalT3Sync,
                     _ = reconcile_tick.tick() => Step::Reconcile,
                     _ = heartbeat_tick.tick() => Step::Heartbeat,
                     () = shutdown.wait() => return self.stop().await,
@@ -12782,6 +12809,9 @@ impl<T: T3 + 'static> Daemon<T> {
                 }
                 self.flush((self.clock)()).await;
                 self.save()?;
+            }
+            Step::LocalT3Sync => {
+                self.reconcile_local_t3_running_agents(now).await;
             }
             Step::Reconcile => {
                 *reconcile_needed |= self.retry_failed(now).await;

@@ -8391,3 +8391,479 @@ fn reserve_exempt_board_allows_antigravity_pre_tool_use_under_hard_reserve_while
         "non-exempt board PreToolUse must deny under breached hard reserve: {nm_reply}"
     );
 }
+
+#[test]
+fn post_tool_use_t3_thread_interrupt_and_organize_sync_local_children_and_unblock_parent_patch() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let clock = std::sync::Arc::new(board_server::ManualClock::new(
+        "2026-12-22T12:00:00Z".parse().unwrap(),
+    ));
+    let db_path = dir.path().join("board.db");
+    let db = board_server::Db::open(&db_path).unwrap();
+    let user_token =
+        board_server::create_device(&db_path, &"admin".parse().unwrap(), true).unwrap();
+    let dev_token = board_server::create_device(&db_path, &"mac".parse().unwrap(), false).unwrap();
+    let cfg = board_server::ServerConfig::new(&db_path);
+    let state = board_server::AppState::new(db, &cfg, clock.clone());
+    let (server_url, _server_handle) = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, board_server::app(state)).await;
+        });
+        (format!("http://{addr}"), handle)
+    });
+
+    let parent_tid = "mcp:parent-coord-1";
+    let child_int_tid = "mcp:child-int-1";
+    let child_arch_tid = "mcp:child-arch-2";
+    let child_settle_tid = "mcp:child-settle-3";
+    let child_pin_tid = "mcp:child-pin-4";
+    let child_unreg_tid = "mcp:child-unreg-5";
+
+    let parent_agent = format!("t3:{parent_tid}");
+    let child_int_agent = format!("t3:{child_int_tid}");
+    let child_arch_agent = format!("t3:{child_arch_tid}");
+    let child_settle_agent = format!("t3:{child_settle_tid}");
+    let child_pin_agent = format!("t3:{child_pin_tid}");
+
+    // Seed local T3 statev2.sqlite with all child threads.
+    let t3_db = dir.path().join("t3-statev2.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&t3_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE orchestration_v2_projection_threads (
+                 thread_id TEXT PRIMARY KEY,
+                 default_provider TEXT NOT NULL,
+                 provider_instance_id TEXT,
+                 archived_at TEXT,
+                 deleted_at TEXT,
+                 payload_json TEXT NOT NULL
+             );
+             CREATE TABLE orchestration_v2_projection_runs (
+                 run_id TEXT PRIMARY KEY,
+                 thread_id TEXT NOT NULL,
+                 status TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+        // child_int_tid starts genuinely BUSY (status = 'running').
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?1, 'antigravity', 'antigravity', NULL, NULL, '{}')",
+            [child_int_tid],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runs VALUES ('run-int-1', ?1, 'running')",
+            [child_int_tid],
+        )
+        .unwrap();
+        // child_arch_tid is archived & not busy.
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?1, 'claude', 'claudeAgent', '2026-12-22T12:00:05Z', NULL, '{}')",
+            [child_arch_tid],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runs VALUES ('run-arch-1', ?1, 'completed')",
+            [child_arch_tid],
+        )
+        .unwrap();
+        // child_settle_tid is not busy (completed) & not archived.
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?1, 'claude', 'claudeAgent', NULL, NULL, '{}')",
+            [child_settle_tid],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runs VALUES ('run-settle-1', ?1, 'completed')",
+            [child_settle_tid],
+        )
+        .unwrap();
+        // child_pin_tid is not busy, used to verify non-sync organize action (`pin`) does nothing.
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?1, 'claude', 'claudeAgent', NULL, NULL, '{}')",
+            [child_pin_tid],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runs VALUES ('run-pin-1', ?1, 'completed')",
+            [child_pin_tid],
+        )
+        .unwrap();
+        // child_unreg_tid is not busy in T3, but never registered on agent-board.
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?1, 'claude', 'claudeAgent', NULL, NULL, '{}')",
+            [child_unreg_tid],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runs VALUES ('run-unreg-1', ?1, 'interrupted')",
+            [child_unreg_tid],
+        )
+        .unwrap();
+    }
+
+    let home = dir.path().join("home");
+    let repo_parent = dir.path().join("work");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&repo_parent).unwrap();
+    std::fs::write(
+        home.join("config.toml"),
+        format!(
+            "server = {server_url:?}\ndevice = \"mac\"\n\n[schedules]\nt3_state_db = {:?}\n",
+            t3_db.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    std::fs::write(home.join("token"), format!("{dev_token}\n")).unwrap();
+    let repo = common::git_repo(&repo_parent, "https://github.com/o/fastsync.git");
+
+    // Seed board, register parent and running children, and have child_int claim a task.
+    let task_id: String = rt.block_on(async {
+        let http = reqwest::Client::new();
+        let r = http
+            .post(format!("{server_url}/v1/boards"))
+            .bearer_auth(&user_token)
+            .json(&json!({ "slug": "fastsync", "title": "Fast Sync", "repos": ["github.com/o/fastsync"] }))
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success());
+
+        for (aid, parent) in [
+            (&parent_agent, None),
+            (&child_int_agent, Some(parent_tid)),
+            (&child_arch_agent, Some(parent_tid)),
+            (&child_settle_agent, Some(parent_tid)),
+            (&child_pin_agent, Some(parent_tid)),
+        ] {
+            let mut native_ids = serde_json::Map::new();
+            native_ids.insert(
+                "t3_thread".into(),
+                Value::String(aid.strip_prefix("t3:").unwrap().to_owned()),
+            );
+            if let Some(p) = parent {
+                native_ids.insert("t3_parent".into(), Value::String(p.to_owned()));
+            }
+            let r = http
+                .post(format!("{server_url}/v1/agents"))
+                .bearer_auth(&dev_token)
+                .header("X-Board-Agent", aid)
+                .json(&json!({
+                    "id": aid,
+                    "device": "mac",
+                    "runtime": "antigravity",
+                    "role": "worker",
+                    "repo": "github.com/o/fastsync",
+                    "native_ids": native_ids,
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+        }
+
+        let created: Value = http
+            .post(format!("{server_url}/v1/tasks"))
+            .bearer_auth(&dev_token)
+            .header("X-Board-Agent", &child_int_agent)
+            .json(&json!({
+                "board": "fastsync",
+                "title": "Child work",
+                "agent": child_int_agent,
+                "claim": true,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        created["id"].as_str().unwrap().to_owned()
+    });
+
+    let get_state = |aid: &str| -> String {
+        rt.block_on(async {
+            let v: Value = reqwest::Client::new()
+                .get(format!("{server_url}/v1/agents/{}", enc(aid)))
+                .bearer_auth(&dev_token)
+                .header("X-Board-Agent", &parent_agent)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            v["state"].as_str().unwrap().to_owned()
+        })
+    };
+    let patch_open = || -> reqwest::StatusCode {
+        rt.block_on(async {
+            reqwest::Client::new()
+                .patch(format!("{server_url}/v1/tasks/{task_id}"))
+                .bearer_auth(&dev_token)
+                .header("X-Board-Agent", &parent_agent)
+                .json(&json!({ "status": "open", "agent": parent_agent, "version": 1 }))
+                .send()
+                .await
+                .unwrap()
+                .status()
+        })
+    };
+    let run_post_tool_use = |runtime: &str, body: Value| {
+        let out = board(
+            &home,
+            &repo,
+            &[
+                T3_SHARE,
+                ("BOARD_TOKEN", dev_token.as_str()),
+                ("T3CODE_THREAD_ID", parent_tid),
+            ],
+            &["hook", "post-tool-use", "--runtime", runtime],
+            &body.to_string(),
+        );
+        assert!(out.status.success(), "{}", stderr(&out));
+    };
+
+    // 1. While child_int is busy in T3, PostToolUse(t3_thread_interrupt) must NOT flip it to
+    //    idle, and parent's PATCH status=open stays 403 forbidden.
+    assert_eq!(patch_open(), reqwest::StatusCode::FORBIDDEN);
+    run_post_tool_use(
+        "claude",
+        json!({
+            "session_id": "sess-parent",
+            "cwd": repo,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "mcp__t3-code__t3_thread_interrupt",
+            "tool_input": { "threadId": child_int_tid },
+            "tool_response": { "status": "ok" },
+        }),
+    );
+    assert_eq!(
+        get_state(&child_int_agent),
+        "running",
+        "genuinely busy child must stay running"
+    );
+    assert_eq!(patch_open(), reqwest::StatusCode::FORBIDDEN);
+
+    // 2. Child stops in T3 (`interrupted`, no longer busy); Antigravity PostToolUse for
+    //    `mcp_t3-code_tool_call` (`t3_thread_interrupt` with T3 link URL) immediately syncs
+    //    child_int to `idle`, unblocking parent's PATCH status=open!
+    {
+        let conn = rusqlite::Connection::open(&t3_db).unwrap();
+        conn.execute(
+            "UPDATE orchestration_v2_projection_runs SET status = 'interrupted' WHERE run_id = 'run-int-1'",
+            [],
+        )
+        .unwrap();
+    }
+    run_post_tool_use(
+        "antigravity",
+        json!({
+            "conversationId": "conv-parent",
+            "workingDirectory": repo,
+            "toolCall": {
+                "id": "call-int-1",
+                "name": "mcp_t3-code_tool_call",
+                "args": {
+                    "name": "\"t3_thread_interrupt\"",
+                    "arguments": json!({
+                        "threadId": format!("https://app.t3.codes/threads/env-local/{}", enc(child_int_tid))
+                    }).to_string(),
+                }
+            }
+        }),
+    );
+    assert_eq!(
+        get_state(&child_int_agent),
+        "idle",
+        "interrupted non-busy child must immediately sync running -> idle"
+    );
+    assert_eq!(
+        patch_open(),
+        reqwest::StatusCode::OK,
+        "parent PATCH status=open must succeed immediately after PostToolUse sync"
+    );
+
+    // 3. PostToolUse for t3_thread_organize(action="archive") flips running archived child -> ended.
+    run_post_tool_use(
+        "claude",
+        json!({
+            "session_id": "sess-parent",
+            "cwd": repo,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "mcp__t3-code__t3_thread_organize",
+            "tool_input": { "threadId": child_arch_tid, "action": "archive" },
+            "tool_response": { "archived": true },
+        }),
+    );
+    assert_eq!(
+        get_state(&child_arch_agent),
+        "ended",
+        "archived child must immediately sync running -> ended"
+    );
+
+    // 4. PostToolUse for t3_thread_organize(action="settle") flips running non-busy child -> idle.
+    run_post_tool_use(
+        "claude",
+        json!({
+            "session_id": "sess-parent",
+            "cwd": repo,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "mcp__t3-code__t3_thread_organize",
+            "tool_input": { "threadId": child_settle_tid, "action": "settle" },
+            "tool_response": { "settled": true },
+        }),
+    );
+    assert_eq!(
+        get_state(&child_settle_agent),
+        "idle",
+        "settled non-busy child must immediately sync running -> idle"
+    );
+
+    // 5. PostToolUse for t3_thread_organize(action="pin") leaves child untouched (`running`).
+    run_post_tool_use(
+        "claude",
+        json!({
+            "session_id": "sess-parent",
+            "cwd": repo,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "mcp__t3-code__t3_thread_organize",
+            "tool_input": { "threadId": child_pin_tid, "action": "pin" },
+            "tool_response": { "pinned": true },
+        }),
+    );
+    assert_eq!(
+        get_state(&child_pin_agent),
+        "running",
+        "non-sync organize action `pin` must not touch child state"
+    );
+
+    // 6. PostToolUse for an unregistered thread probes GET /v1/agents/{id} (404 exempt from
+    //    signals) and records zero `not_found` errors in GET /v1/errors.
+    run_post_tool_use(
+        "claude",
+        json!({
+            "session_id": "sess-parent",
+            "cwd": repo,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "mcp__t3-code__t3_thread_interrupt",
+            "tool_input": { "threadId": child_unreg_tid },
+            "tool_response": { "status": "ok" },
+        }),
+    );
+    let errors: Value = rt.block_on(async {
+        reqwest::Client::new()
+            .get(format!("{server_url}/v1/errors?code=not_found"))
+            .bearer_auth(&user_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    });
+    assert!(
+        errors["signatures"]
+            .as_array()
+            .is_some_and(|arr| arr.is_empty()),
+        "probing unregistered target must not record not_found error signals: {errors}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn post_tool_use_t3_thread_interrupt_uses_t3_bin_fallback_when_configured() {
+    let e = env();
+    let parent_tid = "mcp:parent-cli-1";
+    let child_tid = "mcp:child-cli-2";
+    let child_agent = format!("t3:{child_tid}");
+
+    // Configure an explicit fake `t3_bin` in config.toml so hook queries `t3 thread show`
+    // instead of the host's real statev2.sqlite.
+    let (t3, _, answer) = fake_t3(&e.home, false);
+    let cfg_path = e.home.join("config.toml");
+    let mut cfg = std::fs::read_to_string(&cfg_path).unwrap();
+    cfg.push_str(&format!("\nt3_bin = {:?}\n", t3));
+    std::fs::write(&cfg_path, cfg).unwrap();
+
+    let child_get = format!("GET /v1/agents/{}", enc(&child_agent));
+    let child_state = format!("POST /v1/agents/{}/state", enc(&child_agent));
+    e.stub.on(
+        &child_get,
+        agent_fixture(&child_agent, DEVICE, AgentState::Running),
+    );
+    e.stub.on(
+        &child_state,
+        agent_fixture(&child_agent, DEVICE, AgentState::Idle),
+    );
+
+    let parent_env = [("T3CODE_THREAD_ID", parent_tid)];
+
+    // 1. Fake `t3` reports child is still busy -> no POST /state call.
+    std::fs::write(
+        &answer,
+        json!({
+            "thread": {
+                "threadId": child_tid,
+                "status": "running",
+                "activeRunId": "run-1",
+                "runCount": 1,
+                "archived": false
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    e.hook_env(
+        "post-tool-use",
+        "claude",
+        json!({
+            "session_id": "sess-cli",
+            "cwd": e.repo,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "mcp__t3-code__t3_thread_interrupt",
+            "tool_input": { "threadId": child_tid },
+            "tool_response": { "ok": true }
+        }),
+        &parent_env,
+    );
+    assert!(
+        e.stub.requests_to(&child_state).is_empty(),
+        "busy child from t3_bin must not be flipped to idle"
+    );
+
+    // 2. Fake `t3` reports child is no longer busy -> immediate POST /state {state: "idle"}.
+    std::fs::write(
+        &answer,
+        json!({
+            "thread": {
+                "threadId": child_tid,
+                "status": "interrupted",
+                "activeRunId": null,
+                "runCount": 1,
+                "archived": false
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    e.hook_env(
+        "post-tool-use",
+        "claude",
+        json!({
+            "session_id": "sess-cli",
+            "cwd": e.repo,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "mcp__t3-code__t3_thread_interrupt",
+            "tool_input": { "threadId": child_tid },
+            "tool_response": { "ok": true }
+        }),
+        &parent_env,
+    );
+    let posts = e.stub.requests_to(&child_state);
+    assert_eq!(posts.len(), 1, "expected 1 POST /state: {posts:?}");
+    assert_eq!(posts[0].body["state"], "idle");
+}

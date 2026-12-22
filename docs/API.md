@@ -222,12 +222,16 @@ server's minute sweep deletes older ones.
   Managed runs are never transitioned by agent state hooks.
 - Within a minute of an agent marked `running` going unseen for `owner_left_secs` (an
   hour by default), the server marks it `ended`: its session stopped without an end hook.
-  On devices running `board watch`, each reconcile pass also checks local `t3:` interactive
-  agents marked `running` (plus `idle` local `t3:` agents owning active tasks) against T3's
-  live thread status so interrupted, archived, or deleted T3 threads transition to `ended`
-  (immediately when archived and not busy, or after a 30-second grace when deleted or its
-  worktree is gone) or `idle` (after a 30-second grace when no longer busy) without waiting
-  for `owner_left_secs`.
+  On devices running `board watch`, a 5-second local T3 sync tick checks local `t3:`
+  interactive agents marked `running` against T3's live thread status (and each 60-second
+  reconcile pass also checks `idle` local `t3:` agents owning active tasks) so interrupted,
+  archived, or deleted T3 threads transition to `ended` (immediately when archived and not
+  busy, or after a 5-second grace when deleted or its worktree is gone) or `idle` (after a
+  5-second grace when no longer busy) without waiting for `reconcile_every` or
+  `owner_left_secs`. In addition, `PostToolUse` hooks for `t3_thread_interrupt` and
+  `t3_thread_organize` (`archive` / `settle`) immediately verify local target thread(s) and
+  sync non-busy / archived child agents to `idle` / `ended` (protecting genuinely busy
+  threads and probing `GET /v1/agents/{id}` first so unregistered threads emit no signal).
   It skips an agent with `paused_until` ahead, one with a thread it delegated at work (as
   the idle `doing` notice judges), the coordinator of a board whose lease is live, a live
   judge, and the daemon's own `dispatch:` agents. Like an `ended` update, this releases the

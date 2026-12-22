@@ -54,6 +54,37 @@ const DELEGATED_PR_ROUTE: &str = "PR waiting on checks, unless your brief says o
 fn delegated_thread(id: &str) -> bool {
     id.starts_with(DELEGATED_THREAD)
 }
+/// Maximum time `PostToolUse` spends verifying a locally interrupted or organized T3
+/// thread's status via `t3 thread show` when `statev2.sqlite` cannot answer directly.
+const T3_SYNC_BUDGET: Duration = Duration::from_millis(600);
+/// Maximum number of target T3 threads synced in a single `PostToolUse` invocation.
+const TARGET_T3_SYNC_LIMIT: usize = 8;
+
+/// An action from `t3_thread_interrupt` or `t3_thread_organize` that can make a local
+/// child T3 thread idle or ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThreadSyncAction {
+    Interrupt,
+    Archive,
+    Settle,
+}
+
+/// A local T3 thread referenced by a `PostToolUse` `t3_thread_interrupt` or
+/// `t3_thread_organize` call that should have its server agent state synced immediately.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ThreadSyncTarget {
+    thread_id: String,
+    action: ThreadSyncAction,
+}
+
+/// Verified state transition to apply on the server for a local T3 child thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedTargetSync {
+    agent_id: AgentId,
+    state: AgentState,
+    token_usage: Option<board_proto::TokenUsage>,
+}
+
 /// Time for asking T3 about the agent's thread (`t3 thread show`, 0.2 to 0.7 seconds
 /// measured); past it the agent registers without its title, link or parent, and a
 /// background read ([`read_later`]) brings them to a later hook.
@@ -414,6 +445,9 @@ struct Hook<'a> {
     local: AgentLocal,
     /// At `PostToolUse`, the files to report, in batches the server takes.
     touches: Vec<Touches>,
+    /// At `PostToolUse` for `t3_thread_interrupt` / `t3_thread_organize`, local non-busy
+    /// child threads whose server agent state should be synced immediately.
+    target_syncs: Vec<ResolvedTargetSync>,
     /// The work tree when already detected; populated lazily if recovery needs to register.
     repo: Option<RepoInfo>,
     /// At `SessionStart`, what T3 says of this agent's thread; at `Stop`,
@@ -952,9 +986,14 @@ async fn handle(
     } else {
         Vec::new()
     };
-    // A PostToolUse hook other than an edit tool's often has nothing to send, so it asks
-    // for the relay or the token only once it knows it has.
-    let early = !post || !edited.is_empty();
+    let raw_sync_targets = if event == HookEvent::PostToolUse && subagent.is_none() {
+        thread_sync_targets(input, None)
+    } else {
+        Vec::new()
+    };
+    // A PostToolUse hook other than an edit or thread-sync tool's often has nothing to
+    // send, so it asks for the relay or the token only once it knows it has.
+    let early = !post || !edited.is_empty() || !raw_sync_targets.is_empty();
     let nested = nested_session(&home, event, runtime, session, explicit_agent).await?;
     let Some(agent) = resolve_agent(explicit_agent, env, session.map(|s| (runtime, s)), nested)?
     else {
@@ -963,6 +1002,13 @@ async fn handle(
     steps.mark("agent");
     // The agent is the T3 thread it runs in.
     let own_thread = !nested && t3_identity_applies(explicit_agent, env);
+    let own_t3_id = agent.as_str().strip_prefix("t3:");
+    let sync_targets: Vec<ThreadSyncTarget> = raw_sync_targets
+        .into_iter()
+        .filter(|t| own_t3_id != Some(t.thread_id.as_str()))
+        .take(TARGET_T3_SYNC_LIMIT)
+        .collect();
+    let t3_state_db = t3_state_db_path(&config);
     // Suppress board snapshot/lifecycle hooks for daemon-managed runs (including T3-hosted
     // managed runs where `t3 thread start` cannot inject `AGENT_BOARD_HOOKS=off`) BEFORE
     // touching the relay socket or spawning a Keychain lookup.
@@ -994,6 +1040,27 @@ async fn handle(
                 }
             } else if event == HookEvent::PostToolUse {
                 record_launched_t3_threads(&home, &parent, input, now);
+            }
+        }
+        if !sync_targets.is_empty() {
+            let now = Utc::now();
+            let breaker: Breaker = state::load_named(&home, BREAKER);
+            if breaker.open_at(now).is_none() {
+                let resolved =
+                    resolve_target_t3_syncs(&home, &config, t3_state_db.as_deref(), &sync_targets)
+                        .await;
+                if !resolved.is_empty()
+                    && let Ok(Some(client)) = connect_hook_client(&home, server, &agent, None).await
+                {
+                    let deadline = server_deadline(tokio::time::Instant::from_std(started));
+                    let share = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    let client = client.with_timeout(share);
+                    let _ = tokio::time::timeout_at(
+                        deadline,
+                        sync_resolved_t3_targets(&client, device, now, resolved),
+                    )
+                    .await;
+                }
             }
         }
         return Ok(Reply::Nothing);
@@ -1143,9 +1210,14 @@ async fn handle(
     } else {
         None
     };
+    let target_syncs = if !sync_targets.is_empty() && subagent.is_none() {
+        resolve_target_t3_syncs(&home, &config, t3_state_db.as_deref(), &sync_targets).await
+    } else {
+        Vec::new()
+    };
     let heartbeat = post && heartbeat_due(last_beat, now);
     steps.mark("local");
-    if post && touches.is_empty() && !heartbeat {
+    if post && touches.is_empty() && !heartbeat && target_syncs.is_empty() {
         // Nothing to send: no server call and no Keychain lookup.
         return Ok(Reply::Nothing);
     }
@@ -1182,7 +1254,6 @@ async fn handle(
     let mid_turn = event == HookEvent::UserPromptSubmit
         && !primary_takeover
         && is_antigravity_mid_turn(runtime, input, &local);
-    let t3_state_db = t3_state_db_path(&config);
     let mut hook = Hook {
         relayed,
         event,
@@ -1201,6 +1272,7 @@ async fn handle(
         subagent,
         input,
         touches,
+        target_syncs,
         repo,
         t3,
         registered: false,
@@ -1402,6 +1474,389 @@ const LAUNCH_TRANSCRIPT_TAIL_BYTES: u64 = 512 * 1024;
 /// Unwraps a plain or JSON-stringified tool name (`"t3_thread_launch"` or `"\"t3_thread_launch\""`).
 fn unwrap_tool_name(raw: &str) -> &str {
     raw.trim().trim_matches('"')
+}
+
+/// Parses `val` as a JSON object when it is already an object or a JSON-stringified object.
+fn parse_object_arg(val: Option<&Value>) -> Option<Value> {
+    match val? {
+        v @ Value::Object(_) => Some(v.clone()),
+        Value::String(s) => match serde_json::from_str::<Value>(s).ok()? {
+            v @ Value::Object(_) => Some(v),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Unwraps direct or wrapper T3 MCP tool calls (`t3_thread_*`, `mcp__<srv>__t3_thread_*`,
+/// `mcp_t3-code_t3_thread_*`, `tool_call`, or `call_mcp_tool`) into `(inner_name, args_obj)`.
+fn unwrap_t3_tool_call(tool: &str, tool_input: &Value) -> Option<(String, Value)> {
+    let tool = unwrap_tool_name(tool);
+    if let Some((_, name)) = tool.strip_prefix("mcp__").and_then(|t| t.rsplit_once("__")) {
+        if name == "tool_call" {
+            let inner = tool_input["name"].as_str().map(unwrap_tool_name)?;
+            let args = parse_object_arg(
+                tool_input
+                    .get("arguments")
+                    .or_else(|| tool_input.get("Arguments")),
+            )
+            .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+            return Some((inner.to_owned(), args));
+        }
+        return Some((name.to_owned(), tool_input.clone()));
+    }
+    if let Some(rest) = tool.strip_prefix("mcp_t3-code_") {
+        if rest == "tool_call" {
+            let inner = tool_input["name"].as_str().map(unwrap_tool_name)?;
+            let args = parse_object_arg(
+                tool_input
+                    .get("arguments")
+                    .or_else(|| tool_input.get("Arguments")),
+            )
+            .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+            return Some((inner.to_owned(), args));
+        }
+        return Some((rest.to_owned(), tool_input.clone()));
+    }
+    if tool == "call_mcp_tool" {
+        let name = ["ToolName", "tool_name", "name"]
+            .iter()
+            .find_map(|k| tool_input[k].as_str().map(unwrap_tool_name))?;
+        let outer_args = parse_object_arg(
+            tool_input
+                .get("Arguments")
+                .or_else(|| tool_input.get("arguments")),
+        )
+        .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+        if name == "tool_call" {
+            let inner = outer_args["name"].as_str().map(unwrap_tool_name)?;
+            let args = parse_object_arg(
+                outer_args
+                    .get("arguments")
+                    .or_else(|| outer_args.get("Arguments")),
+            )
+            .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+            return Some((inner.to_owned(), args));
+        }
+        return Some((name.to_owned(), outer_args));
+    }
+    Some((tool.to_owned(), tool_input.clone()))
+}
+
+fn response_is_error(response: &Value) -> bool {
+    match response {
+        Value::Object(map) => {
+            if map.get("isError").and_then(Value::as_bool) == Some(true) {
+                return true;
+            }
+            if let Some(inner) = map.get("structuredContent")
+                && response_is_error(inner)
+            {
+                return true;
+            }
+            false
+        }
+        Value::String(s) => parse_json_or_embedded_object(s)
+            .is_some_and(|v| v.get("isError").and_then(Value::as_bool) == Some(true)),
+        _ => false,
+    }
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Normalizes a T3 `threadId` argument (either a raw thread id or a T3 app `https://…/threads/<env>/<encoded-id>` link).
+fn normalize_thread_id_arg(raw: &str) -> Option<String> {
+    let trimmed = unwrap_tool_name(raw);
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        let without_frag = trimmed.split('#').next().unwrap_or(trimmed);
+        let without_query = without_frag.split('?').next().unwrap_or(without_frag);
+        let seg = without_query.trim_end_matches('/').rsplit('/').next()?;
+        let decoded = percent_decode(seg);
+        return valid_thread_id(&decoded);
+    }
+    valid_thread_id(trimmed)
+}
+
+/// Extracts local target T3 thread(s) from a `PostToolUse` `t3_thread_interrupt` or
+/// `t3_thread_organize` (`archive` / `settle`) call.
+fn thread_sync_targets(input: &Value, own_thread: Option<&str>) -> Vec<ThreadSyncTarget> {
+    if response_is_error(&input["tool_response"]) {
+        return Vec::new();
+    }
+    let Some(tool) = input["tool_name"].as_str() else {
+        return Vec::new();
+    };
+    let Some((name, args)) = unwrap_t3_tool_call(tool, &input["tool_input"]) else {
+        return Vec::new();
+    };
+    let action = match name.as_str() {
+        "t3_thread_interrupt" => ThreadSyncAction::Interrupt,
+        "t3_thread_organize" => match args["action"]
+            .as_str()
+            .map(unwrap_tool_name)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("archive") => ThreadSyncAction::Archive,
+            Some("settle") => ThreadSyncAction::Settle,
+            _ => return Vec::new(),
+        },
+        _ => return Vec::new(),
+    };
+    // Skip remote-environment calls; only local T3 threads belong to this device.
+    let remote_env = args
+        .get("environmentId")
+        .or_else(|| args.get("environment_id"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !unwrap_tool_name(s).is_empty());
+    if remote_env {
+        return Vec::new();
+    }
+
+    let mut ids = Vec::new();
+    for key in ["threadId", "thread_id"] {
+        if let Some(raw) = args.get(key).and_then(Value::as_str)
+            && let Some(tid) = normalize_thread_id_arg(raw)
+            && !ids.contains(&tid)
+        {
+            ids.push(tid);
+        }
+    }
+    if let Some(Value::Array(list)) = args.get("threadIds") {
+        for item in list {
+            if let Some(raw) = item.as_str()
+                && let Some(tid) = normalize_thread_id_arg(raw)
+                && !ids.contains(&tid)
+            {
+                ids.push(tid);
+            }
+        }
+    }
+    if !ids.is_empty() {
+        // If `tool_response` carries a canonical threadId (e.g. resolved from a link),
+        // include it too; skip when `args` omitted `threadId` (self-organize).
+        let mut resp_ids = Vec::new();
+        extract_launched_thread_ids(&input["tool_response"], 4, &mut resp_ids);
+        for tid in resp_ids {
+            if !ids.contains(&tid) {
+                ids.push(tid);
+            }
+        }
+    }
+
+    ids.into_iter()
+        .filter(|tid| own_thread != Some(tid.as_str()))
+        .map(|thread_id| ThreadSyncTarget { thread_id, action })
+        .collect()
+}
+
+/// Checks local T3 status for each target of a `PostToolUse` `t3_thread_interrupt` or
+/// `t3_thread_organize` call and resolves the desired server state (`Idle` or `Ended`)
+/// without ever flipping genuinely busy (`t.busy`) or daemon-managed threads.
+async fn resolve_target_t3_syncs(
+    home: &Home,
+    config: &Config,
+    t3_state_db: Option<&Path>,
+    targets: &[ThreadSyncTarget],
+) -> Vec<ResolvedTargetSync> {
+    use crate::runner::T3DbThreadLookup;
+    use crate::t3::T3 as _;
+
+    let explicit_db = config
+        .schedules
+        .as_ref()
+        .and_then(|s| s.t3_state_db.as_ref())
+        .is_some();
+    let explicit_cli = config.t3_bin.is_some();
+
+    let mut out = Vec::new();
+    for target in targets {
+        let Ok(agent_id) = format!("t3:{}", target.thread_id).parse::<AgentId>() else {
+            continue;
+        };
+        if is_managed_local_run(home, &agent_id) {
+            continue;
+        }
+        let mut desired: Option<AgentState> = None;
+        let mut need_cli = explicit_cli && !explicit_db;
+
+        if !need_cli && let Some(db) = t3_state_db {
+            match crate::runner::read_t3_thread_status(db, &target.thread_id) {
+                T3DbThreadLookup::Deleted => {
+                    desired = Some(AgentState::Ended);
+                }
+                T3DbThreadLookup::Found(info) => {
+                    if info.busy {
+                        // For `interrupt`, SQLite projection may lag the live T3 server
+                        // by a few milliseconds; re-check live T3 CLI unless a test
+                        // explicitly pinned `t3_state_db` without `t3_bin`.
+                        need_cli = target.action == ThreadSyncAction::Interrupt
+                            && (!explicit_db || explicit_cli);
+                    } else if info.archived
+                        || info.worktree.as_deref().is_some_and(crate::t3::folder_gone)
+                    {
+                        desired = Some(AgentState::Ended);
+                    } else if target.action == ThreadSyncAction::Archive
+                        && (!explicit_db || explicit_cli)
+                    {
+                        // Projection may not have flushed `archived_at` yet; verify with CLI,
+                        // falling back to `Idle` if CLI cannot answer.
+                        desired = Some(AgentState::Idle);
+                        need_cli = true;
+                    } else {
+                        desired = Some(AgentState::Idle);
+                    }
+                }
+                T3DbThreadLookup::Unavailable => {
+                    need_cli = !explicit_db || explicit_cli;
+                }
+            }
+        } else if t3_state_db.is_none() {
+            need_cli = true;
+        }
+
+        if need_cli {
+            let cli = crate::daemon::device::t3_cli(config);
+            if let Ok(Ok(Some(info))) =
+                tokio::time::timeout(T3_SYNC_BUDGET, cli.thread_info(&target.thread_id)).await
+            {
+                if info.busy {
+                    desired = None;
+                } else if info.archived
+                    || info.worktree.as_deref().is_some_and(crate::t3::folder_gone)
+                {
+                    desired = Some(AgentState::Ended);
+                } else {
+                    desired = Some(AgentState::Idle);
+                }
+            }
+        }
+
+        if let Some(state) = desired {
+            let token_usage = t3_state_db
+                .and_then(|db| crate::runner::read_t3_thread_token_usage(db, &target.thread_id))
+                .map(board_proto::TokenUsage::from);
+            out.push(ResolvedTargetSync {
+                agent_id,
+                state,
+                token_usage,
+            });
+        }
+    }
+    out
+}
+
+/// Connects a hook HTTP client (relay first, else direct token) for one-off target syncs
+/// inside managed-run `PostToolUse` hooks that skip normal parent hook work.
+async fn connect_hook_client(
+    home: &Home,
+    server: &str,
+    agent: &AgentId,
+    connects: Option<&std::sync::Arc<ConnectClock>>,
+) -> Result<Option<Client>> {
+    let socket = std::env::var_os("BOARD_TOKEN")
+        .is_none_or(|t| t.is_empty())
+        .then(|| crate::relay::safe_socket(home))
+        .flatten();
+    if let Some(socket) = &socket
+        && let Some(client) = crate::relay::connect(socket, server).await
+    {
+        return Ok(Some(client.with_agent(Some(agent.clone()))));
+    }
+    let Some(token) = spawn_token(home).await?? else {
+        return Ok(None);
+    };
+    let clock = connects
+        .cloned()
+        .unwrap_or_else(|| std::sync::Arc::new(ConnectClock::default()));
+    Ok(Some(direct_client(
+        server,
+        token,
+        Some(agent.clone()),
+        &clock,
+    )?))
+}
+
+/// Best-effort server state sync for locally verified non-busy / archived target T3 threads.
+/// Probes `GET /v1/agents/{id}` first (exempt from server error signals on 404), checks
+/// device ownership and current state, and only posts `POST /v1/agents/{id}/state` when a
+/// real transition (`Running -> Idle/Ended` or `Idle -> Ended`) applies.
+async fn sync_resolved_t3_targets(
+    client: &Client,
+    device: &board_proto::DeviceName,
+    now: Timestamp,
+    syncs: Vec<ResolvedTargetSync>,
+) {
+    for sync in syncs {
+        let target_client = client.with_agent(Some(sync.agent_id.clone()));
+        let info = match target_client.agent_info(&sync.agent_id).await {
+            Ok(info) => info,
+            Err(err) => {
+                tracing::debug!(
+                    "probing local T3 target {} before state sync: {err:#}",
+                    sync.agent_id
+                );
+                continue;
+            }
+        };
+        if &info.device != device {
+            continue;
+        }
+        let should_update = match sync.state {
+            AgentState::Ended => info.state != AgentState::Ended,
+            AgentState::Idle => {
+                info.state == AgentState::Running
+                    && info.paused_until.is_none_or(|until| until <= now)
+            }
+            AgentState::Running | AgentState::Paused => false,
+        };
+        if !should_update {
+            continue;
+        }
+        let update = AgentStateUpdate {
+            state: sync.state,
+            paused_until: None,
+            said: None,
+            token_usage: sync.token_usage,
+        };
+        match target_client.set_state(&sync.agent_id, &update).await {
+            Ok(_) => {
+                tracing::debug!(
+                    "synced local T3 target {} ({:?} -> {:?}) on PostToolUse",
+                    sync.agent_id,
+                    info.state,
+                    sync.state
+                );
+            }
+            Err(err) => {
+                tracing::debug!(
+                    "syncing local T3 target {} to {:?}: {err:#}",
+                    sync.agent_id,
+                    sync.state
+                );
+            }
+        }
+    }
 }
 
 fn is_launch_name_in_value(val: &Value) -> bool {
@@ -3575,6 +4030,10 @@ impl Hook<'_> {
     }
 
     async fn post_tool_use(&mut self) -> Result<Reply> {
+        let target_syncs = std::mem::take(&mut self.target_syncs);
+        if !target_syncs.is_empty() {
+            sync_resolved_t3_targets(&self.client, &self.device, self.now, target_syncs).await;
+        }
         // A halt shows no overlap, so it marks none as shown.
         let shown = self.local.overlaps_shown.clone();
         let mut lines = Vec::new();
@@ -5913,5 +6372,133 @@ mod tests {
                 "Arguments": {"name": "t3_thread_launch", "arguments": {"title": "Nested"}}
             }
         })));
+    }
+
+    #[test]
+    fn thread_sync_targets_parses_interrupt_and_organize_variants() {
+        // Direct MCP interrupt with raw threadId.
+        assert_eq!(
+            thread_sync_targets(
+                &json!({
+                    "tool_name": "mcp__t3-code__t3_thread_interrupt",
+                    "tool_input": {"threadId": "mcp:child-1"}
+                }),
+                Some("mcp:parent-0"),
+            ),
+            vec![ThreadSyncTarget {
+                thread_id: "mcp:child-1".into(),
+                action: ThreadSyncAction::Interrupt,
+            }]
+        );
+
+        // Antigravity `mcp_t3-code_tool_call` with stringified JSON args and T3 link URL.
+        assert_eq!(
+            thread_sync_targets(
+                &json!({
+                    "tool_name": "mcp_t3-code_tool_call",
+                    "tool_input": {
+                        "name": "\"t3_thread_interrupt\"",
+                        "arguments": "{\"threadId\":\"https://app.t3.codes/threads/env-1/mcp%3Achild-link-2?tab=chat\"}"
+                    }
+                }),
+                Some("mcp:parent-0"),
+            ),
+            vec![ThreadSyncTarget {
+                thread_id: "mcp:child-link-2".into(),
+                action: ThreadSyncAction::Interrupt,
+            }]
+        );
+
+        // `call_mcp_tool` wrapping `tool_call` for `t3_thread_organize` archive & settle.
+        assert_eq!(
+            thread_sync_targets(
+                &json!({
+                    "tool_name": "call_mcp_tool",
+                    "tool_input": {
+                        "ServerName": "t3-code",
+                        "ToolName": "tool_call",
+                        "Arguments": {
+                            "name": "t3_thread_organize",
+                            "arguments": {"threadId": "mcp:child-arch", "action": "archive"}
+                        }
+                    }
+                }),
+                Some("mcp:parent-0"),
+            ),
+            vec![ThreadSyncTarget {
+                thread_id: "mcp:child-arch".into(),
+                action: ThreadSyncAction::Archive,
+            }]
+        );
+        assert_eq!(
+            thread_sync_targets(
+                &json!({
+                    "tool_name": "mcp_t3-code_t3_thread_organize",
+                    "tool_input": {"threadId": "\"mcp:child-settle\"", "action": "\"settle\""}
+                }),
+                Some("mcp:parent-0"),
+            ),
+            vec![ThreadSyncTarget {
+                thread_id: "mcp:child-settle".into(),
+                action: ThreadSyncAction::Settle,
+            }]
+        );
+
+        // Non-sync organize actions (`pin`, `snooze`, etc.) are ignored.
+        assert!(
+            thread_sync_targets(
+                &json!({
+                    "tool_name": "mcp__t3-code__t3_thread_organize",
+                    "tool_input": {"threadId": "mcp:child-1", "action": "pin"}
+                }),
+                Some("mcp:parent-0"),
+            )
+            .is_empty()
+        );
+
+        // Omitting threadId (self-settle) or naming own_thread is ignored.
+        assert!(
+            thread_sync_targets(
+                &json!({
+                    "tool_name": "mcp__t3-code__t3_thread_organize",
+                    "tool_input": {"action": "settle"}
+                }),
+                Some("mcp:parent-0"),
+            )
+            .is_empty()
+        );
+        assert!(
+            thread_sync_targets(
+                &json!({
+                    "tool_name": "mcp__t3-code__t3_thread_interrupt",
+                    "tool_input": {"threadId": "mcp:parent-0"}
+                }),
+                Some("mcp:parent-0"),
+            )
+            .is_empty()
+        );
+
+        // Remote environmentId and errored tool_response are skipped.
+        assert!(
+            thread_sync_targets(
+                &json!({
+                    "tool_name": "mcp__t3-code__t3_thread_interrupt",
+                    "tool_input": {"environmentId": "env-remote", "threadId": "mcp:child-remote"}
+                }),
+                Some("mcp:parent-0"),
+            )
+            .is_empty()
+        );
+        assert!(
+            thread_sync_targets(
+                &json!({
+                    "tool_name": "mcp__t3-code__t3_thread_interrupt",
+                    "tool_input": {"threadId": "mcp:child-err"},
+                    "tool_response": {"isError": true}
+                }),
+                Some("mcp:parent-0"),
+            )
+            .is_empty()
+        );
     }
 }
