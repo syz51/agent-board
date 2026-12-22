@@ -1386,6 +1386,115 @@ fn task_show_takes_more_ids_and_task_list_takes_since_and_after() {
 }
 
 #[test]
+fn task_show_accepts_ids_without_id_and_refuses_neither() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start();
+    stub.on(
+        &format!("GET /v1/agents/{}", enc("t3:thread-1")),
+        agent_fixture("t3:thread-1", DEVICE, board_proto::AgentState::Running),
+    );
+    let home = home_for(dir.path(), &stub.url);
+    let cwd = dir.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let detail = |id: &str, title: &str| {
+        json!({
+            "task": task_fixture(id, title),
+            "notes": [], "evidence": [], "blocks": [], "children": [], "history": [],
+        })
+    };
+    stub.on("GET /v1/tasks/factory-12", detail("factory-12", "First"));
+    stub.on("GET /v1/tasks/factory-13", detail("factory-13", "Second"));
+    stub.on("GET /v1/tasks/factory-14", detail("factory-14", "Third"));
+
+    let mut mcp = Mcp::start(&home, &cwd);
+    mcp.request(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}),
+    );
+    mcp.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    // Schema marks id optional.
+    let listed = mcp.request(2, "tools/list", json!({}));
+    let show_tool = listed["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "task_show")
+        .unwrap();
+    let required = show_tool["inputSchema"]["required"].as_array().unwrap();
+    assert!(
+        !required.iter().any(|r| r == "id"),
+        "task_show schema must not require id: {show_tool}"
+    );
+
+    // ids alone (two or more tasks) returns every task named, in order.
+    let ids_only = mcp.call(
+        3,
+        "task_show",
+        json!({"ids": ["factory-14", "factory-12", "factory-13"]}),
+    );
+    assert_ne!(ids_only["isError"], true, "{ids_only}");
+    let out = text(&ids_only);
+    let pos_14 = out.find("factory-14 open").expect(out);
+    let pos_12 = out.find("factory-12 open").expect(out);
+    let pos_13 = out.find("factory-13 open").expect(out);
+    assert!(
+        pos_14 < pos_12 && pos_12 < pos_13,
+        "tasks must appear in requested order: {out}"
+    );
+
+    // Single task via ids alone also works.
+    let one_in_ids = mcp.call(4, "task_show", json!({"ids": ["factory-12"]}));
+    assert_ne!(one_in_ids["isError"], true, "{one_in_ids}");
+    assert!(
+        text(&one_in_ids).starts_with("factory-12 open"),
+        "{one_in_ids}"
+    );
+
+    // id plus ids still returns every task named, in order.
+    let both = mcp.call(
+        5,
+        "task_show",
+        json!({"id": "factory-12", "ids": ["factory-14", "factory-13"]}),
+    );
+    assert_ne!(both["isError"], true, "{both}");
+    let out = text(&both);
+    let pos_12 = out.find("factory-12 open").expect(out);
+    let pos_14 = out.find("factory-14 open").expect(out);
+    let pos_13 = out.find("factory-13 open").expect(out);
+    assert!(
+        pos_12 < pos_14 && pos_14 < pos_13,
+        "id + ids must preserve order: {out}"
+    );
+
+    // Neither id nor ids fails with a message naming both fields.
+    for (req_id, args) in [(6, json!({})), (7, json!({"ids": []}))] {
+        let missing = mcp.call(req_id, "task_show", args);
+        assert_eq!(missing["isError"], true, "{missing}");
+        let err = text(&missing);
+        assert!(
+            err.contains("id") && err.contains("ids"),
+            "error must name both id and ids: {err}"
+        );
+    }
+
+    // Multi-id limits still apply to ids-only calls.
+    let refused_detailed = mcp.call(
+        8,
+        "task_show",
+        json!({"ids": ["factory-12", "factory-13"], "detailed": true}),
+    );
+    assert_eq!(refused_detailed["isError"], true, "{refused_detailed}");
+    let refused_since = mcp.call(
+        9,
+        "task_show",
+        json!({"ids": ["factory-12", "factory-13"], "since": "7"}),
+    );
+    assert_eq!(refused_since["isError"], true, "{refused_since}");
+}
+
+#[test]
 fn pre_init_notification_between_discover_and_list_tools_is_ignored() {
     let dir = tempfile::tempdir().unwrap();
     let stub = Stub::start();
