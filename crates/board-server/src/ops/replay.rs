@@ -1031,27 +1031,31 @@ fn simulate(
                     }
                     // Mirror live `dispatch/claim` affinity and soft-taint preference: do not
                     // pull an item onto a soft-tainted or non-preferred runner when an untainted
-                    // or explicitly preferred peer can fit it right now.
+                    // or explicitly preferred peer can fit it right now. When `dev` itself is
+                    // `affinity.prefer_device`, never yield to a peer (matches live
+                    // `should_yield_to_peer` and prevents mutual skipping when the preferred
+                    // device carries an untolerated soft taint).
+                    let prefer_device = item
+                        .affinity
+                        .as_ref()
+                        .and_then(|a| a.prefer_device.as_ref());
+                    let dev_is_preferred = prefer_device == Some(&dev.name);
                     let dev_soft_taints = sim_untolerated_soft_taints(dev, item);
-                    let better_peer_available = dev_order.iter().any(|&other_idx| {
-                        if other_idx == dev_idx {
-                            return false;
-                        }
-                        let other = &devices[other_idx];
-                        let other_free = other
-                            .capacity_units
-                            .saturating_sub(used_units.get(&other.name).copied().unwrap_or(0));
-                        if other_free < item.cost_units || !device_can_run(other, item) {
-                            return false;
-                        }
-                        let preferred_other = item
-                            .affinity
-                            .as_ref()
-                            .and_then(|a| a.prefer_device.as_ref())
-                            == Some(&other.name);
-                        preferred_other
-                            || sim_untolerated_soft_taints(other, item) < dev_soft_taints
-                    });
+                    let better_peer_available = !dev_is_preferred
+                        && dev_order.iter().any(|&other_idx| {
+                            if other_idx == dev_idx {
+                                return false;
+                            }
+                            let other = &devices[other_idx];
+                            let other_free = other
+                                .capacity_units
+                                .saturating_sub(used_units.get(&other.name).copied().unwrap_or(0));
+                            if other_free < item.cost_units || !device_can_run(other, item) {
+                                return false;
+                            }
+                            prefer_device == Some(&other.name)
+                                || sim_untolerated_soft_taints(other, item) < dev_soft_taints
+                        });
                     if better_peer_available {
                         continue;
                     }
@@ -1251,7 +1255,7 @@ fn gini_coefficient(values: &[f64]) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::gini_coefficient;
+    use super::*;
 
     #[test]
     fn gini_coefficient_bounds() {
@@ -1259,5 +1263,113 @@ mod tests {
         assert_eq!(gini_coefficient(&[10.0]), 0.0);
         assert!((gini_coefficient(&[10.0, 10.0, 10.0]) - 0.0).abs() < 1e-9);
         assert!((gini_coefficient(&[0.0, 0.0, 10.0]) - (2.0 / 3.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn simulate_does_not_strand_prefer_device_on_soft_tainted_runner() {
+        let board: BoardSlug = "fleet".parse().unwrap();
+        let dev_a: DeviceName = "runner-a".parse().unwrap();
+        let dev_b: DeviceName = "runner-b".parse().unwrap();
+        let repo = "github.com/example/app".to_owned();
+
+        let mut boards = BTreeMap::new();
+        boards.insert(
+            board.clone(),
+            SimBoard {
+                repos: vec![repo.clone()],
+                parallel_tasks: 4,
+                home_devices: vec![],
+            },
+        );
+
+        let devices = vec![
+            SimDevice {
+                name: dev_a.clone(),
+                capacity_units: 4,
+                capabilities: vec![],
+                protocol_features: vec![],
+                runners: vec!["acp".to_owned()],
+                repos: vec![repo.clone()],
+                taints: vec![Taint {
+                    key: "weight".to_owned(),
+                    value: Some("heavy".to_owned()),
+                    effect: TaintEffect::PreferNoSchedule,
+                }],
+                preference: 10,
+                drain: false,
+            },
+            SimDevice {
+                name: dev_b.clone(),
+                capacity_units: 8,
+                capabilities: vec![],
+                protocol_features: vec![],
+                runners: vec!["acp".to_owned()],
+                repos: vec![repo.clone()],
+                taints: vec![],
+                preference: 5,
+                drain: false,
+            },
+        ];
+
+        let make_heavy = |key: &str, ready_at_ms: i64, prefer: Option<DeviceName>| SimItem {
+            key: key.to_owned(),
+            board: board.clone(),
+            kind: RunKind::Worker,
+            priority: Priority::P2,
+            rank: None,
+            size: None,
+            report_count: 0,
+            blocker_fanout: 0,
+            ready_at_ms,
+            duration_ms: 60_000,
+            cost_units: 4,
+            weight_tier: ResourceWeight::Heavy,
+            repo: Some(repo.clone()),
+            needs_local_repo: true,
+            requires: vec![],
+            tolerations: vec![],
+            affinity: prefer.map(|d| TaskAffinity {
+                prefer_device: Some(d),
+                preferred_devices: vec![],
+                prefer_warm_repo: false,
+            }),
+            preferred_runner: Some("acp".to_owned()),
+            conflict_keys: vec![],
+        };
+
+        // 1. Item explicitly preferring soft-tainted runner-a must schedule on runner-a instead
+        //    of being stranded by mutual skipping with untainted runner-b.
+        let items = vec![make_heavy("item-pref-a", 1_000, Some(dev_a.clone()))];
+        let m = simulate(
+            &items,
+            &boards,
+            &devices,
+            "v1-default",
+            &SchedulerWeights::default(),
+            600_000,
+        );
+        assert_eq!(m.tasks_scheduled, 1, "preferred soft-tainted item stranded");
+        assert_eq!(m.device_runs.get(&dev_a), Some(&1));
+        assert_eq!(m.device_runs.get(&dev_b), Some(&0));
+
+        // 2. Two simultaneous heavy items preferring runner-a (cap 4u) plus one unpinned heavy
+        //    item: runner-a takes one preferred item, untainted runner-b takes the overflow
+        //    preferred item and the unpinned heavy item (all 3 scheduled, zero stranding).
+        let items2 = vec![
+            make_heavy("item-pref-a-1", 1_000, Some(dev_a.clone())),
+            make_heavy("item-pref-a-2", 1_000, Some(dev_a.clone())),
+            make_heavy("item-unpinned", 1_000, None),
+        ];
+        let m2 = simulate(
+            &items2,
+            &boards,
+            &devices,
+            "v1-default",
+            &SchedulerWeights::default(),
+            600_000,
+        );
+        assert_eq!(m2.tasks_scheduled, 3, "no heavy items should be stranded");
+        assert_eq!(m2.device_runs.get(&dev_a), Some(&1));
+        assert_eq!(m2.device_runs.get(&dev_b), Some(&2));
     }
 }

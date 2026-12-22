@@ -21,7 +21,8 @@ use rusqlite::{OptionalExtension, named_params, params};
 use crate::db::{Ctx, enum_str, parse_enum, parse_id, parse_json, proposal_sql, ready_sql, ts};
 use crate::error::{Result, invalid};
 use crate::ops::devices::{
-    check_token_list, get_active_entry, list_entries as list_device_entries,
+    check_token_list, get_active_entry,
+    list_entries_with_free_updated as list_device_entries_with_free_updated,
 };
 use crate::ops::expires;
 use crate::ops::judges::LIVE as LIVE_JUDGE;
@@ -362,7 +363,11 @@ pub(crate) fn claim(
     crate::ops::runs::sweep_waiting_external_write_locks(cx)?;
     let conflict_locks = load_conflict_locks(cx)?;
     let active_doing_leases = load_active_doing_leases(cx)?;
-    let all_devices = list_device_entries(cx)?;
+    let all_devices = list_device_entries_with_free_updated(cx)?;
+    let req_free_updated_at = all_devices
+        .iter()
+        .find(|(d, _)| d.name == req.device)
+        .and_then(|(_, updated_at)| *updated_at);
     let (active_managed_by_device, online_peers) =
         build_online_peers(&req.device, &all_devices, &active_runs);
     let mut usage =
@@ -772,18 +777,23 @@ pub(crate) fn claim(
         claimed.push(granted);
     }
 
-    // Refresh the requesting device's stored `free_units` when it is already heartbeating
-    // (without touching `heartbeat_at` so staleness stays heartbeat-driven) so peers polling
-    // immediately after this call see fresh post-claim / interactive utilization.
+    // Refresh the requesting device's stored `free_units` and `free_units_updated_at` when it
+    // is already heartbeating (without touching `heartbeat_at` so staleness stays
+    // heartbeat-driven) so peers polling immediately after this call see fresh post-claim /
+    // interactive utilization without double-subtracting runs already reflected here.
     if device.heartbeat_at.is_some() {
         let updated_free = match device.capacity.map(|c| c.weight_units) {
             Some(cap) => remaining_units.min(cap),
             None => remaining_units,
         };
-        if device.free_units != Some(updated_free) {
+        let now_ms = cx.now_ms();
+        if device.free_units != Some(updated_free)
+            || req_free_updated_at.is_none_or(|at| at < now_ms)
+        {
             cx.db.execute(
-                "UPDATE devices SET free_units = ?2 WHERE name = ?1 AND revoked_at IS NULL",
-                params![req.device.as_str(), updated_free],
+                "UPDATE devices SET free_units = ?2, free_units_updated_at = ?3 \
+                 WHERE name = ?1 AND revoked_at IS NULL",
+                params![req.device.as_str(), updated_free, now_ms],
             )?;
         }
     }
@@ -814,7 +824,7 @@ struct OnlinePeer {
 
 fn build_online_peers(
     req_device: &DeviceName,
-    all_devices: &[DeviceEntry],
+    all_devices: &[(DeviceEntry, Option<i64>)],
     active_runs: &[Run],
 ) -> (HashMap<DeviceName, u32>, Vec<OnlinePeer>) {
     let mut active_managed_by_device: HashMap<DeviceName, u32> = HashMap::new();
@@ -838,7 +848,7 @@ fn build_online_peers(
     }
 
     let mut peers = Vec::new();
-    for dev in all_devices {
+    for (dev, free_units_updated_at) in all_devices {
         if dev.name == *req_device || dev.drain || dev.status != DeviceStatus::Online {
             continue;
         }
@@ -851,19 +861,20 @@ fn build_online_peers(
         let Some(hb_ms) = dev.heartbeat_at.map(|t| t.timestamp_millis()) else {
             continue;
         };
+        let free_at_ms = free_units_updated_at.map_or(hb_ms, |u| u.max(hb_ms));
         let all_active = active_managed_by_device
             .get(&dev.name)
             .copied()
             .unwrap_or(0);
-        let post_hb: u32 = active_run_starts.get(&dev.name).map_or(0, |starts| {
+        let post_update: u32 = active_run_starts.get(&dev.name).map_or(0, |starts| {
             starts
                 .iter()
-                .filter(|(created_at, _)| *created_at > hb_ms)
+                .filter(|(created_at, _)| *created_at > free_at_ms)
                 .map(|(_, units)| *units)
                 .sum()
         });
         let effective_free = reported_free
-            .saturating_sub(post_hb)
+            .saturating_sub(post_update)
             .min(cap_units.saturating_sub(all_active));
         if effective_free == 0 {
             continue;

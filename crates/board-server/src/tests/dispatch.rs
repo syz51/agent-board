@@ -11577,3 +11577,226 @@ async fn load_spread_respects_soft_taints_affinity_repo_spawn_backoff_drain_stal
         "runner-b must claim immediately once runner-a's free_units refreshed to 6/10: {cb_live}"
     );
 }
+
+#[tokio::test]
+async fn load_spread_does_not_double_subtract_post_heartbeat_claims() {
+    let t = T::new();
+    let tok_a = create_device(&t, "runner-a").await;
+    let tok_b = create_device(&t, "runner-b").await;
+    let repo_a = "github.com/example/fleet-a";
+    let repo_b = "github.com/example/fleet-b";
+    let repo_c = "github.com/example/fleet-c";
+    let all_repos = [repo_a, repo_b, repo_c];
+    t.register(WORKER, Some(repo_a), None).await;
+    // 3 boards x 3 distinct repos x parallel_tasks=4 = 12 worker slots (> burst size) so
+    // neither parallel_tasks nor repo write-lock caps mask load-spread math.
+    for (board, repo) in [
+        ("fleet-a", repo_a),
+        ("fleet-b", repo_b),
+        ("fleet-c", repo_c),
+    ] {
+        autopilot_board(&t, board, &[repo], 4).await;
+    }
+
+    let hb = |units: u32, free: u32| {
+        json!({
+            "os": "macos",
+            "arch": "arm64",
+            "capacity": { "weight_units": units, "mem_gib": 32, "cpu_cores": 10 },
+            "free_units": free,
+            "capabilities": [],
+            "runners": ["acp", "deterministic", "t3"],
+            "repos": all_repos,
+            "protocol_features": ["v1-json", "runs-v1", "dispatch-claim-v1"]
+        })
+    };
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_a,
+            "PUT",
+            "/v1/devices/runner-a/heartbeat",
+            None,
+            Some(hb(24, 24)),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_b,
+            "PUT",
+            "/v1/devices/runner-b/heartbeat",
+            None,
+            Some(hb(8, 8)),
+        )
+        .await
+        .0,
+        200
+    );
+
+    let boards = ["fleet-a", "fleet-b", "fleet-c"];
+    for i in 0..12 {
+        t.task(WORKER, boards[i % 3], &format!("Post-hb task {}", i + 1))
+            .await;
+    }
+
+    // Advance strictly past heartbeat_at so every claimed run has created_at > heartbeat_at.
+    t.advance(TimeDelta::seconds(10));
+
+    // runner-a claims 1 worker (2u -> 22/24 = 91.7%); runner-b claims 1 worker (2u -> 6/8 = 75.0%).
+    let (s, ca1) = claim_as(&t, &tok_a, default_claim_body("runner-a", 24, &all_repos)).await;
+    assert_eq!(s, 200, "{ca1}");
+    assert_eq!(ca1["claimed"].as_array().unwrap().len(), 1);
+    let (s, cb1) = claim_as(&t, &tok_b, default_claim_body("runner-b", 8, &all_repos)).await;
+    assert_eq!(s, 200, "{cb1}");
+    assert_eq!(cb1["claimed"].as_array().unwrap().len(), 1);
+    let rb1 = cb1["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+
+    // 1. Burst from runner-a at 22/24 (91.7%) vs runner-b at 6/8 (75.0%).
+    //    runner-a should claim 3 workers (22->20->18->16, dropping to 16/24 = 66.7% < 75.0%)
+    //    and then yield to runner-b (NOT double-subtract runner-b down to 4/8 = 50% and grab 6).
+    let mut burst_a1 = default_claim_body("runner-a", 22, &all_repos);
+    burst_a1["supported_kinds"] = json!(["worker"]);
+    burst_a1["max_claims"] = json!(8);
+    let (s, c_burst1) = claim_as(&t, &tok_a, burst_a1).await;
+    assert_eq!(s, 200, "{c_burst1}");
+    assert_eq!(
+        c_burst1["claimed"].as_array().unwrap().len(),
+        3,
+        "runner-a must yield once free ratio drops below runner-b's true 6/8 (75%): {c_burst1}"
+    );
+    let ls1 = c_burst1["holds_summary"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["reason"] == "load_spread")
+        .unwrap_or_else(|| panic!("expected load_spread hold summary: {c_burst1}"));
+    assert!(
+        ls1["detail"].as_str().unwrap().contains("6/8u free, 75%"),
+        "peer free ratio must reflect 6/8 (not double-subtracted 4/8): {ls1}"
+    );
+
+    // 2. runner-b (6/8 = 75% > runner-a 16/24 = 66.7%) claims a 2nd worker -> 4/8 = 50%.
+    //    That is 50% of runner-b's capacity claimed after heartbeat_at: double-subtraction
+    //    would compute effective_free = 4 - 4 = 0 and drop runner-b from online_peers!
+    let (s, cb2) = claim_as(&t, &tok_b, default_claim_body("runner-b", 6, &all_repos)).await;
+    assert_eq!(s, 200, "{cb2}");
+    assert_eq!(cb2["claimed"].as_array().unwrap().len(), 1);
+    let rb2 = cb2["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+
+    // runner-a bursts again from 16/24 (66.7%) vs runner-b at 4/8 (50.0%):
+    // should claim 3 workers (16->14->12->10, dropping to 10/24 = 41.7% < 50.0%) and yield.
+    let mut burst_a2 = default_claim_body("runner-a", 16, &all_repos);
+    burst_a2["supported_kinds"] = json!(["worker"]);
+    burst_a2["max_claims"] = json!(8);
+    let (s, c_burst2) = claim_as(&t, &tok_a, burst_a2).await;
+    assert_eq!(s, 200, "{c_burst2}");
+    assert_eq!(
+        c_burst2["claimed"].as_array().unwrap().len(),
+        3,
+        "runner-b at 4/8 (50%) must stay in online_peers and halt runner-a's burst: {c_burst2}"
+    );
+    let ls2 = c_burst2["holds_summary"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["reason"] == "load_spread")
+        .unwrap_or_else(|| panic!("expected load_spread hold summary: {c_burst2}"));
+    assert!(
+        ls2["detail"].as_str().unwrap().contains("4/8u free, 50%"),
+        "peer free ratio must reflect 4/8 (not dropped at 0/8): {ls2}"
+    );
+
+    // 3. Heartbeat staleness remains strictly heartbeat-driven: advance 85s so total elapsed
+    //    since runner-b's t=0 heartbeat is 95s (> 90s device_stale_secs), even though runner-b's
+    //    claim refreshed free_units_updated_at at t=10s (85s ago). runner-a must claim immediately.
+    t.advance(TimeDelta::seconds(85));
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_a,
+            "PUT",
+            "/v1/devices/runner-a/heartbeat",
+            None,
+            Some(hb(24, 10)),
+        )
+        .await
+        .0,
+        200
+    );
+    let (s, c_stale) = claim_as(&t, &tok_a, default_claim_body("runner-a", 10, &all_repos)).await;
+    assert_eq!(s, 200, "{c_stale}");
+    assert_eq!(
+        c_stale["claimed"].as_array().unwrap().len(),
+        1,
+        "staleness must remain heartbeat-driven even after free_units refresh: {c_stale}"
+    );
+
+    // 4. Runs created via POST /v1/runs *after* free_units_updated_at are still subtracted once.
+    //    Finish runner-b's earlier runs, refresh runner-b to 8/8 at t=95s, advance 5s, and create
+    //    a 6u managed run on runner-b (true free = 2/8 = 25%). runner-a at 8/24 = 33.3% > 25%
+    //    must claim immediately instead of seeing stale 8/8 = 100% on runner-b.
+    for rid in [&rb1, &rb2] {
+        for st in ["running", "succeeded"] {
+            assert_eq!(
+                send_as(
+                    &t,
+                    &tok_b,
+                    "PATCH",
+                    &format!("/v1/runs/{rid}"),
+                    None,
+                    Some(json!({ "state": st })),
+                )
+                .await
+                .0,
+                200
+            );
+        }
+    }
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_b,
+            "PUT",
+            "/v1/devices/runner-b/heartbeat",
+            None,
+            Some(hb(8, 8)),
+        )
+        .await
+        .0,
+        200
+    );
+    t.advance(TimeDelta::seconds(5));
+    let bg_tid = t.task(WORKER, "fleet-a", "External post-hb run").await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_b,
+            "POST",
+            "/v1/runs",
+            None,
+            Some(json!({
+                "task_id": bg_tid,
+                "board": "fleet-a",
+                "kind": "worker",
+                "device": "runner-b",
+                "runner": "acp",
+                "cost_units": 6,
+                "state": "running"
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+    let (s, c_post_run) = claim_as(&t, &tok_a, default_claim_body("runner-a", 8, &all_repos)).await;
+    assert_eq!(s, 200, "{c_post_run}");
+    assert_eq!(
+        c_post_run["claimed"].as_array().unwrap().len(),
+        1,
+        "post-heartbeat POST /v1/runs must still be subtracted once from runner-b's free_units: {c_post_run}"
+    );
+}

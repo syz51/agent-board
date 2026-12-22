@@ -60,6 +60,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0043_board_reserve_exempt.sql"),
     include_str!("../migrations/0044_api_errors_task.sql"),
     include_str!("../migrations/0045_dispatch_query_indexes.sql"),
+    include_str!("../migrations/0046_device_free_units_updated_at.sql"),
 ];
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1397,5 +1398,33 @@ mod tests {
             )
             .unwrap();
         assert_eq!(proj_board, ("project".to_owned(), None));
+    }
+
+    #[test]
+    fn migration_backfills_device_free_units_updated_at_from_heartbeat() {
+        let conn = migrated_to(45);
+        conn.execute_batch(
+            "INSERT INTO devices (name, token_hash, user, created_at, free_units, heartbeat_at) VALUES \
+             ('runner-a', 'h1', 0, 1000, 16, 5000), \
+             ('runner-b', 'h2', 0, 1000, NULL, 6000), \
+             ('runner-c', 'h3', 0, 1000, NULL, NULL);",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        let rows: Vec<(String, Option<i64>)> = conn
+            .prepare("SELECT name, free_units_updated_at FROM devices ORDER BY name")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            [
+                ("runner-a".to_owned(), Some(5000)),
+                ("runner-b".to_owned(), None),
+                ("runner-c".to_owned(), None),
+            ]
+        );
     }
 }
