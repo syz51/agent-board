@@ -258,3 +258,88 @@ fn public_repo_has_no_secrets_or_real_tailnet_hostnames() {
         findings.join("\n")
     );
 }
+
+/// Mechanized from recurring ablation defect (5/9 replicates across A and C forgot
+/// `CLIENT_ERROR_ROUTES` when adding a new `/v1` route): run the static `api.rs` parity check
+/// directly in `board-proto` so it fails in <0.2s even before `board-server` compiles.
+#[test]
+fn client_error_routes_stays_in_sync_with_server_api_router() {
+    let Some(root) = repo_root() else {
+        return;
+    };
+    let api_rs_path = root.join("crates/board-server/src/api.rs");
+    let Ok(src) = fs::read_to_string(&api_rs_path) else {
+        return;
+    };
+    let start = src
+        .find("pub(crate) fn router(")
+        .expect("router() in api.rs");
+    let end = src[start..]
+        .find(".fallback(unknown_api)")
+        .expect(".fallback(unknown_api) in router()");
+    let body = &src[start..start + end];
+
+    let mut mounted = BTreeSet::new();
+    let mut rest = body;
+    while let Some(idx) = rest.find(".route(") {
+        rest = &rest[idx + ".route(".len()..];
+        let mut depth = 1usize;
+        let mut in_str = false;
+        let mut escaped = false;
+        let mut end_idx = None;
+        for (i, ch) in rest.char_indices() {
+            if in_str {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => in_str = true,
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end_idx = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let call = &rest[..end_idx.expect("balanced .route(...)")];
+        let q1 = call.find('"').expect("route path opening quote");
+        let q2 = call[q1 + 1..].find('"').expect("route path closing quote") + q1 + 1;
+        let path = &call[q1 + 1..q2];
+        let handlers = &call[q2 + 1..];
+        for (method, pat) in [
+            ("GET", "get("),
+            ("POST", "post("),
+            ("PUT", "put("),
+            ("PATCH", "patch("),
+            ("DELETE", "delete("),
+        ] {
+            if handlers.contains(pat) {
+                let full = format!("{method} /v1{path}");
+                if full != "POST /v1/errors" {
+                    mounted.insert(full);
+                }
+            }
+        }
+    }
+
+    let listed: BTreeSet<String> = board_proto::CLIENT_ERROR_ROUTES
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    let missing: Vec<_> = mounted.difference(&listed).cloned().collect();
+    let extra: Vec<_> = listed.difference(&mounted).cloned().collect();
+    assert!(
+        missing.is_empty() && extra.is_empty(),
+        "board_proto::CLIENT_ERROR_ROUTES is out of sync with crates/board-server/src/api.rs:\n  missing: {missing:?}\n  extra: {extra:?}"
+    );
+}

@@ -1,32 +1,15 @@
 # Working in agent-board
 
-- Read `docs/DESIGN.md` and `docs/API.md` before changing behavior. `crates/board-proto` is
-  the wire contract shared by every crate and the web view: change it, `docs/API.md` and
-  their tests together, and keep changes backward compatible within `/v1`.
-- This repository is public. Never commit server addresses, hostnames, tokens, Telegram ids,
-  bucket names or board contents; examples use placeholders.
-- Crate boundaries: `board-proto` (types, validation), `board-server` (storage, rules, API,
-  rendering, notifier, web assets), `board` (binary: CLI, MCP, hooks, daemon, config). Add a
-  crate's dependencies in its own manifest; only shared ones go in the workspace manifest.
-- Validate input at the API boundary; inside, pass typed values. Errors returned to agents
-  say what to do next.
-- Checks before every commit: `cargo fmt --all -- --check`, `cargo clippy --workspace
-  --all-targets -- -D warnings`, `cargo test --workspace`; for `web/`, its type check and
-  build; for `deploy/`, `shellcheck deploy/*.sh`. Add tests with every behavior change.
-- Time comes from an injectable clock so expiry and staleness are testable.
-- The board never loses information (`docs/DESIGN.md`, "The trail rule"). Code that holds,
-  refuses, stops, retries, gives back or drops work writes a record first: the time, the
-  cause with its numbers, the thread or agent, and the whole of what was asked for. Put it
-  on the board (a note, an event, an ask), or in a file under `$BOARD_HOME/state/` that a
-  board record names; a log line alone is not a record. Add the record and its test in the
-  same change.
+Automated checks (`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `(cd web && bun run check)`, `shellcheck deploy/*.sh`) enforce formatting, injectable clocks (`clippy.toml`), crate boundaries, workspace dependency placement, `/v1` enum/fixture contracts, `CLIENT_ERROR_ROUTES` parity, and public-repo secret hygiene.
+
+## Domain rules (not caught by linters alone)
+
+- **Additive `/v1` wire compatibility (`docs/API.md`):** `crates/board-proto` is the wire contract shared by all crates and `web/`. Keep `/v1` strictly additive: new struct fields take `#[serde(default)]` (and `skip_serializing_if` when optional), new extensible enums carry `#[serde(other)] Unknown`, write endpoints reject `Unknown` with `400 invalid` and an actionable `next` hint, and closed enums only gain new variants after an open-enum release has rolled out to every client.
+- **The trail rule (`docs/DESIGN.md`):** The board never loses information. Code that holds, refuses, stops, retries, gives back, or drops work writes a durable record first — timestamp, cause with its numbers, acting agent/thread, and the whole of what was asked for — on the board (a note, an event, or an ask) or in a file under `$BOARD_HOME/state/` named by a board record. A log line alone is not a record. Add the record and its test in the same change.
+- **Boundary validation & actionable errors:** Validate untrusted input at the API boundary and pass typed values inward. Every `ApiError.next` tells the caller what to do next.
+- **Docs:** `docs/DESIGN.md` (architecture rationale & Trail Rule), `docs/API.md` (`/v1` rollout & trust contracts), `docs/DEPLOY.md` (operator runbook), `web/DESIGN-NOTE.md` & `web/README.md` (web UI taste & CSP/untrusted-text posture). Do not duplicate code/type listings in prose.
 
 ## Merging
 
-- `main` takes changes only through a PR whose `rust`, `web` and `docker` checks pass on a
-  branch that is up to date with `main`, with every review thread resolved. Keep that rule.
-- When a PR is ready, run `gh pr merge <N> --merge --auto`; GitHub merges it once the checks
-  pass. When it is behind `main`, run `gh pr update-branch <N>` too, so GitHub merges `main`
-  into it and reruns the checks, instead of merging `main` by hand and waiting on CI.
-- Merge `main` locally only when `gh pr update-branch` reports a conflict; resolve it, run the
-  checks above, and push.
+- `main` accepts changes only through a PR whose `rust`, `web`, and `docker` checks pass on a branch up to date with `main`, with every review thread resolved.
+- When a PR is ready, run `gh pr merge <N> --merge --auto`; when behind `main`, run `gh pr update-branch <N>` rather than merging `main` locally unless GitHub reports a conflict.
