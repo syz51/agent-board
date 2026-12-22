@@ -1,0 +1,8 @@
+# Wall-clock calls bypass injectable clocks and make expiry and staleness untestable.
+# Read the system clock only at explicit clock boundaries (annotated with
+# `#[allow(clippy::disallowed_methods)]`) and pass `now` or a clock inward.
+disallowed-methods = [
+    { path = "chrono::Utc::now", reason = "use an injectable clock or pass `now` so expiry and staleness are testable" },
+    { path = "chrono::Local::now", reason = "use an injectable clock or pass `now` so expiry and staleness are testable" },
+    { path = "std::time::SystemTime::now", reason = "use an injectable clock or pass `now` so expiry and staleness are testable" },
+]

@@ -798,6 +798,7 @@ fn read_dir_if_exists(dir: &Path) -> Result<Option<std::fs::ReadDir>> {
 }
 
 /// True when `path` was last modified more than `age` ago; false when it is gone.
+#[allow(clippy::disallowed_methods)] // filesystem mtime wall-clock boundary
 fn older_than(path: &Path, age: std::time::Duration) -> Result<bool> {
     let modified = match std::fs::metadata(path) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -816,6 +817,7 @@ pub fn load_named<T: DeserializeOwned + Default>(home: &Home, name: &str) -> T {
 /// Like [`load_named`], for state that must not vanish unnoticed: a file that exists but
 /// cannot be read is copied to `<name>.json.unreadable-<time>` with a warning, and the
 /// state starts fresh.
+#[allow(clippy::disallowed_methods)] // unreadable-file backup timestamp wall-clock boundary
 pub fn load_named_keeping_unreadable<T: DeserializeOwned + Default>(home: &Home, name: &str) -> T {
     let path = home.state_dir().join(format!("{name}.json"));
     let read = std::fs::read(&path)
