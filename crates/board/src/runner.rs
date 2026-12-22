@@ -327,6 +327,108 @@ pub fn default_t3_state_db_path() -> Option<PathBuf> {
     dirs::home_dir().map(|home| home.join(".t3").join("userdata").join("statev2.sqlite"))
 }
 
+/// Maximum ancestor hops walked when checking whether a T3 child thread descends from a
+/// scheduled-task thread.
+const T3_SCHEDULED_ANCESTOR_MAX_VISITS: usize = 8;
+
+/// Strictly read-only lookup checking whether `thread_id` (or an ancestor via T3's
+/// `lineage.rootThreadId`, `lineage.parentThreadId`, or `delegatedFrom.threadId`) belongs
+/// to a T3 Code scheduled task in `statev2.sqlite`:
+/// - a thread bound in `scheduled_tasks.thread_id` or `scheduled_tasks.pending_outcome_thread_id`,
+/// - a thread containing a `user_message` turn item dispatched by a scheduled task
+///   (`scheduledTaskId` in `payload_json` or `scheduled-task-message` `turn_item_id`,
+///   covering `new_thread` runs as well as bound threads), or
+/// - a delegated/subagent descendant whose ancestor chain matches either check.
+///
+/// Fails closed (`false`) if the database is absent, unreadable, or lacks those tables.
+pub fn is_t3_scheduled_thread(db_path: &Path, thread_id: &str) -> bool {
+    let tid = thread_id.trim();
+    if tid.is_empty() || !db_path.is_file() {
+        return false;
+    }
+    let Ok(conn) = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return false;
+    };
+    let _ = conn.busy_timeout(Duration::from_millis(50));
+    let _ = conn.execute_batch("PRAGMA query_only = ON;");
+
+    let mut queue = std::collections::VecDeque::from([tid.to_owned()]);
+    let mut visited = std::collections::HashSet::from([tid.to_owned()]);
+    let mut checks = 0usize;
+
+    while let Some(current) = queue.pop_front() {
+        checks += 1;
+        if checks > T3_SCHEDULED_ANCESTOR_MAX_VISITS {
+            break;
+        }
+        if thread_has_scheduled_origin(&conn, &current) {
+            return true;
+        }
+        let ancestors: Option<(Option<String>, Option<String>, Option<String>)> = conn
+            .prepare(
+                "SELECT json_extract(payload_json, '$.lineage.rootThreadId'), \
+                        json_extract(payload_json, '$.lineage.parentThreadId'), \
+                        json_extract(payload_json, '$.delegatedFrom.threadId') \
+                 FROM orchestration_v2_projection_threads \
+                 WHERE thread_id = ?1 AND json_valid(payload_json) LIMIT 1",
+            )
+            .ok()
+            .and_then(|mut stmt| {
+                stmt.query_row([current.as_str()], |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                })
+                .ok()
+            });
+        if let Some((root, parent, delegated_from)) = ancestors {
+            for next in [root, parent, delegated_from].into_iter().flatten() {
+                let next = next.trim();
+                if !next.is_empty() && visited.insert(next.to_owned()) {
+                    queue.push_back(next.to_owned());
+                }
+            }
+        }
+    }
+    false
+}
+
+fn thread_has_scheduled_origin(conn: &Connection, thread_id: &str) -> bool {
+    let bound = conn
+        .prepare("SELECT 1 FROM scheduled_tasks WHERE thread_id = ?1 LIMIT 1")
+        .ok()
+        .and_then(|mut stmt| stmt.query_row([thread_id], |_| Ok(true)).ok())
+        .unwrap_or(false);
+    if bound {
+        return true;
+    }
+    let pending = conn
+        .prepare("SELECT 1 FROM scheduled_tasks WHERE pending_outcome_thread_id = ?1 LIMIT 1")
+        .ok()
+        .and_then(|mut stmt| stmt.query_row([thread_id], |_| Ok(true)).ok())
+        .unwrap_or(false);
+    if pending {
+        return true;
+    }
+    conn.prepare(
+        "SELECT 1 FROM orchestration_v2_projection_turn_items \
+         WHERE thread_id = ?1 AND type = 'user_message' \
+           AND (turn_item_id LIKE 'turn-item:message:scheduled-task-message:%' \
+                OR turn_item_id LIKE 'turn-item:message:scheduled-task-message%3A%' \
+                OR (json_valid(payload_json) \
+                    AND json_extract(payload_json, '$.scheduledTaskId') IS NOT NULL)) \
+         LIMIT 1",
+    )
+    .ok()
+    .and_then(|mut stmt| stmt.query_row([thread_id], |_| Ok(true)).ok())
+    .unwrap_or(false)
+}
+
 /// Slack applied to `[since, until]` when matching T3 provider turn timestamps to a run window.
 const T3_TURN_WINDOW_SLACK_SECS: i64 = 60;
 
@@ -2192,5 +2294,131 @@ mod tests {
                 reasoning_tokens: 320,
             })
         );
+    }
+
+    #[test]
+    fn is_t3_scheduled_thread_detects_bound_new_thread_and_delegated_children() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("statev2.sqlite");
+        assert!(!is_t3_scheduled_thread(&db_path, "thr-any"));
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE scheduled_tasks (
+                    task_id TEXT PRIMARY KEY,
+                    thread_id TEXT,
+                    pending_outcome_thread_id TEXT
+                );
+                CREATE TABLE orchestration_v2_projection_turn_items (
+                    turn_item_id TEXT PRIMARY KEY,
+                    thread_id TEXT NOT NULL,
+                    type TEXT NOT NULL,
+                    payload_json TEXT NOT NULL
+                );
+                CREATE TABLE orchestration_v2_projection_threads (
+                    thread_id TEXT PRIMARY KEY,
+                    payload_json TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+            // Bound scheduled thread (fresh_session / continue) and a pending_outcome thread.
+            conn.execute(
+                "INSERT INTO scheduled_tasks VALUES ('sched-bound', 'thr-bound', 'thr-pending')",
+                [],
+            )
+            .unwrap();
+            // New-thread scheduled run (like daily fork sync), URL-encoded item id + scheduledTaskId.
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_turn_items VALUES (
+                    'turn-item:message:scheduled-task-message%3Asched-sync%3A1796000400%3Ascheduled',
+                    'thr-new-sync',
+                    'user_message',
+                    '{\"scheduledTaskId\":\"sched-sync\"}'
+                )",
+                [],
+            )
+            .unwrap();
+            // Ordinary interactive thread.
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_turn_items VALUES (
+                    'turn-item:message:user-1',
+                    'thr-interactive',
+                    'user_message',
+                    '{\"messageId\":\"user-1\"}'
+                )",
+                [],
+            )
+            .unwrap();
+            // Subagent child whose lineage.rootThreadId is the scheduled new-thread run.
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES (
+                    'thr-subagent-of-sync',
+                    '{\"lineage\":{\"rootThreadId\":\"thr-new-sync\",\"parentThreadId\":\"thr-new-sync\"}}'
+                )",
+                [],
+            )
+            .unwrap();
+            // Delegated child (matching T3 Code's schema: lineage.rootThreadId is self,
+            // parent is in delegatedFrom.threadId).
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES (
+                    'thr-delegate-of-sync',
+                    '{\"lineage\":{\"rootThreadId\":\"thr-delegate-of-sync\",\"parentThreadId\":null},\"delegatedFrom\":{\"threadId\":\"thr-new-sync\"}}'
+                )",
+                [],
+            )
+            .unwrap();
+            // Grandchild delegated from the delegated child.
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES (
+                    'thr-grandchild-of-sync',
+                    '{\"lineage\":{\"rootThreadId\":\"thr-grandchild-of-sync\",\"parentThreadId\":null},\"delegatedFrom\":{\"threadId\":\"thr-delegate-of-sync\"}}'
+                )",
+                [],
+            )
+            .unwrap();
+            // Delegated child of an interactive thread.
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES (
+                    'thr-child-of-interactive',
+                    '{\"lineage\":{\"rootThreadId\":\"thr-child-of-interactive\",\"parentThreadId\":null},\"delegatedFrom\":{\"threadId\":\"thr-interactive\"}}'
+                )",
+                [],
+            )
+            .unwrap();
+            // Cycle guard: two non-scheduled threads pointing at each other must terminate.
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES (
+                    'thr-cycle-a',
+                    '{\"delegatedFrom\":{\"threadId\":\"thr-cycle-b\"}}'
+                )",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES (
+                    'thr-cycle-b',
+                    '{\"delegatedFrom\":{\"threadId\":\"thr-cycle-a\"}}'
+                )",
+                [],
+            )
+            .unwrap();
+        }
+
+        assert!(is_t3_scheduled_thread(&db_path, "thr-bound"));
+        assert!(is_t3_scheduled_thread(&db_path, "thr-pending"));
+        assert!(is_t3_scheduled_thread(&db_path, "thr-new-sync"));
+        assert!(is_t3_scheduled_thread(&db_path, "thr-subagent-of-sync"));
+        assert!(is_t3_scheduled_thread(&db_path, "thr-delegate-of-sync"));
+        assert!(is_t3_scheduled_thread(&db_path, "thr-grandchild-of-sync"));
+        assert!(!is_t3_scheduled_thread(&db_path, "thr-interactive"));
+        assert!(!is_t3_scheduled_thread(
+            &db_path,
+            "thr-child-of-interactive"
+        ));
+        assert!(!is_t3_scheduled_thread(&db_path, "thr-cycle-a"));
+        assert!(!is_t3_scheduled_thread(&db_path, "thr-missing"));
+        assert!(!is_t3_scheduled_thread(&db_path, ""));
     }
 }
