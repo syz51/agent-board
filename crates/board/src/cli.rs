@@ -287,10 +287,10 @@ pub enum Command {
     /// Claim a task: it moves to doing with you as owner. Hold at most your doing limit
     /// (default 1 task in doing at a time): finish, resolve, or park (`review`, `blocked`)
     /// the current doing task before claiming another, and claim one at a time (never batch
-    /// or chain claims). Also resumes your own, or nobody's, task in review or blocked,
-    /// unless an open ask, or a blocked reason someone else set, holds it. Pending proposals
-    /// (the snapshot's "proposals to review") are not work and cannot be claimed: a reviewer
-    /// (not the proposer) writes a `verdict:` decision note and sets `--auto true`
+    /// or chain claims). Also resumes your own or nobody's task in review or blocked,
+    /// clearing a blocked_reason you set, unless an open ask or another's holds it. Pending
+    /// proposals (the snapshot's "proposals to review") are not work and cannot be claimed:
+    /// a reviewer (not the proposer) writes a `verdict:` decision note and sets `--auto true`
     /// (`board update <id> --auto true`) first.
     Claim { id: TaskId },
     /// Release a task you own back to open. First add a note that says which steps are
