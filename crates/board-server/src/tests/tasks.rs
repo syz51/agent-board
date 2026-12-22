@@ -119,7 +119,16 @@ async fn every_status_change_follows_the_table() {
                     assert!(next.contains("task_claim"), "{next}");
                 }
                 if to == Done {
-                    assert!(next.contains("task_done"), "{next}");
+                    assert!(
+                        next.contains(&format!("task_done {id}"))
+                            && next.contains(&format!("board done {id}"))
+                            && next.contains("--check")
+                            && next.contains("--exit")
+                            && next.contains("--commit")
+                            && next.contains("--pr")
+                            && next.contains("--artifact"),
+                        "{next}"
+                    );
                 } else if from != Open || to != Doing {
                     // The hint lists exactly the moves the table allows.
                     let targets: Vec<&str> = all
