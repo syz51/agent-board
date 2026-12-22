@@ -146,6 +146,10 @@ pub struct Board {
     pub home_devices: Vec<DeviceName>,
     pub counts: StatusCounts,
     pub open_asks: u32,
+    /// When the board entered [`BoardStatus::Paused`], or `None` while not paused (and from
+    /// servers that predate it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_at: Option<Timestamp>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }

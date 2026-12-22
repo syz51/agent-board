@@ -321,6 +321,37 @@ impl GhCli {
         }
         Ok(parse_billing_skipped_jobs(&value))
     }
+
+    /// Whether `base_ref` has commits not contained in `head_oid`, queried via GitHub's
+    /// compare API (`compare/{head}...{base}?per_page=1`). Fails closed on invalid inputs,
+    /// non-zero `gh` exit, or malformed JSON so behind-base PRs are never merged as `Clean`.
+    async fn base_is_ahead_of_head(
+        &self,
+        project: &Path,
+        pr: &str,
+        head_oid: &str,
+        base_ref: &str,
+    ) -> Result<bool> {
+        let (host, owner, name) =
+            repo_parts(pr).with_context(|| format!("{pr} is no pull request URL"))?;
+        if head_oid.is_empty() {
+            bail!("pull request {pr} has an empty headRefOid");
+        }
+        if base_ref.is_empty() {
+            bail!("pull request {pr} has an empty baseRefName");
+        }
+        let encoded_head = crate::client::enc(head_oid);
+        let encoded_base = crate::client::enc(base_ref);
+        let endpoint =
+            format!("repos/{owner}/{name}/compare/{encoded_head}...{encoded_base}?per_page=1");
+        let args = ["api", "--hostname", host, &endpoint];
+        let (ok, stdout, stderr) = self.run(project, &args).await?;
+        if !ok {
+            bail!("gh api {endpoint} failed: {}", stderr.trim());
+        }
+        let value: Value = serde_json::from_str(&stdout).context("gh api compare JSON")?;
+        Ok(parse_compare_ahead_by(&value)? > 0)
+    }
 }
 
 impl Gh for GhCli {
@@ -345,6 +376,18 @@ impl Gh for GhCli {
                     parsed.checks =
                         classify_checks(&value["statusCheckRollup"], pr_repo.as_deref(), &skipped)
                             .checks;
+                    if parsed.merge_state == MergeState::Clean
+                        && self
+                            .base_is_ahead_of_head(
+                                project,
+                                &parsed.url,
+                                &parsed.head_oid,
+                                &parsed.base_ref,
+                            )
+                            .await?
+                    {
+                        parsed.merge_state = MergeState::Behind;
+                    }
                 }
             }
             Ok(parsed)
@@ -612,6 +655,16 @@ pub fn parse_commit_check_runs(value: &Value, check_name: &str) -> Checks {
             format!("{check_name} ({other})")
         }]),
     }
+}
+
+/// Parses `ahead_by` from GitHub REST `GET /repos/{owner}/{repo}/compare/{head}...{base}`
+/// JSON, failing closed when the field is missing or not a non-negative integer.
+pub fn parse_compare_ahead_by(value: &Value) -> Result<u64> {
+    value
+        .as_object()
+        .and_then(|obj| obj.get("ahead_by"))
+        .and_then(Value::as_u64)
+        .context("gh api compare response missing integer ahead_by")
 }
 
 /// `--merge` where the repository allows merge commits, else `--squash`, else `--rebase`.
@@ -1900,15 +1953,22 @@ mod tests {
         let log = dir.path().join("calls.log");
         let view_json = dir.path().join("view.json");
         let graphql_json = dir.path().join("graphql.json");
+        let compare_json = dir.path().join("compare.json");
         let fake_gh = dir.path().join("gh");
         let script = format!(
-            "#!/bin/sh\necho \"$*\" >> \"{}\"\nif [ \"$1\" = \"pr\" ]; then\n  cat \"{}\"\nelse\n  cat \"{}\"\nfi\n",
+            "#!/bin/sh\necho \"$*\" >> \"{}\"\nif [ \"$1\" = \"pr\" ]; then\n  cat \"{}\"\n  exit 0\nfi\ncase \"$*\" in\n  *\"/compare/\"*) cat \"{}\" ;;\n  *) cat \"{}\" ;;\nesac\n",
             log.display(),
             view_json.display(),
+            compare_json.display(),
             graphql_json.display(),
         );
         std::fs::write(&fake_gh, script).unwrap();
         std::fs::set_permissions(&fake_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            &compare_json,
+            json!({"ahead_by": 0, "behind_by": 1, "status": "behind"}).to_string(),
+        )
+        .unwrap();
 
         let cli = GhCli::new(fake_gh);
 
@@ -1932,7 +1992,7 @@ mod tests {
         assert_eq!(calls.lines().count(), 1);
         assert!(calls.starts_with("pr view "));
 
-        // Case 2: billing-refused Actions jobs + passing CircleCI -> 2 calls (pr view + graphql) -> Passed.
+        // Case 2: billing-refused Actions jobs + passing CircleCI -> 3 calls (pr view + graphql + compare) -> Passed.
         std::fs::write(&log, "").unwrap();
         std::fs::write(
             &view_json,
@@ -2004,11 +2064,15 @@ mod tests {
             .lines()
             .map(str::to_owned)
             .collect();
-        assert_eq!(calls.len(), 2);
+        assert_eq!(calls.len(), 3);
         assert!(calls[1].starts_with("api --hostname github.com graphql "));
+        assert_eq!(
+            calls[2],
+            "api --hostname github.com repos/o/r/compare/abc123...main?per_page=1"
+        );
 
         // Case 2b: billing-refused Actions jobs + passing same-(workflowName, name) Actions
-        // fallback (e.g. workflow_dispatch) -> 2 calls (pr view + graphql) -> Passed + Clean.
+        // fallback (e.g. workflow_dispatch) -> 3 calls (pr view + graphql + compare) -> Passed + Clean.
         std::fs::write(&log, "").unwrap();
         std::fs::write(
             &view_json,
@@ -2035,8 +2099,12 @@ mod tests {
             .lines()
             .map(str::to_owned)
             .collect();
-        assert_eq!(calls.len(), 2);
+        assert_eq!(calls.len(), 3);
         assert!(calls[1].starts_with("api --hostname github.com graphql "));
+        assert_eq!(
+            calls[2],
+            "api --hostname github.com repos/o/r/compare/abc123...main?per_page=1"
+        );
 
         // Case 3: non-Actions failure alongside Actions failure -> 1 call only (no GraphQL call).
         std::fs::write(&log, "").unwrap();
@@ -2089,6 +2157,251 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn parse_compare_ahead_by_validates_integer_field() {
+        assert_eq!(
+            parse_compare_ahead_by(&json!({"ahead_by": 0, "behind_by": 3, "status": "behind"}))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            parse_compare_ahead_by(&json!({"ahead_by": 0, "behind_by": 0, "status": "identical"}))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            parse_compare_ahead_by(&json!({"ahead_by": 2, "behind_by": 5, "status": "diverged"}))
+                .unwrap(),
+            2
+        );
+        for malformed in [
+            json!({}),
+            json!({"message": "Not Found"}),
+            json!({"ahead_by": null}),
+            json!({"ahead_by": -1}),
+            json!({"ahead_by": "2"}),
+            json!({"ahead_by": 1.5}),
+            json!({"ahead_by": true}),
+            json!([]),
+            json!(null),
+        ] {
+            assert!(
+                parse_compare_ahead_by(&malformed).is_err(),
+                "expected error for {malformed}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gh_cli_view_promotes_behind_base_billing_fallback_prs() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("calls.log");
+        let view_json = dir.path().join("view.json");
+        let graphql_json = dir.path().join("graphql.json");
+        let compare_json = dir.path().join("compare.json");
+        let compare_fail = dir.path().join("compare.fail");
+        let fake_gh = dir.path().join("gh");
+        let script = format!(
+            "#!/bin/sh\necho \"$*\" >> \"{}\"\nif [ \"$1\" = \"pr\" ]; then\n  cat \"{}\"\n  exit 0\nfi\ncase \"$*\" in\n  *\"/compare/\"*)\n    if [ -f \"{}\" ]; then\n      echo \"HTTP 502 Bad Gateway\" >&2\n      exit 1\n    fi\n    cat \"{}\"\n    ;;\n  *)\n    cat \"{}\"\n    ;;\nesac\n",
+            log.display(),
+            view_json.display(),
+            compare_fail.display(),
+            compare_json.display(),
+            graphql_json.display(),
+        );
+        std::fs::write(&fake_gh, script).unwrap();
+        std::fs::set_permissions(&fake_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cli = GhCli::new(fake_gh);
+        let billing_graphql = json!({
+            "data": {
+                "repository": {
+                    "object": {
+                        "checkSuites": {
+                            "nodes": [{
+                                "app": {"slug": "github-actions"},
+                                "checkRuns": {
+                                    "nodes": [{
+                                        "databaseId": 101,
+                                        "steps": {"totalCount": 0},
+                                        "annotations": {
+                                            "totalCount": 1,
+                                            "nodes": [{
+                                                "path": ".github",
+                                                "annotationLevel": "FAILURE",
+                                                "message": "The job was not started because recent account payments have failed or your spending limit needs to be increased."
+                                            }]
+                                        }
+                                    }]
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+        let billing_view = |merge_state_status: &str, base_ref: &str, is_draft: bool| {
+            view(json!({
+                "isDraft": is_draft,
+                "baseRefName": base_ref,
+                "mergeStateStatus": merge_state_status,
+                "statusCheckRollup": [
+                    actions_check("Infrastructure checks", "validate", 10, 101, "FAILURE"),
+                    {"__typename": "StatusContext", "context": "ci/circleci: validate", "state": "SUCCESS"},
+                ],
+            }))
+        };
+
+        // ahead_by > 0 promotes Clean -> Behind.
+        std::fs::write(&log, "").unwrap();
+        std::fs::write(&view_json, billing_view("CLEAN", "main", false).to_string()).unwrap();
+        std::fs::write(&graphql_json, billing_graphql.to_string()).unwrap();
+        std::fs::write(
+            &compare_json,
+            json!({"ahead_by": 2, "behind_by": 5, "status": "diverged"}).to_string(),
+        )
+        .unwrap();
+        let pr = cli
+            .view(dir.path(), "https://github.com/o/r/pull/7")
+            .await
+            .unwrap();
+        assert_eq!(pr.merge_state, MergeState::Behind);
+        assert_eq!(pr.checks, Checks::Passed);
+        let calls: Vec<String> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(calls.len(), 3, "calls: {calls:?}");
+        assert_eq!(
+            calls[2],
+            "api --hostname github.com repos/o/r/compare/abc123...main?per_page=1"
+        );
+
+        // ahead_by == 0 keeps Clean and URL-encodes base_ref.
+        std::fs::write(&log, "").unwrap();
+        std::fs::write(
+            &view_json,
+            billing_view("UNSTABLE", "release/1.0#hotfix", false).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            &compare_json,
+            json!({"ahead_by": 0, "behind_by": 3, "status": "behind"}).to_string(),
+        )
+        .unwrap();
+        let pr = cli
+            .view(dir.path(), "https://github.com/o/r/pull/7")
+            .await
+            .unwrap();
+        assert_eq!(pr.merge_state, MergeState::Clean);
+        assert_eq!(pr.checks, Checks::Passed);
+        let calls: Vec<String> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(calls.len(), 3, "calls: {calls:?}");
+        assert_eq!(
+            calls[2],
+            "api --hostname github.com repos/o/r/compare/abc123...release%2F1.0%23hotfix?per_page=1"
+        );
+
+        // Empty billing_skipped_jobs makes no compare call.
+        std::fs::write(&log, "").unwrap();
+        std::fs::write(&view_json, billing_view("CLEAN", "main", false).to_string()).unwrap();
+        std::fs::write(
+            &graphql_json,
+            json!({"data": {"repository": {"object": {"checkSuites": {"nodes": []}}}}}).to_string(),
+        )
+        .unwrap();
+        let pr = cli
+            .view(dir.path(), "https://github.com/o/r/pull/7")
+            .await
+            .unwrap();
+        assert_eq!(pr.merge_state, MergeState::Clean);
+        assert_eq!(pr.checks, Checks::Failed(vec!["validate".into()]));
+        let calls: Vec<String> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(calls.len(), 2, "calls: {calls:?}");
+        assert!(calls.iter().all(|c| !c.contains("/compare/")));
+
+        // Non-Clean merge_state (draft -> Waits, or already BEHIND) makes no compare call.
+        std::fs::write(&graphql_json, billing_graphql.to_string()).unwrap();
+        for (status, draft, expected) in [
+            ("CLEAN", true, MergeState::Waits),
+            ("BEHIND", false, MergeState::Behind),
+        ] {
+            std::fs::write(&log, "").unwrap();
+            std::fs::write(&view_json, billing_view(status, "main", draft).to_string()).unwrap();
+            let pr = cli
+                .view(dir.path(), "https://github.com/o/r/pull/7")
+                .await
+                .unwrap();
+            assert_eq!(pr.merge_state, expected);
+            let calls: Vec<String> = std::fs::read_to_string(&log)
+                .unwrap()
+                .lines()
+                .map(str::to_owned)
+                .collect();
+            assert_eq!(calls.len(), 2, "calls: {calls:?}");
+            assert!(calls.iter().all(|c| !c.contains("/compare/")));
+        }
+
+        // Compare API failure fails closed.
+        std::fs::write(&view_json, billing_view("CLEAN", "main", false).to_string()).unwrap();
+        std::fs::write(&compare_fail, "").unwrap();
+        let err = cli
+            .view(dir.path(), "https://github.com/o/r/pull/7")
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("compare/abc123...main?per_page=1"),
+            "unexpected error: {err:#}"
+        );
+        std::fs::remove_file(&compare_fail).unwrap();
+
+        // Malformed or invalid JSON compare responses fail closed.
+        for bad_body in [
+            "not-json".to_owned(),
+            json!({"message": "Not Found"}).to_string(),
+            json!({"ahead_by": -1}).to_string(),
+        ] {
+            std::fs::write(&compare_json, bad_body).unwrap();
+            assert!(
+                cli.view(dir.path(), "https://github.com/o/r/pull/7")
+                    .await
+                    .is_err()
+            );
+        }
+
+        // Empty baseRefName fails closed without running a broken compare call.
+        std::fs::write(&log, "").unwrap();
+        std::fs::write(&view_json, billing_view("CLEAN", "", false).to_string()).unwrap();
+        std::fs::write(
+            &compare_json,
+            json!({"ahead_by": 0, "behind_by": 0, "status": "identical"}).to_string(),
+        )
+        .unwrap();
+        assert!(
+            cli.view(dir.path(), "https://github.com/o/r/pull/7")
+                .await
+                .is_err()
+        );
+        let calls: Vec<String> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert!(calls.iter().all(|c| !c.contains("/compare/")));
     }
 
     #[cfg(unix)]

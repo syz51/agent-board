@@ -421,6 +421,31 @@ pub struct WatchState {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub goal_due: BTreeMap<BoardSlug, Option<TaskId>>,
+    /// Per-board pause-interruption records for boards currently paused, ensuring each
+    /// active run or held T3 thread is cancelled/interrupted at most once per pause spell
+    /// and re-armed only after the board resumes (`agent-board-696`). Read leniently like
+    /// `wakes`.
+    #[serde(
+        default,
+        deserialize_with = "lenient_pause_interrupts",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub pause_interrupts: BTreeMap<BoardSlug, PauseInterruptState>,
+}
+
+/// Which active runs and held T3 threads on this device have already been cancelled or
+/// interrupted for a board's current pause spell (`agent-board-696`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PauseInterruptState {
+    /// When this pause spell began (from the `board_updated` event or `Board::paused_at`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_at: Option<Timestamp>,
+    /// Managed run ids already cancelled during this pause spell.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub runs: BTreeSet<RunId>,
+    /// Held T3 thread ids already interrupted during this pause spell.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub threads: BTreeSet<String>,
 }
 
 /// One pull-claimed managed [`board_proto::Run`] currently supervised by this daemon.
@@ -936,6 +961,32 @@ fn lenient_managed_runs<'de, D: serde::Deserializer<'de>>(
         serde_json::Value::deserialize(d)?,
         "the managed run",
     ))
+}
+
+/// Each pause-interruption record read on its own, like [`lenient_queues`].
+fn lenient_pause_interrupts<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<BoardSlug, PauseInterruptState>, D::Error> {
+    Ok(lenient_by_key(
+        serde_json::Value::deserialize(d)?,
+        "the pause interrupt record",
+    ))
+}
+
+/// Whether a local T3 thread's current turn started at or after `paused_at` (for example a
+/// user prompt submitted after the board paused, which hooks let proceed after showing the
+/// hold line). Mirrors [`state::AgentLocal::halted`].
+fn turn_started_after_pause(local: &state::AgentLocal, paused_at: Option<Timestamp>) -> bool {
+    let seen = local.turn_seen_at.or(local.last_turn_seen_at);
+    let told = local.hold_told || local.last_turn_hold_told;
+    match (paused_at, seen) {
+        (Some(paused), Some(turn)) => turn >= paused,
+        (Some(paused), None) => {
+            local.turn_started.is_some_and(|started| started >= paused)
+                || (told && local.held_since.is_none_or(|hs| hs >= paused))
+        }
+        (None, _) => told,
+    }
 }
 
 /// Reads `goal_due` from either the current `{board: task_id | null}` map or the legacy
@@ -3397,6 +3448,7 @@ impl<T: T3 + 'static> Daemon<T> {
         self.reload_config();
         let boards = self.client().boards().await?;
         self.boards = boards.iter().map(|b| (b.slug.clone(), b.clone())).collect();
+        self.reconcile_paused_boards(&boards, now).await;
         self.refresh_usage(now).await;
 
         if self.is_pull_mode()
@@ -8840,6 +8892,539 @@ impl<T: T3 + 'static> Daemon<T> {
         true
     }
 
+    /// Re-arms pause-interruption state for boards that left [`BoardStatus::Paused`] and
+    /// cancels/interrupts active managed runs and held T3 threads on this device for every
+    /// currently paused board (`agent-board-696`).
+    async fn reconcile_paused_boards(&mut self, boards: &[Board], now: Timestamp) {
+        let before = self.state.pause_interrupts.len();
+        self.state.pause_interrupts.retain(|slug, _| {
+            self.boards
+                .get(slug)
+                .is_some_and(|b| b.status == BoardStatus::Paused)
+        });
+        if self.state.pause_interrupts.len() != before {
+            let _ = self
+                .db
+                .save_kv_json("pause_interrupts", &self.state.pause_interrupts, now);
+        }
+        for board in boards {
+            if board.status == BoardStatus::Paused {
+                self.interrupt_for_paused_board(&board.slug, board.paused_at, false, now)
+                    .await;
+            }
+        }
+    }
+
+    /// Cancels active managed runs and interrupts held running T3 threads on this device for
+    /// paused `board`, at most once per pause spell (`agent-board-696`).
+    async fn interrupt_for_paused_board(
+        &mut self,
+        board: &BoardSlug,
+        observed_paused_at: Option<Timestamp>,
+        from_event: bool,
+        now: Timestamp,
+    ) {
+        let mut pause_state_dirty = false;
+        let mut board_paused_at = {
+            let entry = self
+                .state
+                .pause_interrupts
+                .entry(board.clone())
+                .or_insert_with(|| {
+                    pause_state_dirty = true;
+                    PauseInterruptState {
+                        paused_at: observed_paused_at,
+                        runs: BTreeSet::new(),
+                        threads: BTreeSet::new(),
+                    }
+                });
+            if let Some(ts) = observed_paused_at {
+                match entry.paused_at {
+                    Some(prev) if ts > prev => {
+                        entry.paused_at = Some(ts);
+                        entry.runs.clear();
+                        entry.threads.clear();
+                        pause_state_dirty = true;
+                    }
+                    None => {
+                        entry.paused_at = Some(ts);
+                        pause_state_dirty = true;
+                    }
+                    _ => {}
+                }
+            }
+            entry.paused_at
+        };
+
+        // 1. Cancel active managed runs for `board` on this device via `Runner::cancel`.
+        let runs_to_cancel: Vec<(RunId, ManagedRun)> = self
+            .state
+            .managed_runs
+            .iter()
+            .filter(|(rid, run)| {
+                run.board == *board
+                    && !self
+                        .state
+                        .pause_interrupts
+                        .get(board)
+                        .is_some_and(|s| s.runs.contains(*rid))
+            })
+            .map(|(rid, run)| (rid.clone(), run.clone()))
+            .collect();
+
+        let mut managed_changed = false;
+        let reason = format!("board {board} paused on {}", self.ctx.device);
+        for (run_id, run) in runs_to_cancel {
+            if let Some(entry) = self.state.pause_interrupts.get_mut(board) {
+                entry.runs.insert(run_id.clone());
+                if run.runner == "t3"
+                    && let Some(ref nid) = run.native_id
+                {
+                    entry.threads.insert(nid.clone());
+                }
+                pause_state_dirty = true;
+            }
+            let _ = self.flush_run_events_for(&run_id, now).await;
+
+            // Trail Rule ("Record before you act"): persist drop record BEFORE invoking
+            // `Runner::cancel` or mutating server/local run state.
+            self.record_drop(
+                "board_paused_cancel_run",
+                Some(board),
+                run.task_id.as_ref(),
+                run.agent_id.as_ref(),
+                &reason,
+                serde_json::json!({
+                    "run_id": run_id,
+                    "kind": run.kind,
+                    "runner": run.runner,
+                    "native_id": run.native_id,
+                    "paused_at": board_paused_at,
+                }),
+                now,
+            );
+
+            let target = run.native_id.as_deref().and_then(|nid| {
+                let runner = self
+                    .runners
+                    .resolve(Some(&run.runner))
+                    .or_else(|_| self.runners.resolve(None))
+                    .ok()?;
+                let mut handle = RunHandle::new(&run.runner, nid);
+                if let Some(wd) = &run.worktree_path {
+                    handle = handle.with_workdir(wd);
+                }
+                if let Some(aid) = &run.agent_id {
+                    handle = handle.with_agent_id(aid.clone());
+                }
+                Some((runner, handle))
+            });
+
+            if let Some((ref runner, ref handle)) = target {
+                let cancel_outcome =
+                    tokio::time::timeout(WAKE_SEND_TIMEOUT, runner.cancel(handle, &reason)).await;
+                self.t3.invalidate_running_cache();
+                match cancel_outcome {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        let kind = if err.downcast_ref::<CancelUnsupported>().is_some() {
+                            "board_paused_cancel_unsupported"
+                        } else {
+                            "board_paused_cancel_failed"
+                        };
+                        tracing::warn!(
+                            "cancelling managed run {run_id} for paused board {board}: {err:#}"
+                        );
+                        self.record_drop(
+                            kind,
+                            Some(board),
+                            run.task_id.as_ref(),
+                            run.agent_id.as_ref(),
+                            &format!("runner cancel failed on board pause: {err:#}"),
+                            serde_json::json!({
+                                "run_id": run_id,
+                                "runner": run.runner,
+                                "native_id": run.native_id,
+                            }),
+                            now,
+                        );
+                        continue;
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            "cancelling managed run {run_id} for paused board {board} timed out after {}s",
+                            WAKE_SEND_TIMEOUT.as_secs()
+                        );
+                        self.record_drop(
+                            "board_paused_cancel_failed",
+                            Some(board),
+                            run.task_id.as_ref(),
+                            run.agent_id.as_ref(),
+                            &format!(
+                                "runner cancel timed out after {}s on board pause",
+                                WAKE_SEND_TIMEOUT.as_secs()
+                            ),
+                            serde_json::json!({
+                                "run_id": run_id,
+                                "runner": run.runner,
+                                "native_id": run.native_id,
+                            }),
+                            now,
+                        );
+                        continue;
+                    }
+                }
+                let _ = self.flush_run_events_for(&run_id, now).await;
+            }
+
+            let mut collected_usage = match target.as_ref() {
+                Some((runner, handle)) => runner
+                    .collect_token_usage(handle)
+                    .await
+                    .filter(RunTokenUsage::is_non_zero),
+                None => None,
+            };
+            if let Some((ref runner, ref handle)) = target {
+                let _ = tokio::time::timeout(Duration::from_secs(2), runner.close(handle)).await;
+            }
+            if collected_usage.is_none() {
+                collected_usage = self
+                    .collect_local_run_tokens(
+                        &run_id,
+                        &run.runner,
+                        run.native_id.as_deref(),
+                        run.agent_id.as_ref(),
+                        Some(run.started_at),
+                        Some(now),
+                    )
+                    .await;
+            }
+
+            let expected_from = if run.waiting_external {
+                RunState::WaitingExternal
+            } else {
+                RunState::Running
+            };
+            let clipped_reason = clip_run_reason(&reason);
+            match self
+                .patch_run_terminal(
+                    &run_id,
+                    expected_from,
+                    RunState::Cancelled,
+                    Some(clipped_reason.clone()),
+                    collected_usage,
+                )
+                .await
+            {
+                Ok(_) => {
+                    let _ = self.db.update_local_run_state(
+                        run_id.as_str(),
+                        LocalRunState::Cancelled,
+                        None,
+                        now,
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "patching paused-cancelled run {run_id} on server failed: {err:#}; deferring terminal sync"
+                    );
+                    self.defer_local_run_terminal_sync(
+                        &run_id,
+                        &PendingTerminalSync {
+                            server_state: RunState::Cancelled,
+                            local_state: LocalRunState::Cancelled,
+                            reason: Some(clipped_reason),
+                            outcome: collected_usage.map(|u| u.to_outcome_json()),
+                        },
+                        true,
+                        Some(local_run_from_managed(&run, now)),
+                        now,
+                    );
+                }
+            }
+            let _ = self.db.remove_resource(&format!("run:{run_id}"));
+            self.state.managed_runs.remove(&run_id);
+            managed_changed = true;
+            let _ = self.enqueue_transcript_archive(&run_id, Some(run.board.clone()), now);
+            if let Some(wt_id) = run.worktree_id.as_deref() {
+                self.cleanup_worktree(wt_id, now).await;
+            }
+        }
+        if managed_changed {
+            self.sync_resource_ledger(now);
+            let _ = self
+                .db
+                .save_kv_json("managed_runs", &self.state.managed_runs, now);
+            let _ = self.flush_telemetry_outbox(now).await;
+        }
+
+        // 2. Interrupt held running T3 threads for `board` on this device via `T3::interrupt`.
+        let mut held_roots: BTreeSet<AgentId> = BTreeSet::new();
+        let mut local_legacy_t3: BTreeSet<AgentId> = BTreeSet::new();
+
+        let board_obj = match self.boards.get(board).cloned() {
+            Some(b) => Some(b),
+            None => self.client().board(board).await.ok(),
+        };
+        if let Some(ref b) = board_obj {
+            if board_paused_at.is_none() && b.paused_at.is_some() {
+                board_paused_at = b.paused_at;
+                if let Some(entry) = self.state.pause_interrupts.get_mut(board) {
+                    entry.paused_at = b.paused_at;
+                    pause_state_dirty = true;
+                }
+            }
+            if let Some(ref coord) = b.coordinator
+                && coord.source() != AgentSource::Dispatch
+            {
+                held_roots.insert(coord.clone());
+            }
+        }
+        let query_doing_tasks = from_event || board_obj.as_ref().is_none_or(|b| b.counts.doing > 0);
+        if query_doing_tasks
+            && let Ok(doing_tasks) = self
+                .client()
+                .tasks(&TaskQuery {
+                    board: Some(board.clone()),
+                    status: Some(TaskStatus::Doing),
+                    limit: Some(200),
+                    ..Default::default()
+                })
+                .await
+        {
+            for task in doing_tasks {
+                if let Some(owner) = task.owner {
+                    held_roots.insert(owner);
+                }
+            }
+        }
+        for (task, worker) in &self.state.workers {
+            if task.board() == *board
+                && matches!(worker.runner.as_deref(), None | Some("t3"))
+                && let Some(ref tid) = worker.thread
+                && let Ok(aid) = format!("t3:{tid}").parse::<AgentId>()
+            {
+                held_roots.insert(aid.clone());
+                local_legacy_t3.insert(aid);
+            }
+        }
+        for judge in &self.state.judges {
+            if judge.board == *board
+                && matches!(judge.runner.as_deref(), None | Some("t3"))
+                && let Some(ref tid) = judge.thread
+                && let Ok(aid) = format!("t3:{tid}").parse::<AgentId>()
+            {
+                held_roots.insert(aid.clone());
+                local_legacy_t3.insert(aid);
+            }
+        }
+
+        if !held_roots.is_empty() {
+            let running_agents = match self
+                .client()
+                .agents_with_state(None, Some(AgentState::Running))
+                .await
+            {
+                Ok(list) => list,
+                Err(err) => {
+                    tracing::debug!(
+                        "listing running agents for paused board {board} interrupt: {err:#}"
+                    );
+                    Vec::new()
+                }
+            };
+            let by_id: BTreeMap<AgentId, Agent> = running_agents
+                .iter()
+                .map(|a| (a.id.clone(), a.clone()))
+                .collect();
+            let mut candidates: Vec<(AgentId, String)> = Vec::new();
+            let mut seen_threads: BTreeSet<String> = BTreeSet::new();
+
+            for agent in &running_agents {
+                if agent.device != self.ctx.device || agent.id.source() != AgentSource::T3 {
+                    continue;
+                }
+                if self
+                    .is_agent_held_by_roots(agent, &held_roots, &by_id)
+                    .await
+                {
+                    let tid = agent.id.native().to_owned();
+                    if seen_threads.insert(tid.clone()) {
+                        candidates.push((agent.id.clone(), tid));
+                    }
+                }
+            }
+            for root in &held_roots {
+                if root.source() != AgentSource::T3 {
+                    continue;
+                }
+                let tid = root.native().to_owned();
+                if seen_threads.contains(&tid) {
+                    continue;
+                }
+                if local_legacy_t3.contains(root) {
+                    seen_threads.insert(tid.clone());
+                    candidates.push((root.clone(), tid));
+                } else if let Ok(agent) = self.client().agent_info(root).await
+                    && agent.device == self.ctx.device
+                    && agent.state != AgentState::Ended
+                {
+                    seen_threads.insert(tid.clone());
+                    candidates.push((agent.id, tid));
+                }
+            }
+
+            for (agent_id, thread_id) in candidates {
+                if self
+                    .state
+                    .pause_interrupts
+                    .get(board)
+                    .is_some_and(|s| s.threads.contains(&thread_id))
+                {
+                    continue;
+                }
+                let local = state::load_agent(&self.ctx.home, &agent_id);
+                if local.scheduled_thread
+                    || self
+                        .t3_state_db_path
+                        .as_deref()
+                        .is_some_and(|db| crate::runner::is_t3_scheduled_thread(db, &thread_id))
+                {
+                    continue;
+                }
+                let info = match tokio::time::timeout(
+                    self.timing.thread_check,
+                    self.t3.thread_info(&thread_id),
+                )
+                .await
+                {
+                    Ok(Ok(Some(info))) if info.runnable(None) && info.busy => info,
+                    _ => continue,
+                };
+                let effective_paused_at = board_paused_at.or(local.held_since);
+                if turn_started_after_pause(&local, effective_paused_at) {
+                    tracing::debug!(
+                        "skipping pause interrupt of held T3 thread {thread_id} on {board}: \
+                         turn started after pause ({effective_paused_at:?})"
+                    );
+                    continue;
+                }
+                if let Some(entry) = self.state.pause_interrupts.get_mut(board) {
+                    entry.threads.insert(thread_id.clone());
+                    pause_state_dirty = true;
+                }
+                let mut handle = RunHandle::t3(&thread_id).with_agent_id(agent_id.clone());
+                if let Some(wt) = info.worktree {
+                    handle = handle.with_workdir(wt);
+                }
+                // Trail Rule ("Record before you act"): persist records BEFORE invoking
+                // `T3::interrupt`.
+                if let Err(err) = crate::runner::record_cancel_trail(
+                    &self.ctx.home,
+                    now,
+                    "t3",
+                    &handle,
+                    &reason,
+                    "board_paused_interrupt",
+                    true,
+                ) {
+                    tracing::warn!(
+                        "recording runner cancel trail for paused thread {thread_id}: {err:#}"
+                    );
+                }
+                self.record_drop(
+                    "board_paused_interrupt_thread",
+                    Some(board),
+                    None,
+                    Some(&agent_id),
+                    &reason,
+                    serde_json::json!({
+                        "thread_id": thread_id,
+                        "paused_at": effective_paused_at,
+                    }),
+                    now,
+                );
+                match tokio::time::timeout(WAKE_SEND_TIMEOUT, self.t3.interrupt(&thread_id)).await {
+                    Ok(Ok(())) => {
+                        tracing::info!(
+                            "interrupted held T3 thread {thread_id} because board {board} paused"
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        tracing::warn!(
+                            "interrupting held T3 thread {thread_id} on paused board {board}: {err:#}"
+                        );
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            "interrupting held T3 thread {thread_id} on paused board {board} \
+                             timed out after {}s",
+                            WAKE_SEND_TIMEOUT.as_secs()
+                        );
+                    }
+                }
+                self.t3.invalidate_running_cache();
+            }
+        }
+
+        if pause_state_dirty {
+            let _ = self
+                .db
+                .save_kv_json("pause_interrupts", &self.state.pause_interrupts, now);
+        }
+    }
+
+    /// Whether `agent` is directly in `held_roots` or delegated from an ancestor in
+    /// `held_roots` (via `native_ids["t3_parent"]` or local `launched-threads/` state),
+    /// matching the server's `HELD_BY` delegation walk.
+    async fn is_agent_held_by_roots(
+        &self,
+        agent: &Agent,
+        held_roots: &BTreeSet<AgentId>,
+        by_id: &BTreeMap<AgentId, Agent>,
+    ) -> bool {
+        if held_roots.contains(&agent.id) {
+            return true;
+        }
+        const MAX_DELEGATION_HOPS: usize = 8;
+        let mut visited: BTreeSet<AgentId> = BTreeSet::from([agent.id.clone()]);
+        let mut cur = agent.clone();
+        for _ in 0..MAX_DELEGATION_HOPS {
+            let parent_tid = cur
+                .native_ids
+                .get("t3_parent")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    (cur.id.source() == AgentSource::T3)
+                        .then(|| state::load_launched_thread(&self.ctx.home, cur.id.native()))
+                        .flatten()
+                        .map(|l| l.parent)
+                });
+            let Some(parent_tid) = parent_tid else {
+                break;
+            };
+            let Ok(parent_id) = format!("t3:{parent_tid}").parse::<AgentId>() else {
+                break;
+            };
+            if !visited.insert(parent_id.clone()) {
+                break;
+            }
+            if held_roots.contains(&parent_id) {
+                return true;
+            }
+            if let Some(next) = by_id.get(&parent_id) {
+                cur = next.clone();
+            } else if let Ok(next) = self.client().agent_info(&parent_id).await {
+                cur = next;
+            } else {
+                break;
+            }
+        }
+        false
+    }
+
     /// Polls [`Runner::poll_events`] for every active managed run and pushes non-empty
     /// batches to `POST /v1/runs/{id}/events`, advancing `last_event_seq` in `daemon.db`.
     pub async fn flush_run_events(&mut self, now: Timestamp) -> Result<usize> {
@@ -12092,6 +12677,33 @@ impl<T: T3 + 'static> Daemon<T> {
         let cleared_merge_backoff = self.merge_backoffs.on_event(event);
         let cleared_review_wait = self.review_waits.on_event(event);
         let cleared_llm_spawn_backoff = self.llm_spawn_backoffs.on_event(event);
+        if event.event_type == EventType::BoardUpdated
+            && let Some(slug) = event.board.as_ref()
+            && let Some(status_str) = event.payload.get("status").and_then(|v| v.as_str())
+        {
+            if status_str == "paused" {
+                if let Some(board) = self.boards.get_mut(slug) {
+                    board.status = BoardStatus::Paused;
+                    board.paused_at = Some(event.at);
+                }
+                self.interrupt_for_paused_board(slug, Some(event.at), true, now)
+                    .await;
+            } else {
+                if let Some(board) = self.boards.get_mut(slug) {
+                    if let Ok(parsed) =
+                        serde_json::from_value::<BoardStatus>(serde_json::json!(status_str))
+                    {
+                        board.status = parsed;
+                    }
+                    board.paused_at = None;
+                }
+                if self.state.pause_interrupts.remove(slug).is_some() {
+                    let _ =
+                        self.db
+                            .save_kv_json("pause_interrupts", &self.state.pause_interrupts, now);
+                }
+            }
+        }
         let (mut reconcile, wakes) = self.examine(event).await?;
         reconcile |= cleared_merge_backoff;
         reconcile |= cleared_review_wait;

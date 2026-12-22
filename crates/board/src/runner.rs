@@ -958,12 +958,11 @@ pub(crate) fn record_cancel_trail(
 ///
 /// ## Cancellation
 ///
-/// The official `t3` CLI exposes `list`, `start`, `send`, and `show` under `t3 thread`, with
-/// no native `cancel` or `interrupt` subcommand. [`T3Runner::cancel`] checks whether the
-/// thread is already gone/archived, writes a Trail Rule record to
-/// `$BOARD_HOME/state/runner-cancels.jsonl` first, succeeds if the thread has already ended,
-/// and returns [`CancelUnsupported`] if the thread is still live so callers never mistake a
-/// no-op for a terminated turn.
+/// [`T3Runner::cancel`] checks whether the thread is already gone/archived, writes a Trail
+/// Rule record to `$BOARD_HOME/state/runner-cancels.jsonl` before acting, succeeds directly
+/// if the thread has already ended, and otherwise invokes [`crate::t3::T3::interrupt`]
+/// (`t3 thread interrupt --json <thread>` / `t3_thread_interrupt`) to interrupt any active
+/// turn.
 /// Per-thread monotonic sequence cursor aligning T3's sliding [`crate::t3::RECENT_MESSAGES`]
 /// window across polls so `after_seq` never stalls when older messages roll off the front.
 #[derive(Debug, Default)]
@@ -1128,26 +1127,24 @@ impl<T: T3 + 'static> Runner for T3Runner<T> {
                     handle,
                     reason,
                     "already_ended",
-                    false,
+                    true,
                 )?;
                 return Ok(());
             }
-            let trail_path = record_cancel_trail(
+            // Trail Rule ("Record before you act"): persist cancellation record BEFORE
+            // invoking `T3::interrupt` on the live thread.
+            record_cancel_trail(
                 &self.home,
                 now,
                 self.kind(),
                 handle,
                 reason,
-                "unsupported_by_cli",
-                false,
+                "interrupted",
+                true,
             )?;
-            Err(CancelUnsupported {
-                runner: self.kind().to_owned(),
-                native_id: handle.native_id.clone(),
-                reason: reason.to_owned(),
-                trail_path,
-            }
-            .into())
+            self.t3.interrupt(&handle.native_id).await?;
+            self.t3.invalidate_running_cache();
+            Ok(())
         })
     }
 
@@ -1758,6 +1755,12 @@ mod tests {
     struct StubT3 {
         started: Mutex<Vec<StubStart>>,
         sent: Mutex<Vec<(String, String, SendMode)>>,
+        interrupted: Mutex<Vec<String>>,
+        fail_interrupt: Mutex<Option<String>>,
+        /// Optional path checked inside `interrupt()` to verify the Trail Rule file was
+        /// already written before `T3::interrupt` was invoked.
+        verify_trail_path: Mutex<Option<PathBuf>>,
+        trail_seen_during_interrupt: Mutex<Vec<usize>>,
         info: Mutex<BTreeMap<String, ThreadInfo>>,
         recent: Mutex<BTreeMap<String, RecentMessages>>,
     }
@@ -1790,6 +1793,23 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((thread.to_owned(), message.to_owned(), mode));
+            Ok(())
+        }
+
+        async fn interrupt(&self, thread: &str) -> Result<()> {
+            if let Some(path) = self.verify_trail_path.lock().unwrap().clone() {
+                let count = std::fs::read_to_string(&path)
+                    .map(|s| s.lines().count())
+                    .unwrap_or(0);
+                self.trail_seen_during_interrupt.lock().unwrap().push(count);
+            }
+            self.interrupted.lock().unwrap().push(thread.to_owned());
+            if let Some(err) = self.fail_interrupt.lock().unwrap().clone() {
+                bail!("{err}");
+            }
+            if let Some(info) = self.info.lock().unwrap().get_mut(thread) {
+                info.busy = false;
+            }
             Ok(())
         }
 
@@ -1938,15 +1958,22 @@ mod tests {
         assert_eq!(tail.len(), 1);
         assert_eq!(tail[0].seq, 2);
 
-        // Cancel on a live thread writes a Trail Rule record first and returns CancelUnsupported.
-        let err = runner.cancel(&handle, "preempted by p1").await.unwrap_err();
-        let unsupported = err
-            .downcast_ref::<CancelUnsupported>()
-            .expect("CancelUnsupported error");
-        assert_eq!(unsupported.runner, "t3");
-        assert_eq!(unsupported.native_id, "thread:demo:1");
-        assert!(unsupported.trail_path.exists());
-        let trail = std::fs::read_to_string(&unsupported.trail_path).unwrap();
+        // Cancel on a live thread writes the Trail Rule record BEFORE invoking T3::interrupt
+        // and succeeds once interrupted.
+        let trail_path = home.state_dir().join("runner-cancels.jsonl");
+        *stub.verify_trail_path.lock().unwrap() = Some(trail_path.clone());
+        runner.cancel(&handle, "preempted by p1").await.unwrap();
+        assert_eq!(
+            stub.interrupted.lock().unwrap().as_slice(),
+            &["thread:demo:1".to_owned()]
+        );
+        assert_eq!(
+            stub.trail_seen_during_interrupt.lock().unwrap().as_slice(),
+            &[1],
+            "Trail Rule entry must be written BEFORE invoking T3::interrupt"
+        );
+        assert!(trail_path.exists());
+        let trail = std::fs::read_to_string(&trail_path).unwrap();
         let lines: Vec<serde_json::Value> = trail
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
@@ -1956,9 +1983,24 @@ mod tests {
         assert_eq!(lines[0]["runner"], "t3");
         assert_eq!(lines[0]["native_id"], "thread:demo:1");
         assert_eq!(lines[0]["reason"], "preempted by p1");
-        assert_eq!(lines[0]["outcome"], "unsupported_by_cli");
+        assert_eq!(lines[0]["supported"], true);
+        assert_eq!(lines[0]["outcome"], "interrupted");
 
-        // Cancel on an already-archived thread succeeds and still writes a Trail Rule record.
+        // Cancel surfaces T3::interrupt failures cleanly while still having written the
+        // Trail Rule record first.
+        *stub.fail_interrupt.lock().unwrap() =
+            Some("t3 thread interrupt failed: server down".into());
+        let err = runner.cancel(&handle, "board paused").await.unwrap_err();
+        assert!(err.to_string().contains("server down"), "{err:#}");
+        assert_eq!(
+            stub.trail_seen_during_interrupt.lock().unwrap().as_slice(),
+            &[1, 2],
+            "Trail Rule entry must be written even before a failing T3::interrupt"
+        );
+        *stub.fail_interrupt.lock().unwrap() = None;
+
+        // Cancel on an already-archived thread succeeds without calling T3::interrupt and
+        // still writes a Trail Rule record.
         stub.info
             .lock()
             .unwrap()
@@ -1969,13 +2011,15 @@ mod tests {
             .cancel(&handle, "cleanup after archive")
             .await
             .unwrap();
-        let trail = std::fs::read_to_string(&unsupported.trail_path).unwrap();
+        assert_eq!(stub.interrupted.lock().unwrap().len(), 2);
+        let trail = std::fs::read_to_string(&trail_path).unwrap();
         let lines: Vec<serde_json::Value> = trail
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(lines.len(), 2);
-        assert_eq!(lines[1]["outcome"], "already_ended");
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[2]["supported"], true);
+        assert_eq!(lines[2]["outcome"], "already_ended");
     }
 
     #[tokio::test]

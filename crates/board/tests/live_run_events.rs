@@ -63,6 +63,10 @@ impl T3 for FakeT3 {
         anyhow::bail!("unexpected T3 send")
     }
 
+    async fn interrupt(&self, _: &str) -> Result<()> {
+        Ok(())
+    }
+
     async fn thread_info(&self, _: &str) -> Result<Option<ThreadInfo>> {
         Ok(None)
     }
@@ -528,6 +532,175 @@ async fn sticky_steer_and_cancel_wakes_execute_on_runner_and_clean_up() {
     assert!(remaining.is_empty(), "{remaining:?}");
 }
 
+#[tokio::test]
+async fn sticky_cancel_wake_interrupts_live_t3_runner_thread_and_cleans_up() {
+    use board::runner::T3Runner;
+    use std::sync::Mutex;
+
+    #[derive(Clone, Default)]
+    struct LiveT3 {
+        live: Arc<Mutex<BTreeMap<String, ThreadInfo>>>,
+        interrupted: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl T3 for LiveT3 {
+        async fn start_thread(
+            &self,
+            _: &Path,
+            _: &str,
+            _: &str,
+            _: Option<&NewWorktree>,
+            _: Option<&board::config::ThreadModel>,
+        ) -> Result<String> {
+            let id = "t3-live-cancel-1".to_owned();
+            self.live.lock().unwrap().insert(
+                id.clone(),
+                ThreadInfo {
+                    archived: false,
+                    runtime: Runtime::Antigravity,
+                    worktree: None,
+                    runs: Some(1),
+                    busy: true,
+                },
+            );
+            Ok(id)
+        }
+
+        async fn send(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+
+        async fn interrupt(&self, thread: &str) -> Result<()> {
+            self.interrupted.lock().unwrap().push(thread.to_owned());
+            if let Some(info) = self.live.lock().unwrap().get_mut(thread) {
+                info.busy = false;
+            }
+            Ok(())
+        }
+
+        async fn thread_info(&self, thread: &str) -> Result<Option<ThreadInfo>> {
+            Ok(self.live.lock().unwrap().get(thread).cloned())
+        }
+
+        async fn recent_messages(&self, _: &str) -> Result<Option<RecentMessages>> {
+            Ok(Some(RecentMessages::default()))
+        }
+
+        async fn thread_link(&self, _: &str) -> Result<Option<String>> {
+            Ok(None)
+        }
+
+        async fn threads_titled(&self, _: &Path, _: &str) -> Result<Vec<ListedThread>> {
+            Ok(Vec::new())
+        }
+
+        async fn running_threads(&self, _: &Path) -> Result<Vec<String>> {
+            Ok(self
+                .live
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, info)| info.busy && !info.archived)
+                .map(|(id, _)| id.clone())
+                .collect())
+        }
+    }
+
+    let srv = TestServer::start().await;
+    let board = srv.create_autopilot_board("beta-t3").await;
+    let _task = srv.create_ready_task(&board, "Live T3 cancel task").await;
+
+    let token = srv.create_device("mac-pro");
+    let home_dir = tempfile::tempdir().unwrap();
+    let project_dir = tempfile::tempdir().unwrap();
+    let home = Home::at(home_dir.path().to_path_buf());
+    std::fs::create_dir_all(home.root()).unwrap();
+    let device: DeviceName = "mac-pro".parse().unwrap();
+    let mut config = Config {
+        server: Some(srv.url.clone()),
+        device: Some(device.clone()),
+        dispatch_mode: DispatchMode::Pull,
+        weight_units: Some(12),
+        runners: vec!["t3".to_owned()],
+        ..Config::default()
+    };
+    config
+        .projects
+        .insert(REPO.to_owned(), project_dir.path().to_path_buf());
+    config.save(&home).unwrap();
+    let client = Client::new(&srv.url, token, None, None).unwrap();
+    let ctx = Ctx {
+        home: home.clone(),
+        config,
+        device: device.clone(),
+        client,
+        repo: RepoInfo::default(),
+        known: None,
+    };
+    let t3 = Arc::new(LiveT3::default());
+    let clock_ref = srv.clock.clone();
+    let runner_clock: Arc<dyn Fn() -> Timestamp + Send + Sync> = Arc::new(move || clock_ref.now());
+    let t3_runner = T3Runner::new(Arc::clone(&t3), home.clone()).with_clock(runner_clock.clone());
+    let registry = RunnerRegistry::new().with_runner(Arc::new(t3_runner));
+    let mut daemon = Daemon::new(ctx, Arc::clone(&t3))
+        .with_runner_registry(registry)
+        .with_clock(runner_clock)
+        .with_default_run_limit(6);
+
+    daemon.send_heartbeat(srv.now()).await.unwrap();
+    daemon.reconcile(srv.now()).await.unwrap();
+
+    let user = srv.user_client();
+    let runs = user
+        .list_runs(&board_proto::RunFilter {
+            origin: Some(RunOrigin::Managed),
+            ..board_proto::RunFilter::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(runs.len(), 1);
+    let run_id = runs[0].id.clone();
+
+    let cancel_resp = user
+        .cancel_run(
+            &run_id,
+            &CancelRunRequest {
+                reason: Some("user cancelled live t3 run".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(cancel_resp.wake_id.is_some());
+
+    let delivered = daemon.poll_sticky_wakes(srv.now()).await.unwrap();
+    assert_eq!(delivered, 1);
+
+    // T3::interrupt was called on the live thread, Trail Rule entry written, server run
+    // transitioned to Cancelled, resource_ledger cleaned up, and wake acked.
+    assert_eq!(
+        t3.interrupted.lock().unwrap().as_slice(),
+        &["t3-live-cancel-1".to_owned()]
+    );
+    let trail_path = home.state_dir().join("runner-cancels.jsonl");
+    let trail = std::fs::read_to_string(&trail_path).unwrap();
+    assert!(
+        trail.contains("t3-live-cancel-1") && trail.contains("user cancelled live t3 run"),
+        "{trail}"
+    );
+    let updated = user.get_run(&run_id).await.unwrap();
+    assert_eq!(updated.state, RunState::Cancelled);
+    let local_db = LocalDb::open_for_home(&home).unwrap();
+    assert!(
+        local_db
+            .list_resources()
+            .unwrap()
+            .iter()
+            .all(|r| r.entry_id != format!("run:{run_id}"))
+    );
+    let remaining = user.list_device_wakes(&device).await.unwrap();
+    assert!(remaining.is_empty(), "{remaining:?}");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn transcript_archival_retries_offline_failures_and_reconciles_orphans() {
@@ -953,4 +1126,747 @@ async fn archive_command_ignores_human_status_stdout_and_records_default_uri() {
         Some(format!("cloud:archive/agent-board/runs/delta/{}.jsonl", run.id).as_str())
     );
     assert!(updated.transcript_sha256.is_some());
+}
+
+#[tokio::test]
+async fn board_pause_via_event_and_reconcile_cancels_managed_runs_and_interrupts_held_threads() {
+    use board_proto::{
+        AgentRole, AgentState, AgentStateUpdate, BoardStatus, RegisterAgent, UpdateBoard,
+    };
+    use std::sync::Mutex;
+
+    #[derive(Clone, Default)]
+    struct PauseT3 {
+        threads: Arc<Mutex<BTreeMap<String, ThreadInfo>>>,
+        interrupted: Arc<Mutex<Vec<String>>>,
+        verify_trail_path: Arc<Mutex<Option<std::path::PathBuf>>>,
+        trail_lines_before_interrupt: Arc<Mutex<Vec<usize>>>,
+    }
+
+    impl PauseT3 {
+        fn set_busy(&self, id: &str, busy: bool) {
+            self.threads.lock().unwrap().insert(
+                id.to_owned(),
+                ThreadInfo {
+                    archived: false,
+                    runtime: Runtime::Antigravity,
+                    worktree: None,
+                    runs: Some(1),
+                    busy,
+                },
+            );
+        }
+
+        fn interrupted(&self) -> Vec<String> {
+            self.interrupted.lock().unwrap().clone()
+        }
+    }
+
+    impl T3 for PauseT3 {
+        async fn start_thread(
+            &self,
+            _: &Path,
+            _: &str,
+            _: &str,
+            _: Option<&NewWorktree>,
+            _: Option<&board::config::ThreadModel>,
+        ) -> Result<String> {
+            anyhow::bail!("unexpected start_thread")
+        }
+
+        async fn send(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+
+        async fn interrupt(&self, thread: &str) -> Result<()> {
+            if let Some(path) = self.verify_trail_path.lock().unwrap().clone() {
+                let count = std::fs::read_to_string(&path)
+                    .map(|s| s.lines().count())
+                    .unwrap_or(0);
+                self.trail_lines_before_interrupt
+                    .lock()
+                    .unwrap()
+                    .push(count);
+            }
+            self.interrupted.lock().unwrap().push(thread.to_owned());
+            if let Some(info) = self.threads.lock().unwrap().get_mut(thread) {
+                info.busy = false;
+            }
+            Ok(())
+        }
+
+        async fn thread_info(&self, thread: &str) -> Result<Option<ThreadInfo>> {
+            Ok(self.threads.lock().unwrap().get(thread).cloned())
+        }
+
+        async fn recent_messages(&self, _: &str) -> Result<Option<RecentMessages>> {
+            Ok(Some(RecentMessages::default()))
+        }
+
+        async fn thread_link(&self, _: &str) -> Result<Option<String>> {
+            Ok(None)
+        }
+
+        async fn threads_titled(&self, _: &Path, _: &str) -> Result<Vec<ListedThread>> {
+            Ok(Vec::new())
+        }
+
+        async fn running_threads(&self, _: &Path) -> Result<Vec<String>> {
+            Ok(self
+                .threads
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, i)| i.busy && !i.archived)
+                .map(|(id, _)| id.clone())
+                .collect())
+        }
+    }
+
+    let srv = TestServer::start().await;
+    let alpha = srv.create_autopilot_board("alpha").await;
+    let beta = srv.create_autopilot_board("beta").await;
+    let other = srv.create_autopilot_board("other").await;
+
+    // Tasks claimed by pull-dispatched managed runs on alpha and beta.
+    let _alpha_managed_task = srv.create_ready_task(&alpha, "Alpha managed run").await;
+    let _beta_managed_task = srv.create_ready_task(&beta, "Beta managed run").await;
+
+    let token = srv.create_device("mac-pro");
+    let home_dir = tempfile::tempdir().unwrap();
+    let project_dir = tempfile::tempdir().unwrap();
+    let home = Home::at(home_dir.path().to_path_buf());
+    std::fs::create_dir_all(home.root()).unwrap();
+    let device: DeviceName = "mac-pro".parse().unwrap();
+    let mut config = Config {
+        server: Some(srv.url.clone()),
+        device: Some(device.clone()),
+        dispatch_mode: DispatchMode::Pull,
+        weight_units: Some(16),
+        runners: vec!["acp".to_owned()],
+        ..Config::default()
+    };
+    config
+        .projects
+        .insert(REPO.to_owned(), project_dir.path().to_path_buf());
+    config.save(&home).unwrap();
+    let client = Client::new(&srv.url, token, None, None).unwrap();
+    let ctx = Ctx {
+        home: home.clone(),
+        config,
+        device: device.clone(),
+        client,
+        repo: RepoInfo::default(),
+        known: None,
+    };
+    let t3 = Arc::new(PauseT3::default());
+    let clock_ref = srv.clock.clone();
+    let clock_fn: Arc<dyn Fn() -> Timestamp + Send + Sync> = Arc::new(move || clock_ref.now());
+    let runner = FakeRunner::new("acp")
+        .with_home(home.clone())
+        .with_clock(clock_fn.clone());
+    let registry = RunnerRegistry::new().with_runner(Arc::new(runner.clone()));
+    let mut daemon = Daemon::new(ctx, Arc::clone(&t3))
+        .with_runner_registry(registry)
+        .with_clock(clock_fn)
+        .with_default_run_limit(8);
+
+    daemon.send_heartbeat(srv.now()).await.unwrap();
+    daemon.reconcile(srv.now()).await.unwrap();
+
+    let user = srv.user_client();
+    let runs = user
+        .list_runs(&board_proto::RunFilter {
+            origin: Some(RunOrigin::Managed),
+            ..board_proto::RunFilter::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(runs.len(), 2, "expected managed runs on alpha and beta");
+    let alpha_run = runs
+        .iter()
+        .find(|r| r.board.as_ref() == Some(&alpha))
+        .unwrap()
+        .clone();
+    let beta_run = runs
+        .iter()
+        .find(|r| r.board.as_ref() == Some(&beta))
+        .unwrap()
+        .clone();
+
+    // Register held T3 threads on mac-pro (alpha owner, delegated child, beta owner, other-board)
+    // and one held T3 thread on a remote device (mac-air).
+    let register_running = |id: &'static str, dev: &'static str, parent: Option<&'static str>| {
+        let url = srv.url.clone();
+        let tok = srv.user_token.clone();
+        async move {
+            let aid: board_proto::AgentId = id.parse().unwrap();
+            let agent_client = Client::new(&url, tok, Some(aid.clone()), None).unwrap();
+            let mut native_ids = BTreeMap::new();
+            native_ids.insert("t3_thread".into(), aid.native().to_owned());
+            if let Some(p) = parent {
+                native_ids.insert("t3_parent".into(), p.to_owned());
+            }
+            agent_client
+                .register(&RegisterAgent {
+                    id: aid.clone(),
+                    runtime: Runtime::Antigravity,
+                    device: dev.parse().unwrap(),
+                    role: AgentRole::Worker,
+                    title: Some(id.to_owned()),
+                    repo: Some(REPO.into()),
+                    branch: None,
+                    cwd: None,
+                    native_ids,
+                    forked_from: None,
+                })
+                .await
+                .unwrap();
+            agent_client
+                .set_state(
+                    &aid,
+                    &AgentStateUpdate {
+                        state: AgentState::Running,
+                        paused_until: None,
+                        said: None,
+                        token_usage: None,
+                    },
+                )
+                .await
+                .unwrap();
+            (aid, agent_client)
+        }
+    };
+
+    let (alpha_owner, alpha_owner_client) =
+        register_running("t3:alpha-owner", "mac-pro", None).await;
+    let (_alpha_child, _) =
+        register_running("t3:alpha-child", "mac-pro", Some("alpha-owner")).await;
+    let (beta_owner, beta_owner_client) = register_running("t3:beta-owner", "mac-pro", None).await;
+    let (other_owner, other_owner_client) =
+        register_running("t3:other-owner", "mac-pro", None).await;
+    let (remote_owner, remote_owner_client) =
+        register_running("t3:remote-owner", "mac-air", None).await;
+
+    for (b, owner, owner_client, title) in [
+        (
+            &alpha,
+            &alpha_owner,
+            &alpha_owner_client,
+            "Alpha interactive task",
+        ),
+        (
+            &alpha,
+            &remote_owner,
+            &remote_owner_client,
+            "Alpha remote task",
+        ),
+        (
+            &beta,
+            &beta_owner,
+            &beta_owner_client,
+            "Beta interactive task",
+        ),
+        (
+            &other,
+            &other_owner,
+            &other_owner_client,
+            "Other board task",
+        ),
+    ] {
+        owner_client
+            .create_task(&CreateTask {
+                board: b.clone(),
+                agent: owner.clone(),
+                title: title.into(),
+                body: "work".into(),
+                acceptance: "done".into(),
+                priority: Priority::P2,
+                parent: None,
+                repo: Some(REPO.into()),
+                blockers: Vec::new(),
+                auto: Some(false),
+                claim: true,
+                not_before: None,
+                weight: None,
+                resource_units: None,
+                requires: Vec::new(),
+                tolerations: Vec::new(),
+                affinity: None,
+                conflict_keys: Vec::new(),
+                preferred_runner: None,
+                rank: None,
+                rank_top: false,
+                before: None,
+                after: None,
+                origin: None,
+                size: None,
+                expedited: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    for tid in [
+        "alpha-owner",
+        "alpha-child",
+        "beta-owner",
+        "other-owner",
+        "remote-owner",
+    ] {
+        t3.set_busy(tid, true);
+    }
+
+    let cancel_trail = home.state_dir().join("runner-cancels.jsonl");
+    *t3.verify_trail_path.lock().unwrap() = Some(cancel_trail.clone());
+
+    // 1. Pause `alpha` and deliver its `board_updated` event via `on_event`.
+    srv.clock.advance(chrono::TimeDelta::seconds(30));
+    let pause_alpha_at = srv.now();
+    user.update_board(
+        &alpha,
+        &UpdateBoard {
+            status: Some(BoardStatus::Paused),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let events = user.events(None, Some(&alpha), Some(100)).await.unwrap();
+    let paused_ev = events
+        .events
+        .iter()
+        .rev()
+        .find(|e| {
+            e.event_type == board_proto::EventType::BoardUpdated && e.payload["status"] == "paused"
+        })
+        .expect("board_updated paused event")
+        .clone();
+
+    daemon.on_event(&paused_ev, pause_alpha_at).await.unwrap();
+
+    // Managed run on `alpha` was cancelled via Runner::cancel, server+local state updated,
+    // and resource_ledger cleared; `beta` managed run stays running.
+    assert_eq!(runner.cancels().len(), 1);
+    assert_eq!(
+        user.get_run(&alpha_run.id).await.unwrap().state,
+        RunState::Cancelled
+    );
+    assert_eq!(
+        user.get_run(&beta_run.id).await.unwrap().state,
+        RunState::Running
+    );
+    let local_db = LocalDb::open_for_home(&home).unwrap();
+    assert!(
+        local_db
+            .list_resources()
+            .unwrap()
+            .iter()
+            .all(|r| r.entry_id != format!("run:{}", alpha_run.id))
+    );
+    assert!(
+        local_db
+            .list_resources()
+            .unwrap()
+            .iter()
+            .any(|r| r.entry_id == format!("run:{}", beta_run.id))
+    );
+
+    // Held local T3 threads for `alpha` (owner + delegated child) were interrupted;
+    // beta, other-board, and remote-device threads were untouched.
+    let mut interrupted = t3.interrupted();
+    interrupted.sort();
+    assert_eq!(interrupted, vec!["alpha-child", "alpha-owner"]);
+    // Trail Rule: runner-cancels.jsonl already had entries BEFORE each T3::interrupt call.
+    assert!(
+        t3.trail_lines_before_interrupt
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|&n| n >= 2),
+        "Trail Rule entry must be written before each T3::interrupt: {:?}",
+        t3.trail_lines_before_interrupt.lock().unwrap()
+    );
+    let drops = std::fs::read_to_string(home.state_dir().join("daemon-drops.jsonl")).unwrap();
+    assert!(drops.contains("board_paused_cancel_run"), "{drops}");
+    assert!(drops.contains("board_paused_interrupt_thread"), "{drops}");
+
+    // 2. Pause `beta` directly on server (without delivering SSE event) and run `reconcile`.
+    srv.clock.advance(chrono::TimeDelta::seconds(30));
+    user.update_board(
+        &beta,
+        &UpdateBoard {
+            status: Some(BoardStatus::Paused),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    daemon.reconcile(srv.now()).await.unwrap();
+
+    assert_eq!(runner.cancels().len(), 2);
+    assert_eq!(
+        user.get_run(&beta_run.id).await.unwrap().state,
+        RunState::Cancelled
+    );
+    let local_db = LocalDb::open_for_home(&home).unwrap();
+    assert!(
+        local_db
+            .list_resources()
+            .unwrap()
+            .iter()
+            .all(|r| r.entry_id != format!("run:{}", beta_run.id))
+    );
+    let mut interrupted = t3.interrupted();
+    interrupted.sort();
+    assert_eq!(
+        interrupted,
+        vec!["alpha-child", "alpha-owner", "beta-owner"]
+    );
+}
+
+#[tokio::test]
+async fn board_pause_interrupts_once_per_pause_rearms_on_resume_and_respects_user_turns_after_pause()
+ {
+    use board::state::{AgentLocal, save_agent};
+    use board_proto::{
+        AgentRole, AgentState, AgentStateUpdate, BoardStatus, RegisterAgent, UpdateBoard,
+    };
+    use std::sync::Mutex;
+
+    #[derive(Clone, Default)]
+    struct CountingT3 {
+        threads: Arc<Mutex<BTreeMap<String, ThreadInfo>>>,
+        interrupted: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl CountingT3 {
+        fn set_busy(&self, id: &str, busy: bool) {
+            self.threads.lock().unwrap().insert(
+                id.to_owned(),
+                ThreadInfo {
+                    archived: false,
+                    runtime: Runtime::Antigravity,
+                    worktree: None,
+                    runs: Some(1),
+                    busy,
+                },
+            );
+        }
+
+        fn interrupted(&self) -> Vec<String> {
+            self.interrupted.lock().unwrap().clone()
+        }
+    }
+
+    impl T3 for CountingT3 {
+        async fn start_thread(
+            &self,
+            _: &Path,
+            _: &str,
+            _: &str,
+            _: Option<&NewWorktree>,
+            _: Option<&board::config::ThreadModel>,
+        ) -> Result<String> {
+            anyhow::bail!("unexpected start_thread")
+        }
+
+        async fn send(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+
+        async fn interrupt(&self, thread: &str) -> Result<()> {
+            self.interrupted.lock().unwrap().push(thread.to_owned());
+            if let Some(info) = self.threads.lock().unwrap().get_mut(thread) {
+                info.busy = false;
+            }
+            Ok(())
+        }
+
+        async fn thread_info(&self, thread: &str) -> Result<Option<ThreadInfo>> {
+            Ok(self.threads.lock().unwrap().get(thread).cloned())
+        }
+
+        async fn recent_messages(&self, _: &str) -> Result<Option<RecentMessages>> {
+            Ok(Some(RecentMessages::default()))
+        }
+
+        async fn thread_link(&self, _: &str) -> Result<Option<String>> {
+            Ok(None)
+        }
+
+        async fn threads_titled(&self, _: &Path, _: &str) -> Result<Vec<ListedThread>> {
+            Ok(Vec::new())
+        }
+
+        async fn running_threads(&self, _: &Path) -> Result<Vec<String>> {
+            Ok(self
+                .threads
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, i)| i.busy && !i.archived)
+                .map(|(id, _)| id.clone())
+                .collect())
+        }
+    }
+
+    let srv = TestServer::start().await;
+    let board = srv.create_autopilot_board("gamma-pause").await;
+    let token = srv.create_device("mac-pro");
+    let home_dir = tempfile::tempdir().unwrap();
+    let project_dir = tempfile::tempdir().unwrap();
+    let home = Home::at(home_dir.path().to_path_buf());
+    std::fs::create_dir_all(home.root()).unwrap();
+    let device: DeviceName = "mac-pro".parse().unwrap();
+    let mut config = Config {
+        server: Some(srv.url.clone()),
+        device: Some(device.clone()),
+        dispatch_mode: DispatchMode::Pull,
+        weight_units: Some(12),
+        runners: vec!["acp".to_owned()],
+        ..Config::default()
+    };
+    config
+        .projects
+        .insert(REPO.to_owned(), project_dir.path().to_path_buf());
+    config.save(&home).unwrap();
+    let client = Client::new(&srv.url, token.clone(), None, None).unwrap();
+    let ctx = Ctx {
+        home: home.clone(),
+        config: config.clone(),
+        device: device.clone(),
+        client,
+        repo: RepoInfo::default(),
+        known: None,
+    };
+    let t3 = Arc::new(CountingT3::default());
+    let clock_ref = srv.clock.clone();
+    let clock_fn: Arc<dyn Fn() -> Timestamp + Send + Sync> = Arc::new(move || clock_ref.now());
+    let runner = FakeRunner::new("acp")
+        .with_home(home.clone())
+        .with_clock(clock_fn.clone());
+    let registry = RunnerRegistry::new().with_runner(Arc::new(runner));
+    let mut daemon = Daemon::new(ctx, Arc::clone(&t3))
+        .with_runner_registry(registry)
+        .with_clock(clock_fn.clone())
+        .with_default_run_limit(6);
+
+    let user = srv.user_client();
+    let w1: board_proto::AgentId = "t3:w1".parse().unwrap();
+    let w2: board_proto::AgentId = "t3:w2".parse().unwrap();
+    let w1_client = Client::new(&srv.url, srv.user_token.clone(), Some(w1.clone()), None).unwrap();
+    let w2_client = Client::new(&srv.url, srv.user_token.clone(), Some(w2.clone()), None).unwrap();
+    for (aid, aid_client) in [(&w1, &w1_client), (&w2, &w2_client)] {
+        aid_client
+            .register(&RegisterAgent {
+                id: aid.clone(),
+                runtime: Runtime::Antigravity,
+                device: device.clone(),
+                role: AgentRole::Worker,
+                title: Some(aid.to_string()),
+                repo: Some(REPO.into()),
+                branch: None,
+                cwd: None,
+                native_ids: BTreeMap::from([("t3_thread".into(), aid.native().to_owned())]),
+                forked_from: None,
+            })
+            .await
+            .unwrap();
+        aid_client
+            .create_task(&CreateTask {
+                board: board.clone(),
+                agent: aid.clone(),
+                title: format!("Task for {aid}"),
+                body: "work".into(),
+                acceptance: "done".into(),
+                priority: Priority::P2,
+                parent: None,
+                repo: Some(REPO.into()),
+                blockers: Vec::new(),
+                auto: Some(false),
+                claim: true,
+                not_before: None,
+                weight: None,
+                resource_units: None,
+                requires: Vec::new(),
+                tolerations: Vec::new(),
+                affinity: None,
+                conflict_keys: Vec::new(),
+                preferred_runner: None,
+                rank: None,
+                rank_top: false,
+                before: None,
+                after: None,
+                origin: None,
+                size: None,
+                expedited: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    // w1 starts its turn BEFORE the pause; w2 is idle at pause time.
+    let pre_pause = srv.now();
+    w1_client
+        .set_state(
+            &w1,
+            &AgentStateUpdate {
+                state: AgentState::Running,
+                paused_until: None,
+                said: None,
+                token_usage: None,
+            },
+        )
+        .await
+        .unwrap();
+    save_agent(
+        &home,
+        &w1,
+        &AgentLocal {
+            turn_seen_at: Some(pre_pause),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    t3.set_busy("w1", true);
+    t3.set_busy("w2", false);
+
+    // Pause #1 at t0 + 60s.
+    srv.clock.advance(chrono::TimeDelta::seconds(60));
+    let pause1_at = srv.now();
+    user.update_board(
+        &board,
+        &UpdateBoard {
+            status: Some(BoardStatus::Paused),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    daemon.reconcile(pause1_at).await.unwrap();
+    assert_eq!(t3.interrupted(), vec!["w1"]);
+
+    // Even if w1 becomes busy again during the SAME pause, reconcile does not interrupt it twice.
+    srv.clock.advance(chrono::TimeDelta::seconds(10));
+    t3.set_busy("w1", true);
+    w1_client
+        .set_state(
+            &w1,
+            &AgentStateUpdate {
+                state: AgentState::Running,
+                paused_until: None,
+                said: None,
+                token_usage: None,
+            },
+        )
+        .await
+        .unwrap();
+    daemon.reconcile(srv.now()).await.unwrap();
+    assert_eq!(
+        t3.interrupted(),
+        vec!["w1"],
+        "must interrupt at most once per pause"
+    );
+
+    // User starts a new turn on w2 AFTER pause #1 (`turn_seen_at > held_since` + `hold_told`).
+    srv.clock.advance(chrono::TimeDelta::seconds(20));
+    let user_turn_at = srv.now();
+    save_agent(
+        &home,
+        &w2,
+        &AgentLocal {
+            held: true,
+            held_since: Some(pause1_at),
+            turn_seen_at: Some(user_turn_at),
+            hold_told: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    t3.set_busy("w2", true);
+    w2_client
+        .set_state(
+            &w2,
+            &AgentStateUpdate {
+                state: AgentState::Running,
+                paused_until: None,
+                said: None,
+                token_usage: None,
+            },
+        )
+        .await
+        .unwrap();
+    daemon.reconcile(user_turn_at).await.unwrap();
+    assert_eq!(
+        t3.interrupted(),
+        vec!["w1"],
+        "must not interrupt a user turn started after the pause"
+    );
+
+    // Even across a daemon restart during the SAME pause spell, persisted `pause_interrupts`
+    // in `daemon.db` prevents re-interrupting w1 or interrupting w2's post-pause user turn.
+    drop(daemon);
+    let restarted_ctx = Ctx {
+        home: home.clone(),
+        config: config.clone(),
+        device: device.clone(),
+        client: Client::new(&srv.url, token, None, None).unwrap(),
+        repo: RepoInfo::default(),
+        known: None,
+    };
+    let restarted_runner = FakeRunner::new("acp")
+        .with_home(home.clone())
+        .with_clock(clock_fn.clone());
+    let restarted_registry = RunnerRegistry::new().with_runner(Arc::new(restarted_runner));
+    let mut daemon = Daemon::new(restarted_ctx, Arc::clone(&t3))
+        .with_runner_registry(restarted_registry)
+        .with_clock(clock_fn)
+        .with_default_run_limit(6);
+    daemon.reconcile(srv.now()).await.unwrap();
+    assert_eq!(
+        t3.interrupted(),
+        vec!["w1"],
+        "daemon restart during same pause must preserve pause_interrupts"
+    );
+
+    // Resume the board -> re-arms pause interruption.
+    srv.clock.advance(chrono::TimeDelta::seconds(60));
+    user.update_board(
+        &board,
+        &UpdateBoard {
+            status: Some(BoardStatus::Active),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    daemon.reconcile(srv.now()).await.unwrap();
+    assert!(
+        !daemon.state.pause_interrupts.contains_key(&board),
+        "resuming board must re-arm pause_interrupts"
+    );
+
+    // Pause #2 at t0 + 210s while both w1 and w2 have turns started before pause #2.
+    srv.clock.advance(chrono::TimeDelta::seconds(60));
+    let pause2_at = srv.now();
+    user.update_board(
+        &board,
+        &UpdateBoard {
+            status: Some(BoardStatus::Paused),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    daemon.reconcile(pause2_at).await.unwrap();
+
+    let mut second_round: Vec<String> = t3.interrupted().into_iter().skip(1).collect();
+    second_round.sort();
+    assert_eq!(
+        second_round,
+        vec!["w1", "w2"],
+        "pause #2 after resume must re-arm and interrupt pre-pause2 turns"
+    );
 }

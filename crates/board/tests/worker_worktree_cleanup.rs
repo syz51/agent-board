@@ -248,6 +248,10 @@ impl T3 for WorktreeFakeT3 {
         Ok(())
     }
 
+    async fn interrupt(&self, _thread: &str) -> Result<()> {
+        Ok(())
+    }
+
     async fn thread_info(&self, thread: &str) -> Result<Option<ThreadInfo>> {
         Ok(self.threads.lock().unwrap().get(thread).cloned())
     }
