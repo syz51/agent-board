@@ -251,7 +251,7 @@ pub enum Command {
     Status {
         #[arg(long)]
         board: Option<BoardSlug>,
-        /// Also the goal, and every ended agent of the last 7 days instead of the ones seen last.
+        /// Every ended agent of the last 7 days instead of the ones seen last.
         #[arg(long)]
         detailed: bool,
     },

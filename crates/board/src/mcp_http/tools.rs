@@ -135,14 +135,14 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "board_status",
         title: "Board Status",
-        description: "Detailed state of one board: counts, repos, home devices, autopilot, open asks, and active/recent agents.",
+        description: "State of one board: goal, counts, repos, home devices, autopilot, open asks, and active/recent agents.",
         safety: ToolSafety::ReadOnly,
         params: || {
             vec![
                 ("board", s("Board slug.", SLUG_MAX), true),
                 (
                     "detailed",
-                    b("Include the board goal and all agents seen in the last 7 days."),
+                    b("Include all ended agents seen in the last 7 days."),
                     false,
                 ),
             ]
@@ -1153,11 +1153,17 @@ impl FleetMcp {
             }
             "board_status" => {
                 let a: BoardStatusArgs = parse(name, args)?;
-                let (board, agents) = tokio::try_join!(
+                let (board, mut agents) = tokio::try_join!(
                     self.user_client.board(&a.board),
                     self.user_client.agents(Some(&a.board))
                 )?;
-                Ok(render::board_detail(&board, &agents, a.detailed))
+                let more = crate::ops::bound_status_agents(&mut agents, a.detailed);
+                let mut text = render::board_detail(&board, &agents);
+                if more > 0 {
+                    text.push('\n');
+                    text.push_str(&crate::ops::status_agents_left_out_line(more));
+                }
+                Ok(text)
             }
             "tasks_list" => {
                 let a: TasksListArgs = parse(name, args)?;

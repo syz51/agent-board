@@ -4,7 +4,7 @@ The board grows its own backlog toward its goal; nobody else fills the queue. Th
 dispatcher starts you when nothing ready is marked `auto` and nothing is in progress.
 
 1. Read the board's goal, open counts, and recently finished tasks from the pre-packed
-   context below (only call `board_status` with `detailed` if omitted). A board without a
+   context below (only call `board_status` if omitted). A board without a
    goal gets no review: end. The goal sets the scope you measure against.
 2. Check the `Last finished task` named in `## Assignment` (its detail is pre-packed below
    when available; otherwise read it directly with `board show <id> --detailed` or

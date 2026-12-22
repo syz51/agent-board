@@ -6497,3 +6497,81 @@ fn custom_server_defaults_govern_cli_writes_and_soft_aim_nudges_leave_zero_error
         "text is N characters; the limit is N"
     );
 }
+
+#[test]
+fn status_shows_goal_with_bounded_agents_and_prompts_drop_detailed() {
+    let e = env();
+    let mut board = board_fixture("factory", &["github.com/o/dotfiles"]);
+    board.goal = "Keep dotfiles reproducible and fast across hosts.".into();
+    board.home_devices = vec!["mac".parse().unwrap()];
+    e.stub.on("GET /v1/boards/factory", &board);
+    let agents: Vec<board_proto::Agent> = (0..200)
+        .map(|i| {
+            let state = if i < 198 {
+                board_proto::AgentState::Ended
+            } else {
+                board_proto::AgentState::Idle
+            };
+            let mut agent = agent_fixture(&format!("t3:a{i:03}"), "mac", state);
+            agent.last_seen = at() - chrono::TimeDelta::minutes(i);
+            agent
+        })
+        .collect();
+    e.stub.on("GET /v1/agents", &agents);
+
+    let text = stdout(&e.run(&["status", "--board", "factory"]));
+    assert!(
+        text.contains(board::render::PEER_HEADER)
+            && text.contains("\"field\":\"goal\"")
+            && text.contains("Keep dotfiles reproducible and fast across hosts."),
+        "plain board status must show the board goal: {text}"
+    );
+    assert!(
+        text.lines().count() < 30,
+        "plain board status with 200 agents must stay under 30 lines (got {}):\n{text}",
+        text.lines().count()
+    );
+    assert!(
+        text.contains("t3:a000")
+            && text.contains("t3:a017")
+            && !text.contains("t3:a018")
+            && !text.contains("t3:a197")
+            && text.contains("t3:a198")
+            && text.contains("t3:a199"),
+        "{text}"
+    );
+    assert!(
+        text.ends_with(
+            "left out 180 ended agents, seen before the ones listed: detailed lists every one\n"
+        ),
+        "{text}"
+    );
+
+    let detailed = stdout(&e.run(&["status", "--board", "factory", "--detailed"]));
+    assert!(
+        detailed.contains("Keep dotfiles reproducible and fast across hosts.")
+            && detailed.contains("t3:a197")
+            && !detailed.contains("left out"),
+        "{detailed}"
+    );
+
+    for (name, prompt) in [
+        ("goal", board::brief::GOAL_PROMPT),
+        ("verdict", board::brief::VERDICT_PROMPT),
+        ("review", board::brief::REVIEW_PROMPT),
+        ("triage", board::brief::TRIAGE_JUDGE_PROMPT),
+        ("curate", board::brief::CURATE_PROMPT),
+        ("after_merge", board::brief::AFTER_MERGE_PROMPT),
+        ("judge_shared", board::brief::JUDGE_SHARED_PROMPT),
+        ("worker", board::brief::WORKER_PROMPT),
+        ("worker_climbs", board::brief::WORKER_CLIMBS_PROMPT),
+        ("worker_revisits", board::brief::WORKER_REVISITS_PROMPT),
+    ] {
+        assert!(
+            !prompt.contains("board_status` with `detailed`")
+                && !prompt.contains("board_status detailed")
+                && !prompt.contains("board status --detailed"),
+            "prompt `{name}` must not tell agents to use detailed board_status for the goal"
+        );
+    }
+}
