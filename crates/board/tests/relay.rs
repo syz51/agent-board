@@ -33,6 +33,10 @@ fn env() -> Env {
     let home = home_for(dir.path(), &stub.url);
     let repo = git_repo(dir.path(), "git@github.com:syz51/agent-board.git");
     stub.on(
+        "POST /v1/agents",
+        agent_fixture(AGENT, DEVICE, AgentState::Running),
+    )
+    .on(
         &format!("POST /v1/agents/{}/state", enc(AGENT)),
         agent_fixture(AGENT, DEVICE, AgentState::Running),
     )
@@ -192,10 +196,11 @@ async fn hooks_use_the_relay_with_their_own_agent_and_the_daemons_token() {
     let before = e.stub.connections();
 
     // No token of its own: the relay holds the device's.
+    // First non-SessionStart hook proactively registers before state + snapshot (3 requests).
     let text = e.hook("user-prompt-submit", e.prompt(), "").await;
     assert!(text.contains("alerts: x"), "{text}");
-    // The agent's first PostToolUse: touches, then the heartbeat and the alerts at once,
-    // then the handoff check (its tasks in doing and its handoff, at once).
+    // The agent's first PostToolUse (already registered): touches, then the heartbeat and
+    // the alerts at once, then the handoff check (its tasks in doing and its handoff, at once).
     let text = e.hook("post-tool-use", e.edit(), "").await;
     assert!(text.contains("alerts: x"), "{text}");
 
@@ -204,7 +209,9 @@ async fn hooks_use_the_relay_with_their_own_agent_and_the_daemons_token() {
         .iter()
         .map(|r| format!("{} {}", r.method, r.path))
         .collect();
-    assert_eq!(routes.len(), 7, "{routes:?}");
+    assert_eq!(routes.len(), 8, "{routes:?}");
+    assert_eq!(routes[0], "POST /v1/agents");
+    assert_eq!(e.stub.requests_to("POST /v1/agents").len(), 1);
     for r in &requests {
         assert_eq!(r.agent.as_deref(), Some(AGENT), "the caller's agent");
         assert_eq!(
@@ -230,7 +237,7 @@ async fn a_session_with_its_own_token_calls_the_server_directly() {
     let _relay = e.relay().await;
     let text = e.hook("user-prompt-submit", e.prompt(), TOKEN).await;
     assert!(text.contains("alerts: x"), "{text}");
-    assert_eq!(e.tokens(), vec![format!("Bearer {TOKEN}"); 2]);
+    assert_eq!(e.tokens(), vec![format!("Bearer {TOKEN}"); 3]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -333,7 +340,7 @@ async fn hooks_call_the_server_directly_when_the_relay_is_gone() {
     assert!(text.contains("alerts: x"), "{text}");
     assert_eq!(
         e.tokens(),
-        vec![format!("Bearer {TOKEN}"); 2],
+        vec![format!("Bearer {TOKEN}"); 3],
         "called directly with the hook's own token"
     );
     assert_eq!(e.breaker(), None);
@@ -478,7 +485,7 @@ async fn a_relay_too_busy_to_accept_costs_no_hook_its_answer() {
     assert!(text.contains("alerts: x"), "{text}");
     assert_eq!(
         e.tokens(),
-        vec![format!("Bearer {TOKEN}"); 2],
+        vec![format!("Bearer {TOKEN}"); 3],
         "called directly with the hook's own token"
     );
     assert_eq!(e.breaker(), None);
@@ -670,12 +677,30 @@ async fn relay_passively_accounts_interactive_sessions_in_daemon_db_without_extr
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn relayed_beat_and_fetch_registers_once_and_retries_both_on_not_found() {
     let e = env();
-    e.stub.on(
-        "POST /v1/agents",
-        agent_fixture(AGENT, DEVICE, AgentState::Running),
-    );
+    let _relay = e.relay().await;
+    let state_route = format!("POST /v1/agents/{}/state", enc(AGENT));
+
+    // 1. Fresh unregistered agent: proactively registers BEFORE parallel state + snapshot
+    //    (zero 404s).
+    let text = e.hook("user-prompt-submit", e.prompt(), "").await;
+    assert!(text.contains("alerts: x"), "{text}");
+    let routes: Vec<String> = e
+        .stub
+        .requests()
+        .into_iter()
+        .map(|r| format!("{} {}", r.method, r.path))
+        .collect();
+    assert_eq!(routes.len(), 3, "{routes:?}");
+    assert_eq!(routes[0], "POST /v1/agents");
+    assert_eq!(e.stub.requests_to("POST /v1/agents").len(), 1);
+    assert_eq!(e.stub.requests_to(&state_route).len(), 1);
+    assert_eq!(e.stub.requests_to("GET /v1/snapshot").len(), 1);
+
+    // 2. Now that local.registered == true, simulate server state reset returning parallel
+    //    404 not_found on both state and snapshot: must register once and retry both.
+    e.stub.clear();
     e.stub.once_error(
-        &format!("POST /v1/agents/{}/state", enc(AGENT)),
+        &state_route,
         404,
         "not_found",
         &format!("agent {AGENT} is not registered"),
@@ -686,7 +711,6 @@ async fn relayed_beat_and_fetch_registers_once_and_retries_both_on_not_found() {
         "not_found",
         &format!("agent {AGENT} is not registered"),
     );
-    let _relay = e.relay().await;
 
     let text = e.hook("user-prompt-submit", e.prompt(), "").await;
     assert!(
@@ -699,9 +723,7 @@ async fn relayed_beat_and_fetch_registers_once_and_retries_both_on_not_found() {
         "parallel not_found must register only once"
     );
     assert_eq!(
-        e.stub
-            .requests_to(&format!("POST /v1/agents/{}/state", enc(AGENT)))
-            .len(),
+        e.stub.requests_to(&state_route).len(),
         2,
         "state post must retry once"
     );
