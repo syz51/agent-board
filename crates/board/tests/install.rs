@@ -181,6 +181,23 @@ fn service_files_print_for_launchd_and_systemd() {
     let plist = stdout(&out);
     assert!(plist.contains("<string>dev.agent-board.watch</string>"));
     assert!(plist.contains("<string>/opt/bin/board</string>\n    <string>watch</string>"));
+    let plist_path = plist
+        .split_once("<key>PATH</key>\n    <string>")
+        .and_then(|(_, rest)| rest.split_once("</string>"))
+        .map(|(path, _)| path)
+        .expect("launchd plist should contain a PATH entry");
+    let plist_dirs: Vec<&str> = plist_path.split(':').collect();
+    assert!(
+        plist_dirs.ends_with(&[
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/usr/bin",
+            "/bin",
+            "/usr/sbin",
+            "/sbin",
+        ]),
+        "launchd PATH missing standard system directories: {plist_path}"
+    );
     let unit_path = dir.path().join("unit.service");
     let out = board(
         &home,
@@ -200,6 +217,25 @@ fn service_files_print_for_launchd_and_systemd() {
     let unit = std::fs::read_to_string(unit_path).unwrap();
     assert!(unit.contains("ExecStart=\"/opt/bin/board\" watch"));
     assert!(unit.contains("Restart=always"));
+    let unit_path_env = unit
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("Environment=\"PATH=")
+                .and_then(|rest| rest.strip_suffix('"'))
+        })
+        .expect("systemd unit should contain a PATH environment entry");
+    let unit_dirs: Vec<&str> = unit_path_env.split(':').collect();
+    assert!(
+        unit_dirs.ends_with(&[
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/usr/bin",
+            "/bin",
+            "/usr/sbin",
+            "/sbin",
+        ]),
+        "systemd PATH missing standard system directories: {unit_path_env}"
+    );
 }
 
 #[cfg(unix)]
