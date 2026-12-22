@@ -472,7 +472,7 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "task_done",
-        description: "Mark a task you own done, only when every acceptance check passes. Evidence: checks, commits, PRs or artifacts (>=1). Add a summary (aim for ~800, at most 1500 characters) for the user in the web view.",
+        description: "Mark a task you own done, only when every acceptance check passes. Evidence: checks, commits, PRs or artifacts (>=1; at most 500 characters per value, link a log/artifact if longer). Add a summary (aim for ~800, at most 1500 characters) for the user in the web view.",
         params: || {
             vec![
                 ("id", task_arg("Task id."), true),
@@ -480,11 +480,18 @@ const TOOLS: &[ToolSpec] = &[
                     "checks",
                     json!({
                         "type": "array",
-                        "description": "Commands run, with their exit codes.",
+                        "description": format!(
+                            "Commands run with exit codes; each command at most {EVIDENCE_VALUE_CHARS_MAX} characters (or link a log/artifact)."
+                        ),
                         "items": {
                             "type": "object",
                             "properties": {
-                                "command": {"type": "string", "maxLength": EVIDENCE_VALUE_CHARS_MAX},
+                                "command": s(
+                                    &format!(
+                                        "Command run; at most {EVIDENCE_VALUE_CHARS_MAX} characters (or link a log/artifact)."
+                                    ),
+                                    EVIDENCE_VALUE_CHARS_MAX,
+                                ),
                                 "exit_code": {"type": "integer"},
                             },
                             "required": ["command", "exit_code"],
@@ -495,17 +502,32 @@ const TOOLS: &[ToolSpec] = &[
                 ),
                 (
                     "commits",
-                    strings("Commit SHAs.", EVIDENCE_VALUE_CHARS_MAX),
+                    strings(
+                        &format!(
+                            "Commit SHAs; at most {EVIDENCE_VALUE_CHARS_MAX} characters each."
+                        ),
+                        EVIDENCE_VALUE_CHARS_MAX,
+                    ),
                     false,
                 ),
                 (
                     "prs",
-                    strings("Pull request URLs.", EVIDENCE_VALUE_CHARS_MAX),
+                    strings(
+                        &format!(
+                            "Pull request URLs; at most {EVIDENCE_VALUE_CHARS_MAX} characters each."
+                        ),
+                        EVIDENCE_VALUE_CHARS_MAX,
+                    ),
                     false,
                 ),
                 (
                     "artifacts",
-                    strings("Artifact links or paths.", EVIDENCE_VALUE_CHARS_MAX),
+                    strings(
+                        &format!(
+                            "Artifact links or paths; at most {EVIDENCE_VALUE_CHARS_MAX} characters each."
+                        ),
+                        EVIDENCE_VALUE_CHARS_MAX,
+                    ),
                     false,
                 ),
                 (
@@ -1620,7 +1642,7 @@ mod tests {
         let instructions = INSTRUCTIONS.chars().count();
         assert!(instructions < 1_580, "instructions: {instructions}");
         let schemas = serde_json::to_string(&tools).unwrap().chars().count();
-        assert!(schemas < 17_700, "tool list: {schemas}");
+        assert!(schemas < 18_000, "tool list: {schemas}");
         // `kind` is a parameter, which every reader shows: no text asks to repeat it.
         for tool in &tools {
             let text = tool.description.as_deref().unwrap_or_default();
@@ -2119,5 +2141,54 @@ mod tests {
             since_desc.contains("one id only") && since_desc.contains("not with ids or detailed"),
             "since description must state one-id limit and ids/detailed exclusion: {since_desc}"
         );
+    }
+
+    /// `validate_done` caps every evidence value at `EVIDENCE_VALUE_CHARS_MAX` (500
+    /// characters). Pin that `task_done`'s tool description and every evidence parameter
+    /// (`checks`, `checks[].command`, `commits`, `prs`, `artifacts`) state that limit in
+    /// words alongside `maxLength`.
+    #[test]
+    fn task_done_schema_states_evidence_value_char_limit() {
+        let tools = tools();
+        let done = tools.iter().find(|t| t.name == "task_done").unwrap();
+        let said = format!("at most {EVIDENCE_VALUE_CHARS_MAX} characters");
+
+        let tool_desc = done.description.as_deref().unwrap().to_lowercase();
+        assert!(
+            tool_desc.contains(&said),
+            "task_done description must state {said}: {tool_desc}"
+        );
+
+        let props = &done.input_schema["properties"];
+        let checks = &props["checks"];
+        let checks_desc = checks["description"].as_str().unwrap().to_lowercase();
+        assert!(
+            checks_desc.contains(&said),
+            "task_done.checks description must state {said}: {checks_desc}"
+        );
+
+        let command = &checks["items"]["properties"]["command"];
+        assert_eq!(command["maxLength"], EVIDENCE_VALUE_CHARS_MAX);
+        let command_desc = command["description"]
+            .as_str()
+            .expect("task_done.checks[].command must have a description")
+            .to_lowercase();
+        assert!(
+            command_desc.contains(&said),
+            "task_done.checks[].command description must state {said}: {command_desc}"
+        );
+
+        for param in ["commits", "prs", "artifacts"] {
+            let prop = &props[param];
+            assert_eq!(
+                prop["items"]["maxLength"], EVIDENCE_VALUE_CHARS_MAX,
+                "task_done.{param}[].maxLength"
+            );
+            let desc = prop["description"].as_str().unwrap().to_lowercase();
+            assert!(
+                desc.contains(&said),
+                "task_done.{param} description must state {said}: {desc}"
+            );
+        }
     }
 }
