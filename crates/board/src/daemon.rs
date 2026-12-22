@@ -1685,6 +1685,10 @@ pub struct Daemon<T: T3 + 'static> {
     /// `[projects]`/`[board_projects]` entry or its configured folder is missing on disk
     /// (`agent-board-889`). Cleared on config reload or when the checkout becomes available.
     missing_project_backoffs: MissingProjectBackoff,
+    /// Active per-board dispatcher warnings persisted to `$BOARD_HOME/state/dispatcher-warnings.json`
+    /// alongside their Trail Rule records so `board status --board <slug>` surfaces why dispatch
+    /// is held on this device (`agent-board-594`).
+    dispatcher_warnings: state::DispatcherWarnings,
     /// Per-runner device-wide backoff after runner-wide authentication failures (such as ACP
     /// `-32000: Authentication required`) so this device omits the affected runner from
     /// `dispatch/claim` and heartbeats until credentials recover (`agent-board-825`).
@@ -1777,6 +1781,7 @@ impl<T: T3 + 'static> Daemon<T> {
             }
         };
         let config_text = std::fs::read_to_string(ctx.home.config_path()).ok();
+        let dispatcher_warnings = state::load_dispatcher_warnings(&ctx.home);
         let t3 = Arc::new(t3);
         let acp_runner: Option<Arc<dyn Runner>> = ctx
             .config
@@ -1842,6 +1847,7 @@ impl<T: T3 + 'static> Daemon<T> {
             llm_spawn_backoffs: LlmSpawnBackoff::default(),
             tcc_repo_backoffs: TccRepoBackoff::default(),
             missing_project_backoffs: MissingProjectBackoff::default(),
+            dispatcher_warnings,
             runner_auth_backoffs: RunnerAuthBackoff::default(),
             sticky_resent: BTreeSet::new(),
             sticky_exhausted: BTreeSet::new(),
@@ -2297,6 +2303,7 @@ impl<T: T3 + 'static> Daemon<T> {
             self.failures.clear();
             self.tcc_repo_backoffs.clear();
             self.missing_project_backoffs.clear();
+            self.clear_resolved_missing_project_warnings();
             tracing::info!(
                 "re-read {}: projects, base branches, and feedback board updated",
                 path.display()
@@ -2383,6 +2390,179 @@ impl<T: T3 + 'static> Daemon<T> {
     fn hold_ended(&mut self, kind: &str, subject: &str) {
         self.state.holds.remove(&format!("{kind} {subject}"));
         self.state.holds.remove(&format!("{kind} {subject} unread"));
+    }
+
+    /// Persists an active per-board dispatcher warning to `$BOARD_HOME/state/dispatcher-warnings.json`
+    /// without churning the file when the same warning is already active.
+    fn set_board_warning(
+        &mut self,
+        board: &BoardSlug,
+        kind: &str,
+        message: String,
+        trail_file: Option<&str>,
+        now: Timestamp,
+    ) {
+        let trail = trail_file.map(ToOwned::to_owned);
+        if let Some(existing) = self.dispatcher_warnings.boards.get(board)
+            && existing.kind == kind
+            && existing.message == message
+            && existing.trail_file == trail
+            && existing.device == self.ctx.device
+        {
+            return;
+        }
+        self.dispatcher_warnings.boards.insert(
+            board.clone(),
+            state::DispatcherWarning {
+                at: now,
+                device: self.ctx.device.clone(),
+                kind: kind.to_owned(),
+                message,
+                trail_file: trail,
+            },
+        );
+        if let Err(err) = state::save_dispatcher_warnings(&self.ctx.home, &self.dispatcher_warnings)
+        {
+            tracing::warn!("saving dispatcher warnings for {board}: {err:#}");
+        }
+    }
+
+    /// Clears any active dispatcher warning for `board` when its kind matches `kind`.
+    fn clear_board_warning_kind(&mut self, board: &BoardSlug, kind: &str) {
+        if self
+            .dispatcher_warnings
+            .boards
+            .get(board)
+            .is_some_and(|w| w.kind == kind)
+        {
+            self.dispatcher_warnings.boards.remove(board);
+            if let Err(err) =
+                state::save_dispatcher_warnings(&self.ctx.home, &self.dispatcher_warnings)
+            {
+                tracing::warn!("saving dispatcher warnings after clearing {board}: {err:#}");
+            }
+        }
+    }
+
+    /// Writes a Trail Rule hold to `$BOARD_HOME/state/device-holds.jsonl` (once per hold spell)
+    /// and updates `$BOARD_HOME/state/dispatcher-warnings.json` when dispatch for `board` is held
+    /// because this device lacks its local project folder (`agent-board-594`). Returns `true`
+    /// when a new hold spell started.
+    fn record_board_missing_project_hold(
+        &mut self,
+        board: &Board,
+        missing: &MissingLocalProject,
+        now: Timestamp,
+    ) -> bool {
+        let detail = missing.detail();
+        let subject = board.slug.as_str();
+        if self
+            .dispatcher_warnings
+            .boards
+            .get(&board.slug)
+            .is_some_and(|w| w.kind == "missing_project" && w.message != detail)
+        {
+            self.hold_ended("missing_project", subject);
+        }
+        let key = format!("missing_project {subject}");
+        let is_new = !self.state.holds.contains_key(&key);
+        self.record_hold("missing_project", &board.slug, subject, 0, detail, now);
+        self.set_board_warning(
+            &board.slug,
+            "missing_project",
+            detail.to_owned(),
+            Some("state/device-holds.jsonl"),
+            now,
+        );
+        is_new
+    }
+
+    /// Ends any board-level missing-project hold and clears its active warning for `slug`.
+    fn clear_board_missing_project_hold(&mut self, slug: &BoardSlug) {
+        self.hold_ended("missing_project", slug.as_str());
+        self.clear_board_warning_kind(slug, "missing_project");
+    }
+
+    /// Removes active `missing_project` warnings for known boards whose local project now
+    /// resolves after a `config.toml` reload.
+    fn clear_resolved_missing_project_warnings(&mut self) {
+        let resolved: Vec<BoardSlug> = self
+            .dispatcher_warnings
+            .boards
+            .iter()
+            .filter(|(slug, w)| {
+                w.kind == "missing_project"
+                    && self
+                        .boards
+                        .get(*slug)
+                        .is_some_and(|board| self.check_host_project(board).is_ok())
+            })
+            .map(|(slug, _)| slug.clone())
+            .collect();
+        for slug in resolved {
+            self.clear_board_missing_project_hold(&slug);
+        }
+    }
+
+    /// Drops active dispatcher warnings for boards no longer present on the server.
+    fn retain_board_warnings(&mut self) {
+        let before = self.dispatcher_warnings.boards.len();
+        self.dispatcher_warnings
+            .boards
+            .retain(|slug, _| self.boards.contains_key(slug));
+        if self.dispatcher_warnings.boards.len() != before
+            && let Err(err) =
+                state::save_dispatcher_warnings(&self.ctx.home, &self.dispatcher_warnings)
+        {
+            tracing::warn!("saving pruned dispatcher warnings: {err:#}");
+        }
+    }
+
+    /// Proactive pull-dispatch check: records a Trail Rule hold and active warning for any
+    /// active autopilot board eligible on this device (listed in `home_devices` or with empty
+    /// `home_devices`) or active off-autopilot home board whose local project is missing on this
+    /// device, and clears holds once the project is configured and present (`agent-board-594`).
+    fn reconcile_pull_missing_project_holds(&mut self, boards: &[Board], now: Timestamp) {
+        for board in boards {
+            let managed_here = board.status == BoardStatus::Active
+                && ((board.autopilot
+                    && (board.home_devices.is_empty()
+                        || board.home_devices.contains(&self.ctx.device)))
+                    || self.judges_proposals(board));
+            if !managed_here {
+                if !self
+                    .missing_project_backoffs
+                    .is_board_held(&board.slug, now)
+                {
+                    self.clear_board_missing_project_hold(&board.slug);
+                }
+                continue;
+            }
+            match self.check_host_project(board) {
+                Ok(_) => {
+                    if !self
+                        .missing_project_backoffs
+                        .is_board_held(&board.slug, now)
+                    {
+                        self.clear_board_missing_project_hold(&board.slug);
+                    }
+                }
+                Err(missing) => {
+                    // If `execute_claimed_run` already recorded a pull-claim hold for this board
+                    // into `state/daemon-drops.jsonl`, keep that trail record without duplicating.
+                    if self
+                        .missing_project_backoffs
+                        .is_board_held(&board.slug, now)
+                    {
+                        continue;
+                    }
+                    if self.record_board_missing_project_hold(board, &missing, now) {
+                        tracing::warn!("dispatcher of {}: {}", board.slug, missing.detail());
+                    }
+                }
+            }
+        }
+        self.retain_board_warnings();
     }
 
     pub fn save(&self) -> Result<()> {
@@ -2579,6 +2759,13 @@ impl<T: T3 + 'static> Daemon<T> {
                 "attempts": attempts,
                 "error": missing.detail(),
             }),
+            now,
+        );
+        self.set_board_warning(
+            board,
+            "missing_project",
+            missing.detail().to_owned(),
+            trail_path.as_ref().map(|_| "state/daemon-drops.jsonl"),
             now,
         );
         self.missing_project_backoffs.record(
@@ -3031,6 +3218,7 @@ impl<T: T3 + 'static> Daemon<T> {
                 self.dispatch_renewed.remove(&board.slug);
                 // A paused board keeps its dispatcher named and starts no worker.
                 if self.hosts(board) && board.status == BoardStatus::Paused {
+                    self.clear_board_missing_project_hold(&board.slug);
                     continue;
                 }
                 if board.coordinator.as_ref() == Some(&self.dispatch_agent()) {
@@ -3038,46 +3226,49 @@ impl<T: T3 + 'static> Daemon<T> {
                 }
                 if self.judges_proposals(board) {
                     off_autopilot.push(board);
-                } else if !board.autopilot && !board.verdict_judges {
-                    // Turning verdict judges off ends lease-less judge rights on the
-                    // server; drop tracked runs so they neither leak in daemon.db nor
-                    // trigger a spurious JUDGE_RETRY delay if re-enabled later.
-                    let dropped: Vec<JudgeRun> = self
-                        .state
-                        .judges
-                        .iter()
-                        .filter(|r| r.board == board.slug)
-                        .cloned()
-                        .collect();
-                    for run in &dropped {
-                        self.record_drop(
-                            "reconcile_dropped_judge",
-                            Some(&board.slug),
-                            run.tasks.first(),
-                            None,
-                            "autopilot and verdict_judges are both disabled on this board",
-                            serde_json::to_value(run).unwrap_or_default(),
-                            now,
-                        );
-                        if let Some(run_id) = run.run_id.as_deref() {
-                            let _ = self.db.update_local_run_state(
-                                run_id,
-                                LocalRunState::Cancelled,
+                } else {
+                    self.clear_board_missing_project_hold(&board.slug);
+                    if !board.autopilot && !board.verdict_judges {
+                        // Turning verdict judges off ends lease-less judge rights on the
+                        // server; drop tracked runs so they neither leak in daemon.db nor
+                        // trigger a spurious JUDGE_RETRY delay if re-enabled later.
+                        let dropped: Vec<JudgeRun> = self
+                            .state
+                            .judges
+                            .iter()
+                            .filter(|r| r.board == board.slug)
+                            .cloned()
+                            .collect();
+                        for run in &dropped {
+                            self.record_drop(
+                                "reconcile_dropped_judge",
+                                Some(&board.slug),
+                                run.tasks.first(),
                                 None,
+                                "autopilot and verdict_judges are both disabled on this board",
+                                serde_json::to_value(run).unwrap_or_default(),
                                 now,
                             );
-                        } else if let Some(thread) = run.thread.as_deref() {
-                            let _ = self.db.finish_local_run_by_session(
-                                thread,
-                                LocalRunState::Cancelled,
-                                now,
-                            );
+                            if let Some(run_id) = run.run_id.as_deref() {
+                                let _ = self.db.update_local_run_state(
+                                    run_id,
+                                    LocalRunState::Cancelled,
+                                    None,
+                                    now,
+                                );
+                            } else if let Some(thread) = run.thread.as_deref() {
+                                let _ = self.db.finish_local_run_by_session(
+                                    thread,
+                                    LocalRunState::Cancelled,
+                                    now,
+                                );
+                            }
                         }
-                    }
-                    self.state.judges.retain(|r| r.board != board.slug);
-                    for run in dropped {
-                        if let Some(wt_id) = run.worktree_id.as_deref() {
-                            self.cleanup_worktree(wt_id, now).await;
+                        self.state.judges.retain(|r| r.board != board.slug);
+                        for run in dropped {
+                            if let Some(wt_id) = run.worktree_id.as_deref() {
+                                self.cleanup_worktree(wt_id, now).await;
+                            }
                         }
                     }
                 }
@@ -3212,6 +3403,7 @@ impl<T: T3 + 'static> Daemon<T> {
             .retain(|_, at| now - *at < USAGE_STOP_KEPT);
         self.dispatch_renewed
             .retain(|slug, _| boards.contains_key(slug));
+        self.retain_board_warnings();
         self.reconcile_stale_local_runs(now).await;
         self.reconcile_local_t3_agents_budgeted(now, reconcile_deadline, true)
             .await;
@@ -3537,6 +3729,7 @@ impl<T: T3 + 'static> Daemon<T> {
         self.state
             .merges
             .retain(|task, _| self.boards.contains_key(&task.board()));
+        self.reconcile_pull_missing_project_holds(boards, now);
         self.sync_resource_ledger(now);
         self.save_at(now)?;
         Ok(true)
@@ -4507,6 +4700,7 @@ impl<T: T3 + 'static> Daemon<T> {
         );
         self.missing_project_backoffs
             .clear_for(&board.slug, &repo_keys, &project);
+        self.clear_board_missing_project_hold(&board.slug);
         if let Some(active) = self
             .tcc_repo_backoffs
             .active_for(&repo_keys, &project, now)
@@ -8414,23 +8608,27 @@ impl<T: T3 + 'static> Daemon<T> {
         (runner, handle)
     }
 
+    fn check_host_project(
+        &self,
+        board: &Board,
+    ) -> std::result::Result<(Option<String>, PathBuf), MissingLocalProject> {
+        check_host_project_config(&self.ctx.config, &self.ctx.home, board)
+    }
+
     fn host_project_for_run(
         &self,
         board: &Board,
         task: Option<&Task>,
     ) -> std::result::Result<(Option<String>, PathBuf), MissingLocalProject> {
+        let config_path = self.ctx.home.config_path();
         let Some((repo, project)) = self.project_for_run(board, task) else {
             return Err(MissingLocalProject::Unconfigured {
-                detail: no_project_for_run(board, task),
+                detail: no_project_for_run_at(board, task, &config_path),
             });
         };
         if folder_gone(&project) {
             return Err(MissingLocalProject::FolderGone {
-                detail: format!(
-                    "the project folder {} of board {} is missing on this device: restore it or update [projects] in config.toml",
-                    project.display(),
-                    board.slug
-                ),
+                detail: folder_gone_at(board, &project, &config_path),
                 path: project,
             });
         }
@@ -8697,7 +8895,19 @@ impl<T: T3 + 'static> Daemon<T> {
         let agent = self.dispatch_agent();
         // Before the agent is registered: a device that cannot host the judge's thread
         // asks the server for nothing.
-        self.host_folder(board)?;
+        match self.check_host_project(board) {
+            Ok(_) => self.clear_board_missing_project_hold(&board.slug),
+            Err(missing) => {
+                self.set_board_warning(
+                    &board.slug,
+                    "missing_project",
+                    missing.detail().to_owned(),
+                    Some("state/device-holds.jsonl"),
+                    now,
+                );
+                anyhow::bail!("{}", missing.detail());
+            }
+        }
         if !self.dispatch_registered {
             self.register_dispatch(&agent).await?;
             self.dispatch_registered = true;
@@ -8720,15 +8930,20 @@ impl<T: T3 + 'static> Daemon<T> {
     async fn dispatch(&mut self, board: &Board, now: Timestamp) -> Result<()> {
         let slug = &board.slug;
         let agent = self.dispatch_agent();
-        // A device that cannot start workers leaves the lease to a home device that can.
-        let (repo_key, project) = match self.host_project(board) {
-            Ok(pair) => pair,
-            Err(err) => {
+        // A device that cannot start workers leaves the lease to a home device that can,
+        // recording the hold once per spell per the Trail Rule (`agent-board-594`).
+        let (repo_key, project) = match self.check_host_project(board) {
+            Ok(pair) => {
+                self.clear_board_missing_project_hold(slug);
+                pair
+            }
+            Err(missing) => {
+                self.record_board_missing_project_hold(board, &missing, now);
                 if board.coordinator.as_ref() == Some(&agent) {
                     self.release(slug).await;
                 }
                 self.dispatch_renewed.remove(slug);
-                return Err(err);
+                anyhow::bail!("{}", missing.detail());
             }
         };
         let repo_keys = repo_keys_for_run(repo_key.as_deref(), board, None);
@@ -9861,24 +10076,13 @@ impl<T: T3 + 'static> Daemon<T> {
 
     /// [`host_folder`] on this device, paired with the matched repo key when any.
     pub(super) fn host_project(&self, board: &Board) -> Result<(Option<String>, PathBuf)> {
-        let (repo, project) =
-            project_for(&self.ctx.config, board).with_context(|| no_project(board))?;
-        if folder_gone(&project) {
-            anyhow::bail!(
-                "the project folder {} of board {} is missing on this device: restore it, point \
-                 config.toml at where it is now, or switch the board's autopilot off (board board \
-                 update {} --autopilot false)",
-                project.display(),
-                board.slug,
-                board.slug
-            );
-        }
-        Ok((repo, project))
+        self.check_host_project(board)
+            .map_err(|missing| anyhow::anyhow!("{}", missing.detail()))
     }
 
     /// [`host_folder`] on this device.
     fn host_folder(&self, board: &Board) -> Result<PathBuf> {
-        host_folder(&self.ctx.config, board)
+        self.host_project(board).map(|(_, project)| project)
     }
 
     /// Whether `slug` is this device's feedback board, which gets triage judges.
@@ -12281,12 +12485,7 @@ fn project_for(config: &Config, board: &Board) -> Option<(Option<String>, PathBu
     board
         .repos
         .iter()
-        .find_map(|repo| {
-            config
-                .projects
-                .get(repo)
-                .map(|path| (Some(repo.clone()), path.clone()))
-        })
+        .find_map(|repo| lookup_project_repo(config, repo))
         .or_else(|| {
             config
                 .board_projects
@@ -12295,50 +12494,114 @@ fn project_for(config: &Config, board: &Board) -> Option<(Option<String>, PathBu
         })
 }
 
-/// The folder a device runs the board's threads in: [`project_for`], which must not be
-/// gone, since T3 fails every run of a thread whose folder is gone. Checked before claiming:
-/// a device that cannot host the thread leaves the lease alone.
-pub fn host_folder(config: &Config, board: &Board) -> Result<PathBuf> {
-    let (_, project) = project_for(config, board).with_context(|| no_project(board))?;
+fn check_host_project_config(
+    config: &Config,
+    home: &Home,
+    board: &Board,
+) -> std::result::Result<(Option<String>, PathBuf), MissingLocalProject> {
+    let config_path = home.config_path();
+    let Some((repo, project)) = project_for(config, board) else {
+        return Err(MissingLocalProject::Unconfigured {
+            detail: no_project_at(board, &config_path),
+        });
+    };
     if folder_gone(&project) {
-        anyhow::bail!(
-            "the project folder {} of board {} is missing on this device: restore it, point \
-             config.toml at where it is now, or switch the board's autopilot off (board board \
-             update {} --autopilot false)",
-            project.display(),
-            board.slug,
-            board.slug
-        );
+        return Err(MissingLocalProject::FolderGone {
+            detail: folder_gone_at(board, &project, &config_path),
+            path: project,
+        });
     }
-    Ok(project)
+    Ok((repo, project))
 }
 
-fn no_project(board: &Board) -> String {
+/// Warning text when this device cannot host `board` at all (neither any of its repos under
+/// `[projects]` nor the board under `[board_projects]` resolves to an existing folder).
+pub fn board_missing_project(config: &Config, home: &Home, board: &Board) -> Option<String> {
+    check_host_project_config(config, home, board)
+        .err()
+        .map(|missing| missing.detail().to_owned())
+}
+
+/// Warning text for `board board update <slug> --autopilot true` when this device's `config.toml`
+/// lacks a `[projects]` path for one or more of the board's repositories (and has no valid
+/// `[board_projects]` fallback) or points to a folder missing on disk (`agent-board-594`).
+pub fn missing_project_warning(config: &Config, home: &Home, board: &Board) -> Option<String> {
+    let config_path = home.config_path();
     if board.repos.is_empty() {
+        return match config.board_projects.get(&board.slug) {
+            None => Some(no_project_at(board, &config_path)),
+            Some(path) if folder_gone(path) => Some(folder_gone_at(board, path, &config_path)),
+            Some(_) => None,
+        };
+    }
+    let mut missing_repos = Vec::new();
+    for repo in &board.repos {
+        match lookup_project_repo(config, repo) {
+            Some((_, path)) => {
+                if folder_gone(&path) {
+                    return Some(folder_gone_at(board, &path, &config_path));
+                }
+            }
+            None => missing_repos.push(repo.clone()),
+        }
+    }
+    if missing_repos.is_empty() {
+        return None;
+    }
+    if let Some(path) = config.board_projects.get(&board.slug) {
+        if folder_gone(path) {
+            return Some(folder_gone_at(board, path, &config_path));
+        }
+        return None;
+    }
+    Some(no_project_for_repos(board, &missing_repos, &config_path))
+}
+
+fn no_project_at(board: &Board, config_path: &Path) -> String {
+    no_project_for_repos(board, &board.repos, config_path)
+}
+
+fn no_project_for_repos(board: &Board, repos: &[String], config_path: &Path) -> String {
+    if repos.is_empty() {
         return format!(
             "no T3 project for board {} on this device: add it under [board_projects] in \
-             config.toml; board watch reads it within a minute",
-            board.slug
+             {}; board watch reads it within a minute",
+            board.slug,
+            config_path.display()
         );
     }
     format!(
         "no T3 project for {} on this device: add it under [projects] (or the board under \
-         [board_projects]) in config.toml; board watch reads it within a minute",
-        board.repos.join(", ")
+         [board_projects]) in {}; board watch reads it within a minute",
+        repos.join(", "),
+        config_path.display()
     )
 }
 
-fn no_project_for_run(board: &Board, task: Option<&Task>) -> String {
+fn folder_gone_at(board: &Board, project: &Path, config_path: &Path) -> String {
+    format!(
+        "the project folder {} of board {} is missing on this device: restore it, point \
+         {} at where it is now, or switch the board's autopilot off (board board \
+         update {} --autopilot false)",
+        project.display(),
+        board.slug,
+        config_path.display(),
+        board.slug
+    )
+}
+
+fn no_project_for_run_at(board: &Board, task: Option<&Task>, config_path: &Path) -> String {
     if let Some(repo) = task.and_then(|t| t.repo.as_deref())
         && !board.repos.iter().any(|r| r == repo)
     {
         return format!(
             "no T3 project for {repo} (board {}) on this device: add it under [projects] \
-             (or the board under [board_projects]) in config.toml; board watch reads it within a minute",
-            board.slug
+             (or the board under [board_projects]) in {}; board watch reads it within a minute",
+            board.slug,
+            config_path.display()
         );
     }
-    no_project(board)
+    no_project_at(board, config_path)
 }
 
 /// Outcome of re-reading a task right before starting a worker.
@@ -19018,6 +19281,325 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                     && v["subject"]["missing_kind"] == "folder_gone"
             }),
             "expected folder_gone missing_local_project trail record: {drops:?}"
+        );
+
+        // Active per-board dispatcher warnings persisted for `board status --board <slug>`.
+        let warnings = state::load_dispatcher_warnings(&home);
+        let config_path = home.config_path().display().to_string();
+        let kb_warn = warnings
+            .boards
+            .get(&kb_board)
+            .expect("kb-rag-2 dispatcher warning persisted");
+        assert_eq!(kb_warn.kind, "missing_project");
+        assert_eq!(
+            kb_warn.trail_file.as_deref(),
+            Some("state/daemon-drops.jsonl")
+        );
+        assert!(
+            kb_warn.message.contains("github.com/syz51/kb-rag")
+                && kb_warn.message.contains(&config_path),
+            "unexpected kb-rag-2 warning: {}",
+            kb_warn.message
+        );
+        let gone_warn = warnings
+            .boards
+            .get(&gone_board)
+            .expect("gone-board dispatcher warning persisted");
+        assert_eq!(gone_warn.kind, "missing_project");
+        assert_eq!(
+            gone_warn.trail_file.as_deref(),
+            Some("state/daemon-drops.jsonl")
+        );
+        assert!(
+            gone_warn.message.contains("is missing on this device")
+                && gone_warn.message.contains(&config_path),
+            "unexpected gone-board warning: {}",
+            gone_warn.message
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_dispatch_missing_project_writes_trail_hold_and_warning_then_clears() {
+        let srv = UsageStubServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        std::fs::create_dir_all(home.root()).unwrap();
+        let t0: Timestamp = "2026-12-22T10:00:00Z".parse().unwrap();
+
+        let guwen: BoardSlug = "guwen".parse().unwrap();
+        let repo = "github.com/syz51/guwen";
+        let board_json = serde_json::json!({
+            "slug": guwen,
+            "title": "Guwen",
+            "goal": "",
+            "repos": [repo],
+            "status": "active",
+            "autopilot": true,
+            "coordinator": null,
+            "home_devices": ["test-mac"],
+            "counts": {
+                "open": 1, "doing": 0, "blocked": 0, "review": 0,
+                "done": 0, "dropped": 0, "ready": 1, "ready_auto": 1,
+            },
+            "open_asks": 0,
+            "created_at": t0.to_rfc3339(),
+            "updated_at": t0.to_rfc3339(),
+        });
+        {
+            let mut responses = srv.responses.lock().unwrap();
+            responses.insert(
+                ("GET".to_owned(), "/v1/boards".to_owned()),
+                (StatusCode::OK, serde_json::json!([board_json])),
+            );
+            responses.insert(
+                ("GET".to_owned(), "/v1/boards/guwen".to_owned()),
+                (StatusCode::OK, board_json.clone()),
+            );
+            responses.insert(
+                ("GET".to_owned(), "/v1/agents".to_owned()),
+                (StatusCode::OK, serde_json::json!([])),
+            );
+            responses.insert(
+                ("GET".to_owned(), "/v1/usage".to_owned()),
+                (
+                    StatusCode::NOT_FOUND,
+                    serde_json::json!({"code": "not_found", "message": "none", "next": "none"}),
+                ),
+            );
+            responses.insert(
+                ("POST".to_owned(), "/v1/agents".to_owned()),
+                (
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "id": "dispatch:test-mac",
+                        "handle": "dispatch:test-mac",
+                        "device": "test-mac",
+                        "runtime": "claude",
+                        "role": "coordinator",
+                        "state": "running",
+                        "last_seen": t0.to_rfc3339(),
+                        "stale": false,
+                    }),
+                ),
+            );
+            responses.insert(
+                ("POST".to_owned(), "/v1/boards/guwen/coordinator".to_owned()),
+                (StatusCode::OK, board_json.clone()),
+            );
+            responses.insert(
+                ("GET".to_owned(), "/v1/boards/guwen/judges".to_owned()),
+                (StatusCode::OK, serde_json::json!([])),
+            );
+            responses.insert(
+                ("GET".to_owned(), "/v1/tasks".to_owned()),
+                (StatusCode::OK, serde_json::json!([])),
+            );
+        }
+
+        let cfg = Config {
+            server: Some(format!("http://{}", srv.addr)),
+            device: Some("test-mac".parse().unwrap()),
+            dispatch_mode: DispatchMode::Legacy,
+            ..Config::default()
+        };
+        cfg.save(&home).unwrap();
+        let mut daemon = srv.make_daemon(&home, cfg, UsageSource::Server);
+
+        // 1. First reconcile holds dispatch for `guwen`, writing a Trail Rule record and active warning.
+        daemon.reconcile(t0).await.unwrap();
+        let config_path = home.config_path().display().to_string();
+        let holds_path = home.state_dir().join("device-holds.jsonl");
+        let holds: Vec<serde_json::Value> = std::fs::read_to_string(&holds_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(holds.len(), 1, "expected 1 Trail Rule hold: {holds:?}");
+        assert_eq!(holds[0]["kind"], "missing_project");
+        assert_eq!(holds[0]["board"], "guwen");
+        assert_eq!(holds[0]["device"], "test-mac");
+        let cause = holds[0]["cause"].as_str().unwrap();
+        assert!(
+            cause.contains(repo) && cause.contains(&config_path),
+            "unexpected hold cause: {cause}"
+        );
+
+        let warnings = state::load_dispatcher_warnings(&home);
+        let warn = warnings
+            .boards
+            .get(&guwen)
+            .expect("active warning persisted for guwen");
+        assert_eq!(warn.kind, "missing_project");
+        assert_eq!(warn.trail_file.as_deref(), Some("state/device-holds.jsonl"));
+        assert!(warn.message.contains(repo) && warn.message.contains(&config_path));
+
+        // `board status --board guwen` surfaces that warning.
+        let status_out = crate::ops::status(&daemon.ctx, Some(guwen.clone()), false)
+            .await
+            .unwrap();
+        assert!(
+            status_out.text.contains("dispatcher warning:")
+                && status_out.text.contains(repo)
+                && status_out.text.contains(&config_path)
+                && status_out.text.contains("state/device-holds.jsonl"),
+            "{}",
+            status_out.text
+        );
+
+        // 2. Second reconcile while still missing does not duplicate the Trail Rule line.
+        daemon.reconcile(t0 + TimeDelta::minutes(1)).await.unwrap();
+        let hold_lines = std::fs::read_to_string(&holds_path)
+            .unwrap()
+            .lines()
+            .count();
+        assert_eq!(hold_lines, 1, "hold must be recorded once per spell");
+
+        // 3. Adding `[projects]` to config.toml clears the hold and warning on next reconcile.
+        let proj_dir = dir.path().join("guwen-src");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        let mut updated_cfg = Config::load(&home).unwrap();
+        updated_cfg.projects.insert(repo.to_owned(), proj_dir);
+        updated_cfg.save(&home).unwrap();
+
+        daemon.reconcile(t0 + TimeDelta::minutes(2)).await.unwrap();
+        let warnings_after = state::load_dispatcher_warnings(&home);
+        assert!(
+            !warnings_after.boards.contains_key(&guwen),
+            "warning must clear once project path is configured: {warnings_after:?}"
+        );
+        let status_after = crate::ops::status(&daemon.ctx, Some(guwen), false)
+            .await
+            .unwrap();
+        assert!(
+            !status_after.text.contains("dispatcher warning"),
+            "{}",
+            status_after.text
+        );
+    }
+
+    #[tokio::test]
+    async fn pull_dispatch_missing_project_writes_trail_hold_and_warning_then_clears() {
+        use crate::runner::FakeRunner;
+
+        let srv = UsageStubServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        std::fs::create_dir_all(home.root()).unwrap();
+        let t0: Timestamp = "2026-12-22T11:00:00Z".parse().unwrap();
+
+        let guwen: BoardSlug = "guwen".parse().unwrap();
+        let repo = "github.com/syz51/guwen";
+        let board_json = serde_json::json!({
+            "slug": guwen,
+            "title": "Guwen",
+            "goal": "",
+            "repos": [repo],
+            "status": "active",
+            "autopilot": true,
+            "coordinator": null,
+            "home_devices": ["test-mac"],
+            "counts": {
+                "open": 1, "doing": 0, "blocked": 0, "review": 0,
+                "done": 0, "dropped": 0, "ready": 1, "ready_auto": 1,
+            },
+            "open_asks": 0,
+            "created_at": t0.to_rfc3339(),
+            "updated_at": t0.to_rfc3339(),
+        });
+        {
+            let mut responses = srv.responses.lock().unwrap();
+            responses.insert(
+                ("GET".to_owned(), "/v1/boards".to_owned()),
+                (StatusCode::OK, serde_json::json!([board_json])),
+            );
+            responses.insert(
+                ("GET".to_owned(), "/v1/usage".to_owned()),
+                (
+                    StatusCode::NOT_FOUND,
+                    serde_json::json!({"code": "not_found", "message": "none", "next": "none"}),
+                ),
+            );
+            responses.insert(
+                ("POST".to_owned(), "/v1/dispatch/claim".to_owned()),
+                (
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "claimed": [],
+                        "holds_summary": [{
+                            "reason": "repo",
+                            "count": 1,
+                            "detail": "device lacks repo \"github.com/syz51/guwen\""
+                        }]
+                    }),
+                ),
+            );
+            responses.insert(
+                ("GET".to_owned(), "/v1/devices/test-mac/wakes".to_owned()),
+                (StatusCode::OK, serde_json::json!([])),
+            );
+            responses.insert(
+                ("GET".to_owned(), "/v1/agents".to_owned()),
+                (StatusCode::OK, serde_json::json!([])),
+            );
+        }
+
+        let cfg = Config {
+            server: Some(format!("http://{}", srv.addr)),
+            device: Some("test-mac".parse().unwrap()),
+            dispatch_mode: DispatchMode::Pull,
+            ..Config::default()
+        };
+        cfg.save(&home).unwrap();
+        let runner = FakeRunner::new("acp");
+        let mut daemon = srv
+            .make_daemon(&home, cfg, UsageSource::Server)
+            .with_runner(runner);
+        daemon.set_dispatch_claim_supported(true);
+
+        // 1. Pull reconcile returns 0 claims (server filtered unmapped repo), yet proactive
+        //    check writes a Trail Rule hold and active warning for `guwen`.
+        daemon.reconcile(t0).await.unwrap();
+        let config_path = home.config_path().display().to_string();
+        let holds_path = home.state_dir().join("device-holds.jsonl");
+        let holds: Vec<serde_json::Value> = std::fs::read_to_string(&holds_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(holds.len(), 1, "expected 1 Trail Rule hold: {holds:?}");
+        assert_eq!(holds[0]["kind"], "missing_project");
+        assert_eq!(holds[0]["board"], "guwen");
+        let cause = holds[0]["cause"].as_str().unwrap();
+        assert!(
+            cause.contains(repo) && cause.contains(&config_path),
+            "{cause}"
+        );
+
+        let warnings = state::load_dispatcher_warnings(&home);
+        assert!(warnings.boards.contains_key(&guwen));
+
+        // 2. Second pull reconcile does not duplicate the Trail Rule line.
+        daemon.reconcile(t0 + TimeDelta::minutes(1)).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&holds_path)
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+
+        // 3. Adding `[board_projects]` resolves the hold and clears the active warning.
+        let proj_dir = dir.path().join("guwen-board-src");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        let mut updated_cfg = Config::load(&home).unwrap();
+        updated_cfg.board_projects.insert(guwen.clone(), proj_dir);
+        updated_cfg.save(&home).unwrap();
+
+        daemon.reconcile(t0 + TimeDelta::minutes(2)).await.unwrap();
+        let warnings_after = state::load_dispatcher_warnings(&home);
+        assert!(
+            !warnings_after.boards.contains_key(&guwen),
+            "warning must clear once [board_projects] is configured: {warnings_after:?}"
         );
     }
 
