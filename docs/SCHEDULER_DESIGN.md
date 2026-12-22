@@ -266,7 +266,8 @@ transaction, `board-server` executes a 5-stage pipeline:
    - Device `runners` includes a compatible runner (e.g., `merge` needs `deterministic`;
      LLM runs need `acp` or `t3`),
    - `candidate.cost_units <= request.free_units`,
-   - If `repo` is set, either `repo` is in `device.repos` or `git:cloneable` is advertised.
+   - If `repo` is set, either `repo` is in `device.repos` or the device advertises both
+     `git:cloneable` (capability) and `git-clone-on-demand-v1` (`protocol_features`).
 4. **Score & Backfill (Slurm multifactor + K8s scoring):** Rank surviving candidates by the
    declarative policy function:
    $$\text{Score} = w_{\text{kind}}\cdot K + w_{\text{prio}}\cdot P + w_{\text{rank}}\cdot R + w_{\text{age}}\cdot A + w_{\text{fair}}\cdot F + w_{\text{loc}}\cdot L + w_{\text{pref}}\cdot D + w_{\text{backfill}}\cdot B$$

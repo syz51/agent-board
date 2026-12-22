@@ -19,7 +19,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use board_proto::{
-    BoardSlug, DeviceCapacity, JudgeKind, ResourceWeight, Task, Timestamp, normalize_repo,
+    BoardSlug, DeviceCapacity, GIT_CLONE_CAPABILITY, GIT_CLONE_ON_DEMAND_FEATURE, JudgeKind,
+    ResourceWeight, Task, Timestamp, normalize_repo,
 };
 use serde::Serialize;
 use tokio::time::Instant;
@@ -297,6 +298,10 @@ pub fn effective_capabilities(config: &Config) -> Vec<String> {
 
 /// Like [`effective_capabilities`], also appending [`UPGRADE_CONF_CAPABILITY`] when
 /// `has_upgrade_conf` is `true` (deduplicated preserving order).
+///
+/// Strips [`GIT_CLONE_CAPABILITY`] (`"git:cloneable"`) because `board watch` does not
+/// implement on-demand repository cloning (`agent-board-889`); withholding it from
+/// heartbeats and `dispatch/claim` also protects upgraded daemons talking to older servers.
 pub fn effective_capabilities_with_upgrade_conf(
     config: &Config,
     has_upgrade_conf: bool,
@@ -304,9 +309,13 @@ pub fn effective_capabilities_with_upgrade_conf(
     let mut out = vec![format!("os:{}", host_os()), format!("arch:{}", host_arch())];
     for cap in &config.capabilities {
         let trimmed = cap.trim();
-        if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
-            out.push(trimmed.to_owned());
+        if trimmed.is_empty()
+            || trimmed == GIT_CLONE_CAPABILITY
+            || out.iter().any(|existing| existing == trimmed)
+        {
+            continue;
         }
+        out.push(trimmed.to_owned());
     }
     if has_upgrade_conf
         && !out
@@ -381,14 +390,19 @@ pub fn claim_runners(config: &Config, registered: &[String]) -> Vec<String> {
 }
 
 /// Advertised protocol features: configured `config.protocol_features` when non-empty, else
-/// [`DEFAULT_PROTOCOL_FEATURES`].
+/// [`DEFAULT_PROTOCOL_FEATURES`]. Strips [`GIT_CLONE_ON_DEMAND_FEATURE`] because `board watch`
+/// does not implement on-demand repository cloning (`agent-board-889`).
 pub fn effective_protocol_features(config: &Config) -> Vec<String> {
     let mut out = Vec::new();
     for feat in &config.protocol_features {
         let trimmed = feat.trim();
-        if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
-            out.push(trimmed.to_owned());
+        if trimmed.is_empty()
+            || trimmed == GIT_CLONE_ON_DEMAND_FEATURE
+            || out.iter().any(|existing| existing == trimmed)
+        {
+            continue;
         }
+        out.push(trimmed.to_owned());
     }
     if out.is_empty() {
         out.extend(DEFAULT_PROTOCOL_FEATURES.iter().map(|s| (*s).to_owned()));
@@ -1218,7 +1232,8 @@ mod tests {
         config.weight_units = Some(10);
         assert_eq!(effective_weight_units(&config, Some(4), None), 10);
 
-        // Capabilities include auto-detected os/arch plus deduped configured tags.
+        // Capabilities include auto-detected os/arch plus deduped configured tags,
+        // stripping unimplemented `git:cloneable` (`agent-board-889`).
         config.capabilities = vec![
             "git:cloneable".into(),
             "tool:xcode".into(),
@@ -1228,8 +1243,8 @@ mod tests {
         let caps = effective_capabilities(&config);
         assert_eq!(caps[0], format!("os:{}", host_os()));
         assert_eq!(caps[1], format!("arch:{}", host_arch()));
-        assert_eq!(caps.len(), 4);
-        assert!(caps.contains(&"git:cloneable".to_owned()));
+        assert_eq!(caps.len(), 3);
+        assert!(!caps.contains(&"git:cloneable".to_owned()));
         assert!(caps.contains(&"tool:xcode".to_owned()));
 
         // Runners and protocol features default cleanly and honor overrides.
@@ -1266,7 +1281,11 @@ mod tests {
             effective_protocol_features(&config),
             vec!["v1-json", "sse-v1", "run-events-v1", "device-rpc-v1"]
         );
-        config.protocol_features = vec!["v1-json".into(), "run-events-v1".into()];
+        config.protocol_features = vec![
+            "v1-json".into(),
+            GIT_CLONE_ON_DEMAND_FEATURE.into(),
+            "run-events-v1".into(),
+        ];
         assert_eq!(
             effective_protocol_features(&config),
             vec!["v1-json", "run-events-v1"]
