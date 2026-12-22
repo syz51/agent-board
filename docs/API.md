@@ -26,6 +26,7 @@ Clients (`board mcp`, `board watch`, web tabs) run for hours and upgrade indepen
 ## Governance & anti-noise semantics
 
 - **Approved changes (`*/approved` endpoints):** may be used ONLY when the user explicitly approved that specific setting and value on that specific board/ask/task. A general go-ahead, an older approval, or an approval for another board never qualifies.
+- **Proposal `auto=true` guard:** non-user `PATCH /v1/tasks/{id}` flipping an unaccepted proposal (`is_unaccepted_proposal`, open or blocked) from `auto=false` to `auto=true` is refused when the caller is the proposer (`created_by`, `403 forbidden`) or when no `decision` note starting `verdict:` with `accept` (case-insensitive) by a non-proposer exists (`400 invalid_transition`). User sessions (`by_user`) and `POST /v1/tasks/{id}/approved-accept` (quoting explicit user approval) may promote without a verdict note.
 - **Interactive vs. managed task recovery:** interactive user-directed sessions may take over `idle`/`ended` tasks; automated dispatch runs wait for staleness or explicit takeover rules.
 - **Closed blockers never auto-unblock waiting tasks:** dropping a blocker requires an explicit human or agent decision to clear the dependency or drop the waiting task.
 - **No-noise invariants:** `rank`-only updates preserve task `version`/`updated_at`; `said` turn endings are user-only and advisory; steady-state host health reports suppress SSE `host_health_updated` events; web reads never advance `updates/seen`.

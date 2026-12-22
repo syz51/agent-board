@@ -3396,6 +3396,248 @@ async fn a_proposal_cannot_be_created_claimed() {
 }
 
 #[tokio::test]
+async fn task_update_auto_true_on_unaccepted_proposal_requires_non_proposer_verdict_or_user() {
+    let t = T::new();
+    let c = "t3:ccc";
+    t.register(A, None, None).await;
+    t.register(B, None, None).await;
+    t.register(c, None, None).await;
+    t.board("factory", &[]).await;
+
+    let open_prop = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Proposal: open auto guard",
+                "body": "Proposal: guard auto=true on open proposals"
+            }),
+        )
+        .await;
+
+    // Non-proposer without any note is refused with an actionable hint.
+    let (s, v) = t.patch(B, &open_prop, json!({ "auto": true })).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{v}"
+    );
+    let next = v["next"].as_str().unwrap();
+    assert!(next.contains("verdict: accept"), "{v}");
+    assert!(next.contains("board approved accept"), "{v}");
+    assert_eq!(t.get_task(&open_prop).await["auto"], json!(false));
+
+    // Proposer cannot accept their own proposal even before any verdict note.
+    let (s, v) = t.patch(A, &open_prop, json!({ "auto": true })).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (403, Some("forbidden")),
+        "{v}"
+    );
+    assert!(v["message"].as_str().unwrap().contains("proposer"), "{v}");
+    assert!(
+        v["next"]
+            .as_str()
+            .unwrap()
+            .contains("board approved accept"),
+        "{v}"
+    );
+    assert_eq!(t.get_task(&open_prop).await["auto"], json!(false));
+
+    // Plain notes, findings, non-accept verdicts, and proposer self-verdicts do not satisfy
+    // the non-proposer `verdict:` accept decision note requirement.
+    for (author, kind, text) in [
+        (B, "note", "verdict: accept"),
+        (B, "finding", "verdict: accept"),
+        (B, "decision", "verdict: decline — cannot accept"),
+        (B, "decision", "verdict: tentative decline"),
+        (B, "decision", "verdict: merge factory-1"),
+        (B, "decision", "looks good, verdict: accept"),
+        (A, "decision", "verdict: accept"),
+    ] {
+        t.ok(
+            "POST",
+            &format!("/v1/tasks/{open_prop}/notes"),
+            Some(author),
+            Some(json!({ "agent": author, "kind": kind, "text": text })),
+        )
+        .await;
+        let (s, v) = t.patch(B, &open_prop, json!({ "auto": true })).await;
+        assert_eq!(
+            (s.as_u16(), v["code"].as_str()),
+            (400, Some("invalid_transition")),
+            "note ({author}, {kind}, {text:?}) must not unlock auto=true: {v}"
+        );
+    }
+
+    // Once a non-proposer records a case-insensitive `verdict:` accept decision note,
+    // the proposer is STILL refused from flipping auto=true.
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{open_prop}/notes"),
+        Some(B),
+        Some(json!({
+            "agent": B,
+            "kind": "decision",
+            "text": "  Verdict: ACCEPT — looks solid"
+        })),
+    )
+    .await;
+    let (s, v) = t.patch(A, &open_prop, json!({ "auto": true })).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (403, Some("forbidden")),
+        "proposer must stay refused even after another agent recorded verdict: accept: {v}"
+    );
+    assert_eq!(t.get_task(&open_prop).await["auto"], json!(false));
+
+    // A non-proposer (here C, or B) can now flip auto=true.
+    let (s, v) = t.patch(c, &open_prop, json!({ "auto": true })).await;
+    assert!(s.is_success(), "{v}");
+    assert_eq!(t.get_task(&open_prop).await["auto"], json!(true));
+    assert_eq!(t.get_task(&open_prop).await["proposal"], json!(false));
+
+    // Blocked unaccepted proposal is also guarded, including combined status=doing + auto=true.
+    let blocked_prop = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Proposal: blocked auto guard",
+                "body": "Proposal: guard auto=true when blocked"
+            }),
+        )
+        .await;
+    let (s, v) = t
+        .patch(
+            A,
+            &blocked_prop,
+            json!({ "status": "blocked", "blocked_reason": "waiting on context" }),
+        )
+        .await;
+    assert!(s.is_success(), "{v}");
+
+    for payload in [
+        json!({ "auto": true }),
+        json!({ "status": "doing", "auto": true }),
+        json!({ "status": "open", "auto": true }),
+    ] {
+        let (s, v) = t.patch(B, &blocked_prop, payload.clone()).await;
+        assert_eq!(
+            (s.as_u16(), v["code"].as_str()),
+            (400, Some("invalid_transition")),
+            "blocked proposal {payload} without verdict must be refused: {v}"
+        );
+    }
+    let (s, v) = t.patch(A, &blocked_prop, json!({ "auto": true })).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (403, Some("forbidden")),
+        "{v}"
+    );
+
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{blocked_prop}/notes"),
+        Some(B),
+        Some(json!({
+            "agent": B,
+            "kind": "decision",
+            "text": "verdict: accept, size S"
+        })),
+    )
+    .await;
+    let (s, v) = t.patch(A, &blocked_prop, json!({ "auto": true })).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (403, Some("forbidden")),
+        "{v}"
+    );
+    let (s, v) = t.patch(B, &blocked_prop, json!({ "auto": true })).await;
+    assert!(s.is_success(), "{v}");
+    assert_eq!(t.get_task(&blocked_prop).await["auto"], json!(true));
+
+    // User (`by_user`) can flip both open and blocked unaccepted proposals without a note.
+    for make_blocked in [false, true] {
+        let user_prop = t
+            .task_with(
+                A,
+                json!({
+                    "board": "factory",
+                    "title": "Proposal: user override",
+                    "body": "Proposal: user flips auto=true directly"
+                }),
+            )
+            .await;
+        if make_blocked {
+            let (s, v) = t
+                .patch(
+                    A,
+                    &user_prop,
+                    json!({ "status": "blocked", "blocked_reason": "paused" }),
+                )
+                .await;
+            assert!(s.is_success(), "{v}");
+        }
+        let version = t.get_task(&user_prop).await["version"].clone();
+        let (s, v) = t
+            .as_user(
+                "PATCH",
+                &format!("/v1/tasks/{user_prop}"),
+                Some(json!({ "version": version, "auto": true })),
+            )
+            .await;
+        assert!(s.is_success(), "by_user (blocked={make_blocked}): {v}");
+        assert_eq!(t.get_task(&user_prop).await["auto"], json!(true));
+    }
+
+    // Ordinary non-proposal tasks remain unaffected even for the creator.
+    let ordinary = t.task(A, "factory", "Ordinary task").await;
+    let (s, v) = t.patch(A, &ordinary, json!({ "auto": true })).await;
+    assert!(s.is_success(), "{v}");
+    assert_eq!(t.get_task(&ordinary).await["auto"], json!(true));
+}
+
+#[test]
+fn verdict_accept_note_matching_handles_case_boundaries_and_utf8() {
+    use crate::ops::tasks::is_verdict_accept_note;
+
+    for valid in [
+        "verdict: accept",
+        "Verdict: Accept",
+        "VERDICT: ACCEPT — looks good",
+        "  verdict:   accept, size S",
+        "verdict:accept (p2)",
+        "verdict: accept\ncut: a -> factory-9",
+        "verdict: accepted",
+        "verdict: accepted.",
+    ] {
+        assert!(
+            is_verdict_accept_note(valid),
+            "expected match for {valid:?}"
+        );
+    }
+    for invalid in [
+        "",
+        "verdict:",
+        "verdict: decline",
+        "verdict: decline — cannot accept",
+        "verdict: tentative accept",
+        "verdict: acceptable",
+        "verdict: merge factory-1",
+        "decision: verdict: accept",
+        "looks good, verdict: accept",
+        "🎉 verdict: accept",
+        "提案: accept",
+    ] {
+        assert!(
+            !is_verdict_accept_note(invalid),
+            "expected non-match for {invalid:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn the_task_list_narrows_to_a_parents_children_with_their_statuses() {
     let t = setup().await;
     t.board("other", &[]).await;

@@ -3334,6 +3334,17 @@ async fn acp_pull_dispatch_preassigns_agent_id_before_spawn_for_call_one_rights(
         })
         .await
         .unwrap();
+    judge_client
+        .add_note(
+            &proposal.id,
+            &AddNote {
+                agent: preassigned.clone(),
+                kind: NoteKind::Decision,
+                text: "verdict: accept, size S".to_owned(),
+            },
+        )
+        .await
+        .expect("pre-assigned ACP verdict judge must be able to record its verdict note");
     let accepted = judge_client
         .update_task(
             &proposal.id,
