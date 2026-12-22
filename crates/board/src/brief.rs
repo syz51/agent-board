@@ -668,7 +668,10 @@ mod tests {
         assert!(
             flat(&verdict).contains("Verify each distinct claim or clause independently")
                 && flat(&verdict).contains("Two declines / cut-drops")
-                && flat(&verdict).contains("--cool"),
+                && flat(&verdict).contains("--cool")
+                && flat(&verdict).contains(
+                    "re-route each feedback item routed to the dropped proposal onto the merge target"
+                ),
             "{verdict}"
         );
         let curate = judge_brief(JudgeKind::Curate, &board(), &[task(7)]);
