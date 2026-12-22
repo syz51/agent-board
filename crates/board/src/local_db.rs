@@ -25,7 +25,13 @@ use crate::worktree::{WORKTREES_STATE_NAME, WorktreeRecord, WorktreeStatus, Work
 pub const DAEMON_DB_NAME: &str = "daemon.db";
 
 /// Current `PRAGMA user_version` of `daemon.db`.
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
+
+/// Default retention window (days) for terminal rows in `local_runs`.
+pub const LOCAL_RUNS_RETENTION_DAYS: i64 = 30;
+
+/// Maximum rows deleted in one [`LocalDb::prune_local_runs`] transaction.
+const LOCAL_RUNS_PRUNE_BATCH: i64 = 1_000;
 
 const LEGACY_WATCH_NAME: &str = "watch";
 const KV_MIGRATED_WATCH: &str = "migrated_watch_json";
@@ -628,12 +634,140 @@ impl LocalDb {
 
     /// Atomically persists the entire [`WatchState`] into `event_cursor`, `sticky_wakes`,
     /// `unsure_sends`, and `kv_state` inside one `BEGIN IMMEDIATE` transaction.
+    ///
+    /// Unchanged rows are skipped so no-op saves avoid dirtying WAL pages and fsyncs.
     pub fn save_watch_state(&self, state: &WatchState, now: Timestamp) -> Result<()> {
         let mut conn = self.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         write_watch_state_tx(&tx, state, now)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Targeted upsert of one `(agent_id, digest)` row in `unsure_sends`, avoiding a full
+    /// `save_watch_state` rewrite inside hot wake loops.
+    pub fn upsert_unsure_send(
+        &self,
+        agent: &AgentId,
+        msg: &UnsureMessage,
+        read_after: Option<Timestamp>,
+        failed_delay_secs: Option<i64>,
+    ) -> Result<()> {
+        if msg.wakes.is_empty() {
+            return Ok(());
+        }
+        let wakes_json = serde_json::to_string(&msg.wakes)?;
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        upsert_unsure_send_tx(
+            &tx,
+            agent.as_str(),
+            &msg.digest,
+            &wakes_json,
+            ts_ms(msg.since),
+            read_after.map(ts_ms),
+            failed_delay_secs,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Targeted delete of one `(agent_id, digest)` row from `unsure_sends`.
+    pub fn delete_unsure_send(&self, agent: &AgentId, digest: &str) -> Result<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM unsure_sends WHERE agent_id = ?1 AND digest = ?2",
+            params![agent.as_str(), digest],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Replaces `unsure_sends` rows for a single `agent` (upserting live digests and removing
+    /// settled ones) without rewriting unrelated agents or `kv_state`.
+    pub fn replace_unsure_sends_for_agent(
+        &self,
+        agent: &AgentId,
+        unsure: Option<&UnsureWakes>,
+    ) -> Result<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(unsure) = unsure.filter(|u| u.messages.iter().any(|m| !m.wakes.is_empty())) else {
+            tx.execute(
+                "DELETE FROM unsure_sends WHERE agent_id = ?1",
+                [agent.as_str()],
+            )?;
+            tx.commit()?;
+            return Ok(());
+        };
+        let existing: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT digest FROM unsure_sends WHERE agent_id = ?1")?;
+            let rows = stmt.query_map([agent.as_str()], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut keep = std::collections::BTreeSet::new();
+        let read_after = unsure.read_after.map(ts_ms);
+        for msg in &unsure.messages {
+            if msg.wakes.is_empty() {
+                continue;
+            }
+            keep.insert(msg.digest.as_str());
+            let wakes_json = serde_json::to_string(&msg.wakes)?;
+            upsert_unsure_send_tx(
+                &tx,
+                agent.as_str(),
+                &msg.digest,
+                &wakes_json,
+                ts_ms(msg.since),
+                read_after,
+                unsure.failed_delay_secs,
+            )?;
+        }
+        for digest in existing {
+            if !keep.contains(digest.as_str()) {
+                tx.execute(
+                    "DELETE FROM unsure_sends WHERE agent_id = ?1 AND digest = ?2",
+                    params![agent.as_str(), digest],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Targeted upsert of a single `kv_state` key, skipping the write when the serialized JSON
+    /// is unchanged.
+    pub fn save_kv_json<T: Serialize>(&self, key: &str, value: &T, now: Timestamp) -> Result<()> {
+        let json = serde_json::to_string(value)?;
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        set_kv_raw(&tx, key, &json, ts_ms(now))?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Deletes terminal `local_runs` rows older than `retention_days` (in bounded batches),
+    /// preserving active runs and any row with an unresolved `pending_terminal_sync`.
+    /// Cascading foreign keys remove matching `local_run_session_aliases` rows automatically.
+    pub fn prune_local_runs(&self, retention_days: i64, now: Timestamp) -> Result<usize> {
+        let cutoff = ts_ms(now) - retention_days.max(1).saturating_mul(86_400_000);
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let removed = tx.execute(
+            "DELETE FROM local_runs
+              WHERE run_id IN (
+                  SELECT run_id FROM local_runs
+                   WHERE state IN ('finished', 'failed', 'cancelled', 'orphaned')
+                     AND updated_at < ?1
+                     AND (meta_json IS NULL OR json_extract(meta_json, '$.pending_terminal_sync') IS NULL)
+                   ORDER BY updated_at ASC, run_id ASC
+                   LIMIT ?2
+              )",
+            params![cutoff, LOCAL_RUNS_PRUNE_BATCH],
+        )?;
+        tx.commit()?;
+        Ok(removed)
     }
 
     // -------------------------------------------------------------------------
@@ -762,9 +896,16 @@ impl LocalDb {
             serde_json::Value::Array(aliases.into_iter().map(serde_json::Value::String).collect()),
         );
         let next_meta = serde_json::to_string(&serde_json::Value::Object(obj))?;
+        let now_ms = ts_ms(updated_at);
         tx.execute(
             "UPDATE local_runs SET meta_json = ?1, updated_at = ?2 WHERE run_id = ?3",
-            params![next_meta, ts_ms(updated_at), run_id],
+            params![next_meta, now_ms, run_id],
+        )?;
+        tx.execute(
+            "INSERT INTO local_run_session_aliases (session_id, run_id, created_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(session_id, run_id) DO NOTHING",
+            params![alias_session_id, run_id, now_ms],
         )?;
         tx.commit()?;
         Ok(())
@@ -818,8 +959,8 @@ impl LocalDb {
     }
 
     /// Reads the newest `local_runs` row matching `session_id` (or having `session_id` recorded
-    /// in `meta_json.previous_session_ids` after a `session/load` fallback), for runner resume
-    /// and status recovery after restarts.
+    /// in `local_run_session_aliases` after a `session/load` fallback), for runner resume and
+    /// status recovery after restarts.
     pub fn get_local_run_by_session(&self, session_id: &str) -> Result<Option<LocalRunRecord>> {
         let conn = self.lock();
         if let Some(direct) = conn
@@ -837,31 +978,21 @@ impl LocalDb {
             return Ok(Some(direct));
         }
 
-        let mut stmt = conn.prepare(
-            "SELECT run_id, task_id, board, kind, runner, session_id, worktree_path, branch, \
-                    cost_units, pid, state, lease_expires_at, created_at, updated_at, \
-                    meta_json, process_identity_json \
-               FROM local_runs WHERE meta_json IS NOT NULL \
-              ORDER BY updated_at DESC, run_id DESC",
-        )?;
-        let rows = stmt.query_map([], local_run_from_row)?;
-        for row in rows {
-            let rec = row?;
-            let matches_alias = rec
-                .meta_json
-                .as_deref()
-                .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-                .and_then(|v| {
-                    v.get("previous_session_ids")
-                        .and_then(|arr| arr.as_array())
-                        .map(|arr| arr.iter().any(|item| item.as_str() == Some(session_id)))
-                })
-                .unwrap_or(false);
-            if matches_alias {
-                return Ok(Some(rec));
-            }
-        }
-        Ok(None)
+        conn.query_row(
+            "SELECT r.run_id, r.task_id, r.board, r.kind, r.runner, r.session_id, \
+                    r.worktree_path, r.branch, r.cost_units, r.pid, r.state, \
+                    r.lease_expires_at, r.created_at, r.updated_at, r.meta_json, \
+                    r.process_identity_json \
+               FROM local_run_session_aliases a \
+               JOIN local_runs r ON r.run_id = a.run_id \
+              WHERE a.session_id = ?1 \
+              ORDER BY r.updated_at DESC, r.run_id DESC \
+              LIMIT 1",
+            [session_id],
+            local_run_from_row,
+        )
+        .optional()
+        .map_err(Into::into)
     }
 
     /// Marks every non-terminal `local_runs` row matching `(kind, task_id)` as `state`.
@@ -1374,10 +1505,62 @@ fn configure_and_init(conn: &Connection, disk: bool) -> Result<()> {
     if version < 3 {
         migrate_v2_to_v3(conn).context("migrating daemon.db schema v2 -> v3")?;
     }
+    if version < 4 {
+        migrate_v3_to_v4(conn).context("migrating daemon.db schema v3 -> v4")?;
+    }
     if version < SCHEMA_VERSION {
         conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
     }
     Ok(())
+}
+
+fn migrate_v3_to_v4(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS local_run_session_aliases (
+             session_id TEXT NOT NULL,
+             run_id     TEXT NOT NULL REFERENCES local_runs(run_id) ON DELETE CASCADE,
+             created_at INTEGER NOT NULL,
+             PRIMARY KEY (session_id, run_id)
+         );
+         CREATE INDEX IF NOT EXISTS idx_local_run_session_aliases_run
+             ON local_run_session_aliases (run_id);
+         CREATE INDEX IF NOT EXISTS idx_local_runs_state_updated
+             ON local_runs (state, updated_at);",
+    )?;
+    // One-time backfill of any historical `previous_session_ids` stored in `meta_json`.
+    let existing: Vec<(String, i64, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT run_id, updated_at, meta_json FROM local_runs WHERE meta_json IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut insert = conn.prepare(
+        "INSERT INTO local_run_session_aliases (session_id, run_id, created_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(session_id, run_id) DO NOTHING",
+    )?;
+    for (run_id, updated_at, meta_raw) in existing {
+        for alias in extract_meta_session_aliases(&meta_raw) {
+            insert.execute(params![alias, run_id, updated_at])?;
+        }
+    }
+    Ok(())
+}
+
+fn extract_meta_session_aliases(meta_raw: &str) -> Vec<String> {
+    serde_json::from_str::<serde_json::Value>(meta_raw)
+        .ok()
+        .and_then(|v| {
+            v.get("previous_session_ids")
+                .and_then(|arr| arr.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| item.as_str().map(str::to_owned))
+                        .collect()
+                })
+        })
+        .unwrap_or_default()
 }
 
 fn migrate_v1_to_v2(conn: &Connection) -> Result<()> {
@@ -1496,6 +1679,40 @@ CREATE TABLE IF NOT EXISTS telemetry_outbox (
 CREATE INDEX IF NOT EXISTS idx_telemetry_outbox_due ON telemetry_outbox (next_retry_at);
 ";
 
+fn upsert_unsure_send_tx(
+    tx: &rusqlite::Transaction<'_>,
+    agent_id: &str,
+    digest: &str,
+    wakes_json: &str,
+    since_ms: i64,
+    read_after_ms: Option<i64>,
+    failed_delay_secs: Option<i64>,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO unsure_sends \
+         (agent_id, digest, wakes_json, since_ms, read_after_ms, failed_delay_secs) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+         ON CONFLICT(agent_id, digest) DO UPDATE SET \
+           wakes_json = excluded.wakes_json, \
+           since_ms = excluded.since_ms, \
+           read_after_ms = excluded.read_after_ms, \
+           failed_delay_secs = excluded.failed_delay_secs \
+         WHERE unsure_sends.wakes_json IS NOT excluded.wakes_json \
+            OR unsure_sends.since_ms IS NOT excluded.since_ms \
+            OR unsure_sends.read_after_ms IS NOT excluded.read_after_ms \
+            OR unsure_sends.failed_delay_secs IS NOT excluded.failed_delay_secs",
+        params![
+            agent_id,
+            digest,
+            wakes_json,
+            since_ms,
+            read_after_ms,
+            failed_delay_secs,
+        ],
+    )?;
+    Ok(())
+}
+
 fn write_watch_state_tx(
     tx: &rusqlite::Transaction<'_>,
     state: &WatchState,
@@ -1503,61 +1720,80 @@ fn write_watch_state_tx(
 ) -> Result<()> {
     let now_ms = ts_ms(now);
 
-    // 1. event_cursor
+    // 1. event_cursor (skip update when unchanged)
     tx.execute(
         "INSERT INTO event_cursor (id, last_seq, updated_at) VALUES (1, ?1, ?2)
-         ON CONFLICT(id) DO UPDATE SET last_seq = excluded.last_seq, updated_at = excluded.updated_at",
+         ON CONFLICT(id) DO UPDATE SET last_seq = excluded.last_seq, updated_at = excluded.updated_at
+         WHERE event_cursor.last_seq IS NOT excluded.last_seq",
         params![state.last_seq, now_ms],
     )?;
 
-    // 2. sticky_wakes
-    tx.execute("DELETE FROM sticky_wakes", [])?;
+    // 2. sticky_wakes (diff-based upsert + targeted deletes instead of full-table wipe)
+    let existing_wakes: Vec<String> = {
+        let mut stmt = tx.prepare("SELECT agent_id FROM sticky_wakes")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut active_wake_agents = std::collections::BTreeSet::new();
     {
         let mut stmt = tx.prepare(
-            "INSERT INTO sticky_wakes (agent_id, queue_json, updated_at) VALUES (?1, ?2, ?3)",
+            "INSERT INTO sticky_wakes (agent_id, queue_json, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(agent_id) DO UPDATE SET
+               queue_json = excluded.queue_json,
+               updated_at = excluded.updated_at
+             WHERE sticky_wakes.queue_json IS NOT excluded.queue_json",
         )?;
         for (agent, queue) in &state.wakes {
             if queue.wakes.is_empty() {
                 continue;
             }
+            active_wake_agents.insert(agent.as_str());
             let json = serde_json::to_string(queue)?;
             stmt.execute(params![agent.as_str(), json, now_ms])?;
         }
     }
-
-    // 3. unsure_sends
-    tx.execute("DELETE FROM unsure_sends", [])?;
-    {
-        let mut stmt = tx.prepare(
-            "INSERT INTO unsure_sends \
-             (agent_id, digest, wakes_json, since_ms, read_after_ms, failed_delay_secs) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
-             ON CONFLICT(agent_id, digest) DO UPDATE SET \
-               wakes_json = excluded.wakes_json, \
-               since_ms = excluded.since_ms, \
-               read_after_ms = excluded.read_after_ms, \
-               failed_delay_secs = excluded.failed_delay_secs",
-        )?;
-        for (agent, unsure) in &state.unsure_wakes {
-            let read_after = unsure.read_after.map(ts_ms);
-            for msg in &unsure.messages {
-                if msg.wakes.is_empty() {
-                    continue;
-                }
-                let wakes_json = serde_json::to_string(&msg.wakes)?;
-                stmt.execute(params![
-                    agent.as_str(),
-                    msg.digest,
-                    wakes_json,
-                    ts_ms(msg.since),
-                    read_after,
-                    unsure.failed_delay_secs,
-                ])?;
-            }
+    for agent_id in existing_wakes {
+        if !active_wake_agents.contains(agent_id.as_str()) {
+            tx.execute("DELETE FROM sticky_wakes WHERE agent_id = ?1", [agent_id])?;
         }
     }
 
-    // 4. Structured KV keys
+    // 3. unsure_sends (diff-based upsert + targeted deletes instead of full-table wipe)
+    let existing_unsure: Vec<(String, String)> = {
+        let mut stmt = tx.prepare("SELECT agent_id, digest FROM unsure_sends")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut active_unsure = std::collections::BTreeSet::new();
+    for (agent, unsure) in &state.unsure_wakes {
+        let read_after = unsure.read_after.map(ts_ms);
+        for msg in &unsure.messages {
+            if msg.wakes.is_empty() {
+                continue;
+            }
+            active_unsure.insert((agent.as_str(), msg.digest.as_str()));
+            let wakes_json = serde_json::to_string(&msg.wakes)?;
+            upsert_unsure_send_tx(
+                tx,
+                agent.as_str(),
+                &msg.digest,
+                &wakes_json,
+                ts_ms(msg.since),
+                read_after,
+                unsure.failed_delay_secs,
+            )?;
+        }
+    }
+    for (agent_id, digest) in existing_unsure {
+        if !active_unsure.contains(&(agent_id.as_str(), digest.as_str())) {
+            tx.execute(
+                "DELETE FROM unsure_sends WHERE agent_id = ?1 AND digest = ?2",
+                params![agent_id, digest],
+            )?;
+        }
+    }
+
+    // 4. Structured KV keys (each skips writing when value_json is unchanged)
     set_kv_json(tx, "retry", &state.retry, now_ms)?;
     set_kv_json(tx, "usage_full_until", &state.usage_full_until, now_ms)?;
     set_kv_json(tx, "workers", &state.workers, now_ms)?;
@@ -1712,6 +1948,20 @@ fn upsert_local_run_tx(tx: &rusqlite::Transaction<'_>, run: &LocalRunRecord) -> 
             process_identity_json,
         ],
     )?;
+    if let Some(meta_raw) = run.meta_json.as_deref() {
+        let aliases = extract_meta_session_aliases(meta_raw);
+        if !aliases.is_empty() {
+            let mut stmt = tx.prepare(
+                "INSERT INTO local_run_session_aliases (session_id, run_id, created_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(session_id, run_id) DO NOTHING",
+            )?;
+            let updated = ts_ms(run.updated_at);
+            for alias in aliases {
+                stmt.execute(params![alias, run.run_id, updated])?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1875,7 +2125,10 @@ fn set_kv_raw(
 ) -> Result<()> {
     tx.execute(
         "INSERT INTO kv_state (key, value_json, updated_at) VALUES (?1, ?2, ?3)
-         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+         ON CONFLICT(key) DO UPDATE SET
+           value_json = excluded.value_json,
+           updated_at = excluded.updated_at
+         WHERE kv_state.value_json IS NOT excluded.value_json",
         params![key, value_json, now_ms],
     )?;
     Ok(())
@@ -2688,5 +2941,199 @@ mod tests {
         let rows = db.list_local_runs_for_task(&task_a).unwrap();
         let ids: Vec<&str> = rows.iter().map(|r| r.run_id.as_str()).collect();
         assert_eq!(ids, vec!["run-w2", "run-r1", "run-w1"]);
+    }
+
+    #[test]
+    fn migrates_v3_aliases_and_uses_index_without_meta_json_table_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("daemon.db");
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            migrate_v1_to_v2(&conn).unwrap();
+            migrate_v2_to_v3(&conn).unwrap();
+            conn.execute_batch("PRAGMA user_version = 3;").unwrap();
+            conn.execute(
+                "INSERT INTO local_runs (
+                    run_id, task_id, board, kind, runner, session_id, worktree_path, branch,
+                    cost_units, pid, state, lease_expires_at, created_at, updated_at, meta_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, 2, NULL, 'running', NULL, ?7, ?8, ?9)",
+                params![
+                    "run-legacy-alias",
+                    "agent-board-794",
+                    "agent-board",
+                    "worker",
+                    "acp",
+                    "sess-current",
+                    ts_ms(at(10)),
+                    ts_ms(at(20)),
+                    r#"{"previous_session_ids":["sess-old-1","sess-old-2"]}"#,
+                ],
+            )
+            .unwrap();
+        }
+
+        let db = LocalDb::open_path(&db_path).unwrap();
+        let (_, version) = db.pragmas().unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+
+        // Migrated aliases resolve without scanning `local_runs`.
+        let found = db
+            .get_local_run_by_session("sess-old-2")
+            .unwrap()
+            .expect("legacy alias backfilled");
+        assert_eq!(found.run_id, "run-legacy-alias");
+
+        // Newly recorded aliases also populate the indexed table.
+        db.record_local_run_session_alias("run-legacy-alias", "sess-old-3", at(30))
+            .unwrap();
+        let found3 = db
+            .get_local_run_by_session("sess-old-3")
+            .unwrap()
+            .expect("new alias indexed");
+        assert_eq!(found3.run_id, "run-legacy-alias");
+
+        // Verify EXPLAIN QUERY PLAN uses the alias PK instead of scanning local_runs.
+        let plan: Vec<String> = {
+            let conn = db.lock();
+            let mut stmt = conn
+                .prepare(
+                    "EXPLAIN QUERY PLAN \
+                     SELECT r.run_id FROM local_run_session_aliases a \
+                     JOIN local_runs r ON r.run_id = a.run_id \
+                     WHERE a.session_id = ?1 \
+                     ORDER BY r.updated_at DESC, r.run_id DESC LIMIT 1",
+                )
+                .unwrap();
+            stmt.query_map(["sess-old-3"], |r| r.get(3))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        let joined = plan.join("\n");
+        assert!(
+            joined.contains(
+                "SEARCH a USING COVERING INDEX sqlite_autoindex_local_run_session_aliases_1"
+            ),
+            "expected indexed alias lookup, got:\n{joined}"
+        );
+        assert!(
+            !joined.contains("SCAN local_runs"),
+            "unexpected full scan of local_runs:\n{joined}"
+        );
+    }
+
+    #[test]
+    fn prune_local_runs_bounds_terminal_rows_and_cascades_aliases() {
+        let db = LocalDb::open_in_memory().unwrap();
+        let board: BoardSlug = "agent-board".parse().unwrap();
+        let now = at(40 * 86_400);
+        let old = at(5 * 86_400);
+        let recent = at(25 * 86_400);
+
+        let make = |run_id: &str, state: LocalRunState, updated_at: Timestamp| LocalRunRecord {
+            run_id: run_id.to_owned(),
+            task_id: None,
+            board: board.clone(),
+            kind: "worker".to_owned(),
+            runner: "acp".to_owned(),
+            session_id: Some(format!("sess-{run_id}")),
+            worktree_path: None,
+            branch: None,
+            cost_units: 2,
+            pid: None,
+            process_identity: None,
+            state,
+            lease_expires_at: None,
+            created_at: old,
+            updated_at,
+            meta_json: None,
+        };
+
+        db.upsert_local_run(&make("old-finished", LocalRunState::Finished, old))
+            .unwrap();
+        db.record_local_run_session_alias("old-finished", "old-alias", old)
+            .unwrap();
+        db.upsert_local_run(&make("old-failed", LocalRunState::Failed, old))
+            .unwrap();
+        db.upsert_local_run(&make("old-running", LocalRunState::Running, old))
+            .unwrap();
+        db.upsert_local_run(&make("recent-finished", LocalRunState::Finished, recent))
+            .unwrap();
+        let mut pending = make("old-pending-sync", LocalRunState::Failed, old);
+        pending.meta_json =
+            Some(r#"{"pending_terminal_sync":{"server_state":"failed"}}"#.to_owned());
+        db.upsert_local_run(&pending).unwrap();
+
+        let removed = db.prune_local_runs(30, now).unwrap();
+        assert_eq!(removed, 2);
+        assert!(db.get_local_run("old-finished").unwrap().is_none());
+        assert!(db.get_local_run("old-failed").unwrap().is_none());
+        assert!(db.get_local_run_by_session("old-alias").unwrap().is_none());
+        assert!(db.get_local_run("old-running").unwrap().is_some());
+        assert!(db.get_local_run("recent-finished").unwrap().is_some());
+        assert!(db.get_local_run("old-pending-sync").unwrap().is_some());
+    }
+
+    #[test]
+    fn targeted_upserts_and_noop_save_watch_state_avoid_unnecessary_writes() {
+        let db = LocalDb::open_in_memory().unwrap();
+        let agent: AgentId = "t3:worker1".parse().unwrap();
+        let board: BoardSlug = "agent-board".parse().unwrap();
+        let mut state = WatchState {
+            last_seq: Some(42),
+            ..WatchState::default()
+        };
+        state.wakes.insert(
+            agent.clone(),
+            WakeQueue {
+                wakes: vec![Wake {
+                    board: board.clone(),
+                    about: crate::daemon::WakeAbout::Sticky {
+                        wake_id: 7,
+                        wake_kind: "steer".to_owned(),
+                    },
+                    queued_at: at(10),
+                    forwarded: false,
+                    resent: false,
+                }],
+                backoff: None,
+            },
+        );
+        db.save_watch_state(&state, at(10)).unwrap();
+
+        // Saving identical WatchState at a newer timestamp touches zero rows.
+        let before_changes = db.lock().total_changes();
+        db.save_watch_state(&state, at(20)).unwrap();
+        let after_changes = db.lock().total_changes();
+        assert_eq!(
+            after_changes, before_changes,
+            "unchanged save_watch_state must not rewrite rows"
+        );
+
+        // Targeted unsure_send upsert/delete round-trips through load_watch_state.
+        let msg = UnsureMessage {
+            digest: "dig-1".to_owned(),
+            wakes: vec![Wake {
+                board,
+                about: crate::daemon::WakeAbout::Sticky {
+                    wake_id: 9,
+                    wake_kind: "steer".to_owned(),
+                },
+                queued_at: at(25),
+                forwarded: false,
+                resent: false,
+            }],
+            since: at(25),
+        };
+        db.upsert_unsure_send(&agent, &msg, None, None).unwrap();
+        let loaded = db.load_watch_state().unwrap();
+        assert_eq!(loaded.unsure_wakes[&agent].messages.len(), 1);
+        assert_eq!(loaded.unsure_wakes[&agent].messages[0].digest, "dig-1");
+
+        db.delete_unsure_send(&agent, "dig-1").unwrap();
+        let loaded = db.load_watch_state().unwrap();
+        assert!(!loaded.unsure_wakes.contains_key(&agent));
     }
 }

@@ -10,9 +10,9 @@ use std::path::Path;
 
 use board_proto::{
     BoardSlug, ConflictKeySpec, DeviceCapacity, DeviceEntry, DeviceName, DeviceRole, DeviceStatus,
-    Priority, ReplayComparison, ReplayMetrics, ReplayPolicyConfig, ResourceWeight, RunKind,
-    SCHEDULER_POLICY_VERSION_DEFAULT, SchedulerWeights, Taint, TaintEffect, TaintToleration,
-    TaskAffinity, TaskId, TaskSize, Timestamp,
+    DeviceStatusSource, Priority, ReplayComparison, ReplayMetrics, ReplayPolicyConfig,
+    ResourceWeight, RunKind, SCHEDULER_POLICY_VERSION_DEFAULT, SchedulerWeights, Taint,
+    TaintEffect, TaintToleration, TaskAffinity, TaskId, TaskSize, Timestamp,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -363,6 +363,7 @@ fn load_sim_devices(conn: &Connection) -> Result<Vec<SimDevice>> {
             name: name.clone(),
             role,
             status: DeviceStatus::Online,
+            status_source: DeviceStatusSource::Heartbeat,
             drain,
             sleepable: false,
             os: None,
@@ -376,6 +377,7 @@ fn load_sim_devices(conn: &Connection) -> Result<Vec<SimDevice>> {
             preference,
             protocol_features: protocol_features.clone(),
             heartbeat_at: None,
+            telemetry_at: None,
         };
         let taints = effective_device_taints(&entry);
         let capacity_units = capacity.map_or(4, |c| c.weight_units.max(1));

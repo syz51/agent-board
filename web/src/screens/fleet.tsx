@@ -7,6 +7,7 @@ import type {
   DeviceEntry,
   DeviceRole,
   DeviceStatus,
+  DeviceStatusSource,
   SchedulerEvaluation,
   SchedulerEvaluationsResponse,
   SchedulerPolicyResponse,
@@ -134,20 +135,50 @@ function deviceStatusTone(status: DeviceStatus): { label: string; pill: string; 
   }
 }
 
+export function isTokenOnlyDevice(device: DeviceEntry): boolean {
+  return (
+    device.status_source === "token_only" ||
+    (device.status_source === "heartbeat" &&
+      device.role === "control" &&
+      device.heartbeat_at === null &&
+      device.telemetry_at === null &&
+      device.status === "offline")
+  );
+}
+
 export function DeviceStatusPill({
   status,
   asleep = false,
+  statusSource = "heartbeat",
 }: {
   status: DeviceStatus;
   asleep?: boolean;
+  statusSource?: DeviceStatusSource;
 }) {
-  const tone = asleep
-    ? {
+  const tone = (() => {
+    if (statusSource === "token_only") {
+      return {
+        label: "Token-only",
+        pill: "bg-secondary text-secondary-foreground",
+        dot: "bg-muted-foreground",
+      };
+    }
+    if (asleep) {
+      return {
         label: "Asleep",
         pill: "bg-status-open-soft text-status-open",
         dot: "bg-status-open",
-      }
-    : deviceStatusTone(status);
+      };
+    }
+    const base = deviceStatusTone(status);
+    if (statusSource === "telemetry") {
+      return {
+        ...base,
+        label: `${base.label} (telemetry)`,
+      };
+    }
+    return base;
+  })();
   return (
     <span
       className={cn(
@@ -158,6 +189,51 @@ export function DeviceStatusPill({
       <span className={cn("size-1.75 flex-none rounded-full", tone.dot)} aria-hidden="true" />
       {tone.label}
     </span>
+  );
+}
+
+export function TokenIdentitiesPanel({ identities }: { identities: DeviceEntry[] }) {
+  if (identities.length === 0) return null;
+  return (
+    <div className="grid gap-2.5 rounded-lg border bg-card p-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-xs font-semibold text-subtle-foreground">Token-only API identities</h3>
+        <span className="text-xs text-muted-foreground tabular-nums">
+          {identities.length} {identities.length === 1 ? "identity" : "identities"} · no daemon
+          heartbeat
+        </span>
+      </div>
+      <ul className="grid gap-2 sm:grid-cols-2">
+        {identities.map((device) => (
+          <li
+            key={device.name}
+            className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/40 px-3 py-2"
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="ident text-xs font-semibold text-foreground">{device.name}</span>
+              <DeviceStatusPill status={device.status} statusSource="token_only" />
+              <Badge variant={roleBadgeVariant(device.role)} shape="tag">
+                {device.role}
+              </Badge>
+            </div>
+            {device.taints.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1">
+                {device.taints.map((t) => (
+                  <Badge
+                    key={formatTaint(t)}
+                    variant={t.effect === "no_schedule" ? "bad" : "warn"}
+                    shape="tag"
+                    className="font-mono"
+                  >
+                    {formatTaint(t)}
+                  </Badge>
+                ))}
+              </div>
+            )}
+          </li>
+        ))}
+      </ul>
+    </div>
   );
 }
 
@@ -217,15 +293,18 @@ export function FleetScreen() {
   const headerSub = (() => {
     const devs = devicesQuery.data;
     if (!devs) return "Fleet nodes, quota buckets, and scheduler telemetry.";
-    const online = devs.filter((d) => d.status === "online").length;
-    const stale = devs.filter((d) => d.status === "stale").length;
-    const totalCap = devs.reduce((sum, d) => sum + (d.capacity?.weight_units ?? 0), 0);
-    const totalFree = devs.reduce(
+    const hostNodes = devs.filter((d) => !isTokenOnlyDevice(d));
+    const tokenCount = devs.length - hostNodes.length;
+    const online = hostNodes.filter((d) => d.status === "online").length;
+    const stale = hostNodes.filter((d) => d.status === "stale").length;
+    const totalCap = hostNodes.reduce((sum, d) => sum + (d.capacity?.weight_units ?? 0), 0);
+    const totalFree = hostNodes.reduce(
       (sum, d) => sum + (d.status === "online" ? (d.free_units ?? 0) : 0),
       0,
     );
+    const tokenPart = tokenCount > 0 ? ` · ${tokenCount} token-only` : "";
     const policy = policyQuery.data?.version ? ` · policy ${policyQuery.data.version}` : "";
-    return `${online} online · ${stale} stale · ${totalFree}/${totalCap} free units${policy}`;
+    return `${online} online · ${stale} stale${tokenPart} · ${totalFree}/${totalCap} free units${policy}`;
   })();
 
   const windowOptions = WINDOW_DAYS.includes(days as (typeof WINDOW_DAYS)[number])
@@ -258,27 +337,39 @@ export function FleetScreen() {
       />
 
       {/* Section 1: Fleet Nodes */}
-      <section aria-labelledby="fleet-nodes-heading">
+      <section aria-labelledby="fleet-nodes-heading" className="grid gap-3.5">
         <SectionTitle
           id="fleet-nodes-heading"
-          {...(devicesQuery.data ? { count: devicesQuery.data.length } : {})}
+          {...(devicesQuery.data
+            ? { count: devicesQuery.data.filter((d) => !isTokenOnlyDevice(d)).length }
+            : {})}
         >
           Nodes
         </SectionTitle>
         <QueryFrame query={devicesQuery} label="Loading fleet devices">
-          {(devices) =>
-            devices.length === 0 ? (
-              <Empty icon="fleet" title="No fleet devices registered">
-                Devices appear here once enrolled and heartbeating via board watch.
-              </Empty>
-            ) : (
-              <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
-                {devices.map((device) => (
-                  <DeviceCard key={device.name} device={device} />
-                ))}
+          {(devices) => {
+            const hostNodes = devices.filter((d) => !isTokenOnlyDevice(d));
+            const tokenIdentities = devices.filter(isTokenOnlyDevice);
+            if (hostNodes.length === 0 && tokenIdentities.length === 0) {
+              return (
+                <Empty icon="fleet" title="No fleet devices registered">
+                  Devices appear here once enrolled and heartbeating via board watch.
+                </Empty>
+              );
+            }
+            return (
+              <div className="grid gap-3.5">
+                {hostNodes.length > 0 && (
+                  <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
+                    {hostNodes.map((device) => (
+                      <DeviceCard key={device.name} device={device} />
+                    ))}
+                  </div>
+                )}
+                <TokenIdentitiesPanel identities={tokenIdentities} />
               </div>
-            )
-          }
+            );
+          }}
         </QueryFrame>
       </section>
 
@@ -349,6 +440,8 @@ export function FleetScreen() {
 }
 
 export function DeviceCard({ device }: { device: DeviceEntry }) {
+  const tokenOnly = isTokenOnlyDevice(device);
+  const effectiveSource: DeviceStatusSource = tokenOnly ? "token_only" : device.status_source;
   const totalUnits = device.capacity?.weight_units ?? null;
   const freeUnits = device.free_units;
   const activeUnits =
@@ -365,6 +458,15 @@ export function DeviceCard({ device }: { device: DeviceEntry }) {
     device.capacity?.mem_gib ? `${device.capacity.mem_gib} GiB` : null,
   ].filter(Boolean);
 
+  const subtitle =
+    hwParts.length > 0
+      ? hwParts.join(" · ")
+      : tokenOnly
+        ? "Token-only API identity"
+        : effectiveSource === "telemetry"
+          ? "Host telemetry reporter"
+          : "Hardware unreported";
+
   return (
     <article className="grid content-start gap-3 rounded-lg border bg-card p-4">
       <header className="flex flex-wrap items-start justify-between gap-2">
@@ -373,7 +475,8 @@ export function DeviceCard({ device }: { device: DeviceEntry }) {
             <h3 className="ident text-sm font-semibold text-foreground">{device.name}</h3>
             <DeviceStatusPill
               status={device.status}
-              asleep={device.sleepable && device.status !== "online"}
+              asleep={!tokenOnly && device.sleepable && device.status !== "online"}
+              statusSource={effectiveSource}
             />
             <Badge variant={roleBadgeVariant(device.role)} shape="tag">
               {device.role}
@@ -385,12 +488,22 @@ export function DeviceCard({ device }: { device: DeviceEntry }) {
             )}
           </div>
           <p className="text-meta text-muted-foreground">
-            {hwParts.length > 0 ? hwParts.join(" · ") : "Hardware unreported"}
+            {subtitle}
             {device.preference !== 0 ? ` · pref ${device.preference}` : ""}
           </p>
         </div>
         <span className="text-xs whitespace-nowrap text-muted-foreground">
-          {device.heartbeat_at ? (
+          {tokenOnly ? (
+            "API identity"
+          ) : effectiveSource === "telemetry" ? (
+            device.telemetry_at ? (
+              <>
+                telemetry <RelTime at={device.telemetry_at} />
+              </>
+            ) : (
+              "no telemetry"
+            )
+          ) : device.heartbeat_at ? (
             <>
               heartbeat <RelTime at={device.heartbeat_at} />
             </>

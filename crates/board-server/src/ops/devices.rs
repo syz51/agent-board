@@ -1,6 +1,8 @@
+use std::collections::HashMap;
+
 use board_proto::{
     AdminUpdateDevice, DeviceCapacity, DeviceEntry, DeviceHeartbeat, DeviceName, DeviceRole,
-    DeviceStatus, DeviceToken, EventType, T3ListHold, Taint, TaintEffect,
+    DeviceStatus, DeviceStatusSource, DeviceToken, EventType, T3ListHold, Taint, TaintEffect,
 };
 use rusqlite::{OptionalExtension, Row, params};
 
@@ -34,22 +36,143 @@ const DEVICE_PREFERENCE_RANGE: std::ops::RangeInclusive<i32> = -1000..=1000;
 
 const DEVICE_ENTRY_COLUMNS: &str = "name, role, drain, sleepable, os, arch, capacity_json, \
      free_units, capabilities_json, runners_json, repos_json, taints_json, preference, \
-     protocol_features_json, heartbeat_at";
+     protocol_features_json, heartbeat_at, user";
 
-fn device_status(heartbeat_at: Option<i64>, now_ms: i64, stale_ms: i64) -> DeviceStatus {
-    match heartbeat_at {
-        None => DeviceStatus::Offline,
-        Some(at) if now_ms - at <= stale_ms => DeviceStatus::Online,
-        Some(_) => DeviceStatus::Stale,
+/// Aggregated freshness of `host_health_snapshots` rows for one host, matching the TTL and
+/// 3x-TTL offline grace logic used by `ops::health::build_host_aggregates`.
+#[derive(Debug, Clone, Copy)]
+struct TelemetrySummary {
+    newest_reported_ms: i64,
+    any_fresh: bool,
+    any_within_offline_grace: bool,
+}
+
+impl TelemetrySummary {
+    fn from_snapshot(reported_at: i64, ttl_secs: i64, now_ms: i64) -> Self {
+        let mut s = Self {
+            newest_reported_ms: reported_at,
+            any_fresh: false,
+            any_within_offline_grace: false,
+        };
+        s.update(reported_at, ttl_secs, now_ms);
+        s
+    }
+
+    fn update(&mut self, reported_at: i64, ttl_secs: i64, now_ms: i64) {
+        if reported_at > self.newest_reported_ms {
+            self.newest_reported_ms = reported_at;
+        }
+        let ttl_ms = ttl_secs.saturating_mul(1_000);
+        if now_ms <= reported_at.saturating_add(ttl_ms) {
+            self.any_fresh = true;
+            self.any_within_offline_grace = true;
+        } else if now_ms <= reported_at.saturating_add(ttl_ms.saturating_mul(3)) {
+            self.any_within_offline_grace = true;
+        }
+    }
+
+    fn status(self) -> DeviceStatus {
+        if self.any_fresh {
+            DeviceStatus::Online
+        } else if self.any_within_offline_grace {
+            DeviceStatus::Stale
+        } else {
+            DeviceStatus::Offline
+        }
     }
 }
 
-fn device_entry_row(r: &Row<'_>, now_ms: i64, stale_ms: i64) -> rusqlite::Result<DeviceEntry> {
+fn load_telemetry_summaries(
+    cx: &Ctx<'_>,
+    now_ms: i64,
+) -> Result<HashMap<String, TelemetrySummary>> {
+    let mut stmt = cx
+        .db
+        .prepare_cached("SELECT host, reported_at, ttl_secs FROM host_health_snapshots")?;
+    let mut rows = stmt.query([])?;
+    let mut out: HashMap<String, TelemetrySummary> = HashMap::new();
+    while let Some(r) = rows.next()? {
+        let host: String = r.get(0)?;
+        let reported_at: i64 = r.get(1)?;
+        let ttl_secs: i64 = r.get(2)?;
+        out.entry(host)
+            .and_modify(|s| s.update(reported_at, ttl_secs, now_ms))
+            .or_insert_with(|| TelemetrySummary::from_snapshot(reported_at, ttl_secs, now_ms));
+    }
+    Ok(out)
+}
+
+fn load_telemetry_summary_for(
+    cx: &Ctx<'_>,
+    name: &DeviceName,
+    now_ms: i64,
+) -> Result<Option<TelemetrySummary>> {
+    let mut stmt = cx.db.prepare_cached(
+        "SELECT reported_at, ttl_secs FROM host_health_snapshots WHERE host = ?1",
+    )?;
+    let mut rows = stmt.query([name.as_str()])?;
+    let mut summary: Option<TelemetrySummary> = None;
+    while let Some(r) = rows.next()? {
+        let reported_at: i64 = r.get(0)?;
+        let ttl_secs: i64 = r.get(1)?;
+        match &mut summary {
+            Some(s) => s.update(reported_at, ttl_secs, now_ms),
+            None => {
+                summary = Some(TelemetrySummary::from_snapshot(
+                    reported_at,
+                    ttl_secs,
+                    now_ms,
+                ))
+            }
+        }
+    }
+    Ok(summary)
+}
+
+fn resolve_device_status(
+    role: DeviceRole,
+    is_user: bool,
+    heartbeat_at: Option<i64>,
+    telemetry: Option<TelemetrySummary>,
+    now_ms: i64,
+    stale_ms: i64,
+) -> (DeviceStatus, DeviceStatusSource) {
+    if let Some(at) = heartbeat_at {
+        let status = if now_ms - at <= stale_ms {
+            DeviceStatus::Online
+        } else {
+            DeviceStatus::Stale
+        };
+        return (status, DeviceStatusSource::Heartbeat);
+    }
+    if matches!(role, DeviceRole::Control | DeviceRole::ServiceHost) {
+        return match telemetry {
+            Some(t) => (t.status(), DeviceStatusSource::Telemetry),
+            None => (DeviceStatus::Offline, DeviceStatusSource::TokenOnly),
+        };
+    }
+    if is_user && telemetry.is_none() {
+        return (DeviceStatus::Offline, DeviceStatusSource::TokenOnly);
+    }
+    (DeviceStatus::Offline, DeviceStatusSource::Heartbeat)
+}
+
+fn device_entry_row(
+    r: &Row<'_>,
+    now_ms: i64,
+    stale_ms: i64,
+    telemetry: Option<TelemetrySummary>,
+) -> rusqlite::Result<DeviceEntry> {
+    let role: DeviceRole = parse_enum(&r.get::<_, String>(1)?)?;
     let heartbeat_at: Option<i64> = r.get(14)?;
+    let is_user: bool = r.get(15)?;
+    let (status, status_source) =
+        resolve_device_status(role, is_user, heartbeat_at, telemetry, now_ms, stale_ms);
     Ok(DeviceEntry {
         name: parse_id(&r.get::<_, String>(0)?)?,
-        role: parse_enum(&r.get::<_, String>(1)?)?,
-        status: device_status(heartbeat_at, now_ms, stale_ms),
+        role,
+        status,
+        status_source,
         drain: r.get(2)?,
         sleepable: r.get(3)?,
         os: r.get(4)?,
@@ -66,17 +189,21 @@ fn device_entry_row(r: &Row<'_>, now_ms: i64, stale_ms: i64) -> rusqlite::Result
         preference: r.get(12)?,
         protocol_features: parse_json(&r.get::<_, String>(13)?)?,
         heartbeat_at: heartbeat_at.map(ts),
+        telemetry_at: telemetry.map(|t| ts(t.newest_reported_ms)),
     })
 }
 
 pub(crate) fn get_active_entry(cx: &Ctx<'_>, name: &DeviceName) -> Result<DeviceEntry> {
     let now_ms = cx.now_ms();
     let stale_ms = cx.s.device_stale_ms();
+    let telemetry = load_telemetry_summary_for(cx, name, now_ms)?;
     cx.db
         .prepare_cached(&format!(
             "SELECT {DEVICE_ENTRY_COLUMNS} FROM devices WHERE name = ?1 AND revoked_at IS NULL"
         ))?
-        .query_row([name.as_str()], |r| device_entry_row(r, now_ms, stale_ms))
+        .query_row([name.as_str()], |r| {
+            device_entry_row(r, now_ms, stale_ms, telemetry)
+        })
         .optional()?
         .ok_or_else(|| {
             not_found(
@@ -379,17 +506,23 @@ pub(crate) fn list(cx: &Ctx<'_>) -> Result<Vec<DeviceInfo>> {
         .collect::<rusqlite::Result<_>>()?)
 }
 
-/// Lists all non-revoked devices with live status computed from `heartbeat_at` against the
+/// Lists all non-revoked devices with live status computed from `heartbeat_at` (or host
+/// telemetry snapshots for non-heartbeating `control`/`service_host` devices) against the
 /// injectable clock (`GET /v1/devices`).
 pub(crate) fn list_entries(cx: &Ctx<'_>) -> Result<Vec<DeviceEntry>> {
     let now_ms = cx.now_ms();
     let stale_ms = cx.s.device_stale_ms();
+    let telemetry = load_telemetry_summaries(cx, now_ms)?;
     Ok(cx
         .db
         .prepare_cached(&format!(
             "SELECT {DEVICE_ENTRY_COLUMNS} FROM devices WHERE revoked_at IS NULL ORDER BY name"
         ))?
-        .query_map([], |r| device_entry_row(r, now_ms, stale_ms))?
+        .query_map([], |r| {
+            let name: String = r.get(0)?;
+            let summary = telemetry.get(&name).copied();
+            device_entry_row(r, now_ms, stale_ms, summary)
+        })?
         .collect::<rusqlite::Result<_>>()?)
 }
 
@@ -400,6 +533,7 @@ pub(crate) fn list_entries_with_free_updated(
 ) -> Result<Vec<(DeviceEntry, Option<i64>)>> {
     let now_ms = cx.now_ms();
     let stale_ms = cx.s.device_stale_ms();
+    let telemetry = load_telemetry_summaries(cx, now_ms)?;
     Ok(cx
         .db
         .prepare_cached(&format!(
@@ -407,7 +541,9 @@ pub(crate) fn list_entries_with_free_updated(
              FROM devices WHERE revoked_at IS NULL ORDER BY name"
         ))?
         .query_map([], |r| {
-            Ok((device_entry_row(r, now_ms, stale_ms)?, r.get(15)?))
+            let name: String = r.get(0)?;
+            let summary = telemetry.get(&name).copied();
+            Ok((device_entry_row(r, now_ms, stale_ms, summary)?, r.get(16)?))
         })?
         .collect::<rusqlite::Result<_>>()?)
 }

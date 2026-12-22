@@ -13,7 +13,10 @@ use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use board::mcp_http::oauth::Clock;
+use board::mcp_http::oauth::{
+    Clock, DCR_RATE_LIMIT_WINDOW_SECS, MAX_DCR_PER_IP_PER_WINDOW, MAX_GLOBAL_DCR_PER_WINDOW,
+    MAX_OAUTH_CLIENTS, STALE_DCR_CLIENT_TTL_SECS,
+};
 use board::mcp_http::{DEFAULT_REDIRECT_PREFIXES, McpHttpConfig, build_router};
 use board_proto::{
     AgentId, AgentRole, AskKind, BoardSlug, CreateAsk, CreateBoard, CreateFeedback, CreateRun,
@@ -1678,4 +1681,152 @@ async fn board_status_mcp_http_shows_goal_and_bounds_200_ended_agents() {
             && !detailed_txt.contains("left out"),
         "detailed mcp-http board_status must list all 200 agents and the goal"
     );
+}
+
+#[tokio::test]
+async fn oauth_register_enforces_http_rate_limits_pruning_and_row_cap() {
+    let h = TestHarness::start().await;
+    let http = h.no_redirect_http();
+
+    // 1. Per-IP sliding-window rate limit (honoring CF-Connecting-IP over loopback).
+    for i in 0..MAX_DCR_PER_IP_PER_WINDOW {
+        let resp = http
+            .post(format!("{}/oauth/register", h.gateway_url))
+            .header("CF-Connecting-IP", "203.0.113.10")
+            .json(&json!({
+                "client_name": format!("Per-IP {i}"),
+                "redirect_uris": [REDIRECT_URI],
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED, "attempt {i}");
+    }
+    let per_ip_limited = http
+        .post(format!("{}/oauth/register", h.gateway_url))
+        .header("CF-Connecting-IP", "203.0.113.10")
+        .json(&json!({
+            "client_name": "Per-IP Blocked",
+            "redirect_uris": [REDIRECT_URI],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(per_ip_limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    let limited_body: Value = per_ip_limited.json().await.unwrap();
+    assert_eq!(limited_body["error"], "temporarily_unavailable");
+    assert!(
+        limited_body["error_description"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "{limited_body}"
+    );
+
+    // 2. Different CF-Connecting-IPs can consume the remaining global quota, then hit global 429.
+    let remaining_global = MAX_GLOBAL_DCR_PER_WINDOW - MAX_DCR_PER_IP_PER_WINDOW;
+    for i in 0..remaining_global {
+        let ip = format!("203.0.113.{}", 20 + (i / MAX_DCR_PER_IP_PER_WINDOW));
+        let resp = http
+            .post(format!("{}/oauth/register", h.gateway_url))
+            .header("CF-Connecting-IP", ip)
+            .json(&json!({
+                "client_name": format!("Global {i}"),
+                "redirect_uris": [REDIRECT_URI],
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED, "global attempt {i}");
+    }
+    let global_limited = http
+        .post(format!("{}/oauth/register", h.gateway_url))
+        .header("CF-Connecting-IP", "198.51.100.77")
+        .json(&json!({
+            "client_name": "Global Blocked",
+            "redirect_uris": [REDIRECT_URI],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(global_limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    let global_body: Value = global_limited.json().await.unwrap();
+    assert_eq!(global_body["error"], "temporarily_unavailable");
+
+    // 3. Advancing past the rate-limit window restores registrations.
+    h.advance(TimeDelta::seconds(DCR_RATE_LIMIT_WINDOW_SECS));
+
+    // Complete one full DCR OAuth flow so we have an active-token client to protect.
+    let (active_client_id, _active_access, active_refresh) =
+        h.complete_dcr_oauth("cap-active-state").await;
+
+    // Fill the remaining slots up to MAX_OAUTH_CLIENTS (already have MAX_GLOBAL_DCR_PER_WINDOW + 1 rows).
+    let mut created = MAX_GLOBAL_DCR_PER_WINDOW + 1;
+    let mut window_used = 1usize; // complete_dcr_oauth used 1 slot in the current window
+    while created < MAX_OAUTH_CLIENTS {
+        if window_used >= MAX_GLOBAL_DCR_PER_WINDOW {
+            h.advance(TimeDelta::seconds(DCR_RATE_LIMIT_WINDOW_SECS));
+            window_used = 0;
+        }
+        let ip = format!(
+            "198.51.100.{}",
+            10 + (window_used / MAX_DCR_PER_IP_PER_WINDOW)
+        );
+        let resp = http
+            .post(format!("{}/oauth/register", h.gateway_url))
+            .header("CF-Connecting-IP", ip)
+            .json(&json!({
+                "client_name": format!("Cap Fill {created}"),
+                "redirect_uris": [REDIRECT_URI],
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED, "cap fill {created}");
+        created += 1;
+        window_used += 1;
+    }
+
+    // 4. Hard row cap rejects further registrations with 503 + structured OAuthError.
+    let cap_resp = http
+        .post(format!("{}/oauth/register", h.gateway_url))
+        .header("CF-Connecting-IP", "198.51.100.200")
+        .json(&json!({
+            "client_name": "Over Cap",
+            "redirect_uris": [REDIRECT_URI],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cap_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let cap_body: Value = cap_resp.json().await.unwrap();
+    assert_eq!(cap_body["error"], "temporarily_unavailable");
+
+    // 5. Advancing past STALE_DCR_CLIENT_TTL_SECS prunes stale unused rows and allows new
+    // registrations while preserving the active-token client.
+    h.advance(TimeDelta::seconds(STALE_DCR_CLIENT_TTL_SECS));
+    let post_prune = http
+        .post(format!("{}/oauth/register", h.gateway_url))
+        .header("CF-Connecting-IP", "198.51.100.201")
+        .json(&json!({
+            "client_name": "Post Prune",
+            "redirect_uris": [REDIRECT_URI],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post_prune.status(), StatusCode::CREATED);
+
+    // Active DCR client's refresh token still rotates cleanly (client was never pruned).
+    let refreshed = http
+        .post(format!("{}/oauth/token", h.gateway_url))
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(form_body(&[
+            ("grant_type", "refresh_token"),
+            ("client_id", active_client_id.as_str()),
+            ("refresh_token", active_refresh.as_str()),
+        ]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refreshed.status(), StatusCode::OK);
 }

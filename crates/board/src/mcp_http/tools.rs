@@ -12,10 +12,11 @@ use anyhow::{Context, Result, bail};
 use board_proto::{
     AGENT_TITLE_CHARS_MAX, AddNote, AdminUpdateDevice, AgentId, AgentRole, ApprovedBoardChange,
     Ask, Board, BoardChange, BoardSlug, BoardStatus, CancelRunRequest, CreateRun, CreateTask,
-    DeviceEntry, DeviceName, DeviceRole, DeviceRpcRequest, DeviceStatus, NoteKind, Priority,
-    RESOLUTION_REASON_CHARS_MAX, RankTasks, RegisterAgent, ResolutionKind, ResolveFeedback,
-    ResourceWeight, Run, RunFilter, RunId, RunKind, RunOrigin, RunState, Runtime, SteerRunRequest,
-    TaskAffinity, TaskId, TaskStatus, Timestamp, UpdateBoard, UpdateTask, Usage, UsageReserve,
+    DeviceEntry, DeviceName, DeviceRole, DeviceRpcRequest, DeviceStatus, DeviceStatusSource,
+    NoteKind, Priority, RESOLUTION_REASON_CHARS_MAX, RankTasks, RegisterAgent, ResolutionKind,
+    ResolveFeedback, ResourceWeight, Run, RunFilter, RunId, RunKind, RunOrigin, RunState, Runtime,
+    SteerRunRequest, TaskAffinity, TaskId, TaskStatus, Timestamp, UpdateBoard, UpdateTask, Usage,
+    UsageReserve,
 };
 use chrono::Utc;
 use rmcp::model::{
@@ -1697,6 +1698,7 @@ impl FleetMcp {
             .iter()
             .filter(|d| {
                 d.status == DeviceStatus::Online
+                    && d.status_source == DeviceStatusSource::Heartbeat
                     && d.protocol_features.iter().any(|f| f == DEVICE_RPC_FEATURE)
             })
             .cloned()
@@ -1704,7 +1706,10 @@ impl FleetMcp {
         if eligible.is_empty() {
             let online: Vec<&str> = devices
                 .iter()
-                .filter(|d| d.status == DeviceStatus::Online)
+                .filter(|d| {
+                    d.status == DeviceStatus::Online
+                        && d.status_source == DeviceStatusSource::Heartbeat
+                })
                 .map(|d| d.name.as_str())
                 .collect();
             if online.is_empty() {
@@ -1761,6 +1766,97 @@ impl FleetMcp {
             );
         }
         Ok(resp.result.unwrap_or(Value::Null))
+    }
+
+    /// Parallel fallback for read-only device RPCs (`t3.threads.list`, `t3.thread.read`).
+    /// Mutating RPCs stay on sequential [`Self::call_device_rpc_with_fallback`].
+    async fn call_readonly_device_rpc_with_fallback(
+        &self,
+        explicit_device: Option<DeviceName>,
+        project_hint: Option<&str>,
+        method: &str,
+        params: Value,
+        timeout_secs: u64,
+        prefer_order: bool,
+    ) -> Result<(DeviceName, Value)> {
+        use futures_util::StreamExt as _;
+        use futures_util::stream::{FuturesOrdered, FuturesUnordered};
+
+        if let Some(device) = explicit_device {
+            let val = self
+                .call_device_rpc_ok(&device, method, params, timeout_secs)
+                .await?;
+            return Ok((device, val));
+        }
+        let candidates = self.rpc_candidates(project_hint).await?;
+        if candidates.len() <= 1 {
+            let Some(device) = candidates.into_iter().next() else {
+                bail!("target not found on any online device");
+            };
+            let val = self
+                .call_device_rpc_ok(&device, method, params, timeout_secs)
+                .await?;
+            return Ok((device, val));
+        }
+
+        let is_fallback_err = |err: &anyhow::Error| {
+            let msg = format!("{err:#}").to_ascii_lowercase();
+            msg.contains("not found") || msg.contains("unknown project")
+        };
+
+        if prefer_order {
+            let mut futs: FuturesOrdered<_> = candidates
+                .into_iter()
+                .map(|device| {
+                    let params = params.clone();
+                    async move {
+                        let res = self
+                            .call_device_rpc_ok(&device, method, params, timeout_secs)
+                            .await;
+                        (device, res)
+                    }
+                })
+                .collect();
+            let mut last_not_found = None;
+            while let Some((device, res)) = futs.next().await {
+                match res {
+                    Ok(val) => return Ok((device, val)),
+                    Err(err) if is_fallback_err(&err) => last_not_found = Some(err),
+                    Err(err) => return Err(err),
+                }
+            }
+            return Err(last_not_found
+                .unwrap_or_else(|| anyhow::anyhow!("target not found on any online device")));
+        }
+
+        let mut futs: FuturesUnordered<_> = candidates
+            .into_iter()
+            .map(|device| {
+                let params = params.clone();
+                async move {
+                    let res = self
+                        .call_device_rpc_ok(&device, method, params, timeout_secs)
+                        .await;
+                    (device, res)
+                }
+            })
+            .collect();
+        let mut first_hard_err = None;
+        let mut last_not_found = None;
+        while let Some((device, res)) = futs.next().await {
+            match res {
+                Ok(val) => return Ok((device, val)),
+                Err(err) if is_fallback_err(&err) => last_not_found = Some(err),
+                Err(err) => {
+                    if first_hard_err.is_none() {
+                        first_hard_err = Some(err);
+                    }
+                }
+            }
+        }
+        Err(first_hard_err
+            .or(last_not_found)
+            .unwrap_or_else(|| anyhow::anyhow!("target not found on any online device")))
     }
 
     async fn call_device_rpc_with_fallback(
@@ -1839,13 +1935,15 @@ impl FleetMcp {
         if let Some(limit) = a.limit {
             params["limit"] = json!(limit);
         }
+        let prefer_order = project_hint.is_none();
         let (device, val) = self
-            .call_device_rpc_with_fallback(
+            .call_readonly_device_rpc_with_fallback(
                 a.device,
                 project_hint.as_deref(),
                 "t3.threads.list",
                 params,
                 20,
+                prefer_order,
             )
             .await?;
         let unread = val["unread_projects"].as_u64().unwrap_or(0);
@@ -1904,7 +2002,14 @@ impl FleetMcp {
             params["max_chars"] = json!(c);
         }
         let (device, val) = self
-            .call_device_rpc_with_fallback(a.device, None, "t3.thread.read", params, 20)
+            .call_readonly_device_rpc_with_fallback(
+                a.device,
+                None,
+                "t3.thread.read",
+                params,
+                20,
+                false,
+            )
             .await?;
         let id = val["thread_id"].as_str().unwrap_or("?");
         let status = val["status"].as_str().unwrap_or("?");
@@ -2081,12 +2186,28 @@ impl ServerHandler for FleetMcp {
     }
 }
 
+fn device_status_label(d: &DeviceEntry) -> String {
+    match d.status_source {
+        DeviceStatusSource::TokenOnly => "token-only".to_owned(),
+        DeviceStatusSource::Telemetry => {
+            if d.sleepable && d.status != DeviceStatus::Online {
+                "asleep".to_owned()
+            } else {
+                format!("{} (telemetry)", render::enum_str(&d.status))
+            }
+        }
+        DeviceStatusSource::Heartbeat | DeviceStatusSource::Unknown => {
+            if d.sleepable && d.status != DeviceStatus::Online {
+                "asleep".to_owned()
+            } else {
+                render::enum_str(&d.status)
+            }
+        }
+    }
+}
+
 fn render_device_line(d: &DeviceEntry) -> String {
-    let status_label = if d.sleepable && d.status != board_proto::DeviceStatus::Online {
-        "asleep".to_owned()
-    } else {
-        render::enum_str(&d.status)
-    };
+    let status_label = device_status_label(d);
     let mut line = format!(
         "{} · {} · {}",
         d.name,
@@ -2145,7 +2266,7 @@ fn render_devices_compact(devices: &[DeviceEntry]) -> String {
     devices
         .iter()
         .map(|d| {
-            let mut line = format!("{} {}", d.name, render::enum_str(&d.status));
+            let mut line = format!("{} {}", d.name, device_status_label(d));
             if d.role != DeviceRole::Runner {
                 let _ = write!(line, " {}", render::enum_str(&d.role));
             }
@@ -2898,5 +3019,71 @@ mod tests {
             board_proto::RESOLUTION_REASON_CHARS_MAX as u64,
             "feedback_resolve.reason maxLength must match board_proto::RESOLUTION_REASON_CHARS_MAX"
         );
+    }
+
+    #[test]
+    fn render_devices_distinguishes_telemetry_and_token_only_identities() {
+        let make = |name: &str,
+                    role: DeviceRole,
+                    status: DeviceStatus,
+                    status_source: DeviceStatusSource| DeviceEntry {
+            name: name.parse().unwrap(),
+            role,
+            status,
+            status_source,
+            drain: false,
+            sleepable: false,
+            os: None,
+            arch: None,
+            capacity: None,
+            free_units: None,
+            capabilities: Vec::new(),
+            runners: Vec::new(),
+            repos: Vec::new(),
+            taints: Vec::new(),
+            preference: 0,
+            protocol_features: Vec::new(),
+            heartbeat_at: None,
+            telemetry_at: None,
+        };
+        let list = vec![
+            make(
+                "sai",
+                DeviceRole::Control,
+                DeviceStatus::Online,
+                DeviceStatusSource::Telemetry,
+            ),
+            make(
+                "svps",
+                DeviceRole::ServiceHost,
+                DeviceStatus::Stale,
+                DeviceStatusSource::Telemetry,
+            ),
+            make(
+                "mcp-http",
+                DeviceRole::Control,
+                DeviceStatus::Offline,
+                DeviceStatusSource::TokenOnly,
+            ),
+        ];
+        let full = render_devices(&list);
+        assert!(
+            full.contains("sai · control · online (telemetry)"),
+            "{full}"
+        );
+        assert!(
+            full.contains("svps · service_host · stale (telemetry)"),
+            "{full}"
+        );
+        assert!(full.contains("mcp-http · control · token-only"), "{full}");
+        assert!(!full.contains("offline"), "{full}");
+
+        let compact = render_devices_compact(&list);
+        assert!(
+            compact.contains("sai online (telemetry) control"),
+            "{compact}"
+        );
+        assert!(compact.contains("mcp-http token-only control"), "{compact}");
+        assert!(!compact.contains("offline"), "{compact}");
     }
 }
