@@ -45,7 +45,9 @@ const CURATE_GIT_LOG_BUDGET: usize = 3_000;
 const MAX_PLAIN_NOTES_BATCH: usize = 4;
 const MAX_PLAIN_NOTES_REVIEW: usize = 6;
 const MAX_PLAIN_NOTE_CHARS: usize = 450;
-/// Full server note length (1,500 chars) so `decision` and `finding` notes are never clipped.
+/// Read-side cap for `decision` and `finding` notes in prepack. Intentionally decoupled from
+/// the server's 16,000-char write ceiling so prepack stays within `SOFT_TOTAL_BUDGET`; any
+/// clipped note emits an explicit `board show <id> --detailed` pointer.
 const MAX_KEY_NOTE_CHARS: usize = 1_500;
 
 /// Soft character budget for the pre-packed body before `brief::append_prepacked_context`'s
@@ -292,7 +294,7 @@ pub(crate) fn format_goal_context_with_dropped(
         if cut {
             let _ = writeln!(
                 out,
-                "(goal truncated; run `board status --board {} --detailed` if needed)",
+                "(goal truncated; run `board status --board {}` if needed)",
                 board.slug
             );
         }
@@ -627,7 +629,7 @@ pub(crate) fn format_curate_context(
         if cut {
             let _ = writeln!(
                 out,
-                "(goal truncated; run `board status --board {} --detailed` if needed)",
+                "(goal truncated; run `board status --board {}` if needed)",
                 board.slug
             );
         }
@@ -1658,7 +1660,7 @@ pub(crate) fn format_verdict_context(
     let goal_section = if !board_goal.trim().is_empty() {
         let (goal, cut) = truncate_chars_flag(board_goal.trim(), VERDICT_GOAL_BUDGET);
         let note = if cut {
-            "\n(goal truncated; run `board status --detailed` if needed)"
+            "\n(goal truncated; run `board status` if needed)"
         } else {
             ""
         };
@@ -1815,7 +1817,7 @@ fn format_verdict_index_section(
 }
 
 /// Writes task notes in chronological order, ALWAYS preserving every `decision` and `finding`
-/// note (unclipped up to `MAX_KEY_NOTE_CHARS`, matching the server's 1,500-char limit) alongside
+/// note (clipped at `MAX_KEY_NOTE_CHARS`, decoupled from the server's write ceiling) alongside
 /// the most recent plain `note` entries that fit within `budget`. When older plain notes are
 /// omitted or any note is clipped, emits an explicit pointer to `board show <id> --detailed`.
 fn write_notes_preserving_key_kinds(
@@ -2080,6 +2082,7 @@ mod tests {
             blocks: Vec::new(),
             children: children.iter().map(|c| c.id.clone()).collect(),
             child_tasks: children,
+            asks: Vec::new(),
             history: Vec::new(),
             handles: BTreeMap::from([("t3:creator".to_owned(), "t3:crea".to_owned())]),
         }
@@ -2551,6 +2554,7 @@ channel = "board"
             history: Vec::new(),
             children: Vec::new(),
             child_tasks: Vec::new(),
+            asks: Vec::new(),
             handles: BTreeMap::new(),
         };
         let text = format_goal_context(
@@ -3255,6 +3259,7 @@ channel = "board"
             history: Vec::new(),
             children: Vec::new(),
             child_tasks: Vec::new(),
+            asks: Vec::new(),
             handles: BTreeMap::new(),
         };
         let bounded = format_goal_context_with_dropped(
@@ -3280,5 +3285,108 @@ channel = "board"
                 && wrapped.contains("Waiting for external credential rotation"),
             "trailing Open/active tasks and blocked reason must survive intact: {wrapped}"
         );
+    }
+
+    #[test]
+    fn key_note_budget_stays_decoupled_and_clips_with_detailed_pointer() {
+        assert!(
+            (1_500..=2_000).contains(&MAX_KEY_NOTE_CHARS),
+            "MAX_KEY_NOTE_CHARS ({MAX_KEY_NOTE_CHARS}) must stay decoupled from write ceiling ({})",
+            crate::ops::limits().note_chars
+        );
+        assert!(MAX_KEY_NOTE_CHARS < crate::ops::limits().note_chars);
+
+        let now = ts("2026-12-22T12:00:00Z");
+        let tid: TaskId = "factory-99".parse().unwrap();
+        let long_decision = format!("verdict: accept. {}", "d".repeat(5_000));
+        let notes = vec![Note {
+            id: 1,
+            task: tid.clone(),
+            agent: "t3:judge".parse().unwrap(),
+            kind: NoteKind::Decision,
+            text: long_decision,
+            at: now,
+        }];
+        let mut out = String::new();
+        write_notes_preserving_key_kinds(
+            &mut out,
+            &tid,
+            &notes,
+            &BTreeMap::new(),
+            MAX_PLAIN_NOTES_BATCH,
+            3_000,
+        );
+        assert!(
+            out.contains("board show factory-99 --detailed"),
+            "clipped key note must emit --detailed pointer: {out}"
+        );
+        assert!(out.contains("verdict: accept."), "{out}");
+        assert!(
+            out.chars().count() < MAX_KEY_NOTE_CHARS + 300,
+            "prepack note output must stay bounded: {} chars",
+            out.chars().count()
+        );
+    }
+
+    #[test]
+    fn truncated_goal_pointers_use_plain_board_status_without_detailed() {
+        let long_goal = "g".repeat(2_500);
+        let board = Board {
+            slug: "factory".parse().unwrap(),
+            title: "Factory".to_owned(),
+            goal: long_goal.clone(),
+            status: board_proto::BoardStatus::Active,
+            autopilot: true,
+            temporary: false,
+            repos: vec!["github.com/o/r".to_owned()],
+            home_devices: vec!["mac".parse().unwrap()],
+            coordinator: None,
+            parallel_tasks: 1,
+            parallel_tasks_until: None,
+            parallel_tasks_prev: None,
+            usage_stop_at: 90,
+            usage_stop_at_until: None,
+            usage_stop_at_prev: None,
+            reserve_exempt: false,
+            verdict_judges: true,
+            goal_review_every_secs: None,
+            kind: board_proto::BoardKind::Project,
+            curate_every_secs: None,
+            dispatch: board_proto::Dispatch::Daemon,
+            counts: board_proto::StatusCounts {
+                open: 0,
+                doing: 0,
+                blocked: 0,
+                review: 0,
+                done: 0,
+                dropped: 0,
+                ready: 0,
+                ready_auto: Some(0),
+            },
+            open_asks: 0,
+            created_at: ts("2026-11-01T00:00:00Z"),
+            updated_at: ts("2026-11-24T12:00:00Z"),
+        };
+
+        let goal_ctx = format_goal_context(&board, None, &[], &[]);
+        assert!(
+            goal_ctx.contains("(goal truncated; run `board status --board factory` if needed)"),
+            "goal prepack pointer must use plain board status: {goal_ctx}"
+        );
+        assert!(!goal_ctx.contains("board status --board factory --detailed"));
+
+        let curate_ctx = format_curate_context(&board, &[], &[], None, ts("2026-11-24T12:00:00Z"));
+        assert!(
+            curate_ctx.contains("(goal truncated; run `board status --board factory` if needed)"),
+            "curate prepack pointer must use plain board status: {curate_ctx}"
+        );
+        assert!(!curate_ctx.contains("board status --board factory --detailed"));
+
+        let verdict_ctx = format_verdict_context(&long_goal, &[], &[]);
+        assert!(
+            verdict_ctx.contains("(goal truncated; run `board status` if needed)"),
+            "verdict prepack pointer must use plain board status: {verdict_ctx}"
+        );
+        assert!(!verdict_ctx.contains("board status --detailed"));
     }
 }

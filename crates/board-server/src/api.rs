@@ -16,21 +16,21 @@ use board_proto::{
     AGENT_HEADER, AddNote, AdminUpdateDevice, Agent, AgentId, AgentState, AgentStateUpdate,
     AnswerAsk, ApiError, ApprovedAskAnswer, ApprovedBoardChange, ApprovedProposalAccept,
     ApprovedTaskTake, ApprovedUsageReserve, Ask, AskStatus, Board, BoardSlug, CancelRunRequest,
-    CancelRunResponse, ClaimCoordinator, ClientError, CreateAsk, CreateBoard, CreateDevice,
-    CreateFeedback, CreateLeases, CreateRun, CreateTask, CreatedAsk, DeviceEntry, DeviceHeartbeat,
-    DeviceInfo, DeviceName, DeviceRpcCall, DeviceRpcReply, DeviceRpcRequest, DeviceRpcResponse,
-    DeviceToken, DispatchClaimRequest, DispatchClaimResponse, DoneTask, ErrorCode, ErrorLog,
-    EventType, FeedbackResult, Handoff, HealthOverview, HealthRefreshFailure,
-    HealthRefreshResponse, HostHealthAck, HostHealthReport, HostSchedulesAck, Judge, LeaseResult,
-    MarkSeen, Note, PostHostSchedules, PushRunEvents, PutHandoff, PutSchedulerPolicy,
+    CancelRunResponse, ClaimCoordinator, ClaimTask, ClientError, CreateAsk, CreateBoard,
+    CreateDevice, CreateFeedback, CreateLeases, CreateRun, CreateTask, CreatedAsk, DeviceEntry,
+    DeviceHeartbeat, DeviceInfo, DeviceName, DeviceRpcCall, DeviceRpcReply, DeviceRpcRequest,
+    DeviceRpcResponse, DeviceToken, DispatchClaimRequest, DispatchClaimResponse, DoneTask,
+    ErrorCode, ErrorLog, EventType, FeedbackResult, Handoff, HealthOverview, HealthRefreshFailure,
+    HealthRefreshResponse, HostHealthAck, HostHealthReport, HostSchedulesAck, Judge, Lease,
+    LeaseResult, MarkSeen, Note, PostHostSchedules, PushRunEvents, PutHandoff, PutSchedulerPolicy,
     PutUsageBucket, PutUsageBucketReserve, RUN_EVENTS_LIMIT_DEFAULT, RUN_EVENTS_LIMIT_MAX,
     RankTasks, RankedTasks, RegisterAgent, RegisterJudge, ReportUsage, ResolveFeedback, Run,
     RunEventRecord, RunFilter, RunId, Said, ScheduleCategory, ScheduleHistoryResponse,
     ScheduleListResponse, ScheduleSource, ScheduleState, SchedulerEvaluation,
     SchedulerEvaluationsResponse, SchedulerPolicy, SchedulerPolicyResponse, SchedulerStats,
     SeenCursor, Snapshot, SnapshotFormat, SnapshotKind, Stats, SteerRunRequest, SteerRunResponse,
-    StickyWake, Task, TaskAction, TaskDetail, TaskId, TaskStatus, Timestamp, TouchResult, Touches,
-    UpdateBoard, UpdateRun, UpdateTask, Updates, Usage, UsageBucket, UsageReserve,
+    StickyWake, Task, TaskAction, TaskDetail, TaskId, Timestamp, TouchResult, Touches, UpdateBoard,
+    UpdateRun, UpdateTask, Updates, Usage, UsageBucket, UsageReserve,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -149,7 +149,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/tasks/{id}/approved-accept", post(approved_accept_task))
         .route("/tasks/{id}/done", post(done_task))
         .route("/tasks/{id}/notes", post(add_note))
-        .route("/leases", post(create_leases))
+        .route("/leases", get(list_leases).post(create_leases))
         .route("/leases/{id}", delete(release_lease))
         .route("/touches", post(touches))
         .route("/feedback", post(create_feedback))
@@ -301,8 +301,11 @@ async fn register_agent(
     caller.act_as(&req.id)?;
     caller.act_for_device(&req.device)?;
     let reg = agents::validate_register(req)?;
+    let allow_device_move = caller.is_user();
     Ok(Json(
-        state.write(move |cx| agents::register(cx, reg)).await?,
+        state
+            .write(move |cx| agents::register(cx, reg, allow_device_move))
+            .await?,
     ))
 }
 
@@ -943,7 +946,7 @@ async fn report_error(
 #[derive(Deserialize)]
 struct TasksQuery {
     board: Option<BoardSlug>,
-    status: Option<TaskStatus>,
+    status: Option<String>,
     owner: Option<AgentId>,
     ready: Option<bool>,
     proposal: Option<bool>,
@@ -977,7 +980,7 @@ async fn list_tasks(
     };
     let filter = TaskFilter {
         board: q.board,
-        status: q.status,
+        statuses: tasks::parse_statuses(q.status.as_deref())?,
         owner,
         ready: q.ready,
         proposal: q.proposal,
@@ -1058,12 +1061,16 @@ async fn claim_task(
     State(state): State<AppState>,
     caller: Caller,
     Path(id): Path<String>,
-    Body(req): Body<TaskAction>,
+    Body(req): Body<ClaimTask>,
 ) -> Result<Json<Task>> {
     let id = parse_task_id(&id)?;
     caller.act_as(&req.agent)?;
     let (task, agent) = (id.clone(), req.agent.clone());
-    let result = state.write(move |cx| tasks::claim(cx, &task, &agent)).await;
+    let accept = req.accept;
+    let verdict = req.verdict.clone();
+    let result = state
+        .write(move |cx| tasks::claim(cx, &task, &agent, accept, verdict.as_deref()))
+        .await;
     if let Err(error) = &result
         && error.code() == Some(ErrorCode::ClaimRefused)
     {
@@ -1194,6 +1201,46 @@ async fn add_note(
 
 // ---------------------------------------------------------------------------------------
 // Leases and touches
+
+#[derive(Deserialize)]
+struct LeasesQuery {
+    board: Option<BoardSlug>,
+    repo: Option<String>,
+    mine: Option<bool>,
+    agent: Option<AgentId>,
+    task: Option<TaskId>,
+}
+
+async fn list_leases(
+    State(state): State<AppState>,
+    caller: Caller,
+    Q(q): Q<LeasesQuery>,
+) -> Result<Json<Vec<Lease>>> {
+    let agent = if q.mine == Some(true) {
+        let me = caller.agent()?.clone();
+        if q.agent.as_ref().is_some_and(|a| *a != me) {
+            return Err(invalid(
+                "mine=true and agent name different agents",
+                "send either mine=true or agent=<agent id>",
+            ));
+        }
+        Some(me)
+    } else {
+        q.agent
+    };
+    let repo = q
+        .repo
+        .as_deref()
+        .map(crate::text::normalize_repo)
+        .transpose()?;
+    let filter = leases::LeaseFilter {
+        board: q.board,
+        repo,
+        agent,
+        task: q.task,
+    };
+    Ok(Json(state.read(move |cx| leases::list(cx, &filter)).await?))
+}
 
 async fn create_leases(
     State(state): State<AppState>,
@@ -1658,7 +1705,10 @@ async fn dispatch_claim(
     let actor = run_actor(&caller);
     Ok(Json(
         state
-            .write(move |cx| dispatch::claim(cx, &actor, req))
+            .read_then_write(
+                move |cx| dispatch::prepare_claim(cx, req),
+                move |cx, prepared| dispatch::commit_claim(cx, &actor, prepared),
+            )
             .await?,
     ))
 }

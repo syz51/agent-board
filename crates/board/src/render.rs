@@ -57,6 +57,7 @@ pub fn title(text: &str) -> String {
 }
 
 /// `3m ago`, `2h ago`, `4d ago`, or `in 5m` for future times.
+#[allow(clippy::disallowed_methods)] // CLI relative-time rendering wall-clock boundary
 pub fn ago(at: Timestamp) -> String {
     ago_at(at, Utc::now())
 }
@@ -89,11 +90,19 @@ pub fn enum_str<T: serde::Serialize>(value: &T) -> String {
         .unwrap_or_default()
 }
 
+/// Whether `task` is an active (non-closed) unaccepted proposal, derived from its own fields
+/// so servers that predate `proposal` still show the label.
+fn is_unaccepted_proposal(task: &Task) -> bool {
+    !task.status.is_closed()
+        && board_proto::is_unaccepted_proposal(task.auto, &task.body, task.feedback.is_some())
+}
+
 pub fn task_line(task: &Task) -> String {
     task_line_as(task, |id| task.owner_handle.as_deref().unwrap_or(id))
 }
 
 /// [`task_line`], naming the owner as `who` gives it.
+#[allow(clippy::disallowed_methods)] // CLI task rendering wall-clock boundary
 fn task_line_as<'a>(task: &'a Task, who: impl Fn(&'a str) -> &'a str) -> String {
     let mut line = format!(
         "{} {} {} {}",
@@ -129,8 +138,8 @@ fn task_line_as<'a>(task: &'a Task, who: impl Fn(&'a str) -> &'a str) -> String 
     }
     // From the task's fields, not `proposal`: servers that predate it send none and call a
     // pending proposal ready.
-    if task.is_pending_proposal() {
-        line.push_str(" proposal");
+    if is_unaccepted_proposal(task) {
+        line.push_str(" [unaccepted proposal — accept before claiming]");
     } else if task.ready {
         line.push_str(" ready");
     }
@@ -260,6 +269,48 @@ fn evidence_line(ev: &Evidence, handles: &BTreeMap<String, String>) -> String {
     line
 }
 
+/// One ask on a task (metadata only; question, options and answer go into [`peer_block`]).
+fn task_ask_line(ask: &Ask, handles: &BTreeMap<String, String>) -> String {
+    let mut line = format!(
+        "ask #{} {} {} by {} {}",
+        ask.id,
+        enum_str(&ask.kind),
+        enum_str(&ask.status),
+        short(handles, ask.agent.as_str()),
+        ago(ask.created_at)
+    );
+    if let Some(at) = ask.answered_at {
+        let _ = write!(line, " · answered {}", ago(at));
+        if let Some(via) = &ask.answered_via {
+            let _ = write!(line, " via {via}");
+        }
+    }
+    line
+}
+
+/// One ask's question, options and answer as a peer-text JSON line.
+fn task_ask_peer_line(task: &TaskId, ask: &Ask, handles: &BTreeMap<String, String>) -> Value {
+    let mut v = json!({
+        "task": task,
+        "field": "ask",
+        "ask": ask.id,
+        "status": ask.status,
+        "by": short(handles, ask.agent.as_str()),
+        "at": ask.created_at,
+        "question": ask.question,
+    });
+    if !ask.options.is_empty() {
+        v["options"] = json!(ask.options);
+    }
+    if let Some(answer) = &ask.answer {
+        v["answer"] = json!(answer);
+    }
+    if let Some(at) = ask.answered_at {
+        v["answered_at"] = json!(at);
+    }
+    v
+}
+
 /// Which notes a task's text shows; every finding and decision is always shown.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Notes {
@@ -271,9 +322,9 @@ enum Notes {
     Compact,
 }
 
-/// A task's own lines, its peer text as lines that name the task, and how many plain
-/// notes were left out.
-fn detail_parts(detail: &TaskDetail, show: Notes) -> (String, Vec<Value>, usize) {
+/// A task's own lines, its peer text as lines that name the task, how many plain notes were
+/// left out, and how many rendered notes were clipped in compact mode.
+fn detail_parts(detail: &TaskDetail, show: Notes) -> (String, Vec<Value>, usize, usize) {
     let task = &detail.task;
     // Agents by their short handle, so long delegated ids stay readable.
     let handles = &detail.handles;
@@ -286,6 +337,16 @@ fn detail_parts(detail: &TaskDetail, show: Notes) -> (String, Vec<Value>, usize)
     );
     if let Some(parent) = &task.parent {
         let _ = write!(out, " · parent {parent}");
+    }
+    if is_unaccepted_proposal(task) {
+        let _ = write!(
+            out,
+            "\n[unaccepted proposal — not ready work: a non-proposer may accept and claim with \
+             `board claim {id} --accept --verdict \"<reason>\"` (MCP: task_claim {id} accept=true \
+             verdict=\"<reason>\") for single-judge proposals; if the user explicitly approved it \
+             in chat, run `board approved accept {id} --said \"<their words>\" --claim`]",
+            id = task.id
+        );
     }
     if let Some(fb) = &task.feedback {
         // `about` is a validated slug; the signature is agent-written, so quoted.
@@ -320,6 +381,9 @@ fn detail_parts(detail: &TaskDetail, show: Notes) -> (String, Vec<Value>, usize)
     for ev in &detail.evidence {
         let _ = write!(out, "\n{}", evidence_line(ev, handles));
     }
+    for ask in &detail.asks {
+        let _ = write!(out, "\n{}", task_ask_line(ask, handles));
+    }
     // Every finding and decision, so the agent doing the task misses none; plain notes
     // only the latest few unless detailed.
     let plain = detail.notes.iter().filter(|n| is_plain(n.kind)).count();
@@ -344,10 +408,24 @@ fn detail_parts(detail: &TaskDetail, show: Notes) -> (String, Vec<Value>, usize)
         }
     }
     let mut peer = field_lines(detail);
-    for note in notes {
-        peer.push(note_line(note, handles));
+    for ask in &detail.asks {
+        peer.push(task_ask_peer_line(&task.id, ask, handles));
     }
-    (out, peer, cut)
+    let mut clipped = 0;
+    for note in notes {
+        let max_chars = match show {
+            Notes::All => None,
+            Notes::Latest | Notes::Compact => Some(if is_plain(note.kind) {
+                COMPACT_PLAIN_NOTE_CHARS
+            } else {
+                COMPACT_KEY_NOTE_CHARS
+            }),
+        };
+        let (line, was_clipped) = note_line_capped(note, handles, max_chars);
+        clipped += usize::from(was_clipped);
+        peer.push(line);
+    }
+    (out, peer, cut, clipped)
 }
 
 /// A task's own agent-written fields as lines of peer text, each naming its `field`.
@@ -410,7 +488,7 @@ fn drop_reason_line(
 
 pub fn task_detail(detail: &TaskDetail, detailed: bool) -> String {
     let show = if detailed { Notes::All } else { Notes::Latest };
-    let (mut out, mut peer, cut) = detail_parts(detail, show);
+    let (mut out, mut peer, cut, clipped) = detail_parts(detail, show);
     // The first line names the task, so its peer lines need not.
     for line in &mut peer {
         if let Some(fields) = line.as_object_mut() {
@@ -422,13 +500,32 @@ pub fn task_detail(detail: &TaskDetail, detailed: bool) -> String {
         out.push('\n');
         out.push_str(&block);
     }
-    if cut > 0 {
-        let _ = write!(
-            out,
-            "\n({}; every finding and decision is shown; pass detailed for all and the \
-             history)",
-            plural(cut, "older plain note", "older plain notes"),
-        );
+    match (cut, clipped) {
+        (0, 0) => {}
+        (cut, 0) => {
+            let _ = write!(
+                out,
+                "\n({}; every finding and decision is shown; pass detailed for all and the \
+                 history)",
+                plural(cut, "older plain note", "older plain notes"),
+            );
+        }
+        (0, clipped) => {
+            let _ = write!(
+                out,
+                "\n({} clipped; pass --detailed / detailed=true for full notes)",
+                plural(clipped, "oversized note", "oversized notes"),
+            );
+        }
+        (cut, clipped) => {
+            let _ = write!(
+                out,
+                "\n({}; {} clipped; pass --detailed / detailed=true for all notes and the \
+                 history)",
+                plural(cut, "older plain note", "older plain notes"),
+                plural(clipped, "oversized note", "oversized notes"),
+            );
+        }
     }
     if let Some(last) = detail.history.last() {
         let _ = write!(out, "\n{NEXT_READ} {}", last.seq);
@@ -481,6 +578,16 @@ pub fn task_changes(detail: &TaskDetail, since: Since) -> String {
         .filter(|e| e.event_type == EventType::NoteAdded)
         .filter_map(|e| e.payload["note"].as_i64())
         .collect();
+    let asked: Vec<i64> = events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.event_type,
+                EventType::AskCreated | EventType::AskAnswered | EventType::AskWithdrawn
+            )
+        })
+        .filter_map(|e| e.payload["id"].as_i64())
+        .collect();
     let mut out = format!("{line}\nsince {point}:");
     let mut changed: Vec<&str> = Vec::new();
     for event in &events {
@@ -506,6 +613,9 @@ pub fn task_changes(detail: &TaskDetail, since: Since) -> String {
     for ev in detail.evidence.iter().filter(|ev| ev.at >= from) {
         let _ = write!(out, "\n{}", evidence_line(ev, handles));
     }
+    for ask in detail.asks.iter().filter(|a| asked.contains(&a.id)) {
+        let _ = write!(out, "\n{}", task_ask_line(ask, handles));
+    }
     let mut peer: Vec<Value> = field_lines(detail)
         .into_iter()
         .filter(|l| {
@@ -518,6 +628,13 @@ pub fn task_changes(detail: &TaskDetail, since: Since) -> String {
         events
             .iter()
             .filter_map(|e| drop_reason_line(&detail.task.id, e, handles)),
+    );
+    peer.extend(
+        detail
+            .asks
+            .iter()
+            .filter(|a| asked.contains(&a.id))
+            .map(|a| task_ask_peer_line(&detail.task.id, a, handles)),
     );
     peer.extend(
         detail
@@ -549,12 +666,19 @@ pub fn task_details(tasks: &[(TaskId, Result<TaskDetail, String>)]) -> String {
     for (id, detail) in tasks {
         match detail {
             Ok(detail) => {
-                let (mut head, lines, cut) = detail_parts(detail, Notes::Compact);
+                let (mut head, lines, cut, clipped) = detail_parts(detail, Notes::Compact);
                 if cut > 0 {
                     let _ = write!(
                         head,
                         "\n{} not shown: task_show {id}",
                         plural(cut, "plain note", "plain notes")
+                    );
+                }
+                if clipped > 0 {
+                    let _ = write!(
+                        head,
+                        "\n{} clipped: task_show {id} --detailed",
+                        plural(clipped, "oversized note", "oversized notes")
                     );
                 }
                 heads.push(head);
@@ -574,6 +698,11 @@ pub fn task_details(tasks: &[(TaskId, Result<TaskDetail, String>)]) -> String {
 
 /// Plain notes `task_show` shows without detailed: the latest few.
 const PLAIN_NOTES: usize = 5;
+/// Maximum characters of a plain note shown in non-detailed `task_show` before clipping.
+const COMPACT_PLAIN_NOTE_CHARS: usize = 1_500;
+/// Maximum characters of a `finding` or `decision` note shown in non-detailed `task_show`
+/// before clipping; `--detailed` always renders every note losslessly.
+const COMPACT_KEY_NOTE_CHARS: usize = 4_000;
 
 /// Notes `task_show` cuts to the latest few without detailed: all but findings and
 /// decisions.
@@ -588,10 +717,31 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 
 /// A note as one line of peer text.
 fn note_line(note: &Note, handles: &BTreeMap<String, String>) -> Value {
-    json!({
-        "task": note.task, "field": "note", "kind": note.kind,
-        "by": short(handles, note.agent.as_str()), "at": note.at, "text": note.text,
-    })
+    note_line_capped(note, handles, None).0
+}
+
+/// A note as one line of peer text, optionally clipping `note.text` to `max_chars` (with a
+/// trailing `…`) in compact views. Returns `(line, was_clipped)`.
+fn note_line_capped(
+    note: &Note,
+    handles: &BTreeMap<String, String>,
+    max_chars: Option<usize>,
+) -> (Value, bool) {
+    let (text, clipped) = match max_chars {
+        Some(limit) if note.text.chars().count() > limit => {
+            let mut cut: String = note.text.chars().take(limit.saturating_sub(1)).collect();
+            cut.push('…');
+            (cut, true)
+        }
+        _ => (note.text.clone(), false),
+    };
+    (
+        json!({
+            "task": note.task, "field": "note", "kind": note.kind,
+            "by": short(handles, note.agent.as_str()), "at": note.at, "text": text,
+        }),
+        clipped,
+    )
 }
 
 /// What a claim adds below the task line: how many notes the task has, and to read them.
@@ -859,7 +1009,7 @@ pub fn scheduler_tokens_lines(s: &board_proto::SchedulerStats) -> Vec<String> {
     lines
 }
 
-pub fn board_detail(board: &Board, agents: &[Agent], detailed: bool) -> String {
+pub fn board_detail(board: &Board, agents: &[Agent]) -> String {
     let mut out = board_line(board);
     if !board.repos.is_empty() {
         let _ = write!(out, "\nrepos {}", board.repos.join(", "));
@@ -872,7 +1022,7 @@ pub fn board_detail(board: &Board, agents: &[Agent], detailed: bool) -> String {
         let _ = write!(out, "\n{}", agent_line(agent));
     }
     let mut peer = Vec::new();
-    if detailed && !board.goal.is_empty() {
+    if !board.goal.is_empty() {
         peer.push(json!({"board": board.slug, "field": "goal", "text": board.goal}));
     }
     let block = peer_block(&peer);
@@ -1034,6 +1184,7 @@ pub fn usage(
     lines.join("\n")
 }
 
+#[allow(clippy::disallowed_methods)] // CLI agent rendering wall-clock boundary
 pub fn agent_line(agent: &Agent) -> String {
     let mut line = format!(
         "{} {} {} {} on {}",
@@ -1239,6 +1390,19 @@ pub fn lease_result(result: &LeaseResult, holders: &LeaseHolders) -> String {
         lines.insert(0, format!("warning: {warning}"));
     }
     lines.join("\n")
+}
+
+/// Active leases listed by `board leases` / `lease_list`, each with its holder, task
+/// (and task status when known), glob and expiry.
+pub fn lease_list(leases: &[Lease], holders: &LeaseHolders) -> String {
+    if leases.is_empty() {
+        return "no leases".into();
+    }
+    leases
+        .iter()
+        .map(|lease| overlap_line(lease, holders))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Most target task ids shown inline per signature in `board errors` text output.
@@ -2019,6 +2183,54 @@ mod tests {
     }
 
     #[test]
+    fn lease_list_renders_empty_and_active_leases() {
+        assert_eq!(lease_list(&[], &LeaseHolders::default()), "no leases");
+        let now = Utc::now();
+        let leases = vec![
+            Lease {
+                id: 10,
+                agent: "t3:alpha".parse().unwrap(),
+                task: Some("acme-1".parse().unwrap()),
+                repo: "github.com/acme/web".into(),
+                glob: "src/**".into(),
+                expires_at: now + TimeDelta::minutes(20),
+                created_at: Some(now),
+            },
+            Lease {
+                id: 11,
+                agent: "t3:beta".parse().unwrap(),
+                task: None,
+                repo: "github.com/acme/web".into(),
+                glob: "main-merge".into(),
+                expires_at: now + TimeDelta::minutes(10),
+                created_at: Some(now),
+            },
+        ];
+        let mut holders = LeaseHolders::default();
+        holders
+            .statuses
+            .insert("acme-1".parse().unwrap(), TaskStatus::Doing);
+        holders.handles.insert("t3:alpha".into(), "t3:aa11".into());
+        let out = lease_list(&leases, &holders);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 2, "{out}");
+        assert!(
+            lines[0].starts_with(
+                "lease #10 github.com/acme/web \"src/**\" for acme-1 (doing) by t3:aa11 expires in "
+            ),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[1].starts_with(
+                "lease #11 github.com/acme/web \"main-merge\" for no task by t3:beta expires in "
+            ),
+            "{}",
+            lines[1]
+        );
+    }
+
+    #[test]
     fn overlaps_show_which_lease_is_older_for_edit_hooks() {
         let at = Utc::now() - TimeDelta::minutes(2);
         let result = TouchResult {
@@ -2494,5 +2706,238 @@ mod tests {
         let expedited = make(true);
         assert!(task_line(&expedited.task).ends_with(" auto expedited"));
         assert!(task_detail(&expedited, false).contains(" auto expedited"));
+    }
+
+    #[test]
+    fn task_show_and_changes_render_asks_and_answers() {
+        let at = |m: u32| format!("2026-11-28T10:{m:02}:00Z");
+        let detail: TaskDetail = serde_json::from_value(json!({
+            "task": {
+                "id": "factory-12", "board": "factory", "parent": null, "title": "Ship release",
+                "body": "Body", "acceptance": "", "status": "blocked", "priority": "p2",
+                "blocked_reason": "Waiting on choice", "owner": "t3:long-owner-id", "owner_stale": false,
+                "blockers": [], "ready": false, "not_before": null, "auto": true,
+                "created_by": "t3:long-owner-id", "version": 3, "summary": null,
+                "created_at": at(0), "updated_at": at(5),
+            },
+            "notes": [],
+            "evidence": [],
+            "blocks": [],
+            "children": [],
+            "asks": [
+                {
+                    "id": 10, "board": "factory", "task": "factory-12", "agent": "t3:long-owner-id",
+                    "kind": "decision", "question": "Old question?", "options": ["A", "B"],
+                    "status": "answered", "answer": "Use A", "answered_via": "web",
+                    "created_at": at(1), "answered_at": at(2),
+                },
+                {
+                    "id": 11, "board": "factory", "task": "factory-12", "agent": "t3:long-owner-id",
+                    "kind": "action", "question": "Approve <prod>?", "options": [],
+                    "status": "answered", "answer": "Approved <now>", "answered_via": "telegram",
+                    "created_at": at(4), "answered_at": at(5),
+                },
+            ],
+            "history": [
+                {
+                    "seq": 1, "at": at(0), "board": "factory", "actor": "t3:long-owner-id",
+                    "type": "task_created", "task": "factory-12", "payload": {},
+                },
+                {
+                    "seq": 2, "at": at(2), "board": "factory", "actor": "user",
+                    "type": "ask_answered", "task": "factory-12", "payload": {"id": 10},
+                },
+                {
+                    "seq": 3, "at": at(5), "board": "factory", "actor": "user",
+                    "type": "ask_answered", "task": "factory-12", "payload": {"id": 11},
+                },
+            ],
+            "handles": { "t3:long-owner-id": "t3:abcd" },
+        }))
+        .unwrap();
+
+        let shown = task_detail(&detail, false);
+        assert!(
+            shown.contains("ask #10 decision answered by t3:abcd"),
+            "{shown}"
+        );
+        assert!(shown.contains("via web"), "{shown}");
+        assert!(
+            shown.contains("ask #11 action answered by t3:abcd"),
+            "{shown}"
+        );
+        assert!(shown.contains("via telegram"), "{shown}");
+        assert!(shown.contains(PEER_HEADER), "{shown}");
+        assert!(shown.contains("\"answer\":\"Use A\""), "{shown}");
+        assert!(
+            shown.contains("\"question\":\"Approve \\u003cprod\\u003e?\""),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("\"answer\":\"Approved \\u003cnow\\u003e\""),
+            "{shown}"
+        );
+        assert!(
+            !shown.contains("<prod>") && !shown.contains("<now>"),
+            "{shown}"
+        );
+
+        // Incremental `task_show since=2` shows ask #11 and its answer, not ask #10.
+        let delta = task_changes(&detail, Since::Seq(2));
+        assert!(delta.contains("ask #11 action answered"), "{delta}");
+        assert!(delta.contains("Approved \\u003cnow\\u003e"), "{delta}");
+        assert!(!delta.contains("ask #10"), "{delta}");
+        assert!(!delta.contains("\"Use A\""), "{delta}");
+    }
+
+    #[test]
+    fn compact_task_show_clips_oversized_notes_with_detailed_pointer_while_detailed_is_lossless() {
+        let at = "2026-12-22T10:00:00Z";
+        let plain_tail = "PLAIN_TAIL_MARKER";
+        let key_tail = "KEY_TAIL_MARKER";
+        let big_plain = format!("{}{plain_tail}", "p".repeat(COMPACT_PLAIN_NOTE_CHARS + 500));
+        let big_decision = format!("{}{key_tail}", "d".repeat(COMPACT_KEY_NOTE_CHARS + 500));
+        let medium_finding = format!("{}FINDING_END", "f".repeat(2_000));
+        let detail: TaskDetail = serde_json::from_value(json!({
+            "task": {
+                "id": "factory-77", "board": "factory", "parent": null, "title": "Long notes",
+                "body": "Body", "acceptance": "", "status": "doing", "priority": "p2",
+                "blocked_reason": null, "owner": "t3:a", "owner_stale": false,
+                "blockers": [], "ready": false, "not_before": null, "auto": true,
+                "created_by": "t3:a", "version": 1, "summary": null,
+                "created_at": at, "updated_at": at,
+            },
+            "notes": [
+                { "id": 1, "task": "factory-77", "agent": "t3:a", "kind": "note", "text": big_plain, "at": at },
+                { "id": 2, "task": "factory-77", "agent": "t3:a", "kind": "finding", "text": medium_finding, "at": at },
+                { "id": 3, "task": "factory-77", "agent": "t3:a", "kind": "decision", "text": big_decision, "at": at },
+            ],
+            "evidence": [],
+            "blocks": [],
+            "children": [],
+            "history": [],
+            "handles": {},
+        }))
+        .unwrap();
+
+        let compact = task_detail(&detail, false);
+        assert!(
+            !compact.contains(plain_tail),
+            "compact view must clip >{COMPACT_PLAIN_NOTE_CHARS}-char plain note"
+        );
+        assert!(
+            !compact.contains(key_tail),
+            "compact view must clip >{COMPACT_KEY_NOTE_CHARS}-char key note"
+        );
+        assert!(
+            compact.contains("FINDING_END"),
+            "2,000-char finding stays unclipped under {COMPACT_KEY_NOTE_CHARS}"
+        );
+        assert!(
+            compact.contains(
+                "2 oversized notes clipped; pass --detailed / detailed=true for full notes"
+            ),
+            "compact view must emit --detailed pointer: {compact}"
+        );
+
+        let full = task_detail(&detail, true);
+        assert!(
+            full.contains(plain_tail),
+            "detailed view must keep full plain note"
+        );
+        assert!(
+            full.contains(key_tail),
+            "detailed view must keep full key note"
+        );
+        assert!(full.contains("FINDING_END"));
+        assert!(
+            !full.contains("oversized note"),
+            "detailed view must not claim notes were clipped: {full}"
+        );
+
+        // Multi-task compact view also clips oversized key notes with a --detailed pointer.
+        let batch = task_details(&[("factory-77".parse().unwrap(), Ok(detail))]);
+        assert!(!batch.contains(key_tail));
+        assert!(batch.contains("1 oversized note clipped: task_show factory-77 --detailed"));
+    }
+
+    #[test]
+    fn unaccepted_proposals_render_prominent_label_and_banner_in_list_and_show() {
+        let at = "2026-12-22T10:00:00Z";
+        let make_detail = |status: &str, auto: bool, body: &str| -> TaskDetail {
+            serde_json::from_value(json!({
+                "task": {
+                    "id": "factory-91", "board": "factory", "parent": null,
+                    "title": "Cache build artifacts", "body": body, "acceptance": "",
+                    "status": status, "priority": "p2", "blocked_reason": null,
+                    "owner": null, "owner_stale": false, "blockers": [],
+                    "ready": status == "open" && auto, "not_before": null, "auto": auto,
+                    "created_by": "t3:proposer", "version": 1, "summary": null,
+                    "created_at": at, "updated_at": at,
+                },
+                "notes": [],
+                "evidence": [],
+                "blocks": [],
+                "children": [],
+                "history": [],
+                "handles": {},
+            }))
+            .unwrap()
+        };
+
+        // Open unaccepted proposal shows banner in list, show, and multi-task show.
+        let pending = make_detail("open", false, "Proposal: cache artifacts.");
+        let list = task_list(std::slice::from_ref(&pending.task));
+        assert!(
+            list.contains("[unaccepted proposal — accept before claiming]"),
+            "{list}"
+        );
+        let shown = task_detail(&pending, false);
+        assert!(
+            shown.contains("[unaccepted proposal — accept before claiming]"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("board claim factory-91 --accept --verdict"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("task_claim factory-91 accept=true"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("board approved accept factory-91 --said"),
+            "{shown}"
+        );
+        let batch = task_details(&[("factory-91".parse().unwrap(), Ok(pending))]);
+        assert!(
+            batch.contains("[unaccepted proposal — not ready work:"),
+            "{batch}"
+        );
+
+        // Blocked unaccepted proposal also shows the banner.
+        let blocked = make_detail("blocked", false, "Proposal: parked proposal.");
+        assert!(task_detail(&blocked, false).contains("[unaccepted proposal — not ready work:"));
+
+        // Accepted proposal, ordinary task, and dropped proposal do NOT show the banner.
+        for (label, detail) in [
+            ("accepted", make_detail("open", true, "Proposal: accepted.")),
+            ("ordinary", make_detail("open", false, "Normal task body.")),
+            (
+                "dropped",
+                make_detail("dropped", false, "Proposal: dropped."),
+            ),
+        ] {
+            let line = task_line(&detail.task);
+            let shown = task_detail(&detail, false);
+            assert!(
+                !line.contains("unaccepted proposal"),
+                "{label} line must not carry unaccepted proposal banner: {line}"
+            );
+            assert!(
+                !shown.contains("unaccepted proposal"),
+                "{label} detail must not carry unaccepted proposal banner: {shown}"
+            );
+        }
     }
 }

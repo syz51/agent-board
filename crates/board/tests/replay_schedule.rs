@@ -1,5 +1,7 @@
 //! End-to-end CLI tests for `board admin replay-schedule` and `board stats --scheduler`.
 
+#![allow(clippy::disallowed_methods)]
+
 use std::process::Command;
 
 use board_proto::{ReplayComparison, SchedulerStats};

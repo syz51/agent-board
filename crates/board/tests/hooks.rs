@@ -1,6 +1,8 @@
 //! `board hook` with recorded Claude Code payloads (shapes from
 //! code.claude.com/docs/en/hooks) and Codex payloads (learn.chatgpt.com/docs/hooks.md).
 
+#![allow(clippy::disallowed_methods)]
+
 mod common;
 
 use std::path::PathBuf;
@@ -2809,6 +2811,7 @@ fn mark_done(e: &Env, id: &str, agent: Option<&str>) -> String {
         blocks: vec![],
         children: vec![],
         child_tasks: vec![],
+        asks: vec![],
         history: vec![],
         handles: Default::default(),
     };
@@ -2945,6 +2948,7 @@ fn change_task(
         blocks: vec![],
         children: vec![],
         child_tasks: vec![],
+        asks: vec![],
         history: vec![],
         handles: Default::default(),
     };
@@ -6835,6 +6839,7 @@ fn managed_runs_suppress_board_hooks_via_env_and_local_db() {
         branch: Some("task/factory-7".into()),
         cost_units: 2,
         pid: None,
+        process_identity: None,
         state: board::local_db::LocalRunState::Running,
         lease_expires_at: None,
         created_at: now,

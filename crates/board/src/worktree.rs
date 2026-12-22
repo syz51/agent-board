@@ -13,13 +13,16 @@
 //!   Rule entry in `$BOARD_HOME/state/worktree-events.jsonl`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use board_proto::{TaskId, Timestamp};
+use chrono::TimeDelta;
 use serde::{Deserialize, Serialize};
 
 use crate::config::Home;
@@ -87,8 +90,108 @@ const WORKTREE_OP: Wait = Wait {
 /// into `daemon.db`'s `worktrees` table.
 pub const WORKTREES_STATE_NAME: &str = "worktrees";
 
+/// Directory name under `$BOARD_HOME/worktrees/` holding per-task CoW-cloned `target/`
+/// build caches preserved across worker -> review -> re-review worktree cleanups.
+pub const BUILD_CACHE_DIR_NAME: &str = ".build-cache";
+
+/// Maximum age of an untouched per-task build-cache entry before pruning.
+pub const BUILD_CACHE_TTL: TimeDelta = TimeDelta::hours(12);
+
+/// Maximum number of per-task build-cache entries kept per repository slug.
+pub const BUILD_CACHE_MAX_PER_REPO: usize = 6;
+
+/// Maximum time allowed for one CoW clone of a build cache `target/` directory.
+const COW_CLONE_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Maximum number of dirty `git status --porcelain` lines recorded per Trail Rule entry.
 const DIRTY_ENTRIES_MAX: usize = 50;
+
+/// Maximum consecutive transient cleanup failures before a worktree record is parked as
+/// [`WorktreeStatus::CleanupParked`] and excluded from further automatic
+/// [`WorktreeManager::cleanup_ended`] retries.
+pub const CLEANUP_ERROR_MAX_ATTEMPTS: u32 = 5;
+
+/// Initial backoff after the first transient cleanup failure; doubles on each subsequent
+/// failure up to [`CLEANUP_ERROR_BACKOFF_MAX`] (30s -> 60s -> 120s -> 240s, then parked on
+/// attempt [`CLEANUP_ERROR_MAX_ATTEMPTS`]).
+pub const CLEANUP_ERROR_BACKOFF_FIRST: TimeDelta = TimeDelta::seconds(30);
+
+/// Maximum backoff between transient cleanup retries.
+pub const CLEANUP_ERROR_BACKOFF_MAX: TimeDelta = TimeDelta::minutes(10);
+
+fn is_zero(v: &u32) -> bool {
+    *v == 0
+}
+
+static COW_STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Candidate `target/` directory that may seed a review worktree's build cache via CoW clone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildCacheCandidate {
+    /// Path to an existing `target` directory (never a worktree root or source directory).
+    pub target_dir: PathBuf,
+    /// Human-readable origin label recorded in logs and Trail Rule events.
+    pub source_label: String,
+    /// Recency timestamp used to prefer the newest build output (e.g. latest worker or prior
+    /// review) when multiple candidates exist.
+    pub updated_at: Timestamp,
+}
+
+/// Outcome of a low-level CoW directory clone ([`cow_clone_dir`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CowCloneOutcome {
+    Cloned,
+    SourceMissing,
+    SourceEmpty,
+    DestinationExists,
+    SkippedInvalidSource { reason: String },
+    Unsupported { reason: String },
+    Failed { error: String },
+}
+
+/// Outcome of seeding a review worktree's `target/` build cache via
+/// [`WorktreeManager::seed_review_target`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuildCacheSeedOutcome {
+    Seeded {
+        source_target: PathBuf,
+        source_label: String,
+    },
+    NotSeeded {
+        reason: String,
+    },
+}
+
+/// Outcome of stashing a worktree's `target/` directory into the per-task CoW build cache via
+/// [`WorktreeManager::stash_build_cache`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuildCacheStashOutcome {
+    Stashed { cache_target: PathBuf },
+    NoTarget,
+    Unsupported { reason: String },
+    Failed { error: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct BuildCacheMeta {
+    task_id: TaskId,
+    repo_slug: String,
+    source_kind: String,
+    source_run_id: String,
+    updated_at: Timestamp,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuildCacheCloner {
+    /// Production policy: APFS `cp -c -a` (same-device APFS only) or Linux
+    /// `cp --reflink=always -a`; never falls back to a physical byte copy.
+    CowOnly,
+    /// Test-only fallback for non-reflink Linux CI filesystems (e.g. ext4) so daemon and
+    /// `WorktreeManager` orchestration tests still verify candidate selection, stashing,
+    /// source isolation, and re-review reuse everywhere.
+    TestCopyIfUnsupported,
+}
 
 /// Handle to an isolated git worktree created and owned by [`WorktreeManager`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,8 +219,14 @@ pub enum WorktreeStatus {
     /// Worktree had uncommitted or untracked changes and was intentionally left untouched.
     DirtySkipped,
     /// A transient error (such as lock contention or timeout) prevented cleanup; eligible for
-    /// retry on later [`WorktreeManager::cleanup_ended`] passes.
+    /// bounded exponential-backoff retry on later [`WorktreeManager::cleanup_ended`] passes
+    /// until [`CLEANUP_ERROR_MAX_ATTEMPTS`] is reached.
     CleanupError,
+    /// A permanent cleanup error (such as a broken `.git` gitfile / missing gitdir) or a
+    /// transient error that exceeded [`CLEANUP_ERROR_MAX_ATTEMPTS`] parked this record;
+    /// left intact on disk and excluded from further automatic
+    /// [`WorktreeManager::cleanup_ended`] retries.
+    CleanupParked,
     #[serde(other)]
     Unknown,
 }
@@ -137,6 +246,40 @@ pub struct WorktreeRecord {
     pub last_used_at: Timestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cleanup_note: Option<String>,
+    /// Number of consecutive failed cleanup attempts for this worktree.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cleanup_attempts: u32,
+    /// Earliest timestamp at which [`WorktreeManager::cleanup_ended`] may retry a
+    /// [`WorktreeStatus::CleanupError`] record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cleanup_retry_at: Option<Timestamp>,
+    /// Last cleanup error message recorded in `worktree-events.jsonl`, used to deduplicate
+    /// identical repeated error trail records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_cleanup_error: Option<String>,
+}
+
+impl WorktreeRecord {
+    /// Returns `true` when this ended worktree record is eligible for an automatic cleanup
+    /// attempt at `now` (excluding parked `DirtySkipped` / `CleanupParked` records and
+    /// transient `CleanupError` records still within their retry backoff window).
+    #[must_use]
+    pub fn is_cleanup_due(&self, now: Timestamp) -> bool {
+        if matches!(
+            self.status,
+            WorktreeStatus::DirtySkipped | WorktreeStatus::CleanupParked
+        ) {
+            return false;
+        }
+        if self.status == WorktreeStatus::CleanupError
+            && self
+                .next_cleanup_retry_at
+                .is_some_and(|retry_at| now < retry_at)
+        {
+            return false;
+        }
+        true
+    }
 }
 
 /// Result of [`WorktreeManager::prepare_review`]: a created worktree plus how its base ref
@@ -175,13 +318,26 @@ pub enum CleanupOutcome {
         dirty_entries: Vec<String>,
         trail_path: PathBuf,
     },
-    /// Checking or removing the worktree failed: left untouched on disk and recorded in
-    /// `trail_path` (Trail Rule).
+    /// Checking or removing the worktree failed transiently: left untouched on disk,
+    /// scheduled for bounded backoff retry, and recorded on first occurrence (or cause
+    /// change) in `trail_path` (Trail Rule).
     SkippedError {
         id: String,
         path: PathBuf,
         branch: String,
         error: String,
+        trail_path: PathBuf,
+    },
+    /// Checking or removing the worktree failed permanently (e.g. broken `.git` gitfile) or
+    /// exceeded [`CLEANUP_ERROR_MAX_ATTEMPTS`]: left untouched on disk, parked as
+    /// [`WorktreeStatus::CleanupParked`], and recorded in `trail_path` (Trail Rule).
+    ParkedError {
+        id: String,
+        path: PathBuf,
+        branch: String,
+        error: String,
+        permanent: bool,
+        attempts: u32,
         trail_path: PathBuf,
     },
 }
@@ -346,6 +502,8 @@ pub struct WorktreeManager {
     home: Home,
     root: PathBuf,
     store: Arc<dyn WorktreeStore>,
+    #[cfg(test)]
+    cloner: BuildCacheCloner,
 }
 
 impl WorktreeManager {
@@ -371,7 +529,23 @@ impl WorktreeManager {
     /// `daemon.db`).
     pub fn with_store(home: Home, store: Arc<dyn WorktreeStore>) -> Self {
         let root = home.root().join("worktrees");
-        Self { home, root, store }
+        Self {
+            home,
+            root,
+            store,
+            #[cfg(test)]
+            cloner: BuildCacheCloner::CowOnly,
+        }
+    }
+
+    /// Test-only helper allowing orchestration tests on non-reflink filesystems (such as
+    /// Linux ext4 CI runners) to fall back to a copy when CoW reflink is unavailable.
+    /// Production always uses [`BuildCacheCloner::CowOnly`].
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_test_copy_fallback(mut self) -> Self {
+        self.cloner = BuildCacheCloner::TestCopyIfUnsupported;
+        self
     }
 
     pub fn root(&self) -> &Path {
@@ -424,6 +598,9 @@ impl WorktreeManager {
             created_at: now,
             last_used_at: now,
             cleanup_note: None,
+            cleanup_attempts: 0,
+            next_cleanup_retry_at: None,
+            last_cleanup_error: None,
         };
         // Write-before-act: record intent before git creates files on disk.
         self.store.upsert(record)?;
@@ -595,6 +772,9 @@ impl WorktreeManager {
                         "dirty worktree left intact ({dirty_count} entries); see {}",
                         trail_path.display()
                     ));
+                    record.cleanup_attempts = 0;
+                    record.next_cleanup_retry_at = None;
+                    record.last_cleanup_error = None;
                     self.store.upsert(record.clone())?;
                     tracing::warn!(
                         "worktree {} ({}) has {dirty_count} uncommitted/untracked entries; \
@@ -614,11 +794,16 @@ impl WorktreeManager {
             }
             Ok(out) => {
                 let error = format!("git status failed: {}", out.stderr.trim());
-                return self.record_cleanup_error(record, error, now).map(Some);
+                let permanent = is_permanent_cleanup_error(&error, &record.path);
+                return self
+                    .record_cleanup_error(record, error, permanent, now)
+                    .map(Some);
             }
             Err(err) => {
                 let error = format!("git status failed: {err:#}");
-                return self.record_cleanup_error(record, error, now).map(Some);
+                return self
+                    .record_cleanup_error(record, error, false, now)
+                    .map(Some);
             }
         }
 
@@ -655,11 +840,14 @@ impl WorktreeManager {
             }
             Ok(out) => {
                 let error = format!("git worktree remove failed: {}", out.stderr.trim());
-                self.record_cleanup_error(record, error, now).map(Some)
+                let permanent = is_permanent_cleanup_error(&error, &record.path);
+                self.record_cleanup_error(record, error, permanent, now)
+                    .map(Some)
             }
             Err(err) => {
                 let error = format!("git worktree remove failed: {err:#}");
-                self.record_cleanup_error(record, error, now).map(Some)
+                self.record_cleanup_error(record, error, false, now)
+                    .map(Some)
             }
         }
     }
@@ -733,32 +921,138 @@ impl WorktreeManager {
         &self,
         mut record: WorktreeRecord,
         error: String,
+        permanent: bool,
         now: Timestamp,
     ) -> Result<CleanupOutcome> {
-        let trail_path = state::append_worktree_event(
-            &self.home,
-            &serde_json::json!({
-                "at": now,
-                "action": "cleanup_skipped_error",
-                "id": record.id,
-                "repo_slug": record.repo_slug,
-                "repo_root": record.repo_root,
-                "path": record.path,
-                "branch": record.branch,
-                "base": record.base,
-                "error": error,
-            }),
-        )?;
+        let attempts = record.cleanup_attempts.saturating_add(1);
+        let should_park = permanent || attempts >= CLEANUP_ERROR_MAX_ATTEMPTS;
+        let same_error = record.last_cleanup_error.as_deref() == Some(error.as_str());
+
+        if should_park {
+            let reason = if permanent {
+                "permanent worktree cleanup error; parked without further automatic retries"
+                    .to_owned()
+            } else {
+                format!(
+                    "transient worktree cleanup error exceeded {CLEANUP_ERROR_MAX_ATTEMPTS} \
+                     attempts; parked without further automatic retries"
+                )
+            };
+            let already_parked_same_error =
+                record.status == WorktreeStatus::CleanupParked && same_error;
+            let trail_path = if already_parked_same_error {
+                tracing::debug!(
+                    "worktree {} ({}) cleanup remains parked with unchanged error ({error}); \
+                     skipping duplicate trail record",
+                    record.id,
+                    record.path.display(),
+                );
+                self.home.state_dir().join("worktree-events.jsonl")
+            } else {
+                let trail_path = state::append_worktree_event(
+                    &self.home,
+                    &serde_json::json!({
+                        "at": now,
+                        "action": "cleanup_parked_error",
+                        "id": record.id,
+                        "repo_slug": record.repo_slug,
+                        "repo_root": record.repo_root,
+                        "path": record.path,
+                        "branch": record.branch,
+                        "base": record.base,
+                        "error": error,
+                        "attempts": attempts,
+                        "max_attempts": CLEANUP_ERROR_MAX_ATTEMPTS,
+                        "permanent": permanent,
+                        "reason": reason,
+                    }),
+                )?;
+                tracing::warn!(
+                    "worktree {} ({}) cleanup parked ({reason}: {error}); left intact on disk \
+                     (trail: {})",
+                    record.id,
+                    record.path.display(),
+                    trail_path.display()
+                );
+                trail_path
+            };
+            record.status = WorktreeStatus::CleanupParked;
+            record.last_used_at = now;
+            record.cleanup_attempts = attempts;
+            record.next_cleanup_retry_at = None;
+            record.last_cleanup_error = Some(error.clone());
+            record.cleanup_note = Some(format!(
+                "cleanup parked ({}): {error}; see {}",
+                if permanent {
+                    "permanent error"
+                } else {
+                    "max retries reached"
+                },
+                trail_path.display()
+            ));
+            self.store.upsert(record.clone())?;
+            return Ok(CleanupOutcome::ParkedError {
+                id: record.id,
+                path: record.path,
+                branch: record.branch,
+                error,
+                permanent,
+                attempts,
+                trail_path,
+            });
+        }
+
+        let delay = cleanup_retry_delay(attempts);
+        let next_retry_at = now + delay;
+        let duplicate_error = record.status == WorktreeStatus::CleanupError && same_error;
+        let trail_path = if duplicate_error {
+            tracing::debug!(
+                "worktree {} ({}) cleanup retry {attempts}/{CLEANUP_ERROR_MAX_ATTEMPTS} failed \
+                 with unchanged error ({error}); next retry at {next_retry_at}",
+                record.id,
+                record.path.display(),
+            );
+            self.home.state_dir().join("worktree-events.jsonl")
+        } else {
+            let trail_path = state::append_worktree_event(
+                &self.home,
+                &serde_json::json!({
+                    "at": now,
+                    "action": "cleanup_skipped_error",
+                    "id": record.id,
+                    "repo_slug": record.repo_slug,
+                    "repo_root": record.repo_root,
+                    "path": record.path,
+                    "branch": record.branch,
+                    "base": record.base,
+                    "error": error,
+                    "attempt": attempts,
+                    "max_attempts": CLEANUP_ERROR_MAX_ATTEMPTS,
+                    "next_retry_at": next_retry_at,
+                    "permanent": false,
+                }),
+            )?;
+            tracing::warn!(
+                "worktree {} ({}) could not be removed (attempt \
+                 {attempts}/{CLEANUP_ERROR_MAX_ATTEMPTS}, next retry at {next_retry_at}: \
+                 {error}); left intact on disk (trail: {})",
+                record.id,
+                record.path.display(),
+                trail_path.display()
+            );
+            trail_path
+        };
         record.status = WorktreeStatus::CleanupError;
         record.last_used_at = now;
-        record.cleanup_note = Some(format!("{error}; see {}", trail_path.display()));
-        self.store.upsert(record.clone())?;
-        tracing::warn!(
-            "worktree {} ({}) could not be removed ({error}); left intact on disk (trail: {})",
-            record.id,
-            record.path.display(),
+        record.cleanup_attempts = attempts;
+        record.next_cleanup_retry_at = Some(next_retry_at);
+        record.last_cleanup_error = Some(error.clone());
+        record.cleanup_note = Some(format!(
+            "{error} (attempt {attempts}/{CLEANUP_ERROR_MAX_ATTEMPTS}, next retry at \
+             {next_retry_at}); see {}",
             trail_path.display()
-        );
+        ));
+        self.store.upsert(record.clone())?;
         Ok(CleanupOutcome::SkippedError {
             id: record.id,
             path: record.path,
@@ -769,8 +1063,10 @@ impl WorktreeManager {
     }
 
     /// Cleans up all tracked worktrees whose `id` is not in `active_ids` and that have not
-    /// been marked [`WorktreeStatus::DirtySkipped`] (transient [`WorktreeStatus::CleanupError`]
-    /// records are retried automatically).
+    /// been parked in [`WorktreeStatus::DirtySkipped`] or [`WorktreeStatus::CleanupParked`].
+    /// Transient [`WorktreeStatus::CleanupError`] records are retried automatically once
+    /// their exponential backoff (`next_cleanup_retry_at`) has elapsed, up to
+    /// [`CLEANUP_ERROR_MAX_ATTEMPTS`] attempts before parking.
     pub async fn cleanup_ended(
         &self,
         active_ids: &BTreeSet<String>,
@@ -778,7 +1074,7 @@ impl WorktreeManager {
     ) -> Result<Vec<CleanupOutcome>> {
         let mut outcomes = Vec::new();
         for record in self.store.list()? {
-            if active_ids.contains(&record.id) || record.status == WorktreeStatus::DirtySkipped {
+            if active_ids.contains(&record.id) || !record.is_cleanup_due(now) {
                 continue;
             }
             if let Some(outcome) = self.cleanup(&record.id, now).await? {
@@ -787,6 +1083,733 @@ impl WorktreeManager {
         }
         Ok(outcomes)
     }
+
+    /// Root directory for per-task CoW build caches (`$BOARD_HOME/worktrees/.build-cache`).
+    pub fn build_cache_root(&self) -> PathBuf {
+        self.root.join(BUILD_CACHE_DIR_NAME)
+    }
+
+    fn task_build_cache_slot(&self, repo_slug: &str, task_id: &TaskId) -> PathBuf {
+        self.build_cache_root()
+            .join(safe_segment(repo_slug))
+            .join(safe_segment(task_id.as_str()))
+    }
+
+    /// Returns a [`BuildCacheCandidate`] pointing to a task's stashed `target/` build cache
+    /// when present and readable.
+    pub fn task_build_cache_candidate(
+        &self,
+        repo_slug: &str,
+        task_id: &TaskId,
+    ) -> Option<BuildCacheCandidate> {
+        let slot = self.task_build_cache_slot(repo_slug, task_id);
+        let target_dir = slot.join("target");
+        let meta_raw = std::fs::read_to_string(slot.join("meta.json")).ok()?;
+        let meta: BuildCacheMeta = serde_json::from_str(&meta_raw).ok()?;
+        let target_meta = std::fs::symlink_metadata(&target_dir).ok()?;
+        if !target_meta.file_type().is_dir() {
+            return None;
+        }
+        Some(BuildCacheCandidate {
+            target_dir,
+            source_label: format!(
+                "stashed {} cache ({})",
+                meta.source_kind, meta.source_run_id
+            ),
+            updated_at: meta.updated_at,
+        })
+    }
+
+    /// CoW-clones `<worktree_path>/target` into `$BOARD_HOME/worktrees/.build-cache/<repo>/<task>/target`
+    /// before an ended worker or review worktree is removed, so a subsequent review or re-review
+    /// can still seed its own isolated CoW clone even after worktree cleanup.
+    ///
+    /// Never copies source files (only `target/`), never shares a mutable `target/`, and
+    /// refuses to perform a physical byte copy when the filesystem does not support CoW.
+    pub async fn stash_build_cache(
+        &self,
+        repo_slug: &str,
+        task_id: &TaskId,
+        worktree_path: &Path,
+        source_kind: &str,
+        source_run_id: &str,
+        now: Timestamp,
+    ) -> Result<BuildCacheStashOutcome> {
+        let src_target = worktree_path.join("target");
+        match tokio::fs::symlink_metadata(&src_target).await {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => return Ok(BuildCacheStashOutcome::NoTarget),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(BuildCacheStashOutcome::NoTarget);
+            }
+            Err(err) => {
+                return Ok(BuildCacheStashOutcome::Failed {
+                    error: format!("inspecting {}: {err}", src_target.display()),
+                });
+            }
+        }
+        if !dir_is_non_empty(&src_target).await {
+            return Ok(BuildCacheStashOutcome::NoTarget);
+        }
+
+        let slot = self.task_build_cache_slot(repo_slug, task_id);
+        tokio::fs::create_dir_all(&slot)
+            .await
+            .with_context(|| format!("creating build cache slot {}", slot.display()))?;
+
+        let seq = COW_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let staged = slot.join(format!(".target.stash-{pid}-{seq}"));
+        let outcome = self.clone_dir(&src_target, &staged).await;
+        match outcome {
+            CowCloneOutcome::Cloned => {}
+            CowCloneOutcome::SourceMissing | CowCloneOutcome::SourceEmpty => {
+                let _ = tokio::fs::remove_dir_all(&staged).await;
+                return Ok(BuildCacheStashOutcome::NoTarget);
+            }
+            CowCloneOutcome::Unsupported { reason } => {
+                let _ = tokio::fs::remove_dir_all(&staged).await;
+                let _ = state::append_worktree_event(
+                    &self.home,
+                    &serde_json::json!({
+                        "at": now,
+                        "action": "build_cache_stash_skipped",
+                        "task_id": task_id,
+                        "repo_slug": repo_slug,
+                        "source_kind": source_kind,
+                        "source_run_id": source_run_id,
+                        "source_target": src_target,
+                        "reason": reason,
+                    }),
+                );
+                return Ok(BuildCacheStashOutcome::Unsupported { reason });
+            }
+            CowCloneOutcome::SkippedInvalidSource { reason } => {
+                let _ = tokio::fs::remove_dir_all(&staged).await;
+                return Ok(BuildCacheStashOutcome::Failed { error: reason });
+            }
+            CowCloneOutcome::DestinationExists => {
+                let _ = tokio::fs::remove_dir_all(&staged).await;
+                return Ok(BuildCacheStashOutcome::Failed {
+                    error: format!("staging path {} unexpectedly existed", staged.display()),
+                });
+            }
+            CowCloneOutcome::Failed { error } => {
+                let _ = tokio::fs::remove_dir_all(&staged).await;
+                let _ = state::append_worktree_event(
+                    &self.home,
+                    &serde_json::json!({
+                        "at": now,
+                        "action": "build_cache_stash_failed",
+                        "task_id": task_id,
+                        "repo_slug": repo_slug,
+                        "source_kind": source_kind,
+                        "source_run_id": source_run_id,
+                        "source_target": src_target,
+                        "error": error,
+                    }),
+                );
+                return Ok(BuildCacheStashOutcome::Failed { error });
+            }
+        }
+
+        let live_target = slot.join("target");
+        let old_target = slot.join(format!(".target.old-{pid}-{seq}"));
+        let moved_old = if tokio::fs::symlink_metadata(&live_target).await.is_ok() {
+            match tokio::fs::rename(&live_target, &old_target).await {
+                Ok(()) => true,
+                Err(err) => {
+                    let _ = tokio::fs::remove_dir_all(&staged).await;
+                    let error = format!(
+                        "moving previous cache {} aside: {err}",
+                        live_target.display()
+                    );
+                    return Ok(BuildCacheStashOutcome::Failed { error });
+                }
+            }
+        } else {
+            false
+        };
+
+        if let Err(err) = tokio::fs::rename(&staged, &live_target).await {
+            let _ = tokio::fs::remove_dir_all(&staged).await;
+            if moved_old {
+                let _ = tokio::fs::rename(&old_target, &live_target).await;
+            }
+            let error = format!("activating stashed cache {}: {err}", live_target.display());
+            return Ok(BuildCacheStashOutcome::Failed { error });
+        }
+        if moved_old {
+            let _ = tokio::fs::remove_dir_all(&old_target).await;
+        }
+
+        let meta = BuildCacheMeta {
+            task_id: task_id.clone(),
+            repo_slug: repo_slug.to_owned(),
+            source_kind: source_kind.to_owned(),
+            source_run_id: source_run_id.to_owned(),
+            updated_at: now,
+        };
+        let meta_tmp = slot.join(format!(".meta.json.tmp-{pid}-{seq}"));
+        let meta_bytes = serde_json::to_vec_pretty(&meta)?;
+        tokio::fs::write(&meta_tmp, meta_bytes)
+            .await
+            .with_context(|| format!("writing {}", meta_tmp.display()))?;
+        tokio::fs::rename(&meta_tmp, slot.join("meta.json"))
+            .await
+            .with_context(|| format!("activating {}", slot.join("meta.json").display()))?;
+
+        let _ = state::append_worktree_event(
+            &self.home,
+            &serde_json::json!({
+                "at": now,
+                "action": "build_cache_stashed",
+                "task_id": task_id,
+                "repo_slug": repo_slug,
+                "source_kind": source_kind,
+                "source_run_id": source_run_id,
+                "source_target": src_target,
+                "cache_target": live_target,
+            }),
+        );
+        let _ = self.prune_build_cache(now).await;
+        Ok(BuildCacheStashOutcome::Stashed {
+            cache_target: live_target,
+        })
+    }
+
+    /// Seeds `<dst_worktree>/target` by CoW-cloning the first valid candidate `target/`
+    /// directory in `candidates` (which callers order newest-first).
+    ///
+    /// Guarantees:
+    /// - Only clones a directory literally named `target` (never source files).
+    /// - Never clones from `dst_worktree` itself or from the shared `repo_root`.
+    /// - Never shares a mutable `target/` across worktrees.
+    /// - Falls back cleanly (`BuildCacheSeedOutcome::NotSeeded`) with zero partial files when
+    ///   no candidate exists or CoW cloning is unsupported.
+    pub async fn seed_review_target(
+        &self,
+        dst_worktree: &Path,
+        repo_root: &Path,
+        candidates: &[BuildCacheCandidate],
+        now: Timestamp,
+    ) -> Result<BuildCacheSeedOutcome> {
+        let dst_target = dst_worktree.join("target");
+        if tokio::fs::symlink_metadata(&dst_target).await.is_ok() {
+            return Ok(BuildCacheSeedOutcome::NotSeeded {
+                reason: format!("destination {} already exists", dst_target.display()),
+            });
+        }
+        let canon_dst = std::fs::canonicalize(dst_worktree).ok();
+        let canon_repo = std::fs::canonicalize(repo_root).ok();
+        let mut last_reason = "no prior worker or review target/ directory available".to_owned();
+
+        for candidate in candidates {
+            if candidate.target_dir.file_name() != Some(OsStr::new("target")) {
+                continue;
+            }
+            let Some(parent) = candidate.target_dir.parent() else {
+                continue;
+            };
+            let canon_parent = std::fs::canonicalize(parent).ok();
+            if same_path(
+                parent,
+                dst_worktree,
+                canon_parent.as_deref(),
+                canon_dst.as_deref(),
+            ) || same_path(
+                parent,
+                repo_root,
+                canon_parent.as_deref(),
+                canon_repo.as_deref(),
+            ) {
+                continue;
+            }
+            match self.clone_dir(&candidate.target_dir, &dst_target).await {
+                CowCloneOutcome::Cloned => {
+                    let _ = state::append_worktree_event(
+                        &self.home,
+                        &serde_json::json!({
+                            "at": now,
+                            "action": "build_cache_seeded",
+                            "dst_worktree": dst_worktree,
+                            "dst_target": dst_target,
+                            "source_target": candidate.target_dir,
+                            "source_label": candidate.source_label,
+                            "source_updated_at": candidate.updated_at,
+                        }),
+                    );
+                    return Ok(BuildCacheSeedOutcome::Seeded {
+                        source_target: candidate.target_dir.clone(),
+                        source_label: candidate.source_label.clone(),
+                    });
+                }
+                CowCloneOutcome::SourceMissing | CowCloneOutcome::SourceEmpty => {
+                    continue;
+                }
+                CowCloneOutcome::DestinationExists => {
+                    return Ok(BuildCacheSeedOutcome::NotSeeded {
+                        reason: format!("destination {} already exists", dst_target.display()),
+                    });
+                }
+                CowCloneOutcome::SkippedInvalidSource { reason } => {
+                    last_reason = reason;
+                    continue;
+                }
+                CowCloneOutcome::Unsupported { reason } => {
+                    let _ = state::append_worktree_event(
+                        &self.home,
+                        &serde_json::json!({
+                            "at": now,
+                            "action": "build_cache_seed_skipped",
+                            "dst_worktree": dst_worktree,
+                            "source_target": candidate.target_dir,
+                            "source_label": candidate.source_label,
+                            "reason": reason,
+                        }),
+                    );
+                    last_reason = reason;
+                    continue;
+                }
+                CowCloneOutcome::Failed { error } => {
+                    let _ = state::append_worktree_event(
+                        &self.home,
+                        &serde_json::json!({
+                            "at": now,
+                            "action": "build_cache_seed_failed",
+                            "dst_worktree": dst_worktree,
+                            "source_target": candidate.target_dir,
+                            "source_label": candidate.source_label,
+                            "error": error,
+                        }),
+                    );
+                    last_reason = error;
+                    continue;
+                }
+            }
+        }
+
+        Ok(BuildCacheSeedOutcome::NotSeeded {
+            reason: last_reason,
+        })
+    }
+
+    /// Removes a task's stashed build-cache slot (e.g. once the task finishes).
+    pub async fn remove_task_build_cache(&self, repo_slug: &str, task_id: &TaskId) -> Result<bool> {
+        let slot = self.task_build_cache_slot(repo_slug, task_id);
+        match tokio::fs::remove_dir_all(&slot).await {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err).with_context(|| format!("removing {}", slot.display())),
+        }
+    }
+
+    /// Evicts expired build-cache entries (older than [`BUILD_CACHE_TTL`]) and enforces
+    /// [`BUILD_CACHE_MAX_PER_REPO`] newest entries per repository slug.
+    pub async fn prune_build_cache(&self, now: Timestamp) -> Result<usize> {
+        let root = self.build_cache_root();
+        let mut repos = match tokio::fs::read_dir(&root).await {
+            Ok(rd) => rd,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(err) => return Err(err).with_context(|| format!("reading {}", root.display())),
+        };
+        let mut removed = 0usize;
+        while let Some(repo_entry) = repos.next_entry().await? {
+            let repo_dir = repo_entry.path();
+            if !repo_entry.file_type().await?.is_dir() {
+                continue;
+            }
+            let mut entries = tokio::fs::read_dir(&repo_dir).await?;
+            let mut live: Vec<(Timestamp, PathBuf)> = Vec::new();
+            while let Some(slot_entry) = entries.next_entry().await? {
+                let slot_path = slot_entry.path();
+                if !slot_entry.file_type().await?.is_dir() {
+                    continue;
+                }
+                let meta_path = slot_path.join("meta.json");
+                let parsed = tokio::fs::read_to_string(&meta_path)
+                    .await
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<BuildCacheMeta>(&raw).ok());
+                let Some(meta) = parsed else {
+                    if tokio::fs::remove_dir_all(&slot_path).await.is_ok() {
+                        removed += 1;
+                    }
+                    continue;
+                };
+                if now - meta.updated_at >= BUILD_CACHE_TTL {
+                    if tokio::fs::remove_dir_all(&slot_path).await.is_ok() {
+                        removed += 1;
+                    }
+                } else {
+                    live.push((meta.updated_at, slot_path));
+                }
+            }
+            if live.len() > BUILD_CACHE_MAX_PER_REPO {
+                live.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+                for (_, stale_path) in live.into_iter().skip(BUILD_CACHE_MAX_PER_REPO) {
+                    if tokio::fs::remove_dir_all(&stale_path).await.is_ok() {
+                        removed += 1;
+                    }
+                }
+            }
+        }
+        Ok(removed)
+    }
+
+    async fn clone_dir(&self, src: &Path, dst: &Path) -> CowCloneOutcome {
+        let outcome = cow_clone_dir(src, dst).await;
+        #[cfg(test)]
+        if self.cloner == BuildCacheCloner::TestCopyIfUnsupported
+            && matches!(outcome, CowCloneOutcome::Unsupported { .. })
+        {
+            return test_plain_copy_dir(src, dst).await;
+        }
+        outcome
+    }
+}
+
+fn same_path(a: &Path, b: &Path, canon_a: Option<&Path>, canon_b: Option<&Path>) -> bool {
+    if let (Some(ca), Some(cb)) = (canon_a, canon_b) {
+        return ca == cb;
+    }
+    a == b
+}
+
+async fn dir_is_non_empty(path: &Path) -> bool {
+    match tokio::fs::read_dir(path).await {
+        Ok(mut rd) => matches!(rd.next_entry().await, Ok(Some(_))),
+        Err(_) => false,
+    }
+}
+
+/// Atomically copy-on-write clones directory `src` to `dst` using platform CoW primitives
+/// ONLY (APFS `cp -c -a` after verifying same-device APFS on macOS; `cp --reflink=always -a`
+/// on Linux).
+///
+/// Guarantees:
+/// - Never follows a symlinked `src` directory.
+/// - Never falls back to a multi-GB physical byte copy when CoW is unavailable.
+/// - Stages into a hidden sibling directory and renames atomically into `dst`, cleaning up
+///   the staging directory on any failure or timeout so `dst` is never left half-populated.
+pub async fn cow_clone_dir(src: &Path, dst: &Path) -> CowCloneOutcome {
+    let src_meta = match tokio::fs::symlink_metadata(src).await {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return CowCloneOutcome::SourceMissing;
+        }
+        Err(err) => {
+            return CowCloneOutcome::Failed {
+                error: format!("stat {}: {err}", src.display()),
+            };
+        }
+    };
+    if !src_meta.file_type().is_dir() {
+        return CowCloneOutcome::SkippedInvalidSource {
+            reason: format!("{} is not a real directory", src.display()),
+        };
+    }
+    if !dir_is_non_empty(src).await {
+        return CowCloneOutcome::SourceEmpty;
+    }
+    if tokio::fs::symlink_metadata(dst).await.is_ok() {
+        return CowCloneOutcome::DestinationExists;
+    }
+    let Some(dst_parent) = dst.parent() else {
+        return CowCloneOutcome::Failed {
+            error: format!("destination {} has no parent directory", dst.display()),
+        };
+    };
+    let dst_parent_meta = match tokio::fs::metadata(dst_parent).await {
+        Ok(meta) if meta.is_dir() => meta,
+        Ok(_) => {
+            return CowCloneOutcome::Failed {
+                error: format!(
+                    "destination parent {} is not a directory",
+                    dst_parent.display()
+                ),
+            };
+        }
+        Err(err) => {
+            return CowCloneOutcome::Failed {
+                error: format!("stat {}: {err}", dst_parent.display()),
+            };
+        }
+    };
+
+    if let (Ok(canon_src), Ok(canon_dst_parent)) = (
+        std::fs::canonicalize(src),
+        std::fs::canonicalize(dst_parent),
+    ) && (canon_dst_parent == canon_src || canon_dst_parent.starts_with(&canon_src))
+    {
+        return CowCloneOutcome::SkippedInvalidSource {
+            reason: format!(
+                "destination parent {} is inside source {}",
+                dst_parent.display(),
+                src.display()
+            ),
+        };
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if src_meta.dev() != dst_parent_meta.dev() {
+            return CowCloneOutcome::Unsupported {
+                reason: format!(
+                    "source {} and destination {} are on different filesystems",
+                    src.display(),
+                    dst_parent.display()
+                ),
+            };
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        match is_apfs_path(dst_parent).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return CowCloneOutcome::Unsupported {
+                    reason: format!("{} is not on an APFS filesystem", dst_parent.display()),
+                };
+            }
+            Err(err) => {
+                return CowCloneOutcome::Unsupported {
+                    reason: format!(
+                        "could not confirm APFS for {}: {err:#}",
+                        dst_parent.display()
+                    ),
+                };
+            }
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (src, dst, dst_parent);
+        return CowCloneOutcome::Unsupported {
+            reason: "CoW directory cloning is only supported on macOS APFS and Linux reflink filesystems"
+                .to_owned(),
+        };
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let seq = COW_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let file_name = dst.file_name().and_then(|n| n.to_str()).unwrap_or("target");
+        let staging = dst_parent.join(format!(".{file_name}.cow-seed-{pid}-{seq}"));
+        let _ = tokio::fs::remove_dir_all(&staging).await;
+
+        let mut cmd = tokio::process::Command::new("cp");
+        #[cfg(target_os = "macos")]
+        {
+            cmd.args(["-c", "-a", "--"]);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            cmd.args(["--reflink=always", "-a", "--"]);
+        }
+        cmd.arg(src)
+            .arg(&staging)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env("LC_ALL", "C")
+            .kill_on_drop(true);
+
+        let child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                return CowCloneOutcome::Failed {
+                    error: format!("spawning cp for CoW clone: {err}"),
+                };
+            }
+        };
+        let out = match tokio::time::timeout(COW_CLONE_TIMEOUT, child.wait_with_output()).await {
+            Ok(Ok(out)) => out,
+            Ok(Err(err)) => {
+                let _ = tokio::fs::remove_dir_all(&staging).await;
+                return CowCloneOutcome::Failed {
+                    error: format!("running cp for CoW clone: {err}"),
+                };
+            }
+            Err(_) => {
+                let _ = tokio::fs::remove_dir_all(&staging).await;
+                return CowCloneOutcome::Failed {
+                    error: format!(
+                        "CoW clone from {} to {} timed out after {}s",
+                        src.display(),
+                        dst.display(),
+                        COW_CLONE_TIMEOUT.as_secs()
+                    ),
+                };
+            }
+        };
+        if !out.status.success() {
+            let _ = tokio::fs::remove_dir_all(&staging).await;
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            if is_cow_unsupported_stderr(&stderr) {
+                return CowCloneOutcome::Unsupported {
+                    reason: if stderr.is_empty() {
+                        "filesystem does not support CoW reflinks".to_owned()
+                    } else {
+                        stderr
+                    },
+                };
+            }
+            return CowCloneOutcome::Failed {
+                error: if stderr.is_empty() {
+                    format!("cp exited with status {}", out.status)
+                } else {
+                    format!("cp failed: {stderr}")
+                },
+            };
+        }
+        if let Err(err) = tokio::fs::rename(&staging, dst).await {
+            let _ = tokio::fs::remove_dir_all(&staging).await;
+            return CowCloneOutcome::Failed {
+                error: format!("moving staged clone into {}: {err}", dst.display()),
+            };
+        }
+        CowCloneOutcome::Cloned
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn is_apfs_path(path: &Path) -> Result<bool> {
+    let child = tokio::process::Command::new("df")
+        .args(["-T", "apfs"])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .env("LC_ALL", "C")
+        .kill_on_drop(true)
+        .spawn()
+        .context("spawning df -T apfs")?;
+    let out = tokio::time::timeout(LOCAL.limit, child.wait_with_output())
+        .await
+        .context("df -T apfs timed out")?
+        .context("waiting for df -T apfs")?;
+    Ok(out.status.success())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn is_cow_unsupported_stderr(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("operation not supported")
+        || lower.contains("function not implemented")
+        || lower.contains("invalid cross-device link")
+        || lower.contains("failed to clone")
+        || lower.contains("reflink")
+}
+
+#[cfg(test)]
+async fn test_plain_copy_dir(src: &Path, dst: &Path) -> CowCloneOutcome {
+    let Some(dst_parent) = dst.parent() else {
+        return CowCloneOutcome::Failed {
+            error: format!("destination {} has no parent", dst.display()),
+        };
+    };
+    let seq = COW_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let staging = dst_parent.join(format!(".target.test-copy-{pid}-{seq}"));
+    let _ = tokio::fs::remove_dir_all(&staging).await;
+    let out = tokio::process::Command::new("cp")
+        .args(["-a", "--"])
+        .arg(src)
+        .arg(&staging)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .output()
+        .await;
+    match out {
+        Ok(out) if out.status.success() => match tokio::fs::rename(&staging, dst).await {
+            Ok(()) => CowCloneOutcome::Cloned,
+            Err(err) => {
+                let _ = tokio::fs::remove_dir_all(&staging).await;
+                CowCloneOutcome::Failed {
+                    error: format!("rename staged copy: {err}"),
+                }
+            }
+        },
+        Ok(out) => {
+            let _ = tokio::fs::remove_dir_all(&staging).await;
+            CowCloneOutcome::Failed {
+                error: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+            }
+        }
+        Err(err) => {
+            let _ = tokio::fs::remove_dir_all(&staging).await;
+            CowCloneOutcome::Failed {
+                error: err.to_string(),
+            }
+        }
+    }
+}
+
+/// Computes exponential backoff for transient cleanup attempt `attempts` (1-indexed),
+/// starting at [`CLEANUP_ERROR_BACKOFF_FIRST`] and capped at [`CLEANUP_ERROR_BACKOFF_MAX`].
+fn cleanup_retry_delay(attempts: u32) -> TimeDelta {
+    let shift = attempts.saturating_sub(1).min(16);
+    let secs = CLEANUP_ERROR_BACKOFF_FIRST
+        .num_seconds()
+        .saturating_mul(1i64 << shift)
+        .min(CLEANUP_ERROR_BACKOFF_MAX.num_seconds());
+    TimeDelta::seconds(secs)
+}
+
+/// Classifies a non-zero `git` cleanup failure as permanent (a structural/metadata defect
+/// such as a broken `.git` gitfile, missing gitdir, or unregistered worktree directory that
+/// retrying `git status` / `git worktree remove` cannot heal on its own).
+fn is_permanent_cleanup_error(error: &str, worktree_path: &Path) -> bool {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("gitfile does not point to a valid repository")
+        || lower.contains("invalid gitfile format")
+        || lower.contains("not a git repository")
+        || lower.contains("is not a working tree")
+        || lower.contains("is not a valid git worktree")
+        || lower.contains("does not point to a valid repository")
+    {
+        return true;
+    }
+    has_broken_gitfile(worktree_path)
+}
+
+/// Returns `true` when `<worktree_path>/.git` is a regular gitfile that is malformed or
+/// points to a `gitdir:` target that does not exist (`NotFound` only, so permission errors
+/// such as macOS TCC denials are never misclassified as permanent).
+fn has_broken_gitfile(worktree_path: &Path) -> bool {
+    let dot_git = worktree_path.join(".git");
+    let Ok(meta) = std::fs::symlink_metadata(&dot_git) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let Ok(raw) = std::fs::read_to_string(&dot_git) else {
+        return false;
+    };
+    let Some(target) = raw.trim().strip_prefix("gitdir:").map(str::trim) else {
+        return true;
+    };
+    if target.is_empty() {
+        return true;
+    }
+    let target_path = Path::new(target);
+    let resolved = if target_path.is_absolute() {
+        target_path.to_path_buf()
+    } else {
+        worktree_path.join(target_path)
+    };
+    matches!(
+        std::fs::symlink_metadata(&resolved),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound
+    )
 }
 
 /// Whether `branch` is a daemon-created ephemeral review branch (`review/<task>...`) that
@@ -1096,6 +2119,220 @@ pub async fn worker_worktree_with_base(
     now: Timestamp,
 ) -> Result<Option<NewWorktree>> {
     new_worktree_with_base(project, worker_branch(task), base_branch, now).await
+}
+
+/// What existing branch [`worker_worktree_with_target`] should try to fetch from `origin`
+/// before falling back to the repository's configured working branch or default base.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerTarget<'a> {
+    /// An open same-repo pull request's head branch.
+    PullRequest(&'a str),
+    /// Candidate remote task branches (for example a previously noted worker branch and/or
+    /// `task/<id>`) when no pull request is recorded yet (and not `pr: none`).
+    TaskBranches(&'a [String]),
+    /// No existing PR or remote task branch should be reused (for example `pr: none`, a
+    /// merged/closed/cross-repository/invalid PR, or a fresh start on the default base).
+    None,
+}
+
+/// How [`worker_worktree_with_target`] chose its worktree's base ref.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerBase {
+    /// Started on the open pull request's head branch (`origin/<head>`).
+    PullRequest,
+    /// Started on an existing remote task branch (`origin/<branch>`).
+    TaskBranch,
+    /// Fell back to the repository's configured working branch or default base.
+    DefaultBase,
+}
+
+/// The worktree prepared for a worker, and how its base ref was chosen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerWorktree {
+    pub worktree: NewWorktree,
+    pub source: WorkerBase,
+    /// Fetch failure message when fetching an existing PR/task branch (or default base)
+    /// failed, whether worktree setup reused an existing local `origin/<head>` tracking ref
+    /// or fell back to `default_base`.
+    pub fetch_error: Option<String>,
+}
+
+/// Like [`worker_worktree_with_base`], first trying `target` (an open same-repo PR head
+/// branch or an existing remote task branch on `origin`) so reopened tasks keep their prior
+/// commits instead of starting over from the default base.
+///
+/// If fetching the existing PR/task branch fails, logs a `tracing::warn!` and falls back to
+/// an existing local `origin/<head>` remote-tracking ref when present, or otherwise to
+/// `base_branch` / `default_base`.
+pub async fn worker_worktree_with_target(
+    project: &Path,
+    task: &TaskId,
+    target: WorkerTarget<'_>,
+    base_branch: Option<&str>,
+    now: Timestamp,
+) -> Result<Option<WorkerWorktree>> {
+    if !is_repo_top(project).await? {
+        return Ok(None);
+    }
+    match target {
+        WorkerTarget::PullRequest(head) => {
+            if !valid_branch_name(head) {
+                let err = format!("invalid PR head branch name {head:?}");
+                tracing::warn!("{err} for {task}; falling back to default base");
+                let (base, _) = resolve_base_with_fetch(project, base_branch).await?;
+                let branch = unique_branch(project, worker_branch(task), now).await?;
+                return Ok(Some(WorkerWorktree {
+                    worktree: NewWorktree { base, branch },
+                    source: WorkerBase::DefaultBase,
+                    fetch_error: Some(err),
+                }));
+            }
+            let remote_ref = format!("origin/{head}");
+            let remote_full = format!("refs/remotes/origin/{head}");
+            let refspec = format!("+refs/heads/{head}:{remote_full}");
+            let err = match git(project, &["fetch", "--quiet", "origin", &refspec], FETCH).await {
+                Ok(out) if out.ok => {
+                    if has_ref(project, &remote_full).await? {
+                        let branch = unique_branch(project, worker_branch(task), now).await?;
+                        return Ok(Some(WorkerWorktree {
+                            worktree: NewWorktree {
+                                base: remote_ref,
+                                branch,
+                            },
+                            source: WorkerBase::PullRequest,
+                            fetch_error: None,
+                        }));
+                    }
+                    format!(
+                        "fetching {remote_ref} in {} succeeded without creating {remote_full}",
+                        project.display()
+                    )
+                }
+                Ok(out) => format!(
+                    "fetching {remote_ref} in {}: {}",
+                    project.display(),
+                    out.stderr.trim()
+                ),
+                Err(err) => format!("fetching {remote_ref} in {}: {err:#}", project.display()),
+            };
+            if has_ref(project, &remote_full).await? {
+                tracing::warn!(
+                    "{err}; starting worker for {task} from existing local {remote_ref}"
+                );
+                let branch = unique_branch(project, worker_branch(task), now).await?;
+                return Ok(Some(WorkerWorktree {
+                    worktree: NewWorktree {
+                        base: remote_ref,
+                        branch,
+                    },
+                    source: WorkerBase::PullRequest,
+                    fetch_error: Some(err),
+                }));
+            }
+            tracing::warn!("{err}; falling back to default base for {task}");
+            let (base, _) = resolve_base_with_fetch(project, base_branch).await?;
+            let branch = unique_branch(project, worker_branch(task), now).await?;
+            Ok(Some(WorkerWorktree {
+                worktree: NewWorktree { base, branch },
+                source: WorkerBase::DefaultBase,
+                fetch_error: Some(err),
+            }))
+        }
+        WorkerTarget::TaskBranches(candidates) => {
+            let mut seen = BTreeSet::new();
+            let valid_candidates: Vec<&str> = candidates
+                .iter()
+                .map(String::as_str)
+                .filter(|name| valid_branch_name(name) && seen.insert(*name))
+                .collect();
+            if !valid_candidates.is_empty() && has_origin_remote(project).await? {
+                for (idx, head) in valid_candidates.iter().enumerate() {
+                    let remote_ref = format!("origin/{head}");
+                    let remote_full = format!("refs/remotes/origin/{head}");
+                    let refspec = format!("+refs/heads/{head}:{remote_full}");
+                    let err = match git(project, &["fetch", "--quiet", "origin", &refspec], FETCH)
+                        .await
+                    {
+                        Ok(out) if out.ok => {
+                            if has_ref(project, &remote_full).await? {
+                                let branch =
+                                    unique_branch(project, worker_branch(task), now).await?;
+                                return Ok(Some(WorkerWorktree {
+                                    worktree: NewWorktree {
+                                        base: remote_ref,
+                                        branch,
+                                    },
+                                    source: WorkerBase::TaskBranch,
+                                    fetch_error: None,
+                                }));
+                            }
+                            format!(
+                                "fetching {remote_ref} in {} succeeded without creating {remote_full}",
+                                project.display()
+                            )
+                        }
+                        Ok(out) if is_missing_remote_ref(&out.stderr) => {
+                            continue;
+                        }
+                        Ok(out) => format!(
+                            "fetching {remote_ref} in {}: {}",
+                            project.display(),
+                            out.stderr.trim()
+                        ),
+                        Err(err) => {
+                            format!("fetching {remote_ref} in {}: {err:#}", project.display())
+                        }
+                    };
+                    // Remote fetch failed for a reason other than the ref not existing (e.g.
+                    // offline/broken remote or timeout). Reuse an existing local remote-tracking
+                    // ref for this or any remaining candidate rather than silently discarding
+                    // prior work or triggering another slow fetch against the same remote.
+                    for fallback_head in &valid_candidates[idx..] {
+                        let fallback_full = format!("refs/remotes/origin/{fallback_head}");
+                        if has_ref(project, &fallback_full).await? {
+                            let fallback_ref = format!("origin/{fallback_head}");
+                            tracing::warn!(
+                                "{err}; starting worker for {task} from existing local {fallback_ref}"
+                            );
+                            let branch = unique_branch(project, worker_branch(task), now).await?;
+                            return Ok(Some(WorkerWorktree {
+                                worktree: NewWorktree {
+                                    base: fallback_ref,
+                                    branch,
+                                },
+                                source: WorkerBase::TaskBranch,
+                                fetch_error: Some(err),
+                            }));
+                        }
+                    }
+                    tracing::warn!("{err}; falling back to default base for {task}");
+                    let (base, _) = resolve_base_with_fetch(project, base_branch).await?;
+                    let branch = unique_branch(project, worker_branch(task), now).await?;
+                    return Ok(Some(WorkerWorktree {
+                        worktree: NewWorktree { base, branch },
+                        source: WorkerBase::DefaultBase,
+                        fetch_error: Some(err),
+                    }));
+                }
+            }
+            let (base, default_fetch_error) = resolve_base_with_fetch(project, base_branch).await?;
+            let branch = unique_branch(project, worker_branch(task), now).await?;
+            Ok(Some(WorkerWorktree {
+                worktree: NewWorktree { base, branch },
+                source: WorkerBase::DefaultBase,
+                fetch_error: default_fetch_error,
+            }))
+        }
+        WorkerTarget::None => {
+            let (base, default_fetch_error) = resolve_base_with_fetch(project, base_branch).await?;
+            let branch = unique_branch(project, worker_branch(task), now).await?;
+            Ok(Some(WorkerWorktree {
+                worktree: NewWorktree { base, branch },
+                source: WorkerBase::DefaultBase,
+                fetch_error: default_fetch_error,
+            }))
+        }
+    }
 }
 
 /// The branch the review judge of `task` runs on when it is free.
@@ -1457,6 +2694,17 @@ async fn default_base_with_fetch(project: &Path) -> Result<(String, Option<Strin
 async fn has_ref(project: &Path, full: &str) -> Result<bool> {
     let out = git(project, &["rev-parse", "--verify", "--quiet", full], LOCAL).await?;
     Ok(out.ok)
+}
+
+async fn has_origin_remote(project: &Path) -> Result<bool> {
+    let out = git(project, &["remote", "get-url", "origin"], LOCAL).await?;
+    Ok(out.ok)
+}
+
+/// Whether `git fetch` failed solely because the requested ref does not exist on the remote
+/// (`LC_ALL=C` is forced by [`git`]).
+fn is_missing_remote_ref(stderr: &str) -> bool {
+    stderr.contains("couldn't find remote ref")
 }
 
 struct GitOutput {
@@ -2733,6 +3981,9 @@ mod tests {
             created_at: at(),
             last_used_at: at(),
             cleanup_note: None,
+            cleanup_attempts: 0,
+            next_cleanup_retry_at: None,
+            last_cleanup_error: None,
         };
         manager.store().upsert(bad_record.clone()).unwrap();
         let bad_outcome = manager
@@ -2864,5 +4115,1235 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(normalized, "review/agent-board-818-20261127-120130");
+    }
+
+    #[test]
+    fn permanent_cleanup_error_classification_detects_broken_gitfiles_and_ignores_transient() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Missing gitdir target (absolute path).
+        let broken_abs = dir.path().join("broken-abs");
+        std::fs::create_dir(&broken_abs).unwrap();
+        std::fs::write(
+            broken_abs.join(".git"),
+            format!(
+                "gitdir: {}\n",
+                dir.path().join("nonexistent-gitdir").display()
+            ),
+        )
+        .unwrap();
+        assert!(has_broken_gitfile(&broken_abs));
+        assert!(is_permanent_cleanup_error("generic failure", &broken_abs));
+
+        // Missing gitdir target (relative path).
+        let broken_rel = dir.path().join("broken-rel");
+        std::fs::create_dir(&broken_rel).unwrap();
+        std::fs::write(broken_rel.join(".git"), "gitdir: ../does-not-exist\n").unwrap();
+        assert!(has_broken_gitfile(&broken_rel));
+
+        // Malformed .git gitfile (no `gitdir:` prefix).
+        let malformed = dir.path().join("malformed");
+        std::fs::create_dir(&malformed).unwrap();
+        std::fs::write(malformed.join(".git"), "garbage\n").unwrap();
+        assert!(has_broken_gitfile(&malformed));
+
+        // Valid gitfile pointing to an existing directory.
+        let target = dir.path().join("existing-gitdir");
+        std::fs::create_dir(&target).unwrap();
+        let healthy = dir.path().join("healthy");
+        std::fs::create_dir(&healthy).unwrap();
+        std::fs::write(
+            healthy.join(".git"),
+            format!("gitdir: {}\n", target.display()),
+        )
+        .unwrap();
+        assert!(!has_broken_gitfile(&healthy));
+
+        // Permanent git stderr patterns are classified regardless of filesystem state.
+        for msg in [
+            "git status failed: fatal: gitfile does not point to a valid repository: /tmp/x",
+            "git status failed: fatal: invalid gitfile format: /tmp/x/.git",
+            "git status failed: fatal: not a git repository: (null)",
+            "git status failed: fatal: not a git repository (or any of the parent directories): .git",
+            "git worktree remove failed: fatal: '/tmp/wt' is not a working tree",
+            "git worktree remove failed: fatal: '/tmp/wt' is not a valid git worktree",
+        ] {
+            assert!(
+                is_permanent_cleanup_error(msg, &healthy),
+                "expected permanent classification for: {msg}"
+            );
+        }
+
+        // Transient errors must NOT be classified as permanent.
+        for msg in [
+            "git status failed: fatal: Unable to create '/tmp/repo/.git/index.lock': File exists.",
+            "git worktree remove failed: fatal: cannot change to '/tmp/missing': No such file or directory",
+            "git status failed: git status timed out in /tmp/wt",
+            "git status failed: fatal: cannot change to '/Users/u/Documents/x': Operation not permitted",
+        ] {
+            assert!(
+                !is_permanent_cleanup_error(msg, &healthy),
+                "expected transient classification for: {msg}"
+            );
+        }
+
+        // Regular `.git` directory is never flagged as a broken gitfile.
+        let standalone = dir.path().join("standalone");
+        std::fs::create_dir_all(standalone.join(".git")).unwrap();
+        assert!(!has_broken_gitfile(&standalone));
+
+        // Exponential backoff schedule: 30s -> 60s -> 120s -> 240s -> 480s -> capped at 600s.
+        assert_eq!(cleanup_retry_delay(1), TimeDelta::seconds(30));
+        assert_eq!(cleanup_retry_delay(2), TimeDelta::seconds(60));
+        assert_eq!(cleanup_retry_delay(3), TimeDelta::seconds(120));
+        assert_eq!(cleanup_retry_delay(4), TimeDelta::seconds(240));
+        assert_eq!(cleanup_retry_delay(5), TimeDelta::seconds(480));
+        assert_eq!(cleanup_retry_delay(6), CLEANUP_ERROR_BACKOFF_MAX);
+        assert_eq!(cleanup_retry_delay(50), CLEANUP_ERROR_BACKOFF_MAX);
+    }
+
+    #[tokio::test]
+    async fn broken_gitfile_worktree_parks_immediately_with_single_trail_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let repo = clone(dir.path(), "main");
+        let manager = WorktreeManager::for_home(home.clone());
+        let task: TaskId = "agent-board-872".parse().unwrap();
+        let t0 = at();
+
+        let prepared = manager
+            .prepare_review(
+                &repo,
+                Some("github.com/syz51/agent-board"),
+                &task,
+                "run-broken-gitfile",
+                ReviewTarget::None,
+                t0,
+            )
+            .await
+            .unwrap()
+            .expect("review worktree created");
+
+        // Delete the worktree's `.git/worktrees/<name>` gitdir so `<wt>/.git` becomes a broken
+        // gitfile pointing to a missing gitdir (reproducing the live sunmacbook-air incident).
+        let gitfile = std::fs::read_to_string(prepared.handle.path.join(".git")).unwrap();
+        let gitdir = PathBuf::from(
+            gitfile
+                .trim()
+                .strip_prefix("gitdir:")
+                .expect("worktree .git is a gitfile")
+                .trim(),
+        );
+        assert!(gitdir.exists());
+        std::fs::remove_dir_all(&gitdir).unwrap();
+        assert!(!gitdir.exists());
+
+        // First `cleanup_ended` tick classifies the error as permanent and parks it immediately.
+        let outcomes = manager.cleanup_ended(&BTreeSet::new(), t0).await.unwrap();
+        assert_eq!(outcomes.len(), 1);
+        match &outcomes[0] {
+            CleanupOutcome::ParkedError {
+                id,
+                permanent,
+                attempts,
+                trail_path,
+                ..
+            } => {
+                assert_eq!(id, &prepared.handle.id);
+                assert!(*permanent);
+                assert_eq!(*attempts, 1);
+                assert!(trail_path.exists());
+            }
+            other => panic!("expected ParkedError, got {other:?}"),
+        }
+
+        // Worktree directory stays intact on disk (never silently deleted when status is unknown).
+        assert!(prepared.handle.path.exists());
+
+        // Persisted record is parked with no scheduled retry.
+        let rec = manager.store().get(&prepared.handle.id).unwrap().unwrap();
+        assert_eq!(rec.status, WorktreeStatus::CleanupParked);
+        assert_eq!(rec.cleanup_attempts, 1);
+        assert_eq!(rec.next_cleanup_retry_at, None);
+        assert!(rec.last_cleanup_error.is_some());
+
+        // Exactly 1 Trail Rule entry recorded in `worktree-events.jsonl`.
+        let trail_path = home.state_dir().join("worktree-events.jsonl");
+        let lines: Vec<String> = std::fs::read_to_string(&trail_path)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(lines.len(), 1, "expected 1 trail line, got: {lines:?}");
+        assert!(
+            lines[0].contains("\"action\":\"cleanup_parked_error\"")
+                && lines[0].contains("\"permanent\":true")
+                && lines[0].contains("\"attempts\":1"),
+            "{}",
+            lines[0]
+        );
+
+        // Subsequent `cleanup_ended` ticks never retry and never spam `worktree-events.jsonl`.
+        for offset_secs in [10, 60, 600, 3600, 86_400] {
+            let later = t0 + TimeDelta::seconds(offset_secs);
+            let again = manager
+                .cleanup_ended(&BTreeSet::new(), later)
+                .await
+                .unwrap();
+            assert!(
+                again.is_empty(),
+                "parked worktree must not retry at +{offset_secs}s: {again:?}"
+            );
+        }
+        let lines_after: Vec<String> = std::fs::read_to_string(&trail_path)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(lines_after.len(), 1, "no duplicate trail entries allowed");
+
+        // Even a direct `cleanup()` call on the already-parked record deduplicates the trail entry.
+        let direct = manager
+            .cleanup(&prepared.handle.id, t0 + TimeDelta::seconds(90_000))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            direct,
+            CleanupOutcome::ParkedError {
+                permanent: true,
+                attempts: 2,
+                ..
+            }
+        ));
+        let lines_after_direct: Vec<String> = std::fs::read_to_string(&trail_path)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            lines_after_direct.len(),
+            1,
+            "direct cleanup on unchanged parked error must deduplicate trail entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn transient_cleanup_error_uses_backoff_deduplicates_trail_and_parks_after_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let repo = clone(dir.path(), "main");
+        let manager = WorktreeManager::for_home(home.clone());
+        let task: TaskId = "agent-board-938".parse().unwrap();
+        let t0 = at();
+
+        let h = manager
+            .prepare_worker(
+                &repo,
+                Some("github.com/syz51/agent-board"),
+                &task,
+                "run-transient",
+                t0,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Point `repo_root` at a missing directory so `git status` succeeds (clean worktree)
+        // while `git worktree remove` fails with a non-permanent `cannot change to` error.
+        let missing_a = dir.path().join("temporarily-missing-a");
+        let mut rec = manager.store().get(&h.id).unwrap().unwrap();
+        rec.repo_root = missing_a.clone();
+        manager.store().upsert(rec).unwrap();
+
+        let trail_path = home.state_dir().join("worktree-events.jsonl");
+        let read_lines = || -> Vec<String> {
+            std::fs::read_to_string(&trail_path)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        };
+
+        // Attempt 1 at t0: records first `cleanup_skipped_error` and schedules +30s backoff.
+        let out1 = manager.cleanup_ended(&BTreeSet::new(), t0).await.unwrap();
+        assert_eq!(out1.len(), 1);
+        assert!(matches!(out1[0], CleanupOutcome::SkippedError { .. }));
+        let rec1 = manager.store().get(&h.id).unwrap().unwrap();
+        assert_eq!(rec1.status, WorktreeStatus::CleanupError);
+        assert_eq!(rec1.cleanup_attempts, 1);
+        assert_eq!(
+            rec1.next_cleanup_retry_at,
+            Some(t0 + TimeDelta::seconds(30))
+        );
+        let lines = read_lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("\"action\":\"cleanup_skipped_error\""));
+
+        // Ticks before backoff elapses do not retry or append trail records.
+        for delta in [1, 10, 29] {
+            let skipped = manager
+                .cleanup_ended(&BTreeSet::new(), t0 + TimeDelta::seconds(delta))
+                .await
+                .unwrap();
+            assert!(
+                skipped.is_empty(),
+                "must respect backoff at +{delta}s: {skipped:?}"
+            );
+        }
+        assert_eq!(
+            manager
+                .store()
+                .get(&h.id)
+                .unwrap()
+                .unwrap()
+                .cleanup_attempts,
+            1
+        );
+        assert_eq!(read_lines().len(), 1);
+
+        // Attempt 2 at t1 = t0 + 30s with the SAME error: backs off +60s and deduplicates trail.
+        let t1 = t0 + TimeDelta::seconds(30);
+        let out2 = manager.cleanup_ended(&BTreeSet::new(), t1).await.unwrap();
+        assert_eq!(out2.len(), 1);
+        assert!(matches!(out2[0], CleanupOutcome::SkippedError { .. }));
+        let rec2 = manager.store().get(&h.id).unwrap().unwrap();
+        assert_eq!(rec2.status, WorktreeStatus::CleanupError);
+        assert_eq!(rec2.cleanup_attempts, 2);
+        assert_eq!(
+            rec2.next_cleanup_retry_at,
+            Some(t1 + TimeDelta::seconds(60))
+        );
+        assert_eq!(
+            read_lines().len(),
+            1,
+            "identical repeated error must not duplicate cleanup_skipped_error"
+        );
+
+        // Attempt 3 at t2 = t1 + 60s with a DIFFERENT error cause: records new cause once.
+        let missing_b = dir.path().join("temporarily-missing-b");
+        let mut rec_change = manager.store().get(&h.id).unwrap().unwrap();
+        rec_change.repo_root = missing_b;
+        manager.store().upsert(rec_change).unwrap();
+
+        let t2 = t1 + TimeDelta::seconds(60);
+        let out3 = manager.cleanup_ended(&BTreeSet::new(), t2).await.unwrap();
+        assert_eq!(out3.len(), 1);
+        assert!(matches!(out3[0], CleanupOutcome::SkippedError { .. }));
+        let rec3 = manager.store().get(&h.id).unwrap().unwrap();
+        assert_eq!(rec3.cleanup_attempts, 3);
+        assert_eq!(
+            rec3.next_cleanup_retry_at,
+            Some(t2 + TimeDelta::seconds(120))
+        );
+        assert_eq!(
+            read_lines().len(),
+            2,
+            "changed error cause must write a new Trail Rule entry"
+        );
+
+        // Attempt 4 at t3 = t2 + 120s with same error as attempt 3: deduplicated, backs off +240s.
+        let t3 = t2 + TimeDelta::seconds(120);
+        let out4 = manager.cleanup_ended(&BTreeSet::new(), t3).await.unwrap();
+        assert_eq!(out4.len(), 1);
+        assert!(matches!(out4[0], CleanupOutcome::SkippedError { .. }));
+        let rec4 = manager.store().get(&h.id).unwrap().unwrap();
+        assert_eq!(rec4.cleanup_attempts, 4);
+        assert_eq!(
+            rec4.next_cleanup_retry_at,
+            Some(t3 + TimeDelta::seconds(240))
+        );
+        assert_eq!(read_lines().len(), 2);
+
+        // Attempt 5 at t4 = t3 + 240s hits CLEANUP_ERROR_MAX_ATTEMPTS: parks and records terminal event.
+        let t4 = t3 + TimeDelta::seconds(240);
+        let out5 = manager.cleanup_ended(&BTreeSet::new(), t4).await.unwrap();
+        assert_eq!(out5.len(), 1);
+        assert!(matches!(
+            out5[0],
+            CleanupOutcome::ParkedError {
+                permanent: false,
+                attempts: CLEANUP_ERROR_MAX_ATTEMPTS,
+                ..
+            }
+        ));
+        let rec5 = manager.store().get(&h.id).unwrap().unwrap();
+        assert_eq!(rec5.status, WorktreeStatus::CleanupParked);
+        assert_eq!(rec5.cleanup_attempts, CLEANUP_ERROR_MAX_ATTEMPTS);
+        assert_eq!(rec5.next_cleanup_retry_at, None);
+
+        let final_lines = read_lines();
+        assert_eq!(final_lines.len(), 3, "{final_lines:?}");
+        assert!(
+            final_lines[2].contains("\"action\":\"cleanup_parked_error\"")
+                && final_lines[2].contains("\"permanent\":false")
+                && final_lines[2].contains("\"attempts\":5"),
+            "{}",
+            final_lines[2]
+        );
+
+        // Subsequent ticks never retry or grow `worktree-events.jsonl`.
+        for extra_secs in [30, 600, 86_400] {
+            let none = manager
+                .cleanup_ended(&BTreeSet::new(), t4 + TimeDelta::seconds(extra_secs))
+                .await
+                .unwrap();
+            assert!(none.is_empty());
+        }
+        assert_eq!(read_lines().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn transient_cleanup_error_recovers_once_backoff_elapses() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let repo = clone(dir.path(), "main");
+        let manager = WorktreeManager::for_home(home);
+        let task: TaskId = "agent-board-939".parse().unwrap();
+        let t0 = at();
+
+        let h = manager
+            .prepare_worker(
+                &repo,
+                Some("github.com/syz51/agent-board"),
+                &task,
+                "run-recover",
+                t0,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Trigger one transient failure.
+        let mut rec = manager.store().get(&h.id).unwrap().unwrap();
+        rec.repo_root = dir.path().join("temporarily-missing");
+        manager.store().upsert(rec).unwrap();
+        let first = manager.cleanup_ended(&BTreeSet::new(), t0).await.unwrap();
+        assert!(matches!(first[0], CleanupOutcome::SkippedError { .. }));
+
+        // Heal the transient failure before the backoff expires.
+        let mut healed = manager.store().get(&h.id).unwrap().unwrap();
+        healed.repo_root = repo;
+        manager.store().upsert(healed).unwrap();
+
+        // Still inside backoff window -> skipped.
+        assert!(
+            manager
+                .cleanup_ended(&BTreeSet::new(), t0 + TimeDelta::seconds(15))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Once backoff elapses -> retries and removes the worktree cleanly.
+        let recovered = manager
+            .cleanup_ended(&BTreeSet::new(), t0 + TimeDelta::seconds(30))
+            .await
+            .unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert!(matches!(recovered[0], CleanupOutcome::Removed { .. }));
+        assert!(!h.path.exists());
+        assert_eq!(manager.store().get(&h.id).unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn cow_clone_dir_handles_isolation_mtimes_and_invalid_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_target = dir.path().join("src").join("target");
+        let dst_dir = dir.path().join("dst");
+        std::fs::create_dir_all(&dst_dir).unwrap();
+        let dst_target = dst_dir.join("target");
+
+        // Missing source.
+        assert_eq!(
+            cow_clone_dir(&src_target, &dst_target).await,
+            CowCloneOutcome::SourceMissing
+        );
+
+        // Empty source directory is skipped.
+        std::fs::create_dir_all(&src_target).unwrap();
+        assert_eq!(
+            cow_clone_dir(&src_target, &dst_target).await,
+            CowCloneOutcome::SourceEmpty
+        );
+
+        // Symlinked source is refused.
+        #[cfg(unix)]
+        {
+            let link_target = dir.path().join("link_target");
+            std::os::unix::fs::symlink(&src_target, &link_target).unwrap();
+            assert!(matches!(
+                cow_clone_dir(&link_target, &dst_target).await,
+                CowCloneOutcome::SkippedInvalidSource { .. }
+            ));
+        }
+
+        // Populate source with a nested artifact.
+        let artifact = src_target.join("debug").join("deps").join("libdemo.rlib");
+        std::fs::create_dir_all(artifact.parent().unwrap()).unwrap();
+        std::fs::write(&artifact, b"compiled-bytes-v1").unwrap();
+        let src_meta = std::fs::metadata(&artifact).unwrap();
+
+        let outcome = cow_clone_dir(&src_target, &dst_target).await;
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                outcome,
+                CowCloneOutcome::Cloned,
+                "expected APFS CoW clone to succeed on macOS"
+            );
+        }
+        match outcome {
+            CowCloneOutcome::Cloned => {
+                let dst_artifact = dst_target.join("debug").join("deps").join("libdemo.rlib");
+                assert_eq!(std::fs::read(&dst_artifact).unwrap(), b"compiled-bytes-v1");
+                let dst_meta = std::fs::metadata(&dst_artifact).unwrap();
+                assert_eq!(
+                    src_meta.modified().unwrap(),
+                    dst_meta.modified().unwrap(),
+                    "CoW clone must preserve mtimes for Cargo fingerprinting"
+                );
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt as _;
+                    assert_ne!(
+                        src_meta.ino(),
+                        dst_meta.ino(),
+                        "CoW clone must never share the same mutable inode"
+                    );
+                }
+                // Mutating the clone must never mutate the source.
+                std::fs::write(&dst_artifact, b"review-mutated").unwrap();
+                assert_eq!(std::fs::read(&artifact).unwrap(), b"compiled-bytes-v1");
+
+                // Calling again when dst already exists does not clobber dst.
+                assert_eq!(
+                    cow_clone_dir(&src_target, &dst_target).await,
+                    CowCloneOutcome::DestinationExists
+                );
+            }
+            CowCloneOutcome::Unsupported { .. } => {
+                // Non-reflink filesystem (e.g. Linux ext4 CI): must refuse without partial files.
+                assert!(!dst_target.exists());
+                let leftover: Vec<_> = std::fs::read_dir(&dst_dir)
+                    .unwrap()
+                    .filter_map(|e| e.ok())
+                    .collect();
+                assert!(
+                    leftover.is_empty(),
+                    "failed CoW clone left staging artifacts behind: {leftover:?}"
+                );
+            }
+            other => panic!("unexpected cow_clone_dir outcome: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn worktree_manager_build_cache_reuse_missing_rereview_and_prune() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let repo = clone(dir.path(), "main");
+        let manager = WorktreeManager::for_home(home.clone()).with_test_copy_fallback();
+        let task: TaskId = "agent-board-506".parse().unwrap();
+        let slug = "github.com-org-agent-board";
+        let t1: Timestamp = "2026-12-22T10:00:00Z".parse().unwrap();
+        let t2: Timestamp = "2026-12-22T10:05:00Z".parse().unwrap();
+        let t3: Timestamp = "2026-12-22T10:10:00Z".parse().unwrap();
+
+        // Commit `.gitignore` ignoring `/target` and a PR branch on origin.
+        std::fs::write(repo.join(".gitignore"), "/target\n").unwrap();
+        std::fs::write(repo.join("tracked.txt"), "pr-head-v1\n").unwrap();
+        run(&repo, &["checkout", "-b", "task/agent-board-506"]);
+        run(&repo, &["add", ".gitignore", "tracked.txt"]);
+        run(&repo, &["commit", "-m", "pr head"]);
+        run(&repo, &["push", "-u", "origin", "task/agent-board-506"]);
+        run(&repo, &["checkout", "main"]);
+
+        // 1. Worker worktree builds into `target/` AND leaves dirty + untracked source files.
+        let worker_spec = NewWorktree {
+            base: "origin/task/agent-board-506".to_owned(),
+            branch: "task/agent-board-506-work".to_owned(),
+        };
+        let worker_wt = manager
+            .create(&repo, Some(slug), "run-worker-1", &worker_spec, t1)
+            .await
+            .unwrap();
+        let worker_artifact = worker_wt
+            .path
+            .join("target")
+            .join("debug")
+            .join("deps")
+            .join("libworker.rlib");
+        std::fs::create_dir_all(worker_artifact.parent().unwrap()).unwrap();
+        std::fs::write(&worker_artifact, b"worker-build-v1").unwrap();
+        std::fs::write(worker_wt.path.join("tracked.txt"), "dirty-worker-edit\n").unwrap();
+        std::fs::write(
+            worker_wt.path.join("untracked_worker_only.rs"),
+            "fn secret() {}\n",
+        )
+        .unwrap();
+
+        // 2. Review #1 seeds ONLY `target/` from the live worker worktree, preserving exact PR head.
+        let rev1 = manager
+            .prepare_review(
+                &repo,
+                Some(slug),
+                &task,
+                "run-review-1",
+                ReviewTarget::PullRequest("task/agent-board-506"),
+                t2,
+            )
+            .await
+            .unwrap()
+            .expect("review 1 worktree");
+        let seeded = manager
+            .seed_review_target(
+                &rev1.handle.path,
+                &repo,
+                &[BuildCacheCandidate {
+                    target_dir: worker_wt.path.join("target"),
+                    source_label: "worker worktree (run-worker-1)".to_owned(),
+                    updated_at: t1,
+                }],
+                t2,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(seeded, BuildCacheSeedOutcome::Seeded { .. }));
+        assert_eq!(
+            std::fs::read(
+                rev1.handle
+                    .path
+                    .join("target")
+                    .join("debug")
+                    .join("deps")
+                    .join("libworker.rlib")
+            )
+            .unwrap(),
+            b"worker-build-v1"
+        );
+        // PR head source isolation: no tracked edit or untracked file from worker leaked in.
+        assert_eq!(
+            std::fs::read_to_string(rev1.handle.path.join("tracked.txt")).unwrap(),
+            "pr-head-v1\n"
+        );
+        assert!(!rev1.handle.path.join("untracked_worker_only.rs").exists());
+        let status = std::process::Command::new("git")
+            .args([
+                "-C",
+                rev1.handle.path.to_str().unwrap(),
+                "status",
+                "--porcelain",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            status.stdout.is_empty(),
+            "review worktree must remain git-clean after target/ seeding: {}",
+            String::from_utf8_lossy(&status.stdout)
+        );
+
+        // 3. Missing worker worktree or worktree without `target/` -> NotSeeded, clean build as today.
+        let rev_missing = manager
+            .prepare_review(
+                &repo,
+                Some(slug),
+                &task,
+                "run-review-missing",
+                ReviewTarget::PullRequest("task/agent-board-506"),
+                t2,
+            )
+            .await
+            .unwrap()
+            .expect("missing-source review worktree");
+        let empty_wt = dir.path().join("worker-without-target");
+        std::fs::create_dir_all(&empty_wt).unwrap();
+        let not_seeded = manager
+            .seed_review_target(
+                &rev_missing.handle.path,
+                &repo,
+                &[
+                    BuildCacheCandidate {
+                        target_dir: dir.path().join("gone-worker").join("target"),
+                        source_label: "missing worker".to_owned(),
+                        updated_at: t2,
+                    },
+                    BuildCacheCandidate {
+                        target_dir: empty_wt.join("target"),
+                        source_label: "worker without target".to_owned(),
+                        updated_at: t1,
+                    },
+                    // Shared repo_root target must never be used.
+                    BuildCacheCandidate {
+                        target_dir: repo.join("target"),
+                        source_label: "shared repo root".to_owned(),
+                        updated_at: t2,
+                    },
+                ],
+                t2,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            not_seeded,
+            BuildCacheSeedOutcome::NotSeeded { .. }
+        ));
+        assert!(!rev_missing.handle.path.join("target").exists());
+
+        // 4. Re-review: Review #1 writes an updated artifact, stashes before cleanup, both
+        //    worker and Review #1 worktrees are gone -> Review #2 still reuses Review #1's cache!
+        std::fs::write(
+            rev1.handle
+                .path
+                .join("target")
+                .join("debug")
+                .join("deps")
+                .join("libreview1.rlib"),
+            b"review1-build-v2",
+        )
+        .unwrap();
+        let stashed = manager
+            .stash_build_cache(slug, &task, &rev1.handle.path, "review", "run-review-1", t2)
+            .await
+            .unwrap();
+        assert!(matches!(stashed, BuildCacheStashOutcome::Stashed { .. }));
+        manager.cleanup(&rev1.handle.id, t2).await.unwrap();
+        assert!(!rev1.handle.path.exists());
+
+        let stashed_cand = manager
+            .task_build_cache_candidate(slug, &task)
+            .expect("stashed build cache candidate");
+        let rev2 = manager
+            .prepare_review(
+                &repo,
+                Some(slug),
+                &task,
+                "run-review-2",
+                ReviewTarget::PullRequest("task/agent-board-506"),
+                t3,
+            )
+            .await
+            .unwrap()
+            .expect("review 2 worktree");
+        let seeded2 = manager
+            .seed_review_target(
+                &rev2.handle.path,
+                &repo,
+                &[
+                    BuildCacheCandidate {
+                        target_dir: rev1.handle.path.join("target"),
+                        source_label: "gone review 1".to_owned(),
+                        updated_at: t2,
+                    },
+                    stashed_cand,
+                ],
+                t3,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(seeded2, BuildCacheSeedOutcome::Seeded { .. }));
+        assert_eq!(
+            std::fs::read(
+                rev2.handle
+                    .path
+                    .join("target")
+                    .join("debug")
+                    .join("deps")
+                    .join("libreview1.rlib")
+            )
+            .unwrap(),
+            b"review1-build-v2"
+        );
+
+        // 5. Pruning removes expired entries past BUILD_CACHE_TTL and caps per-repo count.
+        let pruned_early = manager
+            .prune_build_cache(t2 + TimeDelta::hours(1))
+            .await
+            .unwrap();
+        assert_eq!(pruned_early, 0);
+        let pruned_late = manager
+            .prune_build_cache(t2 + BUILD_CACHE_TTL + TimeDelta::seconds(1))
+            .await
+            .unwrap();
+        assert_eq!(pruned_late, 1);
+        assert!(manager.task_build_cache_candidate(slug, &task).is_none());
+
+        // Per-repo cap eviction keeps only BUILD_CACHE_MAX_PER_REPO newest slots.
+        for i in 0..(BUILD_CACHE_MAX_PER_REPO + 2) {
+            let tid: TaskId = format!("agent-board-{}", 900 + i).parse().unwrap();
+            let stamp = t3 + TimeDelta::minutes(i as i64);
+            let out = manager
+                .stash_build_cache(slug, &tid, &rev2.handle.path, "review", "run-cap", stamp)
+                .await
+                .unwrap();
+            assert!(matches!(out, BuildCacheStashOutcome::Stashed { .. }));
+        }
+        let surviving = (0..(BUILD_CACHE_MAX_PER_REPO + 2))
+            .filter(|i| {
+                let tid: TaskId = format!("agent-board-{}", 900 + i).parse().unwrap();
+                manager.task_build_cache_candidate(slug, &tid).is_some()
+            })
+            .count();
+        assert_eq!(surviving, BUILD_CACHE_MAX_PER_REPO);
+    }
+
+    #[tokio::test]
+    async fn seeded_review_worktree_reuses_real_cargo_dependency_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let dep_dir = dir.path().join("dummy-dep");
+        std::fs::create_dir_all(dep_dir.join("src")).unwrap();
+        std::fs::write(
+            dep_dir.join("Cargo.toml"),
+            "[package]\nname = \"dummy-dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(dep_dir.join("src/lib.rs"), "pub fn val() -> u32 { 42 }\n").unwrap();
+
+        let repo = clone(dir.path(), "main");
+        std::fs::write(repo.join(".gitignore"), "/target\n").unwrap();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(
+            repo.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"demo-app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ndummy-dep = {{ path = {:?} }}\n",
+                dep_dir
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("src/main.rs"),
+            "fn main() { let _ = dummy_dep::val(); }\n",
+        )
+        .unwrap();
+        run(&repo, &["checkout", "-b", "task/agent-board-506"]);
+        run(&repo, &["add", ".gitignore", "Cargo.toml", "src/main.rs"]);
+        run(&repo, &["commit", "-m", "add demo cargo app"]);
+        run(&repo, &["push", "-u", "origin", "task/agent-board-506"]);
+        run(&repo, &["checkout", "main"]);
+
+        // Use production CowOnly manager (no test copy fallback) so macOS exercises real APFS CoW.
+        let manager = WorktreeManager::for_home(home);
+        let task: TaskId = "agent-board-506".parse().unwrap();
+        let slug = "github.com-org-demo";
+        let t1: Timestamp = "2026-12-22T11:00:00Z".parse().unwrap();
+        let t2: Timestamp = "2026-12-22T11:01:00Z".parse().unwrap();
+
+        let worker_wt = manager
+            .create(
+                &repo,
+                Some(slug),
+                "worker-cargo-1",
+                &NewWorktree {
+                    base: "origin/task/agent-board-506".to_owned(),
+                    branch: "task/agent-board-506-worker".to_owned(),
+                },
+                t1,
+            )
+            .await
+            .unwrap();
+        let worker_check = std::process::Command::new("cargo")
+            .arg("check")
+            .current_dir(&worker_wt.path)
+            .output()
+            .unwrap();
+        assert!(
+            worker_check.status.success(),
+            "worker cargo check failed: {}",
+            String::from_utf8_lossy(&worker_check.stderr)
+        );
+        let worker_stderr = String::from_utf8_lossy(&worker_check.stderr);
+        assert!(
+            worker_stderr.contains("Checking dummy-dep"),
+            "expected worker build to compile dummy-dep: {worker_stderr}"
+        );
+        // Dirty worker source file that must NEVER affect the review worktree.
+        std::fs::write(
+            worker_wt.path.join("src/main.rs"),
+            "fn main() { unpushed_worker_garbage(); }\n",
+        )
+        .unwrap();
+
+        let rev_wt = manager
+            .prepare_review(
+                &repo,
+                Some(slug),
+                &task,
+                "review-cargo-1",
+                ReviewTarget::PullRequest("task/agent-board-506"),
+                t2,
+            )
+            .await
+            .unwrap()
+            .expect("review worktree");
+        let seed_outcome = manager
+            .seed_review_target(
+                &rev_wt.handle.path,
+                &repo,
+                &[BuildCacheCandidate {
+                    target_dir: worker_wt.path.join("target"),
+                    source_label: "worker worktree".to_owned(),
+                    updated_at: t1,
+                }],
+                t2,
+            )
+            .await
+            .unwrap();
+        if cfg!(target_os = "macos") {
+            assert!(
+                matches!(seed_outcome, BuildCacheSeedOutcome::Seeded { .. }),
+                "expected real APFS CoW seeding on macOS, got {seed_outcome:?}"
+            );
+        }
+        if matches!(seed_outcome, BuildCacheSeedOutcome::Seeded { .. }) {
+            let review_check = std::process::Command::new("cargo")
+                .arg("check")
+                .current_dir(&rev_wt.handle.path)
+                .output()
+                .unwrap();
+            assert!(
+                review_check.status.success(),
+                "review cargo check failed: {}",
+                String::from_utf8_lossy(&review_check.stderr)
+            );
+            let review_stderr = String::from_utf8_lossy(&review_check.stderr);
+            assert!(
+                !review_stderr.contains("Checking dummy-dep"),
+                "expected review build to reuse dummy-dep from CoW-cloned target/: {review_stderr}"
+            );
+
+            // Prove review actually compiles its own sources: breaking review src/main.rs fails.
+            std::fs::write(
+                rev_wt.handle.path.join("src/main.rs"),
+                "fn main() { broken_review_ident(); }\n",
+            )
+            .unwrap();
+            let broken_check = std::process::Command::new("cargo")
+                .arg("check")
+                .current_dir(&rev_wt.handle.path)
+                .output()
+                .unwrap();
+            assert!(
+                !broken_check.status.success(),
+                "review cargo check must fail when review worktree source is broken"
+            );
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct TestLogBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for TestLogBuf {
+        type Writer = TestLogWriter;
+        fn make_writer(&'a self) -> Self::Writer {
+            TestLogWriter(Arc::clone(&self.0))
+        }
+    }
+
+    struct TestLogWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for TestLogWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn capture_test_warns() -> (Arc<Mutex<Vec<u8>>>, tracing::subscriber::DefaultGuard) {
+        let buf = TestLogBuf::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(buf.clone())
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        (buf.0, guard)
+    }
+
+    #[tokio::test]
+    async fn worker_worktree_with_target_prefers_pr_head_and_task_branches_over_default_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = clone(dir.path(), "main");
+        let origin = dir.path().join("origin");
+
+        // Create a configured working branch `fork`, a PR head branch `feat/pr-62`,
+        // a noted timestamped branch, and a canonical task branch on origin only.
+        run(&origin, &["checkout", "-b", "fork"]);
+        std::fs::write(origin.join("fork.txt"), "fork\n").unwrap();
+        run(&origin, &["add", "fork.txt"]);
+        run(&origin, &["commit", "--quiet", "-m", "fork commit"]);
+
+        run(&origin, &["checkout", "-b", "feat/pr-62"]);
+        std::fs::write(origin.join("pr.txt"), "pr-62\n").unwrap();
+        run(&origin, &["add", "pr.txt"]);
+        run(&origin, &["commit", "--quiet", "-m", "pr commit"]);
+
+        run(&origin, &["checkout", "-b", "task/app-30", "fork"]);
+        std::fs::write(origin.join("task.txt"), "canonical\n").unwrap();
+        run(&origin, &["add", "task.txt"]);
+        run(
+            &origin,
+            &["commit", "--quiet", "-m", "canonical task commit"],
+        );
+
+        run(
+            &origin,
+            &["checkout", "-b", "task/app-30-20261108-120000", "fork"],
+        );
+        std::fs::write(origin.join("noted.txt"), "noted\n").unwrap();
+        run(&origin, &["add", "noted.txt"]);
+        run(&origin, &["commit", "--quiet", "-m", "noted task commit"]);
+        run(&origin, &["checkout", "main"]);
+
+        // Pre-create local `task/app-30` to confirm collision suffixing still applies.
+        run(&repo, &["branch", "task/app-30", "origin/main"]);
+
+        let task: TaskId = "app-30".parse().unwrap();
+
+        // 1. Open PR target beats configured `base_branch = Some("fork")`.
+        let on_pr = worker_worktree_with_target(
+            &repo,
+            &task,
+            WorkerTarget::PullRequest("feat/pr-62"),
+            Some("fork"),
+            at(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(on_pr.source, WorkerBase::PullRequest);
+        assert_eq!(on_pr.fetch_error, None);
+        assert_eq!(on_pr.worktree.base, "origin/feat/pr-62");
+        assert_eq!(on_pr.worktree.branch, "task/app-30-20261108-132005");
+        run(&repo, &["rev-parse", "--verify", "origin/feat/pr-62"]);
+
+        // 2. Noted worker branch takes precedence over canonical `task/<id>` when both exist.
+        let candidates = vec![
+            "task/app-30-20261108-120000".to_owned(),
+            "task/app-30".to_owned(),
+        ];
+        let on_noted = worker_worktree_with_target(
+            &repo,
+            &task,
+            WorkerTarget::TaskBranches(&candidates),
+            Some("fork"),
+            at(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(on_noted.source, WorkerBase::TaskBranch);
+        assert_eq!(on_noted.fetch_error, None);
+        assert_eq!(on_noted.worktree.base, "origin/task/app-30-20261108-120000");
+
+        // 3. When noted branch is absent on origin, falls back to canonical `origin/task/<id>`.
+        let missing_noted = vec![
+            "task/app-30-20261108-000000".to_owned(),
+            "task/app-30".to_owned(),
+        ];
+        let on_canonical = worker_worktree_with_target(
+            &repo,
+            &task,
+            WorkerTarget::TaskBranches(&missing_noted),
+            Some("fork"),
+            at(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(on_canonical.source, WorkerBase::TaskBranch);
+        assert_eq!(on_canonical.fetch_error, None);
+        assert_eq!(on_canonical.worktree.base, "origin/task/app-30");
+
+        // 4. Fresh task whose remote branch does not exist falls back cleanly to configured base
+        // without warning.
+        let fresh_task: TaskId = "app-99".parse().unwrap();
+        let fresh_candidates = vec!["task/app-99".to_owned()];
+        let (logs, guard) = capture_test_warns();
+        let fresh = worker_worktree_with_target(
+            &repo,
+            &fresh_task,
+            WorkerTarget::TaskBranches(&fresh_candidates),
+            Some("fork"),
+            at(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        drop(guard);
+        let warn_text = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        assert!(
+            warn_text.is_empty(),
+            "fresh task without remote branch should not warn: {warn_text:?}"
+        );
+        assert_eq!(fresh.source, WorkerBase::DefaultBase);
+        assert_eq!(fresh.fetch_error, None);
+        assert_eq!(fresh.worktree.base, "origin/fork");
+        assert_eq!(fresh.worktree.branch, "task/app-99");
+
+        // 5. Invalid PR head name warns and falls back to configured base.
+        let (logs, guard) = capture_test_warns();
+        let invalid = worker_worktree_with_target(
+            &repo,
+            &fresh_task,
+            WorkerTarget::PullRequest("--upload-pack=evil"),
+            Some("fork"),
+            at(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        drop(guard);
+        let warn_text = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        assert!(
+            warn_text.contains("invalid PR head branch name"),
+            "expected warning for invalid PR head branch name, got: {warn_text:?}"
+        );
+        assert_eq!(invalid.source, WorkerBase::DefaultBase);
+        assert!(invalid.fetch_error.is_some());
+        assert_eq!(invalid.worktree.base, "origin/fork");
+    }
+
+    #[tokio::test]
+    async fn worker_worktree_with_target_warns_and_falls_back_cleanly_on_fetch_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = clone(dir.path(), "main");
+        let origin = dir.path().join("origin");
+
+        run(&origin, &["checkout", "-b", "fork"]);
+        run(
+            &origin,
+            &["commit", "--quiet", "--allow-empty", "-m", "fork"],
+        );
+        run(&origin, &["checkout", "-b", "feat/pr-62"]);
+        run(
+            &origin,
+            &["commit", "--quiet", "--allow-empty", "-m", "pr-62"],
+        );
+        run(&origin, &["checkout", "-b", "task/app-40", "fork"]);
+        run(
+            &origin,
+            &["commit", "--quiet", "--allow-empty", "-m", "task-40"],
+        );
+        run(&origin, &["checkout", "main"]);
+
+        // Populate local remote-tracking refs for `fork`, `feat/pr-62`, and `task/app-40`,
+        // then break the `origin` remote URL so subsequent fetches fail.
+        run(
+            &repo,
+            &[
+                "fetch",
+                "--quiet",
+                "origin",
+                "fork",
+                "feat/pr-62",
+                "task/app-40",
+            ],
+        );
+        run(
+            &repo,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                &dir.path().join("missing-origin").to_string_lossy(),
+            ],
+        );
+
+        let task: TaskId = "app-40".parse().unwrap();
+
+        // 1. PR fetch failure with existing local `origin/<head>`: warns and reuses local ref.
+        let (logs, guard) = capture_test_warns();
+        let pr_local = worker_worktree_with_target(
+            &repo,
+            &task,
+            WorkerTarget::PullRequest("feat/pr-62"),
+            Some("fork"),
+            at(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        drop(guard);
+        let warn_text = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        assert!(
+            warn_text.contains("origin/feat/pr-62") && warn_text.contains("existing local"),
+            "expected warn mentioning local fallback ref, got: {warn_text:?}"
+        );
+        assert_eq!(pr_local.source, WorkerBase::PullRequest);
+        assert_eq!(pr_local.worktree.base, "origin/feat/pr-62");
+        assert!(pr_local.fetch_error.is_some());
+
+        // 2. PR fetch failure without local `origin/<head>`: warns and falls back to default/base.
+        let (logs, guard) = capture_test_warns();
+        let pr_default = worker_worktree_with_target(
+            &repo,
+            &task,
+            WorkerTarget::PullRequest("feat/unfetched"),
+            Some("fork"),
+            at(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        drop(guard);
+        let warn_text = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        assert!(
+            warn_text.contains("origin/feat/unfetched")
+                && warn_text.contains("falling back to default base"),
+            "expected warn mentioning default base fallback, got: {warn_text:?}"
+        );
+        assert_eq!(pr_default.source, WorkerBase::DefaultBase);
+        assert_eq!(pr_default.worktree.base, "origin/fork");
+        assert!(pr_default.fetch_error.is_some());
+
+        // 3. TaskBranch fetch failure with existing local `origin/task/<id>`: warns and reuses it.
+        let task_candidates = vec!["task/app-40".to_owned()];
+        let (logs, guard) = capture_test_warns();
+        let tb_local = worker_worktree_with_target(
+            &repo,
+            &task,
+            WorkerTarget::TaskBranches(&task_candidates),
+            Some("fork"),
+            at(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        drop(guard);
+        let warn_text = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        assert!(
+            warn_text.contains("origin/task/app-40") && warn_text.contains("existing local"),
+            "expected warn mentioning local task branch fallback, got: {warn_text:?}"
+        );
+        assert_eq!(tb_local.source, WorkerBase::TaskBranch);
+        assert_eq!(tb_local.worktree.base, "origin/task/app-40");
+        assert!(tb_local.fetch_error.is_some());
+
+        // 4. TaskBranch fetch failure without local `origin/task/<id>`: warns and falls back to base.
+        let missing_candidates = vec!["task/app-99".to_owned()];
+        let (logs, guard) = capture_test_warns();
+        let tb_default = worker_worktree_with_target(
+            &repo,
+            &task,
+            WorkerTarget::TaskBranches(&missing_candidates),
+            Some("fork"),
+            at(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        drop(guard);
+        let warn_text = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        assert!(
+            warn_text.contains("origin/task/app-99")
+                && warn_text.contains("falling back to default base"),
+            "expected warn mentioning default base fallback, got: {warn_text:?}"
+        );
+        assert_eq!(tb_default.source, WorkerBase::DefaultBase);
+        assert_eq!(tb_default.worktree.base, "origin/fork");
+        assert!(tb_default.fetch_error.is_some());
     }
 }

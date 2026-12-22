@@ -521,6 +521,13 @@ pub fn append_acp_drop<T: Serialize>(home: &Home, record: &T) -> Result<PathBuf>
     append_line(home, "acp-dropped-prompts.jsonl", record)
 }
 
+/// Adds `record` as one line to `acp-process-mismatches.jsonl` in the state directory, and gives
+/// its path: the Trail Rule record when a persisted ACP PGID fails boot-session or live-process
+/// identity verification and signaling is refused. Nothing prunes it.
+pub fn append_acp_process_mismatch<T: Serialize>(home: &Home, record: &T) -> Result<PathBuf> {
+    append_line(home, "acp-process-mismatches.jsonl", record)
+}
+
 /// Path to the local raw JSONL transcript for `run_id` under
 /// `$BOARD_HOME/state/transcripts/<run-id>.jsonl`.
 pub fn transcript_path(home: &Home, run_id: &str) -> PathBuf {
@@ -798,6 +805,7 @@ fn read_dir_if_exists(dir: &Path) -> Result<Option<std::fs::ReadDir>> {
 }
 
 /// True when `path` was last modified more than `age` ago; false when it is gone.
+#[allow(clippy::disallowed_methods)] // filesystem mtime wall-clock boundary
 fn older_than(path: &Path, age: std::time::Duration) -> Result<bool> {
     let modified = match std::fs::metadata(path) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -816,6 +824,7 @@ pub fn load_named<T: DeserializeOwned + Default>(home: &Home, name: &str) -> T {
 /// Like [`load_named`], for state that must not vanish unnoticed: a file that exists but
 /// cannot be read is copied to `<name>.json.unreadable-<time>` with a warning, and the
 /// state starts fresh.
+#[allow(clippy::disallowed_methods)] // unreadable-file backup timestamp wall-clock boundary
 pub fn load_named_keeping_unreadable<T: DeserializeOwned + Default>(home: &Home, name: &str) -> T {
     let path = home.state_dir().join(format!("{name}.json"));
     let read = std::fs::read(&path)

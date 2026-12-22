@@ -6,18 +6,19 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use board_proto::{
-    AlertSeverity, BackupState, Board, BoardSlug, BoardStatus, ContainerStatus, DailyTokenBucket,
-    DeployTrainStatus, DeviceEntry, DeviceName, DeviceRole, DeviceStatus, EventType, ExpiryItem,
-    FactoryHealthSummary, GoalCooldownStatus, HOST_HEALTH_SAMPLES_RETENTION_DAYS,
-    HOST_HEALTH_TTL_SECS_MAX, HOST_HEALTH_TTL_SECS_MIN, HealthOverview, HealthPosture,
-    HostBackupStatus, HostCiHealth, HostExpiryItem, HostExternalAlert, HostHealthAck,
-    HostHealthReport, HostHealthSummary, HostResourceSample, HostSchedulesAck, HostStorageQuota,
-    HostVaultHealth, HostVersionEntry, IncidentCounts, LeaseHygieneItem, LeaseHygieneSummary,
-    PostHostSchedules, QueueCounts, SCHEDULE_BATCH_MAX, SCHEDULE_COMMAND_CHARS_MAX,
-    SCHEDULE_DEEP_LINK_CHARS_MAX, SCHEDULE_ERROR_BYTES_MAX, SCHEDULE_HISTORY_CAP, ScheduleCategory,
-    ScheduleHistoryResponse, ScheduleListResponse, ScheduleSource, ScheduleState, ScheduleSummary,
-    ScheduledJobHistoryEntry, ScheduledJobSnapshot, ServerHealthSummary, ServiceState, TaskId,
-    Timestamp, TokenAnalyticsSummary, TokenBreakdownRow, VersionSkew,
+    AgentId, AlertSeverity, BackupState, Board, BoardSlug, BoardStatus, ContainerStatus,
+    DailyTokenBucket, DeployTrainStatus, DeviceEntry, DeviceName, DeviceRole, DeviceStatus,
+    EventType, ExpiryItem, ExternalAlert, FEEDBACK_SIGNATURE_MAX, FactoryHealthSummary,
+    GoalCooldownStatus, HOST_HEALTH_SAMPLES_RETENTION_DAYS, HOST_HEALTH_TTL_SECS_MAX,
+    HOST_HEALTH_TTL_SECS_MIN, HealthOverview, HealthPosture, HostBackupStatus, HostCiHealth,
+    HostExpiryItem, HostExternalAlert, HostHealthAck, HostHealthReport, HostHealthSummary,
+    HostResourceSample, HostSchedulesAck, HostStorageQuota, HostVaultHealth, HostVersionEntry,
+    IncidentCounts, LeaseHygieneItem, LeaseHygieneSummary, PostHostSchedules, QueueCounts,
+    SCHEDULE_BATCH_MAX, SCHEDULE_COMMAND_CHARS_MAX, SCHEDULE_DEEP_LINK_CHARS_MAX,
+    SCHEDULE_ERROR_BYTES_MAX, SCHEDULE_HISTORY_CAP, ScheduleCategory, ScheduleHistoryResponse,
+    ScheduleListResponse, ScheduleSource, ScheduleState, ScheduleSummary, ScheduledJobHistoryEntry,
+    ScheduledJobSnapshot, ServerHealthSummary, ServiceState, TaskId, Timestamp,
+    TokenAnalyticsSummary, TokenBreakdownRow, VersionSkew, redact_secrets, redact_tail,
 };
 use chrono::TimeDelta;
 use rusqlite::{OptionalExtension, params};
@@ -26,11 +27,13 @@ use sha2::{Digest, Sha256};
 use crate::db::{Ctx, enum_str, parse_enum, parse_id, parse_json, ts};
 use crate::error::{Result, invalid, not_found};
 use crate::ops::devices::{check_token, list_entries as list_device_entries};
+use crate::ops::feedback::file_signal;
 use crate::ops::runs::{
     after_merge_ready_at, has_after_merge_checks, standing_review_pass_for_task,
 };
 use crate::ops::usage::list_buckets as list_usage_buckets;
 use crate::store::{list_boards, load_tasks};
+use crate::text::cut;
 
 const HOUR_MS: i64 = 3_600_000;
 const DAY_MS: i64 = 86_400_000;
@@ -42,6 +45,74 @@ const REPORT_LIST_MAX: usize = 256;
 const REPORT_VERSIONS_MAX: usize = 64;
 /// Maximum recent hourly samples returned per host in `GET /v1/health/overview`.
 const SAMPLES_PER_HOST_MAX: i64 = 48;
+/// Minimum interval between repeated reports for the same ongoing overdue job or firing alert (1h).
+const HEALTH_FEEDBACK_REPEAT_COOLDOWN_MS: i64 = 3_600_000;
+/// Maximum lines of redacted `last_error` tail included in auto-filed schedule feedback.
+const SCHEDULE_FEEDBACK_ERROR_LINES_MAX: usize = 15;
+/// Maximum UTF-8 bytes of redacted `last_error` tail included in auto-filed schedule feedback.
+const SCHEDULE_FEEDBACK_ERROR_BYTES_MAX: usize = 1_024;
+/// Maximum characters for an external alert's optional `state` token.
+const ALERT_STATE_CHARS_MAX: usize = 32;
+
+/// Summary of one [`sweep_health_feedback`] execution (used for logging and tests).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct HealthFeedbackSweepSummary {
+    pub filed: Vec<TaskId>,
+    pub updated: Vec<TaskId>,
+    pub skipped_cooldown: usize,
+}
+
+fn is_watchdog_alert(alert: &ExternalAlert) -> bool {
+    alert.is_watchdog || alert.name.trim().eq_ignore_ascii_case("watchdog")
+}
+
+/// Returns `true` when an external alert is actively firing.
+///
+/// Alerts that omit `state` default to firing for backward compatibility with Alertmanager
+/// bridges that only push active alerts; explicit `"pending"`, `"suppressed"`, `"resolved"`,
+/// or other non-firing states are ignored.
+fn is_alert_firing(alert: &ExternalAlert) -> bool {
+    match alert.state.as_deref().map(str::trim) {
+        None | Some("") => true,
+        Some(s) => s.eq_ignore_ascii_case("firing") || s.eq_ignore_ascii_case("active"),
+    }
+}
+
+fn bounded_feedback_signature(raw: String) -> String {
+    if raw.chars().count() <= FEEDBACK_SIGNATURE_MAX {
+        return raw;
+    }
+    let digest = crate::auth::hex(&Sha256::digest(raw.as_bytes()));
+    let keep = FEEDBACK_SIGNATURE_MAX.saturating_sub(13);
+    let head: String = raw.chars().take(keep).collect();
+    format!("{head}:{}", &digest[..12])
+}
+
+fn schedule_feedback_signature(job_key: &str) -> String {
+    bounded_feedback_signature(format!("schedule:{job_key}"))
+}
+
+fn alert_feedback_signature(alert_name: &str, target_host: &str) -> String {
+    bounded_feedback_signature(format!("alert:{alert_name}:{target_host}"))
+}
+
+fn alert_severity_rank(sev: AlertSeverity) -> u8 {
+    match sev {
+        AlertSeverity::Critical => 0,
+        AlertSeverity::Warning => 1,
+        AlertSeverity::Info => 2,
+        AlertSeverity::Unknown => 3,
+    }
+}
+
+fn alert_severity_str(sev: AlertSeverity) -> &'static str {
+    match sev {
+        AlertSeverity::Critical => "critical",
+        AlertSeverity::Warning => "warning",
+        AlertSeverity::Info => "info",
+        AlertSeverity::Unknown => "unknown",
+    }
+}
 
 /// Validation for `POST /v1/hosts/{host}/health`.
 pub(crate) fn validate_health_report(mut req: HostHealthReport) -> Result<HostHealthReport> {
@@ -112,6 +183,32 @@ pub(crate) fn validate_health_report(mut req: HostHealthReport) -> Result<HostHe
                 format!("storage {:?} has invalid quota numbers", s.name),
                 "send finite non-negative used_gib and quota_gib values",
             ));
+        }
+    }
+    for alert in &mut req.alerts {
+        if alert.severity == AlertSeverity::Unknown {
+            return Err(invalid(
+                format!("alert {:?} has unknown severity", alert.name),
+                "send alert severity as info, warning, or critical",
+            ));
+        }
+        if let Some(state) = &alert.state {
+            let trimmed = state.trim();
+            if trimmed.is_empty() {
+                alert.state = None;
+            } else if trimmed.chars().count() > ALERT_STATE_CHARS_MAX
+                || trimmed.chars().any(char::is_control)
+            {
+                return Err(invalid(
+                    format!("alert {:?} state {:?} is invalid", alert.name, state),
+                    format!(
+                        "send alert state as a short printable token (e.g. firing or pending) \
+                         of at most {ALERT_STATE_CHARS_MAX} characters"
+                    ),
+                ));
+            } else {
+                alert.state = Some(trimmed.to_owned());
+            }
         }
     }
     Ok(req)
@@ -254,7 +351,7 @@ fn health_summary_hash(report: &HostHealthReport) -> String {
         "services": report.services.iter().map(|s| (&s.name, s.state, s.restarts)).collect::<Vec<_>>(),
         "backups": report.backups.iter().map(|b| (&b.target, b.state)).collect::<Vec<_>>(),
         "certs": report.certs.iter().map(|c| (&c.name, c.ok, c.expires_at)).collect::<Vec<_>>(),
-        "alerts": report.alerts.iter().map(|a| (&a.name, a.severity, a.is_watchdog, &a.host)).collect::<Vec<_>>(),
+        "alerts": report.alerts.iter().map(|a| (&a.name, a.severity, &a.state, a.is_watchdog, &a.host)).collect::<Vec<_>>(),
         "vault": report.vault.as_ref().map(|v| (v.reachable, v.sealed, v.audit_ok)),
         "ci": report.ci.as_ref().map(|c| (c.poller_fresh, c.egress_ok, c.webhook_errors)),
         "network": report.network.as_ref().map(|n| (n.tailscale_online, n.heartbeat_ok)),
@@ -368,6 +465,10 @@ pub(crate) fn upsert_host_health(
     // Keep hourly samples strictly bounded to 30 days.
     prune_samples(cx)?;
 
+    // Track continuous firing duration for external alerts and auto-file deduplicated
+    // feedback when `defaults.health_feedback_enabled` is on.
+    reconcile_host_alerts(cx, host, &collector, &report.alerts, reported_ms)?;
+
     if prev_hash.as_deref() != Some(summary_hash.as_str()) {
         cx.emit(
             None,
@@ -414,6 +515,11 @@ struct PrevScheduledJob {
     run_count_observed_at: Option<i64>,
     last_error: Option<String>,
     reported_at: i64,
+    consecutive_failures: u32,
+    failure_filed_streak: u32,
+    overdue_filed_at: Option<i64>,
+    unhealthy_reports: u32,
+    unhealthy_since: Option<i64>,
 }
 
 struct ResolvedScheduleTimes {
@@ -429,6 +535,27 @@ fn earlier_opt(a: Option<i64>, b: Option<i64>) -> Option<i64> {
         (Some(x), Some(y)) => Some(x.min(y)),
         (Some(x), None) | (None, Some(x)) => Some(x),
         (None, None) => None,
+    }
+}
+
+fn is_pure_launchd_calendar(schedule_raw: &str) -> bool {
+    schedule_raw.contains("StartCalendarInterval=") && !schedule_raw.contains("StartInterval=")
+}
+
+/// Resolves the next launchd run candidate. Pure `StartCalendarInterval` jobs fire only on
+/// explicit calendar slots (never on an `observed + expected_interval_secs` timer), so clamping
+/// them by `interval_next` falsely flags 31-day monthly, multi-slot, and DST-spanning schedules
+/// overdue; `StartInterval` and combined jobs clamp by `interval_next` to catch stalls.
+fn bound_launchd_next_run(
+    pure_calendar: bool,
+    candidate: Option<i64>,
+    interval_next: Option<i64>,
+    fallback: Option<i64>,
+) -> Option<i64> {
+    if pure_calendar {
+        candidate.or(interval_next).or(fallback)
+    } else {
+        earlier_opt(candidate, interval_next).or(fallback)
     }
 }
 
@@ -514,14 +641,18 @@ fn resolve_schedule_timestamps(
     let interval_ms = expected_secs
         .filter(|&s| s > 0)
         .map(|s| s.saturating_mul(1_000));
+    let pure_calendar = is_pure_launchd_calendar(schedule_raw);
 
     // A job that has never run (or was reloaded/rebooted back to runs=0).
     // When `prev` already recorded a prior run, preserve `last_run_at`, and bound `next_run_at`
     // to a fresh post-boot observation window (anchored at `observed`) so a host rebooted after
     // being off/asleep is not falsely flagged `overdue` before its post-boot interval elapses.
     if new_rc == 0 {
+        let schedule_unchanged = prev.is_some_and(|p| {
+            p.expected_interval_secs == expected_secs && p.schedule_raw == schedule_raw
+        });
         let observed = prev
-            .filter(|p| p.enabled && p.run_count == Some(0))
+            .filter(|p| p.enabled && p.run_count == Some(0) && schedule_unchanged)
             .and_then(|p| p.run_count_observed_at)
             .unwrap_or(reported_ms);
         let last_run_ms = match (prev.and_then(|p| p.last_run_at), incoming_last_run_ms) {
@@ -538,9 +669,18 @@ fn resolve_schedule_timestamps(
         });
         let next_run_ms = if had_prior_run {
             let incoming_future = incoming_next_run_ms.filter(|&n| n > observed);
-            let prev_future = prev.and_then(|p| p.next_run_at).filter(|&n| n > observed);
+            let prev_future = if schedule_unchanged {
+                prev.and_then(|p| p.next_run_at).filter(|&n| n > observed)
+            } else {
+                None
+            };
             let interval_next = interval_ms.map(|iv| observed.saturating_add(iv));
-            earlier_opt(incoming_future.or(prev_future), interval_next).or(incoming_next_run_ms)
+            bound_launchd_next_run(
+                pure_calendar,
+                incoming_future.or(prev_future),
+                interval_next,
+                incoming_next_run_ms,
+            )
         } else {
             incoming_next_run_ms
         };
@@ -564,7 +704,12 @@ fn resolve_schedule_timestamps(
         let next_run_ms = if healthy_ok {
             let incoming_future = incoming_next_run_ms.filter(|&n| n > reported_ms);
             let interval_next = interval_ms.map(|iv| reported_ms.saturating_add(iv));
-            earlier_opt(incoming_future, interval_next).or(incoming_next_run_ms)
+            bound_launchd_next_run(
+                pure_calendar,
+                incoming_future,
+                interval_next,
+                incoming_next_run_ms,
+            )
         } else {
             incoming_next_run_ms
         };
@@ -612,11 +757,21 @@ fn resolve_schedule_timestamps(
             let interval_next = last_run_ms
                 .zip(interval_ms)
                 .map(|(l, iv)| l.saturating_add(iv));
-            earlier_opt(incoming_after_last, interval_next).or(incoming_next_run_ms)
+            bound_launchd_next_run(
+                pure_calendar,
+                incoming_after_last,
+                interval_next,
+                incoming_next_run_ms,
+            )
         } else {
             let incoming_future = incoming_next_run_ms.filter(|&n| n > reported_ms);
             let interval_next = interval_ms.map(|iv| reported_ms.saturating_add(iv));
-            earlier_opt(incoming_future, interval_next).or(incoming_next_run_ms)
+            bound_launchd_next_run(
+                pure_calendar,
+                incoming_future,
+                interval_next,
+                incoming_next_run_ms,
+            )
         };
         return ResolvedScheduleTimes {
             last_run_ms,
@@ -637,7 +792,12 @@ fn resolve_schedule_timestamps(
         let interval_next = last_run_ms
             .zip(interval_ms)
             .map(|(l, iv)| l.saturating_add(iv));
-        let next_run_ms = earlier_opt(incoming_after_last, interval_next).or(incoming_next_run_ms);
+        let next_run_ms = bound_launchd_next_run(
+            pure_calendar,
+            incoming_after_last,
+            interval_next,
+            incoming_next_run_ms,
+        );
         return ResolvedScheduleTimes {
             last_run_ms,
             next_run_ms,
@@ -664,7 +824,12 @@ fn resolve_schedule_timestamps(
         if healthy_ok {
             let incoming_future = incoming_next_run_ms.filter(|&n| n > reported_ms);
             let interval_next = interval_ms.map(|iv| reported_ms.saturating_add(iv));
-            let next_run_ms = earlier_opt(incoming_future, interval_next).or(incoming_next_run_ms);
+            let next_run_ms = bound_launchd_next_run(
+                pure_calendar,
+                incoming_future,
+                interval_next,
+                incoming_next_run_ms,
+            );
             return ResolvedScheduleTimes {
                 last_run_ms,
                 next_run_ms,
@@ -688,6 +853,7 @@ fn resolve_schedule_timestamps(
     // slot while `runs` stays stuck.
     let schedule_unchanged =
         p.expected_interval_secs == expected_secs && p.schedule_raw == schedule_raw;
+    let obs = if schedule_unchanged { obs } else { reported_ms };
     let next_run_ms = if schedule_unchanged && let Some(prev_next) = p.next_run_at {
         match incoming_next_run_ms {
             Some(n) if n > reported_ms && n < prev_next => Some(n),
@@ -701,7 +867,12 @@ fn resolve_schedule_timestamps(
                 .unwrap_or(obs);
             anchor.saturating_add(iv)
         });
-        earlier_opt(incoming_future, interval_next).or(incoming_next_run_ms)
+        bound_launchd_next_run(
+            pure_calendar,
+            incoming_future,
+            interval_next,
+            incoming_next_run_ms,
+        )
     };
 
     ResolvedScheduleTimes {
@@ -766,7 +937,9 @@ pub(crate) fn upsert_host_schedules(
         .prepare_cached(
             "SELECT job_key, state, enabled, schedule_human, schedule_raw, last_run_at, \
                     next_run_at, expected_interval_secs, last_exit_code, run_count, \
-                    run_count_observed_at, last_error, reported_at \
+                    run_count_observed_at, last_error, reported_at, \
+                    consecutive_failures, failure_filed_streak, overdue_filed_at, \
+                    unhealthy_reports, unhealthy_since \
              FROM scheduled_jobs WHERE host = ?1 AND source = ?2",
         )?
         .query_map(params![host.as_str(), source_str], |r| {
@@ -785,11 +958,18 @@ pub(crate) fn upsert_host_schedules(
                     run_count_observed_at: r.get(10)?,
                     last_error: r.get(11)?,
                     reported_at: r.get(12)?,
+                    consecutive_failures: r.get::<_, i64>(13)?.max(0) as u32,
+                    failure_filed_streak: r.get::<_, i64>(14)?.max(0) as u32,
+                    overdue_filed_at: r.get(15)?,
+                    unhealthy_reports: r.get::<_, i64>(16)?.max(0) as u32,
+                    unhealthy_since: r.get(17)?,
                 },
             ))
         })?
         .collect::<rusqlite::Result<_>>()?;
 
+    let host_freshness = load_host_freshness(cx)?;
+    let sleepable_hosts = load_sleepable_hosts(cx)?;
     let mut incoming_keys: BTreeSet<String> = BTreeSet::new();
     let mut history_recorded: u32 = 0;
     let mut changed = false;
@@ -884,11 +1064,12 @@ pub(crate) fn upsert_host_schedules(
             job.schedule_human.as_str()
         };
 
-        let (should_record_history, state_changed, job_changed) = match &prev {
+        let (should_record_history, state_changed, run_advanced, job_changed) = match &prev {
             None => (
                 last_run_ms.is_some()
                     || effective_job_state == ScheduleState::Failing
                     || job.run_count.unwrap_or(0) > 0,
+                false,
                 false,
                 true,
             ),
@@ -956,6 +1137,7 @@ pub(crate) fn upsert_host_schedules(
                 (
                     state_changed || run_advanced || resolved.run_observed,
                     state_changed,
+                    run_advanced,
                     meaningful_change,
                 )
             }
@@ -964,14 +1146,102 @@ pub(crate) fn upsert_host_schedules(
             changed = true;
         }
 
+        let prev_failures = prev.as_ref().map_or(0, |p| p.consecutive_failures);
+        let prev_filed_streak = prev.as_ref().map_or(0, |p| p.failure_filed_streak);
+        let prev_overdue_filed_at = prev.as_ref().and_then(|p| p.overdue_filed_at);
+        let new_failure = effective_job_state == ScheduleState::Failing
+            && (prev.is_none() || state_changed || run_advanced || resolved.run_observed);
+        let (consecutive_failures, mut failure_filed_streak, mut overdue_filed_at) = if !job.enabled
+            || effective_job_state == ScheduleState::Disabled
+            || job.category == ScheduleCategory::Os
+        {
+            (0, 0, None)
+        } else if effective_job_state == ScheduleState::Ok {
+            // Reset failure streak on `ok`, but keep `overdue_filed_at` until
+            // `effective_schedule_state` below checks whether the job is still dynamically
+            // overdue (otherwise every poll wipes the 1h repeat cooldown).
+            (0, 0, prev_overdue_filed_at)
+        } else if effective_job_state == ScheduleState::Failing {
+            let next_failures = if new_failure {
+                prev_failures.saturating_add(1)
+            } else {
+                prev_failures.max(1)
+            };
+            (next_failures, prev_filed_streak.min(next_failures), None)
+        } else if effective_job_state == ScheduleState::Running {
+            // Keep failure streak across `failing -> running -> failing`, while clearing
+            // overdue filing state because the job is actively running.
+            (prev_failures, prev_filed_streak, None)
+        } else {
+            (prev_failures, prev_filed_streak, prev_overdue_filed_at)
+        };
+
+        let host_stale = match host_freshness.get(host) {
+            Some((_, exp)) => now_ms > *exp,
+            None => now_ms > reported_ms.saturating_add(600_000),
+        };
+        let host_asleep = host_stale && sleepable_hosts.contains(host);
+        let effective_now = if host_asleep {
+            if !job.enabled {
+                ScheduleState::Disabled
+            } else {
+                effective_job_state
+            }
+        } else {
+            effective_schedule_state(
+                effective_job_state,
+                job.enabled,
+                last_run_ms,
+                next_run_ms,
+                job.expected_interval_secs,
+                now_ms,
+            )
+        };
+        if effective_now != ScheduleState::Overdue {
+            overdue_filed_at = None;
+        }
+
+        let prev_unhealthy_reports = prev.as_ref().map_or(0, |p| p.unhealthy_reports);
+        let prev_unhealthy_since = prev.as_ref().and_then(|p| p.unhealthy_since);
+        let (unhealthy_reports, unhealthy_since) = if !job.enabled
+            || matches!(
+                effective_now,
+                ScheduleState::Disabled | ScheduleState::Ok | ScheduleState::NeverRun
+            ) {
+            (0, None)
+        } else if effective_now == ScheduleState::Failing {
+            (
+                prev_unhealthy_reports.saturating_add(1),
+                Some(prev_unhealthy_since.unwrap_or(now_ms)),
+            )
+        } else if effective_now == ScheduleState::Overdue {
+            if !host_stale && !host_asleep {
+                (
+                    prev_unhealthy_reports.saturating_add(1),
+                    Some(prev_unhealthy_since.unwrap_or(now_ms)),
+                )
+            } else {
+                // Do not accumulate overdue reports while the host is stale or asleep.
+                (0, None)
+            }
+        } else if effective_now == ScheduleState::Running {
+            // Preserve the current unhealthy streak across `failing -> running -> failing`
+            // without counting `running` as another unhealthy report.
+            (prev_unhealthy_reports, prev_unhealthy_since)
+        } else {
+            (0, None)
+        };
+
         cx.db.execute(
             "INSERT INTO scheduled_jobs ( \
                  job_key, host, source, job_id, name, category, enabled, \
                  schedule_human, schedule_raw, expected_interval_secs, state, \
                  last_run_at, next_run_at, last_duration_ms, last_exit_code, \
                  run_count, run_count_observed_at, last_error, command_preview, \
-                 deep_link, reported_at, updated_at \
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22) \
+                 deep_link, reported_at, updated_at, \
+                 consecutive_failures, failure_filed_streak, overdue_filed_at, \
+                 unhealthy_reports, unhealthy_since \
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27) \
              ON CONFLICT (job_key) DO UPDATE SET \
                  name = excluded.name, \
                  category = excluded.category, \
@@ -990,7 +1260,12 @@ pub(crate) fn upsert_host_schedules(
                  command_preview = excluded.command_preview, \
                  deep_link = excluded.deep_link, \
                  reported_at = excluded.reported_at, \
-                 updated_at = excluded.updated_at",
+                 updated_at = excluded.updated_at, \
+                 consecutive_failures = excluded.consecutive_failures, \
+                 failure_filed_streak = excluded.failure_filed_streak, \
+                 overdue_filed_at = excluded.overdue_filed_at, \
+                 unhealthy_reports = excluded.unhealthy_reports, \
+                 unhealthy_since = excluded.unhealthy_since",
             params![
                 &job_key,
                 host.as_str(),
@@ -1014,8 +1289,81 @@ pub(crate) fn upsert_host_schedules(
                 job.deep_link.as_deref(),
                 reported_ms,
                 now_ms,
+                i64::from(consecutive_failures),
+                i64::from(failure_filed_streak),
+                overdue_filed_at,
+                i64::from(unhealthy_reports),
+                unhealthy_since,
             ],
         )?;
+        if prev_unhealthy_since.is_some() && unhealthy_since.is_none() {
+            cx.db.execute(
+                "DELETE FROM telegram_schedule_alerts WHERE job_key = ?1",
+                [&job_key],
+            )?;
+        }
+
+        if cx.s.health_feedback_enabled && job.enabled && job.category != ScheduleCategory::Os {
+            if effective_job_state == ScheduleState::Failing
+                && consecutive_failures >= cx.s.schedule_failure_threshold
+                && consecutive_failures > failure_filed_streak
+            {
+                file_schedule_failure_feedback(
+                    cx,
+                    &ScheduleFeedbackContext {
+                        job_key: &job_key,
+                        host,
+                        source: req.source,
+                        job_id: &job.id,
+                        name: &job.name,
+                        category: job.category,
+                        schedule_human: effective_schedule_human,
+                        expected_interval_secs: job.expected_interval_secs,
+                        last_run_ms,
+                        next_run_ms,
+                        last_exit_code: effective_last_exit_code,
+                        last_error: effective_last_error,
+                        consecutive_failures,
+                    },
+                )?;
+                failure_filed_streak = consecutive_failures;
+                cx.db.execute(
+                    "UPDATE scheduled_jobs SET failure_filed_streak = ?2 WHERE job_key = ?1",
+                    params![&job_key, i64::from(failure_filed_streak)],
+                )?;
+            } else if cx.s.schedule_overdue_feedback
+                && effective_now == ScheduleState::Overdue
+                && !host_stale
+                && !host_asleep
+                && overdue_filed_at.is_none_or(|at| {
+                    now_ms.saturating_sub(at) >= HEALTH_FEEDBACK_REPEAT_COOLDOWN_MS
+                })
+            {
+                file_schedule_overdue_feedback(
+                    cx,
+                    &ScheduleFeedbackContext {
+                        job_key: &job_key,
+                        host,
+                        source: req.source,
+                        job_id: &job.id,
+                        name: &job.name,
+                        category: job.category,
+                        schedule_human: effective_schedule_human,
+                        expected_interval_secs: job.expected_interval_secs,
+                        last_run_ms,
+                        next_run_ms,
+                        last_exit_code: effective_last_exit_code,
+                        last_error: effective_last_error,
+                        consecutive_failures,
+                    },
+                )?;
+                overdue_filed_at = Some(now_ms);
+                cx.db.execute(
+                    "UPDATE scheduled_jobs SET overdue_filed_at = ?2 WHERE job_key = ?1",
+                    params![&job_key, overdue_filed_at],
+                )?;
+            }
+        }
 
         if should_record_history {
             let entry_at = if state_changed && !resolved.incoming_explains_run {
@@ -1174,7 +1522,7 @@ fn load_sleepable_hosts(cx: &Ctx<'_>) -> Result<HashSet<DeviceName>> {
     Ok(set)
 }
 
-fn load_all_schedules(cx: &Ctx<'_>) -> Result<Vec<ScheduledJobSnapshot>> {
+pub(crate) fn load_all_schedules(cx: &Ctx<'_>) -> Result<Vec<ScheduledJobSnapshot>> {
     let now_ms = cx.now_ms();
     let freshness = load_host_freshness(cx)?;
     let sleepable_hosts = load_sleepable_hosts(cx)?;
@@ -1460,8 +1808,13 @@ pub(crate) fn health_overview(
     let mut incident_reasons = Vec::new();
     let mut degraded_reasons = Vec::new();
     for alert in &alerts {
-        if alert.alert.is_watchdog || alert.alert.name.eq_ignore_ascii_case("watchdog") {
-            watchdog_seen = true;
+        if is_watchdog_alert(&alert.alert) {
+            if is_alert_firing(&alert.alert) {
+                watchdog_seen = true;
+            }
+            continue;
+        }
+        if !is_alert_firing(&alert.alert) {
             continue;
         }
         firing_alerts += 1;
@@ -2357,15 +2710,10 @@ fn build_host_aggregates(
     // Sort alerts: non-watchdog critical first, warning next, info next, watchdog last.
     alerts.sort_by(|a, b| {
         let rank = |x: &HostExternalAlert| -> u8 {
-            if x.alert.is_watchdog || x.alert.name.eq_ignore_ascii_case("watchdog") {
+            if is_watchdog_alert(&x.alert) {
                 return 9;
             }
-            match x.alert.severity {
-                AlertSeverity::Critical => 0,
-                AlertSeverity::Warning => 1,
-                AlertSeverity::Info => 2,
-                AlertSeverity::Unknown => 3,
-            }
+            alert_severity_rank(x.alert.severity)
         };
         rank(a)
             .cmp(&rank(b))
@@ -2459,4 +2807,561 @@ fn detect_version_skews(server_commit: &str, hosts: &[HostHealthSummary]) -> Vec
         }
     }
     skews
+}
+
+// ---------------------------------------------------------------------------
+// Opt-in auto-filing of deduplicated board-feedback on repeated schedule
+// failures / online overdue jobs and continuously firing external alerts
+// ---------------------------------------------------------------------------
+
+struct ScheduleFeedbackContext<'a> {
+    job_key: &'a str,
+    host: &'a DeviceName,
+    source: ScheduleSource,
+    job_id: &'a str,
+    name: &'a str,
+    category: ScheduleCategory,
+    schedule_human: &'a str,
+    expected_interval_secs: Option<u64>,
+    last_run_ms: Option<i64>,
+    next_run_ms: Option<i64>,
+    last_exit_code: Option<i32>,
+    last_error: Option<&'a str>,
+    consecutive_failures: u32,
+}
+
+fn redacted_error_tail(last_error: Option<&str>) -> Option<String> {
+    last_error.and_then(|err| {
+        redact_tail(
+            err,
+            SCHEDULE_FEEDBACK_ERROR_LINES_MAX,
+            SCHEDULE_FEEDBACK_ERROR_BYTES_MAX,
+        )
+    })
+}
+
+fn file_schedule_failure_feedback(
+    cx: &mut Ctx<'_>,
+    job: &ScheduleFeedbackContext<'_>,
+) -> Result<(TaskId, bool)> {
+    let signature = schedule_feedback_signature(job.job_key);
+    let exit_str = job
+        .last_exit_code
+        .map_or_else(|| "unknown".to_owned(), |c| c.to_string());
+    let category_str = enum_str(&job.category);
+    let last_run_str = job
+        .last_run_ms
+        .map_or_else(|| "unknown".to_owned(), |m| ts(m).to_rfc3339());
+    let redacted_tail = redacted_error_tail(job.last_error);
+    let title = format!(
+        "Scheduled job failing ({}x): {} on {}",
+        job.consecutive_failures, job.name, job.host
+    );
+    let mut body = format!(
+        "{title}\n\n\
+         Signature: {signature}\n\
+         Host: {}\n\
+         Source: {}\n\
+         Job: {} ({})\n\
+         Job key: {}\n\
+         Category: {category_str}\n\
+         Schedule: {}\n\
+         Consecutive failures: {} (threshold: {})\n\
+         Exit code: {exit_str}\n\
+         Last run: {last_run_str}",
+        job.host,
+        job.source.as_str(),
+        job.name,
+        job.job_id,
+        job.job_key,
+        job.schedule_human,
+        job.consecutive_failures,
+        cx.s.schedule_failure_threshold,
+    );
+    if let Some(tail) = &redacted_tail {
+        body.push_str("\n\nLast error (redacted tail):\n```\n");
+        body.push_str(tail);
+        body.push_str("\n```");
+    }
+    let summary_tail = redacted_tail
+        .as_deref()
+        .and_then(|t| t.lines().last())
+        .map(|l| cut(l.trim(), 200))
+        .unwrap_or_else(|| "no error output".to_owned());
+    let summary = format!(
+        "{} on {} ({}) failed ({} consecutive, exit {exit_str}): {summary_tail}",
+        job.name,
+        job.host,
+        job.source.as_str(),
+        job.consecutive_failures,
+    );
+    let reporter = AgentId::dispatch(job.host);
+    file_signal(
+        cx,
+        "schedules",
+        &signature,
+        &title,
+        &body,
+        &summary,
+        &reporter,
+    )
+}
+
+fn file_schedule_overdue_feedback(
+    cx: &mut Ctx<'_>,
+    job: &ScheduleFeedbackContext<'_>,
+) -> Result<(TaskId, bool)> {
+    let signature = schedule_feedback_signature(job.job_key);
+    let exit_str = job
+        .last_exit_code
+        .map_or_else(|| "none".to_owned(), |c| c.to_string());
+    let category_str = enum_str(&job.category);
+    let last_run_str = job
+        .last_run_ms
+        .map_or_else(|| "never".to_owned(), |m| ts(m).to_rfc3339());
+    let next_run_str = job
+        .next_run_ms
+        .map_or_else(|| "unknown".to_owned(), |m| ts(m).to_rfc3339());
+    let interval_str = job
+        .expected_interval_secs
+        .map_or_else(|| "unknown".to_owned(), |s| format!("{s}s"));
+    let redacted_tail = redacted_error_tail(job.last_error);
+    let title = format!("Scheduled job overdue: {} on {}", job.name, job.host);
+    let mut body = format!(
+        "{title}\n\n\
+         Signature: {signature}\n\
+         Host: {} (online/reporting)\n\
+         Source: {}\n\
+         Job: {} ({})\n\
+         Job key: {}\n\
+         Category: {category_str}\n\
+         Schedule: {}\n\
+         Expected interval: {interval_str}\n\
+         Last run: {last_run_str}\n\
+         Next run due: {next_run_str}\n\
+         Last exit code: {exit_str}",
+        job.host,
+        job.source.as_str(),
+        job.name,
+        job.job_id,
+        job.job_key,
+        job.schedule_human,
+    );
+    if let Some(tail) = &redacted_tail {
+        body.push_str("\n\nLast error (redacted tail):\n```\n");
+        body.push_str(tail);
+        body.push_str("\n```");
+    }
+    let summary = format!(
+        "{} on {} ({}) overdue while host is online (due {next_run_str})",
+        job.name,
+        job.host,
+        job.source.as_str(),
+    );
+    let reporter = AgentId::dispatch(job.host);
+    file_signal(
+        cx,
+        "schedules",
+        &signature,
+        &title,
+        &body,
+        &summary,
+        &reporter,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn file_alert_feedback(
+    cx: &mut Ctx<'_>,
+    reporter_host: &DeviceName,
+    collector: &str,
+    signature: &str,
+    alert_name: &str,
+    target_host: &str,
+    severity_str: &str,
+    summary_text: &str,
+    source: Option<&str>,
+    first_firing_at: i64,
+) -> Result<(TaskId, bool)> {
+    let now_ms = cx.now_ms();
+    let elapsed_secs = now_ms.saturating_sub(first_firing_at).max(0) / 1_000;
+    let elapsed_mins = elapsed_secs / 60;
+    let redacted_summary = redact_secrets(summary_text);
+    let redacted_summary = redacted_summary.trim();
+    let summary_display = if redacted_summary.is_empty() {
+        "no summary provided"
+    } else {
+        redacted_summary
+    };
+    let title = format!("Alert firing [{severity_str}]: {alert_name} on {target_host}");
+    let body = format!(
+        "{title}\n\n\
+         Signature: {signature}\n\
+         Alert: {alert_name}\n\
+         Severity: {severity_str}\n\
+         Host: {target_host}\n\
+         Reported by: {reporter_host}/{collector}\n\
+         Source: {}\n\
+         Continuously firing for: {elapsed_secs}s (threshold: {}s, since {})\n\n\
+         Summary:\n{summary_display}",
+        source.unwrap_or("unknown"),
+        cx.s.alert_firing_after_secs,
+        ts(first_firing_at).to_rfc3339(),
+    );
+    let short_summary = cut(
+        summary_display.lines().next().unwrap_or(summary_display),
+        200,
+    );
+    let repeat_summary = format!(
+        "[{severity_str}] {alert_name} on {target_host} firing for {elapsed_mins}m: {short_summary}"
+    );
+    let reporter = AgentId::dispatch(reporter_host);
+    file_signal(
+        cx,
+        "alerts",
+        signature,
+        &title,
+        &body,
+        &repeat_summary,
+        &reporter,
+    )
+}
+
+/// Reconciles `external_alert_state` for one `(reporter_host, collector)` report, clearing
+/// resolved or `pending` alerts, preserving `first_firing_at` across continuous `'firing'`
+/// scrapes, and auto-filing deduplicated `alert:<alertname>:<host>` feedback when
+/// `defaults.health_feedback_enabled` is on and continuous firing reaches `alert_firing_after_secs`.
+fn reconcile_host_alerts(
+    cx: &mut Ctx<'_>,
+    reporter_host: &DeviceName,
+    collector: &str,
+    alerts: &[ExternalAlert],
+    reported_ms: i64,
+) -> Result<()> {
+    let now_ms = cx.now_ms();
+    let observed_ms = reported_ms.min(now_ms);
+
+    // Deduplicate active non-Watchdog firing alerts within the same batch by signature,
+    // preferring the highest severity if a collector emits duplicates.
+    let mut active: BTreeMap<String, (&ExternalAlert, String, String)> = BTreeMap::new();
+    for alert in alerts {
+        let alert_name = alert.name.trim();
+        if alert_name.is_empty() || is_watchdog_alert(alert) || !is_alert_firing(alert) {
+            continue;
+        }
+        let target_host = alert
+            .host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(reporter_host.as_str())
+            .to_owned();
+        let sig = alert_feedback_signature(alert_name, &target_host);
+        let replace = active.get(&sig).is_none_or(|(prev, _, _)| {
+            alert_severity_rank(alert.severity) < alert_severity_rank(prev.severity)
+        });
+        if replace {
+            active.insert(sig, (alert, alert_name.to_owned(), target_host));
+        }
+    }
+
+    let existing: HashMap<String, (i64, Option<i64>)> = cx
+        .db
+        .prepare_cached(
+            "SELECT signature, first_firing_at, last_filed_at \
+             FROM external_alert_state \
+             WHERE reporter_host = ?1 AND collector = ?2",
+        )?
+        .query_map(params![reporter_host.as_str(), collector], |r| {
+            Ok((r.get(0)?, (r.get(1)?, r.get(2)?)))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+
+    // Reset state for any alert that resolved or transitioned out of `'firing'` (e.g. `'pending'`).
+    for old_sig in existing.keys() {
+        if !active.contains_key(old_sig) {
+            cx.db.execute(
+                "DELETE FROM external_alert_state \
+                 WHERE reporter_host = ?1 AND collector = ?2 AND signature = ?3",
+                params![reporter_host.as_str(), collector, old_sig],
+            )?;
+        }
+    }
+
+    let threshold_ms = cx.s.alert_firing_after_ms();
+    for (sig, (alert, alert_name, target_host)) in active {
+        let (first_firing_at, last_filed_at) = match existing.get(&sig) {
+            Some(&(first, filed)) => (first, filed),
+            None => (observed_ms, None),
+        };
+        let severity_str = alert_severity_str(alert.severity);
+        cx.db.execute(
+            "INSERT INTO external_alert_state ( \
+                 reporter_host, collector, signature, alert_name, target_host, \
+                 severity, summary, source, first_firing_at, last_seen_at, last_filed_at \
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+             ON CONFLICT (reporter_host, collector, signature) DO UPDATE SET \
+                 alert_name = excluded.alert_name, \
+                 target_host = excluded.target_host, \
+                 severity = excluded.severity, \
+                 summary = excluded.summary, \
+                 source = excluded.source, \
+                 last_seen_at = excluded.last_seen_at",
+            params![
+                reporter_host.as_str(),
+                collector,
+                &sig,
+                &alert_name,
+                &target_host,
+                severity_str,
+                &alert.summary,
+                alert.source.as_deref(),
+                first_firing_at,
+                now_ms,
+                last_filed_at,
+            ],
+        )?;
+
+        if cx.s.health_feedback_enabled && now_ms.saturating_sub(first_firing_at) >= threshold_ms {
+            let in_cooldown = last_filed_at
+                .is_some_and(|lf| now_ms.saturating_sub(lf) < HEALTH_FEEDBACK_REPEAT_COOLDOWN_MS);
+            if !in_cooldown {
+                file_alert_feedback(
+                    cx,
+                    reporter_host,
+                    collector,
+                    &sig,
+                    &alert_name,
+                    &target_host,
+                    severity_str,
+                    &alert.summary,
+                    alert.source.as_deref(),
+                    first_firing_at,
+                )?;
+                cx.db.execute(
+                    "UPDATE external_alert_state SET last_filed_at = ?4 \
+                     WHERE reporter_host = ?1 AND collector = ?2 AND signature = ?3",
+                    params![reporter_host.as_str(), collector, &sig, now_ms],
+                )?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Minute-sweeper pass for opt-in health and schedule auto-feedback (`defaults.health_feedback_enabled`).
+///
+/// Evaluates:
+/// 1. Non-OS enabled scheduled jobs that are `overdue` while their host is online/reporting
+///    (never while asleep or stale), plus any failing job already at or above
+///    `schedule_failure_threshold` whose current streak has not yet been reported.
+/// 2. Continuously `'firing'` non-Watchdog external alerts on fresh collector snapshots whose
+///    persistence window has reached `alert_firing_after_secs`.
+pub(crate) fn sweep_health_feedback(cx: &mut Ctx<'_>) -> Result<HealthFeedbackSweepSummary> {
+    let mut out = HealthFeedbackSweepSummary::default();
+    if !cx.s.health_feedback_enabled {
+        return Ok(out);
+    }
+
+    let now_ms = cx.now_ms();
+
+    // 1. Scheduled jobs (overdue while online/reporting + unfiled failure streaks).
+    let tracked: HashMap<String, (u32, u32, Option<i64>)> = cx
+        .db
+        .prepare_cached(
+            "SELECT job_key, consecutive_failures, failure_filed_streak, overdue_filed_at \
+             FROM scheduled_jobs",
+        )?
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                (
+                    r.get::<_, i64>(1)?.max(0) as u32,
+                    r.get::<_, i64>(2)?.max(0) as u32,
+                    r.get::<_, Option<i64>>(3)?,
+                ),
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+
+    let schedules = load_all_schedules(cx)?;
+    for job in schedules {
+        if !job.enabled || job.category == ScheduleCategory::Os {
+            continue;
+        }
+        let (consecutive_failures, failure_filed_streak, overdue_filed_at) =
+            tracked.get(&job.job_key).copied().unwrap_or((0, 0, None));
+        let last_run_ms = job.last_run_at.map(|t| t.timestamp_millis());
+        let next_run_ms = job.next_run_at.map(|t| t.timestamp_millis());
+
+        if job.state == ScheduleState::Failing
+            && consecutive_failures >= cx.s.schedule_failure_threshold
+            && consecutive_failures > failure_filed_streak
+        {
+            let (task_id, created) = file_schedule_failure_feedback(
+                cx,
+                &ScheduleFeedbackContext {
+                    job_key: &job.job_key,
+                    host: &job.host,
+                    source: job.source,
+                    job_id: &job.id,
+                    name: &job.name,
+                    category: job.category,
+                    schedule_human: &job.schedule_human,
+                    expected_interval_secs: job.expected_interval_secs,
+                    last_run_ms,
+                    next_run_ms,
+                    last_exit_code: job.last_exit_code,
+                    last_error: job.last_error.as_deref(),
+                    consecutive_failures,
+                },
+            )?;
+            if created {
+                out.filed.push(task_id);
+            } else {
+                out.updated.push(task_id);
+            }
+            cx.db.execute(
+                "UPDATE scheduled_jobs SET failure_filed_streak = ?2 WHERE job_key = ?1",
+                params![&job.job_key, i64::from(consecutive_failures)],
+            )?;
+        } else if cx.s.schedule_overdue_feedback
+            && job.state == ScheduleState::Overdue
+            && !job.host_stale
+            && !job.host_asleep
+        {
+            let in_cooldown = overdue_filed_at
+                .is_some_and(|at| now_ms.saturating_sub(at) < HEALTH_FEEDBACK_REPEAT_COOLDOWN_MS);
+            if in_cooldown {
+                out.skipped_cooldown += 1;
+            } else {
+                let (task_id, created) = file_schedule_overdue_feedback(
+                    cx,
+                    &ScheduleFeedbackContext {
+                        job_key: &job.job_key,
+                        host: &job.host,
+                        source: job.source,
+                        job_id: &job.id,
+                        name: &job.name,
+                        category: job.category,
+                        schedule_human: &job.schedule_human,
+                        expected_interval_secs: job.expected_interval_secs,
+                        last_run_ms,
+                        next_run_ms,
+                        last_exit_code: job.last_exit_code,
+                        last_error: job.last_error.as_deref(),
+                        consecutive_failures,
+                    },
+                )?;
+                if created {
+                    out.filed.push(task_id);
+                } else {
+                    out.updated.push(task_id);
+                }
+                cx.db.execute(
+                    "UPDATE scheduled_jobs SET overdue_filed_at = ?2 WHERE job_key = ?1",
+                    params![&job.job_key, now_ms],
+                )?;
+            }
+        } else if job.state != ScheduleState::Overdue && overdue_filed_at.is_some() {
+            cx.db.execute(
+                "UPDATE scheduled_jobs SET overdue_filed_at = NULL WHERE job_key = ?1",
+                [&job.job_key],
+            )?;
+        }
+    }
+
+    // 2. Continuously firing external alerts on fresh snapshots.
+    struct AlertStateRow {
+        reporter_host: DeviceName,
+        collector: String,
+        signature: String,
+        alert_name: String,
+        target_host: String,
+        severity: String,
+        summary: String,
+        source: Option<String>,
+        first_firing_at: i64,
+        last_filed_at: Option<i64>,
+        snap_reported_at: i64,
+        snap_ttl_secs: i64,
+    }
+    let alert_rows: Vec<AlertStateRow> = cx
+        .db
+        .prepare_cached(
+            "SELECT a.reporter_host, a.collector, a.signature, a.alert_name, a.target_host, \
+                    a.severity, a.summary, a.source, a.first_firing_at, a.last_filed_at, \
+                    s.reported_at, s.ttl_secs \
+             FROM external_alert_state a \
+             JOIN host_health_snapshots s \
+               ON s.host = a.reporter_host AND s.collector = a.collector \
+             ORDER BY a.first_firing_at ASC, a.signature ASC",
+        )?
+        .query_map([], |r| {
+            Ok(AlertStateRow {
+                reporter_host: parse_id(&r.get::<_, String>(0)?)?,
+                collector: r.get(1)?,
+                signature: r.get(2)?,
+                alert_name: r.get(3)?,
+                target_host: r.get(4)?,
+                severity: r.get(5)?,
+                summary: r.get(6)?,
+                source: r.get(7)?,
+                first_firing_at: r.get(8)?,
+                last_filed_at: r.get(9)?,
+                snap_reported_at: r.get(10)?,
+                snap_ttl_secs: r.get(11)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+
+    let threshold_ms = cx.s.alert_firing_after_ms();
+    for row in alert_rows {
+        let snap_expiry = row
+            .snap_reported_at
+            .saturating_add(row.snap_ttl_secs.saturating_mul(1_000));
+        if now_ms > snap_expiry {
+            continue;
+        }
+        if now_ms.saturating_sub(row.first_firing_at) < threshold_ms {
+            continue;
+        }
+        if row
+            .last_filed_at
+            .is_some_and(|lf| now_ms.saturating_sub(lf) < HEALTH_FEEDBACK_REPEAT_COOLDOWN_MS)
+        {
+            out.skipped_cooldown += 1;
+            continue;
+        }
+        let (task_id, created) = file_alert_feedback(
+            cx,
+            &row.reporter_host,
+            &row.collector,
+            &row.signature,
+            &row.alert_name,
+            &row.target_host,
+            &row.severity,
+            &row.summary,
+            row.source.as_deref(),
+            row.first_firing_at,
+        )?;
+        if created {
+            out.filed.push(task_id);
+        } else {
+            out.updated.push(task_id);
+        }
+        cx.db.execute(
+            "UPDATE external_alert_state SET last_filed_at = ?4 \
+             WHERE reporter_host = ?1 AND collector = ?2 AND signature = ?3",
+            params![
+                row.reporter_host.as_str(),
+                &row.collector,
+                &row.signature,
+                now_ms
+            ],
+        )?;
+    }
+
+    Ok(out)
 }

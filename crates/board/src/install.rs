@@ -754,7 +754,8 @@ fn xml(text: &str) -> String {
 }
 
 fn service_path_env() -> String {
-    // launchd and systemd start with a minimal PATH; `t3` and `git` must be found.
+    // launchd and systemd start with a minimal PATH; `t3`, `git`, and standard system
+    // utilities (such as `lsof` in `/usr/sbin`) must be found.
     let mut dirs = vec![];
     if let Some(home) = dirs::home_dir() {
         dirs.push(home.join(".t3/bin").display().to_string());
@@ -762,9 +763,16 @@ fn service_path_env() -> String {
         dirs.push(home.join(".local/bin").display().to_string());
     }
     dirs.extend(
-        ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
-            .iter()
-            .map(|s| (*s).to_owned()),
+        [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/usr/bin",
+            "/bin",
+            "/usr/sbin",
+            "/sbin",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned()),
     );
     dirs.join(":")
 }
@@ -971,6 +979,23 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names, ["claude.json"], "no temporary file is left");
+    }
+
+    #[test]
+    fn service_path_env_includes_system_sbin_dirs() {
+        let path = service_path_env();
+        let dirs: Vec<&str> = path.split(':').collect();
+        assert!(
+            dirs.ends_with(&[
+                "/opt/homebrew/bin",
+                "/usr/local/bin",
+                "/usr/bin",
+                "/bin",
+                "/usr/sbin",
+                "/sbin",
+            ]),
+            "unexpected service_path_env: {path}"
+        );
     }
 
     #[test]

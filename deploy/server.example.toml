@@ -20,6 +20,9 @@ public_url = "https://board-host.your-tailnet.ts.net"
 # The daily Needs you digest, at this local time; "off" turns it off.
 # digest_at = "09:00"
 # utc_offset = "+00:00"
+# Opt-in scheduled-job categories that alert after N consecutive failing/overdue reports (empty turns it off).
+# schedule_alert_categories = ["backup", "security"]
+# schedule_alert_consecutive = 2
 
 # Optional scheduler & board defaults.
 # [defaults]
@@ -32,3 +35,7 @@ public_url = "https://board-host.your-tailnet.ts.net"
 # max_write_waiters = 64
 # write_queue_timeout_secs = 15
 # sweeper_initial_delay_secs = 15
+# health_feedback_enabled = false
+# schedule_failure_threshold = 2
+# schedule_overdue_feedback = true
+# alert_firing_after_secs = 600

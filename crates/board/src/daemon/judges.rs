@@ -481,6 +481,24 @@ pub(crate) fn review_verdict(text: &str) -> Option<ReviewVerdict> {
     }
 }
 
+/// The review verdict a `decision` note records, enforcing dispatcher provenance for
+/// `review: void`.
+///
+/// Only a dispatcher (`dispatch:<device>`) writes `review: void`; a `review: void`
+/// written by any other agent (the task owner, a review judge, or an unrelated agent) is
+/// ignored so it neither withdraws a standing `review: pass` nor reopens a task in
+/// `review`.
+pub(crate) fn decision_review_verdict(note: &Note) -> Option<ReviewVerdict> {
+    if note.kind != NoteKind::Decision {
+        return None;
+    }
+    let verdict = review_verdict(&note.text)?;
+    if verdict == ReviewVerdict::Void && note.agent.source() != AgentSource::Dispatch {
+        return None;
+    }
+    Some(verdict)
+}
+
 /// The text after `review:` at the start of a note.
 fn after_review(text: &str) -> Option<&str> {
     let mut text = text.trim_start();
@@ -528,17 +546,17 @@ pub(crate) struct AfterMergeReadyInfo {
     pub base_ref: Option<String>,
 }
 
-/// The standing review of `detail`'s task: its newest `review:` decision note. A pass
-/// stands only when a review judge that `dispatcher` started for the task wrote it, as
-/// the dispatcher's own note on the task names it, and the task has not moved to `review`
-/// again since.
+/// The standing review of `detail`'s task: its newest authoritative `review:` decision
+/// note. A pass stands only when a review judge that `dispatcher` started for the task
+/// wrote it, as the dispatcher's own note on the task names it, and the task has not
+/// moved to `review` again since. A `review: void` is accepted only from a dispatcher
+/// (`dispatch:<device>`).
 fn reviewed<'a>(detail: &'a TaskDetail, dispatcher: &AgentId) -> Reviewed<'a> {
-    let newest = detail.notes.iter().rev().find_map(|n| {
-        (n.kind == NoteKind::Decision)
-            .then(|| review_verdict(&n.text))
-            .flatten()
-            .map(|verdict| (n, verdict))
-    });
+    let newest = detail
+        .notes
+        .iter()
+        .rev()
+        .find_map(|n| decision_review_verdict(n).map(|verdict| (n, verdict)));
     let Some((note, verdict)) = newest else {
         return Reviewed::Waits;
     };
@@ -744,7 +762,7 @@ fn has_work_or_review_activity(detail: &TaskDetail) -> bool {
         || detail
             .notes
             .iter()
-            .any(|n| n.kind == NoteKind::Decision && review_verdict(&n.text).is_some())
+            .any(|n| decision_review_verdict(n).is_some())
         || detail.history.iter().any(|e| {
             matches!(e.event_type, EventType::TaskClaimed | EventType::TaskTaken)
                 || (e.event_type == EventType::TaskUpdated
@@ -806,6 +824,9 @@ pub(crate) fn task_shares_pr(
         return true;
     }
     for note in detail.notes.iter().rev() {
+        if decision_review_verdict(note) == Some(ReviewVerdict::Void) {
+            break;
+        }
         if note.agent.source() == AgentSource::Dispatch
             && !note.text.starts_with(AFTER_MERGE_READY_NOTE)
         {
@@ -813,11 +834,6 @@ pub(crate) fn task_shares_pr(
         }
         if is_non_work_decision_note(note) {
             continue;
-        }
-        if note.kind == NoteKind::Decision
-            && review_verdict(&note.text) == Some(ReviewVerdict::Void)
-        {
-            break;
         }
         if text_mentions_head_sha(&note.text, target_head_oid) {
             return true;
@@ -827,20 +843,15 @@ pub(crate) fn task_shares_pr(
 }
 
 fn latest_review_verdict(detail: &TaskDetail) -> Option<ReviewVerdict> {
-    detail.notes.iter().rev().find_map(|n| {
-        (n.kind == NoteKind::Decision)
-            .then(|| review_verdict(&n.text))
-            .flatten()
-    })
+    detail.notes.iter().rev().find_map(decision_review_verdict)
 }
 
 fn latest_review_verdict_in_round(detail: &TaskDetail) -> Option<ReviewVerdict> {
-    let (note, verdict) = detail.notes.iter().rev().find_map(|n| {
-        (n.kind == NoteKind::Decision)
-            .then(|| review_verdict(&n.text))
-            .flatten()
-            .map(|v| (n, v))
-    })?;
+    let (note, verdict) = detail
+        .notes
+        .iter()
+        .rev()
+        .find_map(|n| decision_review_verdict(n).map(|v| (n, v)))?;
     let invalidated = detail
         .history
         .iter()
@@ -1316,12 +1327,10 @@ fn prior_after_merge_ready_notes(detail: &TaskDetail, pass_id: i64) -> Vec<&Note
         if parked_after {
             break;
         }
-        if note.kind == NoteKind::Decision
-            && matches!(
-                review_verdict(&note.text),
-                Some(ReviewVerdict::Fail | ReviewVerdict::Void)
-            )
-        {
+        if matches!(
+            decision_review_verdict(note),
+            Some(ReviewVerdict::Fail | ReviewVerdict::Void)
+        ) {
             break;
         }
         if note.agent.source() == AgentSource::Dispatch
@@ -1381,12 +1390,11 @@ pub(crate) fn after_merge_loop_detected(
 /// [`AFTER_MERGE_READY_NOTE`]. Used as a fallback in pull dispatch when the server
 /// authorized a legacy review judge via `judges`/`board_updated` without a `JUDGE_NOTE`.
 pub(crate) fn pending_after_merge_pass(detail: &TaskDetail) -> Option<&Note> {
-    let newest = detail.notes.iter().rev().find_map(|n| {
-        (n.kind == NoteKind::Decision)
-            .then(|| review_verdict(&n.text))
-            .flatten()
-            .map(|verdict| (n, verdict))
-    })?;
+    let newest = detail
+        .notes
+        .iter()
+        .rev()
+        .find_map(|n| decision_review_verdict(n).map(|verdict| (n, verdict)))?;
     let (note, verdict) = newest;
     if verdict != ReviewVerdict::Pass {
         return None;
@@ -2234,6 +2242,17 @@ impl<T: T3 + 'static> Daemon<T> {
         }
         self.sync_resource_ledger(now);
         if let Some(wt_id) = run.worktree_id.as_deref() {
+            if run.kind == JudgeKind::Review {
+                let source_run_id = run.run_id.as_deref().unwrap_or(wt_id);
+                self.stash_build_cache_before_cleanup(
+                    wt_id,
+                    &run.tasks,
+                    run.kind_name(),
+                    source_run_id,
+                    now,
+                )
+                .await;
+            }
             self.cleanup_worktree(wt_id, now).await;
         }
         let until = now + wait;
@@ -2638,7 +2657,7 @@ impl<T: T3 + 'static> Daemon<T> {
         } else {
             brief_kind(want.kind)
         };
-        let (worktree, worktree_note) = match (want.kind, want.tasks.first(), &want.review) {
+        let (worktree, mut worktree_note) = match (want.kind, want.tasks.first(), &want.review) {
             (
                 JudgeKind::Review,
                 Some(task),
@@ -2840,6 +2859,15 @@ impl<T: T3 + 'static> Daemon<T> {
             let repo_keys = super::repo_keys_for_run(repo_key, board, None);
             self.clear_tcc_repo_backoff(&repo_keys, project);
         }
+        if want.kind == JudgeKind::Review
+            && !self.daemon_worktrees
+            && worktree.is_some()
+            && let Some(cache_note) = self
+                .t3_review_build_cache_note(project, repo_key, &want.tasks, "")
+                .await
+        {
+            worktree_note = Some(super::append_worktree_note(worktree_note, &cache_note));
+        }
         let brief = crate::brief::judge_brief_with_options(
             want_brief_kind,
             &board.slug,
@@ -2892,6 +2920,7 @@ impl<T: T3 + 'static> Daemon<T> {
             branch: intended_branch,
             cost_units,
             pid: None,
+            process_identity: None,
             state: LocalRunState::Intent,
             lease_expires_at: None,
             created_at: now,
@@ -2918,6 +2947,17 @@ impl<T: T3 + 'static> Daemon<T> {
                 .await
             {
                 Ok(managed) => {
+                    if run.kind == JudgeKind::Review {
+                        self.seed_review_worktree_build_cache(
+                            project,
+                            repo_key,
+                            &run.tasks,
+                            &run_id,
+                            &managed.path,
+                            now,
+                        )
+                        .await;
+                    }
                     run.worktree_id = Some(managed.id);
                     run.worktree_path = Some(managed.path.clone());
                     local_run.branch = Some(managed.branch);
@@ -3301,6 +3341,16 @@ impl<T: T3 + 'static> Daemon<T> {
             .await
             .with_context(|| format!("finishing {}", task.id))?;
         self.state.merges.remove(&task.id);
+        let slug = match self.host_project_for_run(board, Some(task)) {
+            Ok((repo_key, host_project)) => {
+                crate::worktree::repo_slug(repo_key.as_deref(), &host_project)
+            }
+            Err(_) => crate::worktree::repo_slug(None, project),
+        };
+        let _ = self
+            .worktrees
+            .remove_task_build_cache(&slug, &task.id)
+            .await;
         match &merged {
             Some(pr) => tracing::info!(
                 "{}: finished after its review pass; {} is merged",
@@ -4793,5 +4843,158 @@ mod tests {
         let without_run = conflicting_review_note(url, &pr, None);
         assert_eq!(review_verdict(&without_run), Some(ReviewVerdict::Fail));
         assert!(!without_run.contains("(run "));
+    }
+
+    #[test]
+    fn review_void_requires_dispatcher_provenance() {
+        let me: AgentId = "dispatch:mac".parse().unwrap();
+        let before = serde_json::json!([{
+            "seq": 9, "at": "2026-11-08T11:00:00Z", "board": "factory", "actor": "t3:worker",
+            "type": "task_updated", "task": "factory-7",
+            "payload": {"from": "doing", "to": "review"},
+        }]);
+        let judge = note(
+            1,
+            "dispatch:mac",
+            NoteKind::Note,
+            &format!("{JUDGE_NOTE} thread j (agent t3:judge)"),
+            "2026-11-08T11:30:00Z",
+        );
+        let pass = note(
+            2,
+            "t3:judge",
+            NoteKind::Decision,
+            "review: pass. LGTM\npr: https://github.com/o/r/pull/42",
+            "2026-11-08T12:00:00Z",
+        );
+
+        // Without a prior pass: review: void from owner, judge, or unrelated agent must NOT
+        // withdraw the task (stays Waits).
+        for spoof_agent in ["t3:worker", "t3:judge", "t3:unrelated"] {
+            let spoof_void = note(
+                3,
+                spoof_agent,
+                NoteKind::Decision,
+                "review: void. Unauthorized.",
+                "2026-11-08T12:30:00Z",
+            );
+            assert_eq!(
+                reviewed(
+                    &detail(vec![judge.clone(), spoof_void.clone()], before.clone()),
+                    &me
+                ),
+                Reviewed::Waits,
+                "non-dispatcher ({spoof_agent}) review: void without prior pass must stay Waits"
+            );
+
+            // With a prior standing pass: non-dispatcher review: void must neither withdraw
+            // nor shadow the standing pass.
+            assert!(
+                matches!(
+                    reviewed(
+                        &detail(vec![judge.clone(), pass.clone(), spoof_void], before.clone()),
+                        &me
+                    ),
+                    Reviewed::Passed(n) if n.id == 2
+                ),
+                "non-dispatcher ({spoof_agent}) review: void must not void a standing pass"
+            );
+        }
+
+        // Dispatcher's own review: void (same device or another device's dispatcher) withdraws.
+        for dispatch_agent in ["dispatch:mac", "dispatch:other"] {
+            let disp_void = note(
+                4,
+                dispatch_agent,
+                NoteKind::Decision,
+                "decision: review: void. Conflict.",
+                "2026-11-08T12:45:00Z",
+            );
+            assert_eq!(
+                reviewed(
+                    &detail(vec![judge.clone(), pass.clone(), disp_void], before.clone()),
+                    &me
+                ),
+                Reviewed::Withdrawn,
+                "dispatcher ({dispatch_agent}) review: void must withdraw"
+            );
+        }
+
+        // After-merge helpers also ignore non-dispatcher review: void notes.
+        let am_pass = note(
+            2,
+            "t3:judge",
+            NoteKind::Decision,
+            "review: pass. LGTM\npr: https://github.com/o/r/pull/42\nafter merge: deploy/upgrade.sh --yes",
+            "2026-11-08T12:00:00Z",
+        );
+        let ready = note(
+            3,
+            "dispatch:mac",
+            NoteKind::Note,
+            &format!("{AFTER_MERGE_READY_NOTE} (pass #2):\npr: https://github.com/o/r/pull/42"),
+            "2026-11-08T12:10:00Z",
+        );
+        let spoof_void = note(
+            4,
+            "t3:unrelated",
+            NoteKind::Decision,
+            "review: void. Fake.",
+            "2026-11-08T12:20:00Z",
+        );
+        let d_am = detail(
+            vec![
+                judge.clone(),
+                am_pass.clone(),
+                ready.clone(),
+                spoof_void.clone(),
+            ],
+            before.clone(),
+        );
+        assert!(matches!(pending_after_merge_pass(&d_am), Some(n) if n.id == 2));
+        assert_eq!(prior_after_merge_ready_notes(&d_am, 5).len(), 1);
+
+        // Dispatcher void DOES clear pending_after_merge_pass and stops prior_after_merge_ready_notes.
+        let disp_void = note(
+            5,
+            "dispatch:mac",
+            NoteKind::Decision,
+            "decision: review: void. Reopened.",
+            "2026-11-08T12:25:00Z",
+        );
+        let d_am_voided = detail(vec![judge, am_pass, ready, disp_void], before);
+        assert_eq!(pending_after_merge_pass(&d_am_voided), None);
+        assert!(prior_after_merge_ready_notes(&d_am_voided, 6).is_empty());
+
+        // task_shares_pr: non-dispatcher review: void must NOT stop SHA scan; dispatcher void DOES.
+        let head = "abcdef1234567890abcdef1234567890abcdef12";
+        let pr_url = "https://github.com/o/r/pull/42";
+        let repos = ["github.com/o/r".to_owned()];
+        let sha_note = note(
+            1,
+            "t3:worker",
+            NoteKind::Note,
+            "pushed commit abcdef123456",
+            "2026-11-08T11:10:00Z",
+        );
+        let mut d_spoof_sha = detail(vec![sha_note.clone(), spoof_void], serde_json::json!([]));
+        d_spoof_sha.task.status = TaskStatus::Open;
+        assert!(
+            task_shares_pr(&d_spoof_sha, pr_url, head, &repos, None),
+            "non-dispatcher review: void must not hide shared head SHA"
+        );
+        let disp_void_sha = note(
+            2,
+            "dispatch:mac",
+            NoteKind::Decision,
+            "decision: review: void. Reopened.",
+            "2026-11-08T11:20:00Z",
+        );
+        let mut d_disp_sha = detail(vec![sha_note, disp_void_sha], serde_json::json!([]));
+        d_disp_sha.task.status = TaskStatus::Open;
+        assert!(
+            !task_shares_pr(&d_disp_sha, pr_url, head, &repos, None),
+            "dispatcher review: void must stop head SHA scan from prior round"
+        );
     }
 }

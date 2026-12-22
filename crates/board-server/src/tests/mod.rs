@@ -5,6 +5,7 @@ mod agents;
 mod asks;
 mod auth;
 mod boards;
+mod contract;
 mod device_rpc;
 mod devices;
 mod dispatch;
@@ -20,6 +21,7 @@ mod run_events;
 mod runs;
 mod scheduler_autotune;
 mod scheduler_telemetry;
+mod search;
 mod snapshot;
 mod tasks;
 mod telegram;
@@ -413,6 +415,18 @@ impl T {
                 || self.state.now(),
                 self.state.settings(),
                 crate::ops::pathology::sweep_pathologies,
+            )
+            .unwrap()
+    }
+
+    /// Runs the sweeper's opt-in health and schedule auto-feedback pass.
+    pub fn sweep_health_feedback(&self) -> crate::HealthFeedbackSweepSummary {
+        self.state
+            .db()
+            .write(
+                || self.state.now(),
+                self.state.settings(),
+                crate::ops::health::sweep_health_feedback,
             )
             .unwrap()
     }

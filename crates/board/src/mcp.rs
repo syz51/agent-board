@@ -53,8 +53,8 @@ task as id, ask_user as task; lease_paths takes globs (optional task, not paths)
 handoff_set needs now and next (no task); feedback_resolve requires id and kind; \
 ask_withdraw takes id only; priority p1|p2|p3; task_note kind note|finding|decision; \
 task_done takes checks [{command, exit_code}], commits, prs and artifacts as top-level \
-arguments; there is no evidence argument; limits: task_note text and task_done summary <=1500 \
-chars (aim ~800), title <=120 (aim ~60).";
+arguments; there is no evidence argument; limits: task_note text and task_done summary <=16000 \
+chars (aim ~800), title <=300 (aim ~60).";
 
 /// The server's name in the runtimes' MCP configuration, as `board install` writes it.
 /// Claude Code names its tools `mcp__<server>__<tool>`.
@@ -185,19 +185,19 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "board_status",
         description: ToolDescription::Static(
-            "Board state: counts, open asks, autopilot, coordinator and recent agents. Defaults to this repo's board; lists all boards if none.",
+            "Board state: goal, counts, open asks, autopilot, coordinator and recent agents. Defaults to this repo's board; lists all boards if none.",
         ),
         params: || {
             vec![
                 ("board", board_arg("Board slug."), false),
-                ("detailed", b("Include goal and 7d agents."), false),
+                ("detailed", b("Include all 7d ended agents."), false),
             ]
         },
     },
     ToolSpec {
         name: "task_list",
         description: ToolDescription::Static(
-            "List tasks by priority: defaults to this repo's open work. Filter by board, status, owner, ready, mine, parent, live, icebox or q (text search).",
+            "List tasks by priority; defaults to this repo's open work.",
         ),
         params: || {
             vec![
@@ -209,7 +209,14 @@ const TOOLS: &[ToolSpec] = &[
                     false,
                 ),
                 ("all_boards", b("List all boards."), false),
-                ("status", one_of(STATUSES, "Only this status."), false),
+                (
+                    "status",
+                    s(
+                        "Status or comma-separated list (open, doing, blocked, review, done, dropped); omit for non-closed (CLI --open).",
+                        crate::client::STATUS_LIST_MAX,
+                    ),
+                    false,
+                ),
                 ("include_closed", b("Include done/dropped."), false),
                 ("icebox", b("List Icebox tasks."), false),
                 (
@@ -251,7 +258,7 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "task_show",
         description: ToolDescription::Static(
-            "Show task(s): acceptance, findings, decisions, notes, evidence, links. Takes id, ids alone, or both.",
+            "Show task(s): acceptance, findings, decisions, notes, evidence, asks, links. Takes id, ids alone, or both.",
         ),
         params: || {
             vec![
@@ -283,7 +290,7 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "task_add",
         description: ToolDescription::Static(
-            "Add a task. Title: imperative, aim for ~60, at most 120 characters. Body: standalone markdown, aim for ~3000, at most 6000 characters. Acceptance: one observable check per line. Pass rank_top=true for user-asked work.",
+            "Add a task. Title: imperative, aim for ~60, at most 300 characters. Body: standalone markdown, aim for ~3000, at most 32000 characters. Acceptance: one observable check per line. Pass rank_top=true for user-asked work.",
         ),
         params: || {
             vec![
@@ -368,7 +375,7 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "task_claim",
         description: ToolDescription::Static(
-            "Claim a task: it moves to doing with you as owner; the result counts its notes, all to read. Hold no more than your doing limit (the snapshot's you: line shows it, usually 1): finish or park (review, blocked) the current task first, and claim one at a time, never in a parallel batch. Also resumes your own, or nobody's, task in review or blocked, unless an open ask, or a blocked reason someone else set, holds it. Refused when another live agent owns it. Pending proposals (snapshot \"proposals to review\") are not work and cannot be claimed: a reviewer (not the proposer) writes a verdict: note and sets auto=true (task_update). take=true takes a task whose owner is stale, ended (if you created it), or idle/ended (if you delegated it). To release, set status open with task_update.",
+            "Claim a task into doing owned by you (result counts notes to read). Hold no more than your doing limit (snapshot you: line, usually 1): finish or park (review, blocked) current work first, and claim one at a time, never in a parallel batch. Resumes your own or unowned review/blocked task, clearing a blocked_reason you set, unless an open ask or another's holds it. Refused if another live agent owns it. Pending proposals (snapshot \"proposals to review\") cannot be claimed directly: a non-proposer may pass accept=true with verdict (one accept only; never for two-judge proposals), or write a verdict: note + task_update auto=true. take=true takes from a stale owner, ended owner (if you created it), or idle/ended owner (if you delegated it). Release via task_update status=open.",
         ),
         params: || {
             vec![
@@ -380,13 +387,31 @@ const TOOLS: &[ToolSpec] = &[
                     ),
                     false,
                 ),
+                (
+                    "accept",
+                    b(
+                        "Non-proposer only: accept a pending proposal and claim in one call (needs verdict; one accept only, not for two-judge proposals).",
+                    ),
+                    false,
+                ),
+                (
+                    "verdict",
+                    s(
+                        &format!(
+                            "Accept reason for accept=true (stored as a verdict: accept decision note; max {} chars).",
+                            limits().note_chars
+                        ),
+                        limits().note_chars,
+                    ),
+                    false,
+                ),
             ]
         },
     },
     ToolSpec {
         name: "task_update",
         description: ToolDescription::Static(
-            "Change a task: status, title (aim for ~60, at most 120 characters), body (aim for ~3000, at most 6000 characters), acceptance, priority, blockers (full list), blocked_reason, auto, not_before, owner. Done uses task_done. Before a release (status open), note the steps done and file what is not in the task: a follow-up task a check requires, found work, the user's part.",
+            "Change a task: status, title (aim for ~60, at most 300 characters), body (aim for ~3000, at most 32000 characters), acceptance, priority, blockers (full list), blocked_reason, auto, not_before, owner. Done uses task_done. Before a release (status open), note the steps done and file what is not in the task: a follow-up task a check requires, found work, the user's part.",
         ),
         params: || {
             vec![
@@ -587,7 +612,7 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "task_note",
         description: ToolDescription::Static(
-            "Add a note (aim for ~800, at most 1500 characters) to a task. Cite evidence. Kinds: note, finding, decision.",
+            "Add a note (aim for ~800, at most 16000 characters) to a task. Cite evidence. Kinds: note, finding, decision.",
         ),
         params: || {
             vec![
@@ -614,7 +639,7 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "handoff_set",
         description: ToolDescription::Static(
-            "Replace your handoff, read first after a restart: now (state of the work, aim for ~400, at most 800 characters), next (first concrete action) and blockers (aim for ~300, at most 600 characters each).",
+            "Replace your handoff, read first after a restart: now (state of the work, aim for ~400, at most 4000 characters), next (first concrete action) and blockers (aim for ~300, at most 2000 characters each).",
         ),
         params: || {
             vec![
@@ -683,6 +708,41 @@ const TOOLS: &[ToolSpec] = &[
                             limits().lease_ttl_secs
                         ),
                     }),
+                    false,
+                ),
+            ]
+        },
+    },
+    ToolSpec {
+        name: "lease_list",
+        description: ToolDescription::Static(
+            "List active file leases with holder, task, glob and expiry.",
+        ),
+        params: || {
+            vec![
+                ("board", board_arg("Board slug."), false),
+                ("mine", b("Only your leases."), false),
+                ("task", task_arg("Only leases for this task."), false),
+                ("repo", s("Repo URL or key.", PATH_CHARS_MAX), false),
+            ]
+        },
+    },
+    ToolSpec {
+        name: "lease_release",
+        description: ToolDescription::Static(
+            "Release one of your own active leases by id or glob.",
+        ),
+        params: || {
+            vec![
+                (
+                    "id",
+                    json!({"type": "integer", "minimum": 1, "description": "Lease id."}),
+                    false,
+                ),
+                ("glob", s("Leased glob to release.", PATH_CHARS_MAX), false),
+                (
+                    "dir",
+                    s("Checkout dir to disambiguate glob. Default: cwd.", DIR_MAX),
                     false,
                 ),
             ]
@@ -1023,6 +1083,7 @@ impl BoardMcp {
         })
     }
 
+    #[allow(clippy::disallowed_methods)] // MCP tool call wall-clock boundary
     async fn call(&self, name: &str, mut args: Value) -> Result<String> {
         refuse_unknown_args(name, &args)?;
         // Taken here, so the argument types below refuse every field they do not read.
@@ -1091,13 +1152,14 @@ impl BoardMcp {
                     board => board,
                 };
                 let open = !a.include_closed
-                    && a.status.is_none()
+                    && a.status.is_empty()
                     && a.parent.is_none()
                     && !a.live
                     && a.q.is_none();
                 let query = TaskQuery {
                     board,
-                    status: a.status,
+                    status: None,
+                    statuses: a.status,
                     owner: a.owner,
                     ready: a.ready.then_some(true),
                     proposal: a.proposals.then_some(true),
@@ -1152,8 +1214,19 @@ impl BoardMcp {
             }
             "task_claim" => {
                 let a: ClaimArgs = parse(name, args)?;
-                let action = if a.take { "take" } else { "claim" };
-                ops::task_action(&ctx, &a.id, action).await?
+                if a.take && (a.accept || a.verdict.is_some()) {
+                    anyhow::bail!(
+                        "take=true cannot be combined with accept=true or verdict; accept a \
+                         pending proposal with task_claim id={} accept=true verdict=\"<reason>\" \
+                         without take",
+                        a.id
+                    );
+                }
+                if a.take {
+                    ops::task_action(&ctx, &a.id, "take").await?
+                } else {
+                    ops::task_claim(&ctx, &a.id, a.accept, a.verdict).await?
+                }
             }
             "task_update" => {
                 let a: UpdateArgs = parse(name, args)?;
@@ -1214,7 +1287,31 @@ impl BoardMcp {
             }
             "lease_paths" => {
                 let a: LeaseArgs = parse(name, args)?;
-                ops::lease_paths(&ctx, a.globs, a.task, a.dir, a.ttl_secs).await?
+                ops::lease_paths(&ctx, a.globs, a.task, a.dir, a.ttl_secs, false).await?
+            }
+            "lease_list" => {
+                let a: LeaseListArgs = parse(name, args)?;
+                ops::leases(&ctx, a.board, a.mine, a.task, a.repo).await?
+            }
+            "lease_release" => {
+                let a: LeaseReleaseArgs = parse(name, args)?;
+                let target = match (a.id, a.glob) {
+                    (Some(id), None) => {
+                        if id <= 0 {
+                            anyhow::bail!("lease id must be a positive integer");
+                        }
+                        ops::LeaseReleaseTarget::Id(id)
+                    }
+                    (None, Some(glob)) => {
+                        if glob.trim().is_empty() {
+                            anyhow::bail!("glob must not be empty");
+                        }
+                        ops::LeaseReleaseTarget::Glob(glob)
+                    }
+                    (Some(_), Some(_)) => anyhow::bail!("pass either id or glob, not both"),
+                    (None, None) => anyhow::bail!("pass id or glob to release a lease"),
+                };
+                ops::release_leases(&ctx, vec![target], a.dir).await?
             }
             "ask_user" => {
                 let a: AskArgs = parse(name, args)?;
@@ -1377,7 +1474,8 @@ struct ListArgs {
     board: Option<BoardSlug>,
     #[serde(default)]
     all_boards: bool,
-    status: Option<TaskStatus>,
+    #[serde(default, deserialize_with = "crate::client::deserialize_status_list")]
+    status: Vec<TaskStatus>,
     #[serde(default)]
     include_closed: bool,
     #[serde(default)]
@@ -1456,6 +1554,9 @@ struct ClaimArgs {
     id: TaskId,
     #[serde(default)]
     take: bool,
+    #[serde(default)]
+    accept: bool,
+    verdict: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1563,6 +1664,24 @@ struct LeaseArgs {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct LeaseListArgs {
+    board: Option<BoardSlug>,
+    #[serde(default)]
+    mine: bool,
+    task: Option<TaskId>,
+    repo: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LeaseReleaseArgs {
+    id: Option<i64>,
+    glob: Option<String>,
+    dir: Option<std::path::PathBuf>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AskArgs {
     question: String,
     kind: Option<AskKind>,
@@ -1659,6 +1778,8 @@ mod tests {
                 "task_note",
                 "handoff_set",
                 "lease_paths",
+                "lease_list",
+                "lease_release",
                 "ask_user",
                 "ask_withdraw",
                 "feedback",
@@ -1687,18 +1808,18 @@ mod tests {
         let claim = tools.iter().find(|t| t.name == "task_claim").unwrap();
         let claim = claim.description.as_deref().unwrap();
         for fact in [
-            "Hold no more than your doing limit (the snapshot's you: line shows it, usually 1)",
-            "finish or park (review, blocked) the current task first",
+            "Hold no more than your doing limit (snapshot you: line, usually 1)",
+            "finish or park (review, blocked) current work first",
             "claim one at a time, never in a parallel batch",
-            "Also resumes your own, or nobody's, task in review or blocked, unless an open \
-             ask, or a blocked reason someone else set, holds it",
-            "Refused when another live agent owns it",
-            "Pending proposals (snapshot \"proposals to review\") are not work and cannot be \
-             claimed: a reviewer (not the proposer) writes a verdict: note and sets auto=true \
-             (task_update)",
-            "take=true takes a task whose owner is stale, ended (if you created it), or \
-             idle/ended (if you delegated it)",
-            "To release, set status open with task_update",
+            "Resumes your own or unowned review/blocked task, clearing a blocked_reason you set, \
+             unless an open ask or another's holds it",
+            "Refused if another live agent owns it",
+            "Pending proposals (snapshot \"proposals to review\") cannot be claimed directly: a \
+             non-proposer may pass accept=true with verdict (one accept only; never for two-judge \
+             proposals), or write a verdict: note + task_update auto=true",
+            "take=true takes from a stale owner, ended owner (if you created it), or idle/ended \
+             owner (if you delegated it)",
+            "Release via task_update status=open",
         ] {
             assert!(claim.contains(fact), "{fact}");
         }
@@ -1734,7 +1855,7 @@ mod tests {
         let instructions = INSTRUCTIONS.chars().count();
         assert!(instructions < 1_580, "instructions: {instructions}");
         let schemas = serde_json::to_string(&tools).unwrap().chars().count();
-        assert!(schemas < 18_000, "tool list: {schemas}");
+        assert!(schemas < 19_500, "tool list: {schemas}");
         // `kind` is a parameter, which every reader shows: no text asks to repeat it.
         for tool in &tools {
             let text = tool.description.as_deref().unwrap_or_default();
@@ -1931,6 +2052,8 @@ mod tests {
             "task_note" => parse::<NoteArgs>(tool, args).map(drop),
             "handoff_set" => parse::<HandoffArgs>(tool, args).map(drop),
             "lease_paths" => parse::<LeaseArgs>(tool, args).map(drop),
+            "lease_list" => parse::<LeaseListArgs>(tool, args).map(drop),
+            "lease_release" => parse::<LeaseReleaseArgs>(tool, args).map(drop),
             "ask_user" => parse::<AskArgs>(tool, args).map(drop),
             "ask_withdraw" => parse::<AskIdArgs>(tool, args).map(drop),
             "feedback" => parse::<FeedbackArgs>(tool, args).map(drop),
@@ -2118,10 +2241,10 @@ mod tests {
         }
         let by_name = |name: &str| tools().into_iter().find(|t| t.name == name).unwrap();
         let add = by_name("task_add");
-        assert_eq!(add.input_schema["properties"]["title"]["maxLength"], 120);
-        assert_eq!(add.input_schema["properties"]["body"]["maxLength"], 6000);
+        assert_eq!(add.input_schema["properties"]["title"]["maxLength"], 300);
+        assert_eq!(add.input_schema["properties"]["body"]["maxLength"], 32000);
         let note = by_name("task_note");
-        assert_eq!(note.input_schema["properties"]["text"]["maxLength"], 1500);
+        assert_eq!(note.input_schema["properties"]["text"]["maxLength"], 16000);
         assert!(
             note.description
                 .as_deref()
@@ -2135,15 +2258,18 @@ mod tests {
             "feedback goes through the feedback tool"
         );
         let handoff = by_name("handoff_set");
-        assert_eq!(handoff.input_schema["properties"]["now"]["maxLength"], 800);
-        assert_eq!(handoff.input_schema["properties"]["next"]["maxLength"], 600);
+        assert_eq!(handoff.input_schema["properties"]["now"]["maxLength"], 4000);
+        assert_eq!(
+            handoff.input_schema["properties"]["next"]["maxLength"],
+            2000
+        );
         assert_eq!(
             handoff.input_schema["properties"]["blockers"]["maxLength"],
-            600
+            2000
         );
         assert_eq!(
             handoff.input_schema["properties"]["now"]["description"],
-            "Where the work stands; at most 800 characters; aim for ~400."
+            "Where the work stands; at most 4000 characters; aim for ~400."
         );
         let ask = by_name("ask_user");
         assert_eq!(
@@ -2151,7 +2277,7 @@ mod tests {
             1500
         );
         let update = by_name("task_update");
-        assert_eq!(update.input_schema["properties"]["title"]["maxLength"], 120);
+        assert_eq!(update.input_schema["properties"]["title"]["maxLength"], 300);
         // Agents sent a blocked reason with other statuses and were refused: the field says
         // when to leave it out, and where a drop's reason goes.
         assert!(
@@ -2166,7 +2292,7 @@ mod tests {
         let done = by_name("task_done");
         assert_eq!(
             done.input_schema["properties"]["summary"]["maxLength"],
-            1500
+            16000
         );
     }
 
@@ -2380,5 +2506,40 @@ mod tests {
                 "task_done.{param} description must state {said}: {desc}"
             );
         }
+    }
+
+    #[test]
+    fn task_claim_schema_and_args_cover_accept_and_verdict() {
+        let tools = tools();
+        let claim = tools.iter().find(|t| t.name == "task_claim").unwrap();
+        let props = &claim.input_schema["properties"];
+        assert_eq!(props["accept"]["type"], "boolean");
+        assert_eq!(props["verdict"]["type"], "string");
+        assert_eq!(props["verdict"]["maxLength"], limits().note_chars);
+
+        let accept_desc = props["accept"]["description"]
+            .as_str()
+            .unwrap()
+            .to_lowercase();
+        assert!(accept_desc.contains("non-proposer"), "{accept_desc}");
+        assert!(accept_desc.contains("verdict"), "{accept_desc}");
+        assert!(accept_desc.contains("two-judge"), "{accept_desc}");
+
+        let parsed: ClaimArgs = parse(
+            "task_claim",
+            json!({
+                "id": "factory-12",
+                "accept": true,
+                "verdict": "reproduced on main, size S",
+            }),
+        )
+        .unwrap();
+        assert_eq!(parsed.id.as_str(), "factory-12");
+        assert!(!parsed.take);
+        assert!(parsed.accept);
+        assert_eq!(
+            parsed.verdict.as_deref(),
+            Some("reproduced on main, size S")
+        );
     }
 }

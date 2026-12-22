@@ -408,9 +408,43 @@ pub const CLIENT_ERROR_ROUTES: &[&str] = &[
     "PATCH /v1/boards/{slug}",
     "DELETE /v1/boards/{slug}",
     "POST /v1/boards/{slug}/join",
+    "POST /v1/boards/{slug}/approved",
+    "POST /v1/boards/{slug}/rank",
     "POST /v1/boards/{slug}/coordinator",
     "DELETE /v1/boards/{slug}/coordinator",
+    "GET /v1/boards/{slug}/judges",
+    "POST /v1/boards/{slug}/judges",
     "GET /v1/stats",
+    "GET /v1/stats/scheduler",
+    "GET /v1/scheduler/policy",
+    "PUT /v1/scheduler/policy",
+    "GET /v1/scheduler/evaluations",
+    "POST /v1/scheduler/evaluations/run",
+    "GET /v1/usage",
+    "PUT /v1/usage",
+    "GET /v1/usage/reserve",
+    "PUT /v1/usage/reserve",
+    "POST /v1/usage/approved",
+    "GET /v1/usage/buckets",
+    "PUT /v1/usage/{provider}/{account}",
+    "PUT /v1/usage/{provider}/{account}/reserve",
+    "POST /v1/usage/{provider}/{account}/approved",
+    "GET /v1/devices",
+    "PUT /v1/devices/{name}/heartbeat",
+    "POST /v1/devices/{name}/rpc",
+    "GET /v1/devices/{name}/rpc/poll",
+    "POST /v1/devices/{name}/rpc/{id}/reply",
+    "GET /v1/devices/{name}/wakes",
+    "POST /v1/wakes/{id}/ack",
+    "POST /v1/dispatch/claim",
+    "GET /v1/runs",
+    "POST /v1/runs",
+    "GET /v1/runs/{id}",
+    "PATCH /v1/runs/{id}",
+    "GET /v1/runs/{id}/events",
+    "POST /v1/runs/{id}/events",
+    "POST /v1/runs/{id}/steer",
+    "POST /v1/runs/{id}/cancel",
     "GET /v1/errors",
     "GET /v1/tasks",
     "POST /v1/tasks",
@@ -419,8 +453,11 @@ pub const CLIENT_ERROR_ROUTES: &[&str] = &[
     "POST /v1/tasks/{id}/claim",
     "POST /v1/tasks/{id}/release",
     "POST /v1/tasks/{id}/take",
+    "POST /v1/tasks/{id}/approved-take",
+    "POST /v1/tasks/{id}/approved-accept",
     "POST /v1/tasks/{id}/done",
     "POST /v1/tasks/{id}/notes",
+    "GET /v1/leases",
     "POST /v1/leases",
     "DELETE /v1/leases/{id}",
     "POST /v1/touches",
@@ -430,11 +467,19 @@ pub const CLIENT_ERROR_ROUTES: &[&str] = &[
     "POST /v1/asks",
     "GET /v1/asks/{id}",
     "POST /v1/asks/{id}/answer",
+    "POST /v1/asks/{id}/approved",
     "POST /v1/asks/{id}/withdraw",
     "GET /v1/snapshot",
     "GET /v1/events",
+    "POST /v1/hosts/{host}/health",
+    "POST /v1/hosts/{host}/schedules",
+    "GET /v1/health/overview",
+    "POST /v1/health/refresh",
+    "GET /v1/schedules",
+    "GET /v1/schedules/{job_key}/history",
     "GET /v1/admin/devices",
     "POST /v1/admin/devices",
+    "PATCH /v1/admin/devices/{name}",
     "DELETE /v1/admin/devices/{name}",
 ];
 
@@ -595,7 +640,23 @@ fn default_priority() -> Priority {
     Priority::P2
 }
 
-/// `POST /v1/tasks/{id}/claim`, `/release` and `/take` (take a stale-owner task).
+/// `POST /v1/tasks/{id}/claim`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClaimTask {
+    pub agent: AgentId,
+    /// Accept a pending proposal and claim it in one transaction (non-proposers only).
+    /// Requires `verdict`: writes a `verdict: accept` decision note holding that text, sets
+    /// `auto = true`, and claims the task atomically. Records one accept, so proposals
+    /// requiring two judges must not use it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub accept: bool,
+    /// Required when `accept` is true: the verdict reasoning written to the `decision` note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<String>,
+}
+
+/// `POST /v1/tasks/{id}/release`, `/take` (take a stale-owner task), and
+/// `POST /v1/asks/{id}/withdraw`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TaskAction {
     pub agent: AgentId,
@@ -765,7 +826,7 @@ pub struct DoneTask {
 }
 
 /// Longest `DoneTask.summary`, in characters.
-pub const SUMMARY_CHARS_MAX: usize = 1500;
+pub const SUMMARY_CHARS_MAX: usize = 16000;
 
 /// Longest `Said.text`, in characters.
 pub const SAID_CHARS_MAX: usize = 4000;
@@ -1807,6 +1868,13 @@ pub struct ReplayMetrics {
     pub p90_wait_secs: Option<f64>,
     /// Gini coefficient of per-board scheduled `weight_unit_minutes` (`0.0` = equal, `1.0` = max skew).
     pub fair_share_gini: f64,
+    /// Gini coefficient of per-device normalized utilization (`weight_unit_minutes / capacity_units`)
+    /// across non-draining eligible runner devices (`0.0` = proportional to capacity, `1.0` = max skew).
+    #[serde(default)]
+    pub device_utilization_gini: f64,
+    /// Per-device count of scheduled runs in this replay pass.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub device_runs: BTreeMap<DeviceName, u32>,
     pub conflict_blocks: u32,
     pub backfill_count: u32,
     pub locality_hits: u32,
@@ -2682,12 +2750,32 @@ mod tests {
         assert_eq!(req.quota_bucket, None);
         assert_eq!(req.max_claims, None);
 
-        // Open enums deserialize future values as Unknown.
+        // Open enums deserialize known and future values cleanly.
+        assert_eq!(
+            serde_json::from_value::<DispatchHoldReason>(serde_json::json!("load_spread")).unwrap(),
+            DispatchHoldReason::LoadSpread
+        );
+        assert_eq!(
+            serde_json::to_value(DispatchHoldReason::LoadSpread).unwrap(),
+            serde_json::json!("load_spread")
+        );
         assert_eq!(
             serde_json::from_value::<DispatchHoldReason>(serde_json::json!("future_reason"))
                 .unwrap(),
             DispatchHoldReason::Unknown
         );
+        // Older ReplayMetrics payloads without fleet-balance fields deserialize with defaults.
+        let legacy_replay: ReplayMetrics = serde_json::from_value(serde_json::json!({
+            "policy_version": "v1-default",
+            "tasks_scheduled": 12,
+            "fair_share_gini": 0.1,
+            "conflict_blocks": 0,
+            "backfill_count": 1,
+            "locality_hits": 12
+        }))
+        .unwrap();
+        assert_eq!(legacy_replay.device_utilization_gini, 0.0);
+        assert!(legacy_replay.device_runs.is_empty());
         assert_eq!(
             serde_json::from_value::<HousekeepingAction>(serde_json::json!({
                 "action": "future_cleanup",
@@ -3141,5 +3229,40 @@ mod tests {
             "extra": true,
         }));
         assert!(unknown.is_err());
+    }
+
+    #[test]
+    fn claim_task_accept_and_verdict_are_optional_on_the_wire() {
+        let minimal: ClaimTask =
+            serde_json::from_value(serde_json::json!({ "agent": "t3:1111" })).unwrap();
+        assert_eq!(
+            minimal,
+            ClaimTask {
+                agent: "t3:1111".parse().unwrap(),
+                accept: false,
+                verdict: None,
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(&minimal).unwrap(),
+            serde_json::json!({ "agent": "t3:1111" })
+        );
+
+        let full = ClaimTask {
+            agent: "t3:2222".parse().unwrap(),
+            accept: true,
+            verdict: Some("confirmed live bug, size S".to_owned()),
+        };
+        let encoded = serde_json::to_value(&full).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "agent": "t3:2222",
+                "accept": true,
+                "verdict": "confirmed live bug, size S",
+            })
+        );
+        let decoded: ClaimTask = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, full);
     }
 }

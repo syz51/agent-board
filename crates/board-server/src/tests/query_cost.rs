@@ -941,3 +941,144 @@ async fn standing_review_pass_for_task_avoids_redundant_get_task() {
         "{backlog_stmts:#?}"
     );
 }
+
+/// `load_tasks` batches feedback cluster loading via `BATCH_CLUSTER` +
+/// `BATCH_FEEDBACK_REPORT_AGENTS` instead of calling `ops::feedback::load` per row, matching
+/// single-item `load` identically across standalone items and multi-level duplicate chains.
+#[tokio::test]
+async fn load_tasks_batches_feedback_clusters_and_matches_single_load() {
+    use crate::ops::feedback::{BATCH_CLUSTER, BATCH_FEEDBACK_REPORT_AGENTS, load};
+    use crate::store::load_tasks;
+
+    let t = T::new();
+    t.board("app", &[REPO]).await;
+    let agents = ["t3:fb1", "t3:fb2", "t3:fb3", "t3:fb4"];
+    for a in agents {
+        t.register(a, Some(REPO), Some("main")).await;
+    }
+    t.task("t3:fb1", "app", "Plain task without feedback").await;
+
+    // Verify query plans use the existing partial/task indexes without full table scans.
+    let p_cluster = plan(&t, BATCH_CLUSTER);
+    assert!(
+        p_cluster.contains("USING INDEX feedback_duplicates"),
+        "{p_cluster}"
+    );
+    assert!(
+        !p_cluster.contains("SCAN f\n") && !p_cluster.ends_with("SCAN f"),
+        "{p_cluster}"
+    );
+    let p_reports = plan(&t, BATCH_FEEDBACK_REPORT_AGENTS);
+    assert!(
+        p_reports.contains("USING INDEX feedback_reports_task"),
+        "{p_reports}"
+    );
+    assert!(!p_reports.contains("SCAN feedback_reports"), "{p_reports}");
+
+    // File 8 distinct feedback items across 4 reporters, then link two duplicate clusters
+    // (a 2-level chain fb3 -> fb2 -> fb1 and a 1-level cluster fb5 -> fb4) alongside
+    // 3 standalone items.
+    let mut ids = Vec::new();
+    for i in 0..8 {
+        let reporter = agents[i % agents.len()];
+        let resp = t
+            .ok(
+                "POST",
+                "/v1/feedback",
+                Some(reporter),
+                Some(json!({
+                    "about": format!("setup-{i}"),
+                    "text": format!("Distinct feedback issue number {i} with unique symptom {i}"),
+                    "signature": format!("sig:batch:{i}"),
+                })),
+            )
+            .await;
+        ids.push(resp["task"]["id"].as_str().unwrap().to_owned());
+        t.advance(chrono::TimeDelta::seconds(5));
+    }
+    // Add a repeat report on fb3 so report ordering spans multiple timestamps.
+    t.ok(
+        "POST",
+        "/v1/feedback",
+        Some("t3:fb4"),
+        Some(json!({
+            "about": "setup-2",
+            "text": "Repeat on issue 2",
+            "signature": "sig:batch:2",
+        })),
+    )
+    .await;
+
+    // Link fb2 -> duplicate of fb1, fb3 -> duplicate of fb2, and fb5 -> duplicate of fb4.
+    for (dup, target) in [(&ids[1], &ids[0]), (&ids[2], &ids[1]), (&ids[4], &ids[3])] {
+        let (status, body) = t
+            .as_user(
+                "POST",
+                &format!("/v1/feedback/{dup}/resolve"),
+                Some(json!({ "kind": "duplicate", "task": target })),
+            )
+            .await;
+        assert!(status.is_success(), "{status} {body}");
+    }
+
+    // Loading all 8 feedback items executes `WITH RECURSIVE cluster` ONCE (not 8 times) and
+    // `feedback_reports` ONCE (not once per merged root).
+    let (loaded, stmts) = statements(
+        &t,
+        t.state
+            .read(|cx| load_tasks(cx, "t.board = 'board-feedback'", &Vec::new())),
+    )
+    .await;
+    let loaded = loaded.unwrap();
+    assert_eq!(loaded.len(), 8);
+    assert_eq!(
+        running(&stmts, "WITH RECURSIVE cluster"),
+        1,
+        "expected exactly 1 batched cluster CTE across 8 feedback rows:\n{stmts:#?}"
+    );
+    assert_eq!(
+        running(&stmts, "FROM feedback_reports"),
+        1,
+        "expected exactly 1 batched feedback_reports query across merged clusters:\n{stmts:#?}"
+    );
+
+    // Every batched `task.feedback` matches single-item `ops::feedback::load` identically.
+    let single_by_id: std::collections::HashMap<
+        board_proto::TaskId,
+        Option<board_proto::Feedback>,
+    > = t
+        .state
+        .read({
+            let task_ids: Vec<board_proto::TaskId> =
+                loaded.iter().map(|task| task.id.clone()).collect();
+            move |cx| {
+                let mut map = std::collections::HashMap::new();
+                for tid in task_ids {
+                    map.insert(tid.clone(), load(cx, &tid)?);
+                }
+                Ok(map)
+            }
+        })
+        .await
+        .unwrap();
+    for task in &loaded {
+        assert_eq!(
+            task.feedback, single_by_id[&task.id],
+            "batched feedback mismatch for {}",
+            task.id
+        );
+    }
+    let root1 = loaded.iter().find(|t| t.id.as_str() == ids[0]).unwrap();
+    let fb1 = root1.feedback.as_ref().unwrap();
+    assert_eq!(fb1.reports, 4, "fb1 + fb2 + fb3 (2 reports) = 4: {fb1:?}");
+
+    // Loading non-feedback tasks runs zero feedback cluster CTEs.
+    let (plain, plain_stmts) = statements(
+        &t,
+        t.state
+            .read(|cx| load_tasks(cx, "t.board = 'app'", &Vec::new())),
+    )
+    .await;
+    assert_eq!(plain.unwrap().len(), 1);
+    assert_eq!(running(&plain_stmts, "WITH RECURSIVE cluster"), 0);
+}

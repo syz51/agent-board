@@ -437,6 +437,7 @@ impl T3Mcp {
                 http,
                 explicit_base_dir: None,
                 state_path_override: None,
+                #[allow(clippy::disallowed_methods)] // default wall-clock for T3 MCP client
                 clock: Arc::new(Utc::now),
                 pid_alive: Arc::new(is_process_alive),
                 running_cache_ttl: DEFAULT_RUNNING_CACHE_TTL,

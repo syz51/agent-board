@@ -62,6 +62,10 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0044_api_errors_task.sql"),
     include_str!("../migrations/0045_dispatch_query_indexes.sql"),
     include_str!("../migrations/0046_goal_review_indexes.sql"),
+    include_str!("../migrations/0047_device_free_units_updated_at.sql"),
+    include_str!("../migrations/0048_health_feedback_state.sql"),
+    include_str!("../migrations/0049_task_search_cjk.sql"),
+    include_str!("../migrations/0050_telegram_schedule_alerts.sql"),
 ];
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -453,6 +457,24 @@ fn configure(conn: &Connection, cache_kib: u32) -> Result<()> {
                 .as_str()
                 .map_err(|e| rusqlite::Error::UserFunctionError(e.into()))?;
             Ok(board_proto::is_proposal_body(body))
+        },
+    )?;
+    // Deterministic Han/CJK tokenizer and Traditional/Simplified folder for `task_search`
+    // triggers and migration 0049.
+    conn.create_scalar_function(
+        "han_index",
+        1,
+        FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DETERMINISTIC
+            | FunctionFlags::SQLITE_INNOCUOUS,
+        |f| match f.get_raw(0) {
+            rusqlite::types::ValueRef::Null => Ok(String::new()),
+            val => {
+                let text = val
+                    .as_str()
+                    .map_err(|e| rusqlite::Error::UserFunctionError(e.into()))?;
+                Ok(crate::search::han_index(text))
+            }
         },
     )?;
     Ok(())
@@ -1462,5 +1484,120 @@ mod tests {
             )
             .unwrap();
         assert_eq!(proj_board, ("project".to_owned(), None));
+    }
+
+    #[test]
+    fn migration_backfills_device_free_units_updated_at_from_heartbeat() {
+        let conn = migrated_to(46);
+        conn.execute_batch(
+            "INSERT INTO devices (name, token_hash, user, created_at, free_units, heartbeat_at) VALUES \
+             ('runner-a', 'h1', 0, 1000, 16, 5000), \
+             ('runner-b', 'h2', 0, 1000, NULL, 6000), \
+             ('runner-c', 'h3', 0, 1000, NULL, NULL);",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        let rows: Vec<(String, Option<i64>)> = conn
+            .prepare("SELECT name, free_units_updated_at FROM devices ORDER BY name")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            [
+                ("runner-a".to_owned(), Some(5000)),
+                ("runner-b".to_owned(), None),
+                ("runner-c".to_owned(), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn migration_0049_reindexes_existing_tasks_and_notes_for_cjk_search() {
+        let conn = migrated_to(48);
+        conn.execute_batch(
+            "INSERT INTO boards (slug, title, goal, status, repos, autopilot, home_devices, \
+             created_at, updated_at) VALUES ('guwen', 'Guwen', '', 'active', '[]', 0, '[]', 0, 0); \
+             INSERT INTO tasks (id, board, number, title, body, acceptance, status, priority, \
+             auto, created_by, version, created_at, updated_at) VALUES \
+             ('guwen-1', 'guwen', 1, '阜阳简牍整理', '仅简体记录', '', 'open', 'p2', 0, \
+              't3:a', 1, 0, 10), \
+             ('guwen-2', 'guwen', 2, '古文整理', '出土於阜阳的石經殘片', '', 'open', 'p2', 0, \
+              't3:a', 1, 0, 20), \
+             ('guwen-3', 'guwen', 3, 'Restart daemon', 'Latin body text', '', 'open', 'p2', 0, \
+              't3:a', 1, 0, 30); \
+             INSERT INTO notes (task, agent, kind, text, at) VALUES \
+             ('guwen-2', 't3:a', 'note', '校勘衞國銘文與石經', 1), \
+             ('guwen-3', 't3:a', 'note', 'verified in production', 2);",
+        )
+        .unwrap();
+
+        // Pre-migration (migration 0024): traditional/simplified mismatch and inside-run misses.
+        let pre_match = |raw_match: &str| -> Vec<String> {
+            conn.prepare(
+                "SELECT d.task FROM task_search JOIN task_search_docs d \
+                 ON d.doc = task_search.rowid WHERE task_search MATCH ?1 ORDER BY d.task",
+            )
+            .unwrap()
+            .query_map([raw_match], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+        };
+        assert_eq!(pre_match("\"阜陽\"*"), Vec::<String>::new());
+        assert_eq!(pre_match("\"石经\"*"), Vec::<String>::new());
+        assert_eq!(pre_match("\"阜阳\"*"), vec!["guwen-1"]);
+
+        migrate(&conn).unwrap();
+
+        let find = |q: &str| -> Vec<String> {
+            let words: Vec<String> = q.split_whitespace().map(str::to_owned).collect();
+            let fts = crate::search::search_query(&words, false).unwrap();
+            conn.prepare(
+                "SELECT d.task FROM task_search JOIN task_search_docs d \
+                 ON d.doc = task_search.rowid WHERE task_search MATCH ?1 ORDER BY d.task",
+            )
+            .unwrap()
+            .query_map([fts], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+        };
+
+        // Pre-existing tasks and notes are reindexed for script folding and inside-run matching.
+        assert_eq!(find("阜陽"), vec!["guwen-1", "guwen-2"]);
+        assert_eq!(find("阜阳"), vec!["guwen-1", "guwen-2"]);
+        assert_eq!(find("石经"), vec!["guwen-2"]);
+        assert_eq!(find("石經"), vec!["guwen-2"]);
+        assert_eq!(find("卫国"), vec!["guwen-2"]);
+        assert_eq!(find("restart"), vec!["guwen-3"]);
+
+        // Post-migration triggers keep `*_han` columns synced on every write.
+        conn.execute_batch(
+            "INSERT INTO tasks (id, board, number, title, body, acceptance, status, priority, \
+             auto, created_by, version, created_at, updated_at) VALUES \
+             ('guwen-4', 'guwen', 4, '漢代簡帛', '馬王堆帛書', '', 'open', 'p2', 0, \
+              't3:a', 1, 0, 40); \
+             UPDATE tasks SET title = '已更新標題', body = '不再包含旧词' WHERE id = 'guwen-1'; \
+             UPDATE notes SET text = '校勘秦簡殘片' WHERE task = 'guwen-2'; \
+             DELETE FROM notes WHERE task = 'guwen-3'; \
+             DELETE FROM tasks WHERE id = 'guwen-3';",
+        )
+        .unwrap();
+
+        assert_eq!(find("汉代"), vec!["guwen-4"]);
+        assert_eq!(find("马王堆"), vec!["guwen-4"]);
+        assert_eq!(find("阜陽"), vec!["guwen-2"]);
+        assert_eq!(find("标题"), vec!["guwen-1"]);
+        assert_eq!(find("秦简"), vec!["guwen-2"]);
+        assert_eq!(find("卫国"), Vec::<String>::new());
+        assert_eq!(find("restart"), Vec::<String>::new());
+
+        let docs: i64 = conn
+            .query_row("SELECT COUNT(*) FROM task_search", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(docs, 3);
     }
 }
