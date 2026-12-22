@@ -1,11 +1,11 @@
 use std::collections::{HashSet, VecDeque};
 
 use board_proto::{
-    AddNote, AgentId, AgentState, ApprovedTaskTake, Board, BoardSlug, BoardStatus, ConflictKeySpec,
-    CreateTask, DeviceName, DoneTask, EVIDENCE_ITEMS_MAX, ErrorCode, EventType, EvidenceKind, Note,
-    NoteKind, Priority, RankTasks, RankedTasks, ResourceWeight, SUMMARY_CHARS_MAX,
-    TASKS_Q_CHARS_MAX, TASKS_Q_WORDS_MAX, TaintEffect, TaintToleration, Task, TaskAffinity, TaskId,
-    TaskOrigin, TaskSize, TaskStatus, Timestamp, UpdateTask,
+    AddNote, AgentId, AgentState, ApprovedProposalAccept, ApprovedTaskTake, Board, BoardSlug,
+    BoardStatus, ConflictKeySpec, CreateTask, DeviceName, DoneTask, EVIDENCE_ITEMS_MAX, ErrorCode,
+    EventType, EvidenceKind, Note, NoteKind, Priority, RankTasks, RankedTasks, ResourceWeight,
+    SUMMARY_CHARS_MAX, TASKS_Q_CHARS_MAX, TASKS_Q_WORDS_MAX, TaintEffect, TaintToleration, Task,
+    TaskAffinity, TaskId, TaskOrigin, TaskSize, TaskStatus, Timestamp, UpdateTask,
 };
 use chrono::{DateTime, TimeDelta};
 use rusqlite::{OptionalExtension, params};
@@ -2232,6 +2232,210 @@ pub(crate) fn approved_take(
     get_task(cx, id)
 }
 
+/// Checks the user's quoted words on an approved proposal accept.
+pub(crate) fn validate_approved_accept(req: &ApprovedProposalAccept) -> Result<()> {
+    if req.said.trim().is_empty() {
+        return Err(invalid(
+            "said is empty",
+            "quote the user's words that approve accepting this proposal",
+        ));
+    }
+    check_text("said", &req.said, board_proto::APPROVAL_SAID_CHARS_MAX)
+}
+
+/// Accepts/promotes a pending proposal for `agent` when the user explicitly approved it in
+/// their own words (`POST /v1/tasks/{id}/approved-accept`). Refuses tasks that are not pending
+/// proposals (already accepted, non-proposal, or closed). When `req.claim` is set, enforces
+/// all standard claim checks (live owner, open ask, blockers, `not_before`, doing limit)
+/// atomically in the same transaction before writing any state so a refused claim leaves
+/// `auto`, `priority`, and `rank` unchanged. Records an immutable `task_updated` event (and
+/// `task_claimed` when claimed) carrying `approved: "said"`, `said`, `actor = agent`, and
+/// `device`.
+pub(crate) fn approved_accept(
+    cx: &mut Ctx<'_>,
+    id: &TaskId,
+    agent: &AgentId,
+    req: &ApprovedProposalAccept,
+    device: Option<&DeviceName>,
+) -> Result<Task> {
+    touch_agent(cx, agent)?;
+    let task = get_task(cx, id)?;
+    if !task.proposal {
+        if task.status.is_closed() {
+            return Err(bad_transition(
+                format!(
+                    "{id} is {}, not a pending proposal",
+                    status_str(task.status)
+                ),
+                format!("reopen it first (task_update {id} status=open) if it needs more work"),
+            ));
+        }
+        if board_proto::is_proposal_body(&task.body) && task.feedback.is_none() && task.auto {
+            return Err(bad_transition(
+                format!("{id} is already accepted (auto=true), not a pending proposal"),
+                format!("use task_claim {id} or task_update {id} directly instead"),
+            ));
+        }
+        if task.status != TaskStatus::Open {
+            return Err(bad_transition(
+                format!(
+                    "{id} is {}, not an open pending proposal",
+                    status_str(task.status)
+                ),
+                format!(
+                    "move it to open first (task_update {id} status=open) if it is an unaccepted \
+                     proposal, or use `board approved take {id}` to take over a parked task"
+                ),
+            ));
+        }
+        return Err(bad_transition(
+            format!("{id} is not a pending proposal"),
+            format!("use task_update {id} or task_claim {id} directly for ordinary tasks"),
+        ));
+    }
+
+    if req.claim {
+        if let Some(owner) = task.owner.as_ref().filter(|o| *o != agent)
+            && !task.owner_stale
+        {
+            return Err(refused(
+                format!("claim refused: {} owns {id}", owner_desc(cx, owner)?),
+                "pick another task from ready (task_list ready=true)".to_owned(),
+            ));
+        }
+        if let Some(ask) = open_ask(cx, id)? {
+            return Err(bad_transition(
+                format!("{id} still waits on open ask #{ask}"),
+                format!(
+                    "answer ask #{ask} first with `board approved answer {ask} \"<answer>\" \
+                     --said \"<their words>\"`, then accept and claim {id}"
+                ),
+            ));
+        }
+        check_blockers_done(cx, &task, agent)?;
+        check_not_before(cx, &task)?;
+        check_doing_limit(cx, agent, id)?;
+    }
+
+    let priority = req.priority.unwrap_or(task.priority);
+    let rank = if req.rank_top {
+        let occupied_by_other: bool = cx.db.query_row(
+            "SELECT EXISTS ( \
+                 SELECT 1 FROM tasks \
+                 WHERE board = ?1 AND priority = ?2 AND status NOT IN ('done', 'dropped') \
+                   AND rank = 1 AND id IS NOT ?3 \
+             )",
+            params![task.board.as_str(), priority_str(priority), id.as_str()],
+            |r| r.get(0),
+        )?;
+        if occupied_by_other {
+            shift_ranks_from(cx, &task.board, priority, 1, Some(id), agent.as_str())?;
+        }
+        Some(1)
+    } else if priority != task.priority {
+        None
+    } else {
+        task.rank
+    };
+
+    let now = cx.now_ms();
+    let previous_owner = task.owner.clone();
+    let mut fields = vec!["auto"];
+    if priority != task.priority {
+        fields.push("priority");
+    }
+    if rank != task.rank {
+        fields.push("rank");
+    }
+    if task.cooled_at.is_some() {
+        fields.push("cooled_at");
+    }
+
+    if req.claim {
+        cx.db.execute(
+            "UPDATE tasks SET auto = 1, priority = ?2, rank = ?3, status = 'doing', \
+             owner = ?4, blocked_reason = NULL, cooled_at = NULL, ready_at = NULL, \
+             doing_since = ?5, version = version + 1, updated_at = ?5 WHERE id = ?1",
+            params![
+                id.as_str(),
+                priority_str(priority),
+                rank,
+                agent.as_str(),
+                now
+            ],
+        )?;
+        if let Some(prev) = previous_owner.as_ref().filter(|o| *o != agent) {
+            crate::ops::leases::release_for_task_owner(cx, id, &task.board, prev, agent.as_str())?;
+        }
+        join_board(cx, &task.board, agent)?;
+    } else {
+        let unblocked_open = undone_blockers(cx, &task.blockers)?.is_empty();
+        let ready_at_ms: Option<i64> = if unblocked_open {
+            if let Some(nb) = task.not_before.filter(|&nb| nb.timestamp_millis() > now) {
+                Some(nb.timestamp_millis())
+            } else {
+                Some(now)
+            }
+        } else {
+            None
+        };
+        cx.db.execute(
+            "UPDATE tasks SET auto = 1, priority = ?2, rank = ?3, cooled_at = NULL, \
+             ready_at = ?4, version = version + 1, updated_at = ?5 WHERE id = ?1",
+            params![id.as_str(), priority_str(priority), rank, ready_at_ms, now],
+        )?;
+    }
+
+    let mut payload = serde_json::json!({
+        "fields": fields,
+        "auto": true,
+        "approved": "said",
+        "said": req.said,
+    });
+    if priority != task.priority {
+        payload["priority"] = serde_json::json!(priority);
+    }
+    if rank != task.rank {
+        payload["rank"] = serde_json::json!(rank);
+    }
+    if req.claim {
+        payload["claimed"] = serde_json::json!(true);
+    }
+    if let Some(device) = device {
+        payload["device"] = device.as_str().into();
+    }
+    cx.emit(
+        Some(&task.board),
+        agent.as_str(),
+        EventType::TaskUpdated,
+        Some(id),
+        payload,
+    )?;
+
+    if req.claim {
+        let mut claim_payload = serde_json::json!({
+            "previous_owner": previous_owner,
+            "approved": "said",
+            "said": req.said,
+        });
+        if let Some(device) = device {
+            claim_payload["device"] = device.as_str().into();
+        }
+        cx.emit(
+            Some(&task.board),
+            agent.as_str(),
+            EventType::TaskClaimed,
+            Some(id),
+            claim_payload,
+        )?;
+        crate::ops::runs::sync_agent_doing_task(cx, agent)?;
+        if let Some(prev) = previous_owner.as_ref().filter(|o| *o != agent) {
+            crate::ops::runs::sync_agent_doing_task(cx, prev)?;
+        }
+    }
+    get_task(cx, id)
+}
+
 /// The query of [`acts_for_owner`]: whether `?3` delegated `?1`, directly or through
 /// its own children, within depth `?2`.
 pub(crate) const DELEGATED_BY: &str = concat!(
@@ -2702,7 +2906,9 @@ pub(crate) fn unaccepted_proposal(id: &TaskId) -> Error {
         format!(
             "pick other ready work (task_list ready=true); an agent that did not file it \
              reviews it with a `verdict:` decision note, then accepts with \
-             task_update {id} auto=true (or board update {id} --auto true) before claiming"
+             task_update {id} auto=true (or board update {id} --auto true) before claiming; \
+             if the user explicitly approved it in chat, run \
+             `board approved accept {id} --said \"<their words>\" --claim`"
         ),
     )
 }

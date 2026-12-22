@@ -6510,6 +6510,544 @@ async fn approved_take_transfers_blocked_or_idle_task_and_guards_active_owners()
 }
 
 #[tokio::test]
+async fn approved_accept_promotes_proposals_with_user_login_and_atomic_claim() {
+    const REPO: &str = "github.com/acme/app";
+    let t = T::new();
+    t.register(A, Some(REPO), None).await;
+    t.register(B, Some(REPO), None).await;
+    t.board("factory", &[REPO]).await;
+
+    let user_bearer = format!("Bearer {}", t.user_token);
+
+    let prop1 = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Proposal: add approved accept",
+                "body": "Proposal: add user-approved promote route",
+                "priority": "p2",
+            }),
+        )
+        .await;
+    let path1 = format!("/v1/tasks/{prop1}/approved-accept");
+
+    // Claiming an unaccepted proposal refuses with 400 invalid_transition naming `board approved accept`.
+    let (s, v) = t.claim(A, &prop1).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{v}"
+    );
+    assert!(
+        v["next"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&format!("board approved accept {prop1}")),
+        "{v}"
+    );
+
+    // Non-user device token is refused with 403 forbidden naming `board approved accept`.
+    let (s, v) = t
+        .call("POST", &path1, Some(A), Some(json!({ "said": "do it" })))
+        .await;
+    assert_eq!((s.as_u16(), v["code"].as_str()), (403, Some("forbidden")));
+    assert!(
+        v["next"]
+            .as_str()
+            .unwrap_or("")
+            .contains("board approved accept"),
+        "{v}"
+    );
+    assert_eq!(t.get_task(&prop1).await["auto"], false);
+
+    // Missing/unknown agent and invalid/unknown fields are rejected.
+    let (s, v) = t
+        .as_user("POST", &path1, Some(json!({ "said": "do it" })))
+        .await;
+    assert_eq!((s.as_u16(), v["code"].as_str()), (400, Some("invalid")));
+    let (s, v) = t
+        .send(
+            "POST",
+            &path1,
+            &[
+                ("authorization", user_bearer.as_str()),
+                ("x-board-agent", "t3:ghost"),
+            ],
+            Some(json!({ "said": "do it" })),
+        )
+        .await;
+    assert_eq!((s.as_u16(), v["code"].as_str()), (404, Some("not_found")));
+    let too_long = "x".repeat(board_proto::APPROVAL_SAID_CHARS_MAX + 1);
+    for bad in [
+        json!({ "said": "   " }),
+        json!({ "said": too_long }),
+        json!({ "said": "do it", "extra": 1 }),
+    ] {
+        let (s, v) = t
+            .send(
+                "POST",
+                &path1,
+                &[
+                    ("authorization", user_bearer.as_str()),
+                    ("x-board-agent", A),
+                ],
+                Some(bad),
+            )
+            .await;
+        assert_eq!(
+            (s.as_u16(), v["code"].as_str()),
+            (400, Some("invalid")),
+            "{v}"
+        );
+    }
+
+    // Non-proposal open task, closed proposal, parked proposal, and feedback item are refused (400).
+    let ordinary = t.task(A, "factory", "Ordinary task").await;
+    let (s, v) = t
+        .send(
+            "POST",
+            &format!("/v1/tasks/{ordinary}/approved-accept"),
+            &[
+                ("authorization", user_bearer.as_str()),
+                ("x-board-agent", A),
+            ],
+            Some(json!({ "said": "promote ordinary" })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{v}"
+    );
+
+    let dropped_prop = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Proposal: closed",
+                "body": "Proposal: will be dropped",
+            }),
+        )
+        .await;
+    assert!(
+        t.patch(
+            A,
+            &dropped_prop,
+            json!({ "status": "dropped", "reason": "obsolete" })
+        )
+        .await
+        .0
+        .is_success()
+    );
+    let (s, v) = t
+        .send(
+            "POST",
+            &format!("/v1/tasks/{dropped_prop}/approved-accept"),
+            &[
+                ("authorization", user_bearer.as_str()),
+                ("x-board-agent", A),
+            ],
+            Some(json!({ "said": "accept closed" })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{v}"
+    );
+
+    let blocked_prop = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Proposal: blocked",
+                "body": "Proposal: parked in blocked",
+            }),
+        )
+        .await;
+    assert!(
+        t.patch(
+            A,
+            &blocked_prop,
+            json!({ "status": "blocked", "blocked_reason": "waiting" })
+        )
+        .await
+        .0
+        .is_success()
+    );
+    let (s, v) = t
+        .send(
+            "POST",
+            &format!("/v1/tasks/{blocked_prop}/approved-accept"),
+            &[
+                ("authorization", user_bearer.as_str()),
+                ("x-board-agent", A),
+            ],
+            Some(json!({ "said": "accept blocked" })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{v}"
+    );
+
+    // Seed two ranked P1 tasks so we can verify `rank_top` shifts them down cleanly.
+    let p1_a = t
+        .task_with(
+            B,
+            json!({ "board": "factory", "title": "P1 first", "priority": "p1", "rank": 1 }),
+        )
+        .await;
+    let p1_b = t
+        .task_with(
+            B,
+            json!({ "board": "factory", "title": "P1 second", "priority": "p1", "rank": 2 }),
+        )
+        .await;
+
+    // Happy path 1: original proposer A promotes prop1 to P1 + rank_top (without claim).
+    let (s, promoted) = t
+        .send(
+            "POST",
+            &path1,
+            &[
+                ("authorization", user_bearer.as_str()),
+                ("x-board-agent", A),
+            ],
+            Some(json!({
+                "said": "promote it to p1 at the top",
+                "priority": "p1",
+                "rank_top": true,
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{promoted}");
+    assert_eq!(promoted["auto"], true);
+    assert_eq!(promoted["proposal"], false);
+    assert_eq!(promoted["ready"], true);
+    assert_eq!(promoted["status"], "open");
+    assert_eq!(promoted["priority"], "p1");
+    assert_eq!(promoted["rank"], 1);
+    assert!(promoted["owner"].is_null());
+    assert_eq!(t.get_task(&p1_a).await["rank"], 2);
+    assert_eq!(t.get_task(&p1_b).await["rank"], 3);
+
+    // Immutable audit event records actor, approved="said", said, device, priority, rank.
+    let events = t
+        .ok("GET", "/v1/events?since=0&limit=1000", None, None)
+        .await;
+    let ev = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rfind(|e| e["type"] == "task_updated" && e["task"] == prop1)
+        .expect("task_updated audit event");
+    assert_eq!(ev["actor"], A);
+    assert_eq!(ev["payload"]["approved"], "said");
+    assert_eq!(ev["payload"]["said"], "promote it to p1 at the top");
+    assert_eq!(ev["payload"]["device"], "phone");
+    assert_eq!(ev["payload"]["auto"], true);
+    assert_eq!(ev["payload"]["priority"], "p1");
+    assert_eq!(ev["payload"]["rank"], 1);
+
+    // Re-accepting an already accepted proposal is refused with 400 invalid_transition.
+    let (s, v) = t
+        .send(
+            "POST",
+            &path1,
+            &[
+                ("authorization", user_bearer.as_str()),
+                ("x-board-agent", A),
+            ],
+            Some(json!({ "said": "accept again" })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{v}"
+    );
+
+    // Atomic claim rollback checks: every failed claim check leaves auto=false, priority, and
+    // sibling ranks completely untouched.
+    // 1. Doing limit (409 claim_refused)
+    assert!(t.claim(A, &ordinary).await.0.is_success());
+    let prop_limit = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Proposal: doing limit rollback",
+                "body": "Proposal: test doing limit rollback",
+                "priority": "p2",
+            }),
+        )
+        .await;
+    let (s, v) = t
+        .send(
+            "POST",
+            &format!("/v1/tasks/{prop_limit}/approved-accept"),
+            &[
+                ("authorization", user_bearer.as_str()),
+                ("x-board-agent", A),
+            ],
+            Some(json!({
+                "said": "fix this right now",
+                "priority": "p1",
+                "rank_top": true,
+                "claim": true,
+            })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (409, Some("claim_refused")),
+        "{v}"
+    );
+    let unchanged = t.get_task(&prop_limit).await;
+    assert_eq!(unchanged["auto"], false);
+    assert_eq!(unchanged["proposal"], true);
+    assert_eq!(unchanged["priority"], "p2");
+    assert!(unchanged["rank"].is_null());
+    assert_eq!(unchanged["status"], "open");
+    assert_eq!(t.get_task(&prop1).await["rank"], 1);
+    assert_eq!(t.get_task(&p1_a).await["rank"], 2);
+    assert!(t.done(A, &ordinary, check(0)).await.0.is_success());
+
+    // 2. Undone blocker (400 invalid_transition)
+    let prop_blocked = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Proposal: blocked rollback",
+                "body": "Proposal: waits on p1_a",
+                "priority": "p2",
+                "blockers": [p1_a],
+            }),
+        )
+        .await;
+    let (s, v) = t
+        .send(
+            "POST",
+            &format!("/v1/tasks/{prop_blocked}/approved-accept"),
+            &[
+                ("authorization", user_bearer.as_str()),
+                ("x-board-agent", A),
+            ],
+            Some(json!({
+                "said": "fix blocked one",
+                "priority": "p1",
+                "rank_top": true,
+                "claim": true,
+            })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{v}"
+    );
+    let unchanged = t.get_task(&prop_blocked).await;
+    assert_eq!(unchanged["auto"], false);
+    assert_eq!(unchanged["priority"], "p2");
+    assert!(unchanged["rank"].is_null());
+    assert_eq!(unchanged["status"], "open");
+
+    // 3. Future `not_before` (400 invalid_transition)
+    let future = super::iso(super::start() + TimeDelta::hours(2));
+    let prop_future = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Proposal: scheduled rollback",
+                "body": "Proposal: scheduled later",
+                "priority": "p2",
+                "not_before": future,
+            }),
+        )
+        .await;
+    let (s, v) = t
+        .send(
+            "POST",
+            &format!("/v1/tasks/{prop_future}/approved-accept"),
+            &[
+                ("authorization", user_bearer.as_str()),
+                ("x-board-agent", A),
+            ],
+            Some(json!({
+                "said": "fix scheduled one",
+                "priority": "p1",
+                "claim": true,
+            })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{v}"
+    );
+    let unchanged = t.get_task(&prop_future).await;
+    assert_eq!(unchanged["auto"], false);
+    assert_eq!(unchanged["priority"], "p2");
+    assert_eq!(unchanged["status"], "open");
+
+    // 4. Open ask (400 invalid_transition)
+    let prop_ask = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Proposal: ask rollback",
+                "body": "Proposal: has open ask",
+                "priority": "p2",
+            }),
+        )
+        .await;
+    t.ok(
+        "POST",
+        "/v1/asks",
+        Some(A),
+        Some(json!({
+            "agent": A,
+            "board": "factory",
+            "task": prop_ask,
+            "kind": "decision",
+            "question": "Which color?",
+        })),
+    )
+    .await;
+    let (s, v) = t
+        .send(
+            "POST",
+            &format!("/v1/tasks/{prop_ask}/approved-accept"),
+            &[
+                ("authorization", user_bearer.as_str()),
+                ("x-board-agent", A),
+            ],
+            Some(json!({
+                "said": "fix ask one",
+                "priority": "p1",
+                "claim": true,
+            })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{v}"
+    );
+    assert!(
+        v["next"]
+            .as_str()
+            .unwrap_or("")
+            .contains("board approved answer"),
+        "{v}"
+    );
+    let unchanged = t.get_task(&prop_ask).await;
+    assert_eq!(unchanged["auto"], false);
+    assert_eq!(unchanged["priority"], "p2");
+    assert_eq!(unchanged["status"], "open");
+
+    // 5. Live owner on an open proposal (409 claim_refused)
+    let prop_owned = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Proposal: owned rollback",
+                "body": "Proposal: somehow owned by live B",
+                "priority": "p2",
+            }),
+        )
+        .await;
+    t.exec(&format!(
+        "UPDATE tasks SET owner = '{B}' WHERE id = '{prop_owned}'"
+    ));
+    let (s, v) = t
+        .send(
+            "POST",
+            &format!("/v1/tasks/{prop_owned}/approved-accept"),
+            &[
+                ("authorization", user_bearer.as_str()),
+                ("x-board-agent", A),
+            ],
+            Some(json!({
+                "said": "fix owned one",
+                "priority": "p1",
+                "claim": true,
+            })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (409, Some("claim_refused")),
+        "{v}"
+    );
+    let unchanged = t.get_task(&prop_owned).await;
+    assert_eq!(unchanged["auto"], false);
+    assert_eq!(unchanged["priority"], "p2");
+    assert_eq!(unchanged["status"], "open");
+    assert_eq!(unchanged["owner"], B);
+
+    // Happy path 2: proposer self-accept + rank_top + atomic claim succeeds cleanly!
+    let (s, claimed) = t
+        .send(
+            "POST",
+            &format!("/v1/tasks/{prop_limit}/approved-accept"),
+            &[
+                ("authorization", user_bearer.as_str()),
+                ("x-board-agent", A),
+            ],
+            Some(json!({
+                "said": "just fix it now",
+                "priority": "p1",
+                "rank_top": true,
+                "claim": true,
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{claimed}");
+    assert_eq!(claimed["auto"], true);
+    assert_eq!(claimed["proposal"], false);
+    assert_eq!(claimed["status"], "doing");
+    assert_eq!(claimed["owner"], A);
+    assert_eq!(claimed["priority"], "p1");
+    assert_eq!(claimed["rank"], 1);
+    assert_eq!(t.get_task(&prop1).await["rank"], 2);
+
+    let events = t
+        .ok("GET", "/v1/events?since=0&limit=1000", None, None)
+        .await;
+    let updated_ev = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rfind(|e| e["type"] == "task_updated" && e["task"] == prop_limit)
+        .expect("task_updated audit event for claimed accept");
+    assert_eq!(updated_ev["actor"], A);
+    assert_eq!(updated_ev["payload"]["approved"], "said");
+    assert_eq!(updated_ev["payload"]["said"], "just fix it now");
+    assert_eq!(updated_ev["payload"]["device"], "phone");
+    assert_eq!(updated_ev["payload"]["claimed"], true);
+    let claimed_ev = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rfind(|e| e["type"] == "task_claimed" && e["task"] == prop_limit)
+        .expect("task_claimed audit event for claimed accept");
+    assert_eq!(claimed_ev["actor"], A);
+    assert_eq!(claimed_ev["payload"]["approved"], "said");
+    assert_eq!(claimed_ev["payload"]["said"], "just fix it now");
+    assert_eq!(claimed_ev["payload"]["device"], "phone");
+}
+
+#[tokio::test]
 async fn expedited_is_user_only_audited_and_auto_cleared_on_close() {
     let t = setup().await;
     let id = t.task(A, "factory", "Normal task").await;

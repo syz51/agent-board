@@ -518,6 +518,21 @@ approval for another board is not one. An agent that has no such approval asks (
    owner's leases on that task (recording `lease_released` events), records a `task_taken` event with actor = that agent and payload `{from, from_status, status:
    "doing", approved: "said", said, device}` (not counted in `tasks_taken_stale`), and is
    called by `board approved take <id> --said "<the user's words>"`.
+   For accepting/promoting a pending proposal (and optionally setting its priority, placing
+   it at rank 1 in `(board, priority)`, or atomically claiming it into `doing`) when the
+   user explicitly approved it in chat, `POST /v1/tasks/{id}/approved-accept`
+   `[ApprovedProposalAccept]` `{said, priority?, rank_top?, claim?}` → `[Task]` applies the
+   same user-token, registered-agent and `deny_unknown_fields` rules, refuses tasks that are
+   not pending proposals (already accepted, non-proposal, or closed) with 400
+   `invalid_transition`, allows the original proposer to promote/claim under the user's
+   login, enforces all standard claim checks (live owner, open ask, blockers, `not_before`,
+   `doing` limit) atomically in the same transaction when `claim: true` so a refused claim
+   leaves `auto`, `priority` and `rank` unchanged, records a `task_updated` audit event
+   with actor = that agent and payload `{fields, auto: true, approved: "said", said,
+   device?, priority?, rank?, claimed?}` (plus `task_claimed` with `approved: "said"`,
+   `said`, `device?` when `claim: true`), and is called by
+   `board approved accept <id> --said "<the user's words>" [--priority p1|p2|p3] [--rank-top]
+   [--claim]`.
    All `board approved` commands send the token of the user's login on the
    device, not the session's: the login in the user home, `$BOARD_USER_HOME`, else the
    default home's path with `-user` added (`~/.local/share/agent-board-user`), never
@@ -865,6 +880,14 @@ approval for another board is not one. An agent that has no such approval asks (
   with `approved: "said"` (not counted in `tasks_taken_stale`), and refuses closed tasks,
   unaccepted proposals, tasks with open asks, and non-blocked tasks whose non-stale owner
   is actively working.
+- `POST /v1/tasks/{id}/approved-accept` `[ApprovedProposalAccept]` `{said, priority?,
+  rank_top?, claim?}` → `[Task]` with `auto: true` (and status `doing` with the caller as
+  owner when `claim: true`). Applies a user-approved proposal accept/promote (see "Approved
+  board changes"); requires a user token and registered `X-Board-Agent`, rejects unknown
+  fields, refuses tasks that are not pending proposals with 400 `invalid_transition`,
+  enforces all standard claim checks atomically when `claim: true`, and records an
+  immutable `task_updated` (and `task_claimed` when claimed) audit event with
+  `approved: "said"`, `said`, `actor = agent` and `device`.
 - `POST /v1/tasks/{id}/done` `[DoneTask]` → `[Task]`. Owner, or an agent standing in for
   the owner (see "Standing in for an owner" below), only (403 `forbidden` otherwise; for
   the board's coordinator, once the owner's session has ended, `next` names the handover to
@@ -1019,7 +1042,9 @@ so a proposal is not finished without a verdict. The snapshot lists pending prop
 apart from ready work, with who filed each (an agent does not review its own); one held by
 a `not_before` still ahead is listed under `waiting` instead. A proposal becomes work when
 another agent records a `verdict:` note and an accept sets `auto` (`DESIGN.md`,
-"Proposals and triage").
+"Proposals and triage"), or when an interactive user-directed session runs
+`POST /v1/tasks/{id}/approved-accept` (`board approved accept`) with the user's login and
+quoted approval words.
 
 `blocked` needs `blocked_reason` or at least one blocker that is not done. A
 `blocked_reason` that is not blank is accepted only with status `blocked` (400 `invalid`
