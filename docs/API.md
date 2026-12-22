@@ -834,13 +834,21 @@ approval for another board is not one. An agent that has no such approval asks (
 - `POST /v1/tasks/{id}/release` `[TaskAction]` → `[Task]` back to `open`, no owner. Owner,
   an agent standing in for the owner, board coordinator or user only (as status changes
   below).
-- `POST /v1/tasks/{id}/take` `[TaskAction]` → `[Task]`. Only when `owner_stale`, or at once
-  when the caller stands in for the owner (see "Standing in for an owner" below), else 409
-  `claim_refused`; records a `task_taken` event naming the previous
-  owner (`from`) and the new `status`, which the stats count in `tasks_taken_stale` (see
-  "CLI output for scripts"); a stand-in's take carries `stand_in: true` and is not
-  counted there. Taking an `open` task moves it to `doing`,
-  so it is refused like a claim while a blocker is not done or `not_before` has not passed.
+- `POST /v1/tasks/{id}/take` `[TaskAction]` → `[Task]`. When nobody owns the task,
+  delegates to `POST /v1/tasks/{id}/claim` (applying every claim and parked-resume guard,
+  including closed tasks, unaccepted proposals, undone blockers, `not_before`, open asks,
+  a `blocked_reason` set by someone else, and the caller's `doing` limit, and emitting
+  `task_claimed` or `task_updated` rather than `task_taken`, so `tasks_taken_stale` is
+  unchanged; servers before this change answered 400 `invalid_transition` saying nobody
+  owns the task). Otherwise only when `owner_stale`, or at once when the caller stands in
+  for the owner (see "Standing in for an owner" below) or qualifies for interactive
+  recovery (see "Interactive recovery" below), else 409 `claim_refused`; records a
+  `task_taken` event naming the previous owner (`from`) and the new `status`, which the
+  stats count in `tasks_taken_stale` (see "CLI output for scripts"); a stand-in's take
+  carries `stand_in: true` and an interactive recovery take carries
+  `interactive_recovery: true` and neither is counted there. Taking an `open` task moves
+  it to `doing`, so it is refused like a claim while a blocker is not done or `not_before`
+  has not passed.
 - `POST /v1/tasks/{id}/approved-take` `[ApprovedTaskTake]` `{said}` → `[Task]` with status
   `doing` and the caller as owner. Applies a user-approved takeover (see "Approved board
   changes"); requires a user token and registered `X-Board-Agent`, records `task_taken`
