@@ -6,9 +6,9 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use board_proto::{
     ASK_OPTION_CHARS_MAX, AdminUpdateDevice, AskKind, BoardSlug, BoardStatus, CreateBoard,
-    CreateFeedback, DeviceName, DeviceRole, EVIDENCE_VALUE_CHARS_MAX, FEEDBACK_ABOUT_MAX,
-    FEEDBACK_SIGNATURE_MAX, FeedbackActivity, FeedbackSource, NoteKind, Priority,
-    RESOLUTION_REASON_CHARS_MAX, RUN_CANCEL_REASON_CHARS_MAX, RUN_EVENTS_LIMIT_MAX,
+    CreateFeedback, DeviceName, DeviceRole, EVIDENCE_ITEMS_MAX, EVIDENCE_VALUE_CHARS_MAX,
+    FEEDBACK_ABOUT_MAX, FEEDBACK_SIGNATURE_MAX, FeedbackActivity, FeedbackSource, NoteKind,
+    Priority, RESOLUTION_REASON_CHARS_MAX, RUN_CANCEL_REASON_CHARS_MAX, RUN_EVENTS_LIMIT_MAX,
     RUN_STEER_MESSAGE_CHARS_MAX, RUNS_LIMIT_MAX, ResolutionKind, ResolveFeedback, RunFilter, RunId,
     RunKind, RunOrigin, RunState, SUMMARY_CHARS_MAX, SnapshotFormat, SnapshotKind, Taint,
     TaintEffect, TaskId, TaskStatus, UpdateBoard,
@@ -20,8 +20,8 @@ use crate::client::TaskQuery;
 use crate::config::{Config, Home, TokenStore, store_token};
 use crate::identity::{agent_from_env, proven_identity};
 use crate::ops::{
-    self, Ctx, HANDOFF_FIELD_AIM_CHARS, HANDOFF_NOW_AIM_CHARS, NOTE_AIM_CHARS, Output,
-    SUMMARY_AIM_CHARS, TITLE_AIM_CHARS, check_chars, limits, parse_enum,
+    self, BODY_AIM_CHARS, Ctx, HANDOFF_FIELD_AIM_CHARS, HANDOFF_NOW_AIM_CHARS, NOTE_AIM_CHARS,
+    Output, SUMMARY_AIM_CHARS, TITLE_AIM_CHARS, check_chars, limits, parse_enum,
 };
 
 #[derive(Debug, Parser)]
@@ -293,8 +293,11 @@ pub enum Command {
         #[arg(long)]
         clear_others: bool,
     },
-    /// Mark a task done with evidence, only when every acceptance check passes; file what
-    /// remains first (sub-tasks, proposals).
+    #[command(about = format!(
+        "Mark a task done with evidence (1-{EVIDENCE_ITEMS_MAX} items total across --check, \
+         --commit, --pr and --artifact), only when every acceptance check passes; file what \
+         remains first (sub-tasks, proposals)."
+    ))]
     Done(DoneArgs),
     /// Add a note to a task.
     Note {
@@ -967,7 +970,10 @@ pub struct AddArgs {
     /// The repository whose board gets the task (its URL or key), in place of --board.
     #[arg(long, conflicts_with = "board")]
     repo: Option<String>,
-    #[arg(long, default_value = "", help = at_most("Markdown that stands alone", limits().body_chars))]
+    #[arg(long, default_value = "", help = at_most(
+        &format!("Markdown that stands alone. Aim for about {BODY_AIM_CHARS} characters"),
+        limits().body_chars,
+    ))]
     body: String,
     #[arg(long = "accept", visible_alias = "acceptance", default_value = "", help = at_most(
         "How done is checked: one observable check per line",
@@ -1029,7 +1035,10 @@ pub struct UpdateArgs {
         limits().title_chars,
     ))]
     title: Option<String>,
-    #[arg(long, help = at_most("New body", limits().body_chars))]
+    #[arg(long, help = at_most(
+        &format!("New body. Aim for about {BODY_AIM_CHARS} characters"),
+        limits().body_chars,
+    ))]
     body: Option<String>,
     #[arg(long = "accept", visible_alias = "acceptance", help = at_most("New acceptance checks", limits().body_chars))]
     acceptance: Option<String>,
@@ -2581,11 +2590,13 @@ mod tests {
 
     #[test]
     fn every_refusal_names_a_route_the_server_records() {
-        let long = "x".repeat(5000);
+        let long = "x".repeat(limits().body_chars + 1);
         let long = long.as_str();
         let cases: &[&[&str]] = &[
             &["add", long],
+            &["add", "t", "--body", long],
             &["update", "factory-1", "--title", long],
+            &["update", "factory-1", "--body", long],
             &["done", "factory-1", "--pr", long],
             &["done", "factory-1", "--pr", "x", "--summary", long],
             &["done", "factory-1", long, "--pr", "x"],
@@ -3277,5 +3288,9 @@ mod tests {
         assert!(help.contains("[SUMMARY]"), "{help}");
         assert!(help.contains("--summary"), "{help}");
         assert!(help.contains("note"), "{help}");
+        assert!(
+            help.contains(&format!("1-{EVIDENCE_ITEMS_MAX} items total")),
+            "board done --help must state the 1-{EVIDENCE_ITEMS_MAX} total evidence limit: {help}"
+        );
     }
 }

@@ -602,14 +602,21 @@ const TOOLS: &[ToolSpec] = &[
                 (
                     "body",
                     s(
-                        "Standalone markdown description (start with 'Proposal:' for proposals).",
-                        4000,
+                        &format!(
+                            "Standalone markdown description (start with 'Proposal:' for proposals; aim ~{} chars, max {}).",
+                            crate::ops::BODY_AIM_CHARS,
+                            crate::ops::limits().body_chars
+                        ),
+                        crate::ops::limits().body_chars,
                     ),
                     false,
                 ),
                 (
                     "acceptance",
-                    s("Observable acceptance checks, one per line.", 4000),
+                    s(
+                        "Observable acceptance checks, one per line.",
+                        crate::ops::limits().body_chars,
+                    ),
                     false,
                 ),
                 (
@@ -715,8 +722,23 @@ const TOOLS: &[ToolSpec] = &[
                     ),
                     false,
                 ),
-                ("body", s("New markdown body.", 4000), false),
-                ("acceptance", s("New acceptance checks.", 4000), false),
+                (
+                    "body",
+                    s(
+                        &format!(
+                            "New markdown body (aim ~{} chars, max {}).",
+                            crate::ops::BODY_AIM_CHARS,
+                            crate::ops::limits().body_chars
+                        ),
+                        crate::ops::limits().body_chars,
+                    ),
+                    false,
+                ),
+                (
+                    "acceptance",
+                    s("New acceptance checks.", crate::ops::limits().body_chars),
+                    false,
+                ),
                 ("priority", one_of(PRIORITIES, "New priority."), false),
                 ("status", one_of(STATUSES, "New status."), false),
                 (
@@ -937,7 +959,11 @@ const TOOLS: &[ToolSpec] = &[
                     b("Turn automatic verdict judges on or off."),
                     false,
                 ),
-                ("goal", s("Updated board goal.", 4000), false),
+                (
+                    "goal",
+                    s("Updated board goal.", crate::ops::limits().body_chars),
+                    false,
+                ),
                 (
                     "home_devices",
                     strings("Ordered list of home device names.", DEVICE_MAX),
@@ -2697,6 +2723,42 @@ mod tests {
         assert!(
             rendered.contains("cut: part B, dropped: out of scope"),
             "{rendered}"
+        );
+    }
+
+    #[test]
+    fn task_and_board_schemas_use_body_chars_limit_and_soft_aim() {
+        let all = tools();
+        let by_name = |name: &str| all.iter().find(|t| t.name == name).unwrap();
+        let body_max = crate::ops::limits().body_chars;
+        let body_aim = crate::ops::BODY_AIM_CHARS;
+
+        for (tool_name, param) in [
+            ("task_add", "body"),
+            ("task_add", "acceptance"),
+            ("task_update", "body"),
+            ("task_update", "acceptance"),
+            ("board_update", "goal"),
+        ] {
+            let prop = &by_name(tool_name).input_schema["properties"][param];
+            assert_eq!(prop["maxLength"], body_max, "{tool_name}.{param}");
+        }
+        for tool_name in ["task_add", "task_update"] {
+            let desc = by_name(tool_name).input_schema["properties"]["body"]["description"]
+                .as_str()
+                .unwrap();
+            assert!(
+                desc.contains(&format!("aim ~{body_aim} chars, max {body_max}")),
+                "{tool_name}.body: {desc}"
+            );
+        }
+        assert_eq!(
+            by_name("ask_answer").input_schema["properties"]["answer"]["maxLength"],
+            4000
+        );
+        assert_eq!(
+            by_name("run_steer").input_schema["properties"]["message"]["maxLength"],
+            4000
         );
     }
 

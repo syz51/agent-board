@@ -550,7 +550,7 @@ impl Default for Settings {
             handoff_field_chars: 600,
             handoff_now_chars: 800,
             question_chars: 1500,
-            body_chars: 4000,
+            body_chars: 6000,
             feedback_board: "board-feedback".parse().expect("a valid slug"),
             signal_min_reports: 3,
             signal_min_agents: 2,
@@ -905,7 +905,7 @@ mod tests {
                 d.question_chars,
                 d.body_chars,
             ),
-            (120, 1500, 800, 600, 1500, 4000)
+            (120, 1500, 800, 600, 1500, 6000)
         );
         assert_eq!(d.handoff_now_max(), 800);
         let raised =

@@ -834,13 +834,21 @@ approval for another board is not one. An agent that has no such approval asks (
 - `POST /v1/tasks/{id}/release` `[TaskAction]` → `[Task]` back to `open`, no owner. Owner,
   an agent standing in for the owner, board coordinator or user only (as status changes
   below).
-- `POST /v1/tasks/{id}/take` `[TaskAction]` → `[Task]`. Only when `owner_stale`, or at once
-  when the caller stands in for the owner (see "Standing in for an owner" below), else 409
-  `claim_refused`; records a `task_taken` event naming the previous
-  owner (`from`) and the new `status`, which the stats count in `tasks_taken_stale` (see
-  "CLI output for scripts"); a stand-in's take carries `stand_in: true` and is not
-  counted there. Taking an `open` task moves it to `doing`,
-  so it is refused like a claim while a blocker is not done or `not_before` has not passed.
+- `POST /v1/tasks/{id}/take` `[TaskAction]` → `[Task]`. When nobody owns the task,
+  delegates to `POST /v1/tasks/{id}/claim` (applying every claim and parked-resume guard,
+  including closed tasks, unaccepted proposals, undone blockers, `not_before`, open asks,
+  a `blocked_reason` set by someone else, and the caller's `doing` limit, and emitting
+  `task_claimed` or `task_updated` rather than `task_taken`, so `tasks_taken_stale` is
+  unchanged; servers before this change answered 400 `invalid_transition` saying nobody
+  owns the task). Otherwise only when `owner_stale`, or at once when the caller stands in
+  for the owner (see "Standing in for an owner" below) or qualifies for interactive
+  recovery (see "Interactive recovery" below), else 409 `claim_refused`; records a
+  `task_taken` event naming the previous owner (`from`) and the new `status`, which the
+  stats count in `tasks_taken_stale` (see "CLI output for scripts"); a stand-in's take
+  carries `stand_in: true` and an interactive recovery take carries
+  `interactive_recovery: true` and neither is counted there. Taking an `open` task moves
+  it to `doing`, so it is refused like a claim while a blocker is not done or `not_before`
+  has not passed.
 - `POST /v1/tasks/{id}/approved-take` `[ApprovedTaskTake]` `{said}` → `[Task]` with status
   `doing` and the caller as owner. Applies a user-approved takeover (see "Approved board
   changes"); requires a user token and registered `X-Board-Agent`, records `task_taken`
@@ -858,7 +866,8 @@ approval for another board is not one. An agent that has no such approval asks (
   refused with 400 `invalid_transition` until the ask is answered or withdrawn and the
   blocker is done or removed, so no ask stays open and no waiting task becomes ready
   early. 400 `evidence_required` without evidence, or with `check` evidence missing
-  `exit_code`. The `task_done` event carries the evidence. An optional `summary` (1 to 1,500
+  `exit_code`; 400 `invalid` with more than 20 evidence items (`EVIDENCE_ITEMS_MAX`).
+  The `task_done` event carries the evidence. An optional `summary` (1 to 1,500
   characters, `SUMMARY_CHARS_MAX`) tells the user what changed and what they should know;
   it is stored on the task (`Task.summary`, absent without one) and listed in "Updates".
   It is not in the event; `task_show` shows it among the text written by other agents.
@@ -1209,7 +1218,7 @@ use, autopilot off). Items get `auto` from that board's autopilot.
   - `about` names the setup: 1 to 40 characters of `a-z 0-9 : _ -` (lowercased), such as
     `board`, `skills:rust` or `t3`; `other` when unsure.
   - `text`: the first line is the title, cut to the title limit (120 characters) with an
-    ellipsis; the whole text is the body (at most 4,000 characters).
+    ellipsis; the whole text is the body (at most 6,000 characters).
   - `activity`: what the agent was doing, one of `explore`, `research`, `design`, `plan`,
     `build`, `review`, `operate`, `other`.
   - `source`: `agent` (default) or `capture` (a report written for the agent, such as by a
@@ -1666,7 +1675,9 @@ Section 3.3).
        `pr: none` — unless already handed off to an LLM after-merge review, plus already-merged
        standard `deploy/upgrade.sh --yes` after-merge tasks routed to `DeterministicRunner` at 0
        LLM cost; cost 1, runner
-       `deterministic`, `repo:<repo>:merge` max 1; when deferred waiting on pending CI or PR
+       `deterministic`, `repo:<repo>:merge` max 1 for pre-merge PRs while `after-merge-deploy`
+       holds `repo:<repo>:deploy` and `deploy:<task>` without holding `repo:<repo>:merge` so
+       pre-merge PRs keep merging during deploys; when deferred waiting on pending CI or PR
        checks, the deterministic runner parks the existing merge run in `waiting_external`
        (recording `pr_head_sha`, `poll_count`, `first_deferred_at`, and `last_polled_at` in
        `outcome`, resetting `poll_count` to `1` when `pr_head_sha` changes) and
@@ -1718,9 +1729,11 @@ Section 3.3).
        throttle caps active LLM workers to 1 across boards sharing the quota bucket and
        records a Trail Rule `quota` hold in `scheduler_holds`), worker-only `parallel_tasks` cap
        (counting `doing` tasks union unclaimed `leased | starting | running` worker runs;
-       never starving judges, merges, or housekeeping), worker-only review-backlog
-       backpressure (holding `worker` with `capacity` while a board has at least
-       `max(3, parallel_tasks * 2)` tasks in `review`), worker-only leased-file overlap avoidance
+       never starving judges, merges, or housekeeping), worker-only review-backlog and
+       deploy-backlog backpressure (holding `worker` with `capacity` while a board has at least
+       `max(3, parallel_tasks * 2)` pre-merge tasks in `review`, or at least
+       `max(deploy_batch_max_size * 2, review_backlog_limit * 2)` already-merged tasks waiting
+       for post-merge deploy), worker-only leased-file overlap avoidance
        (holding `worker` with `lease_overlap` when likely paths in the task body, acceptance,
        notes, prior `lease_created` globs, or `conflict_keys` overlap an active `doing` task's
        live file leases), judge caps (`JUDGES_AT_ONCE = 2` per
@@ -2149,7 +2162,7 @@ no nonce.
 | Idle temporary board closed after (`temporary_close_after_secs`) | 1 day |
 | Idle closed temporary board deleted after (`temporary_delete_after_secs`) | 7 days |
 | Snapshot size caps | full 2,000, delta 600, alerts 400 characters |
-| Text limits (`title_chars`, `note_chars`, `handoff_now_chars`, `handoff_field_chars`, `question_chars`, `body_chars`) | title 120, note 1,500, handoff `now` 800 (or `handoff_field_chars` when larger), handoff `next` and `blockers` 600, question 1,500, body 4,000 characters; outside settings, done summary 1,500, ask option 60 and evidence value 500. A blocked reason takes the note limit, an answer and a board title take the question and title limits. Soft "aim for" targets in MCP descriptions and CLI help: title ~60, note ~800, handoff `now` ~400, handoff `next`/`blockers` ~300, done summary ~800 |
+| Text limits (`title_chars`, `note_chars`, `handoff_now_chars`, `handoff_field_chars`, `question_chars`, `body_chars`) | title 120, note 1,500, handoff `now` 800 (or `handoff_field_chars` when larger), handoff `next` and `blockers` 600, question 1,500, body 6,000 characters; outside settings, done summary 1,500, ask option 60 and evidence value 500. A blocked reason takes the note limit, an answer and a board title take the question and title limits. Soft "aim for" targets in MCP descriptions and CLI help: title ~60, note ~800, handoff `now` ~400, handoff `next`/`blockers` ~300, done summary ~800, body ~3,000 |
 | Feedback board (`feedback_board`) | `board-feedback`, created on first use |
 | Signal: errors, agents, window (`signal_min_reports`, `signal_min_agents`, `signal_window_days`) | 3 errors from 2 agents within 7 days |
 | API error records kept (`error_retention_days`) | 35 days, and never less than the signal window |

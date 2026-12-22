@@ -10,9 +10,9 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use board_proto::{
-    ASK_OPTION_CHARS_MAX, AgentId, AskKind, BoardSlug, CreateFeedback, EVIDENCE_VALUE_CHARS_MAX,
-    FEEDBACK_ABOUT_MAX, FeedbackActivity, NoteKind, PATH_CHARS_MAX, Priority,
-    RESOLUTION_REASON_CHARS_MAX, ResolutionKind, ResolveFeedback, SUMMARY_CHARS_MAX,
+    ASK_OPTION_CHARS_MAX, AgentId, AskKind, BoardSlug, CreateFeedback, EVIDENCE_ITEMS_MAX,
+    EVIDENCE_VALUE_CHARS_MAX, FEEDBACK_ABOUT_MAX, FeedbackActivity, NoteKind, PATH_CHARS_MAX,
+    Priority, RESOLUTION_REASON_CHARS_MAX, ResolutionKind, ResolveFeedback, SUMMARY_CHARS_MAX,
     SnapshotFormat, SnapshotKind, TaskId, TaskStatus,
 };
 use rmcp::model::{
@@ -32,8 +32,8 @@ use crate::client::TaskQuery;
 use crate::config::Home;
 use crate::identity::agent_from_env;
 use crate::ops::{
-    self, Ctx, HANDOFF_FIELD_AIM_CHARS, HANDOFF_NOW_AIM_CHARS, NOTE_AIM_CHARS, Output,
-    SUMMARY_AIM_CHARS, TITLE_AIM_CHARS, limits,
+    self, BODY_AIM_CHARS, Ctx, HANDOFF_FIELD_AIM_CHARS, HANDOFF_NOW_AIM_CHARS, NOTE_AIM_CHARS,
+    Output, SUMMARY_AIM_CHARS, TITLE_AIM_CHARS, limits,
 };
 
 const INSTRUCTIONS: &str = "Shared work board for agent threads. Call board_snapshot when your \
@@ -94,9 +94,24 @@ const DIR_MAX: usize = 4096;
 /// Longest capability token in `requires` (matches server's `check_token("requires", ..., 64)`).
 const CAPABILITY_MAX: usize = 64;
 
+#[derive(Clone, Copy)]
+enum ToolDescription {
+    Static(&'static str),
+    Dynamic(fn() -> String),
+}
+
+impl ToolDescription {
+    fn into_cow(self) -> Cow<'static, str> {
+        match self {
+            Self::Static(text) => Cow::Borrowed(text),
+            Self::Dynamic(build) => Cow::Owned(build()),
+        }
+    }
+}
+
 struct ToolSpec {
     name: &'static str,
-    description: &'static str,
+    description: ToolDescription,
     /// `(name, JSON schema, required)` beyond the common `agent` argument.
     params: fn() -> Vec<(&'static str, Value, bool)>,
 }
@@ -154,7 +169,9 @@ const ACTIVITIES: &[&str] = &[
 const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "board_snapshot",
-        description: "Your board state: you, counts, your tasks, handoff, alerts, peers in this repo, ready tasks and recent events.",
+        description: ToolDescription::Static(
+            "Your board state: you, counts, your tasks, handoff, alerts, peers in this repo, ready tasks and recent events.",
+        ),
         params: || {
             vec![(
                 "kind",
@@ -168,7 +185,9 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "board_status",
-        description: "Board state: counts, open asks, autopilot, coordinator and recent agents. Defaults to this repo's board; lists all boards if none.",
+        description: ToolDescription::Static(
+            "Board state: counts, open asks, autopilot, coordinator and recent agents. Defaults to this repo's board; lists all boards if none.",
+        ),
         params: || {
             vec![
                 ("board", board_arg("Board slug."), false),
@@ -178,7 +197,9 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "task_list",
-        description: "List tasks by priority: defaults to this repo's open work. Filter by board, status, owner, ready, mine, parent, live, icebox or q (text search).",
+        description: ToolDescription::Static(
+            "List tasks by priority: defaults to this repo's open work. Filter by board, status, owner, ready, mine, parent, live, icebox or q (text search).",
+        ),
         params: || {
             vec![
                 (
@@ -230,7 +251,9 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "task_show",
-        description: "Show task: acceptance, findings, decisions, notes, evidence, links.",
+        description: ToolDescription::Static(
+            "Show task: acceptance, findings, decisions, notes, evidence, links.",
+        ),
         params: || {
             vec![
                 ("id", task_arg("Task id."), true),
@@ -260,7 +283,9 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "task_add",
-        description: "Add a task. Title: imperative, aim for ~60, at most 120 characters. Body stands alone. Acceptance: one observable check per line. Pass rank_top=true for user-asked work.",
+        description: ToolDescription::Static(
+            "Add a task. Title: imperative, aim for ~60, at most 120 characters. Body: standalone markdown, aim for ~3000, at most 6000 characters. Acceptance: one observable check per line. Pass rank_top=true for user-asked work.",
+        ),
         params: || {
             vec![
                 (
@@ -286,7 +311,13 @@ const TOOLS: &[ToolSpec] = &[
                 ),
                 (
                     "body",
-                    s("Standalone markdown.", limits().body_chars),
+                    s(
+                        &format!(
+                            "Standalone markdown, at most {} characters; aim for ~{BODY_AIM_CHARS}.",
+                            limits().body_chars
+                        ),
+                        limits().body_chars,
+                    ),
                     false,
                 ),
                 (
@@ -337,7 +368,9 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "task_claim",
-        description: "Claim a task: it moves to doing with you as owner; the result counts its notes, all to read. Hold no more than your doing limit (the snapshot's you: line shows it, usually 1): finish or park (review, blocked) the current task first, and claim one at a time, never in a parallel batch. Also resumes your own, or nobody's, task in review or blocked, unless an open ask, or a blocked reason someone else set, holds it. Refused when another live agent owns it. Pending proposals (snapshot \"proposals to review\") are not work and cannot be claimed: a reviewer (not the proposer) writes a verdict: note and sets auto=true (task_update). take=true takes a task whose owner is stale, ended (if you created it), or idle/ended (if you delegated it). To release, set status open with task_update.",
+        description: ToolDescription::Static(
+            "Claim a task: it moves to doing with you as owner; the result counts its notes, all to read. Hold no more than your doing limit (the snapshot's you: line shows it, usually 1): finish or park (review, blocked) the current task first, and claim one at a time, never in a parallel batch. Also resumes your own, or nobody's, task in review or blocked, unless an open ask, or a blocked reason someone else set, holds it. Refused when another live agent owns it. Pending proposals (snapshot \"proposals to review\") are not work and cannot be claimed: a reviewer (not the proposer) writes a verdict: note and sets auto=true (task_update). take=true takes a task whose owner is stale, ended (if you created it), or idle/ended (if you delegated it). To release, set status open with task_update.",
+        ),
         params: || {
             vec![
                 ("id", task_arg("Task id."), true),
@@ -353,7 +386,9 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "task_update",
-        description: "Change a task: status (blocked, review, open, dropped...), title (aim for ~60, at most 120 characters), body, acceptance, priority, blockers (full list), blocked_reason, auto, not_before, owner. Done uses task_done. Before a release (status open), note the steps done and file what is not in the task: a follow-up task a check requires, found work, the user's part.",
+        description: ToolDescription::Static(
+            "Change a task: status, title (aim for ~60, at most 120 characters), body (aim for ~3000, at most 6000 characters), acceptance, priority, blockers (full list), blocked_reason, auto, not_before, owner. Done uses task_done. Before a release (status open), note the steps done and file what is not in the task: a follow-up task a check requires, found work, the user's part.",
+        ),
         params: || {
             vec![
                 ("id", task_arg("Task id."), true),
@@ -369,7 +404,17 @@ const TOOLS: &[ToolSpec] = &[
                     ),
                     false,
                 ),
-                ("body", s("New body.", limits().body_chars), false),
+                (
+                    "body",
+                    s(
+                        &format!(
+                            "New body, at most {} characters; aim for ~{BODY_AIM_CHARS}.",
+                            limits().body_chars
+                        ),
+                        limits().body_chars,
+                    ),
+                    false,
+                ),
                 (
                     "acceptance",
                     s("New acceptance checks.", limits().body_chars),
@@ -442,7 +487,9 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "task_rank",
-        description: "Order tasks inside their priority levels, first to start first.",
+        description: ToolDescription::Static(
+            "Order tasks inside their priority levels, first to start first.",
+        ),
         params: || {
             vec![
                 (
@@ -456,7 +503,11 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "task_done",
-        description: "Mark a task you own done, only when every acceptance check passes. Evidence: checks, commits, PRs or artifacts (>=1). Add a summary (aim for ~800, at most 1500 characters) for the user in the web view.",
+        description: ToolDescription::Dynamic(|| {
+            format!(
+                "Mark a task you own done, only when every acceptance check passes. Evidence: checks, commits, PRs or artifacts (1-{EVIDENCE_ITEMS_MAX} total). Add a summary (aim for ~{SUMMARY_AIM_CHARS}, at most {SUMMARY_CHARS_MAX} characters) for the user in the web view."
+            )
+        }),
         params: || {
             vec![
                 ("id", task_arg("Task id."), true),
@@ -514,7 +565,9 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "task_note",
-        description: "Add a note (aim for ~800, at most 1500 characters) to a task. Cite evidence. Kinds: note, finding, decision.",
+        description: ToolDescription::Static(
+            "Add a note (aim for ~800, at most 1500 characters) to a task. Cite evidence. Kinds: note, finding, decision.",
+        ),
         params: || {
             vec![
                 ("id", task_arg("Task id."), true),
@@ -539,7 +592,9 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "handoff_set",
-        description: "Replace your handoff, read first after a restart: now (state of the work, aim for ~400, at most 800 characters), next (first concrete action) and blockers (aim for ~300, at most 600 characters each).",
+        description: ToolDescription::Static(
+            "Replace your handoff, read first after a restart: now (state of the work, aim for ~400, at most 800 characters), next (first concrete action) and blockers (aim for ~300, at most 600 characters each).",
+        ),
         params: || {
             vec![
                 (
@@ -574,7 +629,9 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "lease_paths",
-        description: "Lease paths (globs from repo root) to warn peers before editing. Advisory: overlaps warn, never refuse.",
+        description: ToolDescription::Static(
+            "Lease paths (globs from repo root) to warn peers before editing. Advisory: overlaps warn, never refuse.",
+        ),
         params: || {
             vec![
                 (
@@ -612,7 +669,9 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "ask_user",
-        description: "Notify the user only for a design, cost, irreversible, outside, only-me, security or intent reason, named as `Reason: <name>`; do every other step yourself, even one a hook blocked. Question: at most 1500 characters. Then continue with other ready work: the answer wakes you.",
+        description: ToolDescription::Static(
+            "Notify the user only for a design, cost, irreversible, outside, only-me, security or intent reason, named as `Reason: <name>`; do every other step yourself, even one a hook blocked. Question: at most 1500 characters. Then continue with other ready work: the answer wakes you.",
+        ),
         params: || {
             vec![
                 (
@@ -668,7 +727,9 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "ask_withdraw",
-        description: "Withdraw an open ask you made, such as a duplicate or one you no longer need; it leaves the user's queue.",
+        description: ToolDescription::Static(
+            "Withdraw an open ask you made, such as a duplicate or one you no longer need; it leaves the user's queue.",
+        ),
         params: || {
             vec![(
                 "id",
@@ -679,7 +740,9 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "feedback",
-        description: "Report anything in a setup that cost you a step (the board, instructions, skills, hooks, tools, storage, a project's setup), then continue your work. It files a task for the fix, or adds your report to the same one.",
+        description: ToolDescription::Static(
+            "Report anything in a setup that cost you a step (the board, instructions, skills, hooks, tools, storage, a project's setup), then continue your work. It files a task for the fix, or adds your report to the same one.",
+        ),
         params: || {
             vec![
                 (
@@ -708,7 +771,9 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "feedback_resolve",
-        description: "Resolve a feedback item you own or nobody owns: routed to the task doing the work, duplicate of an earlier item that still takes reports (never a closed one), forwarded elsewhere, declined, or fixed by you directly, with a reason for the last three. It moves to done.",
+        description: ToolDescription::Static(
+            "Resolve a feedback item you own or nobody owns: routed to the task doing the work, duplicate of an earlier item that still takes reports (never a closed one), forwarded elsewhere, declined, or fixed by you directly, with a reason for the last three. It moves to done.",
+        ),
         params: || {
             vec![
                 ("id", task_arg("The feedback item."), true),
@@ -740,7 +805,9 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "board_join",
-        description: "Join a board so its state appears in your snapshot and you can work its tasks. Defaults to the board for this repo.",
+        description: ToolDescription::Static(
+            "Join a board so its state appears in your snapshot and you can work its tasks. Defaults to the board for this repo.",
+        ),
         params: || vec![("board", board_arg("Board slug."), false)],
     },
 ];
@@ -764,7 +831,7 @@ fn tool(spec: &ToolSpec) -> Tool {
         Value::Object(map) => map,
         _ => unreachable!("built as an object"),
     };
-    Tool::new(spec.name, spec.description, Arc::new(schema))
+    Tool::new(spec.name, spec.description.into_cow(), Arc::new(schema))
 }
 
 /// The tool list, also used by tests to check the descriptions.
@@ -1604,7 +1671,7 @@ mod tests {
         let instructions = INSTRUCTIONS.chars().count();
         assert!(instructions < 1_580, "instructions: {instructions}");
         let schemas = serde_json::to_string(&tools).unwrap().chars().count();
-        assert!(schemas < 17_500, "tool list: {schemas}");
+        assert!(schemas < 17_700, "tool list: {schemas}");
         // `kind` is a parameter, which every reader shows: no text asks to repeat it.
         for tool in &tools {
             let text = tool.description.as_deref().unwrap_or_default();
@@ -1941,7 +2008,7 @@ mod tests {
         let by_name = |name: &str| tools().into_iter().find(|t| t.name == name).unwrap();
         let add = by_name("task_add");
         assert_eq!(add.input_schema["properties"]["title"]["maxLength"], 120);
-        assert_eq!(add.input_schema["properties"]["body"]["maxLength"], 4000);
+        assert_eq!(add.input_schema["properties"]["body"]["maxLength"], 6000);
         let note = by_name("task_note");
         assert_eq!(note.input_schema["properties"]["text"]["maxLength"], 1500);
         assert!(
@@ -2000,7 +2067,9 @@ mod tests {
         let l = limits();
         let cases = [
             ("task_add", "title", l.title_chars),
+            ("task_add", "body", l.body_chars),
             ("task_update", "title", l.title_chars),
+            ("task_update", "body", l.body_chars),
             ("task_note", "text", l.note_chars),
             ("ask_user", "question", l.question_chars),
             ("handoff_set", "now", l.handoff_now_max()),
@@ -2028,7 +2097,9 @@ mod tests {
         let l = limits();
         let cases = [
             ("task_add", "title", TITLE_AIM_CHARS, l.title_chars),
+            ("task_add", "body", BODY_AIM_CHARS, l.body_chars),
             ("task_update", "title", TITLE_AIM_CHARS, l.title_chars),
+            ("task_update", "body", BODY_AIM_CHARS, l.body_chars),
             ("task_note", "text", NOTE_AIM_CHARS, l.note_chars),
             (
                 "handoff_set",
@@ -2098,6 +2169,20 @@ mod tests {
         assert!(
             since_desc.contains("one id only") && since_desc.contains("not with ids or detailed"),
             "since description must state one-id limit and ids/detailed exclusion: {since_desc}"
+        );
+    }
+
+    /// `validate_done` caps combined evidence items at `EVIDENCE_ITEMS_MAX`. Pin that
+    /// `task_done`'s MCP tool metadata states the 1-N total cap upfront.
+    #[test]
+    fn task_done_description_states_evidence_items_cap() {
+        let tools = tools();
+        let done = tools.iter().find(|t| t.name == "task_done").unwrap();
+        let desc = done.description.as_deref().unwrap();
+        let expected = format!("(1-{EVIDENCE_ITEMS_MAX} total)");
+        assert!(
+            desc.contains(&expected),
+            "task_done description must state {expected}: {desc}"
         );
     }
 }

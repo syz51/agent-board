@@ -1637,7 +1637,7 @@ fn not_before_takes_a_date_or_a_time_and_none_clears_it() {
 #[test]
 fn over_long_text_fails_before_any_request() {
     let e = env();
-    let cases: [(Vec<String>, &str); 9] = [
+    let cases: [(Vec<String>, &str); 11] = [
         (
             vec!["note".into(), "factory-12".into(), "x".repeat(1501)],
             "text is 1501 characters; the limit is 1500 (not sent)",
@@ -1647,6 +1647,10 @@ fn over_long_text_fails_before_any_request() {
             "title is 121 characters; the limit is 120 (not sent)",
         ),
         (
+            vec!["add".into(), "t".into(), "--body".into(), "x".repeat(6001)],
+            "body is 6001 characters; the limit is 6000 (not sent)",
+        ),
+        (
             vec![
                 "update".into(),
                 "factory-12".into(),
@@ -1654,6 +1658,15 @@ fn over_long_text_fails_before_any_request() {
                 "x".repeat(121),
             ],
             "title is 121 characters; the limit is 120 (not sent)",
+        ),
+        (
+            vec![
+                "update".into(),
+                "factory-12".into(),
+                "--body".into(),
+                "x".repeat(6001),
+            ],
+            "body is 6001 characters; the limit is 6000 (not sent)",
         ),
         (
             vec![
@@ -1722,14 +1735,21 @@ fn over_long_text_fails_before_any_request() {
         assert_only_the_refusal_was_sent(&e, &args);
     }
 
-    let at_limit: [Vec<String>; 6] = [
+    let at_limit: [Vec<String>; 8] = [
         vec!["note".into(), "factory-12".into(), "x".repeat(1500)],
         vec!["add".into(), "x".repeat(120)],
+        vec!["add".into(), "t".into(), "--body".into(), "x".repeat(6000)],
         vec![
             "update".into(),
             "factory-12".into(),
             "--title".into(),
             "x".repeat(120),
+        ],
+        vec![
+            "update".into(),
+            "factory-12".into(),
+            "--body".into(),
+            "x".repeat(6000),
         ],
         vec![
             "handoff".into(),
@@ -1780,9 +1800,19 @@ fn help_states_text_limits_and_enum_values() {
     assert!(add.contains("At most 120 characters"), "{add}");
     assert!(add.contains("[possible values: p1, p2, p3]"), "{add}");
     assert!(add.contains("Aim for about 60 characters"), "{add}");
+    let add_words = add.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        add_words.contains("Aim for about 3000 characters. At most 6000 characters"),
+        "{add}"
+    );
     let update = help(&["update", "--help"]);
     assert!(
         update.contains("Aim for about 60 characters. At most 120 characters"),
+        "{update}"
+    );
+    let update_words = update.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        update_words.contains("Aim for about 3000 characters. At most 6000 characters"),
         "{update}"
     );
     // Agents sent a blocked reason with other statuses and were refused: the help says when
@@ -1909,8 +1939,8 @@ fn other_over_long_text_fails_before_any_request() {
             "put the detail in a note",
         ),
         (
-            vec!["feedback".into(), long(4001)],
-            "text is 4001 characters; the limit is 4000",
+            vec!["feedback".into(), long(6001)],
+            "text is 6001 characters; the limit is 6000",
             "keep to what happened and what it cost",
         ),
         (

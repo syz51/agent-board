@@ -10240,3 +10240,271 @@ async fn git_cloneable_without_on_demand_feature_does_not_bypass_warm_repo_check
     assert_eq!(resp["claimed"][0]["board"], "kb-rag");
     assert_eq!(resp["claimed"][0]["run"]["kind"], "verdict");
 }
+
+#[tokio::test]
+async fn after_merge_deploy_does_not_block_pre_merge_and_review_cap_separates_post_merge() {
+    let t = T::new();
+    let tok = create_device(&t, "mac-pro").await;
+    t.register(WORKER, Some(REPO), Some("main")).await;
+    let reviewer = "t3:reviewer-backlog";
+    let dispatch_agent = "dispatch:mac-pro";
+    t.register(reviewer, Some(REPO), Some("main")).await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "POST",
+            "/v1/agents",
+            Some(dispatch_agent),
+            Some(json!({
+                "id": dispatch_agent,
+                "runtime": "antigravity",
+                "device": "mac-pro",
+                "role": "coordinator",
+                "repo": REPO,
+                "branch": "main",
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+    // parallel_tasks=1 => pre-merge review_backlog_limit=3, post-merge deploy_backlog_limit=10.
+    autopilot_board(&t, "proj", &[REPO], 1).await;
+    let hb = json!({
+        "os": "macos",
+        "arch": "arm64",
+        "capacity": { "weight_units": 12, "mem_gib": 32, "cpu_cores": 10 },
+        "free_units": 12,
+        "capabilities": ["os:macos", "deploy:upgrade-conf"],
+        "runners": ["t3", "acp", "deterministic"],
+        "repos": [REPO],
+    });
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PUT",
+            "/v1/devices/mac-pro/heartbeat",
+            None,
+            Some(hb)
+        )
+        .await
+        .0,
+        200
+    );
+
+    // Helper: create a task in `review` with a registered standing `review: pass` requiring
+    // `after merge: deploy/upgrade.sh --yes`, optionally already marked merged.
+    let make_review_task = |title: &str, pr_num: u32, merged: bool| {
+        let t = &t;
+        let tok = &tok;
+        let title = title.to_owned();
+        async move {
+            let tid = t.task(WORKER, "proj", &title).await;
+            t.claim(WORKER, &tid).await;
+            let (s, body) = send_as(
+                t,
+                tok,
+                "PATCH",
+                &format!("/v1/tasks/{tid}"),
+                Some(WORKER),
+                Some(json!({ "agent": WORKER, "version": 2, "status": "review" })),
+            )
+            .await;
+            assert_eq!(s, 200, "{body}");
+            let (s, run) = send_as(
+                t,
+                tok,
+                "POST",
+                "/v1/runs",
+                None,
+                Some(json!({
+                    "task_id": tid,
+                    "board": "proj",
+                    "kind": "review",
+                    "origin": "managed",
+                    "device": "mac-pro",
+                    "runner": "acp",
+                    "agent_id": reviewer,
+                })),
+            )
+            .await;
+            assert_eq!(s, 200, "{run}");
+            let rid = run["id"].as_str().unwrap();
+            assert_eq!(
+                send_as(
+                    t,
+                    tok,
+                    "PATCH",
+                    &format!("/v1/runs/{rid}"),
+                    None,
+                    Some(json!({ "state": "running" })),
+                )
+                .await
+                .0,
+                200
+            );
+            let sha = format!("{:040x}", pr_num);
+            let (s, note) = send_as(
+                t,
+                tok,
+                "POST",
+                &format!("/v1/tasks/{tid}/notes"),
+                Some(reviewer),
+                Some(json!({
+                    "agent": reviewer,
+                    "kind": "decision",
+                    "text": format!(
+                        "review: pass. Checked.\ncheck: cargo test => 0\nafter merge: deploy/upgrade.sh --yes\nhead: {sha}\npr: https://github.com/o/r/pull/{pr_num}"
+                    ),
+                })),
+            )
+            .await;
+            assert_eq!(s, 200, "{note}");
+            let pass_id = note["id"].as_i64().unwrap();
+            assert_eq!(
+                send_as(
+                    t,
+                    tok,
+                    "PATCH",
+                    &format!("/v1/runs/{rid}"),
+                    None,
+                    Some(json!({ "state": "succeeded" })),
+                )
+                .await
+                .0,
+                200
+            );
+            if merged {
+                assert_eq!(
+                    send_as(
+                        t,
+                        tok,
+                        "POST",
+                        &format!("/v1/tasks/{tid}/notes"),
+                        Some(dispatch_agent),
+                        Some(json!({
+                            "agent": dispatch_agent,
+                            "kind": "note",
+                            "text": format!(
+                                "note: merged; waiting for after-merge checks (pass #{pass_id}):\npr: https://github.com/o/r/pull/{pr_num}\ncommit: {sha}\nbase: main\nleft: deploy/upgrade.sh --yes"
+                            ),
+                        })),
+                    )
+                    .await
+                    .0,
+                    200
+                );
+            }
+            tid
+        }
+    };
+
+    // 1. Create 3 already-merged tasks (at the old pre-merge review_backlog_limit=3) plus
+    //    1 pre-merge passed PR and 1 ready worker task.
+    let _m1 = make_review_task("Merged deploy 1", 101, true).await;
+    let _m2 = make_review_task("Merged deploy 2", 102, true).await;
+    let _m3 = make_review_task("Merged deploy 3", 103, true).await;
+    let pre_merge = make_review_task("Pre-merge PR", 104, false).await;
+    let ready_worker = t.task(WORKER, "proj", "New worker task").await;
+
+    // Advance past deploy_batch_debounce_secs (300s) so the deploy train flushes even while
+    // `pre_merge` is in flight.
+    t.advance(TimeDelta::seconds(301));
+
+    // 2. Claim both `after-merge-deploy` AND pre-merge `merge` AND `worker` in one pass:
+    //    - `after-merge-deploy` holds `repo:<repo>:deploy`, NOT `repo:<repo>:merge`, so
+    //      `pre_merge` claims `merge` concurrently!
+    //    - The 3 merged deploy-waiting tasks do NOT trip pre-merge `review_backlog_limit` (3),
+    //      so `ready_worker` STILL claims `worker`!
+    let (s, resp) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-pro",
+            "free_units": 12,
+            "runners": ["t3", "acp", "deterministic"],
+            "capabilities": ["os:macos", "deploy:upgrade-conf"],
+            "repos": [REPO],
+            "supported_kinds": ["merge", "worker"],
+            "max_claims": 4,
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{resp}");
+    let claimed = resp["claimed"].as_array().unwrap();
+    let has_deploy = claimed.iter().any(|c| {
+        c["run"]["kind"] == "merge"
+            && c["run"]["title"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("after-merge-deploy ")
+    });
+    let has_pre_merge = claimed
+        .iter()
+        .any(|c| c["run"]["kind"] == "merge" && c["task_id"].as_str() == Some(pre_merge.as_str()));
+    let has_worker = claimed.iter().any(|c| {
+        c["run"]["kind"] == "worker" && c["task_id"].as_str() == Some(ready_worker.as_str())
+    });
+    assert!(
+        has_deploy && has_pre_merge,
+        "after-merge-deploy must not block pre-merge PR merge on repo:<repo>:merge: {resp}"
+    );
+    assert!(
+        has_worker,
+        "3 already-merged deploy-waiting tasks must not pause new workers under pre-merge review_backlog_limit=3: {resp}"
+    );
+
+    // 3. Once post-merge deploy-waiting tasks hit deploy_backlog_limit (10 for parallel_tasks=1,
+    //    deploy_batch_max_size=5), new workers ARE paused with a distinct deploy-backlog hold.
+    let worker_run_id = claimed
+        .iter()
+        .find(|c| c["run"]["kind"] == "worker")
+        .unwrap()["run"]["id"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{worker_run_id}"),
+            None,
+            Some(json!({ "state": "cancelled" })),
+        )
+        .await
+        .0,
+        200
+    );
+    for idx in 4..=10 {
+        let _ = make_review_task(&format!("Merged deploy {idx}"), 100 + idx, true).await;
+    }
+    let (s, held) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-pro",
+            "free_units": 12,
+            "runners": ["t3"],
+            "capabilities": ["os:macos"],
+            "repos": [REPO],
+            "supported_kinds": ["worker"],
+            "max_claims": 1,
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{held}");
+    assert!(
+        held["claimed"].as_array().unwrap().is_empty(),
+        "10 merged deploy-waiting tasks must pause new workers: {held}"
+    );
+    let holds = held["holds_summary"].as_array().unwrap();
+    assert!(
+        holds.iter().any(|h| h["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("merged tasks wait for deploy (limit 10)")),
+        "expected deploy-backlog hold detail: {held}"
+    );
+}
