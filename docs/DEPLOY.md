@@ -322,7 +322,7 @@ outside the repository:
 ```text
 # server <ssh-target> [clone=/opt/agent-board] [db=/var/lib/agent-board/board.db] [port=7377] [identity=FILE]
 server root@board-host
-# device local | <ssh-target> [identity=FILE] [watch=no] [install=cargo|image] [bin=/usr/local/bin/board]
+# device local | <ssh-target> [identity=FILE] [watch=no] [install=cargo|image] [bin=/usr/local/bin/board] [pull=auto|yes|no]
 device local
 device user@laptop identity=~/.ssh/id_ed25519_board
 device user@spare watch=no
@@ -331,10 +331,20 @@ device user@linux-telemetry watch=no install=image
 
 `watch=no` marks a device that runs no `board watch` service and only needs a current
 `board` CLI: the upgrade installs and signs `board` there but restarts nothing.
-`install=image` copies `/usr/local/bin/board` out of the server's `agent-board:local` image
-onto Linux hosts that run `board report-host` without Rust/`cargo` (installing atomically to
-`bin`, default `/usr/local/bin/board`, using `sudo -n` if the target directory is not
-writable by the SSH user).
+`install=image` installs `/usr/local/bin/board` onto Linux hosts without Rust/`cargo`
+(atomically to `bin`, default `/usr/local/bin/board`, using `sudo -n` if the target
+directory is not writable by the SSH user):
+
+- When the device target matches the `server` host, it extracts directly from
+  `agent-board:local` on the server without transferring the binary through the operator
+  machine.
+- On remote Docker-enabled `linux/amd64` hosts when `--build` is not set and `pull` is not
+  `no` (default `pull=auto`), it pulls the provenance-verified GHCR digest directly on the
+  host, extracts `board`, and removes the temporary image afterwards. Set `pull=yes` to
+  require direct pull instead of falling back, or `pull=no` to skip remote pull.
+- Otherwise (no Docker, non-`amd64`, pull failure under `pull=auto`, `pull=no`, or
+  `--build`), it extracts `board` once from the server's `agent-board:local` image and
+  streams it gzip-compressed over SSH.
 
 `db` is the server's database (`db` in `server.toml`); it must sit in the directory
 `compose.yaml` mounts, which has the same path inside the container.

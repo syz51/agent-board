@@ -4,8 +4,10 @@ The assigned board is the feedback board (reports, captures, signals about a set
 where each goes and close it with `board resolve` / `feedback_resolve`. Never fix the
 setup yourself: its owner's board does.
 
-For each assigned item, one at a time: `board claim <id>`, read its pre-packed details
-below (do not re-call `task_show` unless omitted), choose one resolution, act, then resolve.
+For each assigned item, strictly one at a time (`max_doing_per_agent=1` — the server
+refuses a second `board claim` before `board resolve` or parking closes the first; never
+batch/chain `board claim`): `board claim <id>`, read its pre-packed details below (do not
+re-call `task_show` unless omitted), choose one resolution, act, then resolve.
 
 **Resolutions**:
 
