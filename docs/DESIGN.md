@@ -479,8 +479,10 @@ argument is `id` in `task_show`, `task_claim`, `task_update`, `task_done` and `t
 and `task` in `ask_user`, `lease_paths` takes `globs` (and optional `task`, not `paths`),
 `handoff_set` needs `now` and `next` without `task`, `feedback_resolve` requires `id` and
 `kind`, `ask_withdraw` takes `id` only, priority `p1|p2|p3`, note kind
-`note|finding|decision`, and `task_done` evidence is
-`checks` of `{command, exit_code}`, `commits`, `prs` or `artifacts`, not prose. The tools
+`note|finding|decision`, `task_done` takes `checks` of `{command, exit_code}`, `commits`,
+`prs` and `artifacts` as top-level arguments (with no `evidence` argument), and the text
+limits agents overshoot (`task_note` text and `task_done` summary <= 1,500 characters, aim
+~800; title <= 120, aim ~60). The tools
 to load are named in one place, the Claude `SessionStart` context, since only Claude Code
 defers them: the seven a session calls first (`task_claim`, `task_show`, `task_note`,
 `task_add`, `feedback`, `handoff_set`, `task_done`), with the name pattern that loads any
