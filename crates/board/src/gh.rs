@@ -378,19 +378,44 @@ impl Gh for GhCli {
                 Some((host, owner, name)) => (Some(host.to_owned()), format!("{owner}/{name}")),
                 None => (None, "{owner}/{repo}".to_owned()),
             };
-            let endpoint = format!("repos/{owner_repo}/commits/{sha}/check-runs?per_page=100");
-            let mut args: Vec<&str> = vec!["api"];
+            // Query paginated `check_name` runs first so idle scheduled `gate` runs on an
+            // unchanged `main` HEAD can never push an earlier passing `image` check past page 1.
+            let named_endpoint = format!(
+                "repos/{owner_repo}/commits/{sha}/check-runs?check_name={check_name}&per_page=100"
+            );
+            let mut named_args: Vec<&str> = vec!["api", "--paginate", "--slurp"];
             if let Some(ref h) = host {
-                args.push("--hostname");
-                args.push(h);
+                named_args.push("--hostname");
+                named_args.push(h);
             }
-            args.push(&endpoint);
-            let (ok, stdout, stderr) = self.run(project, &args).await?;
+            named_args.push(&named_endpoint);
+            let (ok, stdout, stderr) = self.run(project, &named_args).await?;
             if !ok {
-                bail!("gh api {endpoint} failed: {}", stderr.trim());
+                bail!("gh api {named_endpoint} failed: {}", stderr.trim());
             }
-            let value: Value = serde_json::from_str(&stdout).context("gh api check-runs JSON")?;
-            Ok(parse_commit_check_runs(&value, check_name))
+            let named_val: Value =
+                serde_json::from_str(&stdout).context("gh api check-runs JSON")?;
+            let named_status = parse_commit_check_runs(&named_val, check_name);
+            if !matches!(named_status, Checks::Pending) {
+                return Ok(named_status);
+            }
+
+            // When `check_name` is missing or skipped without any prior success, inspect all
+            // check runs on the commit so an upstream job failure (e.g. `rust` failing before
+            // `image` ran) still surfaces as `Checks::Failed`.
+            let all_endpoint = format!("repos/{owner_repo}/commits/{sha}/check-runs?per_page=100");
+            let mut all_args: Vec<&str> = vec!["api", "--paginate", "--slurp"];
+            if let Some(ref h) = host {
+                all_args.push("--hostname");
+                all_args.push(h);
+            }
+            all_args.push(&all_endpoint);
+            let (ok, stdout, stderr) = self.run(project, &all_args).await?;
+            if !ok {
+                bail!("gh api {all_endpoint} failed: {}", stderr.trim());
+            }
+            let all_val: Value = serde_json::from_str(&stdout).context("gh api check-runs JSON")?;
+            Ok(parse_commit_check_runs(&all_val, check_name))
         })
     }
 
@@ -450,21 +475,33 @@ pub fn parse_workflow_run_shas(value: &Value) -> Vec<String> {
     out
 }
 
-/// Parses GitHub REST `GET /repos/{owner}/{repo}/commits/{sha}/check-runs` JSON for the
-/// latest attempt of `check_name` (case-insensitive).
+/// Parses GitHub REST `GET /repos/{owner}/{repo}/commits/{sha}/check-runs` JSON (either a
+/// single page object or a `gh api --paginate --slurp` array of page objects) for the latest
+/// attempt of `check_name` (case-insensitive).
 ///
-/// Only `conclusion == "success"` returns `Checks::Passed` (never `skipped` or `neutral`,
-/// because a skipped `image` job never published a container image). When `check_name` is
-/// missing or `skipped` while another job on the same commit already failed (e.g. `rust` or
-/// `docker` failed so `image` was skipped), returns `Checks::Failed`; when no other job
-/// failed (e.g. a PR-skipped check carried over onto a rebase/ff merge before `main` push CI
-/// starts `image`), returns `Checks::Pending`.
+/// Only `conclusion == "success"` returns `Checks::Passed` (never `neutral`, because a
+/// skipped `image` job never published a container image). However, if the latest attempt of
+/// `check_name` is `skipped` (for example, a later scheduled `gate` run skipping an unchanged
+/// `main` HEAD) while an earlier completed attempt of `check_name` on the same immutable
+/// commit already succeeded, returns `Checks::Passed`. When `check_name` is missing or
+/// `skipped` with no prior success while another job on the same commit already failed (e.g.
+/// `rust` or `docker` failed so `image` was skipped), returns `Checks::Failed`; when no other
+/// job failed, returns `Checks::Pending`.
 pub fn parse_commit_check_runs(value: &Value, check_name: &str) -> Checks {
-    let Some(runs) = value["check_runs"].as_array() else {
+    let runs: Vec<&Value> = if let Some(arr) = value["check_runs"].as_array() {
+        arr.iter().collect()
+    } else if let Some(pages) = value.as_array() {
+        pages
+            .iter()
+            .filter_map(|p| p["check_runs"].as_array())
+            .flat_map(|arr| arr.iter())
+            .collect()
+    } else {
         return Checks::Pending;
     };
     let latest_by_name = |target: &str| {
         runs.iter()
+            .copied()
             .filter(|r| {
                 r["name"]
                     .as_str()
@@ -474,7 +511,7 @@ pub fn parse_commit_check_runs(value: &Value, check_name: &str) -> Checks {
     };
     let other_failed: Vec<String> = {
         let mut latest_other: BTreeMap<String, (u64, &Value)> = BTreeMap::new();
-        for run in runs {
+        for &run in &runs {
             let Some(name) = run["name"].as_str().filter(|s| !s.is_empty()) else {
                 continue;
             };
@@ -523,7 +560,16 @@ pub fn parse_commit_check_runs(value: &Value, check_name: &str) -> Checks {
     match run["conclusion"].as_str().unwrap_or_default() {
         "success" => Checks::Passed,
         "skipped" => {
-            if !other_failed.is_empty() {
+            let previously_passed = runs.iter().any(|r| {
+                r["name"]
+                    .as_str()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(check_name))
+                    && r["status"].as_str() == Some("completed")
+                    && r["conclusion"].as_str() == Some("success")
+            });
+            if previously_passed {
+                Checks::Passed
+            } else if !other_failed.is_empty() {
                 let mut failed = vec![format!("{check_name} (skipped)")];
                 failed.extend(other_failed);
                 Checks::Failed(failed)
@@ -2123,6 +2169,22 @@ mod tests {
                 "image (skipped)".to_owned(),
                 "rust (failure)".to_owned()
             ])
+        );
+        // Newer scheduled no-op `skipped` run must NOT shadow an earlier passing `image` check
+        // on the same immutable commit, including across `--paginate --slurp` pages.
+        assert_eq!(
+            parse_commit_check_runs(
+                &json!([
+                    {"check_runs": [
+                        {"id": 100, "name": "image", "status": "completed", "conclusion": "success"}
+                    ]},
+                    {"check_runs": [
+                        {"id": 200, "name": "image", "status": "completed", "conclusion": "skipped"}
+                    ]}
+                ]),
+                "image"
+            ),
+            Checks::Passed
         );
     }
 

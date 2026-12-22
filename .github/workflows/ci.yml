@@ -38,8 +38,9 @@ jobs:
           REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
         run: |
-          passed=$(gh api "repos/${REPO}/commits/${SHA}/check-runs?check_name=image&per_page=100" \
-            --jq '[.check_runs[] | select(.status == "completed" and .conclusion == "success")] | length')
+          passed=$(gh api --paginate "repos/${REPO}/commits/${SHA}/check-runs?check_name=image&per_page=100" \
+            --jq '[.check_runs[] | select(.status == "completed" and .conclusion == "success")] | length' \
+            | awk '{s += $1} END {print s + 0}')
           if [ "${passed:-0}" -gt 0 ]; then
             echo "main HEAD ${SHA} already has a passing image check; skipping scheduled CI"
             echo "run=false" >> "$GITHUB_OUTPUT"

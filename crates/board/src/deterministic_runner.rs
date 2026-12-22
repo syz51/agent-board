@@ -674,70 +674,114 @@ enum ImageCheckOutcome {
     Error(anyhow::Error),
 }
 
-/// Checks whether `target_sha` (or, when `is_git_repo`, a newer strict descendant on
-/// `origin/main` from scheduled/dispatched `ci.yml` runs) already has a passing `image` check.
-///
-/// When `target_sha` itself was superseded on `origin/main` and its check runs were only
-/// `cancelled`/`skipped`, treats it as [`ImageCheckOutcome::Pending`] so the deploy train
-/// waits for the newer `origin/main` scheduled image instead of falsely falling back to an
-/// LLM judge.
-async fn resolve_deployable_image_sha(
-    gh: &dyn Gh,
-    project: &Path,
-    pr_url: Option<&str>,
-    target_sha: &str,
+/// Per-poll cache for resolving deployable green `image` commits across a deploy train so
+/// `recent_successful_workflow_shas`, `origin/main`, and each unique SHA's `commit_check_status`
+/// are queried at most once per poll even on 10-task trains.
+struct DeployImageResolver<'a> {
+    gh: &'a dyn Gh,
+    project: &'a Path,
     is_git_repo: bool,
-) -> ImageCheckOutcome {
-    let direct = gh
-        .commit_check_status(project, pr_url, target_sha, "image")
-        .await;
-    if matches!(direct, Ok(Checks::Passed)) {
-        return ImageCheckOutcome::Ready(target_sha.to_owned());
-    }
+    workflow_candidates: Option<Vec<String>>,
+    origin_main: Option<Option<String>>,
+    status_cache: BTreeMap<String, Checks>,
+}
 
-    let mut origin_main: Option<String> = None;
-    if is_git_repo {
-        let mut candidates = gh
-            .recent_successful_workflow_shas(project, pr_url, "ci.yml", "main")
-            .await
-            .unwrap_or_default();
-        origin_main = git_rev_parse_ref(project, "origin/main").await;
-        if let Some(ref head) = origin_main
-            && !candidates.iter().any(|s| s == head)
-        {
-            candidates.push(head.clone());
-        }
-        for candidate in candidates {
-            if candidate == target_sha || !is_full_hex_sha(&candidate) {
-                continue;
-            }
-            if !git_is_ancestor(project, target_sha, &candidate).await {
-                continue;
-            }
-            if matches!(
-                gh.commit_check_status(project, pr_url, &candidate, "image")
-                    .await,
-                Ok(Checks::Passed)
-            ) {
-                return ImageCheckOutcome::Ready(candidate);
-            }
+impl<'a> DeployImageResolver<'a> {
+    fn new(gh: &'a dyn Gh, project: &'a Path, is_git_repo: bool) -> Self {
+        Self {
+            gh,
+            project,
+            is_git_repo,
+            workflow_candidates: None,
+            origin_main: None,
+            status_cache: BTreeMap::new(),
         }
     }
 
-    match direct {
-        Ok(Checks::Passed) => unreachable!("returned above"),
-        Ok(Checks::Pending) => ImageCheckOutcome::Pending,
-        Ok(Checks::Failed(names)) => {
-            if is_only_cancelled_or_skipped(&names)
-                && let Some(ref head) = origin_main
-                && head != target_sha
-                && git_is_ancestor(project, target_sha, head).await
+    async fn check_status(&mut self, pr_url: Option<&str>, sha: &str) -> Result<Checks> {
+        if let Some(cached) = self.status_cache.get(sha) {
+            return Ok(cached.clone());
+        }
+        let status = self
+            .gh
+            .commit_check_status(self.project, pr_url, sha, "image")
+            .await?;
+        self.status_cache.insert(sha.to_owned(), status.clone());
+        Ok(status)
+    }
+
+    async fn load_main_candidates(&mut self, pr_url: Option<&str>) -> (&[String], Option<&str>) {
+        if self.origin_main.is_none() {
+            let head = git_rev_parse_ref(self.project, "origin/main").await;
+            self.origin_main = Some(head);
+        }
+        if self.workflow_candidates.is_none() {
+            let mut candidates = self
+                .gh
+                .recent_successful_workflow_shas(self.project, pr_url, "ci.yml", "main")
+                .await
+                .unwrap_or_default();
+            if let Some(Some(ref head)) = self.origin_main
+                && !candidates.iter().any(|s| s == head)
             {
-                return ImageCheckOutcome::Pending;
+                candidates.push(head.clone());
             }
-            ImageCheckOutcome::Failed(names)
+            self.workflow_candidates = Some(candidates);
         }
-        Err(err) => ImageCheckOutcome::Error(err),
+        let candidates = self.workflow_candidates.as_deref().unwrap_or(&[]);
+        let head = self.origin_main.as_ref().and_then(|o| o.as_deref());
+        (candidates, head)
+    }
+
+    /// Checks whether `target_sha` (or, when `is_git_repo`, a newer strict descendant on
+    /// `origin/main` from scheduled/dispatched `ci.yml` runs) already has a passing `image` check.
+    ///
+    /// When `target_sha` itself was superseded on `origin/main` and its check runs were only
+    /// `cancelled`/`skipped`, treats it as [`ImageCheckOutcome::Pending`] so the deploy train
+    /// waits for the newer `origin/main` scheduled image instead of falsely falling back to an
+    /// LLM judge.
+    async fn resolve(&mut self, pr_url: Option<&str>, target_sha: &str) -> ImageCheckOutcome {
+        let direct = self.check_status(pr_url, target_sha).await;
+        if matches!(direct, Ok(Checks::Passed)) {
+            return ImageCheckOutcome::Ready(target_sha.to_owned());
+        }
+
+        let mut origin_main: Option<String> = None;
+        if self.is_git_repo {
+            let (candidates_slice, head_opt) = self.load_main_candidates(pr_url).await;
+            let candidates: Vec<String> = candidates_slice.to_vec();
+            origin_main = head_opt.map(str::to_owned);
+            for candidate in candidates {
+                if candidate == target_sha || !is_full_hex_sha(&candidate) {
+                    continue;
+                }
+                if !git_is_ancestor(self.project, target_sha, &candidate).await {
+                    continue;
+                }
+                if matches!(
+                    self.check_status(pr_url, &candidate).await,
+                    Ok(Checks::Passed)
+                ) {
+                    return ImageCheckOutcome::Ready(candidate);
+                }
+            }
+        }
+
+        match direct {
+            Ok(Checks::Passed) => unreachable!("returned above"),
+            Ok(Checks::Pending) => ImageCheckOutcome::Pending,
+            Ok(Checks::Failed(names)) => {
+                if is_only_cancelled_or_skipped(&names)
+                    && let Some(ref head) = origin_main
+                    && head != target_sha
+                    && git_is_ancestor(self.project, target_sha, head).await
+                {
+                    return ImageCheckOutcome::Pending;
+                }
+                ImageCheckOutcome::Failed(names)
+            }
+            Err(err) => ImageCheckOutcome::Error(err),
+        }
     }
 }
 
@@ -945,6 +989,7 @@ impl MergeOutcome {
             pr_head_sha,
         } = self
         {
+            let just_updated_branch = reason == "updated PR branch from base; waiting for checks";
             let prev_branch_updated = prev_outcome
                 .and_then(|v| v.get("branch_updated"))
                 .and_then(Value::as_bool)
@@ -953,7 +998,7 @@ impl MergeOutcome {
                     .and_then(|v| v.get("reason"))
                     .and_then(Value::as_str)
                     == Some("updated PR branch from base; waiting for checks");
-            let branch_updated = reason == "updated PR branch from base; waiting for checks"
+            let branch_updated = just_updated_branch
                 || (prev_branch_updated
                     && matches!(
                         reason.as_str(),
@@ -964,13 +1009,18 @@ impl MergeOutcome {
                 (Some(old), Some(new)) => old != new,
                 _ => false,
             };
-            let poll_count = if sha_changed {
+            // Reset `poll_count` and `first_deferred_at` when `pr_head_sha` advances OR when
+            // `gh pr update-branch` just ran (which returns the pre-update `head_oid` before
+            // GitHub's merge commit is read), so the 25m active-head serialization window and
+            // fast 60s poll start cleanly from the branch update.
+            let reset_window = sha_changed || just_updated_branch;
+            let poll_count = if reset_window {
                 1
             } else {
                 prev_poll_count.saturating_add(1)
             };
             let now_rfc3339 = now.to_rfc3339();
-            let first_deferred_at = if sha_changed {
+            let first_deferred_at = if reset_window {
                 now_rfc3339.clone()
             } else {
                 prev_first
@@ -1434,7 +1484,9 @@ impl DeterministicRunner {
         // while `tip_sha` is still waiting for the next scheduled build, deploy the newest
         // earlier commit (or its green descendant on `origin/main`) whose `image` check is
         // already green so older tasks never starve behind continuous merges (`agent-board-904`).
-        match resolve_deployable_image_sha(gh, &proj, tip_pr_url.as_deref(), &tip_sha, is_git_repo)
+        let mut image_resolver = DeployImageResolver::new(gh, &proj, is_git_repo);
+        match image_resolver
+            .resolve(tip_pr_url.as_deref(), &tip_sha)
             .await
         {
             ImageCheckOutcome::Ready(deploy_sha) => {
@@ -1475,14 +1527,9 @@ impl DeterministicRunner {
                         if !checked_shas.insert(member.sha.clone()) {
                             continue;
                         }
-                        if let ImageCheckOutcome::Ready(green_sha) = resolve_deployable_image_sha(
-                            gh,
-                            &proj,
-                            member.pr_url.as_deref(),
-                            &member.sha,
-                            is_git_repo,
-                        )
-                        .await
+                        if let ImageCheckOutcome::Ready(green_sha) = image_resolver
+                            .resolve(member.pr_url.as_deref(), &member.sha)
+                            .await
                             && !green_candidates.iter().any(|(s, _)| s == &green_sha)
                         {
                             green_candidates.push((green_sha, member.pr_url.clone()));
@@ -2324,15 +2371,8 @@ impl DeterministicRunner {
         // Wait for `main` CI `image` job on `sha` (or a newer strict descendant on
         // `origin/main` published by the scheduled `main` CI) before invoking
         // `deploy/upgrade.sh --yes`.
-        let deploy_sha = match resolve_deployable_image_sha(
-            gh,
-            project,
-            pr_url.as_deref(),
-            &sha,
-            is_git_repo,
-        )
-        .await
-        {
+        let mut image_resolver = DeployImageResolver::new(gh, project, is_git_repo);
+        let deploy_sha = match image_resolver.resolve(pr_url.as_deref(), &sha).await {
             ImageCheckOutcome::Ready(resolved) => {
                 if resolved != sha {
                     tracing::info!(
@@ -4249,17 +4289,27 @@ mod tests {
         let t0 = chrono::DateTime::parse_from_rfc3339("2026-12-22T15:00:00Z")
             .unwrap()
             .with_timezone(&chrono::Utc);
-        let t1 = t0 + chrono::TimeDelta::seconds(60);
+        let t_later = t0 + chrono::TimeDelta::minutes(30);
+        let t1 = t_later + chrono::TimeDelta::seconds(60);
         let t2 = t1 + chrono::TimeDelta::seconds(60);
         let t3 = t2 + chrono::TimeDelta::seconds(60);
 
+        // Even if the PR already parked on `aaa111` for 30 minutes, calling `update-branch`
+        // (which still reports pre-update `head_oid` `aaa111`) resets `first_deferred_at` and
+        // `poll_count` to 1 so the 25m active-head serialization window starts fresh.
+        let o0 = MergeOutcome::Deferred {
+            reason: "checks still pending".to_owned(),
+            pr_head_sha: Some("aaa111".to_owned()),
+        }
+        .to_outcome_json_with_poll(None, t0);
         let o1 = MergeOutcome::Deferred {
             reason: "updated PR branch from base; waiting for checks".to_owned(),
             pr_head_sha: Some("aaa111".to_owned()),
         }
-        .to_outcome_json_with_poll(None, t0);
+        .to_outcome_json_with_poll(Some(&o0), t_later);
         assert_eq!(o1["branch_updated"], json!(true));
         assert_eq!(o1["poll_count"], json!(1));
+        assert_eq!(o1["first_deferred_at"], json!(t_later.to_rfc3339()));
 
         // GitHub advances PR head to the new merge commit; checks are still pending ->
         // `branch_updated` stays true so the server keeps serializing sibling PRs.
