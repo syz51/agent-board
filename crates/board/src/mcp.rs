@@ -197,7 +197,7 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "task_list",
         description: ToolDescription::Static(
-            "List tasks by priority: defaults to this repo's open work. Filter by board, status, owner, ready, mine, parent, live, icebox or q (text search).",
+            "List tasks by priority; defaults to this repo's open work.",
         ),
         params: || {
             vec![
@@ -209,7 +209,14 @@ const TOOLS: &[ToolSpec] = &[
                     false,
                 ),
                 ("all_boards", b("List all boards."), false),
-                ("status", one_of(STATUSES, "Only this status."), false),
+                (
+                    "status",
+                    s(
+                        "Status or comma-separated list (open, doing, blocked, review, done, dropped); omit for non-closed (CLI --open).",
+                        crate::client::STATUS_LIST_MAX,
+                    ),
+                    false,
+                ),
                 ("include_closed", b("Include done/dropped."), false),
                 ("icebox", b("List Icebox tasks."), false),
                 (
@@ -1092,13 +1099,14 @@ impl BoardMcp {
                     board => board,
                 };
                 let open = !a.include_closed
-                    && a.status.is_none()
+                    && a.status.is_empty()
                     && a.parent.is_none()
                     && !a.live
                     && a.q.is_none();
                 let query = TaskQuery {
                     board,
-                    status: a.status,
+                    status: None,
+                    statuses: a.status,
                     owner: a.owner,
                     ready: a.ready.then_some(true),
                     proposal: a.proposals.then_some(true),
@@ -1378,7 +1386,8 @@ struct ListArgs {
     board: Option<BoardSlug>,
     #[serde(default)]
     all_boards: bool,
-    status: Option<TaskStatus>,
+    #[serde(default, deserialize_with = "crate::client::deserialize_status_list")]
+    status: Vec<TaskStatus>,
     #[serde(default)]
     include_closed: bool,
     #[serde(default)]

@@ -5940,6 +5940,179 @@ fn claim_take_and_add_claim_remind_that_a_handoff_is_due() {
 }
 
 #[test]
+fn ls_status_accepts_comma_separated_and_repeated_flags_with_pagination() {
+    let e = env();
+    let mut doing = task_fixture("factory-13", "Second task");
+    doing.status = board_proto::TaskStatus::Doing;
+    let mut blocked = task_fixture("factory-14", "Third task");
+    blocked.status = board_proto::TaskStatus::Blocked;
+    e.stub.on(
+        "GET /v1/tasks",
+        [task_fixture("factory-12", "First task"), doing, blocked],
+    );
+
+    // Comma-separated list.
+    let out = e.run(&["ls", "--board", "factory", "--status", "open,doing,blocked"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let q = e
+        .stub
+        .requests_to("GET /v1/tasks")
+        .last()
+        .unwrap()
+        .query_pairs();
+    assert_eq!(
+        q.get("status").map(String::as_str),
+        Some("open,doing,blocked")
+    );
+
+    // Repeated --status flags.
+    let out = e.run(&[
+        "ls", "--board", "factory", "--status", "open", "--status", "doing",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let q = e
+        .stub
+        .requests_to("GET /v1/tasks")
+        .last()
+        .unwrap()
+        .query_pairs();
+    assert_eq!(q.get("status").map(String::as_str), Some("open,doing"));
+
+    // Mixed comma-separated + repeated flags deduplicate while preserving order.
+    let out = e.run(&["ls", "--status", "open,doing", "--status", "blocked,open"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let q = e
+        .stub
+        .requests_to("GET /v1/tasks")
+        .last()
+        .unwrap()
+        .query_pairs();
+    assert_eq!(
+        q.get("status").map(String::as_str),
+        Some("open,doing,blocked")
+    );
+
+    // Duplicate single status collapses to a single wire value for older-server compatibility.
+    let out = e.run(&["ls", "--status", "open,open"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let q = e
+        .stub
+        .requests_to("GET /v1/tasks")
+        .last()
+        .unwrap()
+        .query_pairs();
+    assert_eq!(q.get("status").map(String::as_str), Some("open"));
+
+    // Accurate --limit / --after pagination with multi-status filtering.
+    let out = e.run(&[
+        "ls",
+        "--board",
+        "factory",
+        "--status",
+        "open,doing,blocked",
+        "--limit",
+        "2",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains("factory-12")
+            && text.contains("factory-13")
+            && !text.contains("factory-14")
+            && text.contains("listed the first 2; more match: list the next with after factory-13"),
+        "{text}"
+    );
+    let q = e
+        .stub
+        .requests_to("GET /v1/tasks")
+        .last()
+        .unwrap()
+        .query_pairs();
+    assert_eq!(
+        q.get("status").map(String::as_str),
+        Some("open,doing,blocked")
+    );
+    assert_eq!(q.get("limit").map(String::as_str), Some("3"));
+
+    let mut blocked_page2 = task_fixture("factory-14", "Third task");
+    blocked_page2.status = board_proto::TaskStatus::Blocked;
+    e.stub.on("GET /v1/tasks", [blocked_page2]);
+    let out = e.run(&[
+        "ls",
+        "--board",
+        "factory",
+        "--status",
+        "open,doing,blocked",
+        "--limit",
+        "2",
+        "--after",
+        "factory-13",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains("factory-14") && !text.contains("more match"),
+        "{text}"
+    );
+    let q = e
+        .stub
+        .requests_to("GET /v1/tasks")
+        .last()
+        .unwrap()
+        .query_pairs();
+    assert_eq!(
+        q.get("status").map(String::as_str),
+        Some("open,doing,blocked")
+    );
+    assert_eq!(q.get("after").map(String::as_str), Some("factory-13"));
+    assert_eq!(q.get("limit").map(String::as_str), Some("3"));
+
+    // Invalid entries fail before any HTTP request with a clear validation error.
+    let before = e.stub.requests().len();
+    for (args, expected_err) in [
+        (
+            vec!["ls", "--status", "open,bogus"],
+            "invalid value 'bogus' for '--status <STATUS>'",
+        ),
+        (
+            vec!["ls", "--status", "open", "--status", "bogus"],
+            "invalid value 'bogus' for '--status <STATUS>'",
+        ),
+        (
+            vec!["ls", "--status", "open,"],
+            "a value is required for '--status <STATUS>'",
+        ),
+        (
+            vec!["ls", "--status", ""],
+            "a value is required for '--status <STATUS>'",
+        ),
+    ] {
+        let out = e.run(&args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", stdout(&out));
+        let err = stderr(&out);
+        assert!(
+            err.contains(expected_err)
+                && err.contains("[possible values: open, doing, blocked, review, done, dropped]"),
+            "{args:?}: {err}"
+        );
+    }
+    let out = e.run(&["ls", "--open", "--status", "open,doing"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
+    assert_eq!(e.stub.requests().len(), before);
+
+    // Help documents comma-separated lists, repeated flags, and --open.
+    let help = stdout(&e.run(&["ls", "--help"]));
+    let words = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        words.contains("comma-separated")
+            && words.contains("repeated")
+            && words.contains("--open")
+            && help.contains("[possible values: open, doing, blocked, review, done, dropped]"),
+        "{help}"
+    );
+}
+
+#[test]
 fn log_help_names_event_fields_types_and_flags_and_type_filters_events() {
     let e = env();
 

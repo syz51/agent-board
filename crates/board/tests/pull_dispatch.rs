@@ -5943,9 +5943,9 @@ async fn reconcile_stale_local_runs_verifies_acp_process_identity_before_signali
         "legacy row PGID without process_identity must NOT be signaled"
     );
 
-    // Legacy live server run was transitioned to Failed instead of wedging alive forever.
+    // Legacy live server run was transitioned to Orphaned instead of wedging alive forever.
     let legacy_srv_after = server.user_client().get_run(&srv_legacy.id).await.unwrap();
-    assert_eq!(legacy_srv_after.state, RunState::Failed);
+    assert_eq!(legacy_srv_after.state, RunState::Orphaned);
 
     // Trail Rule records written to state/acp-process-mismatches.jsonl for both refused PGIDs.
     let mismatch_path = node

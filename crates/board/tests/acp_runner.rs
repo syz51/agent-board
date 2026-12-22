@@ -1805,7 +1805,7 @@ async fn recovered_acp_slots_verify_identity_across_recover_cancel_and_close() {
     runner.close(&handle_mcl).await;
     match_close.wait_exited(Duration::from_secs(3)).await;
 
-    // C. Mismatched recycled PID and legacy row: recover_slot_from_db treats as gone (Idle),
+    // C. Mismatched recycled PID and legacy row: recover_slot_from_db treats as gone (Gone),
     //    cancel() and close() refuse to signal, and Trail Rule records are written.
     let mut unrelated = ChildGuard::spawn_sleep_pgid();
     let unrelated_pid = unrelated.pid();
@@ -1835,8 +1835,10 @@ async fn recovered_acp_slots_verify_identity_across_recover_cancel_and_close() {
     .unwrap();
     let handle_mm = RunHandle::new("acp", "sess-rec-mismatch-cancel").with_workdir(&workdir);
     let st_mm = runner.status(&handle_mm).await.unwrap();
-    assert_eq!(st_mm.state, RunnerState::Idle);
+    assert_eq!(st_mm.state, RunnerState::Gone);
+    assert!(!st_mm.runnable);
     assert!(!st_mm.busy);
+    assert_eq!(st_mm.runs, Some(0));
     runner.cancel(&handle_mm, "cleanup").await.unwrap();
     assert!(
         unrelated.is_running(),
