@@ -107,6 +107,16 @@ fn check_body(s: &Settings, body: &str, acceptance: &str) -> Result<()> {
     check_text("acceptance", acceptance, s.body_chars)
 }
 
+fn check_proposal_body(body: &str, feedback: bool, accepted_auto: bool) -> Result<()> {
+    if let Err(next) = board_proto::check_proposal_body(body, feedback, accepted_auto) {
+        return Err(invalid(
+            "task body starts like a proposal without the `Proposal:` prefix",
+            next,
+        ));
+    }
+    Ok(())
+}
+
 const TASK_UNITS_MAX: u32 = 64;
 const TASK_REQUIRES_MAX: usize = 20;
 const TASK_TOLERATIONS_MAX: usize = 20;
@@ -253,6 +263,7 @@ fn json_vec_opt<T: serde::Serialize>(items: &[T]) -> Option<String> {
 pub(crate) fn validate_create(mut req: CreateTask, s: &Settings) -> Result<CreateTask> {
     check_line("title", &req.title, s.title_chars)?;
     check_body(s, &req.body, &req.acceptance)?;
+    check_proposal_body(&req.body, false, false)?;
     if req.blockers.len() > 20 {
         return Err(invalid(
             "a task has at most 20 blockers",
@@ -3421,6 +3432,10 @@ pub(crate) fn update(
     }
     if req.auto == Some(true) {
         check_proposal_auto_accept(cx, &task, actor_agent, by_user)?;
+    }
+    if let Some(body) = &req.body {
+        let effective_auto = req.auto.unwrap_or(task.auto);
+        check_proposal_body(body, task.feedback.is_some(), effective_auto)?;
     }
     let actor = actor_agent.map_or("user", AgentId::as_str);
     let from = task.status;
