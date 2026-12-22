@@ -72,6 +72,21 @@ const LLM_SPAWN_FAIL_STREAK_GAP_MS: i64 = 3_600_000;
 const REVIEW_PR_FALLBACK_GRACE_MS: i64 = 15 * 60 * 1000;
 /// Maximum number of extracted likely paths tracked per worker candidate.
 const MAX_LIKELY_PATHS_PER_TASK: usize = 50;
+/// Maximum Frontier rank (`1..=3`) treated as top-ranked for hot-file reservation and
+/// `lease_overlap` age-out anti-starvation (alongside `expedited` and `Priority::P1`).
+const HOT_FILE_PRIORITY_MAX_RANK: u32 = 3;
+/// Maximum continuous wait (30 minutes) a top-ranked worker (`expedited`, `Priority::P1`, or
+/// Frontier `rank <= 3`) may be held by heuristic active-lease `lease_overlap` before the soft
+/// pre-dispatch hold ages out so the worker's hunk-level overlap check can decide.
+const LEASE_OVERLAP_AGE_OUT_MS: i64 = 30 * 60 * 1000;
+/// Lookback window (4 hours) for locating the start of an active `lease_overlap` hold episode
+/// in `scheduler_holds` (bounded by the task's latest managed run activity so each new attempt
+/// starts a fresh timer).
+const LEASE_OVERLAP_HOLD_WINDOW_MS: i64 = 4 * 3_600_000;
+/// Marker in `scheduler_holds.detail` distinguishing hot-file reservation holds from direct
+/// active-lease overlaps so reservation holds never prematurely age out a waiting task once the
+/// higher-ranked task starts.
+const LEASE_OVERLAP_RESERVED_MARKER: &str = "reserved for higher-ranked waiting task";
 /// Rolling fair-share consumption window (24 hours).
 const FAIR_SHARE_WINDOW_MS: i64 = 24 * 3_600_000;
 /// Bounds matching `ops::devices`.
@@ -275,6 +290,7 @@ struct PreparedCandidate {
     spawn_backoff: Option<PrecomputedBackoff>,
     peer_spawn_backoffs: HashSet<DeviceName>,
     load_spread_grace_elapsed: Option<bool>,
+    first_lease_overlap_hold_at: Option<i64>,
 }
 
 struct PreparedReady {
@@ -309,9 +325,30 @@ struct LiveJudgeRow {
     running: bool,
 }
 
+struct ActiveDoingLease {
+    glob: String,
+    task_id: Option<TaskId>,
+    /// True when inserted from a worker granted in an earlier round of this same
+    /// `commit_claim` call (never bypassed by `lease_overlap` age-out in the same burst).
+    claimed_this_call: bool,
+}
+
 /// Live file leases held by active `doing` tasks (or untagged live leases held by an agent
-/// that currently owns a `doing` task), keyed by normalized repo -> `(glob, task_id)`.
-type ActiveDoingLeases = HashMap<String, Vec<(String, Option<TaskId>)>>;
+/// that currently owns a `doing` task), keyed by normalized repo.
+type ActiveDoingLeases = HashMap<String, Vec<ActiveDoingLease>>;
+
+/// Hot file paths reserved within a single dispatch round by strictly higher-scoring
+/// top-ranked workers held on `lease_overlap`, keyed by normalized repo -> `(glob, waiter)`.
+type ReservedHotPaths = HashMap<String, Vec<(String, Option<TaskId>)>>;
+
+/// Trail Rule metadata attached to a `run_created` event when a top-ranked worker bypasses a
+/// heuristic `lease_overlap` hold after waiting past [`LEASE_OVERLAP_AGE_OUT_MS`].
+struct LeaseOverlapAgedOut {
+    waited_ms: i64,
+    path: String,
+    active_glob: String,
+    holder: String,
+}
 
 /// Mutable in-transaction scheduler state updated after each grant in a multi-claim call.
 struct SchedulerState {
@@ -520,11 +557,18 @@ pub(crate) fn prepare_claim(cx: &Ctx<'_>, req: ValidatedClaim) -> Result<Prepare
                 load_spread_grace = Some(load_spread_grace_elapsed(cx, &cand)?);
             }
         }
+        let first_lease_overlap_hold_at =
+            if is_hot_file_priority(&cand) && !cand.likely_paths.is_empty() {
+                first_active_lease_overlap_hold_at(cx, &cand)?
+            } else {
+                None
+            };
         candidates.push(PreparedCandidate {
             cand,
             spawn_backoff,
             peer_spawn_backoffs,
             load_spread_grace_elapsed: load_spread_grace,
+            first_lease_overlap_hold_at,
         });
     }
 
@@ -800,9 +844,19 @@ pub(crate) fn commit_claim(
         let (req_eff_free, req_cap, req_free_ratio) =
             requesting_device_free_ratio(&device, remaining_units, req_active_managed_units);
         let mut round_holds: Vec<HoldRecord> = Vec::new();
-        let mut eligible: Vec<(&PreparedCandidate, String, ScoreBreakdown)> = Vec::new();
+        let mut eligible: Vec<(
+            &PreparedCandidate,
+            String,
+            ScoreBreakdown,
+            Option<LeaseOverlapAgedOut>,
+        )> = Vec::new();
+        let mut reserved_hot_paths: ReservedHotPaths = HashMap::new();
 
-        for pc in &ready.candidates {
+        // Evaluate Stage 2 admission in descending base-score order so top-ranked waiting
+        // workers held by `lease_overlap` reserve their hot `likely_paths` before lower-ranked
+        // candidates are admitted in the same round.
+        let mut ordered_candidates: Vec<(usize, ScoreBreakdown)> = Vec::new();
+        for (idx, pc) in ready.candidates.iter().enumerate() {
             let cand = &pc.cand;
             if claimed_keys.contains(&cand.key) || stale_keys.contains(&cand.key) {
                 continue;
@@ -825,19 +879,78 @@ pub(crate) fn commit_claim(
             ) {
                 continue;
             }
+            let breakdown = compute_base_score(
+                cx,
+                cand,
+                board,
+                &device,
+                &eff_taints,
+                eff_repos,
+                &state,
+                &active_policy.weights,
+            );
+            ordered_candidates.push((idx, breakdown));
+        }
+        ordered_candidates.sort_by(|(ia, sa), (ib, sb)| {
+            let a = &ready.candidates[*ia].cand;
+            let b = &ready.candidates[*ib].cand;
+            sb.total()
+                .total_cmp(&sa.total())
+                .then_with(|| a.created_at.cmp(&b.created_at))
+                .then_with(|| a.board.cmp(&b.board))
+                .then_with(|| a.task_id.cmp(&b.task_id))
+                .then_with(|| a.key.cmp(&b.key))
+        });
+
+        for (idx, breakdown) in ordered_candidates {
+            let pc = &ready.candidates[idx];
+            let cand = &pc.cand;
+            let Some(board) = state.boards.get(&cand.board) else {
+                continue;
+            };
 
             // Stage 2: Admission Gate (revalidated atomically against fresh write-tx state).
-            if let Err((reason, detail, conflict_key)) = admit_candidate(cx, cand, board, &state) {
-                round_holds.push(HoldRecord {
-                    key: cand.key.clone(),
-                    board: cand.board.clone(),
-                    task_id: cand.task_id.clone(),
-                    reason,
-                    detail,
-                    conflict_key,
-                });
-                continue;
-            }
+            let aged_out = match admit_candidate(
+                cx,
+                cand,
+                board,
+                &state,
+                pc.first_lease_overlap_hold_at,
+                &reserved_hot_paths,
+            ) {
+                Ok(aged_out) => aged_out,
+                Err((reason, detail, conflict_key)) => {
+                    if reason == DispatchHoldReason::LeaseOverlap
+                        && is_hot_file_priority(cand)
+                        && let Some(ref repo) = cand.repo
+                        && !cand.likely_paths.is_empty()
+                        && !has_saturated_conflict_key(cand, &state.conflict_locks)
+                        && candidate_runnable_on_any_device(
+                            cand,
+                            &eff_taints,
+                            eff_caps,
+                            eff_runners,
+                            eff_repos,
+                            &device.protocol_features,
+                            &online_peers,
+                        )
+                    {
+                        let entry = reserved_hot_paths.entry(repo.clone()).or_default();
+                        for path in &cand.likely_paths {
+                            entry.push((path.clone(), cand.task_id.clone()));
+                        }
+                    }
+                    round_holds.push(HoldRecord {
+                        key: cand.key.clone(),
+                        board: cand.board.clone(),
+                        task_id: cand.task_id.clone(),
+                        reason,
+                        detail,
+                        conflict_key,
+                    });
+                    continue;
+                }
+            };
 
             // Stage 3: Filter (re-checked in memory against fresh device state).
             let chosen_runner = match filter_candidate(
@@ -885,24 +998,19 @@ pub(crate) fn commit_claim(
                 continue;
             }
 
-            let breakdown = compute_base_score(
-                cx,
-                cand,
-                board,
-                &device,
-                &eff_taints,
-                eff_repos,
-                &state,
-                &active_policy.weights,
-            );
-            eligible.push((pc, chosen_runner, breakdown));
+            eligible.push((pc, chosen_runner, breakdown, aged_out));
         }
 
         // Capacity partition + Slurm backfill bonus before ranking so cross-device load
         // spreading evaluates candidates in deterministic score order (highest score first).
         let mut max_blocked_score = f64::NEG_INFINITY;
-        let mut capacity_fitting: Vec<(&PreparedCandidate, String, ScoreBreakdown)> = Vec::new();
-        for (pc, runner, breakdown) in eligible {
+        let mut capacity_fitting: Vec<(
+            &PreparedCandidate,
+            String,
+            ScoreBreakdown,
+            Option<LeaseOverlapAgedOut>,
+        )> = Vec::new();
+        for (pc, runner, breakdown, aged_out) in eligible {
             let cand = &pc.cand;
             if cand.cost_units > remaining_units {
                 let total = breakdown.total();
@@ -921,12 +1029,12 @@ pub(crate) fn commit_claim(
                     conflict_key: None,
                 });
             } else {
-                capacity_fitting.push((pc, runner, breakdown));
+                capacity_fitting.push((pc, runner, breakdown, aged_out));
             }
         }
 
         // Apply backfill bonus when a higher-scoring heavier candidate couldn't fit.
-        for (pc, _, breakdown) in &mut capacity_fitting {
+        for (pc, _, breakdown, _) in &mut capacity_fitting {
             if max_blocked_score.is_finite() && max_blocked_score > breakdown.total() {
                 breakdown.backfill =
                     active_policy.weights.w_backfill / f64::from(pc.cand.cost_units.max(1));
@@ -934,7 +1042,7 @@ pub(crate) fn commit_claim(
         }
 
         // Stage 4: Rank fitting candidates deterministically (highest score first).
-        capacity_fitting.sort_by(|(a, _, sa), (b, _, sb)| {
+        capacity_fitting.sort_by(|(a, _, sa, _), (b, _, sb, _)| {
             sb.total()
                 .total_cmp(&sa.total())
                 .then_with(|| a.cand.created_at.cmp(&b.cand.created_at))
@@ -950,7 +1058,7 @@ pub(crate) fn commit_claim(
         // grace hold or on a later round after `remaining_units` shrinks) or accumulate
         // premature `load_spread` holds while shadowed.
         let mut granted_winner: Option<(&Candidate, ClaimedRun)> = None;
-        for (pc, chosen_runner, breakdown) in capacity_fitting {
+        for (pc, chosen_runner, breakdown, aged_out) in capacity_fitting {
             let cand = &pc.cand;
             let Some(board) = state.boards.get(&cand.board) else {
                 stale_keys.insert(cand.key.clone());
@@ -999,6 +1107,7 @@ pub(crate) fn commit_claim(
                 &chosen_runner,
                 breakdown,
                 &active_policy,
+                aged_out.as_ref(),
             )?;
             granted_winner = Some((cand, granted));
             break;
@@ -1058,7 +1167,11 @@ pub(crate) fn commit_claim(
             {
                 let entry = state.active_doing_leases.entry(repo.clone()).or_default();
                 for path in &winner.likely_paths {
-                    entry.push((path.clone(), winner.task_id.clone()));
+                    entry.push(ActiveDoingLease {
+                        glob: path.clone(),
+                        task_id: winner.task_id.clone(),
+                        claimed_this_call: true,
+                    });
                 }
             }
         }
@@ -1305,6 +1418,86 @@ fn latest_candidate_run_activity_ms(
             )?
             .query_row([board.as_str()], |r| r.get(0))?)
     }
+}
+
+fn is_hot_file_priority(cand: &Candidate) -> bool {
+    cand.kind == RunKind::Worker
+        && (cand.expedited
+            || cand.priority == Priority::P1
+            || cand.rank.is_some_and(|r| r <= HOT_FILE_PRIORITY_MAX_RANK))
+}
+
+fn first_active_lease_overlap_hold_at(cx: &Ctx<'_>, cand: &Candidate) -> Result<Option<i64>> {
+    let Some(ref task_id) = cand.task_id else {
+        return Ok(None);
+    };
+    let now = cx.now_ms();
+    let window_start = now.saturating_sub(LEASE_OVERLAP_HOLD_WINDOW_MS);
+    let after_run =
+        latest_candidate_run_activity_ms(cx, &cand.board, Some(task_id))?.unwrap_or(i64::MIN);
+    let floor = window_start.max(after_run);
+    Ok(cx
+        .db
+        .prepare_cached(
+            "SELECT MIN(at) FROM scheduler_holds \
+             WHERE board = ?1 AND task_id = ?2 AND reason = 'lease_overlap' \
+               AND (detail IS NULL OR detail NOT LIKE ?3) \
+               AND at > ?4",
+        )?
+        .query_row(
+            params![
+                cand.board.as_str(),
+                task_id.as_str(),
+                format!("%{LEASE_OVERLAP_RESERVED_MARKER}%"),
+                floor,
+            ],
+            |r| r.get(0),
+        )?)
+}
+
+fn has_saturated_conflict_key(
+    cand: &Candidate,
+    conflict_locks: &HashMap<String, (u32, u32)>,
+) -> bool {
+    cand.conflict_keys.iter().any(|spec| {
+        conflict_locks
+            .get(&spec.key)
+            .is_some_and(|&(holders, existing_max)| holders >= existing_max.min(spec.max))
+    })
+}
+
+fn candidate_runnable_on_any_device(
+    cand: &Candidate,
+    req_taints: &[Taint],
+    req_caps: &[String],
+    req_runners: &[String],
+    req_repos: &[String],
+    req_protocol_features: &[String],
+    online_peers: &[OnlinePeer],
+) -> bool {
+    if filter_candidate(
+        cand,
+        req_taints,
+        req_caps,
+        req_runners,
+        req_repos,
+        req_protocol_features,
+    )
+    .is_ok()
+    {
+        return true;
+    }
+    online_peers.iter().any(|peer| {
+        filter_candidate(
+            cand,
+            &peer.eff_taints,
+            &peer.entry.capabilities,
+            &peer.entry.runners,
+            &peer.entry.repos,
+            &peer.entry.protocol_features,
+        )
+        .is_ok()
+    })
 }
 
 fn load_spread_grace_elapsed(cx: &Ctx<'_>, cand: &Candidate) -> Result<bool> {
@@ -1562,30 +1755,83 @@ fn record_scheduler_holds(
                 latest_candidate_run_activity_ms(cx, &hold.board, hold.task_id.as_ref())?
                     .unwrap_or(i64::MIN);
             now.saturating_sub(PEER_YIELD_GRACE_MS).max(run_floor)
+        } else if hold.reason == DispatchHoldReason::LeaseOverlap {
+            let run_floor =
+                latest_candidate_run_activity_ms(cx, &hold.board, hold.task_id.as_ref())?
+                    .unwrap_or(i64::MIN);
+            default_cutoff.max(run_floor)
         } else {
             default_cutoff
         };
         let reason_str = enum_str(&hold.reason);
-        let already: bool = cx
-            .db
-            .prepare_cached(
-                "SELECT EXISTS ( \
-                     SELECT 1 FROM scheduler_holds \
-                     WHERE board IS ?1 AND task_id IS ?2 AND reason = ?3 \
-                       AND conflict_key IS ?4 AND policy_version IS ?5 AND at > ?6 \
-                 )",
-            )?
-            .query_row(
-                params![
-                    hold.board.as_str(),
-                    task_str,
-                    &reason_str,
-                    ck_str,
-                    policy_version,
-                    cutoff
-                ],
-                |r| r.get(0),
-            )?;
+        let already: bool = if hold.reason == DispatchHoldReason::LeaseOverlap {
+            let reserved_like = format!("%{LEASE_OVERLAP_RESERVED_MARKER}%");
+            if hold.detail.contains(LEASE_OVERLAP_RESERVED_MARKER) {
+                cx.db
+                    .prepare_cached(
+                        "SELECT EXISTS ( \
+                             SELECT 1 FROM scheduler_holds \
+                             WHERE board IS ?1 AND task_id IS ?2 AND reason = ?3 \
+                               AND conflict_key IS ?4 AND policy_version IS ?5 AND at > ?6 \
+                               AND detail LIKE ?7 \
+                         )",
+                    )?
+                    .query_row(
+                        params![
+                            hold.board.as_str(),
+                            task_str,
+                            &reason_str,
+                            ck_str,
+                            policy_version,
+                            cutoff,
+                            &reserved_like,
+                        ],
+                        |r| r.get(0),
+                    )?
+            } else {
+                cx.db
+                    .prepare_cached(
+                        "SELECT EXISTS ( \
+                             SELECT 1 FROM scheduler_holds \
+                             WHERE board IS ?1 AND task_id IS ?2 AND reason = ?3 \
+                               AND conflict_key IS ?4 AND policy_version IS ?5 AND at > ?6 \
+                               AND (detail IS NULL OR detail NOT LIKE ?7) \
+                         )",
+                    )?
+                    .query_row(
+                        params![
+                            hold.board.as_str(),
+                            task_str,
+                            &reason_str,
+                            ck_str,
+                            policy_version,
+                            cutoff,
+                            &reserved_like,
+                        ],
+                        |r| r.get(0),
+                    )?
+            }
+        } else {
+            cx.db
+                .prepare_cached(
+                    "SELECT EXISTS ( \
+                         SELECT 1 FROM scheduler_holds \
+                         WHERE board IS ?1 AND task_id IS ?2 AND reason = ?3 \
+                           AND conflict_key IS ?4 AND policy_version IS ?5 AND at > ?6 \
+                     )",
+                )?
+                .query_row(
+                    params![
+                        hold.board.as_str(),
+                        task_str,
+                        &reason_str,
+                        ck_str,
+                        policy_version,
+                        cutoff
+                    ],
+                    |r| r.get(0),
+                )?
+        };
         if already {
             continue;
         }
@@ -2533,7 +2779,11 @@ fn load_active_doing_leases(cx: &Ctx<'_>) -> Result<ActiveDoingLeases> {
             .get::<_, Option<String>>(2)?
             .map(|s| parse_id(&s))
             .transpose()?;
-        map.entry(repo).or_default().push((glob, task_id));
+        map.entry(repo).or_default().push(ActiveDoingLease {
+            glob,
+            task_id,
+            claimed_this_call: false,
+        });
     }
     Ok(map)
 }
@@ -2717,27 +2967,225 @@ fn load_worker_notes_and_rework(cx: &Ctx<'_>, tasks: &[Task]) -> Result<WorkerNo
     })
 }
 
-/// Batch-loads prior `lease_created` globs recorded for `tasks` (for retry overlap avoidance).
+#[derive(Default)]
+struct PriorLeaseAttempt {
+    actor: Option<String>,
+    started_at: Option<i64>,
+    has_lease_created: bool,
+    closed: bool,
+    reached_review: bool,
+    /// `(normalized_glob, repo)` entries still retained in this attempt.
+    globs: Vec<(String, Option<String>)>,
+}
+
+fn normalize_prior_glob(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let clean = trimmed.strip_prefix("./").unwrap_or(trimmed);
+    (!clean.is_empty()).then(|| clean.to_owned())
+}
+
+/// Batch-loads prior `lease_created` globs recorded for `tasks` (for retry overlap avoidance),
+/// restricted to each task's latest lease-holding attempt, excluding globs explicitly released
+/// via `DELETE /v1/leases/{id}`, and narrowing completed (`review`-reached) attempts to actually
+/// touched files when the worker recorded `touches` in the matching repo.
 fn load_prior_lease_globs(cx: &Ctx<'_>, tasks: &[Task]) -> Result<HashMap<TaskId, Vec<String>>> {
     if tasks.is_empty() {
         return Ok(HashMap::new());
     }
     let json_ids = crate::store::json_ids(tasks.iter().map(|t| t.id.as_str()));
     let mut stmt = cx.db.prepare_cached(
-        "SELECT task, json_extract(payload, '$.globs') \
+        "SELECT task, at, type, actor, board, payload \
          FROM events \
          WHERE task IN (SELECT value FROM json_each(?1)) \
-           AND type = 'lease_created' \
-           AND json_extract(payload, '$.globs') IS NOT NULL",
+           AND ( \
+               type IN ('task_claimed', 'lease_created', 'lease_released') \
+               OR (type = 'task_updated' \
+                   AND json_extract(payload, '$.to') IN ('open', 'review', 'done', 'dropped')) \
+           ) \
+         ORDER BY task, seq ASC",
     )?;
-    let mut map: HashMap<TaskId, Vec<String>> = HashMap::new();
+
+    let mut state_by_task: HashMap<TaskId, (PriorLeaseAttempt, Option<PriorLeaseAttempt>)> =
+        HashMap::new();
     let mut rows = stmt.query([&json_ids])?;
     while let Some(r) = rows.next()? {
         let tid: TaskId = parse_id(&r.get::<_, String>(0)?)?;
-        if let Some(raw) = r.get::<_, Option<String>>(1)?
-            && let Ok(globs) = serde_json::from_str::<Vec<String>>(&raw)
+        let at_ms: i64 = r.get(1)?;
+        let ev_type: String = r.get(2)?;
+        let actor: String = r.get(3)?;
+        let board: Option<String> = r.get(4)?;
+        let payload_raw: String = r.get(5)?;
+        let payload: serde_json::Value = serde_json::from_str(&payload_raw).unwrap_or_default();
+
+        let (current, last_with_leases) = state_by_task.entry(tid).or_default();
+        match ev_type.as_str() {
+            "task_claimed" => {
+                if current.has_lease_created {
+                    if current.closed || current.actor.as_deref() != Some(actor.as_str()) {
+                        *last_with_leases = Some(std::mem::take(current));
+                        current.actor = Some(actor);
+                        current.started_at = Some(at_ms);
+                    } else {
+                        current.started_at =
+                            Some(current.started_at.map_or(at_ms, |prev| prev.min(at_ms)));
+                    }
+                } else {
+                    current.actor = Some(actor);
+                    current.started_at = Some(at_ms);
+                    current.closed = false;
+                    current.reached_review = false;
+                }
+            }
+            "lease_created" => {
+                if current.has_lease_created && current.closed {
+                    *last_with_leases = Some(std::mem::take(current));
+                    current.actor = Some(actor.clone());
+                    current.started_at = Some(at_ms);
+                } else {
+                    if current.actor.is_none() {
+                        current.actor = Some(actor.clone());
+                    }
+                    if current.started_at.is_none() {
+                        current.started_at = Some(at_ms);
+                    }
+                }
+                current.has_lease_created = true;
+                let repo = payload
+                    .get("repo")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned);
+                if let Some(arr) = payload.get("globs").and_then(serde_json::Value::as_array) {
+                    for g in arr.iter().filter_map(serde_json::Value::as_str) {
+                        if let Some(clean) = normalize_prior_glob(g)
+                            && !current
+                                .globs
+                                .iter()
+                                .any(|(eg, er)| eg == &clean && er == &repo)
+                        {
+                            current.globs.push((clean, repo.clone()));
+                        }
+                    }
+                }
+            }
+            "lease_released" => {
+                // `DELETE /v1/leases/{id}` emits `board IS NULL` with no `$.agent` field;
+                // bulk releases (`release_for_task` / `release_for_task_owner`) set both.
+                let is_explicit = board.is_none() && payload.get("agent").is_none();
+                if is_explicit {
+                    if let Some(glob) = payload
+                        .get("glob")
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(normalize_prior_glob)
+                    {
+                        let rel_repo = payload.get("repo").and_then(serde_json::Value::as_str);
+                        current.globs.retain(|(g, r)| {
+                            if g != &glob {
+                                return true;
+                            }
+                            match (r.as_deref(), rel_repo) {
+                                (Some(a), Some(b)) => a != b,
+                                _ => false,
+                            }
+                        });
+                    }
+                } else {
+                    current.closed = true;
+                }
+            }
+            "task_updated" => match payload.get("to").and_then(serde_json::Value::as_str) {
+                Some("review") => {
+                    current.reached_review = true;
+                }
+                Some("open" | "done" | "dropped") => {
+                    current.closed = true;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    drop(rows);
+
+    let mut chosen_by_task: HashMap<TaskId, PriorLeaseAttempt> = HashMap::new();
+    let mut review_actors: HashSet<String> = HashSet::new();
+    for (tid, (current, last_with_leases)) in state_by_task {
+        let chosen = if current.has_lease_created {
+            Some(current)
+        } else {
+            last_with_leases
+        };
+        if let Some(attempt) = chosen
+            && !attempt.globs.is_empty()
         {
-            map.entry(tid).or_default().extend(globs);
+            if attempt.reached_review
+                && let Some(ref actor) = attempt.actor
+            {
+                review_actors.insert(actor.clone());
+            }
+            chosen_by_task.insert(tid, attempt);
+        }
+    }
+
+    // For completed attempts that reached `review`, batch-load recorded file `touches` so
+    // speculative/unmodified leased globs do not poison subsequent rework runs.
+    let mut touches_by_agent: HashMap<String, Vec<(String, String, i64)>> = HashMap::new();
+    if !review_actors.is_empty() {
+        let agents_json = crate::store::json_ids(review_actors.iter().map(String::as_str));
+        let mut tstmt = cx.db.prepare_cached(
+            "SELECT agent, repo, path, at FROM touches \
+             WHERE agent IN (SELECT value FROM json_each(?1)) \
+             ORDER BY agent, path",
+        )?;
+        let mut trows = tstmt.query([&agents_json])?;
+        while let Some(r) = trows.next()? {
+            let agent: String = r.get(0)?;
+            let repo: String = r.get(1)?;
+            let path: String = r.get(2)?;
+            let at_ms: i64 = r.get(3)?;
+            touches_by_agent
+                .entry(agent)
+                .or_default()
+                .push((repo, path, at_ms));
+        }
+    }
+
+    let mut map: HashMap<TaskId, Vec<String>> = HashMap::new();
+    for (tid, attempt) in chosen_by_task {
+        let mut narrowed: Vec<String> = Vec::new();
+        if attempt.reached_review
+            && let Some(ref actor) = attempt.actor
+            && let Some(agent_touches) = touches_by_agent.get(actor)
+        {
+            let started_at = attempt.started_at.unwrap_or(i64::MIN);
+            let mut seen = HashSet::new();
+            for (touch_repo, touch_path, touch_at) in agent_touches {
+                if *touch_at < started_at {
+                    continue;
+                }
+                let Some(clean_touch) = normalize_prior_glob(touch_path) else {
+                    continue;
+                };
+                let matches_leased = attempt.globs.iter().any(|(g, r)| {
+                    r.as_deref().is_none_or(|rr| rr == touch_repo.as_str())
+                        && crate::ops::leases::globs_overlap(&clean_touch, g)
+                });
+                if matches_leased && seen.insert(clean_touch.clone()) {
+                    narrowed.push(clean_touch);
+                }
+            }
+        }
+        let globs = if !narrowed.is_empty() {
+            narrowed
+        } else {
+            let mut seen = HashSet::new();
+            attempt
+                .globs
+                .into_iter()
+                .filter_map(|(g, _)| seen.insert(g.clone()).then_some(g))
+                .collect()
+        };
+        if !globs.is_empty() {
+            map.insert(tid, globs);
         }
     }
     Ok(map)
@@ -6082,7 +6530,10 @@ fn admit_candidate(
     cand: &Candidate,
     board: &Board,
     state: &SchedulerState,
-) -> std::result::Result<(), (DispatchHoldReason, String, Option<String>)> {
+    first_lease_overlap_hold_at: Option<i64>,
+    reserved_hot_paths: &ReservedHotPaths,
+) -> std::result::Result<Option<LeaseOverlapAgedOut>, (DispatchHoldReason, String, Option<String>)>
+{
     // LLM quota & pace gate (zero-LLM deterministic runs are exempt).
     let mut pace_limit = board.parallel_tasks;
     let expedite_soft_bypass = cand.expedited
@@ -6135,6 +6586,7 @@ fn admit_candidate(
 
     // Worker-only `parallel_tasks` cap, daily-pace soft concurrency throttle, and
     // review-backlog backpressure. Never blocks review/merge/verdict/triage/goal/housekeeping!
+    let mut aged_out: Option<LeaseOverlapAgedOut> = None;
     if cand.kind == RunKind::Worker {
         let doing_count = state
             .doing_tasks_by_board
@@ -6227,17 +6679,50 @@ fn admit_candidate(
         }
         if let Some(ref repo) = cand.repo
             && !cand.likely_paths.is_empty()
-            && let Some(active_leases) = state.active_doing_leases.get(repo)
         {
-            for cand_path in &cand.likely_paths {
-                for (active_glob, holder_task) in active_leases {
-                    if holder_task.as_ref().is_some() && holder_task == &cand.task_id {
-                        continue;
+            if let Some(active_leases) = state.active_doing_leases.get(repo) {
+                let mut active_overlap: Option<(&str, &str, String)> = None;
+                for cand_path in &cand.likely_paths {
+                    for lease in active_leases {
+                        if lease.task_id.as_ref().is_some() && lease.task_id == cand.task_id {
+                            continue;
+                        }
+                        if crate::ops::leases::globs_overlap(cand_path, &lease.glob) {
+                            let holder = lease.task_id.as_ref().map_or_else(
+                                || "active doing task".to_owned(),
+                                ToString::to_string,
+                            );
+                            if lease.claimed_this_call {
+                                return Err((
+                                    DispatchHoldReason::LeaseOverlap,
+                                    format!(
+                                        "path {cand_path:?} overlaps active lease {:?} held by {holder}",
+                                        lease.glob
+                                    ),
+                                    None,
+                                ));
+                            }
+                            if active_overlap.is_none() {
+                                active_overlap =
+                                    Some((cand_path.as_str(), lease.glob.as_str(), holder));
+                            }
+                        }
                     }
-                    if crate::ops::leases::globs_overlap(cand_path, active_glob) {
-                        let holder = holder_task
-                            .as_ref()
-                            .map_or_else(|| "active doing task".to_owned(), ToString::to_string);
+                }
+                if let Some((cand_path, active_glob, holder)) = active_overlap {
+                    let waited_ms = first_lease_overlap_hold_at
+                        .map(|first_at| cx.now_ms().saturating_sub(first_at));
+                    if is_hot_file_priority(cand)
+                        && let Some(waited) = waited_ms
+                        && waited >= LEASE_OVERLAP_AGE_OUT_MS
+                    {
+                        aged_out = Some(LeaseOverlapAgedOut {
+                            waited_ms: waited,
+                            path: cand_path.to_owned(),
+                            active_glob: active_glob.to_owned(),
+                            holder,
+                        });
+                    } else {
                         return Err((
                             DispatchHoldReason::LeaseOverlap,
                             format!(
@@ -6245,6 +6730,28 @@ fn admit_candidate(
                             ),
                             None,
                         ));
+                    }
+                }
+            }
+            if let Some(reserved) = reserved_hot_paths.get(repo) {
+                for cand_path in &cand.likely_paths {
+                    for (reserved_glob, waiter_task) in reserved {
+                        if waiter_task.as_ref().is_some() && waiter_task == &cand.task_id {
+                            continue;
+                        }
+                        if crate::ops::leases::globs_overlap(cand_path, reserved_glob) {
+                            let waiter = waiter_task.as_ref().map_or_else(
+                                || "higher-ranked waiting task".to_owned(),
+                                ToString::to_string,
+                            );
+                            return Err((
+                                DispatchHoldReason::LeaseOverlap,
+                                format!(
+                                    "path {cand_path:?} {LEASE_OVERLAP_RESERVED_MARKER} {waiter} (reserved path {reserved_glob:?})"
+                                ),
+                                None,
+                            ));
+                        }
                     }
                 }
             }
@@ -6301,7 +6808,7 @@ fn admit_candidate(
         }
     }
 
-    Ok(())
+    Ok(aged_out)
 }
 
 fn toleration_matches(tol: &TaintToleration, taint: &Taint) -> bool {
@@ -6688,6 +7195,7 @@ fn compute_base_score(
 
 /// Stage 5 — Atomic Grant: inserts or updates the `Run` in `leased` state, acquires all
 /// `conflict_locks`, and emits a Trail Rule event with score breakdown and cause.
+#[allow(clippy::too_many_arguments)]
 fn grant_candidate(
     cx: &mut Ctx<'_>,
     actor: &str,
@@ -6696,6 +7204,7 @@ fn grant_candidate(
     chosen_runner: &str,
     breakdown: ScoreBreakdown,
     policy: &SchedulerPolicy,
+    aged_out: Option<&LeaseOverlapAgedOut>,
 ) -> Result<ClaimedRun> {
     let now = cx.now_ms();
     let lease_expires_at = expires(cx, crate::ops::policy::effective_lease_ms(cx, policy));
@@ -6822,6 +7331,14 @@ fn grant_candidate(
     }
     if let Some(ref action) = cand.housekeeping_action {
         payload["housekeeping_action"] = serde_json::json!(action);
+    }
+    if let Some(aged) = aged_out {
+        payload["lease_overlap_aged_out"] = serde_json::json!({
+            "waited_ms": aged.waited_ms,
+            "path": aged.path,
+            "active_glob": aged.active_glob,
+            "holder": aged.holder,
+        });
     }
     cx.emit(
         Some(&cand.board),
