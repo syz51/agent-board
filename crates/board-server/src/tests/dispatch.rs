@@ -8859,7 +8859,8 @@ async fn waiting_external_merge_obsolete_sweep_rank_filter_and_deploy_train_coal
         "expected merge_wait_obsolete Trail Rule event: {evs}"
     );
 
-    // 3. Turning off board autopilot cancels a parked waiting_external merge run on sweep.
+    // 3. Turning off board autopilot keeps a parked waiting_external merge run alive on sweep
+    //    so active off-autopilot boards still finish reviewing and merging tasks in `review`.
     let t_ap = make_reviewed_task(
         &t,
         "obs",
@@ -8909,10 +8910,16 @@ async fn waiting_external_merge_obsolete_sweep_rank_filter_and_deploy_train_coal
     t.sweep_runs();
     let r_ap_after = t.ok("GET", &format!("/v1/runs/{r_ap}"), None, None).await;
     assert_eq!(
-        r_ap_after["state"], "cancelled",
-        "disabling autopilot must cancel parked waiting_external merge run: {r_ap_after}"
+        r_ap_after["state"], "waiting_external",
+        "disabling autopilot on an active board must keep parked waiting_external merge run alive: {r_ap_after}"
     );
     assert_eq!(t.done(WORKER, &t_ap, check(0)).await.0.as_u16(), 200);
+    t.sweep_runs();
+    let r_ap_done = t.ok("GET", &format!("/v1/runs/{r_ap}"), None, None).await;
+    assert_eq!(
+        r_ap_done["state"], "cancelled",
+        "closing the task must cancel its parked waiting_external merge run: {r_ap_done}"
+    );
     assert_eq!(t.done(WORKER, &t_rank, check(0)).await.0.as_u16(), 200);
 
     // 4. Batched after-merge-deploy train reuses a parked waiting_external run AND cancels any
@@ -15010,5 +15017,306 @@ async fn reservation_hold_does_not_prematurely_age_out_rank2_behind_rank1() {
     assert!(
         res32["claimed"].as_array().unwrap().is_empty(),
         "r2 should wait for its own active-lease hold window against r1: {res32}"
+    );
+}
+
+#[tokio::test]
+async fn off_autopilot_board_dispatches_review_and_merge_without_starting_new_workers() {
+    let t = T::new();
+    let tok = create_device(&t, "mac-off-ap").await;
+    t.register(WORKER, Some(REPO), None).await;
+    t.register(REVIEWER, Some(REPO), None).await;
+    t.board("manual-rev", &[REPO]).await;
+    // Board starts with `autopilot: false` and `status: active`.
+    let b = t.ok("GET", "/v1/boards/manual-rev", None, None).await;
+    assert_eq!(b["autopilot"], false);
+    assert_eq!(b["status"], "active");
+
+    // 1. A ready `auto = true` task must NOT dispatch a `worker` when autopilot is off.
+    let _ready_task = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "manual-rev",
+                "title": "New ready task",
+                "auto": true
+            }),
+        )
+        .await;
+    let (s, worker_claim) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-off-ap",
+            "free_units": 8,
+            "runners": ["acp", "deterministic"],
+            "repos": [REPO],
+            "supported_kinds": ["worker", "goal", "curate", "triage"],
+            "max_claims": 4
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{worker_claim}");
+    assert!(
+        worker_claim["claimed"].as_array().unwrap().is_empty(),
+        "off-autopilot board must not start new workers: {worker_claim}"
+    );
+
+    // 2. A task parked in `review` with a PR note dispatches `review` even when autopilot is off.
+    let review_task = make_reviewed_task(&t, "manual-rev", "Task needing review", None).await;
+    let (s, rev_claim) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-off-ap",
+            "free_units": 8,
+            "runners": ["acp", "deterministic"],
+            "repos": [REPO],
+            "supported_kinds": ["worker", "review", "merge"],
+            "max_claims": 1
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{rev_claim}");
+    let rev_arr = rev_claim["claimed"].as_array().unwrap();
+    assert_eq!(rev_arr.len(), 1, "expected Review claim: {rev_claim}");
+    assert_eq!(rev_arr[0]["run"]["kind"], "review");
+    assert_eq!(rev_arr[0]["task_id"], review_task);
+
+    // Complete the review run with a standing `review: pass` note.
+    let rev_run_id = rev_arr[0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{rev_run_id}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": REVIEWER })),
+        )
+        .await
+        .0,
+        200
+    );
+    // While the managed Review run is active (even if the owner ended), peers on the repo must
+    // NOT be able to close (take=true) or drop the task out from under it, and snapshots must
+    // suppress the "owner is gone and autopilot is off" alert.
+    t.ok(
+        "POST",
+        &format!("/v1/agents/{WORKER}/state"),
+        Some(WORKER),
+        Some(json!({ "state": "ended" })),
+    )
+    .await;
+    let peer = "t3:peer-off-ap";
+    t.register(peer, Some(REPO), None).await;
+    let ver_in_rev = t.get_task(&review_task).await["version"].as_i64().unwrap();
+    let (done_status, done_body) = t
+        .call(
+            "POST",
+            &format!("/v1/tasks/{review_task}/done"),
+            Some(peer),
+            Some(json!({
+                "agent": peer,
+                "version": ver_in_rev,
+                "take": true,
+                "evidence": check(0)
+            })),
+        )
+        .await;
+    assert_eq!(done_status.as_u16(), 409, "{done_body}");
+    assert!(
+        done_body["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("a managed run is still active on it"),
+        "{done_body}"
+    );
+    assert!(
+        !done_body["next"]
+            .as_str()
+            .unwrap_or("")
+            .contains("nobody runs this board"),
+        "{done_body}"
+    );
+    let (drop_status, drop_body) = t
+        .call(
+            "PATCH",
+            &format!("/v1/tasks/{review_task}"),
+            Some(peer),
+            Some(json!({
+                "agent": peer,
+                "version": ver_in_rev,
+                "status": "dropped",
+                "reason": "should not drop while review runs"
+            })),
+        )
+        .await;
+    assert_eq!(drop_status.as_u16(), 403, "{drop_body}");
+    let snap_during_review = t
+        .ok(
+            "GET",
+            &format!("/v1/snapshot?agent={peer}&kind=full"),
+            Some(peer),
+            None,
+        )
+        .await;
+    assert!(
+        !snap_during_review["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&format!("{review_task} is in review; its owner is gone")),
+        "active managed Review must suppress unrun_review alert: {snap_during_review}"
+    );
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{review_task}/notes"),
+        Some(REVIEWER),
+        Some(json!({
+            "agent": REVIEWER,
+            "kind": "decision",
+            "text": "review: pass — LGTM.\npr: https://github.com/example/repo/pull/1"
+        })),
+    )
+    .await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{rev_run_id}"),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // 3. After `review: pass`, the off-autopilot board dispatches `merge`.
+    let (s, merge_claim) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-off-ap",
+            "free_units": 8,
+            "runners": ["acp", "deterministic"],
+            "repos": [REPO],
+            "supported_kinds": ["worker", "review", "merge"],
+            "max_claims": 1
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{merge_claim}");
+    let merge_arr = merge_claim["claimed"].as_array().unwrap();
+    assert_eq!(merge_arr.len(), 1, "expected Merge claim: {merge_claim}");
+    assert_eq!(merge_arr[0]["run"]["kind"], "merge");
+    assert_eq!(merge_arr[0]["task_id"], review_task);
+
+    // Park the merge run in `waiting_external` and confirm sweep keeps it alive while active.
+    let merge_run_id = merge_arr[0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{merge_run_id}"),
+            None,
+            Some(json!({ "state": "running" })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{merge_run_id}"),
+            None,
+            Some(json!({
+                "state": "waiting_external",
+                "outcome": { "status": "deferred", "reason": "checks pending", "poll_count": 1 }
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+    t.sweep_runs();
+    let parked = t
+        .ok("GET", &format!("/v1/runs/{merge_run_id}"), None, None)
+        .await;
+    assert_eq!(parked["state"], "waiting_external", "{parked}");
+    let snap_during_merge_wait = t
+        .ok(
+            "GET",
+            &format!("/v1/snapshot?agent={peer}&kind=full"),
+            Some(peer),
+            None,
+        )
+        .await;
+    assert!(
+        !snap_during_merge_wait["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&format!("{review_task} is in review; its owner is gone")),
+        "parked waiting_external Merge must suppress unrun_review alert: {snap_during_merge_wait}"
+    );
+
+    // 4. Pausing the board blocks both Review and Merge dispatch.
+    let review_task_2 = make_reviewed_task(&t, "manual-rev", "Paused review task", None).await;
+    assert_eq!(
+        t.as_user(
+            "PATCH",
+            "/v1/boards/manual-rev",
+            Some(json!({ "status": "paused" })),
+        )
+        .await
+        .0
+        .as_u16(),
+        200
+    );
+    t.advance(TimeDelta::minutes(10));
+    let (s, paused_claim) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-off-ap",
+            "free_units": 8,
+            "runners": ["acp", "deterministic"],
+            "repos": [REPO],
+            "supported_kinds": ["worker", "review", "merge"],
+            "max_claims": 4
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{paused_claim}");
+    assert!(
+        paused_claim["claimed"].as_array().unwrap().is_empty(),
+        "paused board must dispatch neither Review nor Merge: {paused_claim}"
+    );
+    let _ = review_task_2;
+
+    // 5. Closing the board cancels the parked waiting_external merge run on sweep.
+    assert_eq!(
+        t.as_user(
+            "PATCH",
+            "/v1/boards/manual-rev",
+            Some(json!({ "status": "closed" })),
+        )
+        .await
+        .0
+        .as_u16(),
+        200
+    );
+    t.sweep_runs();
+    let closed_merge = t
+        .ok("GET", &format!("/v1/runs/{merge_run_id}"), None, None)
+        .await;
+    assert_eq!(
+        closed_merge["state"], "cancelled",
+        "closing a board must cancel parked waiting_external merge runs: {closed_merge}"
     );
 }
