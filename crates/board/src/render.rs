@@ -311,20 +311,86 @@ fn task_ask_peer_line(task: &TaskId, ask: &Ask, handles: &BTreeMap<String, Strin
     v
 }
 
-/// Which notes a task's text shows; every finding and decision is always shown.
+/// Which notes a task's text shows.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Notes {
-    /// The latest few plain notes.
+    /// Every finding and decision, plus the latest few plain notes.
     Latest,
     /// Every note, and the history.
     All,
-    /// No plain note: the form for several tasks at once.
+    /// Only the latest decision note; findings, older decisions, and plain notes are counted.
     Compact,
 }
 
-/// A task's own lines, its peer text as lines that name the task, how many plain notes were
-/// left out, and how many rendered notes were clipped in compact mode.
-fn detail_parts(detail: &TaskDetail, show: Notes) -> (String, Vec<Value>, usize, usize) {
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct OmittedNotes {
+    findings: usize,
+    older_decisions: usize,
+    plain: usize,
+}
+
+impl OmittedNotes {
+    fn is_empty(self) -> bool {
+        self.findings == 0 && self.older_decisions == 0 && self.plain == 0
+    }
+
+    fn summary(self) -> String {
+        let mut parts = Vec::new();
+        if self.findings > 0 {
+            parts.push(plural(self.findings, "finding", "findings"));
+        }
+        if self.older_decisions > 0 {
+            parts.push(plural(
+                self.older_decisions,
+                "older decision",
+                "older decisions",
+            ));
+        }
+        if self.plain > 0 {
+            parts.push(plural(self.plain, "plain note", "plain notes"));
+        }
+        parts.join(", ")
+    }
+}
+
+/// When a closed task (`done` or `dropped`) reached its closed status: the latest closing
+/// event in history, else a feedback resolution's timestamp, else `task.updated_at`.
+fn closed_at(detail: &TaskDetail) -> Option<Timestamp> {
+    let status = detail.task.status;
+    if !status.is_closed() {
+        return None;
+    }
+    let from_history = detail.history.iter().rev().find_map(|e| match status {
+        TaskStatus::Done
+            if e.event_type == EventType::TaskDone
+                || (e.event_type == EventType::TaskUpdated
+                    && e.payload["to"].as_str() == Some("done")) =>
+        {
+            Some(e.at)
+        }
+        TaskStatus::Dropped
+            if e.event_type == EventType::TaskUpdated
+                && e.payload["to"].as_str() == Some("dropped") =>
+        {
+            Some(e.at)
+        }
+        _ => None,
+    });
+    from_history
+        .or_else(|| {
+            detail
+                .task
+                .feedback
+                .as_ref()
+                .and_then(|f| f.resolution.as_ref())
+                .map(|r| r.at)
+        })
+        .or(Some(detail.task.updated_at))
+}
+
+/// A task's own lines, its peer text as lines that name the task, counts of notes left out,
+/// and how many rendered notes were clipped in compact mode.
+fn detail_parts(detail: &TaskDetail, show: Notes) -> (String, Vec<Value>, OmittedNotes, usize) {
     let task = &detail.task;
     // Agents by their short handle, so long delegated ids stay readable.
     let handles = &detail.handles;
@@ -337,6 +403,14 @@ fn detail_parts(detail: &TaskDetail, show: Notes) -> (String, Vec<Value>, usize,
     );
     if let Some(parent) = &task.parent {
         let _ = write!(out, " · parent {parent}");
+    }
+    if let Some(at) = closed_at(detail) {
+        let _ = write!(
+            out,
+            " · {} {}",
+            enum_str(&task.status),
+            at.format("%Y-%m-%d %H:%MZ")
+        );
     }
     if is_unaccepted_proposal(task) {
         let _ = write!(
@@ -384,24 +458,56 @@ fn detail_parts(detail: &TaskDetail, show: Notes) -> (String, Vec<Value>, usize,
     for ask in &detail.asks {
         let _ = write!(out, "\n{}", task_ask_line(ask, handles));
     }
-    // Every finding and decision, so the agent doing the task misses none; plain notes
-    // only the latest few unless detailed.
-    let plain = detail.notes.iter().filter(|n| is_plain(n.kind)).count();
-    let cut = match show {
-        Notes::All => 0,
-        Notes::Latest => plain.saturating_sub(PLAIN_NOTES),
-        Notes::Compact => plain,
+    let (notes, omitted): (Vec<&Note>, OmittedNotes) = match show {
+        Notes::All => (detail.notes.iter().collect(), OmittedNotes::default()),
+        Notes::Latest => {
+            // Every finding and decision, so the agent doing the task misses none; plain
+            // notes only the latest few unless detailed.
+            let plain = detail.notes.iter().filter(|n| is_plain(n.kind)).count();
+            let cut = plain.saturating_sub(PLAIN_NOTES);
+            let mut skipped = 0;
+            let kept = detail
+                .notes
+                .iter()
+                .filter(|n| {
+                    let skip = is_plain(n.kind) && skipped < cut;
+                    skipped += usize::from(skip);
+                    !skip
+                })
+                .collect();
+            (
+                kept,
+                OmittedNotes {
+                    plain: cut,
+                    ..OmittedNotes::default()
+                },
+            )
+        }
+        Notes::Compact => {
+            // Several-task form: keep only the latest decision; count findings, older
+            // decisions, and plain notes instead of printing their text.
+            let latest_decision = detail
+                .notes
+                .iter()
+                .rposition(|n| n.kind == NoteKind::Decision);
+            let mut omitted = OmittedNotes::default();
+            let mut kept = Vec::new();
+            for (idx, note) in detail.notes.iter().enumerate() {
+                match note.kind {
+                    NoteKind::Finding => omitted.findings += 1,
+                    NoteKind::Decision => {
+                        if Some(idx) == latest_decision {
+                            kept.push(note);
+                        } else {
+                            omitted.older_decisions += 1;
+                        }
+                    }
+                    NoteKind::Note | NoteKind::Feedback => omitted.plain += 1,
+                }
+            }
+            (kept, omitted)
+        }
     };
-    let mut skipped = 0;
-    let notes: Vec<&Note> = detail
-        .notes
-        .iter()
-        .filter(|n| {
-            let skip = is_plain(n.kind) && skipped < cut;
-            skipped += usize::from(skip);
-            !skip
-        })
-        .collect();
     if show == Notes::All {
         for event in &detail.history {
             let _ = write!(out, "\n{}", event_line_as(event, |id| short(handles, id)));
@@ -425,7 +531,7 @@ fn detail_parts(detail: &TaskDetail, show: Notes) -> (String, Vec<Value>, usize,
         clipped += usize::from(was_clipped);
         peer.push(line);
     }
-    (out, peer, cut, clipped)
+    (out, peer, omitted, clipped)
 }
 
 /// A task's own agent-written fields as lines of peer text, each naming its `field`.
@@ -488,7 +594,8 @@ fn drop_reason_line(
 
 pub fn task_detail(detail: &TaskDetail, detailed: bool) -> String {
     let show = if detailed { Notes::All } else { Notes::Latest };
-    let (mut out, mut peer, cut, clipped) = detail_parts(detail, show);
+    let (mut out, mut peer, omitted, clipped) = detail_parts(detail, show);
+    let cut = omitted.plain;
     // The first line names the task, so its peer lines need not.
     for line in &mut peer {
         if let Some(fields) = line.as_object_mut() {
@@ -657,22 +764,22 @@ pub fn task_changes(detail: &TaskDetail, since: Since) -> String {
     out
 }
 
-/// Several tasks in one text, in the order asked for: each task's own lines, then the
-/// peer text of all of them under one header. Plain notes are counted, not shown. A task
-/// that could not be read (`Err`, the reason) has one line saying so.
+/// Several tasks in one text, in the order asked for: each task's own lines (including
+/// resolution time when closed), then the peer text of all of them under one header:
+/// body, acceptance, and latest decision per task, capped at [`COMPACT_TASK_TEXT_CHARS`]
+/// with a trailing marker naming `task_show <id>`. Findings, older decisions, and plain
+/// notes are counted, not printed. A task that could not be read (`Err`, the reason) has
+/// one line saying so.
 pub fn task_details(tasks: &[(TaskId, Result<TaskDetail, String>)]) -> String {
     let mut heads = Vec::with_capacity(tasks.len());
     let mut peer = Vec::new();
     for (id, detail) in tasks {
         match detail {
             Ok(detail) => {
-                let (mut head, lines, cut, clipped) = detail_parts(detail, Notes::Compact);
-                if cut > 0 {
-                    let _ = write!(
-                        head,
-                        "\n{} not shown: task_show {id}",
-                        plural(cut, "plain note", "plain notes")
-                    );
+                let (mut head, lines, omitted, clipped) = detail_parts(detail, Notes::Compact);
+                let (lines, truncated) = cap_task_peer_lines(id, lines, COMPACT_TASK_TEXT_CHARS);
+                if !omitted.is_empty() {
+                    let _ = write!(head, "\n{} not shown: task_show {id}", omitted.summary());
                 }
                 if clipped > 0 {
                     let _ = write!(
@@ -680,6 +787,9 @@ pub fn task_details(tasks: &[(TaskId, Result<TaskDetail, String>)]) -> String {
                         "\n{} clipped: task_show {id} --detailed",
                         plural(clipped, "oversized note", "oversized notes")
                     );
+                }
+                if truncated {
+                    let _ = write!(head, "\ntext truncated: task_show {id}");
                 }
                 heads.push(head);
                 peer.extend(lines);
@@ -703,6 +813,125 @@ const COMPACT_PLAIN_NOTE_CHARS: usize = 1_500;
 /// Maximum characters of a `finding` or `decision` note shown in non-detailed `task_show`
 /// before clipping; `--detailed` always renders every note losslessly.
 const COMPACT_KEY_NOTE_CHARS: usize = 4_000;
+/// Maximum serialized peer-text characters (including newlines and truncation marker) per
+/// task in multi-id compact `task_show`.
+const COMPACT_TASK_TEXT_CHARS: usize = 3_600;
+
+/// Serialized character length of one peer line plus its separating newline.
+fn peer_line_len(line: &Value) -> usize {
+    json_line(line).chars().count() + 1
+}
+
+/// Clips a string field inside a peer-text JSON object so `json_line(line)` fits within
+/// `max_json_chars`, ending the clipped string with `…`. Returns `false` if the field is
+/// absent or even an empty `…` value exceeds `max_json_chars`.
+fn clip_json_string_field(line: &mut Value, field: &str, max_json_chars: usize) -> bool {
+    if json_line(line).chars().count() <= max_json_chars {
+        return true;
+    }
+    let Some(orig) = line.get(field).and_then(Value::as_str).map(str::to_owned) else {
+        return false;
+    };
+    let char_ends: Vec<usize> = orig.char_indices().map(|(i, c)| i + c.len_utf8()).collect();
+    // Check whether even a bare ellipsis fits within the JSON shell.
+    line[field] = Value::String("…".to_owned());
+    if json_line(line).chars().count() > max_json_chars {
+        line[field] = Value::String(orig);
+        return false;
+    }
+    let mut lo = 0usize;
+    let mut hi = char_ends.len();
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let prefix = if mid == 0 {
+            ""
+        } else {
+            &orig[..char_ends[mid - 1]]
+        };
+        line[field] = Value::String(format!("{prefix}…"));
+        if json_line(line).chars().count() <= max_json_chars {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let prefix = if lo == 0 {
+        ""
+    } else {
+        &orig[..char_ends[lo - 1]]
+    };
+    line[field] = Value::String(format!("{prefix}…"));
+    true
+}
+
+/// Caps one task's peer lines in multi-id `task_show` at `cap` serialized characters.
+/// When the lines exceed `cap`, water-fills the budget so one oversized field (such as a
+/// long body) does not starve concise fields (such as acceptance or latest decision), clips
+/// overflowing lines on UTF-8 boundaries, and appends a trailing marker naming
+/// `task_show <id>`.
+fn cap_task_peer_lines(id: &TaskId, lines: Vec<Value>, cap: usize) -> (Vec<Value>, bool) {
+    let total: usize = lines.iter().map(peer_line_len).sum();
+    if total <= cap {
+        return (lines, false);
+    }
+    let marker = json!({
+        "task": id,
+        "field": "truncated",
+        "text": format!("… truncated (per-task cap {cap} chars); task_show {id}"),
+    });
+    let marker_len = peer_line_len(&marker);
+    let budget = cap.saturating_sub(marker_len);
+
+    // Water-fill fair per-line cap across serialized lengths.
+    let mut sorted: Vec<usize> = lines.iter().map(peer_line_len).collect();
+    sorted.sort_unstable();
+    let mut rem = budget;
+    let mut left = sorted.len();
+    let mut fair_cap = 0usize;
+    for len in sorted {
+        let share = rem / left;
+        if len <= share {
+            rem -= len;
+            left -= 1;
+        } else {
+            fair_cap = share;
+            break;
+        }
+    }
+
+    let mut out = Vec::with_capacity(lines.len() + 1);
+    let mut used = 0usize;
+    for mut line in lines {
+        let avail = budget.saturating_sub(used);
+        if avail == 0 {
+            break;
+        }
+        let len = peer_line_len(&line);
+        let limit = if fair_cap == 0 {
+            avail
+        } else {
+            fair_cap.min(avail)
+        };
+        if len <= limit {
+            used += len;
+            out.push(line);
+            continue;
+        }
+        let max_json = limit.saturating_sub(1);
+        let fit = clip_json_string_field(&mut line, "text", max_json)
+            || clip_json_string_field(&mut line, "answer", max_json)
+            || clip_json_string_field(&mut line, "question", max_json);
+        if fit {
+            let clipped_len = peer_line_len(&line);
+            if clipped_len <= avail {
+                used += clipped_len;
+                out.push(line);
+            }
+        }
+    }
+    out.push(marker);
+    (out, true)
+}
 
 /// Notes `task_show` cuts to the latest few without detailed: all but findings and
 /// decisions.
@@ -2937,6 +3166,217 @@ mod tests {
             assert!(
                 !shown.contains("unaccepted proposal"),
                 "{label} detail must not carry unaccepted proposal banner: {shown}"
+            );
+        }
+    }
+
+    #[test]
+    fn task_details_counts_findings_and_older_decisions_and_renders_closed_time() {
+        let make_detail = |id: &str,
+                           status: &str,
+                           notes: Value,
+                           history: Value,
+                           updated_at: &str|
+         -> TaskDetail {
+            serde_json::from_value(json!({
+                "task": {
+                    "id": id, "board": "factory", "parent": null, "title": format!("Task {id}"),
+                    "body": format!("Body for {id}"), "acceptance": format!("Accept {id}"),
+                    "status": status, "priority": "p2", "blocked_reason": null,
+                    "owner": null, "owner_stale": false, "blockers": [], "ready": false,
+                    "not_before": null, "auto": true, "created_by": "t3:a", "version": 1,
+                    "summary": null, "created_at": "2026-11-01T00:00:00Z",
+                    "updated_at": updated_at,
+                },
+                "notes": notes,
+                "evidence": [],
+                "blocks": [],
+                "children": [],
+                "history": history,
+                "handles": {},
+            }))
+            .unwrap()
+        };
+
+        let done_detail = make_detail(
+            "factory-1",
+            "done",
+            json!([
+                { "id": 1, "task": "factory-1", "agent": "t3:a", "kind": "finding", "text": "FINDING_ONE", "at": "2026-11-02T00:00:00Z" },
+                { "id": 2, "task": "factory-1", "agent": "t3:a", "kind": "finding", "text": "FINDING_TWO", "at": "2026-11-02T01:00:00Z" },
+                { "id": 3, "task": "factory-1", "agent": "t3:a", "kind": "decision", "text": "DECISION_OLD", "at": "2026-11-02T02:00:00Z" },
+                { "id": 4, "task": "factory-1", "agent": "t3:a", "kind": "decision", "text": "DECISION_LATEST", "at": "2026-11-02T03:00:00Z" },
+                { "id": 5, "task": "factory-1", "agent": "t3:a", "kind": "note", "text": "PLAIN_TEXT", "at": "2026-11-02T04:00:00Z" },
+            ]),
+            json!([
+                { "seq": 10, "at": "2026-11-05T09:15:00Z", "board": "factory", "actor": "t3:a", "type": "task_done", "task": "factory-1", "payload": {} },
+                { "seq": 11, "at": "2026-11-08T12:00:00Z", "board": "factory", "actor": "t3:a", "type": "task_done", "task": "factory-1", "payload": {} },
+            ]),
+            "2026-11-09T00:00:00Z",
+        );
+
+        let dropped_fallback = make_detail(
+            "factory-2",
+            "dropped",
+            json!([]),
+            json!([]),
+            "2026-11-12T04:05:00Z",
+        );
+
+        let open_detail = make_detail(
+            "factory-3",
+            "open",
+            json!([]),
+            json!([]),
+            "2026-11-12T04:05:00Z",
+        );
+
+        let batch = task_details(&[
+            ("factory-1".parse().unwrap(), Ok(done_detail.clone())),
+            ("factory-2".parse().unwrap(), Ok(dropped_fallback)),
+            ("factory-3".parse().unwrap(), Ok(open_detail)),
+        ]);
+
+        // Closed tasks use latest closing event in history (or updated_at fallback); open omits it.
+        assert!(
+            batch.contains("created by t3:a · done 2026-11-08 12:00Z"),
+            "{batch}"
+        );
+        assert!(
+            batch.contains("created by t3:a · dropped 2026-11-12 04:05Z"),
+            "{batch}"
+        );
+        let open_head = batch
+            .lines()
+            .skip_while(|l| !l.starts_with("factory-3 "))
+            .nth(1)
+            .unwrap();
+        assert_eq!(open_head, "created by t3:a");
+
+        // Latest decision, body, and acceptance are kept; findings, older decisions, and plain notes are counted.
+        assert!(batch.contains("Body for factory-1"), "{batch}");
+        assert!(batch.contains("Accept factory-1"), "{batch}");
+        assert!(batch.contains("DECISION_LATEST"), "{batch}");
+        for hidden in ["FINDING_ONE", "FINDING_TWO", "DECISION_OLD", "PLAIN_TEXT"] {
+            assert!(!batch.contains(hidden), "must omit {hidden}: {batch}");
+        }
+        assert!(
+            batch.contains(
+                "2 findings, 1 older decision, 1 plain note not shown: task_show factory-1"
+            ),
+            "{batch}"
+        );
+
+        // Single-task `task_detail` still prints every finding and every decision.
+        let single = task_detail(&done_detail, false);
+        for shown in [
+            "FINDING_ONE",
+            "FINDING_TWO",
+            "DECISION_OLD",
+            "DECISION_LATEST",
+        ] {
+            assert!(
+                single.contains(shown),
+                "single view must keep {shown}: {single}"
+            );
+        }
+    }
+
+    #[test]
+    fn task_details_per_task_cap_bounds_oversized_text_utf8_angles_and_asks_with_marker() {
+        let at = "2026-12-22T10:00:00Z";
+        // 1. Huge UTF-8 + angle-bracket body alongside concise acceptance & latest decision.
+        let huge_body = format!("{}BODY_TAIL", "汉<tag>".repeat(1_200));
+        let detail_body: TaskDetail = serde_json::from_value(json!({
+            "task": {
+                "id": "factory-80", "board": "factory", "parent": null, "title": "Huge body",
+                "body": huge_body, "acceptance": "Keep this acceptance", "status": "open",
+                "priority": "p2", "blocked_reason": null, "owner": null, "owner_stale": false,
+                "blockers": [], "ready": true, "not_before": null, "auto": true,
+                "created_by": "t3:a", "version": 1, "summary": null,
+                "created_at": at, "updated_at": at,
+            },
+            "notes": [
+                { "id": 1, "task": "factory-80", "agent": "t3:a", "kind": "decision", "text": "Keep latest decision", "at": at },
+            ],
+            "evidence": [],
+            "blocks": [],
+            "children": [],
+            "history": [],
+            "handles": {},
+        }))
+        .unwrap();
+
+        // 2. Many asks exceeding the per-task cap even with a short body.
+        let asks: Vec<Value> = (1..=40)
+            .map(|i| {
+                json!({
+                    "id": i, "board": "factory", "task": "factory-81", "agent": "t3:a",
+                    "kind": "decision", "question": format!("Ask #{i}: {}", "q".repeat(120)),
+                    "options": ["Yes", "No"], "status": "open", "answer": null,
+                    "answered_by": null, "answered_via": null, "created_at": at,
+                    "answered_at": null, "change": null,
+                })
+            })
+            .collect();
+        let detail_asks: TaskDetail = serde_json::from_value(json!({
+            "task": {
+                "id": "factory-81", "board": "factory", "parent": null, "title": "Many asks",
+                "body": "Short body", "acceptance": "", "status": "blocked", "priority": "p2",
+                "blocked_reason": null, "owner": null, "owner_stale": false, "blockers": [],
+                "ready": false, "not_before": null, "auto": true, "created_by": "t3:a",
+                "version": 1, "summary": null, "created_at": at, "updated_at": at,
+            },
+            "notes": [],
+            "evidence": [],
+            "blocks": [],
+            "children": [],
+            "asks": asks,
+            "history": [],
+            "handles": {},
+        }))
+        .unwrap();
+
+        let batch = task_details(&[
+            ("factory-80".parse().unwrap(), Ok(detail_body)),
+            ("factory-81".parse().unwrap(), Ok(detail_asks)),
+        ]);
+
+        assert!(!batch.contains("BODY_TAIL"), "{batch}");
+        assert!(batch.contains("Keep this acceptance"), "{batch}");
+        assert!(batch.contains("Keep latest decision"), "{batch}");
+        assert!(
+            batch.contains("text truncated: task_show factory-80"),
+            "{batch}"
+        );
+        assert!(
+            batch.contains("text truncated: task_show factory-81"),
+            "{batch}"
+        );
+
+        for id in ["factory-80", "factory-81"] {
+            let lines: Vec<&str> = batch
+                .lines()
+                .filter(|l| l.starts_with('{') && l.contains(&format!("\"task\":\"{id}\"")))
+                .collect();
+            let total_chars: usize = lines.iter().map(|l| l.chars().count() + 1).sum();
+            assert!(
+                total_chars <= COMPACT_TASK_TEXT_CHARS,
+                "{id} peer text exceeded cap: {total_chars} > {COMPACT_TASK_TEXT_CHARS}"
+            );
+            for line in &lines {
+                let parsed: Value = serde_json::from_str(line)
+                    .unwrap_or_else(|e| panic!("invalid JSONL for {id}: {e}: {line}"));
+                assert_eq!(parsed["task"], id);
+            }
+            let last: Value = serde_json::from_str(lines.last().unwrap()).unwrap();
+            assert_eq!(last["field"], "truncated");
+            assert!(
+                last["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("task_show {id}")),
+                "last peer line must name task_show {id}: {last}"
             );
         }
     }

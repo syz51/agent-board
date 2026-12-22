@@ -119,7 +119,16 @@ async fn every_status_change_follows_the_table() {
                     assert!(next.contains("task_claim"), "{next}");
                 }
                 if to == Done {
-                    assert!(next.contains("task_done"), "{next}");
+                    assert!(
+                        next.contains(&format!("task_done {id}"))
+                            && next.contains(&format!("board done {id}"))
+                            && next.contains("--check")
+                            && next.contains("--exit")
+                            && next.contains("--commit")
+                            && next.contains("--pr")
+                            && next.contains("--artifact"),
+                        "{next}"
+                    );
                 } else if from != Open || to != Doing {
                     // The hint lists exactly the moves the table allows.
                     let targets: Vec<&str> = all
@@ -9638,4 +9647,175 @@ async fn claim_with_accept_refuses_non_pending_tasks_and_rolls_back_on_claim_fai
     assert_eq!(detail["task"]["auto"], json!(false));
     assert_eq!(detail["task"]["status"], json!("open"));
     assert_eq!(detail["notes"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn task_body_starting_like_proposal_without_prefix_is_refused() {
+    let t = T::new();
+    t.register(A, None, None).await;
+    t.register(B, None, None).await;
+    t.board("factory", &[]).await;
+
+    // Create refuses bodies starting with ^proposal\b (case-insensitive) without `Proposal:`,
+    // regardless of `auto` (even when auto=true or omitted on an autopilot board).
+    for (body, auto) in [
+        ("Proposal (found in x): cache builds", Some(false)),
+        ("  \nProposal (found in x): cache builds", Some(true)),
+        ("proposal: lower case", None),
+        ("PROPOSAL - shouty", Some(false)),
+    ] {
+        let mut payload = json!({
+            "agent": A,
+            "board": "factory",
+            "title": "Near-miss proposal",
+            "body": body,
+        });
+        if let Some(a) = auto {
+            payload["auto"] = json!(a);
+        }
+        let (s, v) = t.call("POST", "/v1/tasks", Some(A), Some(payload)).await;
+        assert_eq!(
+            (s.as_u16(), v["code"].as_str()),
+            (400, Some("invalid")),
+            "body={body:?} auto={auto:?} -> {v}"
+        );
+        assert_eq!(
+            v["next"].as_str(),
+            Some(board_proto::PROPOSAL_PREFIX_HINT),
+            "body={body:?} -> {v}"
+        );
+    }
+
+    // Valid `Proposal:` body is still stored as a pending proposal.
+    let prop_id = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Real proposal",
+                "body": "Proposal: found in x — cache builds.",
+            }),
+        )
+        .await;
+    let prop = t.get_task(&prop_id).await;
+    assert_eq!(
+        (&prop["auto"], &prop["proposal"], &prop["ready"]),
+        (&json!(false), &json!(true), &json!(false))
+    );
+
+    // Words that merely share the prefix ("Proposals for ...") stay plain tasks.
+    let plain_id = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Roadmap list",
+                "body": "Proposals for the Q2 roadmap.",
+                "auto": false,
+            }),
+        )
+        .await;
+    let plain = t.get_task(&plain_id).await;
+    assert_eq!(plain["proposal"], json!(false));
+
+    // Update refuses malformed proposal bodies on non-auto tasks.
+    let (s, v) = t
+        .patch(
+            A,
+            &plain_id,
+            json!({ "body": "Proposal (found in x): rewrite" }),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid")),
+        "{v}"
+    );
+    assert_eq!(
+        v["next"].as_str(),
+        Some(board_proto::PROPOSAL_PREFIX_HINT),
+        "{v}"
+    );
+
+    // Update also refuses flipping an auto=true task to auto=false with a malformed body.
+    let auto_id = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Auto task",
+                "body": "Normal work.",
+                "auto": true,
+            }),
+        )
+        .await;
+    let (s, v) = t
+        .patch(
+            A,
+            &auto_id,
+            json!({ "auto": false, "body": "Proposal (found in x): demoted" }),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid")),
+        "{v}"
+    );
+
+    // Reviewers rewriting accepted openings to "Proposal (accepted ...):" pass both in the
+    // same PATCH that flips auto=true (with a non-proposer verdict note) and in later edits.
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{prop_id}/notes"),
+        Some(B),
+        Some(json!({ "agent": B, "kind": "decision", "text": "verdict: accept" })),
+    )
+    .await;
+    let (s, accepted) = t
+        .patch(
+            B,
+            &prop_id,
+            json!({
+                "auto": true,
+                "body": "Proposal (accepted 2026-11-08): found in x — cache builds."
+            }),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{accepted}");
+    assert_eq!(accepted["auto"], json!(true));
+    assert_eq!(accepted["proposal"], json!(false));
+
+    let (s, re_edited) = t
+        .patch(
+            B,
+            &prop_id,
+            json!({ "body": "Proposal (accepted, updated scope): cache builds." }),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{re_edited}");
+
+    // Feedback item bodies are reporters' text and remain exempt on creation and PATCH.
+    let fb = t
+        .ok(
+            "POST",
+            "/v1/feedback",
+            Some(A),
+            Some(json!({
+                "about": "board",
+                "text": "Proposal (from reporter): the CLI hung on retry"
+            })),
+        )
+        .await;
+    let fb_id = fb["task"]["id"].as_str().unwrap().to_owned();
+    let (s, fb_patched) = t
+        .patch(
+            A,
+            &fb_id,
+            json!({
+                "auto": false,
+                "body": "Proposal (reporter text clarified): the CLI hung on retry"
+            }),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{fb_patched}");
 }

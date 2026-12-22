@@ -1336,10 +1336,53 @@ impl TaskStatus {
 /// becomes work.
 pub const PROPOSAL_PREFIX: &str = "Proposal:";
 
+/// Actionable `next` hint when a task body starts like a proposal without [`PROPOSAL_PREFIX`].
+pub const PROPOSAL_PREFIX_HINT: &str =
+    "start the body with `Proposal:`; put where you found it after the colon";
+
 /// Whether a task body is a proposal's: it starts with [`PROPOSAL_PREFIX`] after leading
 /// whitespace.
 pub fn is_proposal_body(body: &str) -> bool {
     body.trim_start().starts_with(PROPOSAL_PREFIX)
+}
+
+/// Whether `body` starts with the word `proposal` (`^proposal\b`, case-insensitive, after
+/// leading whitespace) without [`PROPOSAL_PREFIX`] — e.g. `"Proposal (found in x):"` or
+/// `"proposal:"`. Such bodies would miss [`is_proposal_body`] and land as plain tasks instead
+/// of pending proposals. Words that merely share the prefix (such as `"Proposals for ..."`)
+/// return `false`.
+pub fn is_malformed_proposal_body(body: &str) -> bool {
+    let trimmed = body.trim_start();
+    if trimmed.starts_with(PROPOSAL_PREFIX) {
+        return false;
+    }
+    let Some(prefix) = trimmed.as_bytes().get(..8) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case(b"proposal") {
+        return false;
+    }
+    trimmed[8..]
+        .chars()
+        .next()
+        .is_none_or(|c| !c.is_alphanumeric() && c != '_')
+}
+
+/// Validates `body` against the [`PROPOSAL_PREFIX`] convention, returning
+/// [`PROPOSAL_PREFIX_HINT`] when it starts like a proposal without [`PROPOSAL_PREFIX`].
+///
+/// Feedback items (`feedback = true`, whose bodies are reporters' text) and accepted
+/// `auto = true` tasks (`accepted_auto = true`, where reviewers rewrite openings such as
+/// `"Proposal (accepted ...):"`) are exempt. Task creation always passes `false, false`.
+pub fn check_proposal_body(
+    body: &str,
+    feedback: bool,
+    accepted_auto: bool,
+) -> Result<(), &'static str> {
+    if !feedback && !accepted_auto && is_malformed_proposal_body(body) {
+        return Err(PROPOSAL_PREFIX_HINT);
+    }
+    Ok(())
 }
 
 /// A proposal not yet accepted: not `auto`, with a proposal body, and not a feedback item
@@ -1991,6 +2034,70 @@ mod tests {
         // A blocked proposal is not pending, but still not accepted.
         assert!(is_unaccepted_proposal(false, "Proposal: x", false));
         assert!(!is_unaccepted_proposal(true, "Proposal: x", false));
+    }
+
+    #[test]
+    fn malformed_proposal_body_matches_word_without_exact_prefix() {
+        for bad in [
+            "Proposal (found in x): cache builds",
+            "  \nProposal (found in agent-board-201): detail",
+            "proposal: lower case",
+            "PROPOSAL: upper case",
+            "PrOpOsAl (x): mixed case",
+            "Proposal - dash",
+            "Proposal\nnext line",
+            "Proposal",
+            "Proposal(found in x): no space",
+            "Proposal : space before colon",
+            "Proposal：fullwidth colon",
+            "Proposal—em dash",
+        ] {
+            assert!(
+                is_malformed_proposal_body(bad),
+                "expected malformed proposal body: {bad:?}"
+            );
+            assert_eq!(
+                check_proposal_body(bad, false, false),
+                Err(PROPOSAL_PREFIX_HINT),
+                "expected refusal on create/non-auto: {bad:?}"
+            );
+            assert_eq!(
+                check_proposal_body(bad, true, false),
+                Ok(()),
+                "feedback bodies must be exempt: {bad:?}"
+            );
+            assert_eq!(
+                check_proposal_body(bad, false, true),
+                Ok(()),
+                "accepted auto=true bodies must be exempt: {bad:?}"
+            );
+        }
+
+        for ok in [
+            "Proposal: cache builds",
+            "  \nProposal: cache builds",
+            "Proposal:",
+            "Proposals for the Q2 roadmap",
+            "proposals: list of ideas",
+            "Proposal_v2: draft",
+            "Proposal2: draft",
+            "Propose a new layout",
+            "Fix it. Proposal (found in x): later",
+            "",
+            "   ",
+            "Pro",
+            "提案: non-ascii opening",
+        ] {
+            assert!(
+                !is_malformed_proposal_body(ok),
+                "expected allowed body: {ok:?}"
+            );
+            assert_eq!(
+                check_proposal_body(ok, false, false),
+                Ok(()),
+                "expected check_proposal_body Ok: {ok:?}"
+            );
+        }
     }
 
     /// Servers that predate `proposal` send none: it reads as false, and old clients

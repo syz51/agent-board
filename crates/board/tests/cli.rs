@@ -3332,6 +3332,74 @@ fn show_reads_several_tasks_in_one_call_in_a_compact_form() {
     );
 }
 
+#[test]
+fn show_multi_id_counts_findings_older_decisions_and_caps_oversized_tasks() {
+    let e = env();
+    let mut done_detail = noted_detail(&[
+        ("finding", "first finding text", 1),
+        ("finding", "second finding text", 2),
+        ("decision", "older decision text", 3),
+        ("decision", "latest decision text", 4),
+        ("note", "plain note text", 5),
+    ]);
+    done_detail["task"]["status"] = json!("done");
+    done_detail["task"]["body"] = json!("Done task body");
+    done_detail["task"]["acceptance"] = json!("Done task acceptance");
+    done_detail["history"] = json!([{
+        "seq": 10, "at": "2026-11-25T15:12:20Z", "board": "factory",
+        "actor": "t3:peer", "type": "task_done", "task": "factory-12",
+        "payload": {},
+    }]);
+    e.stub.on("GET /v1/tasks/factory-12", done_detail);
+
+    let mut big_detail = noted_detail(&[("decision", "big task decision", 1)]);
+    big_detail["task"] = serde_json::to_value({
+        let mut t = task_fixture("factory-13", "Big body task");
+        t.body = format!("{}TAIL_MARKER", "a".repeat(9_000));
+        t.acceptance = "Big task acceptance".into();
+        t
+    })
+    .unwrap();
+    e.stub.on("GET /v1/tasks/factory-13", big_detail);
+
+    let out = e.run(&["show", "factory-12", "factory-13"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains(" · done 2026-11-25 15:12Z"), "{text}");
+    assert!(text.contains("Done task body"), "{text}");
+    assert!(text.contains("Done task acceptance"), "{text}");
+    assert!(text.contains("latest decision text"), "{text}");
+    assert!(!text.contains("first finding text"), "{text}");
+    assert!(!text.contains("older decision text"), "{text}");
+    assert!(!text.contains("plain note text"), "{text}");
+    assert!(
+        text.contains("2 findings, 1 older decision, 1 plain note not shown: task_show factory-12"),
+        "{text}"
+    );
+    assert!(!text.contains("TAIL_MARKER"), "{text}");
+    assert!(text.contains("Big task acceptance"), "{text}");
+    assert!(text.contains("big task decision"), "{text}");
+    assert!(
+        text.contains("text truncated: task_show factory-13"),
+        "{text}"
+    );
+    assert!(
+        text.contains("\"field\":\"truncated\"") && text.contains("task_show factory-13"),
+        "{text}"
+    );
+
+    // Single-id `board show` keeps all findings and older decisions.
+    let single = e.run(&["show", "factory-12"]);
+    assert!(single.status.success(), "{}", stderr(&single));
+    let single_text = stdout(&single);
+    assert!(single_text.contains("first finding text"), "{single_text}");
+    assert!(single_text.contains("older decision text"), "{single_text}");
+    assert!(
+        single_text.contains("latest decision text"),
+        "{single_text}"
+    );
+}
+
 /// `board status` and `board asks` are bounded by default; `--detailed` and `--limit` give
 /// the rest.
 #[test]
@@ -6890,4 +6958,114 @@ async fn approved_board_update_works_with_approver_only_token_and_records_event(
 
     state.shutdown();
     handle.abort();
+}
+
+#[test]
+fn add_and_update_accept_blocker_and_blockers_aliases_and_forms() {
+    let e = env();
+    let task = task_fixture("factory-12", "Track blockers");
+    let detail = TaskDetail {
+        task: task.clone(),
+        notes: vec![],
+        evidence: vec![],
+        blocks: vec![],
+        children: vec![],
+        child_tasks: vec![],
+        asks: vec![],
+        history: vec![],
+        handles: Default::default(),
+    };
+    e.stub.on("POST /v1/tasks", &task);
+    e.stub.on("GET /v1/tasks/factory-12", &detail);
+    e.stub.on("PATCH /v1/tasks/factory-12", &task);
+
+    // `board add` accepts `--blockers` (comma-separated with whitespace/empty segments) and
+    // repeated `--blocker`/`--blockers` flags.
+    let out = e.run(&[
+        "add",
+        "Track blockers",
+        "--board",
+        "factory",
+        "--blockers",
+        "factory-1, , factory-2,",
+        "--blocker",
+        "factory-3",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let adds = e.stub.requests_to("POST /v1/tasks");
+    assert_eq!(adds.len(), 1);
+    assert_eq!(
+        adds[0].body["blockers"],
+        json!(["factory-1", "factory-2", "factory-3"])
+    );
+
+    // `board update` accepts repeated `--blocker` and comma-separated `--blockers`.
+    let out = e.run(&[
+        "update",
+        "factory-12",
+        "--blocker",
+        "factory-4",
+        "--blockers",
+        "factory-5, factory-6",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    // Empty `--blocker ""` and `--blockers ""` clear blockers (`"blockers": []`).
+    let out = e.run(&["update", "factory-12", "--blocker", ""]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = e.run(&["update", "factory-12", "--blockers", ""]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    // Omitting both flags leaves `blockers` unset in the PATCH payload.
+    let out = e.run(&["update", "factory-12", "--title", "Renamed"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    let updates = e.stub.requests_to("PATCH /v1/tasks/factory-12");
+    assert_eq!(updates.len(), 4);
+    assert_eq!(
+        updates[0].body["blockers"],
+        json!(["factory-4", "factory-5", "factory-6"])
+    );
+    assert_eq!(updates[1].body["blockers"], json!([]));
+    assert_eq!(updates[2].body["blockers"], json!([]));
+    assert!(
+        updates[3].body["blockers"].is_null(),
+        "omitted blocker flags must leave blockers null: {}",
+        updates[3].body
+    );
+
+    // Invalid blocker ids fail before sending any request.
+    let out = e.run(&[
+        "add",
+        "Bad blocker",
+        "--board",
+        "factory",
+        "--blockers",
+        "factory-1,not_a_task",
+    ]);
+    assert!(!out.status.success());
+    assert_eq!(e.stub.requests_to("POST /v1/tasks").len(), 1);
+
+    let out = e.run(&["update", "factory-12", "--blocker", "not_a_task"]);
+    assert!(!out.status.success());
+    assert_eq!(e.stub.requests_to("PATCH /v1/tasks/factory-12").len(), 4);
+
+    // `--help` on both commands shows the visible aliases.
+    let add_help = e.run(&["add", "--help"]);
+    assert!(add_help.status.success());
+    let add_help_text = stdout(&add_help);
+    assert!(
+        add_help_text.contains("--blocker <BLOCKERS>")
+            && add_help_text.contains("[alias: --blockers]"),
+        "{add_help_text}"
+    );
+
+    let update_help = e.run(&["update", "--help"]);
+    assert!(update_help.status.success());
+    let update_help_text = stdout(&update_help);
+    assert!(
+        update_help_text.contains("--blockers <BLOCKERS>")
+            && update_help_text.contains("[alias: --blocker]"),
+        "{update_help_text}"
+    );
 }

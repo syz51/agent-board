@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use crate::config::Settings;
 use crate::db::{Ctx, enum_str, parse_enum, parse_id, parse_json, ts};
 use crate::error::{Result, bad_transition, forbidden, invalid};
-use crate::ops::tasks::status_str;
+use crate::ops::tasks::{done_hint, status_str};
 use crate::ops::{boards, touch_agent};
 use crate::store::{find_board, find_task, get_task};
 use crate::text::{check_line, check_text_or, cut, quote};
@@ -1696,7 +1696,7 @@ pub(crate) fn resolve(
     if task.feedback.is_none() && task.board != cx.s.feedback_board {
         return Err(invalid(
             format!("{id} is not a feedback item"),
-            format!("mark it done with task_done {id} and evidence"),
+            format!("mark it done with {}", done_hint(id)),
         ));
     }
     let previous_resolution = if task.status.is_closed() {

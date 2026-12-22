@@ -2696,3 +2696,228 @@ fn board_status_shows_goal_without_full_7d_agent_list() {
         "{detailed_text}"
     );
 }
+
+#[test]
+fn task_show_multi_id_compacts_every_task_with_closed_time_counts_and_per_task_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start();
+    stub.on(
+        &format!("GET /v1/agents/{}", enc("t3:thread-1")),
+        agent_fixture("t3:thread-1", DEVICE, board_proto::AgentState::Running),
+    );
+
+    let make_note = |id: i64, task: &str, kind: &str, text: &str| {
+        json!({
+            "id": id, "task": task, "agent": "t3:peer", "kind": kind,
+            "text": text, "at": "2026-11-20T10:00:00Z",
+        })
+    };
+
+    // Heavy done task with 6 findings, 2 decisions (older + latest), and 2 plain notes.
+    let mut t1 = task_fixture("factory-101", "Heavy done task");
+    t1.status = board_proto::TaskStatus::Done;
+    t1.body = "Body of factory-101".into();
+    t1.acceptance = "Acceptance of factory-101".into();
+    let mut t1_notes: Vec<Value> = (1..=6)
+        .map(|i| make_note(i, "factory-101", "finding", &format!("101_FINDING_{i}")))
+        .collect();
+    t1_notes.push(make_note(
+        10,
+        "factory-101",
+        "decision",
+        "101_OLDER_DECISION",
+    ));
+    t1_notes.push(make_note(
+        11,
+        "factory-101",
+        "decision",
+        "101_LATEST_DECISION",
+    ));
+    t1_notes.push(make_note(12, "factory-101", "note", "101_PLAIN_NOTE_1"));
+    t1_notes.push(make_note(13, "factory-101", "note", "101_PLAIN_NOTE_2"));
+    stub.on(
+        "GET /v1/tasks/factory-101",
+        json!({
+            "task": t1,
+            "notes": t1_notes,
+            "evidence": [],
+            "blocks": [],
+            "children": [],
+            "history": [{
+                "seq": 50, "at": "2026-11-25T15:12:20Z", "board": "factory",
+                "actor": "t3:peer", "type": "task_done", "task": "factory-101",
+                "payload": {},
+            }],
+        }),
+    );
+
+    // Dropped task with 1 finding and 2 decisions.
+    let mut t2 = task_fixture("factory-102", "Dropped task");
+    t2.status = board_proto::TaskStatus::Dropped;
+    t2.body = "Body of factory-102".into();
+    t2.acceptance = "Acceptance of factory-102".into();
+    stub.on(
+        "GET /v1/tasks/factory-102",
+        json!({
+            "task": t2,
+            "notes": [
+                make_note(21, "factory-102", "finding", "102_FINDING_TEXT"),
+                make_note(22, "factory-102", "decision", "102_DECISION_OLD"),
+                make_note(23, "factory-102", "decision", "102_DECISION_NEW"),
+            ],
+            "evidence": [],
+            "blocks": [],
+            "children": [],
+            "history": [{
+                "seq": 60, "at": "2026-12-22T08:58:30Z", "board": "factory",
+                "actor": "t3:peer", "type": "task_updated", "task": "factory-102",
+                "payload": {"from": "open", "to": "dropped", "fields": ["status"]},
+            }],
+        }),
+    );
+
+    // Open task with an oversized body exceeding the per-task cap.
+    let mut t3 = task_fixture("factory-103", "Oversized body task");
+    t3.body = format!("{}HUGE_BODY_TAIL", "x".repeat(8_000));
+    t3.acceptance = "Acceptance of factory-103".into();
+    stub.on(
+        "GET /v1/tasks/factory-103",
+        json!({
+            "task": t3,
+            "notes": [make_note(31, "factory-103", "decision", "103_LATEST_DECISION")],
+            "evidence": [],
+            "blocks": [],
+            "children": [],
+            "history": [],
+        }),
+    );
+
+    // Two ordinary open tasks so the call has id + 4 ids (5 tasks total).
+    for (id, title) in [
+        ("factory-104", "Fourth task"),
+        ("factory-105", "Fifth task"),
+    ] {
+        let mut t = task_fixture(id, title);
+        t.body = format!("Body of {id}");
+        t.acceptance = format!("Acceptance of {id}");
+        stub.on(
+            &format!("GET /v1/tasks/{id}"),
+            json!({
+                "task": t,
+                "notes": [make_note(40, id, "decision", &format!("{id}_DECISION"))],
+                "evidence": [],
+                "blocks": [],
+                "children": [],
+                "history": [],
+            }),
+        );
+    }
+
+    let home = home_for(dir.path(), &stub.url);
+    let cwd = dir.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let mut mcp = Mcp::start(&home, &cwd);
+    mcp.request(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}),
+    );
+    mcp.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    // 1. Multi-id call with id (heavy task) + 4 ids: EVERY task is compacted, including `id`.
+    let multi = mcp.call(
+        2,
+        "task_show",
+        json!({
+            "id": "factory-101",
+            "ids": ["factory-102", "factory-103", "factory-104", "factory-105"],
+        }),
+    );
+    assert_ne!(multi["isError"], true, "{multi}");
+    let out = text(&multi);
+
+    // Closed tasks carry resolution timestamps; open tasks do not.
+    assert!(out.contains(" · done 2026-11-25 15:12Z"), "{out}");
+    assert!(out.contains(" · dropped 2026-12-22 08:58Z"), "{out}");
+
+    // Bodies, acceptances, and latest decisions are shown for all five tasks.
+    for kept in [
+        "Body of factory-101",
+        "Acceptance of factory-101",
+        "101_LATEST_DECISION",
+        "Body of factory-102",
+        "Acceptance of factory-102",
+        "102_DECISION_NEW",
+        "Acceptance of factory-103",
+        "103_LATEST_DECISION",
+        "Body of factory-104",
+        "Acceptance of factory-104",
+        "factory-104_DECISION",
+        "Body of factory-105",
+        "Acceptance of factory-105",
+        "factory-105_DECISION",
+    ] {
+        assert!(out.contains(kept), "missing {kept} in:\n{out}");
+    }
+
+    // Findings, older decisions, and plain notes are NOT printed; counts are printed instead.
+    for omitted in [
+        "101_FINDING_1",
+        "101_FINDING_6",
+        "101_OLDER_DECISION",
+        "101_PLAIN_NOTE_1",
+        "102_FINDING_TEXT",
+        "102_DECISION_OLD",
+        "HUGE_BODY_TAIL",
+    ] {
+        assert!(!out.contains(omitted), "must omit {omitted} in:\n{out}");
+    }
+    assert!(
+        out.contains(
+            "6 findings, 1 older decision, 2 plain notes not shown: task_show factory-101"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("1 finding, 1 older decision not shown: task_show factory-102"),
+        "{out}"
+    );
+
+    // Oversized task text is capped and ends with a truncation marker naming `task_show <id>`.
+    assert!(
+        out.contains("text truncated: task_show factory-103"),
+        "{out}"
+    );
+    let t3_peer_lines: Vec<&str> = out
+        .lines()
+        .filter(|line| line.starts_with('{') && line.contains("\"task\":\"factory-103\""))
+        .collect();
+    let last_t3 = t3_peer_lines.last().copied().unwrap_or("");
+    assert!(
+        last_t3.contains("\"field\":\"truncated\"") && last_t3.contains("task_show factory-103"),
+        "oversized task peer text must end with truncation marker naming task_show factory-103: {t3_peer_lines:?}"
+    );
+    assert!(
+        out.chars().count() < 20_000,
+        "5-task multi-id output must stay well under 20,000 chars, got {}",
+        out.chars().count()
+    );
+
+    // 2. Single-id call (`id` alone) still prints the full task with all findings & decisions.
+    let single = mcp.call(3, "task_show", json!({"id": "factory-101"}));
+    assert_ne!(single["isError"], true, "{single}");
+    let single_out = text(&single);
+    for full_item in [
+        "101_FINDING_1",
+        "101_FINDING_6",
+        "101_OLDER_DECISION",
+        "101_LATEST_DECISION",
+        "101_PLAIN_NOTE_1",
+        "101_PLAIN_NOTE_2",
+    ] {
+        assert!(
+            single_out.contains(full_item),
+            "single-id task_show must include {full_item}: {single_out}"
+        );
+    }
+}

@@ -1089,3 +1089,205 @@ async fn live_and_live_sql_treat_ended_future_paused_until_as_live_with_parity()
     let board_after = t.ok("GET", "/v1/boards/factory", None, None).await;
     assert_eq!(board_after["counts"]["ready"], 1, "{board_after}");
 }
+
+#[tokio::test]
+async fn stop_record_adds_note_to_each_doing_task_with_time_cause_link_and_closing_step() {
+    let t = T::with(|c| c.defaults.max_doing_per_agent = 2);
+    t.board("factory", &[REPO]).await;
+    let a = "t3:paused-worker";
+    let link = "https://app.t3.codes/threads/env1/paused-worker";
+    t.ok(
+        "POST",
+        "/v1/agents",
+        Some(a),
+        Some(json!({
+            "id": a,
+            "runtime": "antigravity",
+            "device": "mac",
+            "repo": REPO,
+            "native_ids": {
+                "t3_thread": "paused-worker",
+                "t3_link": link,
+            },
+        })),
+    )
+    .await;
+
+    let review_task = t.task(a, "factory", "Review task").await;
+    assert!(t.claim(a, &review_task).await.0.is_success());
+    let review_ver = t.get_task(&review_task).await["version"].as_i64().unwrap();
+    t.ok(
+        "PATCH",
+        &format!("/v1/tasks/{review_task}"),
+        Some(a),
+        Some(json!({ "agent": a, "status": "review", "version": review_ver })),
+    )
+    .await;
+
+    let doing_1 = t.task(a, "factory", "First doing task").await;
+    assert!(t.claim(a, &doing_1).await.0.is_success());
+    let doing_2 = t
+        .ok(
+            "POST",
+            "/v1/tasks",
+            Some(a),
+            Some(json!({
+                "board": "factory",
+                "agent": a,
+                "title": "Second doing task (child)",
+                "body": "child work",
+                "acceptance": "pass",
+                "parent": doing_1,
+                "claim": true,
+            })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let stop_time = t.state.now();
+    let state_path = format!("/v1/agents/{a}/state");
+    // Validation: empty cause and non-https thread_link are rejected with 400 invalid.
+    let (s, err) = t
+        .call(
+            "POST",
+            &state_path,
+            Some(a),
+            Some(json!({
+                "state": "idle",
+                "stop": { "cause": "   ", "closing_step_ran": true }
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 400, "{err}");
+    assert_eq!(err["code"], "invalid");
+    let (s, err) = t
+        .call(
+            "POST",
+            &state_path,
+            Some(a),
+            Some(json!({
+                "state": "idle",
+                "stop": {
+                    "cause": "factory paused",
+                    "closing_step_ran": false,
+                    "thread_link": "http://not-https"
+                }
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 400, "{err}");
+    assert_eq!(err["code"], "invalid");
+
+    // Pause halt with closing step: server adds stop note to BOTH doing tasks (not review),
+    // using the registered `t3_link`, stop time, cause, and closing_step_ran=true.
+    t.ok(
+        "POST",
+        &state_path,
+        Some(a),
+        Some(json!({
+            "state": "idle",
+            "stop": {
+                "cause": "factory paused",
+                "closing_step_ran": true,
+                "at": stop_time.to_rfc3339(),
+                "boards": ["factory"]
+            }
+        })),
+    )
+    .await;
+
+    for tid in [&doing_1, &doing_2] {
+        let detail = t.ok("GET", &format!("/v1/tasks/{tid}"), None, None).await;
+        let notes = detail["notes"].as_array().unwrap();
+        assert_eq!(notes.len(), 1, "{tid}: {notes:?}");
+        let text = notes[0]["text"].as_str().unwrap();
+        assert!(text.contains(&stop_time.to_rfc3339()), "{text}");
+        assert!(text.contains("factory paused"), "{text}");
+        assert!(text.contains(link), "{text}");
+        assert!(text.contains("closing step ran: yes"), "{text}");
+    }
+    let review_detail = t
+        .ok("GET", &format!("/v1/tasks/{review_task}"), None, None)
+        .await;
+    assert!(
+        review_detail["notes"].as_array().unwrap().is_empty(),
+        "non-doing task must not receive stop note: {review_detail}"
+    );
+
+    // Daemon interrupt without closing step (`closing_step_ran: false`), even when agent is
+    // already idle, still emits `agent_state_changed` with stop metadata and writes the note.
+    t.advance(TimeDelta::minutes(2));
+    let interrupt_time = t.state.now();
+    t.ok(
+        "POST",
+        &state_path,
+        Some(a),
+        Some(json!({
+            "state": "idle",
+            "stop": {
+                "cause": "board factory paused on mac",
+                "closing_step_ran": false,
+                "at": interrupt_time.to_rfc3339(),
+                "boards": ["factory"]
+            }
+        })),
+    )
+    .await;
+    let detail = t
+        .ok("GET", &format!("/v1/tasks/{doing_1}"), None, None)
+        .await;
+    let notes = detail["notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 2, "{notes:?}");
+    let text = notes[1]["text"].as_str().unwrap();
+    assert!(text.contains(&interrupt_time.to_rfc3339()), "{text}");
+    assert!(text.contains("board factory paused on mac"), "{text}");
+    assert!(text.contains(link), "{text}");
+    assert!(text.contains("closing step ran: no"), "{text}");
+
+    let events = t.ok("GET", "/v1/events", None, None).await;
+    let stop_events: Vec<&serde_json::Value> = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["type"] == "agent_state_changed" && !e["payload"]["stop"].is_null())
+        .collect();
+    assert_eq!(stop_events.len(), 2, "{stop_events:?}");
+    assert_eq!(stop_events[0]["payload"]["stop"]["closing_step_ran"], true);
+    assert_eq!(stop_events[0]["payload"]["stop"]["device"], "mac");
+    assert_eq!(
+        stop_events[0]["payload"]["stop"]["boards"],
+        json!(["factory"])
+    );
+    assert_eq!(stop_events[1]["payload"]["stop"]["closing_step_ran"], false);
+
+    // Recording a stop with `state: "ended"` (e.g. a cancelled ACP managed run) must
+    // write the stop note WITHOUT reviving the agent back to `running`.
+    t.advance(TimeDelta::minutes(2));
+    let ended_time = t.state.now();
+    let ended = t
+        .ok(
+            "POST",
+            &state_path,
+            Some(a),
+            Some(json!({
+                "state": "ended",
+                "stop": {
+                    "cause": "board factory paused on mac",
+                    "closing_step_ran": false,
+                    "at": ended_time.to_rfc3339(),
+                    "boards": ["factory"]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(
+        ended["state"], "ended",
+        "stop note must not revive ended agent: {ended}"
+    );
+    let detail = t
+        .ok("GET", &format!("/v1/tasks/{doing_1}"), None, None)
+        .await;
+    assert_eq!(detail["notes"].as_array().unwrap().len(), 3);
+}

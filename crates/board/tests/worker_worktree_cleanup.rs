@@ -692,6 +692,7 @@ async fn push_dispatch_worker_ended_without_claiming_cleans_up_empty_worktree() 
             paused_until: None,
             said: None,
             token_usage: None,
+            stop: None,
         },
     )
     .await

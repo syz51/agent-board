@@ -2,3 +2,5 @@
 target
 web/node_modules
 web/dist
+web/.ensure-deps.lock
+web/.ensure-deps.lock.reap
