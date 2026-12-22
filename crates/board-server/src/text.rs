@@ -115,16 +115,17 @@ pub fn frame_peer_text<T: Serialize>(header: &str, items: &[T]) -> String {
     out
 }
 
-/// Normalizes a repo key with [`board_proto::normalize_repo`], refusing what is not a
-/// remote.
+/// Normalizes a repo key with [`board_proto::normalize_repo`], refusing anything that is
+/// neither a remote URL/key nor a local repo key (`local://<name>`).
 pub(crate) fn normalize_repo(raw: &str) -> Result<String> {
     board_proto::normalize_repo(raw).ok_or_else(|| bad_repo(raw))
 }
 
 fn bad_repo(raw: &str) -> crate::Error {
     invalid(
-        format!("repo {raw:?} is not a repository URL"),
-        "send the origin URL, such as github.com/owner/repo",
+        format!("repo {raw:?} is not a repository URL or local repo key"),
+        "send the origin URL (such as github.com/owner/repo) or a local repo key \
+         (local://<name> with a single name and no path separators)",
     )
 }
 
