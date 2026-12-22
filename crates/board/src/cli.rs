@@ -6,9 +6,9 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use board_proto::{
     ASK_OPTION_CHARS_MAX, AdminUpdateDevice, AskKind, BoardSlug, BoardStatus, CreateBoard,
-    CreateFeedback, DeviceName, DeviceRole, EVIDENCE_VALUE_CHARS_MAX, FEEDBACK_ABOUT_MAX,
-    FEEDBACK_SIGNATURE_MAX, FeedbackActivity, FeedbackSource, NoteKind, Priority,
-    RESOLUTION_REASON_CHARS_MAX, RUN_CANCEL_REASON_CHARS_MAX, RUN_EVENTS_LIMIT_MAX,
+    CreateFeedback, DeviceName, DeviceRole, EVIDENCE_ITEMS_MAX, EVIDENCE_VALUE_CHARS_MAX,
+    FEEDBACK_ABOUT_MAX, FEEDBACK_SIGNATURE_MAX, FeedbackActivity, FeedbackSource, NoteKind,
+    Priority, RESOLUTION_REASON_CHARS_MAX, RUN_CANCEL_REASON_CHARS_MAX, RUN_EVENTS_LIMIT_MAX,
     RUN_STEER_MESSAGE_CHARS_MAX, RUNS_LIMIT_MAX, ResolutionKind, ResolveFeedback, RunFilter, RunId,
     RunKind, RunOrigin, RunState, SUMMARY_CHARS_MAX, SnapshotFormat, SnapshotKind, Taint,
     TaintEffect, TaskId, TaskStatus, UpdateBoard,
@@ -293,8 +293,11 @@ pub enum Command {
         #[arg(long)]
         clear_others: bool,
     },
-    /// Mark a task done with evidence, only when every acceptance check passes; file what
-    /// remains first (sub-tasks, proposals).
+    #[command(about = format!(
+        "Mark a task done with evidence (1-{EVIDENCE_ITEMS_MAX} items total across --check, \
+         --commit, --pr and --artifact), only when every acceptance check passes; file what \
+         remains first (sub-tasks, proposals)."
+    ))]
     Done(DoneArgs),
     /// Add a note to a task.
     Note {
@@ -3285,5 +3288,9 @@ mod tests {
         assert!(help.contains("[SUMMARY]"), "{help}");
         assert!(help.contains("--summary"), "{help}");
         assert!(help.contains("note"), "{help}");
+        assert!(
+            help.contains(&format!("1-{EVIDENCE_ITEMS_MAX} items total")),
+            "board done --help must state the 1-{EVIDENCE_ITEMS_MAX} total evidence limit: {help}"
+        );
     }
 }
