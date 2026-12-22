@@ -23,6 +23,7 @@ pub const TELEGRAM_TOKEN_ENV: &str = "BOARD_TELEGRAM_TOKEN";
 /// chat_id = 123456789          # optional; else paired with `board admin telegram-pair`
 /// stuck_after_secs = 14400      # 0 turns the stuck-task alert off
 /// stalled_after_secs = 7200     # 0 turns the stalled-board alert off
+/// t3_hold_after_secs = 900      # 0 turns the sustained T3 list-hold alert off
 /// digest_at = "09:00"           # daily Needs you digest, local time; "off" turns it off
 /// utc_offset = "+00:00"         # the local time's offset from UTC
 /// schedule_alert_categories = ["backup", "security"] # opt-in; empty turns it off
@@ -312,6 +313,11 @@ pub struct TelegramConfig {
     /// move. 0 turns the alert off. Default 2 hours.
     #[serde(default = "default_stalled_after")]
     pub stalled_after_secs: u64,
+    /// A configured project that T3 cannot list on a device for this long is reported once
+    /// per hold spell, and again only after T3 lists it (or it is removed from
+    /// `config.toml`) and fails anew. 0 turns the alert off. Default 15 minutes.
+    #[serde(default = "default_t3_hold_after")]
+    pub t3_hold_after_secs: u64,
     /// Local time of the daily Needs you digest (`HH:MM`, at `utc_offset`); `None`
     /// (`"off"` in the file) sends none. Default 09:00.
     #[serde(default = "default_digest_at", deserialize_with = "digest_time")]
@@ -341,6 +347,10 @@ fn default_stuck_after() -> u64 {
 
 fn default_stalled_after() -> u64 {
     2 * 3600
+}
+
+fn default_t3_hold_after() -> u64 {
+    15 * 60
 }
 
 fn default_digest_at() -> Option<NaiveTime> {
@@ -385,6 +395,7 @@ impl Default for TelegramConfig {
             api_base: default_telegram_api(),
             stuck_after_secs: default_stuck_after(),
             stalled_after_secs: default_stalled_after(),
+            t3_hold_after_secs: default_t3_hold_after(),
             digest_at: default_digest_at(),
             utc_offset: utc(),
             schedule_alert_categories: Vec::new(),
@@ -444,6 +455,7 @@ impl fmt::Debug for TelegramConfig {
             .field("api_base", &self.api_base)
             .field("stuck_after_secs", &self.stuck_after_secs)
             .field("stalled_after_secs", &self.stalled_after_secs)
+            .field("t3_hold_after_secs", &self.t3_hold_after_secs)
             .field("digest_at", &self.digest_at)
             .field("utc_offset", &self.utc_offset)
             .field("schedule_alert_categories", &self.schedule_alert_categories)
@@ -923,11 +935,12 @@ mod tests {
         assert_eq!(paired.chat_id, None);
         assert_eq!(paired.stuck_after_secs, 4 * 3600);
         assert_eq!(paired.stalled_after_secs, 2 * 3600);
+        assert_eq!(paired.t3_hold_after_secs, 15 * 60);
         assert_eq!(paired.digest_at, NaiveTime::from_hms_opt(9, 0, 0));
         assert_eq!(paired.utc_offset, FixedOffset::east_opt(0).unwrap());
         let alerts = ServerConfig::from_toml(
             "db = \"b\"\n[telegram]\nstuck_after_secs = 0\nstalled_after_secs = 0\n\
-             digest_at = \"off\"\nutc_offset = \"+08:00\"",
+             t3_hold_after_secs = 0\ndigest_at = \"off\"\nutc_offset = \"+08:00\"",
         )
         .unwrap()
         .telegram
@@ -936,10 +949,11 @@ mod tests {
             (
                 alerts.stuck_after_secs,
                 alerts.stalled_after_secs,
+                alerts.t3_hold_after_secs,
                 alerts.digest_at,
                 alerts.utc_offset
             ),
-            (0, 0, None, FixedOffset::east_opt(8 * 3600).unwrap())
+            (0, 0, 0, None, FixedOffset::east_opt(8 * 3600).unwrap())
         );
         let at = ServerConfig::from_toml("db = \"b\"\n[telegram]\ndigest_at = \"18:30\"").unwrap();
         assert_eq!(

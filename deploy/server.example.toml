@@ -17,6 +17,8 @@ public_url = "https://board-host.your-tailnet.ts.net"
 # stuck_after_secs = 14400
 # An autopilot board whose ready work sat unclaimed this long is reported once; 0 turns it off.
 # stalled_after_secs = 7200
+# A configured device project T3 cannot list for this long is reported once per spell; 0 turns it off.
+# t3_hold_after_secs = 900
 # The daily Needs you digest, at this local time; "off" turns it off.
 # digest_at = "09:00"
 # utc_offset = "+00:00"

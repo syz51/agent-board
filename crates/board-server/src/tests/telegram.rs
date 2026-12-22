@@ -2053,6 +2053,7 @@ async fn schedule_alerts_are_opt_in_per_category_and_deduplicate_until_recovery(
     let mut notifier_off = Scheduled::start(&t_off, api_off, |c| {
         c.stuck_after_secs = 0;
         c.stalled_after_secs = 0;
+        c.t3_hold_after_secs = 0;
         c.digest_at = Some(chrono::NaiveTime::from_hms_opt(9, 0, 0).unwrap());
     });
     for _ in 0..3 {
@@ -2083,6 +2084,7 @@ async fn schedule_alerts_are_opt_in_per_category_and_deduplicate_until_recovery(
     let mut notifier = Scheduled::start(&t, api_base, |c| {
         c.stuck_after_secs = 0;
         c.stalled_after_secs = 0;
+        c.t3_hold_after_secs = 0;
         c.digest_at = None;
         c.schedule_alert_categories = vec![ScheduleCategory::Backup, ScheduleCategory::Security];
     });
@@ -2208,6 +2210,7 @@ async fn schedule_alerts_suppress_flapping_and_preserve_streak_across_running() 
     let mut notifier = Scheduled::start(&t, api_base, |c| {
         c.stuck_after_secs = 0;
         c.stalled_after_secs = 0;
+        c.t3_hold_after_secs = 0;
         c.digest_at = None;
         c.schedule_alert_categories = vec![ScheduleCategory::Security];
     });
@@ -2285,6 +2288,7 @@ async fn schedule_alerts_cover_overdue_jobs_and_suppress_while_host_asleep_or_st
     let mut notifier = Scheduled::start(&t, api_base, |c| {
         c.stuck_after_secs = 0;
         c.stalled_after_secs = 0;
+        c.t3_hold_after_secs = 0;
         c.digest_at = None;
         c.schedule_alert_categories = vec![ScheduleCategory::Backup];
     });
@@ -2403,6 +2407,7 @@ async fn schedule_alerts_retry_failed_sends_paginate_long_lists_and_replay_on_re
         c.chat_id = None;
         c.stuck_after_secs = 0;
         c.stalled_after_secs = 0;
+        c.t3_hold_after_secs = 0;
         c.digest_at = None;
         c.schedule_alert_categories = vec![ScheduleCategory::Backup];
     });
@@ -2484,5 +2489,374 @@ async fn schedule_alerts_retry_failed_sends_paginate_long_lists_and_replay_on_re
             .starts_with("Scheduled jobs: 20 jobs failing or overdue"),
         "{}",
         sent[4]["text"]
+    );
+}
+
+fn t3_hold_after() -> TimeDelta {
+    TimeDelta::seconds(i64::try_from(TelegramConfig::default().t3_hold_after_secs).unwrap())
+}
+
+async fn put_heartbeat(t: &T, device: &str, holds: Option<Value>) {
+    let mut body = json!({
+        "os": "macos",
+        "arch": "arm64",
+        "free_units": 4,
+        "runners": ["t3"],
+    });
+    if let Some(holds) = holds {
+        body["t3_list_holds"] = holds;
+    }
+    let (status, resp) = t
+        .as_user(
+            "PUT",
+            &format!("/v1/devices/{device}/heartbeat"),
+            Some(body),
+        )
+        .await;
+    assert!(status.is_success(), "{status} {resp}");
+}
+
+#[tokio::test]
+async fn t3_hold_alert_names_device_project_error_fix_deduplicates_and_ends_when_listed() {
+    let (fake, api_base) = fake_api().await;
+    let t = T::with(|c| c.public_url = Some("https://board.example".to_owned()));
+    let _tok = t
+        .state
+        .create_device(&"mac-pro".parse().unwrap(), false)
+        .unwrap();
+    let mut notifier = Scheduled::start(&t, api_base, |c| {
+        c.stuck_after_secs = 0;
+        c.stalled_after_secs = 0;
+        c.digest_at = None;
+    });
+
+    // 1. Short T3 outage (< 15 min) that recovers sends no message.
+    put_heartbeat(
+        &t,
+        "mac-pro",
+        Some(json!([{ "project": "/work/app", "error": "connection refused" }])),
+    )
+    .await;
+    assert!(notifier.sent_after_check(&fake).await.is_empty());
+    t.advance(t3_hold_after() - TimeDelta::minutes(1));
+    put_heartbeat(
+        &t,
+        "mac-pro",
+        Some(json!([{ "project": "/work/app", "error": "connection refused" }])),
+    )
+    .await;
+    assert!(notifier.sent_after_check(&fake).await.is_empty());
+
+    // T3 lists the project again before the threshold -> clears the spell; later checks stay quiet.
+    put_heartbeat(&t, "mac-pro", Some(json!([]))).await;
+    t.advance(t3_hold_after() * 2);
+    assert!(notifier.sent_after_check(&fake).await.is_empty());
+
+    // 2. Lasting T3 outage (>= 15 min) sends one Telegram message naming device, project,
+    //    redacted error, and fix.
+    put_heartbeat(
+        &t,
+        "mac-pro",
+        Some(json!([{
+            "project": "/work/app",
+            "error": "Authorization: Bearer super-secret-tok connection refused",
+        }])),
+    )
+    .await;
+    t.advance(t3_hold_after() - TimeDelta::minutes(1));
+    assert!(notifier.sent_after_check(&fake).await.is_empty());
+
+    t.advance(TimeDelta::minutes(1));
+    let sent = fake.wait("sendMessage", 1).await;
+    let text = sent[0]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("T3 hold: 1 project unlisted for 0 h 15 min or more"),
+        "{text}"
+    );
+    assert!(text.contains("mac-pro · /work/app: held for "), "{text}");
+    assert!(text.contains("Authorization: Bearer <redacted>"), "{text}");
+    assert!(!text.contains("super-secret-tok"), "{text}");
+    assert!(
+        text.contains("Fix: start T3, or take this entry out of config.toml."),
+        "{text}"
+    );
+    assert!(text.contains("https://board.example/fleet"), "{text}");
+
+    // 3. Repeated heartbeats (even with updated error wording) or legacy heartbeats omitting
+    //    `t3_list_holds` during the same spell send no second message.
+    t.advance(t3_hold_after() * 2);
+    put_heartbeat(
+        &t,
+        "mac-pro",
+        Some(json!([{ "project": "/work/app", "error": "still refused" }])),
+    )
+    .await;
+    assert_eq!(notifier.sent_after_check(&fake).await.len(), 1);
+
+    put_heartbeat(&t, "mac-pro", None).await;
+    t.advance(t3_hold_after());
+    assert_eq!(notifier.sent_after_check(&fake).await.len(), 1);
+
+    // 4. T3 lists the project again -> ends the spell. A new spell lasting >= 15 min sends again.
+    put_heartbeat(&t, "mac-pro", Some(json!([]))).await;
+    assert_eq!(notifier.sent_after_check(&fake).await.len(), 1);
+
+    t.advance(TimeDelta::minutes(5));
+    put_heartbeat(
+        &t,
+        "mac-pro",
+        Some(json!([{ "project": "/work/app", "error": "socket closed" }])),
+    )
+    .await;
+    t.advance(t3_hold_after());
+    let sent = fake.wait("sendMessage", 2).await;
+    let second = sent[1]["text"].as_str().unwrap();
+    assert!(second.contains("mac-pro · /work/app:"), "{second}");
+    assert!(second.contains("Error: socket closed"), "{second}");
+    assert!(
+        second.contains("Fix: start T3, or take this entry out of config.toml."),
+        "{second}"
+    );
+}
+
+#[tokio::test]
+async fn t3_hold_alert_survives_server_restart_without_second_message() {
+    use crate::telegram::spawn_with;
+    use crate::{AppState, Db, ManualClock, ServerConfig};
+    use tokio::sync::watch;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("board.db");
+    let clock = Arc::new(ManualClock::new("2026-11-18T10:00:00Z".parse().unwrap()));
+    let (fake, api_base) = fake_api().await;
+
+    let make_config = || {
+        let mut cfg = ServerConfig::new(db_path.clone());
+        cfg.users = vec!["u@test".into()];
+        cfg.trust_identity_header = true;
+        cfg
+    };
+    let make_tg = || {
+        let mut tg = TelegramConfig::new(CHAT);
+        tg.bot_token = Some(TOKEN.into());
+        tg.api_base = api_base.clone();
+        tg.stuck_after_secs = 0;
+        tg.stalled_after_secs = 0;
+        tg.digest_at = None;
+        tg
+    };
+
+    // First server instance: create device, report hold, pass 15m -> 1 alert sent.
+    {
+        let db = Db::open(&db_path).unwrap();
+        let state = AppState::new(db, &make_config(), clock.clone());
+        let dev: board_proto::DeviceName = "mac-pro".parse().unwrap();
+        state
+            .write(move |cx| crate::ops::devices::create(cx, &dev, false))
+            .await
+            .unwrap();
+        let events = state.db().subscribe();
+        let (tx, mut rx) = watch::channel(0u64);
+        let task = spawn_with(
+            state.clone(),
+            make_tg(),
+            events,
+            0,
+            Duration::from_millis(5),
+            Some(tx),
+        )
+        .unwrap()
+        .expect("notifier starts");
+
+        let dev: board_proto::DeviceName = "mac-pro".parse().unwrap();
+        state
+            .write(move |cx| {
+                let req = crate::ops::devices::validate_heartbeat(board_proto::DeviceHeartbeat {
+                    t3_list_holds: Some(vec![board_proto::T3ListHold {
+                        project: "/work/app".into(),
+                        error: "T3 not running".into(),
+                    }]),
+                    ..board_proto::DeviceHeartbeat::default()
+                })?;
+                crate::ops::devices::heartbeat(cx, &dev, req)
+            })
+            .await
+            .unwrap();
+
+        clock.advance(t3_hold_after());
+        let sent = fake.wait("sendMessage", 1).await;
+        assert!(sent[0]["text"].as_str().unwrap().contains("/work/app"));
+        let before = *rx.borrow();
+        let _ = rx.wait_for(|&n| n > before).await;
+
+        state.shutdown();
+        task.await.unwrap();
+    }
+
+    // Second server instance (reopened from same SQLite DB): same spell still reported -> NO 2nd alert.
+    {
+        let db = Db::open(&db_path).unwrap();
+        let state = AppState::new(db, &make_config(), clock.clone());
+        let events = state.db().subscribe();
+        let (tx, mut rx) = watch::channel(0u64);
+        let task = spawn_with(
+            state.clone(),
+            make_tg(),
+            events,
+            0,
+            Duration::from_millis(5),
+            Some(tx),
+        )
+        .unwrap()
+        .expect("notifier starts");
+
+        clock.advance(t3_hold_after());
+        let dev: board_proto::DeviceName = "mac-pro".parse().unwrap();
+        state
+            .write(move |cx| {
+                let req = crate::ops::devices::validate_heartbeat(board_proto::DeviceHeartbeat {
+                    t3_list_holds: Some(vec![board_proto::T3ListHold {
+                        project: "/work/app".into(),
+                        error: "T3 still not running".into(),
+                    }]),
+                    ..board_proto::DeviceHeartbeat::default()
+                })?;
+                crate::ops::devices::heartbeat(cx, &dev, req)
+            })
+            .await
+            .unwrap();
+
+        let before = *rx.borrow();
+        let _ = rx.wait_for(|&n| n >= before + 2).await;
+        assert_eq!(
+            fake.calls("sendMessage").len(),
+            1,
+            "server restart during an active spell must not send a second Telegram message"
+        );
+
+        state.shutdown();
+        task.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn t3_hold_alert_off_when_zero_suppresses_sleepable_replays_on_re_pair_and_validates() {
+    // 1. Validation rejects empty project/error and control characters with actionable next.
+    let t = T::new();
+    let _tok = t
+        .state
+        .create_device(&"mac-air".parse().unwrap(), false)
+        .unwrap();
+    for bad in [
+        json!([{ "project": "   ", "error": "boom" }]),
+        json!([{ "project": "/work/app", "error": "  " }]),
+        json!([{ "project": "/work/app", "error": "line1\nline2" }]),
+    ] {
+        let (status, body) = t
+            .as_user(
+                "PUT",
+                "/v1/devices/mac-air/heartbeat",
+                Some(json!({ "t3_list_holds": bad })),
+            )
+            .await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body["next"].as_str().is_some_and(|n| !n.is_empty()),
+            "validation error must carry actionable next: {body}"
+        );
+    }
+
+    // 2. t3_hold_after_secs = 0 disables the alert.
+    let (fake_off, api_off) = fake_api().await;
+    let mut notifier_off = Scheduled::start(&t, api_off, |c| {
+        c.stuck_after_secs = 0;
+        c.stalled_after_secs = 0;
+        c.t3_hold_after_secs = 0;
+        c.digest_at = Some(chrono::NaiveTime::from_hms_opt(9, 0, 0).unwrap());
+    });
+    put_heartbeat(
+        &t,
+        "mac-air",
+        Some(json!([{ "project": "/work/app", "error": "down" }])),
+    )
+    .await;
+    t.advance(t3_hold_after() * 2);
+    assert!(notifier_off.sent_after_check(&fake_off).await.is_empty());
+    drop(notifier_off);
+
+    // 3. Sleepable device suppressed while stale/asleep; alerts once awake and re-pair replays it.
+    let (status, body) = t
+        .as_user(
+            "PATCH",
+            "/v1/admin/devices/mac-air",
+            Some(json!({ "sleepable": true })),
+        )
+        .await;
+    assert!(status.is_success(), "{status} {body}");
+
+    let (fake, api_base) = fake_api().await;
+    let code = t
+        .state
+        .db()
+        .create_telegram_pairing(false, t.state.now())
+        .unwrap();
+    let mut notifier = Scheduled::start(&t, api_base, |c| {
+        c.chat_id = None;
+        c.stuck_after_secs = 0;
+        c.stalled_after_secs = 0;
+        c.digest_at = None;
+    });
+    fake.push(json!({
+        "update_id": 1,
+        "message": { "message_id": 1, "chat": { "id": CHAT, "type": "private" }, "text": format!("/start {code}") }
+    }));
+    fake.wait("sendMessage", 1).await; // "Paired..."
+
+    // Device reports hold, then goes to sleep (no heartbeat for 15+ minutes -> stale).
+    put_heartbeat(
+        &t,
+        "mac-air",
+        Some(json!([{ "project": "/work/app", "error": "down" }])),
+    )
+    .await;
+    t.advance(t3_hold_after());
+    assert_eq!(
+        notifier.sent_after_check(&fake).await.len(),
+        1,
+        "asleep/stale sleepable device must not trigger T3 hold alert"
+    );
+
+    // Device wakes up and still fails to list the project -> alerts immediately.
+    put_heartbeat(
+        &t,
+        "mac-air",
+        Some(json!([{ "project": "/work/app", "error": "down" }])),
+    )
+    .await;
+    let sent = fake.wait("sendMessage", 2).await;
+    assert!(
+        sent[1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("mac-air · /work/app")
+    );
+
+    // Re-pairing a new chat resets `telegram_t3_holds.sent_at` so the new chat receives active holds.
+    let replace_code = t
+        .state
+        .db()
+        .create_telegram_pairing(true, t.state.now())
+        .unwrap();
+    fake.push(json!({
+        "update_id": 2,
+        "message": { "message_id": 2, "chat": { "id": 9999, "type": "private" }, "text": format!("/start {replace_code}") }
+    }));
+    let sent = fake.wait("sendMessage", 4).await;
+    assert_eq!(sent[3]["chat_id"], 9999);
+    assert!(
+        sent[3]["text"]
+            .as_str()
+            .unwrap()
+            .contains("mac-air · /work/app")
     );
 }
