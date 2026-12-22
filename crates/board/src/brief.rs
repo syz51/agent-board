@@ -858,8 +858,10 @@ mod tests {
             "judge shared prompt must state title and note limits: {review}"
         );
         assert!(
-            after_merge.contains("deploy train") && after_merge.contains("pulling GHCR"),
-            "after-merge prompt must cover deploy trains and GHCR default: {after_merge}"
+            after_merge.contains("deploy train")
+                && after_merge.contains("pulling GHCR")
+                && after_merge.contains("--no-restart-local"),
+            "after-merge prompt must cover deploy trains, GHCR default, and --no-restart-local: {after_merge}"
         );
         let worker = flat(&worker_brief(&board(), &task(1000), ""));
         assert!(

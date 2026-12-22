@@ -289,6 +289,20 @@ run_docker() {
         docker "$@"
     fi
 }
+run_docker_pull() {
+    pull_secs=$1 pull_target=$2
+    if [ "${use_sudo_docker:-no}" = yes ]; then
+        if [ -n "$pull_secs" ] && [ "$pull_secs" -gt 0 ] 2>/dev/null && command -v timeout >/dev/null 2>&1; then
+            sudo -n timeout "$pull_secs" docker pull --quiet "$pull_target" >/dev/null
+        else
+            sudo -n docker pull --quiet "$pull_target" >/dev/null
+        fi
+    elif [ -n "$pull_secs" ] && [ "$pull_secs" -gt 0 ] 2>/dev/null && command -v timeout >/dev/null 2>&1; then
+        timeout "$pull_secs" docker pull --quiet "$pull_target" >/dev/null
+    else
+        docker pull --quiet "$pull_target" >/dev/null
+    fi
+}
 # Atomically installs a staged board binary at $2, verifies its --version matches $3, and
 # restarts board watch when $4 is `yes` and the running daemon is not already at $3.
 install_staged_bin() {
@@ -362,8 +376,8 @@ server-lock)
     lock="$(git rev-parse --git-dir)/agent-board-upgrade.lock"
     if ! mkdir "$lock" 2>/dev/null; then
         owner=$(cat "$lock/owner" 2>/dev/null || echo unknown)
-        if [ -n "$(find "$lock" -maxdepth 0 -mmin +120)" ]; then
-            echo "upgrade: replacing the lock of upgrade $owner, which is over 2 hours old" >&2
+        if [ -n "$(find "$lock" -maxdepth 0 -mmin +30)" ]; then
+            echo "upgrade: replacing the lock of upgrade $owner, which has been idle for over 30 minutes" >&2
             rm -rf "$lock"
             mkdir "$lock"
         else
@@ -371,6 +385,13 @@ server-lock)
         fi
     fi
     echo "$2" >"$lock/owner"
+    ;;
+server-lock-touch)
+    cd "$1"
+    lock="$(git rev-parse --git-dir)/agent-board-upgrade.lock"
+    if [ "$(cat "$lock/owner" 2>/dev/null)" = "$2" ]; then
+        touch "$lock"
+    fi
     ;;
 server-unlock)
     cd "$1"
@@ -383,8 +404,25 @@ server-upgrade)
     clone=$1 port=$2 db=$3 url=$4 sha=$5 token=$6 image=$7
     cd "$clone"
     git_dir=$(git rev-parse --git-dir)
-    [ "$(cat "$git_dir/agent-board-upgrade.lock/owner" 2>/dev/null)" = "$token" ] ||
+    lock="$git_dir/agent-board-upgrade.lock"
+    [ "$(cat "$lock/owner" 2>/dev/null)" = "$token" ] ||
         fail "this run no longer holds the upgrade lock in $clone: run again"
+    # Keep the lock mtime fresh during long --build or image pull steps so the 30-minute
+    # idle-lock reaper never replaces a legitimately running server upgrade. Redirect stdio
+    # and kill the child sleep on TERM so ssh/test pipes close immediately on exit.
+    (
+        sleep_pid=""
+        trap 'if [ -n "$sleep_pid" ]; then kill "$sleep_pid" >/dev/null 2>&1 || true; fi; exit 0' TERM INT HUP
+        while [ "$(cat "$lock/owner" 2>/dev/null)" = "$token" ]; do
+            touch "$lock" 2>/dev/null || true
+            sleep 60 &
+            sleep_pid=$!
+            wait "$sleep_pid" 2>/dev/null || break
+            sleep_pid=""
+        done
+    ) </dev/null >/dev/null 2>&1 &
+    lock_hb_pid=$!
+    trap 'kill "$lock_hb_pid" >/dev/null 2>&1 || true; wait "$lock_hb_pid" >/dev/null 2>&1 || true' EXIT
     data=$(dirname "$db")
     if [ ! -r "$data" ] || [ ! -w "$data" ]; then
         fail "$(id -un) cannot read and write $data, where the backup goes: run the server steps as root"
@@ -540,11 +578,17 @@ device-install-pull-image)
     # Pulls a provenance-verified digest image directly on a Docker-enabled Linux amd64
     # host, extracts /usr/local/bin/board, installs it, and removes the temporary image.
     # Exits 75 if OS/arch/Docker/pull/extract is unavailable so upgrade.sh can fall back.
-    img=$1 bin=$2 short=$3 watch=$4
+    img=$1 bin=$2 short=$3 watch=$4 pull_timeout=${5:-180} fallback_img=${6:-}
     case "$img" in
     *@sha256:*) ;;
     *) fail "refusing to pull unpinned image '$img'" ;;
     esac
+    if [ -n "$fallback_img" ]; then
+        case "$fallback_img" in
+        *@sha256:*) ;;
+        *) fail "refusing to pull unpinned fallback image '$fallback_img'" ;;
+        esac
+    fi
     if [ "$(uname -s)" != Linux ]; then
         echo "upgrade: direct image pull requires Linux (host is $(uname -s))" >&2
         exit 75
@@ -571,38 +615,50 @@ device-install-pull-image)
     fi
     tmp_dir=""
     cid=""
-    pulled=no
+    pulled_img=""
+    active_img=$img
     cleanup_pull() {
         [ -z "$tmp_dir" ] || rm -rf "$tmp_dir"
         if [ -n "$cid" ]; then
             run_docker rm -f "$cid" >/dev/null 2>&1 || true
         fi
-        if [ "$pulled" = yes ]; then
-            run_docker image rm "$img" >/dev/null 2>&1 || true
+        if [ -n "$pulled_img" ]; then
+            run_docker image rm "$pulled_img" >/dev/null 2>&1 || true
         fi
     }
     trap cleanup_pull EXIT
-    if ! run_docker image inspect "$img" >/dev/null 2>&1; then
-        if ! run_docker pull --quiet "$img" >/dev/null; then
-            echo "upgrade: docker pull $img failed on host" >&2
+    if ! run_docker image inspect "$active_img" >/dev/null 2>&1; then
+        if run_docker_pull "$pull_timeout" "$active_img"; then
+            pulled_img=$active_img
+        elif [ -n "$fallback_img" ]; then
+            echo "upgrade: docker pull $active_img failed or timed out (${pull_timeout}s); trying $fallback_img" >&2
+            active_img=$fallback_img
+            if ! run_docker image inspect "$active_img" >/dev/null 2>&1; then
+                if ! run_docker_pull "$pull_timeout" "$active_img"; then
+                    echo "upgrade: docker pull $active_img failed or timed out (${pull_timeout}s) on host" >&2
+                    exit 75
+                fi
+                pulled_img=$active_img
+            fi
+        else
+            echo "upgrade: docker pull $active_img failed or timed out (${pull_timeout}s) on host" >&2
             exit 75
         fi
-        pulled=yes
     fi
     tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/agent-board-upgrade.XXXXXX") ||
         fail "mktemp failed while staging board binary"
-    cid=$(run_docker create "$img" 2>/dev/null) || {
-        echo "upgrade: docker create $img failed on host" >&2
+    cid=$(run_docker create "$active_img" 2>/dev/null) || {
+        echo "upgrade: docker create $active_img failed on host" >&2
         exit 75
     }
     if ! run_docker cp "$cid:/usr/local/bin/board" "$tmp_dir/board" >&2; then
-        echo "upgrade: docker cp /usr/local/bin/board from $img failed on host" >&2
+        echo "upgrade: docker cp /usr/local/bin/board from $active_img failed on host" >&2
         exit 75
     fi
     run_docker rm -f "$cid" >/dev/null 2>&1 || true
     cid=""
     [ -s "$tmp_dir/board" ] || {
-        echo "upgrade: extracted /usr/local/bin/board from $img is empty" >&2
+        echo "upgrade: extracted /usr/local/bin/board from $active_img is empty" >&2
         exit 75
     }
     install_staged_bin "$tmp_dir/board" "$bin" "$short" "$watch"
