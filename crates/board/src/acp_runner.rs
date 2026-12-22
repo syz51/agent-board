@@ -380,29 +380,33 @@ impl AcpRunner {
             .or(rec.worktree_path.clone())
             .unwrap_or_else(|| PathBuf::from("."));
         let live_pre_restart = rec.pid.filter(|&pid| process_group_alive(Some(pid)));
-        let (state, runnable, busy, pid, pgid) = match rec.state {
-            LocalRunState::Cancelled => (RunnerState::Cancelled, false, false, None, None),
-            LocalRunState::Failed | LocalRunState::Orphaned => {
-                (RunnerState::Failed, false, false, None, None)
-            }
+        let (state, runnable, busy, runs, pid, pgid) = match rec.state {
+            LocalRunState::Cancelled => (RunnerState::Cancelled, false, false, 0, None, None),
+            LocalRunState::Failed => (RunnerState::Failed, false, false, 0, None, None),
+            LocalRunState::Orphaned => (RunnerState::Gone, false, false, 0, None, None),
+            LocalRunState::Finished => (RunnerState::Idle, true, false, 1, None, None),
             LocalRunState::Running | LocalRunState::Starting | LocalRunState::Intent
                 if live_pre_restart.is_some() =>
             {
                 // A process from before restart is still running in its own process group.
-                // Keep its pgid so cancel() terminates it cleanly, and refuse concurrent
-                // respawn in send() until it finishes or is cancelled.
+                // Keep its pgid so cancel()/close() terminates it cleanly, and refuse concurrent
+                // respawn in send() until it finishes or is cancelled. Keep `runs = 0` because
+                // the pre-restart turn never reached `LocalRunState::Finished`.
                 (
                     RunnerState::Running,
                     false,
                     true,
+                    0,
                     live_pre_restart,
                     live_pre_restart,
                 )
             }
-            LocalRunState::Finished
-            | LocalRunState::Running
-            | LocalRunState::Starting
-            | LocalRunState::Intent => (RunnerState::Idle, true, false, None, None),
+            LocalRunState::Running | LocalRunState::Starting | LocalRunState::Intent => {
+                // Pre-restart process is dead without reaching `LocalRunState::Finished`:
+                // never map an interrupted run to `Idle(runs=1)` (which `renew_runs` would
+                // misclassify as `Succeeded`).
+                (RunnerState::Gone, false, false, 0, None, None)
+            }
         };
         let active_session_id = rec.session_id.unwrap_or_else(|| handle.native_id.clone());
         // Preserve strictly monotonic event sequence numbers across daemon restarts so
@@ -452,7 +456,7 @@ impl AcpRunner {
                 state,
                 runnable,
                 busy,
-                runs: 1,
+                runs,
                 pid,
                 pgid,
                 next_seq: persisted_seq.saturating_add(1).max(1),
@@ -3685,5 +3689,97 @@ done
                 reasoning_tokens: 80,
             })
         );
+    }
+
+    #[tokio::test]
+    async fn recover_slot_from_db_maps_dead_in_flight_rows_to_gone_not_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let db = LocalDb::open_for_home(&home).unwrap();
+        let now: Timestamp = "2026-11-30T12:00:00Z".parse().unwrap();
+        let board: BoardSlug = "agent-board".parse().unwrap();
+
+        for (run_id, session_id, state) in [
+            ("run-dead-intent", "sess-dead-intent", LocalRunState::Intent),
+            (
+                "run-dead-starting",
+                "sess-dead-starting",
+                LocalRunState::Starting,
+            ),
+            (
+                "run-dead-running",
+                "sess-dead-running",
+                LocalRunState::Running,
+            ),
+            (
+                "run-dead-orphaned",
+                "sess-dead-orphaned",
+                LocalRunState::Orphaned,
+            ),
+            ("run-clean-done", "sess-clean-done", LocalRunState::Finished),
+        ] {
+            db.upsert_local_run(&LocalRunRecord {
+                run_id: run_id.to_owned(),
+                task_id: None,
+                board: board.clone(),
+                kind: "review".to_owned(),
+                runner: "acp".to_owned(),
+                session_id: Some(session_id.to_owned()),
+                worktree_path: Some(dir.path().to_path_buf()),
+                branch: None,
+                cost_units: 2,
+                // Dead PID (never alive in test).
+                pid: if state == LocalRunState::Finished {
+                    None
+                } else {
+                    Some(999_999)
+                },
+                state,
+                lease_expires_at: None,
+                created_at: now,
+                updated_at: now,
+                meta_json: None,
+            })
+            .unwrap();
+        }
+
+        let runner = AcpRunner::new(AcpRunnerConfig::default(), home, db);
+        for session_id in [
+            "sess-dead-intent",
+            "sess-dead-starting",
+            "sess-dead-running",
+            "sess-dead-orphaned",
+        ] {
+            let handle = RunHandle::new("acp", session_id);
+            let status = runner.status(&handle).await.unwrap();
+            assert_eq!(
+                status.state,
+                RunnerState::Gone,
+                "dead pre-restart {session_id} must map to Gone, not Idle: {status:?}"
+            );
+            assert!(!status.runnable, "{session_id} must not be runnable");
+            assert!(!status.busy, "{session_id} must not be busy");
+            assert_eq!(
+                status.runs,
+                Some(0),
+                "dead pre-restart {session_id} must report runs=Some(0): {status:?}"
+            );
+            assert!(
+                runner
+                    .send(&handle, &SteerMessage::new("should fail"))
+                    .await
+                    .is_err(),
+                "dead pre-restart {session_id} must reject send()"
+            );
+        }
+
+        let clean = runner
+            .status(&RunHandle::new("acp", "sess-clean-done"))
+            .await
+            .unwrap();
+        assert_eq!(clean.state, RunnerState::Idle);
+        assert!(clean.runnable);
+        assert!(!clean.busy);
+        assert_eq!(clean.runs, Some(1));
     }
 }
