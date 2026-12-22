@@ -5379,3 +5379,131 @@ fn feedback_guards_bare_subcommand_words_and_allows_explicit_reports() {
     }
     assert_eq!(e.stub.requests_to("POST /v1/feedback").len(), 4);
 }
+
+#[test]
+fn done_accepts_positional_summary_and_note_alias_and_rejects_duplicates() {
+    let e = env();
+    let detail = TaskDetail {
+        task: task_fixture("factory-12", "Do it"),
+        notes: vec![],
+        evidence: vec![],
+        blocks: vec![],
+        children: vec![],
+        child_tasks: vec![],
+        history: vec![],
+        handles: Default::default(),
+    };
+    e.stub.on("GET /v1/tasks/factory-12", &detail);
+    e.stub.on(
+        "POST /v1/tasks/factory-12/done",
+        task_fixture("factory-12", "Do it"),
+    );
+
+    // Positional summary before flags, after flags, `--summary`, and `--note` all send
+    // the exact same wire payload.
+    let out_pos = e.run(&[
+        "done",
+        "factory-12",
+        "Shipped the fix",
+        "--commit",
+        "4e1c2ab",
+    ]);
+    assert!(out_pos.status.success(), "{}", stderr(&out_pos));
+
+    let out_flag = e.run(&[
+        "done",
+        "factory-12",
+        "--commit",
+        "4e1c2ab",
+        "--summary",
+        "Shipped the fix",
+    ]);
+    assert!(out_flag.status.success(), "{}", stderr(&out_flag));
+
+    let out_trailing = e.run(&[
+        "done",
+        "factory-12",
+        "--commit",
+        "4e1c2ab",
+        "Shipped the fix",
+    ]);
+    assert!(out_trailing.status.success(), "{}", stderr(&out_trailing));
+
+    let out_note = e.run(&[
+        "done",
+        "factory-12",
+        "--commit",
+        "4e1c2ab",
+        "--note",
+        "Shipped the fix",
+    ]);
+    assert!(out_note.status.success(), "{}", stderr(&out_note));
+
+    let reqs = e.stub.requests_to("POST /v1/tasks/factory-12/done");
+    assert_eq!(reqs.len(), 4);
+    let expected = json!({
+        "agent": ME,
+        "version": 3,
+        "evidence": [{"kind": "commit", "value": "4e1c2ab", "exit_code": null}],
+        "summary": "Shipped the fix",
+    });
+    for (idx, req) in reqs.iter().enumerate() {
+        assert_eq!(req.body, expected, "request {idx}");
+    }
+
+    // Passing both positional summary and `--summary` (or `--note`) is rejected with a
+    // clear error before any server call.
+    e.stub.clear();
+    for bad in [
+        &[
+            "done",
+            "factory-12",
+            "pos summary",
+            "--summary",
+            "flag summary",
+            "--commit",
+            "4e1c2ab",
+        ][..],
+        &[
+            "done",
+            "factory-12",
+            "--summary",
+            "flag summary",
+            "pos summary",
+            "--commit",
+            "4e1c2ab",
+        ],
+        &[
+            "done",
+            "factory-12",
+            "pos summary",
+            "--note",
+            "flag summary",
+            "--commit",
+            "4e1c2ab",
+        ],
+    ] {
+        let out = e.run(bad);
+        assert_eq!(out.status.code(), Some(2), "{bad:?}");
+        let err = stderr(&out);
+        assert!(
+            err.contains("cannot be used with") && err.contains("--summary"),
+            "{bad:?}: {err}"
+        );
+    }
+    assert!(
+        e.stub.requests().is_empty(),
+        "duplicate summary must fail before any server call: {:?}",
+        e.stub.requests()
+    );
+
+    // Over-long positional summary is refused before sending and reported like `--summary`.
+    let out = e.run(&["done", "factory-12", &"x".repeat(1501), "--pr", "x"]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(
+        err.contains("summary is 1501 characters; the limit is 1500 (not sent)"),
+        "{err}"
+    );
+    assert_only_the_refusal_was_sent(&e, &["done", "factory-12", "<long>", "--pr", "x"]);
+}
