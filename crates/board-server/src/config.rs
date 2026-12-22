@@ -562,12 +562,12 @@ impl Default for Settings {
             snapshot_ready_items: 3,
             snapshot_recent_items: 3,
             snapshot_peer_items: 8,
-            title_chars: 120,
-            note_chars: 1500,
-            handoff_field_chars: 600,
-            handoff_now_chars: 800,
+            title_chars: 300,
+            note_chars: 16000,
+            handoff_field_chars: 2000,
+            handoff_now_chars: 4000,
             question_chars: 1500,
-            body_chars: 6000,
+            body_chars: 32000,
             feedback_board: "board-feedback".parse().expect("a valid slug"),
             signal_min_reports: 3,
             signal_min_agents: 2,
@@ -937,17 +937,17 @@ mod tests {
                 d.question_chars,
                 d.body_chars,
             ),
-            (120, 1500, 800, 600, 1500, 6000)
+            (300, 16000, 4000, 2000, 1500, 32000)
         );
-        assert_eq!(d.handoff_now_max(), 800);
+        assert_eq!(d.handoff_now_max(), 4000);
         let raised =
-            ServerConfig::from_toml("db = \"b\"\n[defaults]\nhandoff_field_chars = 1000").unwrap();
-        assert_eq!(raised.defaults.handoff_now_max(), 1000);
+            ServerConfig::from_toml("db = \"b\"\n[defaults]\nhandoff_field_chars = 5000").unwrap();
+        assert_eq!(raised.defaults.handoff_now_max(), 5000);
         let own = ServerConfig::from_toml(
-            "db = \"b\"\n[defaults]\nhandoff_field_chars = 400\nhandoff_now_chars = 900",
+            "db = \"b\"\n[defaults]\nhandoff_field_chars = 1500\nhandoff_now_chars = 4500",
         )
         .unwrap();
-        assert_eq!(own.defaults.handoff_now_max(), 900);
+        assert_eq!(own.defaults.handoff_now_max(), 4500);
     }
 
     #[test]
