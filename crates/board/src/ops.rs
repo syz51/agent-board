@@ -888,7 +888,10 @@ pub async fn task_add(ctx: &Ctx, new: NewTask) -> Result<Output> {
         task
     };
     Ok(Output::new(
-        format!("added and claimed {}{duplicates}", render::task_line(&task)),
+        format!(
+            "added and claimed {}{duplicates}\n{CLAIM_HANDOFF_REMINDER}",
+            render::task_line(&task)
+        ),
         &task,
     ))
 }
@@ -1020,6 +1023,8 @@ pub async fn task_action(ctx: &Ctx, id: &TaskId, action: &str) -> Result<Output>
         };
         text.push('\n');
         text.push_str(&notes);
+        text.push('\n');
+        text.push_str(CLAIM_HANDOFF_REMINDER);
     }
     Ok(Output::new(text, &task))
 }
@@ -1254,6 +1259,12 @@ pub async fn task_done(
 /// work around these and count them as solved, so they filed them only when the owner asked.
 /// It asks for no reply of its own.
 const DONE_REMINDER: &str = "File now what remains, unless it is on the board: a sub-task for this task's remaining scope, a Proposal: task for work you found outside it, a blocked task with an ask for the user's part. Then go back over this task's tool calls: report with feedback each problem a tool, hook, instruction or setup gave you that you have not reported, also one you worked around, and file a Proposal: task for each step you did by hand that a tool should do. Name each open item's id in your final reply.";
+
+/// The last line of a claim's text (`task_claim`, `task_add claim=true`, `board approved
+/// take`): tells the agent at claim time that a handoff is due while the task stays in
+/// `doing`, so it writes or updates its handoff while working instead of learning only at a
+/// later heartbeat or turn end that it has no handoff or that its handoff predates the claim.
+const CLAIM_HANDOFF_REMINDER: &str = "Handoff due before the turn ends while this task stays in doing: call handoff_set (now, next, blockers) so a later session can resume.";
 
 /// The last line of a release's text ([`released`]): as [`DONE_REMINDER`], but what remains
 /// of a released task's own steps stays in it, so it asks for a note of the steps done and
@@ -2298,7 +2309,7 @@ pub async fn task_approved_take(ctx: &Ctx, id: &TaskId, said: String) -> Result<
     let task = ctx.client.approved_take_task(id, &body).await?;
     Ok(Output::new(
         format!(
-            "took {} into doing as the user approved; the event log records you and their words",
+            "took {} into doing as the user approved; the event log records you and their words\n{CLAIM_HANDOFF_REMINDER}",
             task.id
         ),
         &task,
