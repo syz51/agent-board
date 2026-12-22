@@ -123,12 +123,12 @@ jobs:
 
   # On scheduled or manual main runs: publish the image of that commit as `sha-<commit>`
   # with build provenance, so deploy/upgrade.sh pulls it by digest instead of building on
-  # the server. It runs after every other check passes, is built without the shared cache
-  # for linux/amd64 only (a server on another platform upgrades with --build), and is smoke
-  # tested before it is pushed.
+  # the server. Uses explicit `!cancelled()` + direct `needs.*.result == 'success'` checks
+  # because GitHub Actions' implicit `success()` inspects transitive ancestors and falsely
+  # skips `image` on `workflow_dispatch` when `gate` is skipped.
   image:
     needs: [rust, web, docker]
-    if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+    if: ${{ !cancelled() && needs.rust.result == 'success' && needs.web.result == 'success' && needs.docker.result == 'success' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
