@@ -53,3 +53,4 @@ Authoritative configuration templates, scripts, and CLI options live in `deploy/
   board admin device-update mcp-http --role control --taint role=control:no_schedule
   ```
 - **Reverse-proxy security boundary:** publish ONLY the 7 OAuth/MCP/healthz routes exposed by `crates/board/src/mcp_http/mod.rs`, strip any inbound `Tailscale-User-Login` header, return `404` for every other path, and never expose port `7377` publicly.
+- **DCR abuse & storage bounds (`POST /oauth/register`):** enforces per-IP and global sliding-window rate limits (honoring `CF-Connecting-IP` only from loopback reverse proxies; `429 temporarily_unavailable` when exceeded), automatically prunes stale unused registrations without touching active-token or static clients, and enforces a hard `oauth_clients` row cap (`503 temporarily_unavailable` when full) so unauthenticated registrations cannot fill the shared `/var/lib/agent-board` volume.
