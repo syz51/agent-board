@@ -1843,7 +1843,11 @@ async fn every_route_a_client_may_name_is_routed() {
         let path = template
             .replace("{id}", "x")
             .replace("{slug}", "x")
-            .replace("{name}", "x");
+            .replace("{name}", "x")
+            .replace("{provider}", "x")
+            .replace("{account}", "x")
+            .replace("{host}", "x")
+            .replace("{job_key}", "x");
         let (status, v) = t.call(method, &path, Some(A), Some(json!({}))).await;
         assert_ne!(status.as_u16(), 405, "{route}");
         assert_ne!(v["message"], "no such endpoint", "{route}");

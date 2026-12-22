@@ -241,6 +241,7 @@ impl LocalDb {
         Ok(())
     }
 
+    #[allow(clippy::disallowed_methods)] // one-time migration wall-clock timestamp
     fn migrate_watch_json(&self, home: &Home) -> Result<()> {
         let path = home.state_dir().join(format!("{LEGACY_WATCH_NAME}.json"));
         if !path.exists() {
@@ -329,6 +330,7 @@ impl LocalDb {
         Ok(())
     }
 
+    #[allow(clippy::disallowed_methods)] // one-time migration wall-clock timestamp
     fn migrate_worktrees_json(&self, home: &Home) -> Result<()> {
         let path = home
             .state_dir()
@@ -1781,6 +1783,7 @@ fn ts_ms(ts: Timestamp) -> i64 {
     ts.timestamp_millis()
 }
 
+#[allow(clippy::disallowed_methods)] // fallback when stored ms is out of range
 fn ms_ts(ms: i64) -> Timestamp {
     Timestamp::from_timestamp_millis(ms).unwrap_or_else(Utc::now)
 }

@@ -186,6 +186,7 @@ pub(super) async fn check(
             Some(format!("T3 listed no threads within {COUNT_BUDGET:?}")),
         ),
     };
+    #[allow(clippy::disallowed_methods)] // hook wall-clock boundary
     let at = Utc::now();
     let thread = std::env::var(T3_THREAD_ENV).ok();
     let thread = thread.as_deref().map(str::trim).filter(|t| !t.is_empty());

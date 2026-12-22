@@ -1136,6 +1136,7 @@ impl FleetMcp {
         Ok(())
     }
 
+    #[allow(clippy::disallowed_methods)] // MCP HTTP tool call wall-clock boundary
     pub async fn call(&self, name: &str, args: Value) -> Result<String> {
         refuse_unknown_args(name, &args)?;
         let now = Utc::now();

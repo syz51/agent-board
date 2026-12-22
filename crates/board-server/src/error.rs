@@ -31,10 +31,15 @@ impl Error {
         message: impl Into<String>,
         next: impl Into<String>,
     ) -> Self {
+        let next = next.into();
+        debug_assert!(
+            !next.trim().is_empty(),
+            "ApiError.next must tell the caller what to do next"
+        );
         Self::Api(Box::new(ApiError {
             code,
             message: message.into(),
-            next: Some(next.into()),
+            next: Some(next),
         }))
     }
 

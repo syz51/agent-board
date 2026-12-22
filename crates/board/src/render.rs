@@ -57,6 +57,7 @@ pub fn title(text: &str) -> String {
 }
 
 /// `3m ago`, `2h ago`, `4d ago`, or `in 5m` for future times.
+#[allow(clippy::disallowed_methods)] // CLI relative-time rendering wall-clock boundary
 pub fn ago(at: Timestamp) -> String {
     ago_at(at, Utc::now())
 }
@@ -94,6 +95,7 @@ pub fn task_line(task: &Task) -> String {
 }
 
 /// [`task_line`], naming the owner as `who` gives it.
+#[allow(clippy::disallowed_methods)] // CLI task rendering wall-clock boundary
 fn task_line_as<'a>(task: &'a Task, who: impl Fn(&'a str) -> &'a str) -> String {
     let mut line = format!(
         "{} {} {} {}",
@@ -1102,6 +1104,7 @@ pub fn usage(
     lines.join("\n")
 }
 
+#[allow(clippy::disallowed_methods)] // CLI agent rendering wall-clock boundary
 pub fn agent_line(agent: &Agent) -> String {
     let mut line = format!(
         "{} {} {} {} on {}",

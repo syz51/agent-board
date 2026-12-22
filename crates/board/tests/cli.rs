@@ -1,5 +1,7 @@
 //! The CLI's requests and output, against a stub server.
 
+#![allow(clippy::disallowed_methods)]
+
 mod common;
 
 use board_proto::{
