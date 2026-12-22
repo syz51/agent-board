@@ -27,9 +27,9 @@ use crate::gh::{Checks, MergeState, PrState, PullRequest, ReviewDecision};
 
 const MAX_TRIAGE_CANDIDATES: usize = 25;
 const MAX_VERDICT_INDEX: usize = 30;
-const MAX_GOAL_DONE_ITEMS: usize = 15;
-const MAX_GOAL_DROPPED_ITEMS: usize = 10;
-const MAX_GOAL_OPEN_ITEMS: usize = 20;
+const MAX_GOAL_DONE_ITEMS: usize = 12;
+const MAX_GOAL_DROPPED_ITEMS: usize = 8;
+const MAX_GOAL_OPEN_ITEMS: usize = 15;
 const MAX_CURATE_FRONTIER: usize = 15;
 const MAX_CURATE_PROPOSALS: usize = 15;
 const MAX_CURATE_BACKLOG: usize = 20;
@@ -54,11 +54,11 @@ const TRIAGE_CANDIDATES_BUDGET: usize = 2_200;
 const TRIAGE_SETUPS_BUDGET: usize = 1_500;
 const VERDICT_INDEX_BUDGET: usize = 2_500;
 const VERDICT_GOAL_BUDGET: usize = 1_000;
-const GOAL_TEXT_BUDGET: usize = 2_000;
-const GOAL_LAST_DONE_BUDGET: usize = 1_600;
-const GOAL_DONE_BUDGET: usize = 3_000;
-const GOAL_DROPPED_BUDGET: usize = 1_400;
-const GOAL_OPEN_BUDGET: usize = 2_000;
+const GOAL_TEXT_BUDGET: usize = 1_800;
+const GOAL_LAST_DONE_BUDGET: usize = 1_500;
+const GOAL_DONE_BUDGET: usize = 2_400;
+const GOAL_DROPPED_BUDGET: usize = 1_200;
+const GOAL_OPEN_BUDGET: usize = 1_800;
 const REVIEW_CHILDREN_BUDGET: usize = 1_200;
 const REVIEW_ACCEPTANCE_BUDGET: usize = 1_200;
 const REVIEW_BODY_BUDGET: usize = 2_200;
@@ -330,7 +330,11 @@ pub(crate) fn format_goal_context_with_dropped(
     }
 
     let done_maybe_cut = recent_done.len() >= TASKS_LIMIT_MAX as usize;
-    let mut done_sorted: Vec<&Task> = recent_done.iter().collect();
+    let last_done_id = last_done.map(|d| &d.task.id);
+    let mut done_sorted: Vec<&Task> = recent_done
+        .iter()
+        .filter(|t| last_done_id.is_none_or(|id| &t.id != id))
+        .collect();
     done_sorted.sort_by(|a, b| {
         b.updated_at
             .cmp(&a.updated_at)
@@ -430,8 +434,18 @@ pub(crate) fn format_goal_context_with_dropped(
         let mut section = format!("\n### Open/active tasks (up to {MAX_GOAL_OPEN_ITEMS})\n");
         for task in open_sorted {
             let tag = if task.proposal { " proposal" } else { "" };
+            let reason = if task.status == TaskStatus::Blocked {
+                task.blocked_reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!(" — {}", one_line(s, 100)))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             let line = format!(
-                "- {} [{} {}{tag}] {}\n",
+                "- {} [{} {}{tag}] {}{reason}\n",
                 task.id,
                 status_str(task.status),
                 priority_str(task.priority),
@@ -2457,17 +2471,21 @@ channel = "board"
         };
         let mut done_a = make_task("factory-10", "Older done", TaskStatus::Done);
         done_a.updated_at = ts("2026-11-23T10:00:00Z");
-        let mut done_b = make_task("factory-11", "Newest done", TaskStatus::Done);
-        done_b.updated_at = ts("2026-11-24T12:00:00Z");
-        done_b.summary = Some("Merged PR #42".to_owned());
-        let open_blocked = make_task("factory-12", "Waiting on user", TaskStatus::Blocked);
+        let mut done_b = make_task("factory-11", "Middle done", TaskStatus::Done);
+        done_b.updated_at = ts("2026-11-24T10:00:00Z");
+        done_b.summary = Some("Merged PR #41".to_owned());
+        let mut done_c = make_task("factory-12", "Newest done", TaskStatus::Done);
+        done_c.updated_at = ts("2026-11-24T12:00:00Z");
+        done_c.summary = Some("Merged PR #42".to_owned());
+        let mut open_blocked = make_task("factory-13", "Waiting on user", TaskStatus::Blocked);
+        open_blocked.blocked_reason = Some("Needs API key rotation decision".to_owned());
         board.counts.blocked = 1;
 
         let mut last_done_detail = TaskDetail {
-            task: done_b.clone(),
+            task: done_c.clone(),
             notes: vec![Note {
                 id: 1,
-                task: done_b.id.clone(),
+                task: done_c.id.clone(),
                 agent: "t3:judge".parse().unwrap(),
                 kind: NoteKind::Decision,
                 text: "goal review: no new tasks needed".to_owned(),
@@ -2483,7 +2501,7 @@ channel = "board"
         let text = format_goal_context(
             &board,
             Some(&last_done_detail),
-            &[done_a, done_b],
+            &[done_a, done_b, done_c],
             &[open_blocked],
         );
         assert!(
@@ -2491,7 +2509,7 @@ channel = "board"
             "{text}"
         );
         assert!(
-            text.contains("### Last finished task (factory-11)"),
+            text.contains("### Last finished task (factory-12)"),
             "{text}"
         );
         assert!(text.contains("goal review: no new tasks needed"), "{text}");
@@ -2499,14 +2517,25 @@ channel = "board"
             text.contains("open 2 · doing 0 · blocked 1 · review 0 · done 12 · ready 1 (auto 0)"),
             "{text}"
         );
+        // `last_done` (factory-12) is not duplicated inside Recently finished tasks.
+        assert!(
+            !text.contains("- factory-12 [p2] Newest done"),
+            "last_done should not be duplicated in recently finished list: {text}"
+        );
         let pos_b = text
-            .find("factory-11 [p2] Newest done — Merged PR #42")
+            .find("factory-11 [p2] Middle done — Merged PR #41")
             .unwrap();
         let pos_a = text.find("factory-10 [p2] Older done").unwrap();
         assert!(pos_b < pos_a, "newest done task must appear first: {text}");
         assert!(
-            text.contains("factory-12 [blocked p2] Waiting on user"),
+            text.contains(
+                "factory-13 [blocked p2] Waiting on user — Needs API key rotation decision"
+            ),
             "{text}"
+        );
+        assert!(
+            text.chars().count() <= SOFT_TOTAL_BUDGET,
+            "goal prepack should stay inside SOFT_TOTAL_BUDGET"
         );
 
         // Even with >25 done tasks where a lower-numbered task finished last, the explicit
@@ -2812,7 +2841,7 @@ channel = "board"
             &[],
         );
         assert!(
-            text.contains("### Recently dropped tasks (14d, up to 10 — audit for mistaken drops)"),
+            text.contains("### Recently dropped tasks (14d, up to 8 — audit for mistaken drops)"),
             "{text}"
         );
         assert!(
@@ -2826,6 +2855,91 @@ channel = "board"
         assert!(
             pos_new < pos_old,
             "newest dropped task must sort first: {text}"
+        );
+
+        // Even when every section is maximally filled, `format_goal_context_with_dropped`
+        // stays within `SOFT_TOTAL_BUDGET` so `append_prepacked_context` never truncates
+        // the trailing `Open/active tasks` section.
+        let mut big_board = board;
+        big_board.goal = "Goal sentence with concrete milestone details. ".repeat(60);
+        let big_done: Vec<Task> = (1..=25)
+            .map(|n| {
+                let mut t = make_task(
+                    &format!("factory-{n}"),
+                    &format!("Completed task {n} {}", "detail ".repeat(15)),
+                    TaskStatus::Done,
+                );
+                t.summary = Some("Merged pull request with detailed verification. ".repeat(5));
+                t
+            })
+            .collect();
+        let big_dropped: Vec<Task> = (26..=45)
+            .map(|n| {
+                let mut t = make_task(
+                    &format!("factory-{n}"),
+                    &format!("Dropped proposal {n} {}", "context ".repeat(15)),
+                    TaskStatus::Dropped,
+                );
+                t.updated_at = now - TimeDelta::days(1);
+                t
+            })
+            .collect();
+        let big_open: Vec<Task> = (46..=70)
+            .map(|n| {
+                let mut t = make_task(
+                    &format!("factory-{n}"),
+                    &format!("Open or blocked task {n} {}", "scope ".repeat(15)),
+                    if n <= 49 {
+                        TaskStatus::Open
+                    } else {
+                        TaskStatus::Blocked
+                    },
+                );
+                if n == 50 {
+                    t.blocked_reason = Some("Waiting for external credential rotation".to_owned());
+                }
+                t
+            })
+            .collect();
+        let big_last = TaskDetail {
+            task: big_done[0].clone(),
+            notes: vec![Note {
+                id: 1,
+                task: big_done[0].id.clone(),
+                agent: "t3:worker".parse().unwrap(),
+                kind: NoteKind::Decision,
+                text: "decision detail ".repeat(80),
+                at: now,
+            }],
+            evidence: Vec::new(),
+            blocks: Vec::new(),
+            history: Vec::new(),
+            children: Vec::new(),
+            child_tasks: Vec::new(),
+            handles: BTreeMap::new(),
+        };
+        let bounded = format_goal_context_with_dropped(
+            &big_board,
+            Some(&big_last),
+            &big_done,
+            &big_dropped,
+            Some(now - TimeDelta::days(14)),
+            &big_open,
+        );
+        assert!(
+            bounded.chars().count() <= SOFT_TOTAL_BUDGET,
+            "full goal prepack exceeded SOFT_TOTAL_BUDGET ({} > {SOFT_TOTAL_BUDGET})",
+            bounded.chars().count()
+        );
+        let wrapped = crate::brief::append_prepacked_context(String::new(), &bounded);
+        assert!(
+            !wrapped.contains("... [truncated]"),
+            "goal prepack must fit inside PREPACKED_CONTEXT_CHARS_MAX without tail truncation"
+        );
+        assert!(
+            wrapped.contains("factory-50 [blocked p2]")
+                && wrapped.contains("Waiting for external credential rotation"),
+            "trailing Open/active tasks and blocked reason must survive intact: {wrapped}"
         );
     }
 }

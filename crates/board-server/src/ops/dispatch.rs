@@ -2166,6 +2166,11 @@ fn enumerate_candidates(
         let Some((last_done_at, last_done_task)) = latest_board_task_done(cx, slug)? else {
             continue;
         };
+        if let Some(ref tid) = last_done_task
+            && task_has_goal_review_note_since(cx, tid, last_done_at)?
+        {
+            continue;
+        }
         let (last_goal_started_at, last_goal_at) = latest_board_goal_review_times(cx, slug)?;
         if last_goal_started_at.is_some_and(|g| g >= last_done_at) {
             continue;
@@ -2771,21 +2776,46 @@ fn latest_board_task_done(
         .optional()?)
 }
 
-/// Returns `(started_ms, completed_ms)` of the latest succeeded goal review on `board`,
-/// combining managed `runs` (`COALESCE(started_at, created_at)` and
-/// `COALESCE(ended_at, started_at, created_at)`) with legacy `board_updated` goal events in
-/// two queries total.
+/// Whether `task` already has a `goal review:` decision note recorded at or after `since_ms`
+/// (e.g. from a manual review or a managed goal run that posted its note before being orphaned).
+fn task_has_goal_review_note_since(cx: &Ctx<'_>, task: &TaskId, since_ms: i64) -> Result<bool> {
+    Ok(cx
+        .db
+        .prepare_cached(
+            "SELECT EXISTS ( \
+                 SELECT 1 FROM notes \
+                 WHERE task = ?1 AND kind = 'decision' AND at >= ?2 \
+                   AND lower(ltrim(text)) LIKE 'goal review:%' \
+             )",
+        )?
+        .query_row(params![task.as_str(), since_ms], |r| r.get(0))?)
+}
+
+/// Returns `(last_succeeded_started_ms, last_cooldown_ms)` for goal reviews on `board`:
+/// - `last_succeeded_started_ms` combines succeeded managed `goal` runs
+///   (`COALESCE(started_at, created_at)`) with legacy `board_updated` goal events so
+///   `task_done` freshness skips only already-covered completions without permanently
+///   swallowing completions after a failed or orphaned run.
+/// - `last_cooldown_ms` enforces `goal_review_every_secs` across succeeded, orphaned,
+///   preempted, and started (`started_at IS NOT NULL`) failed/cancelled managed `goal` runs
+///   (`COALESCE(ended_at, started_at, created_at)`), legacy `board_updated` goal events, and
+///   `goal review:` decision notes on the board, while leaving unstarted pre-run failures or
+///   cancellations (`started_at IS NULL`, 0 LLM tokens) to fast `spawn_backoff` / sibling hosts.
 fn latest_board_goal_review_times(
     cx: &Ctx<'_>,
     board: &BoardSlug,
 ) -> Result<(Option<i64>, Option<i64>)> {
-    let (run_started, run_completed): (Option<i64>, Option<i64>) = cx
+    let (run_started, run_cooldown): (Option<i64>, Option<i64>) = cx
         .db
         .prepare_cached(
-            "SELECT MAX(COALESCE(started_at, created_at)), \
-                    MAX(COALESCE(ended_at, started_at, created_at)) \
+            "SELECT \
+                 MAX(CASE WHEN state = 'succeeded' \
+                     THEN COALESCE(started_at, created_at) END), \
+                 MAX(CASE WHEN state IN ('succeeded', 'orphaned', 'preempted') \
+                               OR (state IN ('failed', 'cancelled') AND started_at IS NOT NULL) \
+                     THEN COALESCE(ended_at, started_at, created_at) END) \
              FROM runs \
-             WHERE board = ?1 AND kind = 'goal' AND state = 'succeeded'",
+             WHERE board = ?1 AND kind = 'goal'",
         )?
         .query_row([board.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))?;
     let event_at: Option<i64> = cx
@@ -2796,11 +2826,23 @@ fn latest_board_goal_review_times(
                AND json_extract(payload, '$.kind') = 'goal'",
         )?
         .query_row([board.as_str()], |r| r.get(0))?;
+    let note_at: Option<i64> = cx
+        .db
+        .prepare_cached(
+            "SELECT MAX(n.at) FROM notes n \
+             JOIN tasks t ON t.id = n.task \
+             WHERE t.board = ?1 AND n.kind = 'decision' \
+               AND lower(ltrim(n.text)) LIKE 'goal review:%'",
+        )?
+        .query_row([board.as_str()], |r| r.get(0))?;
     let merge = |a: Option<i64>, b: Option<i64>| match (a, b) {
         (Some(x), Some(y)) => Some(x.max(y)),
         (x, y) => x.or(y),
     };
-    Ok((merge(run_started, event_at), merge(run_completed, event_at)))
+    Ok((
+        merge(run_started, event_at),
+        merge(merge(run_cooldown, event_at), note_at),
+    ))
 }
 
 /// Worker review-backlog cap for a board (`max(3, parallel_tasks * 2)`).

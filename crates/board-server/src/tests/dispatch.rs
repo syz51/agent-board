@@ -3966,6 +3966,358 @@ async fn goal_review_honors_start_time_and_per_board_interval() {
 }
 
 #[tokio::test]
+async fn goal_review_cooldown_counts_started_non_succeeded_runs_and_notes() {
+    let t = T::new();
+    let tok_a = create_device(&t, "runner-goal-a").await;
+    let tok_b = create_device(&t, "runner-goal-b").await;
+    t.register(WORKER, Some(REPO), None).await;
+
+    t.ok(
+        "POST",
+        "/v1/boards",
+        None,
+        Some(json!({
+            "slug": "goal-cool",
+            "title": "Goal Cooldown",
+            "goal": "Ship zero-waste goal reviews",
+            "autopilot": true,
+            "repos": [REPO]
+        })),
+    )
+    .await;
+    let updated = t
+        .ok(
+            "PATCH",
+            "/v1/boards/goal-cool",
+            None,
+            Some(json!({ "goal_review_every_secs": 21_600 })),
+        )
+        .await;
+    assert_eq!(updated["goal_review_every_secs"], 21_600);
+
+    let t1 = t.task(WORKER, "goal-cool", "Initial done task").await;
+    assert_eq!(t.claim(WORKER, &t1).await.0, 200);
+    assert_eq!(t.done(WORKER, &t1, check(0)).await.0.as_u16(), 200);
+
+    let claim_goal = |dev: &str| {
+        json!({
+            "device": dev,
+            "free_units": 4,
+            "runners": ["acp"],
+            "repos": [REPO],
+            "supported_kinds": ["goal"]
+        })
+    };
+
+    // 1. Started `failed` goal run must engage the 6h `goal_review_every_secs` cooldown,
+    //    then allow retry once 6h elapse (without permanently suppressing `t1`).
+    let (s, r) = claim_as(&t, &tok_a, claim_goal("runner-goal-a")).await;
+    assert_eq!(s, 200, "{r}");
+    let g1 = r["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_a,
+            "PATCH",
+            &format!("/v1/runs/{g1}"),
+            None,
+            Some(json!({ "state": "running" })),
+        )
+        .await
+        .0,
+        200
+    );
+    t.advance(TimeDelta::minutes(10));
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_a,
+            "PATCH",
+            &format!("/v1/runs/{g1}"),
+            None,
+            Some(json!({ "state": "failed", "reason": "turn timeout" })),
+        )
+        .await
+        .0,
+        200
+    );
+    // 94 minutes later: must still be throttled inside 6h cooldown.
+    t.advance(TimeDelta::minutes(94));
+    let (s, r) = claim_as(&t, &tok_a, claim_goal("runner-goal-a")).await;
+    assert_eq!(s, 200, "{r}");
+    assert!(
+        r["claimed"].as_array().unwrap().is_empty(),
+        "started failed goal run must enforce 6h cooldown: {r}"
+    );
+    // Past 6h from g1 completion: retry becomes eligible.
+    t.advance(TimeDelta::minutes(266));
+    let (s, r) = claim_as(&t, &tok_a, claim_goal("runner-goal-a")).await;
+    assert_eq!(s, 200, "{r}");
+    let g2 = r["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_ne!(g2, g1);
+
+    // 2. `orphaned` goal run (expired lease) must also enforce 6h cooldown.
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_a,
+            "PATCH",
+            &format!("/v1/runs/{g2}"),
+            None,
+            Some(json!({ "state": "running" })),
+        )
+        .await
+        .0,
+        200
+    );
+    t.advance(TimeDelta::minutes(5));
+    let swept = t
+        .state
+        .write(crate::ops::runs::sweep_expired)
+        .await
+        .unwrap();
+    assert_eq!(swept, 1);
+    t.advance(TimeDelta::minutes(94));
+    let (s, r) = claim_as(&t, &tok_a, claim_goal("runner-goal-a")).await;
+    assert_eq!(s, 200, "{r}");
+    assert!(
+        r["claimed"].as_array().unwrap().is_empty(),
+        "orphaned goal run must enforce 6h cooldown: {r}"
+    );
+    t.advance(TimeDelta::minutes(266));
+    let (s, r) = claim_as(&t, &tok_a, claim_goal("runner-goal-a")).await;
+    assert_eq!(s, 200, "{r}");
+    let g3 = r["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+
+    // 3. `preempted` goal run must enforce 6h cooldown.
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_a,
+            "PATCH",
+            &format!("/v1/runs/{g3}"),
+            None,
+            Some(json!({ "state": "running" })),
+        )
+        .await
+        .0,
+        200
+    );
+    t.advance(TimeDelta::minutes(2));
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_a,
+            "PATCH",
+            &format!("/v1/runs/{g3}"),
+            None,
+            Some(json!({ "state": "preempted", "reason": "host reboot" })),
+        )
+        .await
+        .0,
+        200
+    );
+    t.advance(TimeDelta::minutes(94));
+    let (s, r) = claim_as(&t, &tok_a, claim_goal("runner-goal-a")).await;
+    assert_eq!(s, 200, "{r}");
+    assert!(
+        r["claimed"].as_array().unwrap().is_empty(),
+        "preempted goal run must enforce 6h cooldown: {r}"
+    );
+    t.advance(TimeDelta::minutes(266));
+    let (s, r) = claim_as(&t, &tok_a, claim_goal("runner-goal-a")).await;
+    assert_eq!(s, 200, "{r}");
+    let g4 = r["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+
+    // 4. Started `cancelled` goal run must enforce 6h cooldown.
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_a,
+            "PATCH",
+            &format!("/v1/runs/{g4}"),
+            None,
+            Some(json!({ "state": "running" })),
+        )
+        .await
+        .0,
+        200
+    );
+    t.advance(TimeDelta::minutes(2));
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_a,
+            "PATCH",
+            &format!("/v1/runs/{g4}"),
+            None,
+            Some(json!({ "state": "cancelled", "reason": "operator cancelled" })),
+        )
+        .await
+        .0,
+        200
+    );
+    t.advance(TimeDelta::minutes(94));
+    let (s, r) = claim_as(&t, &tok_a, claim_goal("runner-goal-a")).await;
+    assert_eq!(s, 200, "{r}");
+    assert!(
+        r["claimed"].as_array().unwrap().is_empty(),
+        "started cancelled goal run must enforce 6h cooldown: {r}"
+    );
+    t.advance(TimeDelta::minutes(266));
+
+    // 5. Unstarted pre-run `cancelled` (e.g. missing local project) and unstarted pre-run
+    //    `failed` (0-token spawn failure) must NOT lock healthy sibling runners out for 6h.
+    let (s, r) = claim_as(&t, &tok_a, claim_goal("runner-goal-a")).await;
+    assert_eq!(s, 200, "{r}");
+    let g5 = r["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_a,
+            "PATCH",
+            &format!("/v1/runs/{g5}"),
+            None,
+            Some(json!({ "state": "starting" })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_a,
+            "PATCH",
+            &format!("/v1/runs/{g5}"),
+            None,
+            Some(json!({ "state": "cancelled", "reason": "project missing locally" })),
+        )
+        .await
+        .0,
+        200
+    );
+    let (s, r) = claim_as(&t, &tok_a, claim_goal("runner-goal-a")).await;
+    assert_eq!(s, 200, "{r}");
+    let g6 = r["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_a,
+            "PATCH",
+            &format!("/v1/runs/{g6}"),
+            None,
+            Some(json!({ "state": "starting" })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_a,
+            "PATCH",
+            &format!("/v1/runs/{g6}"),
+            None,
+            Some(json!({ "state": "failed", "reason": "spawn binary missing" })),
+        )
+        .await
+        .0,
+        200
+    );
+    // Healthy sibling device `runner-goal-b` can claim immediately without waiting 6h.
+    let (s, r) = claim_as(&t, &tok_b, claim_goal("runner-goal-b")).await;
+    assert_eq!(s, 200, "{r}");
+    assert_eq!(
+        r["claimed"][0]["run"]["kind"], "goal",
+        "unstarted spawn failure on runner-a must not 6h-cooldown runner-b: {r}"
+    );
+    let g7 = r["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+
+    // 6. If a goal judge records a `goal review:` decision note on `t1` before its run is
+    //    orphaned, `t1` must NOT re-trigger even after 6h elapse; and a subsequent `t2` done
+    //    within 6h of a manual `goal review:` note must still honor the 6h cooldown.
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_b,
+            "PATCH",
+            &format!("/v1/runs/{g7}"),
+            None,
+            Some(json!({ "state": "running" })),
+        )
+        .await
+        .0,
+        200
+    );
+    t.advance(TimeDelta::minutes(1));
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{t1}/notes"),
+        Some(WORKER),
+        Some(json!({
+            "agent": WORKER,
+            "kind": "decision",
+            "text": "goal review: no new tasks needed"
+        })),
+    )
+    .await;
+    t.advance(TimeDelta::minutes(5));
+    let swept = t
+        .state
+        .write(crate::ops::runs::sweep_expired)
+        .await
+        .unwrap();
+    assert_eq!(swept, 1);
+    // Advance 7h past cooldown: `t1` already has a `goal review:` note, so no duplicate run.
+    t.advance(TimeDelta::hours(7));
+    let (s, r) = claim_as(&t, &tok_b, claim_goal("runner-goal-b")).await;
+    assert_eq!(s, 200, "{r}");
+    assert!(
+        r["claimed"].as_array().unwrap().is_empty(),
+        "task already carrying a goal review: decision note must not re-trigger: {r}"
+    );
+
+    // Completing `t2`, recording a manual `goal review:` note on `t2`, then completing `t3`
+    // 30 minutes later must enforce the 6h cooldown from the note timestamp.
+    let t2 = t.task(WORKER, "goal-cool", "Second done task").await;
+    assert_eq!(t.claim(WORKER, &t2).await.0, 200);
+    assert_eq!(t.done(WORKER, &t2, check(0)).await.0.as_u16(), 200);
+    t.advance(TimeDelta::minutes(5));
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{t2}/notes"),
+        Some(WORKER),
+        Some(json!({
+            "agent": WORKER,
+            "kind": "decision",
+            "text": "goal review: manual audit complete"
+        })),
+    )
+    .await;
+    t.advance(TimeDelta::minutes(30));
+    let t3 = t
+        .task(WORKER, "goal-cool", "Third done task inside cooldown")
+        .await;
+    assert_eq!(t.claim(WORKER, &t3).await.0, 200);
+    assert_eq!(t.done(WORKER, &t3, check(0)).await.0.as_u16(), 200);
+    let (s, r) = claim_as(&t, &tok_b, claim_goal("runner-goal-b")).await;
+    assert_eq!(s, 200, "{r}");
+    assert!(
+        r["claimed"].as_array().unwrap().is_empty(),
+        "manual goal review: decision note must enforce 6h cooldown for subsequent task_done: {r}"
+    );
+    t.advance(TimeDelta::minutes(330));
+    let (s, r) = claim_as(&t, &tok_b, claim_goal("runner-goal-b")).await;
+    assert_eq!(s, 200, "{r}");
+    assert_eq!(
+        r["claimed"][0]["task_id"], t3,
+        "goal review must resume for t3 once 6h cooldown elapses: {r}"
+    );
+}
+
+#[tokio::test]
 async fn goal_review_names_exact_last_finished_task_on_board_with_over_25_done_tasks() {
     let t = T::new();
     let tok = create_device(&t, "runner-goal-many").await;

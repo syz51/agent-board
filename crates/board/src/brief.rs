@@ -942,6 +942,11 @@ mod tests {
             goal.contains("Check the `Last finished task` named in `## Assignment`"),
             "{goal}"
         );
+        assert!(
+            goal.contains("targeted reads only")
+                && goal.contains("Do not run unfiltered `board ls`"),
+            "goal prompt must bound routine reviews to pre-packed context + targeted reads: {goal}"
+        );
 
         let goal_with_task = flat(&judge_brief(JudgeKind::Goal, &board(), &[task(42)]));
         assert!(

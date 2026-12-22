@@ -1697,8 +1697,12 @@ Section 3.3).
        cadence `curate_every_secs.unwrap_or(86_400)` elapsed or frontier-refill is due past a 1h
        cooldown), `goal` (active autopilot `project` boards
        with a non-empty goal, `goal_review_every_secs != 0`, at least one `task_done` newer than
-       the last succeeded goal review's start time `COALESCE(started_at, created_at)`, past any
-       effective `goal_review_every_secs` cooldown from the last goal review's completion, and
+       the last succeeded goal review's start time `COALESCE(started_at, created_at)` whose task
+       does not already carry a `goal review:` decision note at/after that completion, past any
+       effective `goal_review_every_secs` cooldown from the latest succeeded, orphaned,
+       preempted, or started failed/cancelled goal run's completion, legacy goal `board_updated`
+       event, or `goal review:` decision note on the board — unstarted pre-run failures and
+       cancellations with `started_at IS NULL` leave healthy sibling runners free to claim — and
        nothing else active/ready; disabled on `inbox` boards; carries `task_id` and `tasks`
        naming the task whose `task_done` event made the review due), and explicitly `queued` `command`
        runs.
