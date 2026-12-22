@@ -4,12 +4,14 @@
 use std::convert::Infallible;
 
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
-use board_proto::{BoardSlug, Event, EventsPage, RUN_EVENTS_LIMIT_MAX, RunEventRecord, RunId};
+use board_proto::{
+    BoardSlug, Event, EventType, EventsPage, RUN_EVENTS_LIMIT_MAX, RunEventRecord, RunId,
+};
 use futures_util::{Stream, StreamExt};
 use tokio::sync::{broadcast, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
-use crate::db::Ctx;
+use crate::db::{Ctx, enum_str};
 use crate::error::Result;
 use crate::ops::runs;
 use crate::state::AppState;
@@ -23,16 +25,31 @@ pub(crate) fn page(
     cx: &Ctx<'_>,
     since: i64,
     board: Option<&BoardSlug>,
+    types: &[EventType],
     limit: u32,
 ) -> Result<EventsPage> {
-    let events = match board {
-        Some(board) => {
-            let b = board.as_str();
-            let params: NamedParams<'_> = vec![(":board", &b)];
-            load_events(cx, "board = :board", &params, since, limit)?
+    let type_names: Vec<String> = types.iter().map(enum_str).collect();
+    let type_param_names: Vec<String> =
+        (0..type_names.len()).map(|i| format!(":type{i}")).collect();
+    let board_str = board.map(BoardSlug::as_str);
+    let mut clauses: Vec<String> = Vec::new();
+    let mut params: NamedParams<'_> = Vec::new();
+    if let Some(ref b) = board_str {
+        clauses.push("board = :board".to_owned());
+        params.push((":board", b));
+    }
+    if !type_names.is_empty() {
+        clauses.push(format!("type IN ({})", type_param_names.join(", ")));
+        for (name, val) in type_param_names.iter().zip(type_names.iter()) {
+            params.push((name.as_str(), val));
         }
-        None => load_events(cx, "1 = 1", &Vec::new(), since, limit)?,
+    }
+    let filter = if clauses.is_empty() {
+        "1 = 1".to_owned()
+    } else {
+        clauses.join(" AND ")
     };
+    let events = load_events(cx, &filter, &params, since, limit)?;
     let next_since = events.last().map_or(since, |e| e.seq);
     Ok(EventsPage { events, next_since })
 }
@@ -49,6 +66,7 @@ pub(crate) fn stream(
     state: AppState,
     since: i64,
     board: Option<BoardSlug>,
+    types: Vec<EventType>,
 ) -> Sse<impl Stream<Item = std::result::Result<SseEvent, Infallible>>> {
     let (tx, rx) = mpsc::channel::<Event>(256);
     // Subscribe before reading the backlog so nothing committed in between is missed;
@@ -56,7 +74,7 @@ pub(crate) fn stream(
     let mut live = state.db().subscribe();
     tokio::spawn(async move {
         let mut last = since;
-        if !send_backlog(&state, &tx, &mut last, board.as_ref()).await {
+        if !send_backlog(&state, &tx, &mut last, board.as_ref(), &types).await {
             return;
         }
         loop {
@@ -69,13 +87,14 @@ pub(crate) fn stream(
                             continue;
                         }
                         last = event.seq;
-                        let wanted = board.as_ref().is_none_or(|b| event.board.as_ref() == Some(b));
+                        let wanted = board.as_ref().is_none_or(|b| event.board.as_ref() == Some(b))
+                            && (types.is_empty() || types.contains(&event.event_type));
                         if wanted && tx.send(event).await.is_err() {
                             return;
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        if !send_backlog(&state, &tx, &mut last, board.as_ref()).await {
+                        if !send_backlog(&state, &tx, &mut last, board.as_ref(), &types).await {
                             return;
                         }
                     }
@@ -94,12 +113,14 @@ async fn send_backlog(
     tx: &mpsc::Sender<Event>,
     last: &mut i64,
     board: Option<&BoardSlug>,
+    types: &[EventType],
 ) -> bool {
     loop {
         let since = *last;
         let board_owned = board.cloned();
+        let types_owned = types.to_vec();
         let page = match state
-            .read(move |cx| page(cx, since, board_owned.as_ref(), MAX_LIMIT))
+            .read(move |cx| page(cx, since, board_owned.as_ref(), &types_owned, MAX_LIMIT))
             .await
         {
             Ok(page) => page,
