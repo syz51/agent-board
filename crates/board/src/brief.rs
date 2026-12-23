@@ -1119,6 +1119,25 @@ mod tests {
     }
 
     #[test]
+    fn worker_brief_instructs_retry_workers_on_existing_open_pr() {
+        let brief = worker_brief(&board(), &task(1000), WORKER_CLOSER);
+        let chars = brief.chars().count();
+        assert!(
+            chars < WORKER_BRIEF_CHARS_MAX,
+            "default worker brief has {chars} characters (limit {WORKER_BRIEF_CHARS_MAX})"
+        );
+        let worker = flat(&brief);
+        for rule in [
+            "When task notes name an existing open PR for this task (e.g. from a time-suffixed branch)",
+            "update its head branch (`git push origin HEAD:<pr-branch>` after merging its commits and base)",
+            "close the superseded PR (`gh pr close <N>`) if opening a replacement",
+            "avoid duplicate open PRs",
+        ] {
+            assert!(worker.contains(rule), "missing {rule:?} in {worker}");
+        }
+    }
+
+    #[test]
     fn append_base_branch_assignment_names_configured_base_branch() {
         let mut with_base = worker_brief(&board(), &task(321), WORKER_CLOSER);
         append_base_branch_assignment(&mut with_base, Some("origin/fork"));
