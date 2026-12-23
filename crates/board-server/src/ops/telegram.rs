@@ -266,7 +266,7 @@ pub(crate) fn stalled(cx: &mut Ctx<'_>, quiet_ms: i64) -> Result<Vec<Stalled>> {
                  AND t.status = 'doing') \
                AND NOT (COALESCE(a.state, '') = 'paused' AND a.paused_until IS NULL) \
                AND NOT (COALESCE(a.state, '') IN ('paused', 'ended') \
-                 AND a.paused_until > :now) \
+                 AND a.paused_until IS NOT NULL AND a.paused_until > :now) \
              ORDER BY b.slug",
             ready = ready_sql("t"),
         ))?
