@@ -739,3 +739,230 @@ async fn sweeper_prunes_run_events_after_archive_grace_and_terminal_retention() 
         1
     );
 }
+
+#[tokio::test]
+async fn interactive_run_update_and_events_enforce_agent_ownership() {
+    let t = T::new();
+    let other_token = create_device(&t, "linux-runner").await;
+    t.board("factory", &[REPO]).await;
+    t.register(WORKER, Some(REPO), Some("main")).await;
+    t.register(OUTSIDER, Some(REPO), Some("main")).await;
+
+    let interactive = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            Some(WORKER),
+            Some(json!({
+                "board": "factory",
+                "kind": "interactive",
+                "origin": "interactive",
+                "device": "mac",
+                "runner": "t3",
+                "agent_id": WORKER,
+                "state": "running",
+                "title": "Initial interactive title",
+            })),
+        )
+        .await;
+    let run_id = interactive["id"].as_str().unwrap().to_owned();
+    let run_path = format!("/v1/runs/{run_id}");
+    let events_path = format!("/v1/runs/{run_id}/events");
+
+    // 1. An unrelated same-device agent gets 403 forbidden on PATCH and POST /events.
+    let (code, err, v) = t
+        .fail(
+            "PATCH",
+            &run_path,
+            Some(OUTSIDER),
+            Some(json!({ "state": "cancelled" })),
+        )
+        .await;
+    assert_eq!((code, err.as_str()), (403, "forbidden"), "{v}");
+
+    let (code, err, v) = t
+        .fail(
+            "POST",
+            &events_path,
+            Some(OUTSIDER),
+            Some(json!({
+                "events": [{ "seq": 1, "kind": "phase", "summary": "forged" }]
+            })),
+        )
+        .await;
+    assert_eq!((code, err.as_str()), (403, "forbidden"), "{v}");
+    assert!(
+        !v["error"]
+            .as_str()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("managed"),
+        "interactive push_events refusal should not claim the run is managed: {v}"
+    );
+
+    // Run remains running with its original title and zero forged events.
+    let intact = t.ok("GET", &run_path, None, None).await;
+    assert_eq!(intact["state"], "running");
+    assert_eq!(intact["title"], "Initial interactive title");
+    assert!(
+        t.ok("GET", &events_path, None, None)
+            .await
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    // 2. Another device gets 403 forbidden on both endpoints.
+    let (code, v) = send_as_device(
+        &t,
+        &other_token,
+        "PATCH",
+        &run_path,
+        None,
+        Some(json!({ "title": "Other device" })),
+    )
+    .await;
+    assert_eq!((code, v["code"].as_str()), (403, Some("forbidden")), "{v}");
+
+    let (code, v) = send_as_device(
+        &t,
+        &other_token,
+        "POST",
+        &events_path,
+        None,
+        Some(json!({
+            "events": [{ "seq": 1, "kind": "phase", "summary": "other device" }]
+        })),
+    )
+    .await;
+    assert_eq!((code, v["code"].as_str()), (403, Some("forbidden")), "{v}");
+
+    // 3. The interactive run's own agent succeeds on both PATCH and POST /events.
+    let updated = t
+        .ok(
+            "PATCH",
+            &run_path,
+            Some(WORKER),
+            Some(json!({ "title": "Updated by own agent" })),
+        )
+        .await;
+    assert_eq!(updated["title"], "Updated by own agent");
+
+    let ev1 = t
+        .ok(
+            "POST",
+            &events_path,
+            Some(WORKER),
+            Some(json!({
+                "events": [{ "seq": 1, "kind": "phase", "summary": "own agent" }]
+            })),
+        )
+        .await;
+    assert_eq!(ev1.as_array().unwrap().len(), 1);
+
+    // 4. The owning device daemon (both without X-Board-Agent and as dispatch:mac) succeeds.
+    let updated = t
+        .ok(
+            "PATCH",
+            &run_path,
+            None,
+            Some(json!({ "title": "Updated by bare daemon" })),
+        )
+        .await;
+    assert_eq!(updated["title"], "Updated by bare daemon");
+
+    let ev2 = t
+        .ok(
+            "POST",
+            &events_path,
+            None,
+            Some(json!({
+                "events": [{ "seq": 2, "kind": "tool", "summary": "bare daemon" }]
+            })),
+        )
+        .await;
+    assert_eq!(ev2.as_array().unwrap().len(), 1);
+
+    let updated = t
+        .ok(
+            "PATCH",
+            &run_path,
+            Some(DISPATCH_MAC),
+            Some(json!({ "title": "Updated by dispatch:mac" })),
+        )
+        .await;
+    assert_eq!(updated["title"], "Updated by dispatch:mac");
+
+    let ev3 = t
+        .ok(
+            "POST",
+            &events_path,
+            Some(DISPATCH_MAC),
+            Some(json!({
+                "events": [{ "seq": 3, "kind": "note", "summary": "dispatch daemon" }]
+            })),
+        )
+        .await;
+    assert_eq!(ev3.as_array().unwrap().len(), 1);
+
+    // 5. The user succeeds on both PATCH and POST /events.
+    let (s, updated) = t
+        .as_user(
+            "PATCH",
+            &run_path,
+            Some(json!({ "title": "Updated by user" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{updated}");
+    assert_eq!(updated["title"], "Updated by user");
+
+    let (s, ev4) = t
+        .as_user(
+            "POST",
+            &events_path,
+            Some(json!({
+                "events": [{ "seq": 4, "kind": "message", "summary": "user event" }]
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{ev4}");
+    assert_eq!(ev4.as_array().unwrap().len(), 1);
+
+    // 6. An agentless interactive run still rejects unrelated same-device agents.
+    let agentless = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            None,
+            Some(json!({
+                "board": "factory",
+                "kind": "interactive",
+                "origin": "interactive",
+                "device": "mac",
+                "runner": "t3",
+                "state": "running",
+            })),
+        )
+        .await;
+    let agentless_id = agentless["id"].as_str().unwrap().to_owned();
+    let (code, err, v) = t
+        .fail(
+            "PATCH",
+            &format!("/v1/runs/{agentless_id}"),
+            Some(OUTSIDER),
+            Some(json!({ "title": "hijack" })),
+        )
+        .await;
+    assert_eq!((code, err.as_str()), (403, "forbidden"), "{v}");
+    let (code, err, v) = t
+        .fail(
+            "POST",
+            &format!("/v1/runs/{agentless_id}/events"),
+            Some(OUTSIDER),
+            Some(json!({
+                "events": [{ "seq": 1, "kind": "phase", "summary": "hijack" }]
+            })),
+        )
+        .await;
+    assert_eq!((code, err.as_str()), (403, "forbidden"), "{v}");
+}

@@ -85,17 +85,13 @@ const CLAUDE_HOOKS: &[HookSpec] = &[
         matcher: None,
         timeout: 5,
     },
-    // Marks when each shell call starts, so PostToolUse can tell the files it changed.
+    // Runs on every tool so closing-step refusals cover all tools, shell calls are marked
+    // for `PostToolUse`, and threads or subagents started while a board is paused or the
+    // device is at its run limit are refused (`hook/launch.rs`); the timeout covers T3
+    // listing the device's threads.
     HookSpec {
         event: HookEvent::PreToolUse,
-        matcher: Some("Bash"),
-        timeout: 5,
-    },
-    // Refuses a thread or subagent an agent starts while a board is paused or the device is
-    // at its run limit (`hook/launch.rs`); the timeout covers T3 listing the device's threads.
-    HookSpec {
-        event: HookEvent::PreToolUse,
-        matcher: Some("Agent|mcp__.*__(delegate_task|t3_thread_launch|create_threads)"),
+        matcher: Some("*"),
         timeout: 10,
     },
     HookSpec {
@@ -144,9 +140,11 @@ const CODEX_HOOKS: &[HookSpec] = &[
         matcher: None,
         timeout: 5,
     },
+    // Runs on every tool so closing-step refusals cover all tools and shell calls are
+    // marked for `PostToolUse`.
     HookSpec {
         event: HookEvent::PreToolUse,
-        matcher: Some("Bash"),
+        matcher: Some("*"),
         timeout: 5,
     },
     HookSpec {
@@ -371,6 +369,19 @@ fn matcher_key(matcher: Option<&str>) -> &str {
     }
 }
 
+/// Board hook counts for one [`HookSpec`] in a settings file's `hooks` object.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct HookCounts {
+    /// Direct board entries whose matcher covers this spec (same matcher or match-all).
+    direct: usize,
+    /// Wrapper entries whose matcher covers this spec (same matcher or match-all).
+    wrapped: usize,
+    /// Direct board entries for the same event with a narrower matcher than this match-all spec.
+    narrower_direct: usize,
+    /// Wrapper entries for the same event with a narrower matcher than this match-all spec.
+    narrower_wrapped: usize,
+}
+
 impl HookSpec {
     /// The hook as a message names it.
     fn label(&self) -> String {
@@ -396,15 +407,19 @@ impl HookSpec {
         Value::Object(group)
     }
 
-    /// How many entries of `hooks` run board for this event and matcher: directly, and
-    /// through a wrapper. An entry counts under the same matcher, or under one that matches
-    /// every value; whether another pattern covers this one is not worked out.
-    fn count_in(&self, hooks: &Map<String, Value>) -> (usize, usize) {
-        let (mut direct, mut wrapped) = (0, 0);
+    /// Counts entries of `hooks` that run board for this event: those whose matcher covers
+    /// this spec (same matcher or match-all), plus (for a match-all spec) entries under a
+    /// narrower matcher for the same event, which run a second time beside a match-all entry.
+    /// Whether one non-wildcard pattern covers another is not worked out.
+    fn count_in(&self, hooks: &Map<String, Value>) -> HookCounts {
+        let mut counts = HookCounts::default();
+        let spec_matcher = matcher_key(self.matcher);
         let groups = hooks.get(self.event.name()).and_then(Value::as_array);
         for group in groups.into_iter().flatten() {
-            let matcher = matcher_key(group.get("matcher").and_then(Value::as_str));
-            if !matcher.is_empty() && matcher != matcher_key(self.matcher) {
+            let group_matcher = matcher_key(group.get("matcher").and_then(Value::as_str));
+            let covers = group_matcher.is_empty() || group_matcher == spec_matcher;
+            let narrower = !covers && spec_matcher.is_empty();
+            if !covers && !narrower {
                 continue;
             }
             let commands = group.get("hooks").and_then(Value::as_array);
@@ -414,13 +429,21 @@ impl HookSpec {
                 .filter_map(|h| h["command"].as_str())
             {
                 if is_board_hook(command) && names_event(command, self.event) {
-                    direct += 1;
+                    if covers {
+                        counts.direct += 1;
+                    } else {
+                        counts.narrower_direct += 1;
+                    }
                 } else if is_wrapped_board_hook(command, self.event) {
-                    wrapped += 1;
+                    if covers {
+                        counts.wrapped += 1;
+                    } else {
+                        counts.narrower_wrapped += 1;
+                    }
                 }
             }
         }
-        (direct, wrapped)
+        counts
     }
 }
 
@@ -610,20 +633,33 @@ fn write_temp_beside(target: &Path, bytes: &[u8]) -> Result<PathBuf> {
     Ok(tmp)
 }
 
+/// Outcome of merging `specs` into a settings file's `hooks` object.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct MergeOutcome {
+    /// Hooks kept as wrapper entries (no direct entry added), each with its label and total
+    /// wrapper count (covering + narrower).
+    wrapped: Vec<(String, usize)>,
+    /// Hooks where a direct entry was added beside one or more narrower wrapper entries for
+    /// the same event, so matching tools run the hook more than once until the narrower
+    /// wrapper entries are removed or widened.
+    overlapped_wrappers: Vec<(String, usize)>,
+}
+
 /// `--write`: merges the hooks into the file and says which ones a wrapper already runs.
 fn write_hooks_file(path: &Path, bin: &Path, runtime: &str, specs: &[HookSpec]) -> Result<()> {
-    let mut wrapped = Vec::new();
+    let mut outcome = MergeOutcome::default();
     update_json_file(path, |root| {
-        wrapped = merge_hooks(root, bin, runtime, specs)?;
+        outcome = merge_hooks(root, bin, runtime, specs)?;
         Ok(())
     })?;
     println!("merged board hooks into {}", path.display());
-    if !wrapped.is_empty() {
+    if !outcome.wrapped.is_empty() {
         println!(
             "kept {} of {} that the file already runs through a wrapper, with no second entry: {}",
-            wrapped.len(),
+            outcome.wrapped.len(),
             specs.len(),
-            wrapped
+            outcome
+                .wrapped
                 .iter()
                 .map(|(label, _)| label.as_str())
                 .collect::<Vec<_>>()
@@ -631,9 +667,14 @@ fn write_hooks_file(path: &Path, bin: &Path, runtime: &str, specs: &[HookSpec]) 
         );
     }
     // Wrapper entries are not board's to delete: say so, as --check does.
-    for (label, count) in wrapped.iter().filter(|(_, count)| *count > 1) {
+    for (label, count) in outcome.wrapped.iter().filter(|(_, count)| *count > 1) {
         println!(
             "runs more than once: {label} ({count} through a wrapper); delete the other entries in the tool that manages the file"
+        );
+    }
+    for (label, count) in &outcome.overlapped_wrappers {
+        println!(
+            "runs more than once: {label} (1 direct, {count} through a wrapper); delete the narrower wrapper entries in the tool that manages the file"
         );
     }
     Ok(())
@@ -657,16 +698,20 @@ fn check_hooks_file(path: &Path, runtime: &str, specs: &[HookSpec]) -> Result<()
                 path.display()
             );
         }
-        let (direct, wrapped) = spec.count_in(hooks);
-        match direct + wrapped {
-            1 => continue,
-            0 => println!("missing: {}", spec.label()),
-            _ => println!(
-                "runs more than once: {} ({direct} direct, {wrapped} through a wrapper)",
+        let counts = spec.count_in(hooks);
+        let covering = counts.direct + counts.wrapped;
+        let total_direct = counts.direct + counts.narrower_direct;
+        let total_wrapped = counts.wrapped + counts.narrower_wrapped;
+        if covering == 0 {
+            println!("missing: {}", spec.label());
+            problems += 1;
+        } else if total_direct + total_wrapped > 1 {
+            println!(
+                "runs more than once: {} ({total_direct} direct, {total_wrapped} through a wrapper)",
                 spec.label()
-            ),
+            );
+            problems += 1;
         }
-        problems += 1;
     }
     if problems == 0 {
         println!(
@@ -687,13 +732,14 @@ fn check_hooks_file(path: &Path, runtime: &str, specs: &[HookSpec]) -> Result<()
 /// Merges the hooks into `root`: previous direct board hook entries are replaced, every other
 /// key and hook is kept, and running it twice changes nothing. A hook that the file already
 /// runs through a wrapper for the same event and matcher gets no direct entry; the result
-/// names those hooks, each with the number of its wrapper entries.
+/// names those hooks, each with the number of its wrapper entries, plus any narrower wrapper
+/// entries overlapped by a newly added match-all direct entry.
 fn merge_hooks(
     root: &mut Map<String, Value>,
     bin: &Path,
     runtime: &str,
     specs: &[HookSpec],
-) -> Result<Vec<(String, usize)>> {
+) -> Result<MergeOutcome> {
     let hooks = root
         .entry("hooks")
         .or_insert_with(|| Value::Object(Map::new()))
@@ -716,11 +762,13 @@ fn merge_hooks(
         });
     }
     hooks.retain(|_, groups| groups.as_array().is_none_or(|g| !g.is_empty()));
-    let mut wrapped = Vec::new();
+    let mut outcome = MergeOutcome::default();
     for spec in specs {
-        let count = spec.count_in(hooks).1;
-        if count > 0 {
-            wrapped.push((spec.label(), count));
+        let counts = spec.count_in(hooks);
+        if counts.wrapped > 0 {
+            outcome
+                .wrapped
+                .push((spec.label(), counts.wrapped + counts.narrower_wrapped));
             continue;
         }
         let event = spec.event.name();
@@ -730,8 +778,13 @@ fn merge_hooks(
             .as_array_mut()
             .with_context(|| format!("hooks.{event} is not an array"))?
             .push(spec.group(bin, runtime));
+        if counts.narrower_wrapped > 0 {
+            outcome
+                .overlapped_wrappers
+                .push((spec.label(), counts.narrower_wrapped));
+        }
     }
-    Ok(wrapped)
+    Ok(outcome)
 }
 
 /// Sets `mcpServers.board` in the file, keeping everything else.
@@ -925,7 +978,7 @@ mod tests {
         let wrapper = |event: &str| json!({"type": "command", "command": format!("/bin/sh board-hook.sh {event} claude")});
         let mut root: Map<String, Value> = serde_json::from_value(json!({
             "hooks": {
-                // Another matcher than the installed `Bash` and launch matchers.
+                // Narrower than the installed `*` matcher.
                 "PreToolUse": [{"matcher": "Edit", "hooks": [wrapper("pre-tool-use")]}],
                 // No matcher equals the installed `*`.
                 "PostToolUse": [{"hooks": [wrapper("post-tool-use")]}],
@@ -937,29 +990,42 @@ mod tests {
             }
         }))
         .unwrap();
-        let wrapped =
+        let outcome =
             merge_hooks(&mut root, Path::new("/b/board"), "claude", CLAUDE_HOOKS).unwrap();
         assert_eq!(
-            wrapped,
+            outcome.wrapped,
             [
                 ("PostToolUse (matcher `*`)".to_owned(), 1),
                 ("PostToolUseFailure (matcher `Bash`)".to_owned(), 1),
                 ("SessionEnd".to_owned(), 2)
             ]
         );
+        assert_eq!(
+            outcome.overlapped_wrappers,
+            [("PreToolUse (matcher `*`)".to_owned(), 1)]
+        );
         let hooks = root["hooks"].as_object().unwrap();
-        assert_eq!(hooks["PreToolUse"].as_array().unwrap().len(), 3);
+        assert_eq!(hooks["PreToolUse"].as_array().unwrap().len(), 2);
         assert_eq!(hooks["PostToolUse"].as_array().unwrap().len(), 1);
         assert_eq!(hooks["PostToolUseFailure"].as_array().unwrap().len(), 1);
         assert_eq!(hooks["Stop"].as_array().unwrap().len(), 2);
         // A direct entry counts only for the event its command names.
-        let stop = &CLAUDE_HOOKS[6];
-        assert_eq!(stop.count_in(hooks), (1, 0));
+        let stop = CLAUDE_HOOKS
+            .iter()
+            .find(|s| s.event == HookEvent::Stop)
+            .unwrap();
+        assert_eq!(
+            stop.count_in(hooks),
+            HookCounts {
+                direct: 1,
+                ..HookCounts::default()
+            }
+        );
         let misfiled: Map<String, Value> = serde_json::from_value(json!({
             "Stop": [{"hooks": [{"type": "command", "command": "/b/board hook session-end --runtime claude"}]}]
         }))
         .unwrap();
-        assert_eq!(stop.count_in(&misfiled), (0, 0));
+        assert_eq!(stop.count_in(&misfiled), HookCounts::default());
     }
 
     #[test]

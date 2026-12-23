@@ -865,7 +865,8 @@ pub(crate) fn create(cx: &mut Ctx<'_>, actor: &str, req: CreateRun) -> Result<Ru
 }
 
 /// Updates a run's state, lease expiry, or metadata (`PATCH /v1/runs/{id}`).
-/// Enforces device ownership (device-self or user), strict Run state machine transitions,
+/// Enforces caller ownership via [`authorize_run_control`] (user, owning device daemon, or
+/// the run's own agent for `interactive` runs), strict Run state machine transitions,
 /// atomic `conflict_locks` release on terminal states, and Trail Rule event emission.
 pub(crate) fn update(
     cx: &mut Ctx<'_>,
@@ -877,31 +878,7 @@ pub(crate) fn update(
     req: UpdateRun,
 ) -> Result<Run> {
     let before = get(cx, id)?;
-    if !by_user && caller_device != Some(&before.device) {
-        return Err(forbidden(
-            format!("run {id} belongs to device {}", before.device),
-            format!(
-                "only device {} or the user may update run {id}",
-                before.device
-            ),
-        ));
-    }
-    if !by_user
-        && before.origin == RunOrigin::Managed
-        && let Some(agent) = caller_agent
-        && agent.dispatch_device().as_ref() != Some(&before.device)
-    {
-        return Err(forbidden(
-            format!(
-                "agent {agent} cannot update managed run {id} on device {}",
-                before.device
-            ),
-            format!(
-                "only the user or device {}'s daemon (dispatch:{}) may update managed runs",
-                before.device, before.device
-            ),
-        ));
-    }
+    authorize_run_control(&before, "update", caller_device, caller_agent, by_user)?;
 
     if let Some(Some(ref agent)) = req.agent_id
         && let Some(device) = agent.dispatch_device()
@@ -3601,14 +3578,13 @@ pub(crate) fn push_events(
         ));
     }
     if !by_user
-        && run.origin == RunOrigin::Managed
         && let Some(agent) = caller_agent
         && agent.dispatch_device().as_ref() != Some(&run.device)
         && run.agent_id.as_ref() != Some(agent)
     {
         return Err(forbidden(
             format!(
-                "agent {agent} cannot push events for managed run {id} on device {}",
+                "agent {agent} cannot push events for run {id} on device {}",
                 run.device
             ),
             format!(
@@ -3717,7 +3693,7 @@ pub(crate) fn validate_steer(req: SteerRunRequest) -> Result<SteerRunRequest> {
     Ok(req)
 }
 
-/// Verifies caller authorization for steering or cancelling `run`: allowed for the user
+/// Verifies caller authorization for steering, cancelling, or updating `run`: allowed for the user
 /// (`--user` token or browser login), the run's owning device daemon (no `X-Board-Agent` or
 /// `dispatch:<run.device>`), or (for `interactive` runs) the run's own agent on that device.
 fn authorize_run_control(
@@ -3744,15 +3720,23 @@ fn authorize_run_control(
         let is_own_interactive =
             run.origin == RunOrigin::Interactive && run.agent_id.as_ref() == Some(agent);
         if !is_own_dispatch && !is_own_interactive {
+            let next = if run.origin == RunOrigin::Interactive {
+                format!(
+                    "only the user, device {}'s daemon (dispatch:{}), or the run's own agent may {action} this interactive run",
+                    run.device, run.device
+                )
+            } else {
+                format!(
+                    "only the user or device {}'s daemon (dispatch:{}) may {action} this run",
+                    run.device, run.device
+                )
+            };
             return Err(forbidden(
                 format!(
                     "agent {agent} cannot {action} run {} on device {}",
                     run.id, run.device
                 ),
-                format!(
-                    "only the user or device {}'s daemon (dispatch:{}) may {action} this run",
-                    run.device, run.device
-                ),
+                next,
             ));
         }
     }

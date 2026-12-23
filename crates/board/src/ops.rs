@@ -10,13 +10,13 @@ use board_proto::{
     ApprovedAskAnswer, ApprovedBoardChange, ApprovedProposalAccept, ApprovedTaskExpedite,
     ApprovedTaskTake, ApprovedUsageReserve, AskKind, Board, BoardChange, BoardKind, BoardSlug,
     BoardStatus, CancelRunRequest, CreateAsk, CreateBoard, CreateFeedback, CreateLeases,
-    CreateTask, DeviceEntry, DeviceName, DeviceStatusSource, DoneTask, ErrorCode, EventType,
-    EvidenceKind, Lease, NewEvidence, NoteKind, Priority, PutHandoff, QuotaBucketRef,
-    RUN_CANCEL_REASON_CHARS_MAX, RUN_STEER_MESSAGE_CHARS_MAX, RegisterAgent, ReplayComparison,
-    ResolveFeedback, RunEventKind, RunEventRecord, RunFilter, RunId, RunState, Runtime,
-    SchedulerStats, SnapshotFormat, SnapshotKind, SteerRunRequest, TASKS_LIMIT_DEFAULT,
-    TASKS_LIMIT_MAX, Task, TaskDetail, TaskId, TaskOrigin, TaskSize, TaskStatus, Timestamp,
-    UpdateBoard, UpdateTask, UsageReserve, check_usage_bucket_key,
+    CreateTask, DeviceEntry, DeviceName, DoneTask, ErrorCode, EventType, EvidenceKind, Lease,
+    NewEvidence, NoteKind, Priority, PutHandoff, QuotaBucketRef, RUN_CANCEL_REASON_CHARS_MAX,
+    RUN_STEER_MESSAGE_CHARS_MAX, RegisterAgent, ReplayComparison, ResolveFeedback, RunEventKind,
+    RunEventRecord, RunFilter, RunId, RunState, Runtime, SchedulerStats, SnapshotFormat,
+    SnapshotKind, SteerRunRequest, TASKS_LIMIT_DEFAULT, TASKS_LIMIT_MAX, Task, TaskDetail, TaskId,
+    TaskOrigin, TaskSize, TaskStatus, Timestamp, UpdateBoard, UpdateTask, UsageReserve,
+    check_usage_bucket_key,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -3568,21 +3568,9 @@ pub async fn resolve(ctx: &Ctx, id: &TaskId, req: ResolveFeedback) -> Result<Out
     Ok(Output::new(out, &task))
 }
 
-fn device_status_label(device: &DeviceEntry) -> String {
-    match device.status_source {
-        DeviceStatusSource::TokenOnly => "token-only".to_owned(),
-        DeviceStatusSource::Telemetry => {
-            format!("{} (telemetry)", render::enum_str(&device.status))
-        }
-        DeviceStatusSource::Heartbeat | DeviceStatusSource::Unknown => {
-            render::enum_str(&device.status)
-        }
-    }
-}
-
 fn device_line(device: &DeviceEntry) -> String {
     let role = render::enum_str(&device.role);
-    let status = device_status_label(device);
+    let status = render::device_status_label(device);
     let mut parts = vec![device.name.to_string(), role, status];
     if device.drain {
         parts.push("draining".to_owned());
@@ -4339,7 +4327,7 @@ mod tests {
 
     #[test]
     fn device_line_distinguishes_telemetry_and_token_only_from_offline() {
-        use board_proto::{DeviceRole, DeviceStatus, Taint, TaintEffect};
+        use board_proto::{DeviceRole, DeviceStatus, DeviceStatusSource, Taint, TaintEffect};
 
         let base = |name: &str,
                     role: DeviceRole,
@@ -4416,6 +4404,100 @@ mod tests {
         );
         runner.taints.clear();
         assert_eq!(device_line(&runner), "linux-runner · runner · offline");
+    }
+
+    #[test]
+    fn device_line_shows_asleep_for_sleepable_non_online_devices() {
+        use board_proto::{DeviceRole, DeviceStatus, DeviceStatusSource};
+
+        let make = |name: &str,
+                    status: DeviceStatus,
+                    status_source: DeviceStatusSource,
+                    sleepable: bool| DeviceEntry {
+            name: name.parse().unwrap(),
+            role: DeviceRole::Runner,
+            status,
+            status_source,
+            drain: false,
+            sleepable,
+            os: None,
+            arch: None,
+            capacity: None,
+            free_units: None,
+            capabilities: Vec::new(),
+            runners: Vec::new(),
+            repos: Vec::new(),
+            taints: Vec::new(),
+            preference: 0,
+            protocol_features: Vec::new(),
+            heartbeat_at: None,
+            telemetry_at: None,
+        };
+
+        assert_eq!(
+            device_line(&make(
+                "yizhemacbook-pro",
+                DeviceStatus::Offline,
+                DeviceStatusSource::Heartbeat,
+                true,
+            )),
+            "yizhemacbook-pro · runner · asleep"
+        );
+        assert_eq!(
+            device_line(&make(
+                "yizhemacbook-pro",
+                DeviceStatus::Stale,
+                DeviceStatusSource::Heartbeat,
+                true,
+            )),
+            "yizhemacbook-pro · runner · asleep"
+        );
+        assert_eq!(
+            device_line(&make(
+                "yizhemacbook-pro",
+                DeviceStatus::Online,
+                DeviceStatusSource::Heartbeat,
+                true,
+            )),
+            "yizhemacbook-pro · runner · online"
+        );
+        assert_eq!(
+            device_line(&make(
+                "sleepy-tel",
+                DeviceStatus::Offline,
+                DeviceStatusSource::Telemetry,
+                true,
+            )),
+            "sleepy-tel · runner · asleep"
+        );
+        assert_eq!(
+            device_line(&make(
+                "sleepy-tel",
+                DeviceStatus::Online,
+                DeviceStatusSource::Telemetry,
+                true,
+            )),
+            "sleepy-tel · runner · online (telemetry)"
+        );
+        assert_eq!(
+            device_line(&make(
+                "sleepy-unknown",
+                DeviceStatus::Stale,
+                DeviceStatusSource::Unknown,
+                true,
+            )),
+            "sleepy-unknown · runner · asleep"
+        );
+        // Token-only stays token-only even when sleepable=true, matching MCP and web UI.
+        assert_eq!(
+            device_line(&make(
+                "mcp-http",
+                DeviceStatus::Offline,
+                DeviceStatusSource::TokenOnly,
+                true,
+            )),
+            "mcp-http · runner · token-only"
+        );
     }
 
     #[test]
