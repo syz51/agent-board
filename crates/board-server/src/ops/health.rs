@@ -2160,10 +2160,14 @@ fn build_deploy_trains(cx: &Ctx<'_>, active_boards: &[&Board]) -> Result<Vec<Dep
             .db
             .prepare_cached(
                 "SELECT COALESCE(ended_at, updated_at), state, \
-                        COALESCE( \
-                            NULLIF(json_extract(outcome_json, '$.merge_commit'), ''), \
-                            NULLIF(json_extract(outcome_json, '$.commit'), '') \
-                        ) \
+                        CASE WHEN json_valid(outcome_json) THEN \
+                            COALESCE( \
+                                CASE WHEN json_type(outcome_json, '$.merge_commit') = 'text' \
+                                     THEN NULLIF(json_extract(outcome_json, '$.merge_commit'), '') END, \
+                                CASE WHEN json_type(outcome_json, '$.commit') = 'text' \
+                                     THEN NULLIF(json_extract(outcome_json, '$.commit'), '') END \
+                            ) \
+                        END \
                  FROM runs \
                  WHERE board = ?1 AND kind = 'merge' \
                    AND title LIKE 'after-merge-deploy %' \
@@ -2345,7 +2349,13 @@ fn build_token_analytics(cx: &Ctx<'_>, days: u32) -> Result<TokenAnalyticsSummar
         .db
         .prepare_cached(
             "SELECT ro.recorded_at, ro.board, ro.kind, ro.device, \
-                    COALESCE(json_extract(r.outcome_json, '$.model'), r.runner) AS model, \
+                    COALESCE( \
+                        CASE WHEN json_valid(r.outcome_json) THEN \
+                            CASE WHEN json_type(r.outcome_json, '$.model') = 'text' \
+                                 THEN NULLIF(json_extract(r.outcome_json, '$.model'), '') END \
+                        END, \
+                        r.runner \
+                    ) AS model, \
                     ro.tokens_in, ro.cached_tokens, ro.tokens_out, ro.reasoning_tokens \
              FROM run_outcomes ro \
              LEFT JOIN runs r ON r.id = ro.run_id \
