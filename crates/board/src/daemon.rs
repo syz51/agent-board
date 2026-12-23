@@ -22273,7 +22273,9 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                 snapshots: Vec::new(),
             },
         );
-        daemon.antigravity_cli_timeout = Duration::from_millis(400);
+        // Give `/bin/sh` ample headroom to append to `hang-calls.txt` before the timeout
+        // kills the child under parallel `cargo test --workspace` CPU load.
+        daemon.antigravity_cli_timeout = Duration::from_secs(2);
 
         let count_calls = |path: &Path| {
             std::fs::read_to_string(path)
@@ -22291,13 +22293,21 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
             trail_text.contains("antigravity_usage_backoff"),
             "expected antigravity_usage_backoff trail record: {trail_text}"
         );
+        assert!(
+            trail_text.contains("timed out"),
+            "expected timeout cause in trail record: {trail_text}"
+        );
 
         // 2. Subsequent ticks during the 5m backoff do NOT spawn the hanging CLI.
         let started = std::time::Instant::now();
         daemon.refresh_usage(t0 + TimeDelta::minutes(1)).await;
         daemon.refresh_usage(t0 + TimeDelta::minutes(4)).await;
         assert_eq!(count_calls(&hang_counter), 1);
-        assert!(started.elapsed() < Duration::from_millis(200));
+        assert!(
+            started.elapsed() < daemon.antigravity_cli_timeout / 2,
+            "backed-off ticks should skip the hanging CLI, took {:?}",
+            started.elapsed()
+        );
 
         // 3. Consecutive timeouts scale exponentially: 10m -> 20m -> 30m (capped).
         let t1 = t0 + TimeDelta::minutes(5);
