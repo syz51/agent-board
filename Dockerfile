@@ -7,6 +7,17 @@ COPY web/ ./
 RUN bun run build
 
 FROM rust:1.100.1-slim-trixie AS build
+ARG TARGETARCH
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends musl-tools \
+    && rm -rf /var/lib/apt/lists/* \
+    && case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
+        amd64) target=x86_64-unknown-linux-musl ;; \
+        arm64) target=aarch64-unknown-linux-musl ;; \
+        *) echo "unsupported arch: ${TARGETARCH:-$(dpkg --print-architecture)}" >&2; exit 1 ;; \
+       esac \
+    && rustup target add "$target" \
+    && printf '%s\n' "$target" > /etc/rust-musl-target
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
@@ -17,12 +28,17 @@ COPY --from=web /src/web/dist web/dist
 # a new commit reuses every layer above.
 ARG BOARD_COMMIT=unknown
 ARG BOARD_BUILT=unknown
-RUN BOARD_COMMIT=${BOARD_COMMIT} BOARD_BUILT=${BOARD_BUILT} cargo build --release --locked -p board
+RUN target=$(cat /etc/rust-musl-target) \
+    && BOARD_COMMIT=${BOARD_COMMIT} BOARD_BUILT=${BOARD_BUILT} \
+       cargo build --release --locked -p board --target "$target" \
+    && cp "target/${target}/release/board" /src/board \
+    && if readelf -l /src/board | grep -q INTERP; then \
+         echo "error: /src/board is not statically linked" >&2; exit 1; \
+       fi
 
-FROM debian:trixie-slim AS runtime
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+# Minimal Debian 13 runtime (CA certificates, tzdata, /tmp; no shell, glibc, or package manager).
+# Both `release` and default targets copy a statically linked musl `board` binary.
+FROM gcr.io/distroless/static-debian13:nonroot AS runtime
 USER 10001:10001
 ENTRYPOINT ["board"]
 CMD ["serve", "--config", "/etc/agent-board/server.toml"]
@@ -35,4 +51,4 @@ COPY dist/linux-${TARGETARCH}/board /usr/local/bin/board
 
 # The default target: built from source, as `deploy/compose.yaml` does.
 FROM runtime
-COPY --from=build /src/target/release/board /usr/local/bin/board
+COPY --from=build /src/board /usr/local/bin/board
