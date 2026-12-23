@@ -31,7 +31,9 @@ const ROLLING_DAY_MS: i64 = 24 * 3_600_000;
 /// Maximum running duration (ms) for a failed run to count as a fast spawn failure (30s).
 const FAST_SPAWN_FAIL_MS: i64 = 30_000;
 /// Minimum conflict-key holds in 24h before `conflict_hot` can trigger.
-const CONFLICT_HOT_MIN_HOLDS: u32 = 3;
+/// Keeps brief single-file `:merge` serialization holds (e.g. 6-17 holds across active hours)
+/// from firing false alerts while still catching sustained lock contention.
+const CONFLICT_HOT_MIN_HOLDS: u32 = 30;
 /// Minimum distinct UTC hours with conflict-key holds in 24h before `conflict_hot` can trigger.
 const CONFLICT_HOT_MIN_HELD_HOURS: u32 = 3;
 /// Minimum non-duplicate/non-shipped agent drops in 24h on one board before `drop_burst` fires.
@@ -160,7 +162,7 @@ fn device_matches_worker_task(
         }
     }
     for req_cap in &task.requires {
-        if !device.capabilities.contains(req_cap) {
+        if !board_proto::device_has_capability(&device.name, &device.capabilities, req_cap) {
             return false;
         }
     }
@@ -191,8 +193,38 @@ fn device_matches_worker_task(
     true
 }
 
+/// Whether an offline or stale `sleepable` non-draining device can satisfy `task` once it
+/// wakes:
+/// - If it has heartbeated before (`heartbeat_at.is_some()`), matches against its last-known
+///   capabilities, runners, repos, capacity, and taints via [`device_matches_worker_task`].
+/// - If it has never heartbeated yet (`status == Offline`, no metadata yet), suppresses
+///   `unschedulable` only when `task.requires` explicitly targets `device:<name>` and its
+///   hard `NoSchedule` taints are tolerated.
+fn sleeping_device_matches_worker_task(
+    device: &DeviceEntry,
+    task: &Task,
+    repo: Option<&str>,
+    cost_units: u32,
+) -> bool {
+    if !device.sleepable || device.drain || device.status == DeviceStatus::Online {
+        return false;
+    }
+    if device.heartbeat_at.is_some() {
+        return device_matches_worker_task(device, task, repo, cost_units);
+    }
+    let taints = effective_device_taints(device);
+    for taint in &taints {
+        if taint.effect == TaintEffect::NoSchedule && !is_tolerated(taint, &task.tolerations) {
+            return false;
+        }
+    }
+    let expected = board_proto::device_capability(&device.name);
+    task.requires.iter().any(|req_cap| req_cap == &expected)
+}
+
 /// 1. `signal:scheduler:unschedulable` — ready `auto` task on an active autopilot board
-///    matches zero online untainted non-draining devices for > `unschedulable_after_secs`.
+///    matches zero online untainted non-draining devices for > `unschedulable_after_secs`,
+///    excluding tasks whose matching device is an offline/stale `sleepable` host.
 fn detect_unschedulable(cx: &mut Ctx<'_>, out: &mut PathologySweepSummary) -> Result<()> {
     let now = cx.now_ms();
     let threshold_ms = cx.s.unschedulable_after_ms();
@@ -206,13 +238,19 @@ fn detect_unschedulable(cx: &mut Ctx<'_>, out: &mut PathologySweepSummary) -> Re
         return Ok(());
     }
 
-    let online_devices: Vec<DeviceEntry> = list_device_entries(cx)?
-        .into_iter()
+    let all_devices = list_device_entries(cx)?;
+    let online_devices: Vec<DeviceEntry> = all_devices
+        .iter()
         .filter(|d| {
             d.status == DeviceStatus::Online
                 && d.status_source == DeviceStatusSource::Heartbeat
                 && !d.drain
         })
+        .cloned()
+        .collect();
+    let sleeping_devices: Vec<DeviceEntry> = all_devices
+        .into_iter()
+        .filter(|d| d.sleepable && !d.drain && d.status != DeviceStatus::Online)
         .collect();
 
     let filter = format!(
@@ -242,6 +280,12 @@ fn detect_unschedulable(cx: &mut Ctx<'_>, out: &mut PathologySweepSummary) -> Re
             .iter()
             .any(|dev| device_matches_worker_task(dev, &task, repo, cost_units));
         if any_match {
+            continue;
+        }
+        let waited_on_sleeping = sleeping_devices
+            .iter()
+            .any(|dev| sleeping_device_matches_worker_task(dev, &task, repo, cost_units));
+        if waited_on_sleeping {
             continue;
         }
 
@@ -662,7 +706,9 @@ fn detect_orphan_storm(cx: &mut Ctx<'_>, out: &mut PathologySweepSummary) -> Res
 }
 
 /// 4. `signal:scheduler:conflict_hot` — a `conflict_key` held claims for >= `conflict_hot_percent`
-///    (default 30%) of active hours over a rolling 24h window (with at least 3 holds).
+///    (default 30%) of active hours over a rolling 24h window (with at least
+///    [`CONFLICT_HOT_MIN_HOLDS`] holds across at least [`CONFLICT_HOT_MIN_HELD_HOURS`] distinct
+///    UTC hours).
 fn detect_conflict_hot(cx: &mut Ctx<'_>, out: &mut PathologySweepSummary) -> Result<()> {
     let now = cx.now_ms();
     let from = now.saturating_sub(ROLLING_DAY_MS);
@@ -698,10 +744,12 @@ fn detect_conflict_hot(cx: &mut Ctx<'_>, out: &mut PathologySweepSummary) -> Res
         .collect::<rusqlite::Result<_>>()?;
 
     for (key, holds, held_hours, first_at) in rows {
-        let ratio_pct = (f64::from(held_hours) / f64::from(active_hours)) * 100.0;
-        if ratio_pct < pct_threshold {
+        if u64::from(held_hours) * 100
+            < u64::from(active_hours) * u64::from(cx.s.conflict_hot_percent)
+        {
             continue;
         }
+        let ratio_pct = (f64::from(held_hours) * 100.0) / f64::from(active_hours);
         let signature = bounded_signature("signal:scheduler:conflict_hot", &key);
         let title = format!(
             "scheduler: conflict key {key} hot ({ratio_pct:.0}% of active hours, {holds} holds)"

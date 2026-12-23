@@ -841,6 +841,7 @@ export class DevState {
       blockers: [],
       not_before: null,
       auto: true,
+      wait_for_device: null,
       created_by: coordinator.id,
       version: 1,
       created_at: at,
@@ -965,6 +966,7 @@ export class DevState {
       child_count: this.data.tasks.filter((item) => item.parent === task.id).length,
       snippet: null,
       any_word: false,
+      dropped_words: [],
       // Mirrors `complete_tasks` in crates/board-server/src/store.rs.
       blockers_closed:
         task.blockers.length > 0 &&

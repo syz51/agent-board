@@ -176,6 +176,35 @@ fn service_files_print_for_launchd_and_systemd() {
     let plist = stdout(&out);
     assert!(plist.contains("<string>dev.agent-board.watch</string>"));
     assert!(plist.contains("<string>/opt/bin/board</string>\n    <string>watch</string>"));
+    assert!(
+        plist.contains(
+            "<key>SoftResourceLimits</key>\n  <dict>\n    <key>NumberOfFiles</key>\n    <integer>8192</integer>\n  </dict>"
+        ),
+        "launchd plist missing SoftResourceLimits/NumberOfFiles >= 8192:\n{plist}"
+    );
+    #[cfg(target_os = "macos")]
+    {
+        use std::io::Write as _;
+        let mut child = std::process::Command::new("/usr/bin/plutil")
+            .args(["-lint", "-"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn plutil");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(plist.as_bytes())
+            .unwrap();
+        let lint = child.wait_with_output().unwrap();
+        assert!(
+            lint.status.success(),
+            "plutil -lint rejected generated plist: {}",
+            String::from_utf8_lossy(&lint.stderr)
+        );
+    }
     let plist_path = plist
         .split_once("<key>PATH</key>\n    <string>")
         .and_then(|(_, rest)| rest.split_once("</string>"))
@@ -211,6 +240,7 @@ fn service_files_print_for_launchd_and_systemd() {
     assert!(out.status.success(), "{}", stderr(&out));
     let unit = std::fs::read_to_string(unit_path).unwrap();
     assert!(unit.contains("ExecStart=\"/opt/bin/board\" watch"));
+    assert!(unit.contains("LimitNOFILE=8192"));
     assert!(unit.contains("Restart=always"));
     let unit_path_env = unit
         .lines()

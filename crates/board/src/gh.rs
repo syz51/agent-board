@@ -1963,8 +1963,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn gh_cli_view_queries_graphql_only_when_all_failed_checks_are_actions() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("calls.log");
         let view_json = dir.path().join("view.json");
@@ -1978,8 +1976,7 @@ mod tests {
             compare_json.display(),
             graphql_json.display(),
         );
-        std::fs::write(&fake_gh, script).unwrap();
-        std::fs::set_permissions(&fake_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_script::write_script(&fake_gh, &script);
         std::fs::write(
             &compare_json,
             json!({"ahead_by": 0, "behind_by": 1, "status": "behind"}).to_string(),
@@ -2213,8 +2210,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn gh_cli_view_promotes_behind_base_billing_fallback_prs() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("calls.log");
         let view_json = dir.path().join("view.json");
@@ -2230,8 +2225,7 @@ mod tests {
             compare_json.display(),
             graphql_json.display(),
         );
-        std::fs::write(&fake_gh, script).unwrap();
-        std::fs::set_permissions(&fake_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_script::write_script(&fake_gh, &script);
 
         let cli = GhCli::new(fake_gh);
         let billing_graphql = json!({
@@ -2423,8 +2417,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn gh_cli_ready_runs_pr_ready_and_propagates_errors() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("calls.log");
         let fail_flag = dir.path().join("fail");
@@ -2434,8 +2426,7 @@ mod tests {
             log.display(),
             fail_flag.display(),
         );
-        std::fs::write(&fake_gh, script).unwrap();
-        std::fs::set_permissions(&fake_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_script::write_script(&fake_gh, &script);
 
         let cli = GhCli::new(fake_gh);
         let url = "https://github.com/o/r/pull/7";
@@ -2456,8 +2447,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn merge_caches_repo_view_flag_across_merges_in_same_repo() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let fake_gh = dir.path().join("gh");
         let log = dir.path().join("gh.log");
@@ -2465,8 +2454,7 @@ mod tests {
             "#!/bin/sh\necho \"$*\" >> \"{}\"\nif [ \"$1\" = \"repo\" ]; then\n  echo '{{\"mergeCommitAllowed\":false,\"squashMergeAllowed\":true,\"rebaseMergeAllowed\":false}}'\nfi\n",
             log.display(),
         );
-        std::fs::write(&fake_gh, script).unwrap();
-        std::fs::set_permissions(&fake_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_script::write_script(&fake_gh, &script);
 
         let cli = GhCli::new(fake_gh);
         cli.merge(dir.path(), "https://github.com/o/r/pull/1", "aaa111")

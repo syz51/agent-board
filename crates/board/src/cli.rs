@@ -380,6 +380,10 @@ pub enum Command {
     Lease {
         #[arg(required_unless_present = "release")]
         globs: Vec<String>,
+        /// Check that the checkout or task belongs to this board, or resolve its sole repo
+        /// when outside a git checkout.
+        #[arg(long, conflicts_with = "release")]
+        board: Option<BoardSlug>,
         /// The task the work is for; the leases end when it moves to done, dropped or open.
         #[arg(long, conflicts_with = "release")]
         task: Option<TaskId>,
@@ -394,7 +398,7 @@ pub enum Command {
             long,
             num_args = 1..,
             value_name = "ID_OR_GLOB",
-            conflicts_with_all = ["globs", "task", "ttl_secs", "force"]
+            conflicts_with_all = ["globs", "board", "task", "ttl_secs", "force"]
         )]
         release: Vec<String>,
         /// Allow leasing a glob that looks like a subcommand word (e.g. `list`, `release`)
@@ -1060,8 +1064,9 @@ pub struct LsArgs {
     #[arg(long)]
     live: bool,
     /// Only tasks whose id, title, body, acceptance checks or notes hold every one of
-    /// these words (at most 8, 200 characters), in any letter case, best match first:
-    /// `--search "usage cap"`. When no task holds every word, lists those with any.
+    /// these words (uses the first 8 words and drops the rest with a notice; at most 200
+    /// characters), in any letter case, best match first: `--search "usage cap"`. When no
+    /// task holds every word, lists those with any.
     /// Use it instead of listing a whole board as JSON to filter it.
     #[arg(long, visible_alias = "grep")]
     search: Option<String>,
@@ -1129,6 +1134,10 @@ pub struct AddArgs {
     /// Not ready before this date (YYYY-MM-DD, UTC) or RFC 3339 time.
     #[arg(long)]
     not_before: Option<String>,
+    /// Park the task waiting for this device to come online via heartbeat (excluded from ready
+    /// until that device heartbeats online, or cleared explicitly).
+    #[arg(long = "wait-for-device", value_name = "DEVICE")]
+    wait_for_device: Option<DeviceName>,
     /// Create it in doing, owned by you, so no other agent starts it first.
     #[arg(long)]
     claim: bool,
@@ -1207,6 +1216,10 @@ pub struct UpdateArgs {
     /// Not ready before this date (YYYY-MM-DD, UTC) or RFC 3339 time; none clears it.
     #[arg(long)]
     not_before: Option<String>,
+    /// Wait for this device to come online via heartbeat (auto-resumes to open/review on
+    /// heartbeat online without filing an ask_user); none clears it.
+    #[arg(long = "wait-for-device", value_name = "DEVICE|none")]
+    wait_for_device: Option<String>,
     /// The task's place inside its priority level, lower first; none clears it. `board rank`
     /// orders many tasks in one call.
     #[arg(long)]
@@ -2043,7 +2056,10 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Command::Login { server, device } => return login(&home, server, device),
         Command::Install(cmd) => return crate::install::run(cmd),
         Command::Mcp => return crate::mcp::serve(home, cli.agent, cli.register).await,
-        Command::Watch { once } => return crate::daemon::run(home, once).await,
+        Command::Watch { once } => {
+            crate::rlimit::ensure_nofile_soft_limit_for_watch();
+            return crate::daemon::run(home, once).await;
+        }
         Command::ReportHost {
             config,
             host,
@@ -2177,6 +2193,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 origin: a.origin,
                 size: a.size,
                 expedited: a.expedite,
+                wait_for_device: a.wait_for_device,
             };
             ops::task_add(&ctx()?, new).await?
         }
@@ -2230,6 +2247,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 before: a.before,
                 after: a.after,
                 expedited: a.expedite,
+                wait_for_device: ops::parse_wait_for_device(a.wait_for_device.as_deref())?,
             };
             ops::task_update(&ctx()?, &a.id, changes).await?
         }
@@ -2273,6 +2291,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
         }
         Command::Lease {
             globs,
+            board,
             task,
             dir,
             ttl_secs,
@@ -2286,7 +2305,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     .collect();
                 ops::release_leases(&ctx()?, targets, dir).await?
             } else {
-                ops::lease_paths(&ctx()?, globs, task, dir, ttl_secs, force).await?
+                ops::lease_paths(&ctx()?, globs, board, task, dir, ttl_secs, force).await?
             }
         }
         Command::Leases {
@@ -3364,9 +3383,28 @@ mod tests {
         assert_eq!(globs, vec!["list"]);
         assert!(force);
 
+        let cli = Cli::try_parse_from(["board", "lease", "--board", "agent-board", "src/lib.rs"])
+            .unwrap();
+        let Command::Lease { globs, board, .. } = cli.command else {
+            panic!("expected lease");
+        };
+        assert_eq!(globs, vec!["src/lib.rs"]);
+        assert_eq!(board.as_ref().map(BoardSlug::as_str), Some("agent-board"));
+
         assert!(Cli::try_parse_from(["board", "lease"]).is_err());
         assert!(Cli::try_parse_from(["board", "lease", "src/**", "--release", "42"]).is_err());
         assert!(Cli::try_parse_from(["board", "lease", "--release", "42", "--force"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "board",
+                "lease",
+                "--board",
+                "agent-board",
+                "--release",
+                "42"
+            ])
+            .is_err()
+        );
     }
 
     #[test]

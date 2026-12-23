@@ -398,7 +398,8 @@ pub const TASKS_LIMIT_DEFAULT: u32 = 200;
 pub const TASKS_LIMIT_MAX: u32 = 1_000;
 /// Longest `q` search of `GET /v1/tasks`, in characters.
 pub const TASKS_Q_CHARS_MAX: usize = 200;
-/// Most words one `q` search of `GET /v1/tasks` takes.
+/// Most words one `q` search of `GET /v1/tasks` uses; extra words are dropped and
+/// reported in [`crate::Task::dropped_words`].
 pub const TASKS_Q_WORDS_MAX: usize = 8;
 
 /// `POST /v1/errors`: an error the client answered itself, before sending the request it
@@ -662,6 +663,10 @@ pub struct CreateTask {
     /// Create the task expedited (user-only; non-user callers receive 403 `forbidden`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expedited: Option<bool>,
+    /// Park the task waiting for this device to heartbeat online (excluded from `ready` until
+    /// that device comes online or the wait is cleared).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_for_device: Option<DeviceName>,
 }
 
 fn default_priority() -> Priority {
@@ -806,6 +811,14 @@ pub struct UpdateTask {
     /// non-user callers receive 403 `forbidden`. Auto-cleared on `done`/`dropped`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expedited: Option<bool>,
+    /// Absent leaves it unchanged; `null` clears it; a device name parks the task waiting for
+    /// that device to come online via `PUT /v1/devices/{name}/heartbeat`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub wait_for_device: Option<Option<DeviceName>>,
 }
 
 /// Deserializes a field that is present (`null` included) as `Some`; with `default`, an
@@ -2254,6 +2267,35 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&exp_update).unwrap()["expedited"],
             true
+        );
+
+        // `wait_for_device` is strictly additive: absent stays None, null clears, name sets.
+        assert_eq!(old_update.wait_for_device, None);
+        assert!(
+            serde_json::to_value(&old_update)
+                .unwrap()
+                .get("wait_for_device")
+                .is_none()
+        );
+        let clear_wait: UpdateTask =
+            serde_json::from_value(serde_json::json!({ "version": 1, "wait_for_device": null }))
+                .unwrap();
+        assert_eq!(clear_wait.wait_for_device, Some(None));
+        assert_eq!(
+            serde_json::to_value(&clear_wait).unwrap()["wait_for_device"],
+            serde_json::Value::Null
+        );
+        let set_wait: UpdateTask = serde_json::from_value(
+            serde_json::json!({ "version": 1, "wait_for_device": "laptop-pro" }),
+        )
+        .unwrap();
+        assert_eq!(
+            set_wait.wait_for_device,
+            Some(Some("laptop-pro".parse().unwrap()))
+        );
+        assert_eq!(
+            serde_json::to_value(&set_wait).unwrap()["wait_for_device"],
+            "laptop-pro"
         );
     }
 

@@ -1827,6 +1827,9 @@ pub struct Daemon<T: T3 + 'static> {
     /// Path to T3 Code's local `statev2.sqlite` (read-only) for token backfill on orphaned
     /// managed and interactive runs. Overridable in tests.
     t3_state_db_path: Option<PathBuf>,
+    /// Local directories holding Antigravity conversation `.db` files for read-only token
+    /// backfill on standalone Antigravity interactive runs. Overridable in tests.
+    antigravity_conversation_dirs: Vec<PathBuf>,
     /// Terminal run ids already inspected for token backfill in this daemon lifetime.
     token_backfill_checked: BTreeSet<String>,
     /// Last timestamp when periodic `backfill_missing_run_tokens` ran.
@@ -2012,6 +2015,7 @@ impl<T: T3 + 'static> Daemon<T> {
             orphaned_transcripts_checked: false,
             archived_transcripts: BTreeSet::new(),
             t3_state_db_path: crate::runner::default_t3_state_db_path(),
+            antigravity_conversation_dirs: crate::runner::default_antigravity_conversation_dirs(),
             token_backfill_checked: BTreeSet::new(),
             last_token_backfill: None,
             last_local_prune: None,
@@ -2138,6 +2142,14 @@ impl<T: T3 + 'static> Daemon<T> {
     #[must_use]
     pub fn with_t3_state_db_path(mut self, path: Option<PathBuf>) -> Self {
         self.t3_state_db_path = path;
+        self
+    }
+
+    /// Overrides the local Antigravity conversation DB search directories used for read-only
+    /// token backfill (for tests).
+    #[must_use]
+    pub fn with_antigravity_conversation_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
+        self.antigravity_conversation_dirs = dirs;
         self
     }
 
@@ -4023,8 +4035,10 @@ impl<T: T3 + 'static> Daemon<T> {
             .last_token_backfill
             .is_none_or(|at| now - at >= TimeDelta::minutes(5))
         {
-            self.last_token_backfill = Some(now);
-            let _ = self.backfill_missing_run_tokens(now).await;
+            let (_backfilled, complete) = self.backfill_missing_run_tokens_inner(now).await;
+            if complete {
+                self.last_token_backfill = Some(now);
+            }
         }
         if let Err(err) = self.flush_telemetry_outbox(now).await {
             tracing::warn!("flushing telemetry outbox: {err:#}");
@@ -9936,12 +9950,20 @@ impl<T: T3 + 'static> Daemon<T> {
     ) -> Option<RunTokenUsage> {
         let transcript_path = state::transcript_path(&self.ctx.home, run_id.as_str());
         let t3_db_path = self.t3_state_db_path.clone();
+        let ag_dirs = self.antigravity_conversation_dirs.clone();
         let t3_thread_id = if runner_kind == "t3" {
             session_id.map(str::to_owned).or_else(|| {
                 agent_id.and_then(|a| a.as_str().strip_prefix("t3:").map(str::to_owned))
             })
         } else {
             agent_id.and_then(|a| a.as_str().strip_prefix("t3:").map(str::to_owned))
+        };
+        let antigravity_conv_id = if runner_kind == "antigravity" {
+            session_id.map(str::to_owned).or_else(|| {
+                agent_id.and_then(|a| a.as_str().strip_prefix("antigravity:").map(str::to_owned))
+            })
+        } else {
+            agent_id.and_then(|a| a.as_str().strip_prefix("antigravity:").map(str::to_owned))
         };
         let task = tokio::task::spawn_blocking(move || {
             if transcript_path.is_file()
@@ -9950,9 +9972,18 @@ impl<T: T3 + 'static> Daemon<T> {
             {
                 return Some(usage);
             }
-            if let (Some(db_path), Some(tid)) = (t3_db_path.as_deref(), t3_thread_id.as_deref()) {
-                return crate::runner::read_t3_thread_token_usage_window(
-                    db_path, tid, since, until,
+            if let (Some(db_path), Some(tid)) = (t3_db_path.as_deref(), t3_thread_id.as_deref())
+                && let Some(usage) =
+                    crate::runner::read_t3_thread_token_usage_window(db_path, tid, since, until)
+            {
+                return Some(usage);
+            }
+            if let Some(conv_id) = antigravity_conv_id.as_deref()
+                && let Some(conv_db) =
+                    crate::runner::find_antigravity_conversation_db(&ag_dirs, conv_id)
+            {
+                return crate::runner::read_antigravity_conversation_token_usage(
+                    &conv_db, since, until,
                 );
             }
             None
@@ -10021,14 +10052,23 @@ impl<T: T3 + 'static> Daemon<T> {
 
     /// Scans recent terminal runs on this device (both orphaned/terminal managed runs and
     /// completed interactive runs) that recorded no token metrics and backfills available
-    /// token usage from local ACP transcripts or T3 Code's read-only SQLite database.
+    /// token usage from local ACP transcripts, T3 Code's read-only SQLite database, or
+    /// Antigravity conversation SQLite databases.
     pub async fn backfill_missing_run_tokens(&mut self, now: Timestamp) -> usize {
+        self.backfill_missing_run_tokens_inner(now).await.0
+    }
+
+    async fn backfill_missing_run_tokens_inner(&mut self, now: Timestamp) -> (usize, bool) {
+        /// Maximum missing-token runs probed against local SQLite/transcripts in one tick so a
+        /// post-upgrade backlog drains across ticks without stalling a reconcile cycle.
+        const MAX_TOKEN_BACKFILL_PROBES_PER_TICK: usize = 64;
+
         let runs = match self
             .client()
             .list_runs(&board_proto::RunFilter {
                 device: Some(self.ctx.device.clone()),
                 active: Some(false),
-                limit: Some(50),
+                limit: Some(board_proto::RUNS_LIMIT_MAX),
                 ..board_proto::RunFilter::default()
             })
             .await
@@ -10036,13 +10076,15 @@ impl<T: T3 + 'static> Daemon<T> {
             Ok(runs) => runs,
             Err(err) => {
                 tracing::debug!("listing terminal runs for token backfill: {err:#}");
-                return 0;
+                return (0, true);
             }
         };
-        if self.token_backfill_checked.len() > 500 {
+        if self.token_backfill_checked.len() > 2_000 {
             self.token_backfill_checked.clear();
         }
         let mut backfilled = 0usize;
+        let mut probed = 0usize;
+        let mut complete = true;
         for run in runs {
             if self.token_backfill_checked.contains(run.id.as_str()) {
                 continue;
@@ -10060,6 +10102,11 @@ impl<T: T3 + 'static> Daemon<T> {
                 self.token_backfill_checked.insert(run.id.to_string());
                 continue;
             }
+            if probed >= MAX_TOKEN_BACKFILL_PROBES_PER_TICK {
+                complete = false;
+                break;
+            }
+            probed += 1;
             let local_session_id = self
                 .db
                 .get_local_run(run.id.as_str())
@@ -10091,7 +10138,7 @@ impl<T: T3 + 'static> Daemon<T> {
                 self.token_backfill_checked.insert(run.id.to_string());
             }
         }
-        backfilled
+        (backfilled, complete)
     }
 
     /// Processes due entries in `daemon.db`'s `telemetry_outbox` (`next_retry_at <= now`):
@@ -15366,6 +15413,7 @@ pub(crate) async fn reopen_held_task(client: &Client, agent: &AgentId, task: &Ta
                     before: None,
                     after: None,
                     expedited: None,
+                    wait_for_device: None,
                 },
             )
             .await?;
@@ -18992,7 +19040,8 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                     snapshots: vec![],
                 },
             )
-            .with_t3_state_db_path(Some(t3_db));
+            .with_t3_state_db_path(Some(t3_db))
+            .with_antigravity_conversation_dirs(Vec::new());
 
         let count = daemon.backfill_missing_run_tokens(now).await;
         assert_eq!(
@@ -19045,6 +19094,261 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                 .iter()
                 .any(|(m, p, _)| m == "PATCH" && p == &format!("/v1/runs/{merge_id}")),
             "deterministic merge runs must not be patched"
+        );
+    }
+
+    #[tokio::test]
+    async fn backfill_missing_run_tokens_recovers_antigravity_t3_acp_meta_and_interactive_runs() {
+        let srv = UsageStubServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        std::fs::create_dir_all(home.state_dir().join("transcripts")).unwrap();
+        let now: Timestamp = "2026-12-23T01:20:00Z".parse().unwrap();
+
+        fn pb_varint(buf: &mut Vec<u8>, mut val: u64) {
+            loop {
+                let mut b = (val & 0x7f) as u8;
+                val >>= 7;
+                if val != 0 {
+                    b |= 0x80;
+                }
+                buf.push(b);
+                if val == 0 {
+                    break;
+                }
+            }
+        }
+        fn pb_field_varint(buf: &mut Vec<u8>, field: u32, val: u64) {
+            pb_varint(buf, u64::from(field) << 3);
+            pb_varint(buf, val);
+        }
+        fn pb_field_bytes(buf: &mut Vec<u8>, field: u32, payload: &[u8]) {
+            pb_varint(buf, (u64::from(field) << 3) | 2);
+            pb_varint(buf, payload.len() as u64);
+            buf.extend_from_slice(payload);
+        }
+        fn write_ag_conv_db(
+            path: &Path,
+            ts_secs: u64,
+            uncached: u64,
+            cached: u64,
+            out: u64,
+            reasoning: u64,
+            key: &str,
+        ) {
+            let mut usage = Vec::new();
+            pb_field_varint(&mut usage, 2, uncached);
+            pb_field_varint(&mut usage, 3, out);
+            pb_field_varint(&mut usage, 5, cached);
+            pb_field_varint(&mut usage, 9, reasoning);
+            pb_field_bytes(&mut usage, 11, key.as_bytes());
+            let mut ts = Vec::new();
+            pb_field_varint(&mut ts, 1, ts_secs);
+            let mut step = Vec::new();
+            pb_field_bytes(&mut step, 8, &ts);
+            pb_field_bytes(&mut step, 9, &usage);
+            let conn = rusqlite::Connection::open(path).unwrap();
+            conn.execute_batch("CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);")
+                .unwrap();
+            conn.execute("INSERT INTO steps (idx, metadata) VALUES (0, ?1)", [step])
+                .unwrap();
+        }
+
+        // 1. ACP run whose transcript only captured `update._meta.antigravity.turnUsage`.
+        let acp_id = "run-ag-meta-1";
+        std::fs::write(
+            state::transcript_path(&home, acp_id),
+            concat!(
+                r#"{"dir":"agent","payload":{"method":"session/update","params":{"sessionId":"s-1","update":{"_meta":{"antigravity":{"turnUsage":{"cachedReadTokens":350000,"cachedWriteTokens":0,"inputTokens":100000,"outputTokens":7500,"thoughtTokens":5000,"totalTokens":457500}}},"sessionUpdate":"usage_update","size":1048576,"used":47000}}}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        // 2. T3 worker run with `usageStatus: "unavailable"` backed by Antigravity conversation DB.
+        let t3_worker_id = "run-t3-unavail-1";
+        let t3_userdata = dir.path().join("t3-userdata");
+        let t3_ag_dir = t3_userdata
+            .join("providers")
+            .join("antigravity")
+            .join("profile-a")
+            .join("antigravity-acp")
+            .join("conversations");
+        std::fs::create_dir_all(&t3_ag_dir).unwrap();
+        let t3_conv_id = "b01677de-c5b3-4753-8862-008b198c5969";
+        let t3_ts: Timestamp = "2026-12-23T01:00:00Z".parse().unwrap();
+        write_ag_conv_db(
+            &t3_ag_dir.join(format!("{t3_conv_id}.db")),
+            t3_ts.timestamp() as u64,
+            200_000,
+            1_800_000,
+            12_000,
+            8_000,
+            "k-t3-1",
+        );
+        let t3_db = t3_userdata.join("statev2.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&t3_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE orchestration_v2_projection_provider_turns (
+                    provider_turn_id TEXT PRIMARY KEY,
+                    thread_id TEXT NOT NULL,
+                    started_at TEXT,
+                    completed_at TEXT,
+                    payload_json TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_provider_turns
+                 (provider_turn_id, thread_id, started_at, completed_at, payload_json)
+                 VALUES ('turn-1', 'mcp:thr-worker-1', '2026-12-23T00:55:00Z', '2026-12-23T01:05:00Z', ?1)",
+                [format!(
+                    r#"{{"nativeTurnRef":{{"driver":"antigravity","nativeId":"{t3_conv_id}:turn:1"}},"turnTokenUsage":{{"usageStatus":"unavailable"}}}}"#
+                )],
+            )
+            .unwrap();
+        }
+
+        // 3. Standalone Antigravity interactive run backed by `~/.gemini/antigravity-cli/conversations`.
+        let ag_inter_id = "run-interactive-ag-1";
+        let standalone_ag_dir = dir.path().join("antigravity-cli-convs");
+        std::fs::create_dir_all(&standalone_ag_dir).unwrap();
+        let standalone_conv_id = "b22c7f40-aea7-4d42-bec0-3cec62933706";
+        write_ag_conv_db(
+            &standalone_ag_dir.join(format!("{standalone_conv_id}.db")),
+            t3_ts.timestamp() as u64,
+            50_000,
+            250_000,
+            2_000,
+            900,
+            "k-ag-1",
+        );
+
+        srv.responses.lock().unwrap().insert(
+            ("GET".to_owned(), "/v1/runs".to_owned()),
+            (
+                StatusCode::OK,
+                serde_json::json!([
+                    {
+                        "id": acp_id,
+                        "board": "agent-board",
+                        "task_id": "agent-board-922",
+                        "kind": "review",
+                        "origin": "managed",
+                        "device": "air",
+                        "runner": "acp",
+                        "state": "succeeded",
+                        "cost_units": 2,
+                        "created_at": "2026-12-23T00:50:00Z",
+                        "started_at": "2026-12-23T00:50:00Z",
+                        "ended_at": "2026-12-23T00:55:00Z",
+                        "updated_at": "2026-12-23T00:55:00Z"
+                    },
+                    {
+                        "id": t3_worker_id,
+                        "board": "agent-board",
+                        "task_id": "agent-board-961",
+                        "kind": "worker",
+                        "origin": "managed",
+                        "device": "air",
+                        "runner": "t3",
+                        "agent_id": "t3:mcp:thr-worker-1",
+                        "state": "succeeded",
+                        "cost_units": 2,
+                        "created_at": "2026-12-23T00:54:00Z",
+                        "started_at": "2026-12-23T00:55:00Z",
+                        "ended_at": "2026-12-23T01:06:00Z",
+                        "updated_at": "2026-12-23T01:06:00Z"
+                    },
+                    {
+                        "id": ag_inter_id,
+                        "kind": "interactive",
+                        "origin": "interactive",
+                        "device": "air",
+                        "runner": "antigravity",
+                        "agent_id": format!("antigravity:{standalone_conv_id}"),
+                        "state": "succeeded",
+                        "cost_units": 2,
+                        "created_at": "2026-12-23T00:55:00Z",
+                        "started_at": "2026-12-23T00:55:00Z",
+                        "ended_at": "2026-12-23T01:05:00Z",
+                        "updated_at": "2026-12-23T01:05:00Z"
+                    }
+                ]),
+            ),
+        );
+        for rid in [acp_id, t3_worker_id, ag_inter_id] {
+            srv.responses.lock().unwrap().insert(
+                ("PATCH".to_owned(), format!("/v1/runs/{rid}")),
+                (
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "id": rid,
+                        "kind": "worker",
+                        "origin": "managed",
+                        "device": "air",
+                        "runner": "t3",
+                        "state": "succeeded",
+                        "cost_units": 2,
+                        "created_at": now.to_rfc3339(),
+                        "updated_at": now.to_rfc3339()
+                    }),
+                ),
+            );
+        }
+
+        let mut daemon = srv
+            .make_daemon(
+                &home,
+                Config::default(),
+                UsageSource::Antigravity {
+                    cli_bin: None,
+                    snapshots: vec![],
+                },
+            )
+            .with_t3_state_db_path(Some(t3_db))
+            .with_antigravity_conversation_dirs(vec![standalone_ag_dir]);
+
+        assert_eq!(daemon.backfill_missing_run_tokens(now).await, 3);
+
+        let bodies = srv.bodies.lock().unwrap().clone();
+        let outcome_for = |rid: &str| {
+            bodies
+                .iter()
+                .find(|(m, p, _)| m == "PATCH" && p == &format!("/v1/runs/{rid}"))
+                .map(|(_, _, b)| b["outcome"].clone())
+                .unwrap_or_else(|| panic!("expected PATCH for {rid}"))
+        };
+        assert_eq!(
+            outcome_for(acp_id),
+            serde_json::json!({
+                "tokens_in": 450_000,
+                "cached_tokens": 350_000,
+                "tokens_out": 7_500,
+                "reasoning_tokens": 5_000,
+                "warm_cache_hit": true,
+            })
+        );
+        assert_eq!(
+            outcome_for(t3_worker_id),
+            serde_json::json!({
+                "tokens_in": 2_000_000,
+                "cached_tokens": 1_800_000,
+                "tokens_out": 12_000,
+                "reasoning_tokens": 8_000,
+                "warm_cache_hit": true,
+            })
+        );
+        assert_eq!(
+            outcome_for(ag_inter_id),
+            serde_json::json!({
+                "tokens_in": 300_000,
+                "cached_tokens": 250_000,
+                "tokens_out": 2_000,
+                "reasoning_tokens": 900,
+                "warm_cache_hit": true,
+            })
         );
     }
 
@@ -19853,6 +20157,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                         before: None,
                         after: None,
                         expedited: None,
+                        wait_for_device: None,
                     })
                     .await
                     .unwrap();
@@ -19887,6 +20192,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                             before: None,
                             after: None,
                             expedited: None,
+                            wait_for_device: None,
                         },
                     )
                     .await
@@ -20671,6 +20977,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                 updated_at: now,
                 snippet: None,
                 any_word: false,
+                dropped_words: Vec::new(),
                 repo: Some("github.com/o/r".to_owned()),
                 weight: None,
                 resource_units: None,
@@ -20686,6 +20993,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                 report_count: 0,
                 effective_priority: None,
                 expedited: false,
+                wait_for_device: None,
                 claim_held: None,
             }
         };
@@ -21041,6 +21349,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                         before: None,
                         after: None,
                         expedited: None,
+                        wait_for_device: None,
                     })
                     .await
                     .unwrap();
@@ -21075,6 +21384,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                             before: None,
                             after: None,
                             expedited: None,
+                            wait_for_device: None,
                         },
                     )
                     .await
@@ -21204,6 +21514,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                         before: None,
                         after: None,
                         expedited: None,
+                        wait_for_device: None,
                     },
                 )
                 .await
@@ -25516,6 +25827,7 @@ done
                         before: None,
                         after: None,
                         expedited: None,
+                        wait_for_device: None,
                     })
                     .await
                     .unwrap();
@@ -25550,6 +25862,7 @@ done
                             before: None,
                             after: None,
                             expedited: None,
+                            wait_for_device: None,
                         },
                     )
                     .await
@@ -25863,6 +26176,7 @@ done
                     before: None,
                     after: None,
                     expedited: None,
+                    wait_for_device: None,
                 },
             )
             .await

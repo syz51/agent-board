@@ -15320,3 +15320,169 @@ async fn off_autopilot_board_dispatches_review_and_merge_without_starting_new_wo
         "closing a board must cancel parked waiting_external merge runs: {closed_merge}"
     );
 }
+
+#[tokio::test]
+async fn gone_asks_exempts_ended_quota_paused_agent_past_stale_cutoff() {
+    let t = T::new();
+    let tok = create_device(&t, "mac-hk").await;
+    t.register(ASKER, Some(REPO), None).await;
+    let paused_asker = "t3:asker-paused";
+    t.register(paused_asker, Some(REPO), None).await;
+    autopilot_board(&t, "quota-ask", &[REPO], 2).await;
+
+    // 1. ASKER asks on a blocked task, user answers, ASKER hits quota pause (reset in 5 days)
+    //    and T3 closes the idle session (state='ended' preserving future paused_until).
+    let ended_task = t.task(ASKER, "quota-ask", "Ended quota-paused ask").await;
+    assert_eq!(t.claim(ASKER, &ended_task).await.0, 200);
+    assert_eq!(
+        t.patch(
+            ASKER,
+            &ended_task,
+            json!({ "status": "blocked", "blocked_reason": "need user choice" })
+        )
+        .await
+        .0,
+        200
+    );
+    let ended_ask_id = t
+        .ok(
+            "POST",
+            "/v1/asks",
+            Some(ASKER),
+            Some(json!({
+                "agent": ASKER,
+                "board": "quota-ask",
+                "task": ended_task,
+                "kind": "decision",
+                "question": "Which route?",
+                "options": ["A", "B"]
+            })),
+        )
+        .await["id"]
+        .as_i64()
+        .unwrap();
+    let (s, _) = t
+        .as_user(
+            "POST",
+            &format!("/v1/asks/{ended_ask_id}/answer"),
+            Some(json!({ "answer": "A" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+
+    let reset_at = t.state.now() + TimeDelta::days(5);
+    t.ok(
+        "POST",
+        &format!("/v1/agents/{ASKER}/state"),
+        Some(ASKER),
+        Some(json!({ "state": "paused", "paused_until": super::iso(reset_at) })),
+    )
+    .await;
+    t.advance(TimeDelta::minutes(30));
+    let ended = t
+        .ok(
+            "POST",
+            &format!("/v1/agents/{ASKER}/state"),
+            Some(ASKER),
+            Some(json!({ "state": "ended" })),
+        )
+        .await;
+    assert_eq!(ended["state"], "ended");
+    assert!(!ended["paused_until"].is_null(), "{ended}");
+
+    // 2. A second agent remains state='paused' with the same future paused_until.
+    let paused_task = t.task(paused_asker, "quota-ask", "Paused quota ask").await;
+    assert_eq!(t.claim(paused_asker, &paused_task).await.0, 200);
+    assert_eq!(
+        t.patch(
+            paused_asker,
+            &paused_task,
+            json!({ "status": "blocked", "blocked_reason": "need user choice" })
+        )
+        .await
+        .0,
+        200
+    );
+    let paused_ask_id = t
+        .ok(
+            "POST",
+            "/v1/asks",
+            Some(paused_asker),
+            Some(json!({
+                "agent": paused_asker,
+                "board": "quota-ask",
+                "task": paused_task,
+                "kind": "decision",
+                "question": "Keep waiting?",
+                "options": ["Yes", "No"]
+            })),
+        )
+        .await["id"]
+        .as_i64()
+        .unwrap();
+    let (s, _) = t
+        .as_user(
+            "POST",
+            &format!("/v1/asks/{paused_ask_id}/answer"),
+            Some(json!({ "answer": "Yes" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+    t.ok(
+        "POST",
+        &format!("/v1/agents/{paused_asker}/state"),
+        Some(paused_asker),
+        Some(json!({ "state": "paused", "paused_until": super::iso(reset_at) })),
+    )
+    .await;
+
+    // Advance 30 hours: past the 24h stale cutoff, still well before the 5-day quota reset.
+    // Neither the ended+future paused_until agent nor the paused+future paused_until agent
+    // may be misclassified as gone.
+    t.advance(TimeDelta::hours(30));
+    let claim_body = || {
+        json!({
+            "device": "mac-hk",
+            "free_units": 4,
+            "runners": ["deterministic"],
+            "repos": [REPO],
+            "supported_kinds": ["housekeeping"],
+            "max_claims": 4
+        })
+    };
+    let (s, resp) = claim_as(&t, &tok, claim_body()).await;
+    assert_eq!(s, 200, "{resp}");
+    assert!(
+        resp["claimed"].as_array().unwrap().is_empty(),
+        "ended/paused agents with future paused_until must stay live past 24h cutoff: {resp}"
+    );
+
+    // Once the quota reset passes, both stale agents become gone and AnswerGoneAsker claims both.
+    t.advance(TimeDelta::days(5));
+    let (s, resp) = claim_as(&t, &tok, claim_body()).await;
+    assert_eq!(s, 200, "{resp}");
+    let claimed = resp["claimed"].as_array().unwrap();
+    assert_eq!(
+        claimed.len(),
+        2,
+        "after paused_until expires, both answered asks must be claimed as gone: {resp}"
+    );
+    let mut got: Vec<(i64, &str)> = claimed
+        .iter()
+        .map(|c| {
+            assert_eq!(c["housekeeping_action"]["action"], "answer_gone_asker");
+            (
+                c["housekeeping_action"]["ask_id"].as_i64().unwrap(),
+                c["housekeeping_action"]["task_id"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    got.sort_by_key(|&(id, _)| id);
+    assert_eq!(
+        got,
+        vec![
+            (ended_ask_id, ended_task.as_str()),
+            (paused_ask_id, paused_task.as_str()),
+        ]
+    );
+}

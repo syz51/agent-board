@@ -3134,6 +3134,7 @@ impl DeterministicRunner {
                         before: None,
                         after: None,
                         expedited: None,
+                        wait_for_device: None,
                     },
                 )
                 .await
@@ -3499,6 +3500,7 @@ mod tests {
                         before: None,
                         after: None,
                         expedited: None,
+                        wait_for_device: None,
                     })
                     .await
                     .unwrap();
@@ -3533,6 +3535,7 @@ mod tests {
                             before: None,
                             after: None,
                             expedited: None,
+                            wait_for_device: None,
                         },
                     )
                     .await
@@ -4496,6 +4499,7 @@ mod tests {
                         before: None,
                         after: None,
                         expedited: None,
+                        wait_for_device: None,
                     })
                     .await
                     .unwrap();
@@ -4530,6 +4534,7 @@ mod tests {
                             before: None,
                             after: None,
                             expedited: None,
+                            wait_for_device: None,
                         },
                     )
                     .await
@@ -4670,7 +4675,7 @@ mod tests {
                 Box::pin(async {
                     Ok(UpgradeRunOutput {
                         exit_code: 1,
-                        output_tail: "upgrade: upgrade 20261222T111518Z-64368 holds /opt/agent-board/.git/agent-board-upgrade.lock\nupgrade: could not take the upgrade lock on sai".into(),
+                        output_tail: "upgrade: upgrade 20261222T111518Z-64368 holds /opt/agent-board/.git/agent-board-upgrade.lock\nupgrade: could not take the upgrade lock on board-host".into(),
                     })
                 })
             }
@@ -4715,7 +4720,7 @@ mod tests {
         );
         assert!(
             !is_upgrade_lock_contention(
-                "upgrade: could not release the lock: remove /opt/agent-board/.git/agent-board-upgrade.lock on sai"
+                "upgrade: could not release the lock: remove /opt/agent-board/.git/agent-board-upgrade.lock on board-host"
             ),
             "post-failure unlock errors must NOT be misclassified as lock contention"
         );
@@ -5010,6 +5015,7 @@ mod tests {
                         before: None,
                         after: None,
                         expedited: None,
+                        wait_for_device: None,
                     })
                     .await
                     .unwrap();
@@ -5044,6 +5050,7 @@ mod tests {
                             before: None,
                             after: None,
                             expedited: None,
+                            wait_for_device: None,
                         },
                     )
                     .await
@@ -5560,6 +5567,7 @@ mod tests {
                         before: None,
                         after: None,
                         expedited: None,
+                        wait_for_device: None,
                     })
                     .await
                     .unwrap();
@@ -5594,6 +5602,7 @@ mod tests {
                             before: None,
                             after: None,
                             expedited: None,
+                            wait_for_device: None,
                         },
                     )
                     .await
@@ -5814,7 +5823,7 @@ mod tests {
         let lock_deployer = ScriptedDeployer {
             output: Mutex::new(UpgradeRunOutput {
                 exit_code: 1,
-                output_tail: "upgrade: upgrade 20261222T180000Z-1 holds /opt/agent-board/.git/agent-board-upgrade.lock\nupgrade: could not take the upgrade lock on sai".into(),
+                output_tail: "upgrade: upgrade 20261222T180000Z-1 holds /opt/agent-board/.git/agent-board-upgrade.lock\nupgrade: could not take the upgrade lock on board-host".into(),
             }),
             calls: Mutex::new(Vec::new()),
         };
@@ -6254,6 +6263,7 @@ mod tests {
                         before: None,
                         after: None,
                         expedited: None,
+                        wait_for_device: None,
                     })
                     .await
                     .unwrap();
@@ -6288,6 +6298,7 @@ mod tests {
                             before: None,
                             after: None,
                             expedited: None,
+                            wait_for_device: None,
                         },
                     )
                     .await

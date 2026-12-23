@@ -291,6 +291,23 @@ pub fn parse_not_before(value: Option<&str>) -> Result<Option<Option<Timestamp>>
     }
 }
 
+/// A `wait_for_device` argument: absent leaves it alone (`None`); `none` or empty clears it
+/// (`Some(None)`); otherwise a valid [`DeviceName`].
+pub fn parse_wait_for_device(value: Option<&str>) -> Result<Option<Option<DeviceName>>> {
+    let Some(value) = value.map(str::trim) else {
+        return Ok(None);
+    };
+    if value.is_empty() || value.eq_ignore_ascii_case("none") {
+        return Ok(Some(None));
+    }
+    match value.parse::<DeviceName>() {
+        Ok(device) => Ok(Some(Some(device))),
+        Err(err) => bail!(
+            "wait_for_device {value:?} is not a valid device name ({err}); send a device name from `board devices`, or none to clear it"
+        ),
+    }
+}
+
 /// A `rank` argument on `update`: absent leaves it alone (`None`); `none` clears it
 /// (`Some(None)`); otherwise a whole number, lower first.
 pub fn parse_rank(value: Option<&str>) -> Result<Option<Option<u32>>> {
@@ -793,6 +810,13 @@ pub async fn task_list(
     } else {
         notice
     };
+    // The server drops words past TASKS_Q_WORDS_MAX and reports them on each task.
+    let dropped = dropped_words_notice(&tasks, query.q.as_deref());
+    let notice = if dropped.is_empty() {
+        notice
+    } else {
+        format!("{dropped}{notice}")
+    };
     // A list across boards says which ones it holds; a parent's children are on its board.
     let notice = if query.board.is_none() && query.parent.is_none() && !tasks.is_empty() {
         let boards: BTreeSet<&str> = tasks.iter().map(|t| t.board.as_str()).collect();
@@ -837,8 +861,41 @@ looked{board} at open tasks only: done and dropped ones are left out"
     Ok(Output::new(text, &picked))
 }
 
+/// Builds the trailing notice line when a task search dropped words past
+/// `TASKS_Q_WORDS_MAX`. Reads `Task::dropped_words` from the server response; on an
+/// empty result list (where no task carries the field), derives the dropped words from
+/// `q` so CLI and MCP callers still see what was ignored.
+pub(crate) fn dropped_words_notice(tasks: &[Task], q: Option<&str>) -> String {
+    let dropped: Vec<String> = tasks
+        .iter()
+        .find(|t| !t.dropped_words.is_empty())
+        .map(|t| t.dropped_words.clone())
+        .unwrap_or_else(|| {
+            if tasks.is_empty() {
+                q.map(|raw| {
+                    raw.split_whitespace()
+                        .skip(board_proto::TASKS_Q_WORDS_MAX)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        });
+    if dropped.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\nsearched the first {} words; dropped: {}",
+            board_proto::TASKS_Q_WORDS_MAX,
+            dropped.join(", ")
+        )
+    }
+}
+
 /// The fields of a task in JSON (`board_proto::Task`), which `board ls --fields` picks from.
-const TASK_FIELDS: [&str; 43] = [
+const TASK_FIELDS: [&str; 45] = [
     "id",
     "board",
     "parent",
@@ -859,6 +916,7 @@ const TASK_FIELDS: [&str; 43] = [
     "not_before",
     "auto",
     "expedited",
+    "wait_for_device",
     "created_by",
     "version",
     "created_at",
@@ -868,6 +926,7 @@ const TASK_FIELDS: [&str; 43] = [
     "child_count",
     "snippet",
     "any_word",
+    "dropped_words",
     "repo",
     "weight",
     "resource_units",
@@ -1010,6 +1069,7 @@ pub struct NewTask {
     pub origin: Option<TaskOrigin>,
     pub size: Option<TaskSize>,
     pub expedited: Option<bool>,
+    pub wait_for_device: Option<DeviceName>,
 }
 
 pub async fn task_add(ctx: &Ctx, new: NewTask) -> Result<Output> {
@@ -1048,6 +1108,7 @@ pub async fn task_add(ctx: &Ctx, new: NewTask) -> Result<Output> {
             origin: new.origin,
             size: new.size,
             expedited: new.expedited,
+            wait_for_device: new.wait_for_device,
         })
         .await?;
     // A hint, never a refusal: the task exists, so a failed read only loses the hint.
@@ -1393,6 +1454,8 @@ pub struct TaskChanges {
     pub before: Option<TaskId>,
     pub after: Option<TaskId>,
     pub expedited: Option<bool>,
+    /// `Some(None)` clears it.
+    pub wait_for_device: Option<Option<DeviceName>>,
 }
 
 /// Reads the task's version, then applies the changes.
@@ -1425,6 +1488,7 @@ pub async fn task_update(ctx: &Ctx, id: &TaskId, changes: TaskChanges) -> Result
     let sets_readiness = changes.status.is_none()
         && (changes.auto.is_some()
             || changes.not_before.is_some()
+            || changes.wait_for_device.is_some()
             || changes.rank.is_some()
             || changes.before.is_some()
             || changes.after.is_some()
@@ -1461,6 +1525,7 @@ pub async fn task_update(ctx: &Ctx, id: &TaskId, changes: TaskChanges) -> Result
                 before: changes.before,
                 after: changes.after,
                 expedited: changes.expedited,
+                wait_for_device: changes.wait_for_device,
             },
         )
         .await?;
@@ -1777,6 +1842,7 @@ pub async fn leases(
 pub async fn lease_paths(
     ctx: &Ctx,
     globs: Vec<String>,
+    board: Option<BoardSlug>,
     task: Option<TaskId>,
     dir: Option<std::path::PathBuf>,
     ttl_secs: Option<u32>,
@@ -1786,7 +1852,7 @@ pub async fn lease_paths(
     if !force && !has_dir {
         check_subcommand_like_glob(&globs, ctx.repo.root.as_deref())?;
     }
-    let target = resolve_lease_target(ctx, task.as_ref(), dir).await?;
+    let target = resolve_lease_target(ctx, board.as_ref(), task.as_ref(), dir).await?;
     if !force && has_dir {
         check_subcommand_like_glob(&globs, target.checkout_root.as_deref())?;
     }
@@ -1820,7 +1886,7 @@ pub async fn release_leases(
         .any(|t| matches!(t, LeaseReleaseTarget::Glob(_)));
     let explicit_repo = if needs_lookup {
         if let Some(dir) = dir {
-            Some(resolve_lease_target(ctx, None, Some(dir)).await?.repo)
+            Some(resolve_lease_target(ctx, None, None, Some(dir)).await?.repo)
         } else {
             None
         }
@@ -1917,13 +1983,26 @@ struct LeaseTarget {
 
 /// Resolves the repo key (and checkout root when local) to lease in: an explicit `dir`'s git
 /// repo key (origin remote or `local://<name>`), else the current checkout's repo key, else
-/// (when `dir` was omitted and `task` was given) `task.repo` or the task's board's sole repo.
+/// (when `dir` was omitted) `task.repo` or the task's/explicit board's sole repo. When `board`
+/// is given, validates that `task` (if any) belongs to `board` and that any local checkout repo
+/// is covered by `board`.
 async fn resolve_lease_target(
     ctx: &Ctx,
+    board: Option<&BoardSlug>,
     task: Option<&TaskId>,
     dir: Option<std::path::PathBuf>,
 ) -> Result<LeaseTarget> {
-    if let Some(dir) = dir {
+    if let (Some(board_slug), Some(task_id)) = (board, task) {
+        let task_board = task_id.board();
+        if task_board != *board_slug {
+            bail!(
+                "task {task_id} belongs to board {task_board}, not --board {board_slug}: pass a \
+                 task on {board_slug}, drop --board, or pass --board {task_board}"
+            );
+        }
+    }
+
+    let local_target = if let Some(dir) = dir {
         if dir.as_os_str().is_empty() {
             bail!(
                 "dir is empty: pass a directory inside a git checkout, or omit dir to use the \
@@ -1974,17 +2053,71 @@ async fn resolve_lease_target(
                 dir.display()
             )
         })?;
-        return Ok(LeaseTarget {
-            repo,
-            checkout_root: Some(root),
-        });
+        Some((
+            LeaseTarget {
+                repo,
+                checkout_root: Some(root),
+            },
+            Some(dir),
+        ))
+    } else {
+        ctx.repo.key.clone().map(|key| {
+            (
+                LeaseTarget {
+                    repo: key,
+                    checkout_root: ctx.repo.root.clone(),
+                },
+                None,
+            )
+        })
+    };
+
+    if let Some((target, explicit_dir)) = local_target {
+        if let Some(board_slug) = board {
+            let b = ctx.client.board(board_slug).await?;
+            if !b.repos.iter().any(|r| r == &target.repo) {
+                match (explicit_dir, b.repos.as_slice()) {
+                    (Some(dir), []) => bail!(
+                        "directory {} is in repo {}, and board {} lists no repos: drop --board \
+                         to lease in {}",
+                        dir.display(),
+                        target.repo,
+                        b.slug,
+                        target.repo
+                    ),
+                    (Some(dir), repos) => bail!(
+                        "directory {} is in repo {}, which is not in board {} (covers: {}): pass \
+                         --dir for one of {}'s repos, or drop --board to lease in {}",
+                        dir.display(),
+                        target.repo,
+                        b.slug,
+                        repos.join(", "),
+                        b.slug,
+                        target.repo
+                    ),
+                    (None, []) => bail!(
+                        "current checkout repo {} does not match board {}, which lists no repos: \
+                         drop --board to lease in {}",
+                        target.repo,
+                        b.slug,
+                        target.repo
+                    ),
+                    (None, repos) => bail!(
+                        "current checkout repo {} is not in board {} (covers: {}): pass --dir \
+                         naming a checkout of {}, run from that checkout, or drop --board to \
+                         lease in {}",
+                        target.repo,
+                        b.slug,
+                        repos.join(", "),
+                        b.slug,
+                        target.repo
+                    ),
+                }
+            }
+        }
+        return Ok(target);
     }
-    if let Some(key) = ctx.repo.key.clone() {
-        return Ok(LeaseTarget {
-            repo: key,
-            checkout_root: ctx.repo.root.clone(),
-        });
-    }
+
     if let Some(task_id) = task {
         let slug = task_id.board();
         let (task_res, board_res) = tokio::join!(ctx.client.task(task_id), ctx.client.board(&slug));
@@ -1995,28 +2128,38 @@ async fn resolve_lease_target(
             });
         }
         let board = board_res?;
-        return match board.repos.as_slice() {
-            [only] => Ok(LeaseTarget {
-                repo: only.clone(),
-                checkout_root: None,
-            }),
-            [] => bail!(
-                "not in a git repo with a valid repo key, and board {} lists no repo: pass dir \
-                 (CLI: --dir) naming a git checkout",
-                board.slug
-            ),
-            many => bail!(
-                "not in a git repo with a valid repo key, and board {} covers several repos ({}): \
-                 pass dir (CLI: --dir) naming the checkout directory",
-                board.slug,
-                many.join(", ")
-            ),
-        };
+        return single_repo_from_board(&board);
     }
+
+    if let Some(board_slug) = board {
+        let board = ctx.client.board(board_slug).await?;
+        return single_repo_from_board(&board);
+    }
+
     bail!(
         "not in a git repo with a valid repo key: run from the repo, pass dir (CLI: --dir) \
-         naming the checkout directory, or pass task to use its board repo"
+         naming the checkout directory, or pass task (or CLI: --board) to use its board repo"
     )
+}
+
+fn single_repo_from_board(board: &Board) -> Result<LeaseTarget> {
+    match board.repos.as_slice() {
+        [only] => Ok(LeaseTarget {
+            repo: only.clone(),
+            checkout_root: None,
+        }),
+        [] => bail!(
+            "not in a git repo with a valid repo key, and board {} lists no repo: pass dir \
+             (CLI: --dir) naming a git checkout",
+            board.slug
+        ),
+        many => bail!(
+            "not in a git repo with a valid repo key, and board {} covers several repos ({}): \
+             pass dir (CLI: --dir) naming the checkout directory",
+            board.slug,
+            many.join(", ")
+        ),
+    }
 }
 
 /// Looks up the status of each overlapping lease's task and its holder's short handle. Best
@@ -4246,5 +4389,18 @@ mod tests {
         );
         runner.taints.clear();
         assert_eq!(device_line(&runner), "linux-runner · runner · offline");
+    }
+
+    #[test]
+    fn parse_wait_for_device_handles_none_empty_valid_and_invalid() {
+        assert_eq!(parse_wait_for_device(None).unwrap(), None);
+        assert_eq!(parse_wait_for_device(Some("none")).unwrap(), Some(None));
+        assert_eq!(parse_wait_for_device(Some("NONE")).unwrap(), Some(None));
+        assert_eq!(parse_wait_for_device(Some("  ")).unwrap(), Some(None));
+        assert_eq!(
+            parse_wait_for_device(Some("laptop-pro")).unwrap(),
+            Some(Some("laptop-pro".parse().unwrap()))
+        );
+        assert!(parse_wait_for_device(Some("bad device!")).is_err());
     }
 }

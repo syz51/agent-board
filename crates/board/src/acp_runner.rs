@@ -782,13 +782,7 @@ impl SessionShared {
     }
 
     fn record_update_usage(&mut self, params: &Value) {
-        let update = params.get("update").unwrap_or(params);
-        // Only record structured token usage payloads; ignore context-window occupancy
-        // watermarks (`sessionUpdate: "usage_update"` with `{used, size}`) which omit
-        // cache/output token counts and would skew `warm_cache_hit` telemetry.
-        if let Some(usage_obj) = update.get("usage").or_else(|| params.get("usage"))
-            && let Some(parsed) = extract_acp_usage(usage_obj)
-        {
+        if let Some(parsed) = extract_session_update_usage(params) {
             self.update_usage.tokens_in = self.update_usage.tokens_in.max(parsed.tokens_in);
             self.update_usage.cached_tokens =
                 self.update_usage.cached_tokens.max(parsed.cached_tokens);
@@ -929,6 +923,7 @@ impl AcpRunner {
         run_id: &str,
         board_agent: Option<&str>,
     ) -> Result<SpawnedProcess> {
+        crate::rlimit::ensure_nofile_soft_limit_for_watch();
         let bin = self.resolve_bin()?;
         let use_systemd = cfg!(target_os = "linux") && self.inner.config.cgroup.enabled;
         let launch = build_launch_command(
@@ -3413,6 +3408,21 @@ pub fn extract_acp_usage(usage: &Value) -> Option<RunTokenUsage> {
     parsed.is_non_zero().then_some(parsed)
 }
 
+/// Extracts structured token usage from a `session/update` notification payload.
+///
+/// Supports `update.usage`, `params.usage`, and Antigravity ACP's
+/// `update._meta.antigravity.turnUsage` (emitted on `usage_update` notifications before
+/// `session/prompt` completes). Ignores bare context-window occupancy watermarks
+/// (`{used, size}`), which omit cache and output counts and would skew `warm_cache_hit`.
+fn extract_session_update_usage(params: &Value) -> Option<RunTokenUsage> {
+    let update = params.get("update").unwrap_or(params);
+    let usage_obj = update
+        .get("usage")
+        .or_else(|| params.get("usage"))
+        .or_else(|| update.pointer("/_meta/antigravity/turnUsage"))?;
+    extract_acp_usage(usage_obj)
+}
+
 /// Maximum bytes scanned from a local ACP JSONL transcript when backfilling token usage,
 /// keeping orphan recovery strictly bounded on large transcripts.
 const MAX_ACP_TRANSCRIPT_SCAN_BYTES: u64 = 16 * 1024 * 1024;
@@ -3465,17 +3475,13 @@ pub fn read_acp_transcript_token_usage(path: &Path) -> Option<RunTokenUsage> {
         }
         if payload.get("method").and_then(Value::as_str) == Some("session/update")
             && let Some(params) = payload.get("params")
+            && let Some(parsed) = extract_session_update_usage(params)
         {
-            let update = params.get("update").unwrap_or(params);
-            if let Some(usage_obj) = update.get("usage").or_else(|| params.get("usage"))
-                && let Some(parsed) = extract_acp_usage(usage_obj)
-            {
-                update_usage.tokens_in = update_usage.tokens_in.max(parsed.tokens_in);
-                update_usage.cached_tokens = update_usage.cached_tokens.max(parsed.cached_tokens);
-                update_usage.tokens_out = update_usage.tokens_out.max(parsed.tokens_out);
-                update_usage.reasoning_tokens =
-                    update_usage.reasoning_tokens.max(parsed.reasoning_tokens);
-            }
+            update_usage.tokens_in = update_usage.tokens_in.max(parsed.tokens_in);
+            update_usage.cached_tokens = update_usage.cached_tokens.max(parsed.cached_tokens);
+            update_usage.tokens_out = update_usage.tokens_out.max(parsed.tokens_out);
+            update_usage.reasoning_tokens =
+                update_usage.reasoning_tokens.max(parsed.reasoning_tokens);
         }
     }
     if prompt_usage.is_non_zero() {
@@ -4304,6 +4310,65 @@ done
                 cached_tokens: 22_000,
                 tokens_out: 350,
                 reasoning_tokens: 80,
+            })
+        );
+
+        // Antigravity ACP emits cumulative turnUsage under `update._meta.antigravity.turnUsage`
+        // on `usage_update` notifications; bare `{used, size}` watermarks must still be ignored.
+        let ag_mid_turn = dir.path().join("run-ag-mid-turn.jsonl");
+        std::fs::write(
+            &ag_mid_turn,
+            concat!(
+                r#"{"dir":"agent","payload":{"method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"usage_update","size":1048576,"used":0}}}}"#, "\n",
+                r#"{"dir":"agent","payload":{"method":"session/update","params":{"sessionId":"s-1","update":{"_meta":{"antigravity":{"turnUsage":{"cachedReadTokens":21071,"cachedWriteTokens":0,"inputTokens":30665,"outputTokens":900,"thoughtTokens":496,"totalTokens":52636}}},"sessionUpdate":"usage_update","size":1048576,"used":30930}}}}"#, "\n",
+                r#"{"dir":"agent","payload":{"method":"session/update","params":{"sessionId":"s-1","update":{"_meta":{"antigravity":{"turnUsage":{"cachedReadTokens":350017,"cachedWriteTokens":0,"inputTokens":103501,"outputTokens":7679,"thoughtTokens":5948,"totalTokens":461197}}},"sessionUpdate":"usage_update","size":1048576,"used":47080}}}}"#, "\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            read_acp_transcript_token_usage(&ag_mid_turn),
+            Some(RunTokenUsage {
+                tokens_in: 453_518,
+                cached_tokens: 350_017,
+                tokens_out: 7_679,
+                reasoning_tokens: 5_948,
+            })
+        );
+
+        // Live SessionShared::record_update_usage extracts the same `_meta.antigravity.turnUsage`
+        // while ignoring bare `{used, size}` notifications.
+        let bare_update = serde_json::json!({
+            "sessionId": "s-1",
+            "update": {"sessionUpdate": "usage_update", "size": 1048576, "used": 12345}
+        });
+        assert_eq!(extract_session_update_usage(&bare_update), None);
+        let ag_update = serde_json::json!({
+            "sessionId": "s-1",
+            "update": {
+                "sessionUpdate": "usage_update",
+                "size": 1048576,
+                "used": 47080,
+                "_meta": {
+                    "antigravity": {
+                        "turnUsage": {
+                            "cachedReadTokens": 350017,
+                            "cachedWriteTokens": 0,
+                            "inputTokens": 103501,
+                            "outputTokens": 7679,
+                            "thoughtTokens": 5948,
+                            "totalTokens": 461197
+                        }
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            extract_session_update_usage(&ag_update),
+            Some(RunTokenUsage {
+                tokens_in: 453_518,
+                cached_tokens: 350_017,
+                tokens_out: 7_679,
+                reasoning_tokens: 5_948,
             })
         );
     }

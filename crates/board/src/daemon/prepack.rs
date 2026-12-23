@@ -2056,6 +2056,7 @@ mod tests {
             owner_handle: None,
             snippet: None,
             any_word: false,
+            dropped_words: Vec::new(),
             repo: None,
             weight: None,
             resource_units: None,
@@ -2071,6 +2072,7 @@ mod tests {
             report_count: 0,
             effective_priority: None,
             expedited: false,
+            wait_for_device: None,
             claim_held: None,
         }
     }

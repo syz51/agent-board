@@ -124,8 +124,7 @@ async fn shutdown_signal() {
     }
 }
 
-/// Every minute until shutdown (after `settings.sweeper_initial_delay_secs` so restarts do
-/// not immediately contend with reconnecting heartbeats):
+/// Runs one sweeper tick:
 /// 1. Sweeps expired leases, expired runs, paused feedback board, timed board limits, and
 ///    timed usage reserves in one short write transaction.
 /// 2. Announces passed `not_before` times, quiet reviews, and owners away from their `doing`
@@ -133,8 +132,98 @@ async fn shutdown_signal() {
 ///    transaction (notices come first so a notice due as a session ends still goes out).
 /// 3. Prunes old run events, health samples, and API error records in a separate write
 ///    transaction so pruning never holds the writer lock across expiry or notices.
-/// 4. Runs pathology detection, read-then-write scheduler autotune, per-board temporary
-///    board sweeps, and batched history pruning.
+/// 4. Runs pathology detection, opt-in health feedback, read-then-write scheduler autotune,
+///    per-board temporary board sweeps, and batched history pruning.
+///
+/// Stops early between phases if `state.stopped()` is signaled.
+pub async fn sweep_once(state: &AppState) {
+    if futures_util::FutureExt::now_or_never(state.stopped()).is_some() {
+        return;
+    }
+    // Phase 1: fast lease/run/limit/reserve expirations.
+    let swept = state
+        .write(|cx| {
+            ops::leases::sweep_expired(cx)?;
+            ops::runs::sweep_expired(cx)?;
+            ops::boards::resume_feedback_board(cx)?;
+            ops::boards::sweep_expired_limits(cx)?;
+            ops::usage::sweep_expired_reserves(cx)
+        })
+        .await;
+    if let Err(error) = swept {
+        tracing::error!(%error, "expiry sweep failed");
+    }
+    if futures_util::FutureExt::now_or_never(state.stopped()).is_some() {
+        return;
+    }
+    // Phase 2: notices, Icebox, and unseen-session expiry in one transaction so
+    // notices due as a session ends still go out.
+    let noticed = state
+        .write(|cx| {
+            ops::tasks::announce_not_before(cx)?;
+            ops::tasks::announce_quiet_reviews(cx)?;
+            ops::tasks::announce_idle_doing(cx)?;
+            ops::tasks::sweep_icebox(cx)?;
+            ops::agents::end_unseen(cx)
+        })
+        .await;
+    if let Err(error) = noticed {
+        tracing::error!(%error, "notice and session sweep failed");
+    }
+    if futures_util::FutureExt::now_or_never(state.stopped()).is_some() {
+        return;
+    }
+    // Phase 3: background pruning in its own write transaction so queued HTTP
+    // heartbeats and writes can run between phases.
+    let pruned = state
+        .write(|cx| {
+            ops::runs::prune_run_events(cx)?;
+            ops::health::prune_samples(cx)?;
+            ops::feedback::prune_signals(cx)?;
+            ops::stats::prune_operational_tables(cx)?;
+            Ok(())
+        })
+        .await;
+    if let Err(error) = pruned {
+        tracing::error!(%error, "pruning sweep failed");
+    }
+    if futures_util::FutureExt::now_or_never(state.stopped()).is_some() {
+        return;
+    }
+    // Run pathology detection in its own isolated write transaction so a
+    // failure never blocks leases, run expiry, notices, or pruning.
+    if let Err(error) = state.write(ops::pathology::sweep_pathologies).await {
+        tracing::error!(%error, "pathology sweep failed");
+    }
+    if futures_util::FutureExt::now_or_never(state.stopped()).is_some() {
+        return;
+    }
+    // Opt-in health & schedule auto-feedback sweep (skipped with zero writer
+    // contention when `defaults.health_feedback_enabled` is false).
+    if state.settings().health_feedback_enabled
+        && let Err(error) = state.write(ops::health::sweep_health_feedback).await
+    {
+        tracing::error!(%error, "health feedback sweep failed");
+    }
+    if futures_util::FutureExt::now_or_never(state.stopped()).is_some() {
+        return;
+    }
+    // Run automated scheduler evaluation & guardrailed self-tuning in a
+    // read-then-write split so replay never holds the SQLite writer lock.
+    if let Err(error) = ops::autotune::sweep_autotune_async(state).await {
+        tracing::error!(%error, "scheduler autotune sweep failed");
+    }
+    if futures_util::FutureExt::now_or_never(state.stopped()).is_some() {
+        return;
+    }
+    sweep_temporary(state).await;
+    if let Err(error) = prune_history(state).await {
+        tracing::error!(%error, "pruning old history failed");
+    }
+}
+
+/// Runs [`sweep_once`] every minute until shutdown (after `settings.sweeper_initial_delay_secs`
+/// so restarts do not immediately contend with reconnecting heartbeats).
 ///
 /// The sweep of temporary boards, and the shutdown, record that the server is alive, so the
 /// next run knows how long the server was down.
@@ -155,86 +244,7 @@ pub fn spawn_sweeper(state: AppState) -> JoinHandle<()> {
                     return;
                 }
                 _ = tick.tick() => {
-                    // Phase 1: fast lease/run/limit/reserve expirations.
-                    let swept = state
-                        .write(|cx| {
-                            ops::leases::sweep_expired(cx)?;
-                            ops::runs::sweep_expired(cx)?;
-                            ops::boards::resume_feedback_board(cx)?;
-                            ops::boards::sweep_expired_limits(cx)?;
-                            ops::usage::sweep_expired_reserves(cx)
-                        })
-                        .await;
-                    if let Err(error) = swept {
-                        tracing::error!(%error, "expiry sweep failed");
-                    }
-                    if futures_util::FutureExt::now_or_never(state.stopped()).is_some() {
-                        continue;
-                    }
-                    // Phase 2: notices, Icebox, and unseen-session expiry in one transaction so
-                    // notices due as a session ends still go out.
-                    let noticed = state
-                        .write(|cx| {
-                            ops::tasks::announce_not_before(cx)?;
-                            ops::tasks::announce_quiet_reviews(cx)?;
-                            ops::tasks::announce_idle_doing(cx)?;
-                            ops::tasks::sweep_icebox(cx)?;
-                            ops::agents::end_unseen(cx)
-                        })
-                        .await;
-                    if let Err(error) = noticed {
-                        tracing::error!(%error, "notice and session sweep failed");
-                    }
-                    if futures_util::FutureExt::now_or_never(state.stopped()).is_some() {
-                        continue;
-                    }
-                    // Phase 3: background pruning in its own write transaction so queued HTTP
-                    // heartbeats and writes can run between phases.
-                    let pruned = state
-                        .write(|cx| {
-                            ops::runs::prune_run_events(cx)?;
-                            ops::health::prune_samples(cx)?;
-                            ops::feedback::prune_signals(cx)?;
-                            ops::stats::prune_operational_tables(cx)?;
-                            Ok(())
-                        })
-                        .await;
-                    if let Err(error) = pruned {
-                        tracing::error!(%error, "pruning sweep failed");
-                    }
-                    if futures_util::FutureExt::now_or_never(state.stopped()).is_some() {
-                        continue;
-                    }
-                    // Run pathology detection in its own isolated write transaction so a
-                    // failure never blocks leases, run expiry, notices, or pruning.
-                    if let Err(error) = state.write(ops::pathology::sweep_pathologies).await {
-                        tracing::error!(%error, "pathology sweep failed");
-                    }
-                    if futures_util::FutureExt::now_or_never(state.stopped()).is_some() {
-                        continue;
-                    }
-                    // Opt-in health & schedule auto-feedback sweep (skipped with zero writer
-                    // contention when `defaults.health_feedback_enabled` is false).
-                    if state.settings().health_feedback_enabled
-                        && let Err(error) = state.write(ops::health::sweep_health_feedback).await
-                    {
-                        tracing::error!(%error, "health feedback sweep failed");
-                    }
-                    if futures_util::FutureExt::now_or_never(state.stopped()).is_some() {
-                        continue;
-                    }
-                    // Run automated scheduler evaluation & guardrailed self-tuning in a
-                    // read-then-write split so replay never holds the SQLite writer lock.
-                    if let Err(error) = ops::autotune::sweep_autotune_async(&state).await {
-                        tracing::error!(%error, "scheduler autotune sweep failed");
-                    }
-                    if futures_util::FutureExt::now_or_never(state.stopped()).is_some() {
-                        continue;
-                    }
-                    sweep_temporary(&state).await;
-                    if let Err(error) = prune_history(&state).await {
-                        tracing::error!(%error, "pruning old history failed");
-                    }
+                    sweep_once(&state).await;
                 }
             }
         }

@@ -69,6 +69,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0051_telegram_t3_holds.sql"),
     include_str!("../migrations/0052_device_approver.sql"),
     include_str!("../migrations/0053_claim_refusals_detail.sql"),
+    include_str!("../migrations/0054_task_wait_for_device.sql"),
 ];
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -642,13 +643,14 @@ pub(crate) fn proposal_sql(t: &str) -> String {
     )
 }
 
-/// SQL that is true when task `t` is ready: open, not cooled in Icebox, every blocker done,
-/// no live owner, `not_before` (if any) passed, and not a pending proposal.
-/// Expects the named parameters `:now` and `:cutoff`.
+/// SQL that is true when task `t` is ready: open, not cooled in Icebox, not waiting on an
+/// offline device, every blocker done, no live owner, `not_before` (if any) passed, and not
+/// a pending proposal. Expects the named parameters `:now` and `:cutoff`.
 pub(crate) fn ready_sql(t: &str) -> String {
     format!(
         "({t}.status = 'open' \
          AND {t}.cooled_at IS NULL \
+         AND {t}.wait_for_device IS NULL \
          AND NOT EXISTS (SELECT 1 FROM task_blockers rb JOIN tasks rt ON rt.id = rb.blocker \
                          WHERE rb.task = {t}.id AND rt.status != 'done') \
          AND ({t}.owner IS NULL OR NOT {live}) \

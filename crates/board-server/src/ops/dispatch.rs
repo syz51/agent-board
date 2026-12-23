@@ -19,7 +19,9 @@ use board_proto::{
 use chrono::DateTime;
 use rusqlite::{OptionalExtension, named_params, params};
 
-use crate::db::{Ctx, enum_str, parse_enum, parse_id, parse_json, proposal_sql, ready_sql, ts};
+use crate::db::{
+    Ctx, enum_str, live_sql, parse_enum, parse_id, parse_json, proposal_sql, ready_sql, ts,
+};
 use crate::error::{Result, invalid};
 use crate::ops::devices::{
     check_token_list, get_active_entry,
@@ -527,6 +529,7 @@ pub(crate) fn prepare_claim(cx: &Ctx<'_>, req: ValidatedClaim) -> Result<Prepare
         let mut load_spread_grace = None;
         if let Ok(chosen_runner) = filter_candidate(
             &cand,
+            &req.device,
             &eff_taints,
             eff_caps,
             eff_runners,
@@ -543,6 +546,7 @@ pub(crate) fn prepare_claim(cx: &Ctx<'_>, req: ValidatedClaim) -> Result<Prepare
                 for peer in &online_peers {
                     if let Ok(peer_runner) = filter_candidate(
                         &cand,
+                        &peer.entry.name,
                         &peer.eff_taints,
                         &peer.entry.capabilities,
                         &peer.entry.runners,
@@ -927,6 +931,7 @@ pub(crate) fn commit_claim(
                         && !has_saturated_conflict_key(cand, &state.conflict_locks)
                         && candidate_runnable_on_any_device(
                             cand,
+                            &req.device,
                             &eff_taints,
                             eff_caps,
                             eff_runners,
@@ -955,6 +960,7 @@ pub(crate) fn commit_claim(
             // Stage 3: Filter (re-checked in memory against fresh device state).
             let chosen_runner = match filter_candidate(
                 cand,
+                &req.device,
                 &eff_taints,
                 eff_caps,
                 eff_runners,
@@ -1466,8 +1472,10 @@ fn has_saturated_conflict_key(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn candidate_runnable_on_any_device(
     cand: &Candidate,
+    req_device: &DeviceName,
     req_taints: &[Taint],
     req_caps: &[String],
     req_runners: &[String],
@@ -1477,6 +1485,7 @@ fn candidate_runnable_on_any_device(
 ) -> bool {
     if filter_candidate(
         cand,
+        req_device,
         req_taints,
         req_caps,
         req_runners,
@@ -1490,6 +1499,7 @@ fn candidate_runnable_on_any_device(
     online_peers.iter().any(|peer| {
         filter_candidate(
             cand,
+            &peer.entry.name,
             &peer.eff_taints,
             &peer.entry.capabilities,
             &peer.entry.runners,
@@ -1585,6 +1595,7 @@ fn should_yield_to_peer(
         }
         let Ok(peer_runner) = filter_candidate(
             cand,
+            &peer.entry.name,
             &peer.eff_taints,
             &peer.entry.capabilities,
             &peer.entry.runners,
@@ -2481,7 +2492,8 @@ fn revalidate_candidate_db(
         RunKind::Review => {
             for tid in &cand.tasks {
                 if !cx.exists(
-                    "SELECT 1 FROM tasks WHERE id = ?1 AND board = ?2 AND status = 'review'",
+                    "SELECT 1 FROM tasks WHERE id = ?1 AND board = ?2 AND status = 'review' \
+                     AND wait_for_device IS NULL",
                     params![tid.as_str(), cand.board.as_str()],
                 )? {
                     return Ok(false);
@@ -2521,7 +2533,8 @@ fn revalidate_candidate_db(
         RunKind::Merge => {
             for tid in &cand.tasks {
                 if !cx.exists(
-                    "SELECT 1 FROM tasks WHERE id = ?1 AND board = ?2 AND status = 'review'",
+                    "SELECT 1 FROM tasks WHERE id = ?1 AND board = ?2 AND status = 'review' \
+                     AND wait_for_device IS NULL",
                     params![tid.as_str(), cand.board.as_str()],
                 )? {
                     return Ok(false);
@@ -3636,6 +3649,9 @@ fn enumerate_candidates(
     }
     let mut pre_merge_entries: Vec<PreMergeEntry<'_>> = Vec::new();
     for task in review_tasks {
+        if task.wait_for_device.is_some() {
+            continue;
+        }
         boards_with_review.insert(task.board.clone());
         let Some(board) = boards_map.get(&task.board) else {
             continue;
@@ -4799,7 +4815,7 @@ fn enumerate_housekeeping(
     //     or pending sticky wake is actively handling wake-up for that agent.
     let gone_asks: Vec<(i64, BoardSlug, TaskId, AgentId, Priority, i64, bool)> = cx
         .db
-        .prepare_cached(
+        .prepare_cached(&format!(
             "SELECT a.id, a.board, a.task, a.agent, t.priority, COALESCE(a.answered_at, a.created_at), t.expedited \
              FROM asks a \
              JOIN boards b ON b.slug = a.board \
@@ -4813,16 +4829,15 @@ fn enumerate_housekeeping(
                        t.status IN ('doing', 'blocked', 'review') \
                        AND (t.owner IS NULL OR t.owner = a.agent) \
                        AND ( \
-                           ag.id IS NULL \
-                           OR (ag.state = 'ended' AND (ag.paused_until IS NULL OR ag.paused_until <= ?1)) \
-                           OR (ag.last_seen <= ?2 AND NOT (ag.state = 'paused' AND ag.paused_until > ?1)) \
+                           (ag.state = 'ended' AND (ag.paused_until IS NULL OR ag.paused_until <= :now)) \
+                           OR NOT {live} \
                        ) \
                        AND NOT EXISTS ( \
                            SELECT 1 FROM runs r \
                            WHERE r.agent_id = a.agent \
                              AND r.origin = 'managed' \
                              AND r.state IN ('leased', 'starting', 'running', 'waiting_external') \
-                             AND (r.lease_expires_at IS NULL OR r.lease_expires_at > ?1) \
+                             AND (r.lease_expires_at IS NULL OR r.lease_expires_at > :now) \
                        ) \
                    ) \
                    OR ( \
@@ -4840,11 +4855,12 @@ fn enumerate_housekeeping(
                    SELECT 1 FROM sticky_wakes sw \
                    WHERE sw.agent_id = a.agent \
                      AND sw.delivered_at IS NULL \
-                     AND (sw.expires_at IS NULL OR sw.expires_at > ?1) \
+                     AND (sw.expires_at IS NULL OR sw.expires_at > :now) \
                ) \
              ORDER BY a.answered_at, a.id",
-        )?
-        .query_map(params![now, cutoff], |r| {
+            live = live_sql("a.agent"),
+        ))?
+        .query_map(named_params! { ":now": now, ":cutoff": cutoff }, |r| {
             Ok((
                 r.get(0)?,
                 parse_id(&r.get::<_, String>(1)?)?,
@@ -6843,6 +6859,7 @@ pub(crate) fn supports_on_demand_clone(
 /// Returns the selected runner name on match.
 fn filter_candidate(
     cand: &Candidate,
+    device_name: &DeviceName,
     taints: &[Taint],
     capabilities: &[String],
     runners: &[String],
@@ -6865,7 +6882,7 @@ fn filter_candidate(
 
     // 2. Hard capability predicates (`requires`).
     for req_cap in &cand.requires {
-        if !capabilities.contains(req_cap) {
+        if !board_proto::device_has_capability(device_name, capabilities, req_cap) {
             return Err((
                 DispatchHoldReason::Requires,
                 format!("device lacks required capability {req_cap:?}"),

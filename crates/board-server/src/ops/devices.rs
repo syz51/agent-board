@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 
 use board_proto::{
-    AdminUpdateDevice, DeviceCapacity, DeviceEntry, DeviceHeartbeat, DeviceName, DeviceRole,
-    DeviceStatus, DeviceStatusSource, DeviceToken, EventType, T3ListHold, Taint, TaintEffect,
+    AdminUpdateDevice, AgentId, BoardSlug, DeviceCapacity, DeviceEntry, DeviceHeartbeat,
+    DeviceName, DeviceRole, DeviceStatus, DeviceStatusSource, DeviceToken, EventType, T3ListHold,
+    Taint, TaintEffect, TaskId, TaskStatus,
 };
 use rusqlite::{OptionalExtension, Row, params};
 
@@ -557,11 +558,14 @@ pub(crate) fn list_entries_with_free_updated(
 
 /// Updates only live heartbeat fields for `name` (`PUT /v1/devices/{name}/heartbeat`).
 /// Never touches admin governance fields (`role`, `taints`, `preference`, `drain`).
+/// When the device is online and not draining, automatically unparks eligible tasks waiting
+/// on `name` (`wait_for_device = name`) with Trail Rule `task_updated` events.
 pub(crate) fn heartbeat(
     cx: &mut Ctx<'_>,
     name: &DeviceName,
     req: DeviceHeartbeat,
 ) -> Result<DeviceEntry> {
+    let before = get_active_entry(cx, name)?;
     let cap_json = req
         .capacity
         .map(|c| serde_json::to_string(&c).expect("capacity serializes"));
@@ -616,7 +620,202 @@ pub(crate) fn heartbeat(
             ],
         )?;
     }
-    get_active_entry(cx, name)
+    let entry = get_active_entry(cx, name)?;
+    if !entry.drain && entry.status == DeviceStatus::Online {
+        unpark_tasks_waiting_for_device(cx, name, before.status)?;
+    }
+    Ok(entry)
+}
+
+/// Automatically unparks tasks waiting on `device` (`wait_for_device = device`) when that
+/// device is online and not draining:
+/// - Skips tasks with an open `ask_user` or any blocker whose status is not `done`.
+/// - Returns `blocked` tasks to `review` (when parked from `review` and still owned) or
+///   `open` (clearing `owner`, `doing_since`, `blocked_reason`, and releasing task leases),
+///   and clears `wait_for_device` on `open`/`review` tasks.
+/// - Preserves `auto` as stored (never flips `auto = false` to `true` or drops `auto = true`).
+/// - Emits a Trail Rule `task_updated` event naming `device` and the transition cause.
+fn unpark_tasks_waiting_for_device(
+    cx: &mut Ctx<'_>,
+    device: &DeviceName,
+    previous_device_status: DeviceStatus,
+) -> Result<usize> {
+    struct WaitingRow {
+        id: TaskId,
+        board: BoardSlug,
+        status: TaskStatus,
+        owner: Option<AgentId>,
+        blocked_reason: Option<String>,
+        auto: bool,
+        body: String,
+        not_before: Option<i64>,
+        cooled_at: Option<i64>,
+        wait_resume_status: Option<String>,
+        has_feedback: bool,
+    }
+
+    let rows: Vec<WaitingRow> = cx
+        .db
+        .prepare_cached(
+            "SELECT t.id, t.board, t.status, t.owner, t.blocked_reason, t.auto, t.body, \
+                    t.not_before, t.cooled_at, t.wait_resume_status, \
+                    EXISTS (SELECT 1 FROM feedback f WHERE f.task = t.id) \
+             FROM tasks t \
+             WHERE t.wait_for_device = ?1 AND t.status IN ('open', 'blocked', 'review') \
+             ORDER BY t.board, t.number",
+        )?
+        .query_map([device.as_str()], |r| {
+            Ok(WaitingRow {
+                id: parse_id(&r.get::<_, String>(0)?)?,
+                board: parse_id(&r.get::<_, String>(1)?)?,
+                status: parse_enum(&r.get::<_, String>(2)?)?,
+                owner: r
+                    .get::<_, Option<String>>(3)?
+                    .map(|o| parse_id(&o))
+                    .transpose()?,
+                blocked_reason: r.get(4)?,
+                auto: r.get(5)?,
+                body: r.get(6)?,
+                not_before: r.get(7)?,
+                cooled_at: r.get(8)?,
+                wait_resume_status: r.get(9)?,
+                has_feedback: r.get(10)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+
+    if rows.is_empty() {
+        return Ok(0);
+    }
+
+    let now = cx.now_ms();
+    let prev_status_str = enum_str(&previous_device_status);
+    let mut unparked = 0usize;
+
+    for row in rows {
+        // Never prematurely resume a task that waits on an open user ask.
+        if crate::ops::tasks::open_ask(cx, &row.id)?.is_some() {
+            continue;
+        }
+        // Never prematurely resume a task with any undone (or dropped) blocker.
+        let has_undone_blocker: bool = cx
+            .db
+            .prepare_cached(
+                "SELECT EXISTS ( \
+                     SELECT 1 FROM task_blockers b JOIN tasks bt ON bt.id = b.blocker \
+                     WHERE b.task = ?1 AND bt.status != 'done' \
+                 )",
+            )?
+            .query_row([row.id.as_str()], |r| r.get(0))?;
+        if has_undone_blocker {
+            continue;
+        }
+
+        let target_status = match row.status {
+            TaskStatus::Review => TaskStatus::Review,
+            TaskStatus::Open => TaskStatus::Open,
+            TaskStatus::Blocked => {
+                if row.wait_resume_status.as_deref() == Some("review") && row.owner.is_some() {
+                    TaskStatus::Review
+                } else {
+                    TaskStatus::Open
+                }
+            }
+            _ => continue,
+        };
+        let new_owner = match target_status {
+            TaskStatus::Open => None,
+            TaskStatus::Review => row.owner.clone(),
+            _ => unreachable!(),
+        };
+        let is_proposal =
+            board_proto::is_unaccepted_proposal(row.auto, &row.body, row.has_feedback);
+        let ready_at_ms =
+            if target_status == TaskStatus::Open && row.cooled_at.is_none() && !is_proposal {
+                Some(row.not_before.filter(|&nb| nb > now).unwrap_or(now))
+            } else {
+                None
+            };
+
+        let mut fields: Vec<&str> = Vec::new();
+        if target_status != row.status {
+            fields.push("status");
+        }
+        if new_owner != row.owner {
+            fields.push("owner");
+        }
+        if row.blocked_reason.is_some() {
+            fields.push("blocked_reason");
+        }
+        fields.push("wait_for_device");
+
+        let updated = cx.db.execute(
+            "UPDATE tasks SET \
+                 status = ?2, \
+                 owner = ?3, \
+                 doing_since = CASE WHEN ?2 = 'open' THEN NULL ELSE doing_since END, \
+                 blocked_reason = NULL, \
+                 wait_for_device = NULL, \
+                 wait_resume_status = NULL, \
+                 ready_at = CASE WHEN ?2 = 'open' THEN ?4 ELSE ready_at END, \
+                 version = version + 1, \
+                 updated_at = ?5 \
+             WHERE id = ?1 AND wait_for_device = ?6",
+            params![
+                row.id.as_str(),
+                crate::ops::tasks::status_str(target_status),
+                new_owner.as_ref().map(AgentId::as_str),
+                ready_at_ms,
+                now,
+                device.as_str(),
+            ],
+        )?;
+        if updated == 0 {
+            continue;
+        }
+
+        if row.status != TaskStatus::Open && target_status == TaskStatus::Open {
+            crate::ops::leases::release_for_task(cx, &row.id, &row.board, "server")?;
+        }
+        if new_owner != row.owner
+            && let Some(ref prev_owner) = row.owner
+        {
+            crate::ops::runs::sync_agent_doing_task(cx, prev_owner)?;
+        }
+
+        let cause =
+            format!("device {device} transitioned from {prev_status_str} to online via heartbeat");
+        let mut payload = serde_json::json!({
+            "fields": fields,
+            "wait_for_device": null,
+            "device": device,
+            "previous_device_status": previous_device_status,
+            "reason": "device_online",
+            "cause": cause,
+            "auto": row.auto,
+        });
+        if target_status != row.status {
+            payload["from"] = serde_json::json!(row.status);
+            payload["to"] = serde_json::json!(target_status);
+        }
+        if new_owner != row.owner {
+            payload["owner"] = serde_json::json!(new_owner);
+            payload["previous_owner"] = serde_json::json!(row.owner);
+        }
+        if let Some(ref reason) = row.blocked_reason {
+            payload["cleared_blocked_reason"] = serde_json::json!(reason);
+        }
+        cx.emit(
+            Some(&row.board),
+            "server",
+            EventType::TaskUpdated,
+            Some(&row.id),
+            payload,
+        )?;
+        unparked += 1;
+    }
+
+    Ok(unparked)
 }
 
 /// User-only update of device plane metadata (`PATCH /v1/admin/devices/{name}`).
@@ -696,7 +895,11 @@ pub(crate) fn admin_update(
         payload["sleepable"] = serde_json::json!(sleepable);
     }
     cx.emit(None, actor, EventType::DeviceUpdated, None, payload)?;
-    get_active_entry(cx, name)
+    let entry = get_active_entry(cx, name)?;
+    if before.drain && !entry.drain && entry.status == DeviceStatus::Online {
+        unpark_tasks_waiting_for_device(cx, name, DeviceStatus::Online)?;
+    }
+    Ok(entry)
 }
 
 pub(crate) fn revoke(cx: &mut Ctx<'_>, name: &DeviceName) -> Result<()> {

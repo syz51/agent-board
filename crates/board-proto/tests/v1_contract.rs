@@ -493,6 +493,7 @@ fn legacy_minimal_v1_payloads_deserialize_without_new_additive_fields() {
     assert_eq!(task.origin, None);
     assert_eq!(task.size, None);
     assert!(!task.expedited);
+    assert_eq!(task.wait_for_device, None);
 
     // Minimal v1 Snapshot (predates held_by, held_since)
     let snap: Snapshot = serde_json::from_value(json!({
@@ -834,5 +835,48 @@ fn task_claim_held_and_claim_override_limit_are_strictly_additive() {
     assert_eq!(
         serde_json::from_value::<ClaimTask>(encoded_claim).unwrap(),
         override_claim
+    );
+}
+
+#[test]
+fn task_dropped_words_is_strictly_additive() {
+    let ts = "2026-11-06T12:00:00Z";
+    let legacy_task: Task = serde_json::from_value(json!({
+        "id": "app-1",
+        "board": "app",
+        "parent": null,
+        "title": "Legacy",
+        "body": "",
+        "acceptance": "",
+        "status": "open",
+        "priority": "p2",
+        "blocked_reason": null,
+        "owner": null,
+        "owner_stale": false,
+        "blockers": [],
+        "ready": true,
+        "auto": true,
+        "created_by": "t3:a",
+        "version": 1,
+        "created_at": ts,
+        "updated_at": ts,
+    }))
+    .expect("legacy Task without dropped_words must deserialize");
+    assert!(legacy_task.dropped_words.is_empty());
+    assert!(
+        serde_json::to_value(&legacy_task)
+            .unwrap()
+            .get("dropped_words")
+            .is_none(),
+        "empty dropped_words must be omitted"
+    );
+
+    let mut dropped_task = legacy_task;
+    dropped_task.dropped_words = vec!["nine".to_owned(), "ten".to_owned()];
+    let encoded = serde_json::to_value(&dropped_task).unwrap();
+    assert_eq!(encoded["dropped_words"], json!(["nine", "ten"]));
+    assert_eq!(
+        serde_json::from_value::<Task>(encoded).unwrap(),
+        dropped_task
     );
 }
