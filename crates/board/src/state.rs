@@ -97,10 +97,16 @@ pub struct AgentLocal {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_subagent_launch_at: Option<Timestamp>,
     /// Antigravity `step_index` values of `t3_thread_launch` / `create_threads` tool calls
-    /// whose result had not flushed to `transcript.jsonl` yet when `PostToolUse` ran, so a
-    /// following parent hook can still record `$BOARD_HOME/state/launched-threads/<child>.json`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pending_launch_steps: Vec<u64>,
+    /// whose result had not flushed to `transcript.jsonl` yet when `PostToolUse` ran, scoped
+    /// to the recording Antigravity `session_id` so a following parent hook in the same
+    /// session can still record `$BOARD_HOME/state/launched-threads/<child>.json` without
+    /// ever flushing stale steps against a new session's transcript.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_pending_launch_steps"
+    )]
+    pub pending_launch_steps: Vec<PendingLaunchStep>,
     /// Pause-comparison anchor preserved across `Stop` (`turn_seen_at` / `hold_told`) so a
     /// background command's `PostToolUse` heartbeat arriving after Antigravity's pre-wait
     /// `Stop` still knows when this turn began and whether it was already told of a hold.
@@ -119,6 +125,37 @@ pub struct AgentLocal {
     /// file touches instead of triggering a server-logged `404 not_found`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub registered: bool,
+}
+
+/// An unflushed Antigravity `t3_thread_launch` / `create_threads` transcript step queued
+/// for retry on a following parent hook in the same Antigravity session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingLaunchStep {
+    pub session_id: String,
+    pub step_idx: u64,
+}
+
+fn deserialize_pending_launch_steps<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<PendingLaunchStep>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Entry {
+        Scoped(PendingLaunchStep),
+        Legacy(#[allow(dead_code)] u64),
+    }
+
+    let entries = Vec::<Entry>::deserialize(deserializer)?;
+    Ok(entries
+        .into_iter()
+        .filter_map(|entry| match entry {
+            Entry::Scoped(step) if !step.session_id.is_empty() => Some(step),
+            Entry::Scoped(_) | Entry::Legacy(_) => None,
+        })
+        .collect())
 }
 
 /// One-step closing window before a mid-turn hook halt ends the turn (`agent-board-619`).
@@ -1403,5 +1440,47 @@ mod tests {
             .collect();
         assert_eq!(cancel_lines.len(), 1);
         assert_eq!(cancel_lines[0]["native_id"], "t-1");
+    }
+
+    #[test]
+    fn pending_launch_steps_round_trip_and_drop_legacy_unscoped_entries() {
+        let scoped = AgentLocal {
+            seq: Some(42),
+            antigravity_session_id: Some("conv-1".into()),
+            pending_launch_steps: vec![PendingLaunchStep {
+                session_id: "conv-1".into(),
+                step_idx: 13,
+            }],
+            ..AgentLocal::default()
+        };
+        let encoded = serde_json::to_string(&scoped).unwrap();
+        let decoded: AgentLocal = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, scoped);
+
+        // Legacy on-disk state files with bare u64 step indices deserialize cleanly without
+        // losing other AgentLocal fields, and drop unscoped or empty-session entries.
+        let legacy = serde_json::json!({
+            "seq": 99,
+            "last_heartbeat": null,
+            "turn_started": null,
+            "reminded_for": null,
+            "offline_notified": false,
+            "antigravity_session_id": "conv-old",
+            "pending_launch_steps": [
+                12,
+                {"session_id": "", "step_idx": 14},
+                {"session_id": "conv-keep", "step_idx": 15}
+            ]
+        });
+        let migrated: AgentLocal = serde_json::from_value(legacy).unwrap();
+        assert_eq!(migrated.seq, Some(99));
+        assert_eq!(migrated.antigravity_session_id.as_deref(), Some("conv-old"));
+        assert_eq!(
+            migrated.pending_launch_steps,
+            vec![PendingLaunchStep {
+                session_id: "conv-keep".into(),
+                step_idx: 15,
+            }]
+        );
     }
 }

@@ -4864,6 +4864,319 @@ fn antigravity_t3_thread_launch_recovers_parent_from_transcript_and_delayed_flus
     );
 }
 
+#[test]
+fn antigravity_stale_pending_launch_steps_do_not_flush_across_sessions() {
+    const PARENT: &str = "22bf084a-bf76-4693-b343-463f93951024";
+    const BOGUS_INTERACTIVE: &str = "mcp:bogus-interactive-1";
+    const BOGUS_MANAGED_START: &str = "mcp:bogus-managed-start-2";
+    const BOGUS_MANAGED_MISMATCH: &str = "mcp:bogus-managed-mismatch-3";
+    const BOGUS_LOCAL_RUN: &str = "mcp:bogus-local-run-4";
+
+    let e = env();
+    let home = board::config::Home::at(e.home.clone());
+    let parent_agent: board_proto::AgentId = format!("t3:{PARENT}").parse().unwrap();
+    let (t3, _, answer) = fake_t3(&e.home, false);
+    std::fs::write(
+        &answer,
+        json!({"thread": {
+            "title": "Parent thread",
+            "link": "https://t3.example/t/parent",
+            "parentThreadId": null,
+            "relationshipToParent": null,
+            "delegatedFrom": null
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    e.stub.on(
+        "POST /v1/agents",
+        agent_fixture(parent_agent.as_str(), DEVICE, AgentState::Running),
+    );
+    e.stub.on(
+        &format!("POST /v1/agents/{}/state", enc(parent_agent.as_str())),
+        agent_fixture(parent_agent.as_str(), DEVICE, AgentState::Running),
+    );
+
+    let logs = e.home.join("agy-crash-logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let write_transcript = |name: &str, step_idx: u64, bogus_child: &str| {
+        let path = logs.join(name);
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n{}\n",
+                json!({
+                    "step_index": 0,
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "content": "Fresh session"
+                }),
+                json!({
+                    "step_index": step_idx,
+                    "source": "MODEL",
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": format!(
+                        "{{\"threadId\":\"{bogus_child}\",\"status\":\"read_only\"}}"
+                    )
+                }),
+            ),
+        )
+        .unwrap();
+        path
+    };
+    let old_transcript = logs.join("old-empty.jsonl");
+    std::fs::write(
+        &old_transcript,
+        format!(
+            "{}\n",
+            json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "content": "Old session before crash"
+            })
+        ),
+    )
+    .unwrap();
+
+    // 1. Interactive crash + primary takeover: conv-1 queues unflushed step 13, then crashes
+    //    without Stop/SessionEnd. conv-2 takes over on PreInvocation with an unrelated step 13.
+    let t3_env = [
+        ("T3CODE_THREAD_ID", PARENT),
+        ("T3CODE_CLI_PATH", t3.as_str()),
+    ];
+    e.hook_env(
+        "session-start",
+        "antigravity",
+        json!({
+            "conversationId": "conv-crashed-1",
+            "transcriptPath": old_transcript,
+            "workingDirectory": e.repo,
+        }),
+        &t3_env,
+    );
+    e.hook_env(
+        "post-tool-use",
+        "antigravity",
+        json!({
+            "conversationId": "conv-crashed-1",
+            "transcriptPath": old_transcript,
+            "workingDirectory": e.repo,
+            "stepIdx": 13,
+            "toolCall": {
+                "id": "call-crash-1",
+                "name": "mcp_t3-code_tool_call",
+                "args": {"name": "t3_thread_launch", "arguments": {"title": "Lost"}}
+            }
+        }),
+        &t3_env,
+    );
+    assert!(
+        !board::state::load_agent(&home, &parent_agent)
+            .pending_launch_steps
+            .is_empty(),
+        "unflushed launch step must be queued before crash"
+    );
+
+    let new_interactive_transcript =
+        write_transcript("new-interactive.jsonl", 13, BOGUS_INTERACTIVE);
+    e.hook_env(
+        "user-prompt-submit",
+        "antigravity",
+        json!({
+            "conversationId": "conv-restarted-2",
+            "transcriptPath": new_interactive_transcript,
+            "workingDirectory": e.repo,
+            "initialNumSteps": 5,
+            "invocationNum": 1,
+            "hookEventName": "PreInvocation",
+        }),
+        &t3_env,
+    );
+    assert_eq!(
+        board::state::load_launched_thread(&home, BOGUS_INTERACTIVE),
+        None,
+        "stale pending_launch_steps must not extract threadId from new interactive session"
+    );
+    assert!(
+        board::state::load_agent(&home, &parent_agent)
+            .pending_launch_steps
+            .is_empty(),
+        "stale pending_launch_steps must be cleared on primary takeover"
+    );
+
+    // 2. Managed (BOARD_MANAGED=1) crash + SessionStart on new session: managed paths never
+    //    set antigravity_session_id, so step scoping + SessionStart clear must protect them.
+    let managed_env = [
+        ("T3CODE_THREAD_ID", PARENT),
+        ("T3CODE_CLI_PATH", t3.as_str()),
+        ("BOARD_MANAGED", "1"),
+    ];
+    e.hook_env(
+        "post-tool-use",
+        "antigravity",
+        json!({
+            "conversationId": "conv-managed-1",
+            "transcriptPath": old_transcript,
+            "workingDirectory": e.repo,
+            "stepIdx": 7,
+            "toolCall": {
+                "id": "call-managed-1",
+                "name": "mcp_t3-code_tool_call",
+                "args": {"name": "t3_thread_launch", "arguments": {"title": "Managed 1"}}
+            }
+        }),
+        &managed_env,
+    );
+    assert!(
+        !board::state::load_agent(&home, &parent_agent)
+            .pending_launch_steps
+            .is_empty()
+    );
+    let new_managed_transcript = write_transcript("new-managed-1.jsonl", 7, BOGUS_MANAGED_START);
+    e.hook_env(
+        "session-start",
+        "antigravity",
+        json!({
+            "conversationId": "conv-managed-2",
+            "transcriptPath": new_managed_transcript,
+            "workingDirectory": e.repo,
+        }),
+        &managed_env,
+    );
+    assert!(
+        board::state::load_agent(&home, &parent_agent)
+            .pending_launch_steps
+            .is_empty(),
+        "managed SessionStart must clear stale pending_launch_steps"
+    );
+    e.hook_env(
+        "post-tool-use",
+        "antigravity",
+        json!({
+            "conversationId": "conv-managed-2",
+            "transcriptPath": new_managed_transcript,
+            "workingDirectory": e.repo,
+            "stepIdx": 7,
+            "toolCall": {"id": "call-read", "name": "mcp_t3-code_t3_thread_read", "args": {}}
+        }),
+        &managed_env,
+    );
+    assert_eq!(
+        board::state::load_launched_thread(&home, BOGUS_MANAGED_START),
+        None,
+        "stale pending_launch_steps must not extract threadId after managed SessionStart"
+    );
+
+    // 3. Managed (BOARD_MANAGED=1) crash where SessionStart is skipped: session mismatch on
+    //    PostToolUse still refuses to flush against the new session's transcript.
+    e.hook_env(
+        "post-tool-use",
+        "antigravity",
+        json!({
+            "conversationId": "conv-managed-1",
+            "transcriptPath": old_transcript,
+            "workingDirectory": e.repo,
+            "stepIdx": 8,
+            "toolCall": {
+                "id": "call-managed-2",
+                "name": "mcp_t3-code_tool_call",
+                "args": {"name": "t3_thread_launch", "arguments": {"title": "Managed 2"}}
+            }
+        }),
+        &managed_env,
+    );
+    let mismatch_transcript = write_transcript("new-managed-2.jsonl", 8, BOGUS_MANAGED_MISMATCH);
+    e.hook_env(
+        "post-tool-use",
+        "antigravity",
+        json!({
+            "conversationId": "conv-managed-3",
+            "transcriptPath": mismatch_transcript,
+            "workingDirectory": e.repo,
+            "stepIdx": 8,
+            "toolCall": {"id": "call-read-2", "name": "mcp_t3-code_t3_thread_read", "args": {}}
+        }),
+        &managed_env,
+    );
+    assert_eq!(
+        board::state::load_launched_thread(&home, BOGUS_MANAGED_MISMATCH),
+        None,
+        "stale pending_launch_steps must not flush on managed session mismatch"
+    );
+    assert!(
+        board::state::load_agent(&home, &parent_agent)
+            .pending_launch_steps
+            .is_empty()
+    );
+
+    // 4. Managed local_runs path (daemon.db suppression without BOARD_MANAGED=1):
+    //    session mismatch prevents flushing stale steps from an earlier session.
+    let db = board::local_db::LocalDb::open_for_home(&home).unwrap();
+    let now = chrono::Utc::now();
+    db.upsert_local_run(&board::local_db::LocalRunRecord {
+        run_id: "run-managed-launch-steps".into(),
+        task_id: Some("agent-board-874".parse().unwrap()),
+        board: "agent-board".parse().unwrap(),
+        kind: "worker".into(),
+        runner: "t3".into(),
+        session_id: Some(PARENT.into()),
+        worktree_path: Some(e.repo.clone()),
+        branch: Some("task/agent-board-874".into()),
+        cost_units: 1,
+        pid: None,
+        process_identity: None,
+        state: board::local_db::LocalRunState::Running,
+        lease_expires_at: None,
+        created_at: now,
+        updated_at: now,
+        meta_json: None,
+    })
+    .unwrap();
+    drop(db);
+
+    e.hook_env(
+        "post-tool-use",
+        "antigravity",
+        json!({
+            "conversationId": "conv-localrun-1",
+            "transcriptPath": old_transcript,
+            "workingDirectory": e.repo,
+            "stepIdx": 9,
+            "toolCall": {
+                "id": "call-localrun-1",
+                "name": "mcp_t3-code_tool_call",
+                "args": {"name": "t3_thread_launch", "arguments": {"title": "LocalRun 1"}}
+            }
+        }),
+        &t3_env,
+    );
+    let localrun_transcript = write_transcript("new-localrun.jsonl", 9, BOGUS_LOCAL_RUN);
+    e.hook_env(
+        "post-tool-use",
+        "antigravity",
+        json!({
+            "conversationId": "conv-localrun-2",
+            "transcriptPath": localrun_transcript,
+            "workingDirectory": e.repo,
+            "stepIdx": 9,
+            "toolCall": {"id": "call-read-3", "name": "mcp_t3-code_t3_thread_read", "args": {}}
+        }),
+        &t3_env,
+    );
+    assert_eq!(
+        board::state::load_launched_thread(&home, BOGUS_LOCAL_RUN),
+        None,
+        "stale pending_launch_steps must not flush on local_runs managed session mismatch"
+    );
+    assert!(
+        board::state::load_agent(&home, &parent_agent)
+            .pending_launch_steps
+            .is_empty()
+    );
+}
+
 #[cfg(unix)]
 fn nested_hook_command(e: &Env, thread: &str, event: &str) -> std::process::Command {
     let bin = e.home.parent().unwrap().join("bin");
