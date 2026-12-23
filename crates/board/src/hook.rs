@@ -3641,13 +3641,18 @@ impl Hook<'_> {
             return None;
         }
         let t3_thread_id = self.agent.as_str().strip_prefix("t3:").map(str::to_owned);
+        let antigravity_conv_id = self
+            .agent
+            .as_str()
+            .strip_prefix("antigravity:")
+            .map(str::to_owned);
         let session_since = self.local.session_started_at;
         let session_until = Some(self.now);
         let transcript_path = self.input["transcript_path"]
             .as_str()
             .filter(|p| !p.is_empty())
             .map(PathBuf::from);
-        if t3_thread_id.is_none() && transcript_path.is_none() {
+        if t3_thread_id.is_none() && antigravity_conv_id.is_none() && transcript_path.is_none() {
             return None;
         }
         let read_fut = tokio::task::spawn_blocking(move || {
@@ -3661,6 +3666,19 @@ impl Hook<'_> {
                 )
             {
                 return Some(board_proto::TokenUsage::from(usage));
+            }
+            if let Some(conv_id) = antigravity_conv_id {
+                let dirs = crate::runner::default_antigravity_conversation_dirs();
+                if let Some(conv_db) =
+                    crate::runner::find_antigravity_conversation_db(&dirs, &conv_id)
+                    && let Some(usage) = crate::runner::read_antigravity_conversation_token_usage(
+                        &conv_db,
+                        session_since,
+                        session_until,
+                    )
+                {
+                    return Some(board_proto::TokenUsage::from(usage));
+                }
             }
             transcript_path
                 .as_deref()
