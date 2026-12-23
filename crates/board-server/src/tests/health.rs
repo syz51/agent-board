@@ -3887,3 +3887,296 @@ async fn health_overview_deploy_train_guards_non_string_commit_outcomes() {
         assert_eq!(actual, *expected_sha, "case {run_id}");
     }
 }
+
+#[tokio::test]
+async fn health_overview_goal_cooldowns_honors_server_default_and_skips_disabled_boards() {
+    let t = T::with(|c| c.defaults.default_goal_review_every_secs = Some(21_600));
+
+    // Autopilot project board inheriting `default_goal_review_every_secs`.
+    t.board("inherited", &[REPO]).await;
+    t.ok(
+        "PATCH",
+        "/v1/boards/inherited",
+        None,
+        Some(json!({ "autopilot": true })),
+    )
+    .await;
+
+    // Autopilot project board with an explicit per-board override.
+    t.board("override-board", &[REPO]).await;
+    t.ok(
+        "PATCH",
+        "/v1/boards/override-board",
+        None,
+        Some(json!({ "autopilot": true, "goal_review_every_secs": 3_600 })),
+    )
+    .await;
+
+    // Autopilot project board explicitly disabling goal reviews via 0.
+    t.board("disabled-zero", &[REPO]).await;
+    t.ok(
+        "PATCH",
+        "/v1/boards/disabled-zero",
+        None,
+        Some(json!({ "autopilot": true, "goal_review_every_secs": 0 })),
+    )
+    .await;
+
+    // Inbox board (disabled even with autopilot=true and a positive cadence).
+    t.board("inbox-board", &[REPO]).await;
+    t.ok(
+        "PATCH",
+        "/v1/boards/inbox-board",
+        None,
+        Some(json!({
+            "kind": "inbox",
+            "autopilot": true,
+            "goal_review_every_secs": 3_600
+        })),
+    )
+    .await;
+
+    // Non-autopilot boards: unset should not inherit server default; 0 is disabled;
+    // explicit positive per-board cadence still appears.
+    t.board("manual-unset", &[REPO]).await;
+    t.board("manual-zero", &[REPO]).await;
+    t.ok(
+        "PATCH",
+        "/v1/boards/manual-zero",
+        None,
+        Some(json!({ "goal_review_every_secs": 0 })),
+    )
+    .await;
+    t.board("manual-explicit", &[REPO]).await;
+    t.ok(
+        "PATCH",
+        "/v1/boards/manual-explicit",
+        None,
+        Some(json!({ "goal_review_every_secs": 7_200 })),
+    )
+    .await;
+
+    // Seed a succeeded goal run on `inherited` (started 2h ago, ended 1h ago) so we verify
+    // cooldown anchors to completion time and uses the inherited 6h server default.
+    let now_ms = t.clock.now().timestamp_millis();
+    let started_ms = now_ms - 2 * 3_600 * 1_000;
+    let ended_ms = now_ms - 3_600 * 1_000;
+    t.exec(&format!(
+        "INSERT INTO runs (id, board, kind, origin, device, runner, state, \
+             created_at, started_at, ended_at, updated_at) \
+         VALUES ('goal-inherited-1', 'inherited', 'goal', 'managed', 'mac', 'acp', 'succeeded', \
+                 {started_ms}, {started_ms}, {ended_ms}, {ended_ms});"
+    ));
+
+    let overview = t.ok("GET", "/v1/health/overview?days=7", None, None).await;
+    let cooldowns = overview["factory"]["goal_cooldowns"].as_array().unwrap();
+    let by_board: std::collections::HashMap<&str, &serde_json::Value> = cooldowns
+        .iter()
+        .map(|entry| (entry["board"].as_str().unwrap(), entry))
+        .collect();
+
+    assert!(
+        !by_board.contains_key("disabled-zero"),
+        "goal_review_every_secs=0 must be excluded: {cooldowns:?}"
+    );
+    assert!(
+        !by_board.contains_key("inbox-board"),
+        "inbox board must be excluded: {cooldowns:?}"
+    );
+    assert!(
+        !by_board.contains_key("manual-unset"),
+        "non-autopilot board without per-board cadence must be excluded: {cooldowns:?}"
+    );
+    assert!(
+        !by_board.contains_key("manual-zero"),
+        "non-autopilot board with goal_review_every_secs=0 must be excluded: {cooldowns:?}"
+    );
+    assert_eq!(by_board.len(), 3, "{cooldowns:?}");
+
+    let inherited = by_board["inherited"];
+    assert_eq!(inherited["autopilot"], true);
+    assert_eq!(inherited["every_secs"], 21_600);
+    assert_eq!(
+        inherited["last_goal_at"],
+        iso(t.clock.now() - TimeDelta::hours(1))
+    );
+    assert_eq!(
+        inherited["next_eligible_at"],
+        iso(t.clock.now() + TimeDelta::hours(5))
+    );
+    assert_eq!(inherited["cooldown_remaining_secs"], 5 * 3_600);
+
+    assert_eq!(by_board["override-board"]["every_secs"], 3_600);
+    assert_eq!(by_board["manual-explicit"]["autopilot"], false);
+    assert_eq!(by_board["manual-explicit"]["every_secs"], 7_200);
+
+    // Server default = 0 disables unset autopilot boards while preserving explicit overrides.
+    let t_off = T::with(|c| c.defaults.default_goal_review_every_secs = Some(0));
+    t_off.board("unset-off", &[REPO]).await;
+    t_off
+        .ok(
+            "PATCH",
+            "/v1/boards/unset-off",
+            None,
+            Some(json!({ "autopilot": true })),
+        )
+        .await;
+    t_off.board("explicit-on", &[REPO]).await;
+    t_off
+        .ok(
+            "PATCH",
+            "/v1/boards/explicit-on",
+            None,
+            Some(json!({ "autopilot": true, "goal_review_every_secs": 3_600 })),
+        )
+        .await;
+
+    let overview_off = t_off
+        .ok("GET", "/v1/health/overview?days=7", None, None)
+        .await;
+    let cooldowns_off = overview_off["factory"]["goal_cooldowns"]
+        .as_array()
+        .unwrap();
+    assert_eq!(cooldowns_off.len(), 1, "{cooldowns_off:?}");
+    assert_eq!(cooldowns_off[0]["board"], "explicit-on");
+    assert_eq!(cooldowns_off[0]["every_secs"], 3_600);
+}
+
+#[tokio::test]
+async fn health_overview_goal_cooldowns_matches_dispatch_run_states_and_legacy_records() {
+    let t = T::with(|c| c.defaults.default_goal_review_every_secs = Some(21_600));
+    t.board("app", &[REPO]).await;
+    t.register("t3:worker", Some(REPO), Some("main")).await;
+    t.ok(
+        "PATCH",
+        "/v1/boards/app",
+        None,
+        Some(json!({ "autopilot": true })),
+    )
+    .await;
+    let tid = t.task("t3:worker", "app", "Ship feature").await;
+
+    let now_ms = t.clock.now().timestamp_millis();
+    let sec = 1_000_i64;
+    let min = 60 * sec;
+    let hour = 60 * min;
+
+    // 1. Unstarted pre-run failed/cancelled runs and in-flight queued/running runs must NOT
+    //    populate `last_goal_at` or trigger cooldown.
+    t.exec(&format!(
+        "INSERT INTO runs (id, board, kind, origin, device, runner, state, \
+             created_at, started_at, ended_at, updated_at) VALUES \
+         ('goal-unstarted-fail', 'app', 'goal', 'managed', 'mac', 'acp', 'failed', \
+          {now_ms} - 120000, NULL, {now_ms} - 60000, {now_ms} - 60000), \
+         ('goal-unstarted-cancel', 'app', 'goal', 'managed', 'mac', 'acp', 'cancelled', \
+          {now_ms} - 90000, NULL, {now_ms} - 30000, {now_ms} - 30000), \
+         ('goal-queued', 'app', 'goal', 'managed', 'mac', 'acp', 'queued', \
+          {now_ms} - 20000, NULL, NULL, {now_ms} - 20000), \
+         ('goal-running', 'app', 'goal', 'managed', 'mac', 'acp', 'running', \
+          {now_ms} - 15000, {now_ms} - 10000, NULL, {now_ms} - 10000);"
+    ));
+
+    let overview = t.ok("GET", "/v1/health/overview?days=7", None, None).await;
+    let entry = &overview["factory"]["goal_cooldowns"][0];
+    assert_eq!(entry["board"], "app");
+    assert_eq!(entry["every_secs"], 21_600);
+    assert!(
+        entry.get("last_goal_at").is_none(),
+        "unstarted/in-flight goal runs must not set last_goal_at: {entry}"
+    );
+    assert!(entry.get("next_eligible_at").is_none(), "{entry}");
+    assert!(entry.get("cooldown_remaining_secs").is_none(), "{entry}");
+
+    // 2. Succeeded goal run sets cooldown by completion time (`ended_at`), ignoring newer
+    //    in-flight / unstarted runs.
+    let succ_start = now_ms - 3 * hour;
+    let succ_end = now_ms - 2 * hour;
+    t.exec(&format!(
+        "INSERT INTO runs (id, board, kind, origin, device, runner, state, \
+             created_at, started_at, ended_at, updated_at) VALUES \
+         ('goal-succeeded', 'app', 'goal', 'managed', 'mac', 'acp', 'succeeded', \
+          {succ_start} - 60000, {succ_start}, {succ_end}, {succ_end});"
+    ));
+    let overview = t.ok("GET", "/v1/health/overview?days=7", None, None).await;
+    let entry = &overview["factory"]["goal_cooldowns"][0];
+    assert_eq!(
+        entry["last_goal_at"],
+        iso(t.clock.now() - TimeDelta::hours(2))
+    );
+    assert_eq!(entry["cooldown_remaining_secs"], 4 * 3_600);
+
+    // 3. Started failed, preempted, orphaned, and started cancelled runs each advance
+    //    `last_goal_at` (matching `dispatch::latest_board_goal_review_times` / agent-board-806).
+    for (id, state, started_ago_mins, ended_ago_mins) in [
+        ("goal-started-fail", "failed", 90, 60),
+        ("goal-preempted", "preempted", 50, 45),
+        ("goal-orphaned", "orphaned", 40, 30),
+        ("goal-started-cancel", "cancelled", 25, 20),
+    ] {
+        let s_ms = now_ms - started_ago_mins * min;
+        let e_ms = now_ms - ended_ago_mins * min;
+        t.exec(&format!(
+            "INSERT INTO runs (id, board, kind, origin, device, runner, state, \
+                 created_at, started_at, ended_at, updated_at) VALUES \
+             ('{id}', 'app', 'goal', 'managed', 'mac', 'acp', '{state}', \
+              {s_ms}, {s_ms}, {e_ms}, {e_ms});"
+        ));
+        let overview = t.ok("GET", "/v1/health/overview?days=7", None, None).await;
+        let entry = &overview["factory"]["goal_cooldowns"][0];
+        assert_eq!(
+            entry["last_goal_at"],
+            iso(t.clock.now() - TimeDelta::minutes(ended_ago_mins)),
+            "state={state}"
+        );
+        assert_eq!(
+            entry["cooldown_remaining_secs"],
+            21_600 - (ended_ago_mins as u64) * 60,
+            "state={state}"
+        );
+    }
+
+    // 4. Legacy `board_updated` goal event advances `last_goal_at`.
+    let event_ms = now_ms - 10 * min;
+    t.exec(&format!(
+        "INSERT INTO events (at, board, actor, type, payload) VALUES \
+         ({event_ms}, 'app', 't3:worker', 'board_updated', '{{\"kind\":\"goal\"}}');"
+    ));
+    let overview = t.ok("GET", "/v1/health/overview?days=7", None, None).await;
+    let entry = &overview["factory"]["goal_cooldowns"][0];
+    assert_eq!(
+        entry["last_goal_at"],
+        iso(t.clock.now() - TimeDelta::minutes(10))
+    );
+    assert_eq!(entry["cooldown_remaining_secs"], 21_600 - 600);
+
+    // 5. `goal review:` decision note advances `last_goal_at`, and sub-second remaining
+    //    cooldown stays non-zero until `next_eligible_at` is reached.
+    let note_ms = now_ms - 5 * min;
+    t.exec(&format!(
+        "INSERT INTO notes (task, agent, kind, text, at) VALUES \
+         ('{tid}', 't3:worker', 'decision', 'goal review: backlog healthy', {note_ms});"
+    ));
+    let overview = t.ok("GET", "/v1/health/overview?days=7", None, None).await;
+    let entry = &overview["factory"]["goal_cooldowns"][0];
+    assert_eq!(
+        entry["last_goal_at"],
+        iso(t.clock.now() - TimeDelta::minutes(5))
+    );
+    assert_eq!(entry["cooldown_remaining_secs"], 21_600 - 300);
+
+    // Advance to 500ms before cooldown expires -> still 1s remaining, not 0 ("eligible now").
+    t.advance(TimeDelta::milliseconds((21_600 - 300) * 1_000 - 500));
+    let overview = t.ok("GET", "/v1/health/overview?days=7", None, None).await;
+    assert_eq!(
+        overview["factory"]["goal_cooldowns"][0]["cooldown_remaining_secs"],
+        1
+    );
+
+    // Advance the remaining 500ms -> eligible now (0s remaining).
+    t.advance(TimeDelta::milliseconds(500));
+    let overview = t.ok("GET", "/v1/health/overview?days=7", None, None).await;
+    assert_eq!(
+        overview["factory"]["goal_cooldowns"][0]["cooldown_remaining_secs"],
+        0
+    );
+}
