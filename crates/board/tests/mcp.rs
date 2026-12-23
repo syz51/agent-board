@@ -675,7 +675,7 @@ fn lease_paths_with_dir_leases_in_that_repo_and_errors_on_unknown_or_no_origin()
     let lease = board_proto::Lease {
         id: 8,
         agent: "t3:thread-1".parse().unwrap(),
-        task: Some("dotfiles-160".parse().unwrap()),
+        task: Some("app-1".parse().unwrap()),
         repo: "github.com/acme/skills".to_owned(),
         glob: "scripts/**".into(),
         expires_at: at(),
@@ -717,7 +717,7 @@ fn lease_paths_with_dir_leases_in_that_repo_and_errors_on_unknown_or_no_origin()
         "lease_paths",
         json!({
             "globs": ["scripts/**"],
-            "task": "dotfiles-160",
+            "task": "app-1",
             "dir": skills,
         }),
     );

@@ -2804,7 +2804,7 @@ async fn conflict_hot_hold_floor_filters_brief_merge_serialization() {
     // 4. Adding the 30th hold crosses the floor (30 holds across 6/20 active hours = 30.0%)
     //    and fires `signal:scheduler:conflict_hot`, as does sustained `:write` contention.
     seed_hold(&t, 5, 29, ab_merge_key);
-    let write_key = "repo:github.com/syz51/dotfiles:write";
+    let write_key = "repo:github.com/acme/repo:write";
     for idx in 0..60 {
         seed_hold(&t, (idx % 10) as i64, idx, write_key);
     }
