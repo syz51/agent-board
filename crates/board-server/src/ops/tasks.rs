@@ -3648,6 +3648,33 @@ fn check_proposal_auto_accept(
     Ok(())
 }
 
+/// Guards non-user `task_update` edits that strip the `Proposal:` prefix from an unaccepted
+/// proposal (`is_unaccepted_proposal`) without accepting it (`effective_auto = true`, which
+/// already passed [`check_proposal_auto_accept`]).
+fn check_proposal_prefix_strip(
+    task: &Task,
+    body: &str,
+    effective_auto: bool,
+    by_user: bool,
+) -> Result<()> {
+    if by_user
+        || effective_auto
+        || !board_proto::is_unaccepted_proposal(task.auto, &task.body, task.feedback.is_some())
+        || board_proto::is_proposal_body(body)
+    {
+        return Ok(());
+    }
+    let id = &task.id;
+    Err(forbidden(
+        format!("only the user may remove the `Proposal:` prefix from unaccepted proposal {id}"),
+        format!(
+            "keep the `Proposal:` prefix at the start of body when editing {id}, or accept it \
+             with a non-proposer `verdict: accept` decision note and auto=true; if the user \
+             explicitly approved it in chat, run `board approved accept {id} --said \"<their words>\"`"
+        ),
+    ))
+}
+
 /// How to take a stale owner's task, through MCP or the CLI.
 fn take_hint(id: &TaskId) -> String {
     format!("task_claim {id} take=true, or board take {id}")
@@ -3848,6 +3875,7 @@ fn update_inner(
     }
     if let Some(body) = &req.body {
         let effective_auto = req.auto.unwrap_or(task.auto);
+        check_proposal_prefix_strip(&task, body, effective_auto, by_user)?;
         check_proposal_body(body, task.feedback.is_some(), effective_auto)?;
     }
     let actor = actor_agent.map_or("user", AgentId::as_str);
