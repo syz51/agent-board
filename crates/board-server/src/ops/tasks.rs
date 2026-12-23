@@ -4144,7 +4144,7 @@ pub(crate) fn owner_left(cx: &Ctx<'_>, owner: &AgentId) -> Result<bool> {
 /// `agent` works on one of the board's repositories, as the agents told of such a task do.
 /// A take that starts work still waits until the owner is stale.
 fn left_unrun(cx: &Ctx<'_>, task: &Task, owner: &AgentId, agent: &AgentId) -> Result<bool> {
-    if task.status.is_closed() {
+    if task.status.is_closed() || has_live_managed_run(cx, task, owner)? {
         return Ok(false);
     }
     let board = get_board_uncounted(cx, &task.board)?;
@@ -4278,7 +4278,8 @@ fn done_take(
         }
         let hours = cx.s.owner_stale_after_secs / 3600;
         let ask = format!("ask the owner in a note (task_note {id}); {STAND_IN_RULE}");
-        let reason_desc = if has_live_managed_run(cx, task, owner)? {
+        let live_managed = has_live_managed_run(cx, task, owner)?;
+        let reason_desc = if live_managed {
             "a managed run is still active on it".to_owned()
         } else {
             owner_session_desc(cx, owner)?
@@ -4288,7 +4289,11 @@ fn done_take(
                 "take refused: {} owns {id} ({reason_desc}); owners count as stale after {hours}h unseen",
                 owner_desc(cx, owner)?,
             ),
-            if !task.status.is_closed() && nobody_runs(&get_board_uncounted(cx, &task.board)?) {
+            if live_managed {
+                format!("wait for the active managed run on {id} to finish, then try again")
+            } else if !task.status.is_closed()
+                && nobody_runs(&get_board_uncounted(cx, &task.board)?)
+            {
                 format!(
                     "{ask}; nobody runs this board, so an agent on one of its repositories \
                      may drop it with a reason, or close it with take, once the owner's \

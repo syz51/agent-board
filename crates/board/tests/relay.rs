@@ -21,12 +21,28 @@ const AGENT: &str = "claude:00893aaf-19fa-41d2-8238-13269b9b3ca0";
 const SESSION: &str = "00893aaf-19fa-41d2-8238-13269b9b3ca0";
 /// The relay's token, unlike the one hooks would send directly ([`TOKEN`]).
 const DAEMON_TOKEN: &str = "daemon-device-token-9876543210";
+/// Debug-only hook budgets for relay tests: prevent busy CI runners from tripping the
+/// 100 ms relay probe or 1.5 s hook budget while exercising the real relay path.
+const RELAY_HOOK_ENV: [(&str, &str); 4] = [
+    (board::hook::SHARE_ENV, "1500"),
+    (relay::PROBE_ENV, "5000"),
+    ("BOARD_LOG", "board=debug"),
+    ("NO_COLOR", "1"),
+];
+/// Hook env for tests that deliberately exercise the default 100 ms [`relay`] probe timeout
+/// against a stalled relay, while keeping local steps from starving the direct fallback.
+const DEFAULT_PROBE_HOOK_ENV: [(&str, &str); 3] = [
+    (board::hook::SHARE_ENV, "1500"),
+    ("BOARD_LOG", "board=debug"),
+    ("NO_COLOR", "1"),
+];
 
 struct Env {
     _dir: tempfile::TempDir,
     stub: Stub,
     home: PathBuf,
     repo: PathBuf,
+    ran: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 fn env() -> Env {
@@ -52,7 +68,19 @@ fn env() -> Env {
         stub,
         home,
         repo,
+        ran: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
     }
+}
+
+/// Waits until the relay at `path` answers `GET /relay` for `server`.
+async fn wait_for_relay(path: &Path, server: &str) {
+    for _ in 0..200 {
+        if relay::connect(path, server).await.is_some() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the relay at {} never answered /relay", path.display());
 }
 
 impl Env {
@@ -60,11 +88,13 @@ impl Env {
         Home::at(self.home.clone())
     }
 
-    /// Starts a relay to the stub, waits for its warm-up requests, then forgets them.
+    /// Starts a relay to the stub, waits for its warm-up requests and `/relay` route, then
+    /// forgets the warm-up requests.
     async fn relay(&self) -> relay::Relay {
         let relay = relay::start(&self.home(), &self.stub.url, DAEMON_TOKEN.to_owned()).unwrap();
         for _ in 0..200 {
             if self.stub.requests_to("GET /healthz").len() >= 2 {
+                wait_for_relay(relay.path(), &self.stub.url).await;
                 self.stub.clear();
                 return relay;
             }
@@ -73,23 +103,52 @@ impl Env {
         panic!("the relay never warmed its connections");
     }
 
-    /// Runs a hook off the runtime's workers; `token` is the hook's own `BOARD_TOKEN`
-    /// (empty: none).
+    /// Runs a hook off the runtime's workers with CI-resilient debug probe and server-share
+    /// budgets; `token` is the hook's own `BOARD_TOKEN` (empty: none).
     async fn hook(&self, event: &'static str, payload: Value, token: &str) -> String {
+        self.hook_with_env(event, payload, token, &RELAY_HOOK_ENV)
+            .await
+    }
+
+    /// Runs a hook off the runtime's workers with explicit extra environment variables.
+    async fn hook_with_env(
+        &self,
+        event: &'static str,
+        payload: Value,
+        token: &str,
+        extra: &[(&'static str, &'static str)],
+    ) -> String {
         let (home, repo, token) = (self.home.clone(), self.repo.clone(), token.to_owned());
+        let ran = self.ran.clone();
+        let extra = extra.to_vec();
         tokio::task::spawn_blocking(move || {
+            let mut env: Vec<(&str, &str)> = Vec::with_capacity(extra.len() + 1);
+            env.extend(extra);
+            env.push(("BOARD_TOKEN", &token));
             let out = board(
                 &home,
                 &repo,
-                &[("BOARD_TOKEN", &token)],
+                &env,
                 &["hook", event, "--runtime", "claude"],
                 &payload.to_string(),
             );
-            assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
-            stdout(&out)
+            let text = stdout(&out);
+            let log = stderr(&out);
+            ran.lock().unwrap().push(format!(
+                "{event}: {}, stdout {text:?}\n{}",
+                out.status,
+                log.trim_end()
+            ));
+            assert_eq!(out.status.code(), Some(0), "{log}");
+            text
         })
         .await
         .unwrap()
+    }
+
+    /// The hooks run so far in this test, with their exit status, stdout, and debug log.
+    fn ran(&self) -> String {
+        self.ran.lock().unwrap().join("\n---\n")
     }
 
     fn prompt(&self) -> Value {
@@ -374,10 +433,13 @@ async fn the_relay_reports_an_unreachable_or_slow_server() {
         config.replace(&e.stub.url, &dead),
     )
     .unwrap();
-    let _relay = relay::start(&e.home(), &dead, DAEMON_TOKEN.to_owned()).unwrap();
+    let relay = relay::start(&e.home(), &dead, DAEMON_TOKEN.to_owned()).unwrap();
+    wait_for_relay(relay.path(), &dead).await;
     let text = e.hook("user-prompt-submit", e.prompt(), "").await;
-    assert_eq!(text, "", "no cached snapshot to show");
-    let breaker = e.breaker().expect("the breaker opened");
+    assert_eq!(text, "", "no cached snapshot to show\n{}", e.ran());
+    let breaker = e
+        .breaker()
+        .unwrap_or_else(|| panic!("the breaker opened\n{}", e.ran()));
     assert!(breaker["until"].is_string(), "{breaker}");
 }
 
@@ -434,12 +496,12 @@ async fn a_relay_dying_mid_hook_trips_nothing() {
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     tokio::spawn(dying_relay(listener, e.stub.url.clone()));
-    assert!(relay::connect(&path, &e.stub.url).await.is_some());
+    wait_for_relay(&path, &e.stub.url).await;
     // A token the hook would call the server with directly, had it passed the relay by.
     std::fs::write(e.home.join("token"), format!("{TOKEN}\n")).unwrap();
 
     let text = e.hook("user-prompt-submit", e.prompt(), "").await;
-    assert_eq!(text, "", "no cached snapshot to show");
+    assert_eq!(text, "", "no cached snapshot to show\n{}", e.ran());
     assert!(e.stub.requests().is_empty());
     assert_eq!(
         e.breaker(),
@@ -471,7 +533,7 @@ async fn a_relay_too_busy_to_accept_costs_no_hook_its_answer() {
             stopped.await.unwrap();
         });
     });
-    assert!(relay::connect(relay.path(), &e.stub.url).await.is_some());
+    wait_for_relay(relay.path(), &e.stub.url).await;
     for _ in 0..200 {
         if e.stub.requests_to("GET /healthz").len() >= 2 {
             break;
@@ -483,8 +545,16 @@ async fn a_relay_too_busy_to_accept_costs_no_hook_its_answer() {
     stall.send(()).unwrap();
     e.stub.clear();
 
-    let text = e.hook("user-prompt-submit", e.prompt(), "").await;
-    assert!(text.contains("alerts: x"), "{text}");
+    // Exercise the default 100 ms probe timeout so the hook passes the stalled relay by.
+    let text = e
+        .hook_with_env(
+            "user-prompt-submit",
+            e.prompt(),
+            "",
+            &DEFAULT_PROBE_HOOK_ENV,
+        )
+        .await;
+    assert!(text.contains("alerts: x"), "{text}\n{}", e.ran());
     assert_eq!(
         e.tokens(),
         vec![format!("Bearer {TOKEN}"); 3],
@@ -542,7 +612,7 @@ async fn relay_passively_accounts_interactive_sessions_in_daemon_db_without_extr
             "",
         )
         .await;
-    assert!(text.contains("alerts: x"), "{text}");
+    assert!(text.contains("alerts: x"), "{text}\n{}", e.ran());
     let routes: Vec<String> = e
         .stub
         .requests()
@@ -686,7 +756,7 @@ async fn relayed_beat_and_fetch_registers_once_and_retries_both_on_not_found() {
     // 1. Fresh unregistered agent: proactively registers BEFORE parallel state + snapshot
     //    (zero 404s).
     let text = e.hook("user-prompt-submit", e.prompt(), "").await;
-    assert!(text.contains("alerts: x"), "{text}");
+    assert!(text.contains("alerts: x"), "{text}\n{}", e.ran());
     let routes: Vec<String> = e
         .stub
         .requests()
@@ -718,7 +788,8 @@ async fn relayed_beat_and_fetch_registers_once_and_retries_both_on_not_found() {
     let text = e.hook("user-prompt-submit", e.prompt(), "").await;
     assert!(
         text.contains("alerts: x"),
-        "relayed prompt should recover from parallel not_found and return snapshot: {text}"
+        "relayed prompt should recover from parallel not_found and return snapshot: {text}\n{}",
+        e.ran()
     );
     assert_eq!(
         e.stub.requests_to("POST /v1/agents").len(),
@@ -849,4 +920,160 @@ async fn relay_drain_endpoint_validates_and_coordinates_with_daemon_control() {
         .unwrap();
     assert!(st.draining && st.acknowledged && st.ready_to_restart && st.drained && !st.timed_out);
     assert_eq!(st.active_acp_count, 0);
+}
+
+/// Stands in for a relay whose `/relay` status probe is delayed by `probe_delay` (as on a
+/// busy CI runner), then forwards requests to `server` with `DAEMON_TOKEN`.
+async fn slow_probe_relay(
+    listener: tokio::net::UnixListener,
+    server: String,
+    probe_delay: Duration,
+) {
+    let status = serde_json::to_string(&json!({
+        "version": board_proto::VERSION,
+        "commit": board::COMMIT,
+        "server": server,
+    }))
+    .unwrap();
+    let upstream = reqwest::Client::new();
+    loop {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            continue;
+        };
+        let status = status.clone();
+        let server = server.clone();
+        let upstream = upstream.clone();
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            loop {
+                let mut chunk = [0u8; 4096];
+                let Ok(n) = stream.read(&mut chunk).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+                let content_len: usize = head
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                let body_start = end + 4;
+                while buf.len() < body_start + content_len {
+                    let Ok(n) = stream.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let body = buf[body_start..body_start + content_len].to_vec();
+                buf.drain(..body_start + content_len);
+                let mut parts = head.lines().next().unwrap_or_default().split_whitespace();
+                let method = parts.next().unwrap_or_default();
+                let target = parts.next().unwrap_or_default();
+                if method == "GET" && target == relay::STATUS_PATH {
+                    tokio::time::sleep(probe_delay).await;
+                    let answer = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{status}",
+                        status.len()
+                    );
+                    if stream.write_all(answer.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+                let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
+                let mut req = upstream
+                    .request(method, format!("{server}{target}"))
+                    .bearer_auth(DAEMON_TOKEN)
+                    .header("content-type", "application/json")
+                    .body(body);
+                for line in head.lines().skip(1) {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case(board_proto::AGENT_HEADER)
+                    {
+                        req = req.header(board_proto::AGENT_HEADER, v.trim());
+                    }
+                }
+                let Ok(resp) = req.send().await else {
+                    return;
+                };
+                let code = resp.status();
+                let resp_bytes = resp.bytes().await.unwrap_or_default();
+                let answer = format!(
+                    "HTTP/1.1 {} {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+                    code.as_u16(),
+                    code.canonical_reason().unwrap_or("OK"),
+                    resp_bytes.len()
+                );
+                if stream.write_all(answer.as_bytes()).await.is_err()
+                    || stream.write_all(&resp_bytes).await.is_err()
+                {
+                    return;
+                }
+            }
+        });
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release builds ignore the relay probe override"
+)]
+async fn debug_probe_override_prevents_empty_hook_output_when_relay_probe_lags() {
+    let e = env();
+    let path = e.run_dir().join("hook.sock");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    // Simulate a loaded CI runner delaying `/relay` past the 100 ms production probe.
+    tokio::spawn(slow_probe_relay(
+        listener,
+        e.stub.url.clone(),
+        Duration::from_millis(180),
+    ));
+
+    let payload = json!({
+        "session_id": SESSION,
+        "cwd": e.repo,
+        "hook_event_name": "SessionStart",
+        "source": "startup",
+    });
+
+    // Without the debug probe override (and with no direct token), the 100 ms probe times
+    // out and the fail-open hook exits 0 with empty stdout — reproducing the CI flake.
+    let empty = e
+        .hook_with_env(
+            "session-start",
+            payload.clone(),
+            "",
+            &DEFAULT_PROBE_HOOK_ENV,
+        )
+        .await;
+    assert_eq!(
+        empty,
+        "",
+        "default 100 ms probe must time out against a 180 ms relay\n{}",
+        e.ran()
+    );
+    assert!(
+        e.stub.requests().is_empty(),
+        "timed-out probe must not reach the server without a token"
+    );
+
+    // With BOARD_RELAY_PROBE_MS set (as `Env::hook` does in relay tests), the hook waits
+    // past the transient lag and completes SessionStart through the relay.
+    let text = e.hook("session-start", payload, "").await;
+    assert!(text.contains("alerts: x"), "{text}\n{}", e.ran());
 }

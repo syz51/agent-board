@@ -3672,6 +3672,136 @@ fn a_repository_names_its_board_and_add_names_likely_duplicates() {
 }
 
 #[test]
+fn local_repo_key_resolves_board_for_add_and_lists_in_boards() {
+    let e = env();
+    e.stub.on(
+        "GET /v1/boards",
+        [
+            board_fixture("factory", &["github.com/acme/factory"]),
+            board_fixture("research", &["local://masters"]),
+        ],
+    );
+    e.stub.on("GET /v1/tasks", json!([]));
+
+    // `board boards` lists both remote and local repo keys, and `--repo` filters by local key.
+    let out = e.run(&["boards"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains(" · repos local://masters"), "{text}");
+    assert!(text.contains(" · repos github.com/acme/factory"), "{text}");
+
+    let out = e.run(&["boards", "--repo", "local://Masters"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains("research") && text.contains("local://masters"),
+        "{text}"
+    );
+    assert!(!text.contains("factory"), "{text}");
+
+    for bad in ["/Users/roy/masters", "local:///Users/roy/masters"] {
+        let out = e.run(&["boards", "--repo", bad]);
+        assert_eq!(out.status.code(), Some(1), "{bad}");
+        assert!(
+            stderr(&out).contains("is not a repository"),
+            "{bad}: {}",
+            stderr(&out)
+        );
+    }
+
+    // In a git checkout with no origin, `board add` with no --board resolves via `local://<name>`.
+    let work_dir = tempfile::tempdir().unwrap();
+    let masters = work_dir.path().join("Masters");
+    std::fs::create_dir_all(&masters).unwrap();
+    let git_ok = |dir: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git_ok(&masters, &["init", "-q", "-b", "main"]);
+    git_ok(&masters, &["config", "user.email", "test@example.com"]);
+    git_ok(&masters, &["config", "user.name", "Test"]);
+    std::fs::write(masters.join("README.md"), "thesis\n").unwrap();
+    git_ok(&masters, &["add", "."]);
+    git_ok(&masters, &["commit", "-q", "-m", "init"]);
+
+    e.stub
+        .on("POST /v1/tasks", task_fixture("research-1", "Draft thesis"));
+    let out = board(
+        &e.home,
+        &masters,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["add", "Draft thesis"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        e.stub.requests_to("POST /v1/tasks")[0].body["board"],
+        "research"
+    );
+
+    // Linked worktree in a differently named directory resolves to the same `local://masters` board.
+    let wt = work_dir.path().join("task-masters-7-wt");
+    git_ok(
+        &masters,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "task/masters-7",
+            wt.to_str().unwrap(),
+        ],
+    );
+    e.stub.clear();
+    let out = board(
+        &e.home,
+        &wt,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["add", "Revise thesis"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        e.stub.requests_to("POST /v1/tasks")[0].body["board"],
+        "research"
+    );
+
+    // A checkout with an origin remote keeps its remote repo key even if its folder is named `Masters`.
+    let with_origin_dir = tempfile::tempdir().unwrap();
+    let with_origin = with_origin_dir.path().join("Masters");
+    std::fs::create_dir_all(&with_origin).unwrap();
+    git_ok(&with_origin, &["init", "-q", "-b", "main"]);
+    git_ok(
+        &with_origin,
+        &["remote", "add", "origin", "git@github.com:acme/factory.git"],
+    );
+    e.stub.clear();
+    e.stub
+        .on("POST /v1/tasks", task_fixture("factory-1", "Ship fix"));
+    let out = board(
+        &e.home,
+        &with_origin,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["add", "Ship fix"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        e.stub.requests_to("POST /v1/tasks")[0].body["board"],
+        "factory"
+    );
+}
+
+#[test]
 fn update_sets_and_clears_a_rank_and_rank_orders_many_tasks_in_one_call() {
     let e = env();
     e.stub.on("GET /v1/tasks/factory-12", noted_detail(&[]));

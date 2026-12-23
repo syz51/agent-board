@@ -84,6 +84,12 @@ const UPSTREAM_IDLE: Duration = Duration::from_secs(300);
 const KEEP_WARM: Duration = Duration::from_secs(30);
 /// How long a hook waits for the relay's status; past it, the hook calls the server.
 const PROBE: Duration = Duration::from_millis(100);
+/// Debug builds only: how many milliseconds a hook waits for the relay's [`STATUS_PATH`]
+/// probe before passing it by, instead of [`PROBE`]. Tests set it so busy CI runners do
+/// not spuriously trip the 100 ms probe timeout; release builds ignore it.
+pub const PROBE_ENV: &str = "BOARD_RELAY_PROBE_MS";
+/// Upper bound on a debug [`PROBE_ENV`] override so a misconfigured test cannot hang.
+const PROBE_OVERRIDE_MAX: Duration = Duration::from_secs(10);
 /// How often the relay says how many hooks closed their connection before it accepted it.
 const EARLY_REPORT: Duration = Duration::from_secs(600);
 /// Default weighted cost units accounted in `daemon.db`'s `resource_ledger` for an active
@@ -1139,12 +1145,33 @@ pub fn safe_socket(home: &Home) -> Option<PathBuf> {
     (socket.file_type().is_socket() && socket.uid() == uid).then_some(path)
 }
 
-/// A client through the relay on `socket`, when the relay answers within [`PROBE`] with
-/// this build and `server`: a socket left by a daemon that died refuses at once, and a
-/// daemon of another build (the binary was upgraded under it) or one still on an earlier
-/// login is passed by. The probe's connection stays open for the hook's requests.
+/// Parses an optional debug [`PROBE_ENV`] override in whole milliseconds, clamped to
+/// [`PROBE_OVERRIDE_MAX`]. Panics on invalid input so tests never silently run with [`PROBE`].
+fn parse_probe_override(raw: Option<&str>) -> Duration {
+    let Some(ms) = raw else {
+        return PROBE;
+    };
+    let ms: u64 = ms
+        .parse()
+        .unwrap_or_else(|_| panic!("{PROBE_ENV}={ms:?}: give whole milliseconds"));
+    Duration::from_millis(ms).min(PROBE_OVERRIDE_MAX)
+}
+
+/// How long a hook waits for [`STATUS_PATH`]: [`PROBE`], or [`PROBE_ENV`] in debug builds.
+fn probe_timeout() -> Duration {
+    if !cfg!(debug_assertions) {
+        return PROBE;
+    }
+    parse_probe_override(std::env::var(PROBE_ENV).ok().as_deref())
+}
+
+/// A client through the relay on `socket`, when the relay answers within [`PROBE`] (or
+/// [`PROBE_ENV`] in debug builds) with this build and `server`: a socket left by a daemon
+/// that died refuses at once, and a daemon of another build (the binary was upgraded under
+/// it) or one still on an earlier login is passed by. The probe's connection stays open for
+/// the hook's requests.
 pub async fn connect(socket: &Path, server: &str) -> Option<Client> {
-    let client = match Client::relayed(socket, PROBE) {
+    let client = match Client::relayed(socket, probe_timeout()) {
         Ok(client) => client,
         Err(err) => {
             tracing::debug!("hook relay: {err:#}");
@@ -1345,5 +1372,21 @@ mod tests {
             .map(|e| e.entry_id)
             .collect();
         assert_eq!(ids, ["interactive:codex:alive", "worker:factory-1"]);
+    }
+
+    #[test]
+    fn probe_override_parses_and_clamps_in_debug_builds() {
+        assert_eq!(parse_probe_override(None), PROBE);
+        assert_eq!(
+            parse_probe_override(Some("2500")),
+            Duration::from_millis(2500)
+        );
+        assert_eq!(parse_probe_override(Some("999999")), PROBE_OVERRIDE_MAX);
+    }
+
+    #[test]
+    #[should_panic(expected = "BOARD_RELAY_PROBE_MS")]
+    fn probe_override_rejects_non_numeric_values() {
+        let _ = parse_probe_override(Some("abc"));
     }
 }

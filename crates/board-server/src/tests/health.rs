@@ -3670,3 +3670,95 @@ async fn schedule_overdue_feedback_preserves_cooldown_across_ok_polls_and_clears
     post_job(recovered_at, recovered_at + TimeDelta::hours(1), 6).await;
     assert_eq!(t.get_task(&fb_id).await["feedback"]["reports"], 3);
 }
+
+#[tokio::test]
+async fn health_overview_deploy_train_extracts_merge_commit_and_legacy_commit_fallback() {
+    let t = T::new();
+    t.board("app", &[REPO]).await;
+
+    let now_ms = t.clock.now().timestamp_millis();
+    let merge_sha = "aaaa1111bbbb2222cccc3333dddd4444eeee5555";
+    let legacy_sha = "1111222233334444555566667777888899990000";
+    let both_sha = "9999888877776666555544443333222211110000";
+
+    // Keep an active deploy conflict lock so the board appears in `factory.deploy_trains`.
+    t.exec(&format!(
+        "INSERT INTO runs (id, board, kind, origin, device, runner, title, state, \
+             created_at, started_at, updated_at) \
+         VALUES ('run-deploy-active', 'app', 'merge', 'managed', 'mac', 'deterministic', \
+                 'after-merge-deploy active', 'running', {now_ms}, {now_ms}, {now_ms}); \
+         INSERT INTO conflict_locks (key, run_id, max_holders, acquired_at) \
+         VALUES ('repo:{REPO}:deploy', 'run-deploy-active', 1, {now_ms});"
+    ));
+
+    // 1. Real `DeterministicRunner` outcome shape (`$.merge_commit`).
+    let t1 = now_ms - 30_000;
+    t.exec(&format!(
+        "INSERT INTO runs (id, board, kind, origin, device, runner, title, state, \
+             outcome_json, created_at, started_at, ended_at, updated_at) \
+         VALUES ('run-deploy-merge-commit', 'app', 'merge', 'managed', 'mac', 'deterministic', \
+                 'after-merge-deploy app-1', 'succeeded', \
+                 '{{\"status\":\"merged_and_done\",\"pr_url\":\"https://github.com/o/r/pull/1\",\"merge_commit\":\"{merge_sha}\"}}', \
+                 {t1}, {t1}, {t1}, {t1});"
+    ));
+
+    let overview = t.ok("GET", "/v1/health/overview?days=7", None, None).await;
+    let trains = overview["factory"]["deploy_trains"].as_array().unwrap();
+    assert_eq!(trains.len(), 1);
+    assert_eq!(trains[0]["board"], "app");
+    assert_eq!(trains[0]["repo"], REPO);
+    assert_eq!(trains[0]["active_lock_holder"], "run-deploy-active");
+    assert_eq!(trains[0]["last_deploy_state"], "succeeded");
+    assert_eq!(trains[0]["last_deploy_sha"], merge_sha);
+
+    // 2. Legacy outcome shape (`$.commit`) still populates `last_deploy_sha`.
+    let t2 = now_ms - 20_000;
+    t.exec(&format!(
+        "INSERT INTO runs (id, board, kind, origin, device, runner, title, state, \
+             outcome_json, created_at, started_at, ended_at, updated_at) \
+         VALUES ('run-deploy-legacy', 'app', 'merge', 'managed', 'mac', 'deterministic', \
+                 'after-merge-deploy app-2', 'succeeded', \
+                 '{{\"status\":\"merged_and_done\",\"commit\":\"{legacy_sha}\"}}', \
+                 {t2}, {t2}, {t2}, {t2});"
+    ));
+
+    let overview = t.ok("GET", "/v1/health/overview?days=7", None, None).await;
+    assert_eq!(
+        overview["factory"]["deploy_trains"][0]["last_deploy_sha"],
+        legacy_sha
+    );
+
+    // 3. When both keys exist, `$.merge_commit` takes precedence over legacy `$.commit`.
+    let t3 = now_ms - 10_000;
+    t.exec(&format!(
+        "INSERT INTO runs (id, board, kind, origin, device, runner, title, state, \
+             outcome_json, created_at, started_at, ended_at, updated_at) \
+         VALUES ('run-deploy-both', 'app', 'merge', 'managed', 'mac', 'deterministic', \
+                 'after-merge-deploy app-3', 'succeeded', \
+                 '{{\"status\":\"merged_and_done\",\"merge_commit\":\"{both_sha}\",\"commit\":\"{legacy_sha}\"}}', \
+                 {t3}, {t3}, {t3}, {t3});"
+    ));
+
+    let overview = t.ok("GET", "/v1/health/overview?days=7", None, None).await;
+    assert_eq!(
+        overview["factory"]["deploy_trains"][0]["last_deploy_sha"],
+        both_sha
+    );
+
+    // 4. Empty string `$.merge_commit` falls back to legacy `$.commit` instead of returning "".
+    let t4 = now_ms - 5_000;
+    t.exec(&format!(
+        "INSERT INTO runs (id, board, kind, origin, device, runner, title, state, \
+             outcome_json, created_at, started_at, ended_at, updated_at) \
+         VALUES ('run-deploy-empty', 'app', 'merge', 'managed', 'mac', 'deterministic', \
+                 'after-merge-deploy app-4', 'succeeded', \
+                 '{{\"status\":\"merged_and_done\",\"merge_commit\":\"\",\"commit\":\"{legacy_sha}\"}}', \
+                 {t4}, {t4}, {t4}, {t4});"
+    ));
+
+    let overview = t.ok("GET", "/v1/health/overview?days=7", None, None).await;
+    assert_eq!(
+        overview["factory"]["deploy_trains"][0]["last_deploy_sha"],
+        legacy_sha
+    );
+}

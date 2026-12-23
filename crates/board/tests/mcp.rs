@@ -743,16 +743,107 @@ fn lease_paths_with_dir_leases_in_that_repo_and_errors_on_unknown_or_no_origin()
         "{missing}"
     );
 
-    // Origin-less directory returns an error saying what to do next.
+    // Origin-less directory leases under its derived `local://<name>` repo key.
+    stub.clear();
+    let local_lease = board_proto::Lease {
+        id: 9,
+        agent: "t3:thread-1".parse().unwrap(),
+        task: None,
+        repo: "local://local-only".into(),
+        glob: "scripts/**".into(),
+        expires_at: at(),
+        created_at: None,
+    };
+    stub.on(
+        "POST /v1/leases",
+        json!({"leases": [local_lease], "conflicts": []}),
+    );
     let originless = mcp.call(
         4,
         "lease_paths",
         json!({"globs": ["scripts/**"], "dir": no_origin}),
     );
-    assert_eq!(originless["isError"], true, "{originless}");
+    assert!(originless["isError"] != true, "{originless}");
     assert!(
-        text(&originless).contains("no origin remote") && text(&originless).contains("dir"),
+        text(&originless).starts_with("lease #9 local://local-only \"scripts/**\""),
         "{originless}"
+    );
+    assert_eq!(
+        stub.requests_to("POST /v1/leases")[0].body["repo"],
+        "local://local-only"
+    );
+
+    // An origin-less repo whose folder name has spaces cannot form a local key and errors clearly.
+    let invalid_local = no_origin_dir.path().join("bad repo name");
+    std::fs::create_dir_all(&invalid_local).unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(&invalid_local)
+            .args(["init", "-q", "-b", "main"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let bad = mcp.call(
+        5,
+        "lease_paths",
+        json!({"globs": ["scripts/**"], "dir": invalid_local}),
+    );
+    assert_eq!(bad["isError"], true, "{bad}");
+    assert!(
+        text(&bad).contains("no valid repo key") && text(&bad).contains("dir"),
+        "{bad}"
+    );
+}
+
+#[test]
+fn task_add_without_board_resolves_local_repo_key_in_originless_checkout() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start();
+    stub.on(
+        &format!("GET /v1/agents/{}", enc("t3:thread-1")),
+        agent_fixture("t3:thread-1", DEVICE, board_proto::AgentState::Running),
+    );
+    stub.on(
+        "GET /v1/boards",
+        [
+            board_fixture("factory", &["github.com/acme/factory"]),
+            board_fixture("research", &["local://masters"]),
+        ],
+    );
+    stub.on(
+        "POST /v1/tasks",
+        task_fixture("research-12", "Draft thesis outline"),
+    );
+    stub.on("GET /v1/tasks", json!([]));
+
+    let home = home_for(dir.path(), &stub.url);
+    let masters = dir.path().join("Masters");
+    std::fs::create_dir_all(&masters).unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(&masters)
+            .args(["init", "-q", "-b", "main"])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let mut mcp = Mcp::start(&home, &masters);
+    mcp.request(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}),
+    );
+    mcp.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    let added = mcp.call(2, "task_add", json!({"title": "Draft thesis outline"}));
+    assert!(added["isError"] != true, "{added}");
+    assert_eq!(
+        stub.requests_to("POST /v1/tasks")[0].body["board"],
+        "research"
     );
 }
 

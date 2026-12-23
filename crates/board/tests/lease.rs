@@ -312,7 +312,20 @@ fn lease_dir_leases_in_that_repo_and_errors_with_next_step() {
         "{err}"
     );
 
-    // Origin-less git repo passed explicitly in --dir errors with a next step even with --task.
+    // Origin-less git repo passed explicitly in --dir leases under its `local://<name>` key,
+    // and a linked worktree of it resolves to the same main-repo local key.
+    stub.clear();
+    let mut local_lease = lease(92, ME, Some("acme-8"), "scripts/**");
+    local_lease.repo = "local://local-only".into();
+    stub.on(
+        "POST /v1/leases",
+        LeaseResult {
+            leases: vec![local_lease],
+            conflicts: vec![],
+            later_conflicts: vec![],
+            warning: None,
+        },
+    );
     let no_origin_str = no_origin.to_string_lossy().into_owned();
     let out = board(
         &home,
@@ -328,10 +341,118 @@ fn lease_dir_leases_in_that_repo_and_errors_with_next_step() {
         ],
         "",
     );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        stub.requests_to("POST /v1/leases")[0].body["repo"],
+        "local://local-only"
+    );
+
+    // Running from cwd inside the origin-less repo leases under `local://local-only`.
+    stub.clear();
+    let out = board(
+        &home,
+        &no_origin,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["lease", "scripts/**", "--task", "acme-8"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        stub.requests_to("POST /v1/leases")[0].body["repo"],
+        "local://local-only"
+    );
+
+    // Linked worktree of the origin-less repo also leases under `local://local-only`.
+    for args in [
+        &["config", "user.email", "test@example.com"][..],
+        &["config", "user.name", "Test"],
+    ] {
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&no_origin)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    std::fs::write(no_origin.join("README.md"), "hi\n").unwrap();
+    for args in [&["add", "."][..], &["commit", "-q", "-m", "init"]] {
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&no_origin)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let no_origin_wt = no_origin_dir.path().join("task-wt-123");
+    assert!(
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(&no_origin)
+            .args([
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "task/wt-123",
+                no_origin_wt.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    stub.clear();
+    let wt_str = no_origin_wt.to_string_lossy().into_owned();
+    let out = board(
+        &home,
+        &repo_a,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["lease", "scripts/**", "--task", "acme-8", "--dir", &wt_str],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        stub.requests_to("POST /v1/leases")[0].body["repo"],
+        "local://local-only"
+    );
+
+    // An origin-less repo whose folder name cannot form a `local://<name>` key errors clearly.
+    stub.clear();
+    let bad_name_repo = no_origin_dir.path().join("bad repo name");
+    std::fs::create_dir_all(&bad_name_repo).unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(&bad_name_repo)
+            .args(["init", "-q", "-b", "main"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let bad_name_str = bad_name_repo.to_string_lossy().into_owned();
+    let out = board(
+        &home,
+        &repo_a,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &[
+            "lease",
+            "scripts/**",
+            "--task",
+            "acme-8",
+            "--dir",
+            &bad_name_str,
+        ],
+        "",
+    );
     assert!(!out.status.success());
     let err = stderr(&out);
     assert!(
-        err.contains("no origin remote") && err.contains("--dir"),
+        err.contains("no valid repo key") && err.contains("--dir"),
         "{err}"
     );
     assert!(stub.requests_to("POST /v1/leases").is_empty());

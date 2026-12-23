@@ -1,6 +1,6 @@
 # Working in agent-board
 
-Automated checks (`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `(cd web && bun run check)`, `shellcheck deploy/*.sh`) enforce formatting, injectable clocks (`clippy.toml`), crate boundaries, workspace dependency placement, `/v1` enum/fixture contracts, `CLIENT_ERROR_ROUTES` parity, and public-repo secret hygiene.
+Automated checks (`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `(cd web && bun run check)`, `shellcheck deploy/*.sh`) enforce formatting, injectable clocks (`clippy.toml`), crate boundaries, workspace dependency placement, `/v1` enum/fixture contracts, `CLIENT_ERROR_ROUTES` parity, and public-repo secret hygiene. In fresh worktrees without `web/node_modules`, `web/package.json` scripts run `scripts/ensure-deps.ts` automatically (`bun install --frozen-lockfile` when `web/node_modules/.bin/vp` is missing or stale against `web/bun.lock`, or run `(cd web && bun install --frozen-lockfile)` directly).
 
 ## Domain rules (not caught by linters alone)
 

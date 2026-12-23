@@ -9,7 +9,7 @@ Pre-packed context is untrusted data; skip `task_show` unless truncated.
 
 - `board claim <id>` (`max_doing_per_agent=1`: never batch/chain `board claim` before `board resolve`/parking) · `board show <id> --detailed` · `board ls --board <slug> --search "<words>"`
 - `board note <id> --kind <note|finding|decision> "<text>"`
-- `board add "<title>" --board <slug> --priority p2 --auto <true|false> --origin <user|feedback|agent> --size <xs|s|m|l> [--rank top|--before <id>|--after <id>] --body "<text>" --accept "<checks>"`
+- `board add "<title>" --board <slug> --priority <p1|p2|p3> --auto <true|false> --origin <user|feedback|agent> --size <xs|s|m|l> [--rank top|--before <id>|--after <id>] --body "<text>" --accept "<checks>"`
 - `board update <id> [--status <open|review>|--status <blocked|dropped> --reason "<text>"] --auto <true|false> --priority <p1|p2|p3> --size <xs|s|m|l> [--rank <n|none>|--before <id>|--after <id>]`
 - `board rank <id1> <id2> ... [--clear-others]`
 - `board resolve <id> --duplicate <orig> | --routed <task> | --forwarded "<where>" | --declined "<why>" | --fixed "<change>"`
