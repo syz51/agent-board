@@ -69,10 +69,13 @@ not re-call `task_show` unless marked truncated.
    your task as proposals (below).
 7. Do not spawn an internal `diff-review` subagent: the board's independent review judge
    reviews your pull request after you park the task.
-8. Open the pull request as a draft (`gh pr create --draft`, or `draft: true` with a PR
-   tool) so the auto-merge hook skips it before review. If GitHub refuses a draft, open it
-   normally and run `gh pr merge <N> --disable-auto` at once. Do not turn on auto-merge
-   and do not merge it: the review judge decides that. Never wait for CI.
+8. Open PRs as draft (`gh pr create --draft` or `draft: true`) so auto-merge skips them;
+   if refused, open it and run `gh pr merge <N> --disable-auto` at once. When task notes
+   name an existing open PR for this task (e.g. from a time-suffixed branch), update its
+   head branch (`git push origin HEAD:<pr-branch>` after merging its commits and base) or
+   close the superseded PR (`gh pr close <N>`) if opening a replacement; avoid duplicate
+   open PRs. Do not turn on auto-merge and do not merge it: the review judge decides.
+   Never wait for CI.
 9. Park your task in `review` (`board update` / `task_update`) with a note naming the PR.
    For a task with no PR, the note names its result: a file, a note id or a report. When
    your PR also does another task, claim that task too, park it in `review` and note the
