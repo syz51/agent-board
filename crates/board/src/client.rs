@@ -863,7 +863,7 @@ impl Client {
             )
         } else {
             format!(
-                "the board server may be restarting (it answered {status}{times}): this call only reads, so it is safe to repeat in a few seconds"
+                "the board server may be restarting (it answered {status}{times}): no change was sent, so it is safe to repeat in a few seconds"
             )
         }))
     }
