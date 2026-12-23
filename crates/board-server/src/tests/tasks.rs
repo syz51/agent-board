@@ -11442,3 +11442,225 @@ async fn user_session_patch_to_doing_records_claim_refusal_trail() {
         rows[1]
     );
 }
+
+#[tokio::test]
+async fn doing_limit_excludes_ancestors_when_claiming_descendants() {
+    let t = setup_with(|c| c.defaults.max_doing_per_agent = 1).await;
+    let grandparent = t.task(A, "factory", "Grandparent epic").await;
+    let parent = t
+        .task_with(
+            A,
+            json!({ "board": "factory", "title": "Parent task", "parent": grandparent }),
+        )
+        .await;
+    let child1 = t
+        .task_with(
+            A,
+            json!({ "board": "factory", "title": "Child 1", "parent": parent }),
+        )
+        .await;
+    let child2 = t
+        .task_with(
+            A,
+            json!({ "board": "factory", "title": "Child 2", "parent": parent }),
+        )
+        .await;
+    let unrelated = t.task(A, "factory", "Unrelated task").await;
+
+    // 1. Claiming grandparent -> parent -> child1 succeeds under max_doing_per_agent = 1
+    //    because each already-doing task is an ancestor of the next claimed task.
+    assert!(t.claim(A, &grandparent).await.0.is_success());
+
+    // Claiming an unrelated task while grandparent is in doing is still refused.
+    let (s, v) = t.claim(A, &unrelated).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (409, Some("claim_refused")),
+        "{v}"
+    );
+    assert!(v["message"].as_str().unwrap().contains(&grandparent), "{v}");
+
+    let (s, v) = t.claim(A, &parent).await;
+    assert!(
+        s.is_success(),
+        "claiming child while parent is in doing: {v}"
+    );
+    assert_eq!(
+        (v["status"].as_str(), v["owner"].as_str()),
+        (Some("doing"), Some(A))
+    );
+
+    let (s, v) = t.claim(A, &child1).await;
+    assert!(
+        s.is_success(),
+        "claiming grandchild while ancestors are in doing: {v}"
+    );
+    assert_eq!(
+        (v["status"].as_str(), v["owner"].as_str()),
+        (Some("doing"), Some(A))
+    );
+
+    // 2. A sibling child is still refused while child1 is in doing (and the message names
+    //    only child1, not the excluded ancestors).
+    let (s, v) = t.claim(A, &child2).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (409, Some("claim_refused")),
+        "{v}"
+    );
+    let msg = v["message"].as_str().unwrap();
+    assert!(msg.contains(&child1), "{v}");
+    assert!(!msg.contains(&parent) && !msg.contains(&grandparent), "{v}");
+
+    // 3. Once child1 is parked in review, claiming child2 succeeds, and resuming child1
+    //    after finishing child2 also succeeds while parent & grandparent remain in doing.
+    assert!(
+        t.patch(A, &child1, json!({ "status": "review" }))
+            .await
+            .0
+            .is_success()
+    );
+    let (s, v) = t.claim(A, &child2).await;
+    assert!(s.is_success(), "claiming sibling after parking child1: {v}");
+    assert!(t.done(A, &child2, check(0)).await.0.is_success());
+
+    // Resume parked child1 via claim while parent & grandparent stay in doing.
+    let (s, v) = t.claim(A, &child1).await;
+    assert!(
+        s.is_success(),
+        "resuming parked child while ancestors in doing: {v}"
+    );
+    assert!(t.done(A, &child1, check(0)).await.0.is_success());
+
+    // 4. Create-with-claim under a doing parent succeeds; unrelated create-with-claim refuses.
+    let created_child = t
+        .ok(
+            "POST",
+            "/v1/tasks",
+            Some(A),
+            Some(json!({
+                "agent": A,
+                "board": "factory",
+                "title": "Claimed on create child",
+                "parent": parent,
+                "claim": true,
+            })),
+        )
+        .await;
+    let created_child_id = created_child["id"].as_str().unwrap().to_owned();
+    assert_eq!(created_child["status"], "doing", "{created_child}");
+    assert!(t.done(A, &created_child_id, check(0)).await.0.is_success());
+
+    let (code, err, v) = t
+        .fail(
+            "POST",
+            "/v1/tasks",
+            Some(A),
+            Some(json!({
+                "agent": A,
+                "board": "factory",
+                "title": "Unrelated claimed on create",
+                "claim": true,
+            })),
+        )
+        .await;
+    assert_eq!((code, err.as_str()), (409, "claim_refused"), "{v}");
+
+    // 5. Handing a parked child into doing for the parent's owner via user PATCH (owner != caller)
+    //    succeeds, while handing a parked unrelated task into doing for that owner refuses.
+    let child3 = t
+        .task_with(
+            A,
+            json!({ "board": "factory", "title": "Child 3", "parent": parent }),
+        )
+        .await;
+    assert!(
+        t.patch(
+            A,
+            &child3,
+            json!({ "status": "blocked", "blocked_reason": "waiting for handover" })
+        )
+        .await
+        .0
+        .is_success()
+    );
+    let ver3 = t.get_task(&child3).await["version"].clone();
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            &format!("/v1/tasks/{child3}"),
+            Some(json!({ "version": ver3, "status": "doing", "owner": A })),
+        )
+        .await;
+    assert!(
+        s.is_success(),
+        "user handover of child to parent owner: {v}"
+    );
+    assert!(t.done(A, &child3, check(0)).await.0.is_success());
+
+    assert!(
+        t.patch(
+            A,
+            &unrelated,
+            json!({ "status": "blocked", "blocked_reason": "waiting for handover" })
+        )
+        .await
+        .0
+        .is_success()
+    );
+    let ver_unrel = t.get_task(&unrelated).await["version"].clone();
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            &format!("/v1/tasks/{unrelated}"),
+            Some(json!({ "version": ver_unrel, "status": "doing", "owner": A })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (409, Some("claim_refused")),
+        "{v}"
+    );
+}
+
+#[tokio::test]
+async fn doing_limit_excludes_non_direct_grandparent_in_doing() {
+    let t = setup_with(|c| c.defaults.max_doing_per_agent = 1).await;
+    // Allow 2 leaf slots on the board so we isolate check_doing_limit from board_limit_hold
+    // when the intermediate parent is not in doing.
+    t.set_parallel_tasks("factory", 2).await;
+    let grandparent = t.task(A, "factory", "Grandparent").await;
+    let middle = t
+        .task_with(
+            A,
+            json!({ "board": "factory", "title": "Middle", "parent": grandparent }),
+        )
+        .await;
+    let grandchild = t
+        .task_with(
+            A,
+            json!({ "board": "factory", "title": "Grandchild", "parent": middle }),
+        )
+        .await;
+    let unrelated = t.task(A, "factory", "Unrelated").await;
+
+    assert!(t.claim(A, &grandparent).await.0.is_success());
+    // Middle stays open; grandchild still has grandparent as an ancestor.
+    let (s, v) = t.claim(A, &grandchild).await;
+    assert!(
+        s.is_success(),
+        "claiming grandchild with grandparent in doing: {v}"
+    );
+    assert_eq!(
+        (v["status"].as_str(), v["owner"].as_str()),
+        (Some("doing"), Some(A))
+    );
+
+    // An unrelated task is still refused.
+    let (s, v) = t.claim(A, &unrelated).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (409, Some("claim_refused")),
+        "{v}"
+    );
+}
