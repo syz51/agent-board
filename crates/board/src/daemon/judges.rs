@@ -30,7 +30,7 @@ use super::*;
 use crate::deterministic_runner::{StandingReview, standing_review};
 use crate::gh::{
     Checks, Gh, MergeState, PrState, PullRequest, ReviewDecision, Updated, pull_request_url,
-    pull_request_url_in, repo_of,
+    pull_request_url_in, pull_request_urls_in, repo_of,
 };
 
 /// The most judges of one board at work at once; the rest wait, the oldest need first.
@@ -363,6 +363,9 @@ pub(super) enum Judging {
 #[derive(Debug, Clone)]
 enum ReviewMode {
     PreMerge {
+        /// Candidate pull request URLs extracted from the task's notes and evidence, newest
+        /// first.
+        pr_candidates: Vec<NotedPrCandidate>,
         /// Whether the current review attempt's notes explicitly declare `pr: none`.
         no_code: bool,
         /// The branch the dispatcher gave the worker (`task/<id>` or its time-suffixed
@@ -372,6 +375,8 @@ enum ReviewMode {
         parked_at: Timestamp,
     },
     AfterMerge {
+        /// The pull request URL recorded on the task, if any.
+        pr: Option<String>,
         /// Base branch recorded in the dispatcher's merged handoff note, if any.
         base_ref: Option<String>,
         /// Merge commit SHA recorded in the dispatcher's merged handoff note, if any.
@@ -382,8 +387,6 @@ enum ReviewMode {
 /// Extra context needed to choose the worktree base and brief for a review judge.
 #[derive(Debug, Clone)]
 struct ReviewWant {
-    /// The pull request URL recorded on the task, if any.
-    pr: Option<String>,
     mode: ReviewMode,
 }
 
@@ -1501,21 +1504,205 @@ pub(crate) fn passed_pr(detail: &TaskDetail, pass: &Note, repos: &[String]) -> P
     }
 }
 
-/// The pull request the newest note of a task names, in one of the board's `repos` when
-/// the board lists any.
-pub(crate) fn noted_pr(detail: &TaskDetail, repos: &[String]) -> Option<String> {
-    detail
-        .notes
-        .iter()
-        .rev()
-        .find_map(|n| pull_request_url_in(&n.text, repos))
+/// A `pr: <value>` (or `PR: <value>`) tag line, case-insensitive on the tag name, with
+/// optional leading `-` or `*` bullet.
+fn tagged_pr(line: &str) -> Option<&str> {
+    let line = line.trim().trim_start_matches(['-', '*']).trim_start();
+    let (tag, val) = line.split_once(':')?;
+    if !tag.trim().eq_ignore_ascii_case("pr") {
+        return None;
+    }
+    Some(val.trim())
 }
 
-/// Whether `text` has a `pr: none` tag line (e.g. `pr: none`, `- pr: none`, `* pr: none.`),
+/// How a candidate pull request URL was discovered on a task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NotedPrSource {
+    /// Explicitly associated with the task via a `pr: <url>` tag line or structured
+    /// `EvidenceKind::Pr` evidence. Accepted even when its head branch names another task
+    /// (for example, a shared PR serving multiple tasks).
+    Explicit,
+    /// Scraped from free-form prose in a note. Must not belong to another task's
+    /// `task/<other-id>` head branch.
+    FreeForm,
+}
+
+/// A candidate pull request URL discovered on a task, together with how strongly it is
+/// associated with the task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NotedPrCandidate {
+    pub url: String,
+    pub source: NotedPrSource,
+}
+
+/// Outcome of resolving a task's candidate PR URLs against GitHub.
+#[derive(Debug)]
+pub(crate) enum ResolvedTaskPr {
+    /// A PR associated with this task was found and read via `gh pr view`.
+    Found { url: String, pr: PullRequest },
+    /// At least one candidate PR URL could not be read via `gh pr view` (and no other
+    /// candidate matched the task); keeps the newest read error so review dispatch falls
+    /// back with context instead of spinning in `REVIEW_PR_WAIT`.
+    ReadError { url: String, error: String },
+    /// No candidate PR belonged to this task (either none was noted, or every free-form URL
+    /// belonged to another task's `task/<other-id>` branch).
+    None,
+}
+
+/// Candidate pull request URLs on `detail` in one of the board's `repos` (or any repository
+/// when `repos` is empty), newest first, distinguishing explicit `pr: <url>` / structured
+/// `EvidenceKind::Pr` associations from free-form URLs scraped from note prose.
+///
+/// Skips non-work decision notes (`verdict:`, `goal review:`, `triage:`), dispatcher notes
+/// other than [`AFTER_MERGE_READY_NOTE`], and notes declaring `pr: none`. Within a single
+/// note that carries an explicit `pr: <url>` tag line in `repos`, only those explicit URLs
+/// are extracted so provenance links elsewhere in the same note are ignored.
+pub(crate) fn noted_pr_candidates(detail: &TaskDetail, repos: &[String]) -> Vec<NotedPrCandidate> {
+    let mut raw: Vec<(Timestamp, u8, usize, usize, NotedPrCandidate)> = Vec::new();
+    for (idx, note) in detail.notes.iter().enumerate() {
+        if note.agent.source() == AgentSource::Dispatch
+            && !note.text.starts_with(AFTER_MERGE_READY_NOTE)
+        {
+            continue;
+        }
+        if is_non_work_decision_note(note) || has_pr_none(&note.text) {
+            continue;
+        }
+        let explicit: Vec<String> = note
+            .text
+            .lines()
+            .rev()
+            .filter_map(tagged_pr)
+            .flat_map(|v| pull_request_urls_in(v, repos).into_iter().rev())
+            .collect();
+        if !explicit.is_empty() {
+            for (sub_idx, url) in explicit.into_iter().enumerate() {
+                raw.push((
+                    note.at,
+                    1,
+                    idx,
+                    usize::MAX - sub_idx,
+                    NotedPrCandidate {
+                        url,
+                        source: NotedPrSource::Explicit,
+                    },
+                ));
+            }
+        } else {
+            for (sub_idx, url) in pull_request_urls_in(&note.text, repos)
+                .into_iter()
+                .rev()
+                .enumerate()
+            {
+                raw.push((
+                    note.at,
+                    0,
+                    idx,
+                    usize::MAX - sub_idx,
+                    NotedPrCandidate {
+                        url,
+                        source: NotedPrSource::FreeForm,
+                    },
+                ));
+            }
+        }
+    }
+    for (idx, ev) in detail.evidence.iter().enumerate() {
+        if ev.kind != EvidenceKind::Pr {
+            continue;
+        }
+        for (sub_idx, url) in pull_request_urls_in(&ev.value, repos)
+            .into_iter()
+            .rev()
+            .enumerate()
+        {
+            raw.push((
+                ev.at,
+                2,
+                idx,
+                usize::MAX - sub_idx,
+                NotedPrCandidate {
+                    url,
+                    source: NotedPrSource::Explicit,
+                },
+            ));
+        }
+    }
+    raw.sort_by_key(|a| std::cmp::Reverse((a.0, a.1, a.2, a.3)));
+    let mut out: Vec<NotedPrCandidate> = Vec::new();
+    for (_, _, _, _, cand) in raw {
+        if let Some(existing) = out
+            .iter_mut()
+            .find(|c| c.url.eq_ignore_ascii_case(&cand.url))
+        {
+            if cand.source == NotedPrSource::Explicit {
+                existing.source = NotedPrSource::Explicit;
+            }
+        } else {
+            out.push(cand);
+        }
+    }
+    out
+}
+
+/// Whether `pr` is associated with `task`: always true for an explicit `pr: <url>` line or
+/// structured `EvidenceKind::Pr`, and true for a free-form note citation unless
+/// `pr.head_ref` names another task on the same board (`task/<other-id>`).
+///
+/// Checking `owner.board() == task.board()` avoids misclassifying arbitrary human/test
+/// branches such as `task/issue-42` or `task/phase-2` as belonging to another board's task.
+pub(crate) fn pr_belongs_to_task(task: &TaskId, source: NotedPrSource, pr: &PullRequest) -> bool {
+    match source {
+        NotedPrSource::Explicit => true,
+        NotedPrSource::FreeForm => match crate::worktree::task_branch_id(&pr.head_ref) {
+            Some(owner) if owner.board() == task.board() => owner == *task,
+            _ => true,
+        },
+    }
+}
+
+/// Resolves the first candidate PR URL associated with `task` by inspecting its GitHub
+/// metadata via `gh.view`. Unrelated PRs cited in free-form notes whose head branch belongs
+/// to another task (`task/<other-id>`) are skipped so review and worker dispatch never
+/// check out another task's PR.
+pub(crate) async fn resolve_task_pr(
+    gh: &dyn Gh,
+    project: &Path,
+    task: &TaskId,
+    candidates: &[NotedPrCandidate],
+) -> ResolvedTaskPr {
+    let mut first_err: Option<(String, String)> = None;
+    for candidate in candidates {
+        match gh.view(project, &candidate.url).await {
+            Ok(pr) => {
+                if pr_belongs_to_task(task, candidate.source, &pr) {
+                    return ResolvedTaskPr::Found {
+                        url: candidate.url.clone(),
+                        pr,
+                    };
+                }
+                tracing::info!(
+                    "{task}: ignoring unrelated PR {} from free-form note (head branch `{}` belongs to another task)",
+                    candidate.url,
+                    pr.head_ref,
+                );
+            }
+            Err(err) => {
+                first_err.get_or_insert_with(|| (candidate.url.clone(), format!("{err:#}")));
+            }
+        }
+    }
+    match first_err {
+        Some((url, error)) => ResolvedTaskPr::ReadError { url, error },
+        None => ResolvedTaskPr::None,
+    }
+}
+
+/// Whether `text` has a `pr: none` tag line (e.g. `pr: none`, `- pr: none`, `* PR: none.`),
 /// matching [`passed_pr`]'s line format so prose merely discussing `pr: none` does not match.
 fn has_pr_none(text: &str) -> bool {
     text.lines().any(|line| {
-        tagged(line, "pr").is_some_and(|v| {
+        tagged_pr(line).is_some_and(|v| {
             v.trim_end_matches(['.', ',', ';'])
                 .eq_ignore_ascii_case("none")
         })
@@ -1537,6 +1724,9 @@ pub(crate) fn noted_pr_none(detail: &TaskDetail, repos: &[String]) -> bool {
         }
         if note.kind == NoteKind::Decision && review_verdict(&note.text).is_some() {
             break;
+        }
+        if is_non_work_decision_note(note) {
+            continue;
         }
         if has_pr_none(&note.text) {
             return true;
@@ -1749,8 +1939,8 @@ impl<T: T3 + 'static> Daemon<T> {
                                     title: format!("after-merge {} {}", task.id, task.title),
                                     since: task.updated_at,
                                     review: Some(ReviewWant {
-                                        pr: handoff.pr,
                                         mode: ReviewMode::AfterMerge {
+                                            pr: handoff.pr,
                                             base_ref: handoff.base_ref,
                                             merge_commit: handoff.merge_commit,
                                         },
@@ -1783,8 +1973,8 @@ impl<T: T3 + 'static> Daemon<T> {
                         title: format!("after-merge {} {}", task.id, task.title),
                         since: task.updated_at,
                         review: Some(ReviewWant {
-                            pr,
                             mode: ReviewMode::AfterMerge {
+                                pr,
                                 base_ref: info.as_ref().and_then(|i| i.base_ref.clone()),
                                 merge_commit: info.as_ref().and_then(|i| i.merge_commit.clone()),
                             },
@@ -1801,12 +1991,12 @@ impl<T: T3 + 'static> Daemon<T> {
                         continue;
                     }
                     let no_code = noted_pr_none(&detail, &board.repos);
-                    let pr = if no_code {
-                        None
+                    let pr_candidates = if no_code {
+                        Vec::new()
                     } else {
-                        noted_pr(&detail, &board.repos)
+                        noted_pr_candidates(&detail, &board.repos)
                     };
-                    let worker_branch = if pr.is_none() && !no_code {
+                    let worker_branch = if !no_code {
                         match noted_worker_branch(&detail) {
                             Some(branch) => branch,
                             None => match self.state.workers.get(&task.id) {
@@ -1824,8 +2014,8 @@ impl<T: T3 + 'static> Daemon<T> {
                         title: format!("review {} {}", task.id, task.title),
                         since: task.updated_at,
                         review: Some(ReviewWant {
-                            pr,
                             mode: ReviewMode::PreMerge {
+                                pr_candidates,
                                 no_code,
                                 worker_branch,
                                 parked_at: parked_in_review_at(&detail),
@@ -2663,9 +2853,9 @@ impl<T: T3 + 'static> Daemon<T> {
                 JudgeKind::Review,
                 Some(task),
                 Some(ReviewWant {
-                    pr,
                     mode:
                         ReviewMode::AfterMerge {
+                            pr,
                             base_ref,
                             merge_commit,
                         },
@@ -2687,9 +2877,9 @@ impl<T: T3 + 'static> Daemon<T> {
                 JudgeKind::Review,
                 Some(task),
                 Some(ReviewWant {
-                    pr,
                     mode:
                         ReviewMode::PreMerge {
+                            pr_candidates,
                             no_code,
                             worker_branch,
                             parked_at,
@@ -2697,13 +2887,15 @@ impl<T: T3 + 'static> Daemon<T> {
                 }),
             ) => {
                 use crate::worktree::{ReviewBase, ReviewTarget};
-                let (pr_ref, fallback_reason) = if let Some(pr_url) = pr {
-                    match self.gh.view(project, pr_url).await {
+                let (has_pr, pr_ref, fallback_reason) = if *no_code {
+                    (false, None, Some("task notes declare pr: none".to_owned()))
+                } else {
+                    match resolve_task_pr(&*self.gh, project, task, pr_candidates).await {
                         // Explicit CONFLICTING/DIRTY on an open PR: skip spawning an LLM
                         // review judge, record a Trail Rule `review: fail` decision note,
                         // and reopen the task directly for worker conflict rework. Never
                         // short-circuit on transient UNKNOWN (`MergeState::Waits`) or errors.
-                        Ok(pr)
+                        ResolvedTaskPr::Found { url: pr_url, pr }
                             if pr.state == PrState::Open
                                 && pr.merge_state == MergeState::Conflict =>
                         {
@@ -2715,7 +2907,7 @@ impl<T: T3 + 'static> Daemon<T> {
                                 &dispatch_agent,
                                 client,
                                 &detail,
-                                pr_url,
+                                &pr_url,
                                 &pr,
                                 None,
                             )
@@ -2727,11 +2919,14 @@ impl<T: T3 + 'static> Daemon<T> {
                         }
                         // A merged pull request's head branch may be deleted or pre-squash:
                         // review the landed code on its base branch instead.
-                        Ok(pr) if pr.state == PrState::Merged => {
+                        ResolvedTaskPr::Found { url: pr_url, pr }
+                            if pr.state == PrState::Merged =>
+                        {
                             if !pr.base_ref.is_empty() {
-                                (Some(pr.base_ref), None)
+                                (true, Some(pr.base_ref), None)
                             } else {
                                 (
+                                    true,
                                     None,
                                     Some(format!(
                                         "merged pull request {pr_url} has no base branch"
@@ -2740,32 +2935,33 @@ impl<T: T3 + 'static> Daemon<T> {
                             }
                         }
                         // A fork's branch is not on `origin`.
-                        Ok(pr) if !pr.cross_repository => {
+                        ResolvedTaskPr::Found { url: pr_url, pr } if !pr.cross_repository => {
                             if !pr.head_ref.is_empty() {
-                                (Some(pr.head_ref), None)
+                                (true, Some(pr.head_ref), None)
                             } else {
                                 (
+                                    true,
                                     None,
                                     Some(format!("pull request {pr_url} has no head branch")),
                                 )
                             }
                         }
-                        Ok(_) => (
+                        ResolvedTaskPr::Found { url: pr_url, .. } => (
+                            true,
                             None,
                             Some(format!(
                                 "pull request {pr_url} is from a fork and not on origin"
                             )),
                         ),
-                        Err(err) => (None, Some(format!("reading {pr_url}: {err:#}"))),
+                        ResolvedTaskPr::ReadError { url, error } => {
+                            (true, None, Some(format!("reading {url}: {error}")))
+                        }
+                        ResolvedTaskPr::None => (false, None, None),
                     }
-                } else if *no_code {
-                    (None, Some("task notes declare pr: none".to_owned()))
-                } else {
-                    (None, None)
                 };
                 let target = if let Some(branch) = pr_ref.as_deref() {
                     ReviewTarget::PullRequest(branch)
-                } else if pr.is_none() && !*no_code {
+                } else if !has_pr && !*no_code {
                     match worker_branch.as_deref() {
                         Some(branch) => ReviewTarget::TaskBranch(branch),
                         None => ReviewTarget::None,
@@ -2773,7 +2969,7 @@ impl<T: T3 + 'static> Daemon<T> {
                 } else {
                     ReviewTarget::None
                 };
-                let waiting_without_target = pr.is_none()
+                let waiting_without_target = !has_pr
                     && !*no_code
                     && matches!(target, ReviewTarget::None)
                     && within_pr_wait(*parked_at, now);
@@ -2815,7 +3011,7 @@ impl<T: T3 + 'static> Daemon<T> {
                             (Some(prepared.worktree), Some(note))
                         }
                         ReviewBase::DefaultBase => {
-                            if pr.is_none() && !*no_code && within_pr_wait(*parked_at, now) {
+                            if !has_pr && !*no_code && within_pr_wait(*parked_at, now) {
                                 let until = *parked_at + REVIEW_PR_WAIT;
                                 let branch_desc = worker_branch
                                     .as_deref()
@@ -4164,11 +4360,13 @@ mod tests {
         );
         let d = detail(vec![own, short, other], serde_json::json!([]));
         assert_eq!(
-            noted_pr(&d, &repos).as_deref(),
+            noted_pr_candidates(&d, &repos)
+                .first()
+                .map(|c| c.url.as_str()),
             Some("https://github.com/o/r/pull/38")
         );
         assert_eq!(
-            noted_pr(&d, &[]).as_deref(),
+            noted_pr_candidates(&d, &[]).first().map(|c| c.url.as_str()),
             Some("https://github.com/o/other/pull/99")
         );
 
@@ -4183,7 +4381,9 @@ mod tests {
         );
         let d = detail(vec![mixed], serde_json::json!([]));
         assert_eq!(
-            noted_pr(&d, &repos).as_deref(),
+            noted_pr_candidates(&d, &repos)
+                .first()
+                .map(|c| c.url.as_str()),
             Some("https://github.com/o/r/pull/41")
         );
     }
@@ -4997,5 +5197,230 @@ mod tests {
             !task_shares_pr(&d_disp_sha, pr_url, head, &repos, None),
             "dispatcher review: void must stop head SHA scan from prior round"
         );
+    }
+
+    #[tokio::test]
+    async fn resolve_task_pr_ignores_unrelated_provenance_pr_and_preserves_own_and_explicit_prs() {
+        use std::sync::Mutex;
+
+        struct MapGh(Mutex<HashMap<String, PullRequest>>);
+
+        impl Gh for MapGh {
+            fn view<'a>(
+                &'a self,
+                _project: &'a Path,
+                url: &'a str,
+            ) -> BoxFuture<'a, Result<PullRequest>> {
+                let found = self.0.lock().unwrap().get(url).cloned();
+                let url = url.to_owned();
+                Box::pin(
+                    async move { found.ok_or_else(|| anyhow::anyhow!("unknown test PR {url}")) },
+                )
+            }
+
+            fn ready<'a>(&'a self, _project: &'a Path, _pr: &'a str) -> BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn update_branch<'a>(
+                &'a self,
+                _project: &'a Path,
+                _pr: &'a str,
+            ) -> BoxFuture<'a, Result<Updated>> {
+                Box::pin(async { Ok(Updated::Done) })
+            }
+
+            fn merge<'a>(
+                &'a self,
+                _project: &'a Path,
+                _pr: &'a str,
+                _head: &'a str,
+            ) -> BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let make_pr = |url: &str, head_ref: &str| PullRequest {
+            url: url.to_owned(),
+            state: PrState::Open,
+            draft: true,
+            base_ref: "main".to_owned(),
+            head_ref: head_ref.to_owned(),
+            head_oid: "1111111111111111111111111111111111111111".to_owned(),
+            cross_repository: false,
+            merge_commit: None,
+            merge_state: MergeState::Clean,
+            review_decision: ReviewDecision::None,
+            checks: Checks::Passed,
+            passed_checks: Vec::new(),
+        };
+
+        let pr_other = "https://github.com/syz51/vps/pull/138";
+        let pr_own = "https://github.com/syz51/vps/pull/140";
+        let pr_own_ts = "https://github.com/syz51/vps/pull/141";
+        let pr_custom = "https://github.com/syz51/vps/pull/142";
+        let pr_non_board_task_branch = "https://github.com/syz51/vps/pull/143";
+        let gh = MapGh(Mutex::new(HashMap::from([
+            (pr_other.to_owned(), make_pr(pr_other, "task/vps-305")),
+            (pr_own.to_owned(), make_pr(pr_own, "task/vps-181")),
+            (
+                pr_own_ts.to_owned(),
+                make_pr(pr_own_ts, "task/vps-181-20261124-120000"),
+            ),
+            (pr_custom.to_owned(), make_pr(pr_custom, "feat/reboot-fix")),
+            (
+                pr_non_board_task_branch.to_owned(),
+                make_pr(pr_non_board_task_branch, "task/issue-42"),
+            ),
+        ])));
+        let repos = ["github.com/syz51/vps".to_owned()];
+        let task_id: TaskId = "vps-181".parse().unwrap();
+        let project = Path::new(".");
+
+        let make_detail = |notes: Vec<Note>, evidence: Vec<board_proto::Evidence>| {
+            let mut d = detail(notes, serde_json::json!([]));
+            d.task.id = task_id.clone();
+            d.task.board = "vps".parse().unwrap();
+            d.evidence = evidence;
+            d
+        };
+
+        // 1. Exact bug scenario (board-feedback-1317): no-PR task cites another task's PR URL
+        //    as provenance in a free-form worker note -> ignored (`ResolvedTaskPr::None`).
+        let provenance = note(
+            1,
+            "t3:worker",
+            NoteKind::Note,
+            "Reboot verified on sai (6.12.118+deb13-amd64, vps-305 note #12420, PR https://github.com/syz51/vps/pull/138).",
+            "2026-11-24T10:00:00Z",
+        );
+        let d_prov = make_detail(vec![provenance.clone()], Vec::new());
+        let cands = noted_pr_candidates(&d_prov, &repos);
+        assert_eq!(
+            cands,
+            vec![NotedPrCandidate {
+                url: pr_other.to_owned(),
+                source: NotedPrSource::FreeForm,
+            }]
+        );
+        assert!(matches!(
+            resolve_task_pr(&gh, project, &task_id, &cands).await,
+            ResolvedTaskPr::None
+        ));
+
+        // 2. Task has its own PR in an earlier free-form note and a later note citing another
+        //    task's PR -> skips vps-305's PR and selects vps-181's own PR.
+        let own_note = note(
+            1,
+            "t3:worker",
+            NoteKind::Note,
+            "Opened draft PR https://github.com/syz51/vps/pull/140",
+            "2026-11-24T09:50:00Z",
+        );
+        let d_both = make_detail(vec![own_note, provenance.clone()], Vec::new());
+        let cands = noted_pr_candidates(&d_both, &repos);
+        match resolve_task_pr(&gh, project, &task_id, &cands).await {
+            ResolvedTaskPr::Found { url, pr } => {
+                assert_eq!(url, pr_own);
+                assert_eq!(pr.head_ref, "task/vps-181");
+            }
+            other => panic!("expected own PR, got {other:?}"),
+        }
+
+        // 3. Single free-form note citing both own PR (timestamp-suffixed branch) and another
+        //    task's PR after it -> skips the other task's PR and selects own PR.
+        let combined = note(
+            2,
+            "t3:worker",
+            NoteKind::Note,
+            "Opened https://github.com/syz51/vps/pull/141 (after vps-305 PR https://github.com/syz51/vps/pull/138).",
+            "2026-11-24T10:05:00Z",
+        );
+        let d_combined = make_detail(vec![combined], Vec::new());
+        let cands = noted_pr_candidates(&d_combined, &repos);
+        match resolve_task_pr(&gh, project, &task_id, &cands).await {
+            ResolvedTaskPr::Found { url, .. } => assert_eq!(url, pr_own_ts),
+            other => panic!("expected own timestamp-suffixed PR, got {other:?}"),
+        }
+
+        // 4. Explicit `pr: <url>` (case-insensitive) accepts a shared PR even when head_ref
+        //    names another task, and ignores provenance prose URLs in the same note.
+        let explicit_note = note(
+            3,
+            "t3:worker",
+            NoteKind::Note,
+            "Shared with vps-305.\nPR: https://github.com/syz51/vps/pull/138\nSee also https://github.com/syz51/vps/pull/142",
+            "2026-11-24T10:10:00Z",
+        );
+        let d_explicit = make_detail(vec![explicit_note], Vec::new());
+        let cands = noted_pr_candidates(&d_explicit, &repos);
+        assert_eq!(
+            cands,
+            vec![NotedPrCandidate {
+                url: pr_other.to_owned(),
+                source: NotedPrSource::Explicit,
+            }]
+        );
+        match resolve_task_pr(&gh, project, &task_id, &cands).await {
+            ResolvedTaskPr::Found { url, .. } => assert_eq!(url, pr_other),
+            other => panic!("expected explicit shared PR, got {other:?}"),
+        }
+
+        // 5. Structured `EvidenceKind::Pr` accepts the associated PR even when head_ref names
+        //    another task.
+        let ev = board_proto::Evidence {
+            kind: EvidenceKind::Pr,
+            value: pr_other.to_owned(),
+            exit_code: None,
+            agent: "t3:worker".parse().unwrap(),
+            at: "2026-11-24T10:15:00Z".parse().unwrap(),
+        };
+        let d_ev = make_detail(vec![provenance], vec![ev]);
+        let cands = noted_pr_candidates(&d_ev, &repos);
+        assert_eq!(cands[0].source, NotedPrSource::Explicit);
+        match resolve_task_pr(&gh, project, &task_id, &cands).await {
+            ResolvedTaskPr::Found { url, .. } => assert_eq!(url, pr_other),
+            other => panic!("expected structured PR evidence, got {other:?}"),
+        }
+
+        // 6. Custom non-task head branch and non-board `task/<label>-<num>` branch in
+        //    free-form notes are preserved.
+        let custom_note = note(
+            4,
+            "t3:worker",
+            NoteKind::Note,
+            "Opened PR https://github.com/syz51/vps/pull/142",
+            "2026-11-24T10:20:00Z",
+        );
+        let d_custom = make_detail(vec![custom_note], Vec::new());
+        let cands = noted_pr_candidates(&d_custom, &repos);
+        match resolve_task_pr(&gh, project, &task_id, &cands).await {
+            ResolvedTaskPr::Found { url, .. } => assert_eq!(url, pr_custom),
+            other => panic!("expected custom-branch PR, got {other:?}"),
+        }
+        let non_board_note = note(
+            5,
+            "t3:worker",
+            NoteKind::Note,
+            "Opened PR https://github.com/syz51/vps/pull/143",
+            "2026-11-24T10:22:00Z",
+        );
+        let d_non_board = make_detail(vec![non_board_note], Vec::new());
+        let cands = noted_pr_candidates(&d_non_board, &repos);
+        match resolve_task_pr(&gh, project, &task_id, &cands).await {
+            ResolvedTaskPr::Found { url, .. } => assert_eq!(url, pr_non_board_task_branch),
+            other => panic!("expected non-board task/issue-42 PR, got {other:?}"),
+        }
+
+        // 7. Non-work verdict decision notes citing a PR are skipped completely.
+        let verdict_note = note(
+            5,
+            "t3:verdict",
+            NoteKind::Decision,
+            "verdict: accept (p3). Distinct from https://github.com/syz51/vps/pull/142.",
+            "2026-11-24T10:25:00Z",
+        );
+        let d_verdict = make_detail(vec![verdict_note], Vec::new());
+        assert!(noted_pr_candidates(&d_verdict, &repos).is_empty());
     }
 }

@@ -2852,6 +2852,26 @@ pub fn worker_branch(task: &TaskId) -> String {
     format!("task/{task}")
 }
 
+/// If `branch` follows the `task/<task-id>` naming convention (with optional
+/// `-YYYYMMDD-HHMMSS(-N)` collision suffixes or a `/...` or `-<label>` suffix after
+/// `<task-id>`), returns that [`TaskId`]. Non-task branches such as `main`, `feat/foo`, or
+/// `task/deploy` return `None`.
+pub fn task_branch_id(branch: &str) -> Option<TaskId> {
+    let rest = branch.strip_prefix("task/")?;
+    let segment = rest.split('/').next().unwrap_or(rest);
+    let mut candidate = strip_timestamp_suffix(segment);
+    loop {
+        if let Ok(id) = candidate.parse::<TaskId>() {
+            return Some(id);
+        }
+        let (prefix, tail) = candidate.rsplit_once('-')?;
+        if tail.is_empty() || tail.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        candidate = prefix;
+    }
+}
+
 /// The worktree to start the worker of `task` in; `None` when `project` is not the top of a
 /// git repository, so the thread runs in the folder itself.
 pub async fn worker_worktree(
@@ -4792,6 +4812,34 @@ mod tests {
             strip_timestamp_suffix("review/proj-99999999-999999"),
             "review/proj-99999999-999999"
         );
+    }
+
+    #[test]
+    fn task_branch_id_extracts_owner_task_and_ignores_non_task_branches() {
+        let id = |s: &str| Some(s.parse::<TaskId>().unwrap());
+        assert_eq!(task_branch_id("task/vps-305"), id("vps-305"));
+        assert_eq!(
+            task_branch_id("task/vps-305-20261124-120000"),
+            id("vps-305")
+        );
+        assert_eq!(
+            task_branch_id("task/vps-305-20261124-120000-2"),
+            id("vps-305")
+        );
+        assert_eq!(
+            task_branch_id("task/agent-board-717"),
+            id("agent-board-717")
+        );
+        assert_eq!(
+            task_branch_id("task/agent-board-717-rework"),
+            id("agent-board-717")
+        );
+        assert_eq!(task_branch_id("task/vps-305/part2"), id("vps-305"));
+        assert_eq!(task_branch_id("task/deploy"), None);
+        assert_eq!(task_branch_id("task/fix-bug"), None);
+        assert_eq!(task_branch_id("feat/vps-305"), None);
+        assert_eq!(task_branch_id("review/vps-305"), None);
+        assert_eq!(task_branch_id("main"), None);
     }
 
     #[tokio::test]

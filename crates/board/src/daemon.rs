@@ -6094,21 +6094,27 @@ impl<T: T3 + 'static> Daemon<T> {
         let owned_target = match detail {
             Some(detail) => {
                 let no_code = judges::noted_pr_none(detail, &board.repos);
-                let pr = if no_code {
-                    None
+                let pr_candidates = if no_code {
+                    Vec::new()
                 } else {
-                    judges::noted_pr(detail, &board.repos)
+                    judges::noted_pr_candidates(detail, &board.repos)
                 };
-                if let Some(pr_url) = pr {
-                    match self.gh.view(project, &pr_url).await {
-                        Ok(view)
-                            if view.state == PrState::Open
-                                && !view.cross_repository
-                                && crate::worktree::valid_branch_name(&view.head_ref) =>
+                let resolved_pr = if pr_candidates.is_empty() {
+                    judges::ResolvedTaskPr::None
+                } else {
+                    judges::resolve_task_pr(&*self.gh, project, task_id, &pr_candidates).await
+                };
+                match resolved_pr {
+                    judges::ResolvedTaskPr::Found {
+                        url: pr_url,
+                        pr: view,
+                    } => {
+                        if view.state == PrState::Open
+                            && !view.cross_repository
+                            && crate::worktree::valid_branch_name(&view.head_ref)
                         {
                             OwnedTarget::PullRequest(view.head_ref)
-                        }
-                        Ok(view) => {
+                        } else {
                             tracing::debug!(
                                 "{task_id}: ignoring PR {pr_url} for worker base \
                                  (state={:?}, cross_repository={}, head_ref={:?})",
@@ -6118,36 +6124,36 @@ impl<T: T3 + 'static> Daemon<T> {
                             );
                             OwnedTarget::None
                         }
-                        Err(err) => {
-                            tracing::warn!(
-                                "{task_id}: reading PR {pr_url} before worker start failed: {err:#}; \
-                                 falling back to default base"
-                            );
-                            OwnedTarget::None
-                        }
                     }
-                } else if !no_code {
-                    let mut candidates = Vec::new();
-                    match judges::noted_worker_branch(detail) {
-                        Some(Some(branch)) => {
-                            candidates.push(branch);
-                            let canonical = crate::worktree::worker_branch(task_id);
-                            if candidates[0] != canonical {
-                                candidates.push(canonical);
+                    judges::ResolvedTaskPr::ReadError { url: pr_url, error } => {
+                        tracing::warn!(
+                            "{task_id}: reading PR {pr_url} before worker start failed: {error}; \
+                             falling back to default base"
+                        );
+                        OwnedTarget::None
+                    }
+                    judges::ResolvedTaskPr::None if !no_code => {
+                        let mut candidates = Vec::new();
+                        match judges::noted_worker_branch(detail) {
+                            Some(Some(branch)) => {
+                                candidates.push(branch);
+                                let canonical = crate::worktree::worker_branch(task_id);
+                                if candidates[0] != canonical {
+                                    candidates.push(canonical);
+                                }
+                            }
+                            Some(None) => {}
+                            None => {
+                                candidates.push(crate::worktree::worker_branch(task_id));
                             }
                         }
-                        Some(None) => {}
-                        None => {
-                            candidates.push(crate::worktree::worker_branch(task_id));
+                        if candidates.is_empty() {
+                            OwnedTarget::None
+                        } else {
+                            OwnedTarget::TaskBranches(candidates)
                         }
                     }
-                    if candidates.is_empty() {
-                        OwnedTarget::None
-                    } else {
-                        OwnedTarget::TaskBranches(candidates)
-                    }
-                } else {
-                    OwnedTarget::None
+                    judges::ResolvedTaskPr::None => OwnedTarget::None,
                 }
             }
             None => OwnedTarget::TaskBranches(vec![crate::worktree::worker_branch(task_id)]),
@@ -6181,12 +6187,39 @@ impl<T: T3 + 'static> Daemon<T> {
         use crate::worktree::{ReviewBase, ReviewTarget};
         let task = &detail.task.id;
         let no_code = judges::noted_pr_none(detail, &board.repos);
-        let pr = if no_code {
-            None
+        let pr_candidates = if no_code {
+            Vec::new()
         } else {
-            judges::noted_pr(detail, &board.repos)
+            judges::noted_pr_candidates(detail, &board.repos)
         };
-        let worker_branch = if pr.is_none() && !no_code {
+        let (has_pr, pr_ref, pr_view) =
+            match judges::resolve_task_pr(&*self.gh, project, task, &pr_candidates).await {
+                // Only short-circuit when GitHub explicitly reports CONFLICTING/DIRTY on an
+                // open PR; transient UNKNOWN (`MergeState::Waits`), BEHIND, CLEAN, or `gh`
+                // errors fall through to normal review-judge dispatch.
+                judges::ResolvedTaskPr::Found { url, pr }
+                    if pr.state == PrState::Open
+                        && pr.merge_state == crate::gh::MergeState::Conflict =>
+                {
+                    return Ok(ReviewPrep::ConflictingPr {
+                        url,
+                        pr: Box::new(pr),
+                    });
+                }
+                judges::ResolvedTaskPr::Found { pr, .. } => {
+                    let ref_name = if pr.state == PrState::Merged && !pr.base_ref.is_empty() {
+                        Some(pr.base_ref.clone())
+                    } else if !pr.cross_repository && !pr.head_ref.is_empty() {
+                        Some(pr.head_ref.clone())
+                    } else {
+                        None
+                    };
+                    (true, ref_name, Some(pr))
+                }
+                judges::ResolvedTaskPr::ReadError { .. } => (true, None, None),
+                judges::ResolvedTaskPr::None => (false, None, None),
+            };
+        let worker_branch = if !has_pr && !no_code {
             match judges::noted_worker_branch(detail) {
                 Some(branch) => branch,
                 None => Some(crate::worktree::worker_branch(task)),
@@ -6194,38 +6227,9 @@ impl<T: T3 + 'static> Daemon<T> {
         } else {
             None
         };
-        let (pr_ref, pr_view) = if let Some(pr_url) = &pr {
-            match self.gh.view(project, pr_url).await {
-                // Only short-circuit when GitHub explicitly reports CONFLICTING/DIRTY on an
-                // open PR; transient UNKNOWN (`MergeState::Waits`), BEHIND, CLEAN, or `gh`
-                // errors fall through to normal review-judge dispatch.
-                Ok(view)
-                    if view.state == PrState::Open
-                        && view.merge_state == crate::gh::MergeState::Conflict =>
-                {
-                    return Ok(ReviewPrep::ConflictingPr {
-                        url: pr_url.clone(),
-                        pr: Box::new(view),
-                    });
-                }
-                Ok(view) => {
-                    let ref_name = if view.state == PrState::Merged && !view.base_ref.is_empty() {
-                        Some(view.base_ref.clone())
-                    } else if !view.cross_repository && !view.head_ref.is_empty() {
-                        Some(view.head_ref.clone())
-                    } else {
-                        None
-                    };
-                    (ref_name, Some(view))
-                }
-                Err(_) => (None, None),
-            }
-        } else {
-            (None, None)
-        };
         let target = if let Some(branch) = pr_ref.as_deref() {
             ReviewTarget::PullRequest(branch)
-        } else if pr.is_none() && !no_code {
+        } else if !has_pr && !no_code {
             match worker_branch.as_deref() {
                 Some(branch) => ReviewTarget::TaskBranch(branch),
                 None => ReviewTarget::None,
@@ -6251,7 +6255,7 @@ impl<T: T3 + 'static> Daemon<T> {
                 }
                 ReviewBase::DefaultBase => {
                     let parked_at = judges::parked_in_review_at(detail);
-                    if !no_code && pr.is_none() && judges::within_pr_wait(parked_at, now) {
+                    if !no_code && !has_pr && judges::within_pr_wait(parked_at, now) {
                         return Ok(ReviewPrep::WaitForPr(parked_at + judges::REVIEW_PR_WAIT));
                     }
                     let note =
@@ -16483,6 +16487,7 @@ struct ClaimedExecution {
     stop_pull_tick: bool,
 }
 
+#[derive(Debug)]
 enum ReviewPrep {
     Ready(
         Option<crate::t3::NewWorktree>,
@@ -25401,5 +25406,536 @@ done
         assert!(!transcript_dir.join("run-unarchived.jsonl").exists());
         assert!(transcript_dir.join("run-active.jsonl").exists());
         assert!(transcript_dir.join("run-pending-upload.jsonl").exists());
+    }
+
+    #[tokio::test]
+    async fn review_dispatch_paths_ignore_unrelated_pr_urls_and_preserve_own_pr() {
+        use board_proto::{
+            AddNote, CreateBoard, CreateTask, EvidenceKind, NoteKind, Priority, RegisterAgent,
+            UpdateTask,
+        };
+        use board_server::{AppState, Db, ManualClock, ServerConfig};
+        use tokio::net::TcpListener;
+
+        let pr_map: Arc<std::sync::Mutex<BTreeMap<String, crate::gh::PullRequest>>> =
+            Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+
+        struct MapGh(Arc<std::sync::Mutex<BTreeMap<String, crate::gh::PullRequest>>>);
+
+        impl Gh for MapGh {
+            fn view<'a>(
+                &'a self,
+                _project: &'a Path,
+                url: &'a str,
+            ) -> BoxFuture<'a, Result<crate::gh::PullRequest>> {
+                let found = self.0.lock().unwrap().get(url).cloned();
+                let url = url.to_owned();
+                Box::pin(
+                    async move { found.ok_or_else(|| anyhow::anyhow!("unknown test PR {url}")) },
+                )
+            }
+
+            fn ready<'a>(&'a self, _project: &'a Path, _pr: &'a str) -> BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn update_branch<'a>(
+                &'a self,
+                _project: &'a Path,
+                _pr: &'a str,
+            ) -> BoxFuture<'a, Result<crate::gh::Updated>> {
+                Box::pin(async { Ok(crate::gh::Updated::Done) })
+            }
+
+            fn merge<'a>(
+                &'a self,
+                _project: &'a Path,
+                _pr: &'a str,
+                _head: &'a str,
+            ) -> BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("server.db");
+        let db = Db::open(&db_path).unwrap();
+        let t0: Timestamp = "2026-11-27T10:00:00Z".parse().unwrap();
+        let t_after_wait = t0 + TimeDelta::minutes(5);
+        let clock = Arc::new(ManualClock::new(t0));
+        let state = AppState::new(db, &ServerConfig::new(db_path), clock);
+        let dev: DeviceName = "mac-review".parse().unwrap();
+        let token = state.create_device(&dev, true).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let srv_state = state.clone();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, board_server::app(srv_state)).await;
+        });
+
+        let client_as =
+            |agent: Option<AgentId>| Client::new(&base_url, token.clone(), agent, None).unwrap();
+        let worker_id: AgentId = "t3:worker-vps".parse().unwrap();
+        let dispatch_id: AgentId = format!("dispatch:{dev}").parse().unwrap();
+        let admin_client = client_as(Some(dispatch_id.clone()));
+        let worker_client = client_as(Some(worker_id.clone()));
+        for (c, id, role) in [
+            (&worker_client, &worker_id, AgentRole::Worker),
+            (&admin_client, &dispatch_id, AgentRole::Coordinator),
+        ] {
+            c.register(&RegisterAgent {
+                id: id.clone(),
+                device: dev.clone(),
+                runtime: Runtime::Antigravity,
+                role,
+                repo: Some("github.com/syz51/vps".into()),
+                branch: None,
+                cwd: None,
+                title: None,
+                forked_from: None,
+                native_ids: BTreeMap::new(),
+            })
+            .await
+            .unwrap();
+        }
+
+        let board = admin_client
+            .create_board(&CreateBoard {
+                slug: "vps".parse().unwrap(),
+                title: "VPS".into(),
+                goal: String::new(),
+                repos: vec!["github.com/syz51/vps".into()],
+                autopilot: true,
+                home_devices: vec![dev.clone()],
+                temporary: false,
+            })
+            .await
+            .unwrap();
+
+        // Create two tasks: vps-1 (the task under review, no PR of its own) and vps-2 (another
+        // task that owns PR #138 on `task/vps-2`), plus vps-3 (has its own PR #140 on
+        // `task/vps-3`).
+        let create_review_task = |title: &str| {
+            let worker_client = worker_client.clone();
+            let worker_id = worker_id.clone();
+            let title = title.to_owned();
+            async move {
+                let task = worker_client
+                    .create_task(&CreateTask {
+                        agent: worker_id.clone(),
+                        board: "vps".parse().unwrap(),
+                        parent: None,
+                        title,
+                        body: "body".into(),
+                        acceptance: "check".into(),
+                        priority: Priority::P3,
+                        blockers: Vec::new(),
+                        auto: Some(true),
+                        claim: true,
+                        not_before: None,
+                        rank: None,
+                        rank_top: false,
+                        repo: Some("github.com/syz51/vps".into()),
+                        weight: None,
+                        resource_units: None,
+                        requires: vec![],
+                        tolerations: vec![],
+                        conflict_keys: vec![],
+                        affinity: None,
+                        preferred_runner: None,
+                        origin: None,
+                        size: None,
+                        before: None,
+                        after: None,
+                        expedited: None,
+                    })
+                    .await
+                    .unwrap();
+                worker_client
+                    .update_task(
+                        &task.id,
+                        &UpdateTask {
+                            agent: Some(worker_id.clone().into()),
+                            version: task.version,
+                            status: Some(TaskStatus::Review),
+                            title: None,
+                            body: None,
+                            acceptance: None,
+                            priority: None,
+                            blockers: None,
+                            blocked_reason: None,
+                            auto: None,
+                            not_before: None,
+                            rank: None,
+                            owner: None,
+                            reason: None,
+                            repo: None,
+                            weight: None,
+                            resource_units: None,
+                            requires: None,
+                            tolerations: None,
+                            conflict_keys: None,
+                            affinity: None,
+                            preferred_runner: None,
+                            size: None,
+                            cooled: None,
+                            before: None,
+                            after: None,
+                            expedited: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                task.id
+            }
+        };
+        let t_no_pr = create_review_task("Reboot verification without PR").await;
+        let t_other = create_review_task("Kernel upgrade owning PR #138").await;
+        let t_own_pr = create_review_task("Own code change owning PR #140").await;
+
+        let pr_other_url = "https://github.com/syz51/vps/pull/138";
+        let pr_own_url = "https://github.com/syz51/vps/pull/140";
+        let other_branch = crate::worktree::worker_branch(&t_other);
+        let own_branch = crate::worktree::worker_branch(&t_own_pr);
+
+        // Set up a real local git repository + bare origin with `main`, `task/vps-2`, and
+        // `task/vps-3` (and NO `task/vps-1`).
+        let origin = dir.path().join("origin.git");
+        let repo_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&origin).unwrap();
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        run_git(&origin, &["init", "--bare", "-b", "main"]);
+        run_git(&repo_dir, &["init", "-b", "main"]);
+        run_git(
+            &repo_dir,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        std::fs::write(repo_dir.join("README.md"), "# vps\n").unwrap();
+        run_git(&repo_dir, &["add", "."]);
+        run_git(&repo_dir, &["commit", "-m", "init"]);
+        run_git(&repo_dir, &["push", "-u", "origin", "main"]);
+
+        run_git(&repo_dir, &["checkout", "-b", &other_branch, "main"]);
+        std::fs::write(repo_dir.join("kernel.txt"), "6.12.118\n").unwrap();
+        run_git(&repo_dir, &["add", "."]);
+        run_git(&repo_dir, &["commit", "-m", "other task commit"]);
+        let other_oid = run_git(&repo_dir, &["rev-parse", "HEAD"]);
+        run_git(&repo_dir, &["push", "-u", "origin", &other_branch]);
+
+        run_git(&repo_dir, &["checkout", "-b", &own_branch, "main"]);
+        std::fs::write(repo_dir.join("own.txt"), "own change\n").unwrap();
+        run_git(&repo_dir, &["add", "."]);
+        run_git(&repo_dir, &["commit", "-m", "own task commit"]);
+        let own_oid = run_git(&repo_dir, &["rev-parse", "HEAD"]);
+        run_git(&repo_dir, &["push", "-u", "origin", &own_branch]);
+        run_git(&repo_dir, &["checkout", "main"]);
+        run_git(&repo_dir, &["branch", "-D", &other_branch]);
+        run_git(&repo_dir, &["branch", "-D", &own_branch]);
+
+        // Mark the other task's PR as CONFLICTING to also prove review dispatch neither checks
+        // it out nor bounces `t_no_pr` for conflict rework on another task's PR.
+        pr_map.lock().unwrap().insert(
+            pr_other_url.to_owned(),
+            crate::gh::PullRequest {
+                url: pr_other_url.to_owned(),
+                state: PrState::Open,
+                draft: true,
+                base_ref: "main".to_owned(),
+                head_ref: other_branch.clone(),
+                head_oid: other_oid,
+                cross_repository: false,
+                merge_commit: None,
+                merge_state: crate::gh::MergeState::Conflict,
+                review_decision: crate::gh::ReviewDecision::None,
+                checks: crate::gh::Checks::Passed,
+                passed_checks: Vec::new(),
+            },
+        );
+        pr_map.lock().unwrap().insert(
+            pr_own_url.to_owned(),
+            crate::gh::PullRequest {
+                url: pr_own_url.to_owned(),
+                state: PrState::Open,
+                draft: true,
+                base_ref: "main".to_owned(),
+                head_ref: own_branch.clone(),
+                head_oid: own_oid,
+                cross_repository: false,
+                merge_commit: None,
+                merge_state: crate::gh::MergeState::Clean,
+                review_decision: crate::gh::ReviewDecision::None,
+                checks: crate::gh::Checks::Passed,
+                passed_checks: Vec::new(),
+            },
+        );
+
+        // t_no_pr: worker note cites t_other's PR URL as provenance only (no PR of its own).
+        worker_client
+            .add_note(
+                &t_no_pr,
+                &AddNote {
+                    agent: worker_id.clone(),
+                    kind: NoteKind::Note,
+                    text: format!(
+                        "Verified reboot on sai (6.12.118+deb13-amd64, {t_other} note #12420, PR {pr_other_url})."
+                    ),
+                },
+            )
+            .await
+            .unwrap();
+
+        // t_own_pr: worker note cites its own PR AND also mentions t_other's PR as provenance.
+        worker_client
+            .add_note(
+                &t_own_pr,
+                &AddNote {
+                    agent: worker_id.clone(),
+                    kind: NoteKind::Note,
+                    text: format!(
+                        "Opened draft PR {pr_own_url} (follows {t_other} PR {pr_other_url})."
+                    ),
+                },
+            )
+            .await
+            .unwrap();
+
+        let fake_runner = crate::runner::FakeRunner::new("t3");
+        let mut daemon_cfg = Config::default();
+        daemon_cfg
+            .projects
+            .insert("github.com/syz51/vps".into(), repo_dir.clone());
+        let ctx = Ctx {
+            home: Home::at(dir.path().join("home")),
+            config: daemon_cfg,
+            client: client_as(None),
+            device: dev.clone(),
+            repo: crate::identity::RepoInfo::default(),
+            known: None,
+        };
+        let mut daemon = Daemon::new(ctx, T3Cli::locate(None))
+            .with_runner(fake_runner.clone())
+            .with_gh(MapGh(Arc::clone(&pr_map)));
+
+        let detail_no_pr = admin_client.task(&t_no_pr).await.unwrap();
+        let detail_own_pr = admin_client.task(&t_own_pr).await.unwrap();
+
+        // Path 1: `prepare_claimed_review_worktree` (pull-dispatch review path).
+        match daemon
+            .prepare_claimed_review_worktree(
+                &board,
+                &detail_no_pr,
+                Some("github.com/syz51/vps"),
+                &repo_dir,
+                t_after_wait,
+            )
+            .await
+            .unwrap()
+        {
+            ReviewPrep::Ready(Some(wt), Some(note), pr_view) => {
+                assert_eq!(
+                    wt.base, "origin/main",
+                    "no-PR task citing another task's PR must start on default base, not {other_branch}"
+                );
+                assert!(
+                    pr_view.is_none(),
+                    "unrelated PR view must not be attached to no-PR task"
+                );
+                assert!(note.contains("origin/main"), "unexpected note: {note}");
+            }
+            other => panic!("expected Ready on default base for no-PR task, got {other:?}"),
+        }
+
+        match daemon
+            .prepare_claimed_review_worktree(
+                &board,
+                &detail_own_pr,
+                Some("github.com/syz51/vps"),
+                &repo_dir,
+                t_after_wait,
+            )
+            .await
+            .unwrap()
+        {
+            ReviewPrep::Ready(Some(wt), None, Some(pr_view)) => {
+                assert_eq!(wt.base, format!("origin/{own_branch}"));
+                assert_eq!(pr_view.url, pr_own_url);
+            }
+            other => panic!("expected Ready on own PR branch, got {other:?}"),
+        }
+
+        // Explicit `pr:` line or structured `EvidenceKind::Pr` on `t_no_pr` still selects the
+        // named PR (e.g. a shared PR). Switch PR #138 to Clean first and confirm the free-form
+        // provenance citation STILL ignores PR #138 (does not check out `origin/task/vps-2`).
+        pr_map
+            .lock()
+            .unwrap()
+            .get_mut(pr_other_url)
+            .unwrap()
+            .merge_state = crate::gh::MergeState::Clean;
+        match daemon
+            .prepare_claimed_review_worktree(
+                &board,
+                &detail_no_pr,
+                Some("github.com/syz51/vps"),
+                &repo_dir,
+                t_after_wait,
+            )
+            .await
+            .unwrap()
+        {
+            ReviewPrep::Ready(Some(wt), Some(_), None) => {
+                assert_eq!(
+                    wt.base, "origin/main",
+                    "clean unrelated PR cited as provenance must not be checked out"
+                );
+            }
+            other => panic!("expected Ready on default base for clean unrelated PR, got {other:?}"),
+        }
+        let mut detail_explicit_ev = detail_no_pr.clone();
+        detail_explicit_ev.evidence.push(board_proto::Evidence {
+            kind: EvidenceKind::Pr,
+            value: pr_other_url.to_owned(),
+            exit_code: None,
+            agent: worker_id.clone(),
+            at: t_after_wait,
+        });
+        match daemon
+            .prepare_claimed_review_worktree(
+                &board,
+                &detail_explicit_ev,
+                Some("github.com/syz51/vps"),
+                &repo_dir,
+                t_after_wait,
+            )
+            .await
+            .unwrap()
+        {
+            ReviewPrep::Ready(Some(wt), None, Some(pr_view)) => {
+                assert_eq!(wt.base, format!("origin/{other_branch}"));
+                assert_eq!(pr_view.url, pr_other_url);
+            }
+            other => panic!("expected Ready on explicit PR evidence branch, got {other:?}"),
+        }
+
+        // Worker worktree reuse (`prepare_worker_worktree`) also ignores another task's open PR
+        // cited only as provenance.
+        let worker_wt = daemon
+            .prepare_worker_worktree(
+                &board,
+                Some(&detail_no_pr),
+                &t_no_pr,
+                &repo_dir,
+                None,
+                t_after_wait,
+            )
+            .await
+            .unwrap()
+            .expect("worker worktree");
+        assert_eq!(
+            worker_wt.base, "origin/main",
+            "worker worktree must not base on another task's PR branch"
+        );
+
+        // Path 2: `judge_and_close` -> `start_judge` (legacy push-dispatch review path).
+        // Restore Conflict on PR #138 and drop `t_other` so `judge_and_close` dispatches reviews
+        // for `t_no_pr` and `t_own_pr`.
+        pr_map
+            .lock()
+            .unwrap()
+            .get_mut(pr_other_url)
+            .unwrap()
+            .merge_state = crate::gh::MergeState::Conflict;
+        let other_detail = admin_client.task(&t_other).await.unwrap();
+        admin_client
+            .update_task(
+                &t_other,
+                &UpdateTask {
+                    agent: Some(dispatch_id.clone().into()),
+                    version: other_detail.task.version,
+                    status: Some(TaskStatus::Dropped),
+                    title: None,
+                    body: None,
+                    acceptance: None,
+                    priority: None,
+                    blockers: None,
+                    blocked_reason: None,
+                    auto: None,
+                    not_before: None,
+                    rank: None,
+                    owner: None,
+                    reason: None,
+                    repo: None,
+                    weight: None,
+                    resource_units: None,
+                    requires: None,
+                    tolerations: None,
+                    conflict_keys: None,
+                    affinity: None,
+                    preferred_runner: None,
+                    size: None,
+                    cooled: None,
+                    before: None,
+                    after: None,
+                    expedited: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        daemon
+            .judge_and_close(&board, &dispatch_id, judges::Judging::All, 0, t_after_wait)
+            .await
+            .unwrap();
+
+        let spawns = fake_runner.spawns();
+        assert_eq!(
+            spawns.len(),
+            2,
+            "expected review judges spawned for both t_no_pr and t_own_pr, got {spawns:?}"
+        );
+        let spawn_no_pr = spawns
+            .iter()
+            .find(|s| s.spec.title.contains(t_no_pr.as_str()))
+            .expect("spawn for t_no_pr");
+        let spawn_own_pr = spawns
+            .iter()
+            .find(|s| s.spec.title.contains(t_own_pr.as_str()))
+            .expect("spawn for t_own_pr");
+        assert_eq!(
+            spawn_no_pr.spec.worktree.as_ref().map(|w| w.base.as_str()),
+            Some("origin/main"),
+            "start_judge must not check out another task's PR branch for no-PR task"
+        );
+        assert_eq!(
+            spawn_own_pr.spec.worktree.as_ref().map(|w| w.base.as_str()),
+            Some(format!("origin/{own_branch}").as_str()),
+            "start_judge must still check out task's own PR branch"
+        );
+        // Confirm `t_no_pr` was NOT bounced to `open` because of `t_other`'s conflicting PR.
+        assert_eq!(
+            admin_client.task(&t_no_pr).await.unwrap().task.status,
+            TaskStatus::Review
+        );
+
+        server_handle.abort();
     }
 }
