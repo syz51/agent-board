@@ -4707,6 +4707,17 @@ fn approved_refuses_without_a_user_login_and_other_settings() {
     for args in [
         vec!["approved", "answer", "7", "yes"],
         vec!["approved", "take", "factory-1"],
+        vec!["approved", "expedite", "factory-1"],
+        vec![
+            "approved",
+            "expedite",
+            "factory-1",
+            "--clear",
+            "--expedite",
+            "true",
+            "--said",
+            "conflict",
+        ],
         vec!["approved", "board", "delete", "factory"],
         vec!["approved", "board", "create", "x", "--title", "X"],
         vec!["approved", "admin", "device", "x"],
@@ -4904,6 +4915,108 @@ fn approved_answer_and_take_use_user_login_and_quote_words() {
     assert_eq!(sent.body, json!({ "said": "yes accept that proposal" }));
     assert_eq!(sent.auth.as_deref(), Some("Bearer user-token"));
     assert_eq!(sent.agent.as_deref(), Some(ME));
+
+    // `board approved expedite` defaults to `expedited: true`, ignores `BOARD_TOKEN`, and
+    // supports `--clear` and `--expedite true|false`.
+    let mut exp_task = task_fixture("factory-4", "Urgent task");
+    exp_task.expedited = true;
+    e.stub
+        .on("POST /v1/tasks/factory-4/approved-expedite", &exp_task);
+    let out = board(
+        &e.home,
+        &e.cwd,
+        &[
+            ("T3CODE_THREAD_ID", "thread-1"),
+            ("BOARD_USER_HOME", home.to_str().unwrap()),
+            ("BOARD_TOKEN", "session-device-token-must-be-ignored"),
+        ],
+        &[
+            "approved",
+            "expedite",
+            "factory-4",
+            "--said",
+            "Expedite those.",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("expedited factory-4 as the user approved"),
+        "{}",
+        stdout(&out)
+    );
+    let sent = &e
+        .stub
+        .requests_to("POST /v1/tasks/factory-4/approved-expedite")[0];
+    assert_eq!(
+        sent.body,
+        json!({ "said": "Expedite those.", "expedited": true })
+    );
+    assert_eq!(sent.auth.as_deref(), Some("Bearer user-token"));
+    assert_eq!(sent.agent.as_deref(), Some(ME));
+
+    let cleared_task = task_fixture("factory-4", "Urgent task");
+    e.stub
+        .on("POST /v1/tasks/factory-4/approved-expedite", &cleared_task);
+    let out = board(
+        &e.home,
+        &e.cwd,
+        &[
+            ("T3CODE_THREAD_ID", "thread-1"),
+            ("BOARD_USER_HOME", home.to_str().unwrap()),
+        ],
+        &[
+            "approved",
+            "expedite",
+            "factory-4",
+            "--clear",
+            "--said",
+            "No longer urgent.",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("cleared expedited on factory-4 as the user approved"),
+        "{}",
+        stdout(&out)
+    );
+    let sent = &e
+        .stub
+        .requests_to("POST /v1/tasks/factory-4/approved-expedite")[1];
+    assert_eq!(
+        sent.body,
+        json!({ "said": "No longer urgent.", "expedited": false })
+    );
+    assert_eq!(sent.auth.as_deref(), Some("Bearer user-token"));
+    assert_eq!(sent.agent.as_deref(), Some(ME));
+
+    let out = board(
+        &e.home,
+        &e.cwd,
+        &[
+            ("T3CODE_THREAD_ID", "thread-1"),
+            ("BOARD_USER_HOME", home.to_str().unwrap()),
+        ],
+        &[
+            "approved",
+            "expedite",
+            "factory-4",
+            "--expedite",
+            "false",
+            "--said",
+            "Hold off.",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let sent = &e
+        .stub
+        .requests_to("POST /v1/tasks/factory-4/approved-expedite")[2];
+    assert_eq!(
+        sent.body,
+        json!({ "said": "Hold off.", "expedited": false })
+    );
 }
 
 #[test]
@@ -7093,6 +7206,58 @@ async fn approved_board_update_works_with_approver_only_token_and_records_event(
     assert_eq!(approved_ev["payload"]["device"], "mac-approver");
     assert_eq!(approved_ev["payload"]["said"], "bump factory to 2");
     assert_eq!(approved_ev["payload"]["parallel_tasks"], 2);
+
+    // 3b. `board approved expedite` also succeeds with the approver-only token and records
+    //     the calling agent, approver device, quoted words, and expedited transition.
+    let out = run_stored(
+        &dev_home,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["add", "Task to expedite", "--board", "factory", "--json"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let created: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let task_id = created["id"].as_str().unwrap().to_owned();
+    let out = run_stored(
+        &dev_home,
+        &[
+            ("T3CODE_THREAD_ID", "thread-1"),
+            ("BOARD_USER_HOME", approver_home.to_str().unwrap()),
+        ],
+        &[
+            "approved",
+            "expedite",
+            &task_id,
+            "--said",
+            "Expedite this task.",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains(&format!("expedited {task_id} as the user approved")),
+        "{}",
+        stdout(&out)
+    );
+    let out = run_stored(
+        &dev_home,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["log", "--board", "factory", "--json"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let events: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let exp_ev = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["type"] == "task_updated" && e["payload"]["said"] == "Expedite this task.")
+        .expect("task_updated approved expedite event recorded");
+    assert_eq!(exp_ev["actor"], ME);
+    assert_eq!(exp_ev["payload"]["device"], "mac-approver");
+    assert_eq!(exp_ev["payload"]["approved"], "said");
+    assert_eq!(exp_ev["payload"]["expedited"], true);
+    assert_eq!(exp_ev["payload"]["expedited_from"], false);
 
     // 4. `--until-reset` also works with an approver-only user home because the CLI reads
     //    usage reset time via the device's regular login (`dev_home`).

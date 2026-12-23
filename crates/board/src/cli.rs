@@ -158,6 +158,10 @@ const JSON_SHAPES: &[(&str, &str)] = &[
         "the task object {id, status, priority, auto, ...}",
     ),
     (
+        "approved expedite",
+        "the task object {id, status, expedited, ...}",
+    ),
+    (
         "log",
         "{events: [{seq, at, actor, board, task, type, payload}], next_since} (see --type for event types and docs/API.md for payloads)",
     ),
@@ -1506,6 +1510,26 @@ pub enum ApprovedCommand {
         ))]
         said: String,
     },
+    /// Set or clear `expedited` on a task as the user approved, quoting the user's words.
+    Expedite {
+        id: TaskId,
+        /// Clear `expedited` instead of setting it.
+        #[arg(long, conflicts_with = "expedite")]
+        clear: bool,
+        /// Explicitly set `expedited` (`true` or `false`); defaults to `true` (use `--clear` or
+        /// `--expedite false` to clear).
+        #[arg(
+            long,
+            value_parser = clap::builder::BoolishValueParser::new(),
+            conflicts_with = "clear",
+        )]
+        expedite: Option<bool>,
+        #[arg(long, help = at_most(
+            "The user's words that approve setting or clearing expedited, quoted",
+            board_proto::APPROVAL_SAID_CHARS_MAX,
+        ))]
+        said: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -2527,6 +2551,21 @@ async fn dispatch(cli: Cli) -> Result<()> {
             // The user's login, not the session's device token; the agent is recorded.
             let ctx = Ctx::load_user_login(agent()?)?;
             ops::task_approved_accept(&ctx, &id, priority, rank_top, claim, said).await?
+        }
+        Command::Approved(ApprovedCommand::Expedite {
+            id,
+            clear,
+            expedite,
+            said,
+        }) => {
+            // The user's login, not the session's device token; the agent is recorded.
+            let ctx = Ctx::load_user_login(agent()?)?;
+            let expedited = if clear {
+                false
+            } else {
+                expedite.unwrap_or(true)
+            };
+            ops::task_approved_expedite(&ctx, &id, expedited, said).await?
         }
         Command::Log {
             board,

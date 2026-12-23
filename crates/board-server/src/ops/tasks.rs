@@ -1,11 +1,12 @@
 use std::collections::{HashSet, VecDeque};
 
 use board_proto::{
-    AddNote, AgentId, AgentState, ApprovedProposalAccept, ApprovedTaskTake, Board, BoardSlug,
-    BoardStatus, ConflictKeySpec, CreateTask, DeviceName, DoneTask, EVIDENCE_ITEMS_MAX, ErrorCode,
-    EventType, EvidenceKind, Note, NoteKind, Priority, RankTasks, RankedTasks, ResourceWeight,
-    SUMMARY_CHARS_MAX, TASKS_Q_CHARS_MAX, TASKS_Q_WORDS_MAX, TaintEffect, TaintToleration, Task,
-    TaskAffinity, TaskId, TaskOrigin, TaskSize, TaskStatus, Timestamp, UpdateTask,
+    AddNote, AgentId, AgentState, ApprovedProposalAccept, ApprovedTaskExpedite, ApprovedTaskTake,
+    Board, BoardSlug, BoardStatus, ConflictKeySpec, CreateTask, DeviceName, DoneTask,
+    EVIDENCE_ITEMS_MAX, ErrorCode, EventType, EvidenceKind, Note, NoteKind, Priority, RankTasks,
+    RankedTasks, ResourceWeight, SUMMARY_CHARS_MAX, TASKS_Q_CHARS_MAX, TASKS_Q_WORDS_MAX,
+    TaintEffect, TaintToleration, Task, TaskAffinity, TaskId, TaskOrigin, TaskSize, TaskStatus,
+    Timestamp, UpdateTask,
 };
 use chrono::{DateTime, TimeDelta};
 use rusqlite::{OptionalExtension, params};
@@ -797,7 +798,9 @@ pub(crate) fn create(cx: &mut Ctx<'_>, req: CreateTask, by_user: bool) -> Result
         return Err(forbidden(
             "only the user may set expedited",
             "bypassing the daily usage pace requires the user: create the task without expedited \
-             and ask the user to expedite it",
+             and ask the user to expedite it (or when the user already approved expediting it in \
+             their own words, run `board approved expedite <id> --said \"<their words>\"` after \
+             creating it)",
         ));
     }
     let expedited = req.expedited.unwrap_or(false);
@@ -3071,6 +3074,66 @@ pub(crate) fn approved_accept(
     get_task(cx, id)
 }
 
+/// Checks the user's quoted words on an approved task expedite change.
+pub(crate) fn validate_approved_expedite(req: &ApprovedTaskExpedite) -> Result<()> {
+    if req.said.trim().is_empty() {
+        return Err(invalid(
+            "said is empty",
+            "quote the user's words that approve setting or clearing expedited on this task",
+        ));
+    }
+    check_text("said", &req.said, board_proto::APPROVAL_SAID_CHARS_MAX)
+}
+
+/// Sets or clears `expedited` on a task for `agent` when the user explicitly approved it in
+/// their own words (`POST /v1/tasks/{id}/approved-expedite`). Refuses setting `expedited = true`
+/// on closed tasks. Records an immutable `task_updated` event carrying `actor = agent`,
+/// `device`, `approved: "said"`, `said`, `expedited`, and `expedited_from`.
+pub(crate) fn approved_expedite(
+    cx: &mut Ctx<'_>,
+    id: &TaskId,
+    agent: &AgentId,
+    req: &ApprovedTaskExpedite,
+    device: Option<&DeviceName>,
+) -> Result<Task> {
+    touch_agent(cx, agent)?;
+    let task = get_task(cx, id)?;
+    if req.expedited && task.status.is_closed() {
+        return Err(invalid(
+            format!("closed tasks cannot be expedited ({id})"),
+            format!("reopen {id} first (status=open), then expedite it"),
+        ));
+    }
+    let now = cx.now_ms();
+    let changed = task.expedited != req.expedited;
+    let fields: Vec<&str> = if changed { vec!["expedited"] } else { vec![] };
+    if changed {
+        cx.db.execute(
+            "UPDATE tasks SET expedited = ?2, version = version + 1, updated_at = ?3 \
+             WHERE id = ?1",
+            params![id.as_str(), req.expedited, now],
+        )?;
+    }
+    let mut payload = serde_json::json!({
+        "fields": fields,
+        "expedited": req.expedited,
+        "expedited_from": task.expedited,
+        "approved": "said",
+        "said": req.said,
+    });
+    if let Some(device) = device {
+        payload["device"] = device.as_str().into();
+    }
+    cx.emit(
+        Some(&task.board),
+        agent.as_str(),
+        EventType::TaskUpdated,
+        Some(id),
+        payload,
+    )?;
+    get_task(cx, id)
+}
+
 /// The query of [`acts_for_owner`]: whether `?3` delegated `?1`, directly or through
 /// its own children, within depth `?2`.
 pub(crate) const DELEGATED_BY: &str = concat!(
@@ -3864,9 +3927,10 @@ fn update_inner(
         return Err(forbidden(
             "only the user may set or clear expedited",
             format!(
-                "bypassing the daily usage pace requires the user: ask the user (ask_user) or \
+                "bypassing the daily usage pace requires the user: ask the user (ask_user), \
                  have the user run `board update {id} --expedite true|false` (or toggle Expedite \
-                 in the web view)"
+                 in the web view), or when the user already approved this in their own words, run \
+                 `board approved expedite {id} --said \"<their words>\"` (add `--clear` to clear)"
             ),
         ));
     }
