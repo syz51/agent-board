@@ -8308,49 +8308,97 @@ impl<T: T3 + 'static> Daemon<T> {
 
         // On full reconcile passes, also check `idle` local T3 agents that still own an active
         // task (`doing`, `review`, or `blocked`) so archiving an idle thread in T3 marks it
-        // `ended` promptly too. Batch via a single `GET /v1/agents?state=idle` rather than N
-        // per-owner lookups.
-        if include_idle_owners {
-            let mut idle_owners: BTreeSet<AgentId> = BTreeSet::new();
-            for status in [TaskStatus::Doing, TaskStatus::Review, TaskStatus::Blocked] {
-                if let Ok(tasks) = self
-                    .client()
-                    .tasks(&TaskQuery {
-                        status: Some(status),
-                        limit: Some(200),
-                        ..Default::default()
-                    })
-                    .await
+        // `ended` promptly too. Fetch `GET /v1/agents?state=idle` first and filter to local
+        // non-paused, non-managed `t3:` agents before issuing owner-filtered task probes, so
+        // devices without local idle T3 agents issue zero task queries and global 200-task
+        // status listings cannot truncate active owners.
+        if include_idle_owners && candidates.len() < LOCAL_T3_SYNC_LIMIT {
+            let idle_remaining =
+                sync_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if !idle_remaining.is_zero() {
+                match tokio::time::timeout(
+                    idle_remaining,
+                    self.client()
+                        .agents_with_state(None, Some(AgentState::Idle)),
+                )
+                .await
                 {
-                    for task in tasks {
-                        if let Some(owner) = task.owner
-                            && owner.source() == AgentSource::T3
-                            && !seen_ids.contains(&owner)
-                            && !self.is_tracked_managed_agent(&owner)
-                        {
-                            idle_owners.insert(owner);
+                    Ok(Ok(idle_agents)) => {
+                        let mut local_idle: Vec<Agent> = idle_agents
+                            .into_iter()
+                            .filter(|info| {
+                                info.device == self.ctx.device
+                                    && info.state == AgentState::Idle
+                                    && info.id.source() == AgentSource::T3
+                                    && info.paused_until.is_none_or(|until| until <= now)
+                                    && !seen_ids.contains(&info.id)
+                                    && !self.is_tracked_managed_agent(&info.id)
+                            })
+                            .collect();
+                        local_idle.sort_by(|a, b| {
+                            b.last_seen.cmp(&a.last_seen).then_with(|| a.id.cmp(&b.id))
+                        });
+                        for info in local_idle {
+                            if candidates.len() >= LOCAL_T3_SYNC_LIMIT {
+                                break;
+                            }
+                            let remaining = sync_deadline
+                                .saturating_duration_since(tokio::time::Instant::now());
+                            if remaining.is_zero() {
+                                tracing::debug!(
+                                    "local T3 idle-owner probe reached its {}s budget; deferring remaining checks",
+                                    LOCAL_T3_SYNC_BUDGET.as_secs()
+                                );
+                                break;
+                            }
+                            if !seen_ids.insert(info.id.clone()) {
+                                continue;
+                            }
+                            let query = TaskQuery {
+                                owner: Some(info.id.clone()),
+                                closed: Some(false),
+                                limit: Some(1),
+                                ..Default::default()
+                            };
+                            match tokio::time::timeout(remaining, self.client().tasks(&query)).await
+                            {
+                                Ok(Ok(tasks)) => {
+                                    if tasks.iter().any(|task| {
+                                        task.owner.as_ref() == Some(&info.id)
+                                            && matches!(
+                                                task.status,
+                                                TaskStatus::Doing
+                                                    | TaskStatus::Review
+                                                    | TaskStatus::Blocked
+                                            )
+                                    }) {
+                                        candidates.push(info);
+                                    }
+                                }
+                                Ok(Err(err)) => {
+                                    tracing::debug!(
+                                        "checking active tasks for idle local T3 agent {}: {err:#}",
+                                        info.id
+                                    );
+                                }
+                                Err(_) => {
+                                    tracing::debug!(
+                                        "local T3 idle-owner probe reached its {}s budget; deferring remaining checks",
+                                        LOCAL_T3_SYNC_BUDGET.as_secs()
+                                    );
+                                    break;
+                                }
+                            }
                         }
                     }
-                }
-            }
-            if !idle_owners.is_empty()
-                && candidates.len() < LOCAL_T3_SYNC_LIMIT
-                && let Ok(idle_agents) = self
-                    .client()
-                    .agents_with_state(None, Some(AgentState::Idle))
-                    .await
-            {
-                for info in idle_agents {
-                    if candidates.len() >= LOCAL_T3_SYNC_LIMIT {
-                        break;
+                    Ok(Err(err)) => {
+                        tracing::debug!("listing idle agents for local T3 sync: {err:#}");
                     }
-                    if info.device == self.ctx.device
-                        && info.state == AgentState::Idle
-                        && idle_owners.contains(&info.id)
-                        && info.paused_until.is_none_or(|until| until <= now)
-                        && seen_ids.insert(info.id.clone())
-                    {
-                        candidates.push(info);
+                    Err(_) => {
+                        tracing::debug!(
+                            "local T3 idle agent listing reached its {}s budget; deferring idle-owner checks",
+                            LOCAL_T3_SYNC_BUDGET.as_secs()
+                        );
                     }
                 }
             }
