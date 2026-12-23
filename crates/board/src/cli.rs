@@ -1130,6 +1130,10 @@ pub struct AddArgs {
     /// Not ready before this date (YYYY-MM-DD, UTC) or RFC 3339 time.
     #[arg(long)]
     not_before: Option<String>,
+    /// Park the task waiting for this device to come online via heartbeat (excluded from ready
+    /// until that device heartbeats online, or cleared explicitly).
+    #[arg(long = "wait-for-device", value_name = "DEVICE")]
+    wait_for_device: Option<DeviceName>,
     /// Create it in doing, owned by you, so no other agent starts it first.
     #[arg(long)]
     claim: bool,
@@ -1208,6 +1212,10 @@ pub struct UpdateArgs {
     /// Not ready before this date (YYYY-MM-DD, UTC) or RFC 3339 time; none clears it.
     #[arg(long)]
     not_before: Option<String>,
+    /// Wait for this device to come online via heartbeat (auto-resumes to open/review on
+    /// heartbeat online without filing an ask_user); none clears it.
+    #[arg(long = "wait-for-device", value_name = "DEVICE|none")]
+    wait_for_device: Option<String>,
     /// The task's place inside its priority level, lower first; none clears it. `board rank`
     /// orders many tasks in one call.
     #[arg(long)]
@@ -2178,6 +2186,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 origin: a.origin,
                 size: a.size,
                 expedited: a.expedite,
+                wait_for_device: a.wait_for_device,
             };
             ops::task_add(&ctx()?, new).await?
         }
@@ -2231,6 +2240,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 before: a.before,
                 after: a.after,
                 expedited: a.expedite,
+                wait_for_device: ops::parse_wait_for_device(a.wait_for_device.as_deref())?,
             };
             ops::task_update(&ctx()?, &a.id, changes).await?
         }

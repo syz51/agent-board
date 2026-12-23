@@ -229,6 +229,7 @@ impl TestServer {
             origin: None,
             size: None,
             expedited: None,
+            wait_for_device: None,
         })
         .await
         .unwrap()
@@ -1403,6 +1404,7 @@ async fn board_pause_via_event_and_reconcile_cancels_managed_runs_and_interrupts
                 origin: None,
                 size: None,
                 expedited: None,
+                wait_for_device: None,
             })
             .await
             .unwrap();
@@ -1702,6 +1704,7 @@ async fn board_pause_interrupts_once_per_pause_rearms_on_resume_and_respects_use
                 origin: None,
                 size: None,
                 expedited: None,
+                wait_for_device: None,
             })
             .await
             .unwrap();
@@ -2090,6 +2093,7 @@ async fn daemon_interrupt_and_hook_halt_write_stop_notes_and_board_resume_wakes_
             origin: None,
             size: None,
             expedited: None,
+            wait_for_device: None,
         })
         .await
         .unwrap();
@@ -2121,6 +2125,7 @@ async fn daemon_interrupt_and_hook_halt_write_stop_notes_and_board_resume_wakes_
             origin: None,
             size: None,
             expedited: None,
+            wait_for_device: None,
         })
         .await
         .unwrap();
@@ -2576,6 +2581,7 @@ async fn failed_t3_interrupt_does_not_queue_resume_wakeup() {
             origin: None,
             size: None,
             expedited: None,
+            wait_for_device: None,
         })
         .await
         .unwrap();
@@ -2833,6 +2839,7 @@ async fn acp_only_daemon_read_messages_routes_t3_threads_for_timed_out_resume_wa
             origin: None,
             size: None,
             expedited: None,
+            wait_for_device: None,
         })
         .await
         .unwrap();

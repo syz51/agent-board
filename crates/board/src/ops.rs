@@ -291,6 +291,23 @@ pub fn parse_not_before(value: Option<&str>) -> Result<Option<Option<Timestamp>>
     }
 }
 
+/// A `wait_for_device` argument: absent leaves it alone (`None`); `none` or empty clears it
+/// (`Some(None)`); otherwise a valid [`DeviceName`].
+pub fn parse_wait_for_device(value: Option<&str>) -> Result<Option<Option<DeviceName>>> {
+    let Some(value) = value.map(str::trim) else {
+        return Ok(None);
+    };
+    if value.is_empty() || value.eq_ignore_ascii_case("none") {
+        return Ok(Some(None));
+    }
+    match value.parse::<DeviceName>() {
+        Ok(device) => Ok(Some(Some(device))),
+        Err(err) => bail!(
+            "wait_for_device {value:?} is not a valid device name ({err}); send a device name from `board devices`, or none to clear it"
+        ),
+    }
+}
+
 /// A `rank` argument on `update`: absent leaves it alone (`None`); `none` clears it
 /// (`Some(None)`); otherwise a whole number, lower first.
 pub fn parse_rank(value: Option<&str>) -> Result<Option<Option<u32>>> {
@@ -878,7 +895,7 @@ pub(crate) fn dropped_words_notice(tasks: &[Task], q: Option<&str>) -> String {
 }
 
 /// The fields of a task in JSON (`board_proto::Task`), which `board ls --fields` picks from.
-const TASK_FIELDS: [&str; 44] = [
+const TASK_FIELDS: [&str; 45] = [
     "id",
     "board",
     "parent",
@@ -899,6 +916,7 @@ const TASK_FIELDS: [&str; 44] = [
     "not_before",
     "auto",
     "expedited",
+    "wait_for_device",
     "created_by",
     "version",
     "created_at",
@@ -1051,6 +1069,7 @@ pub struct NewTask {
     pub origin: Option<TaskOrigin>,
     pub size: Option<TaskSize>,
     pub expedited: Option<bool>,
+    pub wait_for_device: Option<DeviceName>,
 }
 
 pub async fn task_add(ctx: &Ctx, new: NewTask) -> Result<Output> {
@@ -1089,6 +1108,7 @@ pub async fn task_add(ctx: &Ctx, new: NewTask) -> Result<Output> {
             origin: new.origin,
             size: new.size,
             expedited: new.expedited,
+            wait_for_device: new.wait_for_device,
         })
         .await?;
     // A hint, never a refusal: the task exists, so a failed read only loses the hint.
@@ -1434,6 +1454,8 @@ pub struct TaskChanges {
     pub before: Option<TaskId>,
     pub after: Option<TaskId>,
     pub expedited: Option<bool>,
+    /// `Some(None)` clears it.
+    pub wait_for_device: Option<Option<DeviceName>>,
 }
 
 /// Reads the task's version, then applies the changes.
@@ -1466,6 +1488,7 @@ pub async fn task_update(ctx: &Ctx, id: &TaskId, changes: TaskChanges) -> Result
     let sets_readiness = changes.status.is_none()
         && (changes.auto.is_some()
             || changes.not_before.is_some()
+            || changes.wait_for_device.is_some()
             || changes.rank.is_some()
             || changes.before.is_some()
             || changes.after.is_some()
@@ -1502,6 +1525,7 @@ pub async fn task_update(ctx: &Ctx, id: &TaskId, changes: TaskChanges) -> Result
                 before: changes.before,
                 after: changes.after,
                 expedited: changes.expedited,
+                wait_for_device: changes.wait_for_device,
             },
         )
         .await?;
@@ -4287,5 +4311,18 @@ mod tests {
         );
         runner.taints.clear();
         assert_eq!(device_line(&runner), "linux-runner · runner · offline");
+    }
+
+    #[test]
+    fn parse_wait_for_device_handles_none_empty_valid_and_invalid() {
+        assert_eq!(parse_wait_for_device(None).unwrap(), None);
+        assert_eq!(parse_wait_for_device(Some("none")).unwrap(), Some(None));
+        assert_eq!(parse_wait_for_device(Some("NONE")).unwrap(), Some(None));
+        assert_eq!(parse_wait_for_device(Some("  ")).unwrap(), Some(None));
+        assert_eq!(
+            parse_wait_for_device(Some("laptop-pro")).unwrap(),
+            Some(Some("laptop-pro".parse().unwrap()))
+        );
+        assert!(parse_wait_for_device(Some("bad device!")).is_err());
     }
 }

@@ -920,21 +920,35 @@ fn answered_ask_alert(cx: &Ctx<'_>, event: &Event, me: &str, rank: (u8, i64)) ->
         .and_then(|a| a.task.as_ref())
         .or(event.task.as_ref());
     let action = if let Some(task_id) = task_id {
-        let task_row: Option<(TaskStatus, Option<String>, Option<Timestamp>)> = cx
+        struct AskTaskRow {
+            status: TaskStatus,
+            owner: Option<String>,
+            not_before: Option<Timestamp>,
+            wait_for_device: Option<String>,
+        }
+        let task_row: Option<AskTaskRow> = cx
             .db
-            .prepare_cached("SELECT status, owner, not_before FROM tasks WHERE id = ?1")?
+            .prepare_cached(
+                "SELECT status, owner, not_before, wait_for_device FROM tasks WHERE id = ?1",
+            )?
             .query_row([task_id.as_str()], |r| {
-                Ok((
-                    parse_enum(&r.get::<_, String>(0)?)?,
-                    r.get(1)?,
-                    r.get::<_, Option<i64>>(2)?.map(ts),
-                ))
+                Ok(AskTaskRow {
+                    status: parse_enum(&r.get::<_, String>(0)?)?,
+                    owner: r.get(1)?,
+                    not_before: r.get::<_, Option<i64>>(2)?.map(ts),
+                    wait_for_device: r.get(3)?,
+                })
             })
             .optional()?;
         match task_row {
-            Some((TaskStatus::Blocked, owner, not_before)) => {
+            Some(AskTaskRow {
+                status: TaskStatus::Blocked,
+                owner,
+                not_before,
+                wait_for_device,
+            }) => {
                 let is_owner = owner.as_deref() == Some(me);
-                let held = not_before.is_some_and(|at| at > cx.now);
+                let held = not_before.is_some_and(|at| at > cx.now) || wait_for_device.is_some();
                 let status = if is_owner && !held { "doing" } else { "open" };
                 format!("task_show {task_id}; to resume, task_update {task_id} status={status}")
             }
@@ -1253,11 +1267,21 @@ fn describe(event: &Event) -> Option<String> {
         EventType::TaskUpdated => match p.get("to") {
             Some(to) => {
                 let to: TaskStatus = serde_json::from_value(to.clone()).ok()?;
-                format!("moved {} to {}", task?, status_str(to))
+                if p.get("reason").and_then(|v| v.as_str()) == Some("device_online")
+                    && let Some(dev) = p.get("device").and_then(|v| v.as_str())
+                {
+                    format!("unparked {} to {} ({dev} online)", task?, status_str(to))
+                } else {
+                    format!("moved {} to {}", task?, status_str(to))
+                }
             }
             // The server's notice that the task's owner is away from it.
             None if p.get("idle_doing").is_some() => {
                 format!("found {} away from {}", p.get("away")?.as_str()?, task?)
+            }
+            // The server cleared a device wait once the device heartbeated online.
+            None if p.get("reason").and_then(|v| v.as_str()) == Some("device_online") => {
+                format!("unparked {} ({} online)", task?, p.get("device")?.as_str()?)
             }
             // A handover without a status change.
             None => format!("handed {} to {}", task?, p.get("owner")?.as_str()?),
@@ -1563,10 +1587,11 @@ fn alerts(cx: &Ctx<'_>, agent: &Agent, since: i64, seq: i64) -> Result<(Vec<Aler
                     let remaining = open_blockers(cx, task, done)?;
                     let mut action =
                         format!("task_update {} blockers=[{}]", task.id, remaining.join(","));
-                    // A not_before still ahead holds the move to doing, so it is not offered.
+                    // A not_before still ahead or device wait holds the move to doing, so it is not offered.
                     if task.status == TaskStatus::Blocked
                         && remaining.is_empty()
                         && task.not_before.is_none_or(|at| at <= cx.now)
+                        && task.wait_for_device.is_none()
                     {
                         action.push_str(" status=doing");
                     }
@@ -2127,7 +2152,11 @@ fn open_blockers(cx: &Ctx<'_>, task: &Task, except: &TaskId) -> Result<Vec<Strin
 fn clear_call(cx: &Ctx<'_>, task: &Task, agent: &AgentId, keep: &[String]) -> Result<String> {
     let id = &task.id;
     let mut call = format!("task_update {id} blockers=[{}]", keep.join(","));
-    if task.status == TaskStatus::Blocked && task.blocked_reason.is_none() && keep.is_empty() {
+    if task.status == TaskStatus::Blocked
+        && task.blocked_reason.is_none()
+        && task.wait_for_device.is_none()
+        && keep.is_empty()
+    {
         let taken = task.owner.is_some() && task.owner.as_ref() != Some(agent);
         let held = task.not_before.is_some_and(|at| at > cx.now);
         call.push_str(if task.owner.is_some() && !held {

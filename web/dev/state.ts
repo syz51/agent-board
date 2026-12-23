@@ -841,6 +841,7 @@ export class DevState {
       blockers: [],
       not_before: null,
       auto: true,
+      wait_for_device: null,
       created_by: coordinator.id,
       version: 1,
       created_at: at,

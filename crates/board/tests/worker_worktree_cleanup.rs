@@ -119,6 +119,7 @@ fn update_task_base(agent: AgentId, version: i64) -> UpdateTask {
         before: None,
         after: None,
         expedited: None,
+        wait_for_device: None,
     }
 }
 
@@ -422,6 +423,7 @@ impl TestHarness {
                 origin: None,
                 size: None,
                 expedited: None,
+                wait_for_device: None,
             })
             .await
             .unwrap()

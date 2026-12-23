@@ -164,6 +164,8 @@ export const task = object({
   dropped_words: withDefault(array(string), []),
   /** User-only fast-lane flag bypassing soft daily pace holds; false from older servers. */
   expedited: withDefault(boolean, false),
+  /** Device name whose next online heartbeat auto-unparks this task; null when unset or from older servers. */
+  wait_for_device: nullable(string),
 });
 
 /** A child task as its parent's detail lists it. */

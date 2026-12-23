@@ -656,6 +656,14 @@ const TOOLS: &[ToolSpec] = &[
                     false,
                 ),
                 (
+                    "wait_for_device",
+                    s(
+                        "Park waiting for this device name to heartbeat online.",
+                        SLUG_MAX,
+                    ),
+                    false,
+                ),
+                (
                     "weight",
                     one_of(
                         &["light", "normal", "heavy"],
@@ -784,6 +792,14 @@ const TOOLS: &[ToolSpec] = &[
                     s(
                         "Defer until YYYY-MM-DD/RFC3339, or 'none' to clear.",
                         TIME_MAX,
+                    ),
+                    false,
+                ),
+                (
+                    "wait_for_device",
+                    s(
+                        "Park waiting for this device name to heartbeat online, or 'none' to clear.",
+                        SLUG_MAX,
                     ),
                     false,
                 ),
@@ -1314,6 +1330,8 @@ impl FleetMcp {
                 let a: TaskAddArgs = parse(name, args)?;
                 self.ensure_agent_registered().await?;
                 let not_before = ops::parse_not_before(a.not_before.as_deref())?.flatten();
+                let wait_for_device =
+                    ops::parse_wait_for_device(a.wait_for_device.as_deref())?.flatten();
                 let affinity = a.preferred_device.map(|device| TaskAffinity {
                     prefer_device: Some(device),
                     prefer_warm_repo: false,
@@ -1346,6 +1364,7 @@ impl FleetMcp {
                     origin: None,
                     size: None,
                     expedited: None,
+                    wait_for_device,
                 };
                 let task = self.agent_client.create_task(&body).await?;
                 let mut out = format!("added {}", render::task_line(&task));
@@ -1405,6 +1424,7 @@ impl FleetMcp {
                 self.ensure_agent_registered().await?;
                 let current = self.user_client.task(&a.id).await?;
                 let not_before = ops::parse_not_before(a.not_before.as_deref())?;
+                let wait_for_device = ops::parse_wait_for_device(a.wait_for_device.as_deref())?;
                 let nudge = {
                     let mut checked: Vec<(&str, &str, usize, usize)> = Vec::new();
                     if let Some(ref v) = a.title {
@@ -1472,6 +1492,7 @@ impl FleetMcp {
                     before: None,
                     after: None,
                     expedited: None,
+                    wait_for_device,
                 };
                 let updated = self.agent_client.update_task(&a.id, &body).await?;
                 let mut out = format!("updated {}", render::task_line(&updated));
@@ -2745,6 +2766,7 @@ struct TaskAddArgs {
     blockers: Vec<TaskId>,
     auto: Option<bool>,
     not_before: Option<String>,
+    wait_for_device: Option<String>,
     weight: Option<ResourceWeight>,
     #[serde(default)]
     requires: Vec<String>,
@@ -2774,6 +2796,7 @@ struct TaskUpdateArgs {
     blockers: Option<Vec<TaskId>>,
     requires: Option<Vec<String>>,
     not_before: Option<String>,
+    wait_for_device: Option<String>,
 }
 
 #[derive(Deserialize)]

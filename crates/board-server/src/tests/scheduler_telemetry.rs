@@ -2511,6 +2511,194 @@ async fn replay_spreads_work_across_heterogeneous_runners_and_reports_fleet_bala
 }
 
 #[tokio::test]
+async fn sleepable_offline_and_wait_for_device_suppress_unschedulable_false_positives() {
+    let t = T::new();
+    let vps_tok = create_device(&t, "vps-runner").await;
+    let sleep_tok = create_device(&t, "sleep-laptop").await;
+    let _always_on_tok = create_device(&t, "always-on-box").await;
+    t.register(WORKER, Some(REPO), None).await;
+    autopilot_board(&t, "sleep-board", &[REPO], 4).await;
+
+    // Mark `sleep-laptop` as `sleepable = true` (leaving `always-on-box` non-sleepable).
+    let (s, upd) = t
+        .as_user(
+            "PATCH",
+            "/v1/admin/devices/sleep-laptop",
+            Some(json!({ "sleepable": true })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{upd}");
+
+    // Only `vps-runner` is online (Linux). `sleep-laptop` has never heartbeated yet (`offline`).
+    heartbeat_device(&t, &vps_tok, "vps-runner", &["os:linux"], &[REPO], 8).await;
+
+    // 1. Task parked via `wait_for_device` (open and blocked): excluded from `ready`, never
+    //    triggers `unschedulable`.
+    let t_wait_open = t
+        .ok(
+            "POST",
+            "/v1/tasks",
+            Some(WORKER),
+            Some(json!({
+                "board": "sleep-board",
+                "agent": WORKER,
+                "title": "Waiting on sleep-laptop (open)",
+                "wait_for_device": "sleep-laptop"
+            })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(t.get_task(&t_wait_open).await["ready"], false);
+
+    // 2. Ready task pinned via `requires: ["device:sleep-laptop"]` while sleepable host is offline.
+    let t_pin_sleep = t
+        .ok(
+            "POST",
+            "/v1/tasks",
+            Some(WORKER),
+            Some(json!({
+                "board": "sleep-board",
+                "agent": WORKER,
+                "title": "Pinned to offline sleep-laptop",
+                "requires": ["device:sleep-laptop"]
+            })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 3. Negative control A: ready task pinned to offline NON-sleepable `always-on-box`.
+    let t_pin_nonsleep = t
+        .ok(
+            "POST",
+            "/v1/tasks",
+            Some(WORKER),
+            Some(json!({
+                "board": "sleep-board",
+                "agent": WORKER,
+                "title": "Pinned to offline always-on-box",
+                "requires": ["device:always-on-box"]
+            })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 4. Negative control B: ready task requiring a capability no device has (`tool:gpu`).
+    let t_gpu = t
+        .ok(
+            "POST",
+            "/v1/tasks",
+            Some(WORKER),
+            Some(json!({
+                "board": "sleep-board",
+                "agent": WORKER,
+                "title": "Needs missing GPU",
+                "requires": ["tool:gpu"]
+            })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Initial sweep starts timers; advance past `unschedulable_after_secs` (1h) keeping only
+    // `vps-runner` online.
+    let s0 = t.sweep_pathologies();
+    assert!(s0.filed.is_empty(), "{s0:?}");
+    t.advance(TimeDelta::minutes(65));
+    heartbeat_device(&t, &vps_tok, "vps-runner", &["os:linux"], &[REPO], 8).await;
+    let s1 = t.sweep_pathologies();
+    assert_eq!(
+        s1.filed.len(),
+        2,
+        "only non-sleepable offline + missing-cap tasks should fire unschedulable: {s1:?}"
+    );
+    let fb_sigs: Vec<String> = t
+        .ok("GET", "/v1/tasks?board=board-feedback", None, None)
+        .await
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["feedback"]["signature"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        fb_sigs.contains(&format!("signal:scheduler:unschedulable:{t_pin_nonsleep}")),
+        "expected unschedulable for non-sleepable offline device: {fb_sigs:?}"
+    );
+    assert!(
+        fb_sigs.contains(&format!("signal:scheduler:unschedulable:{t_gpu}")),
+        "expected unschedulable for missing tool:gpu: {fb_sigs:?}"
+    );
+    assert!(
+        !fb_sigs.contains(&format!("signal:scheduler:unschedulable:{t_wait_open}")),
+        "wait_for_device task must not fire unschedulable: {fb_sigs:?}"
+    );
+    assert!(
+        !fb_sigs.contains(&format!("signal:scheduler:unschedulable:{t_pin_sleep}")),
+        "offline sleepable device must suppress false unschedulable: {fb_sigs:?}"
+    );
+
+    // Now heartbeat `sleep-laptop` once with `os:macos`, let it go stale (>90s), and add a
+    // ready task requiring `os:macos`: must ALSO stay suppressed while `sleep-laptop` is stale.
+    heartbeat_device(
+        &t,
+        &sleep_tok,
+        "sleep-laptop",
+        &["os:macos", "device:sleep-laptop"],
+        &[REPO],
+        8,
+    )
+    .await;
+    // Notice `t_wait_open` was automatically unparked when `sleep-laptop` heartbeated online!
+    assert_eq!(t.get_task(&t_wait_open).await["ready"], true);
+
+    t.advance(TimeDelta::seconds(120));
+    heartbeat_device(&t, &vps_tok, "vps-runner", &["os:linux"], &[REPO], 8).await;
+    let t_macos = t
+        .ok(
+            "POST",
+            "/v1/tasks",
+            Some(WORKER),
+            Some(json!({
+                "board": "sleep-board",
+                "agent": WORKER,
+                "title": "Needs macOS on sleeping laptop",
+                "requires": ["os:macos"]
+            })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let _ = t.sweep_pathologies();
+    t.advance(TimeDelta::minutes(65));
+    heartbeat_device(&t, &vps_tok, "vps-runner", &["os:linux"], &[REPO], 8).await;
+    let s2 = t.sweep_pathologies();
+    assert!(
+        s2.filed.is_empty(),
+        "stale sleepable macOS device must suppress false unschedulable for os:macos task: {s2:?}"
+    );
+    let fb_sigs_after: Vec<String> = t
+        .ok("GET", "/v1/tasks?board=board-feedback", None, None)
+        .await
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["feedback"]["signature"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        !fb_sigs_after.contains(&format!("signal:scheduler:unschedulable:{t_macos}")),
+        "os:macos task must stay suppressed while sleep-laptop is stale: {fb_sigs_after:?}"
+    );
+}
+
+#[tokio::test]
 async fn conflict_hot_hold_floor_filters_brief_merge_serialization() {
     let t = T::new();
     let _runner_tok = create_device(&t, "runner-a").await;

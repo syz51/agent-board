@@ -166,6 +166,9 @@ fn task_line_as<'a>(task: &'a Task, who: impl Fn(&'a str) -> &'a str) -> String 
     {
         let _ = write!(line, " waits until {}", at.format("%Y-%m-%d %H:%MZ"));
     }
+    if let Some(ref dev) = task.wait_for_device {
+        let _ = write!(line, " waits for device {dev}");
+    }
     line
 }
 
@@ -3389,5 +3392,34 @@ mod tests {
                 "last peer line must name task_show {id}: {last}"
             );
         }
+    }
+
+    #[test]
+    fn task_line_renders_wait_for_device() {
+        let task: Task = serde_json::from_value(json!({
+            "id": "app-9",
+            "board": "app",
+            "parent": null,
+            "title": "Build macOS bundle",
+            "body": "",
+            "acceptance": "",
+            "status": "blocked",
+            "priority": "p2",
+            "blocked_reason": null,
+            "owner": null,
+            "owner_stale": false,
+            "blockers": [],
+            "ready": false,
+            "not_before": null,
+            "auto": true,
+            "wait_for_device": "laptop-pro",
+            "created_by": "t3:a",
+            "version": 1,
+            "created_at": "2026-11-06T12:00:00Z",
+            "updated_at": "2026-11-06T12:00:00Z"
+        }))
+        .unwrap();
+        let line = task_line(&task);
+        assert!(line.contains("waits for device laptop-pro"), "{line}");
     }
 }

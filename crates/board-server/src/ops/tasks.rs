@@ -801,6 +801,9 @@ pub(crate) fn create(cx: &mut Ctx<'_>, req: CreateTask, by_user: bool) -> Result
         ));
     }
     let expedited = req.expedited.unwrap_or(false);
+    if let Some(ref wait_dev) = req.wait_for_device {
+        check_wait_for_device_exists(cx, wait_dev)?;
+    }
     // A proposal waits for another agent's verdict, on every board: it is stored not auto
     // whatever was asked, and only an accept sets auto.
     let proposal = board_proto::is_proposal_body(&req.body);
@@ -845,12 +848,17 @@ pub(crate) fn create(cx: &mut Ctx<'_>, req: CreateTask, by_user: bool) -> Result
     } else {
         (TaskStatus::Open, None, None)
     };
-    let ready_at =
-        if status == TaskStatus::Open && !proposal && undone_blockers(cx, &blockers)?.is_empty() {
-            Some(not_before.unwrap_or(now))
-        } else {
-            None
-        };
+    let wait_for_device = req.wait_for_device.as_ref().map(DeviceName::as_str);
+    let wait_resume_status = wait_for_device.map(|_| "open");
+    let ready_at = if status == TaskStatus::Open
+        && !proposal
+        && wait_for_device.is_none()
+        && undone_blockers(cx, &blockers)?.is_empty()
+    {
+        Some(not_before.unwrap_or(now))
+    } else {
+        None
+    };
     let origin_str = enum_str(&origin);
     let size_str = req.size.map(|sz| enum_str(&sz));
     let weight_str = req.weight.map(|w| enum_str(&w));
@@ -865,9 +873,10 @@ pub(crate) fn create(cx: &mut Ctx<'_>, req: CreateTask, by_user: bool) -> Result
         "INSERT INTO tasks (id, board, number, parent, title, body, acceptance, status, priority, \
          auto, created_by, version, created_at, updated_at, not_before, owner, doing_since, \
          repo, weight, resource_units, requires_json, tolerations_json, conflict_keys_json, \
-         affinity_json, preferred_runner, rank, origin, size, ready_at, expedited) \
+         affinity_json, preferred_runner, rank, origin, size, ready_at, expedited, \
+         wait_for_device, wait_resume_status) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?13, ?8, ?9, ?10, 1, ?11, ?11, ?12, ?14, ?15, \
-         ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)",
+         ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30)",
         params![
             id.as_str(),
             req.board.as_str(),
@@ -897,6 +906,8 @@ pub(crate) fn create(cx: &mut Ctx<'_>, req: CreateTask, by_user: bool) -> Result
             size_str,
             ready_at,
             expedited,
+            wait_for_device,
+            wait_resume_status,
         ],
     )?;
     set_blockers(cx, &id, &blockers)?;
@@ -924,6 +935,9 @@ pub(crate) fn create(cx: &mut Ctx<'_>, req: CreateTask, by_user: bool) -> Result
     }
     if expedited {
         payload["expedited"] = true.into();
+    }
+    if let Some(ref wait_dev) = req.wait_for_device {
+        payload["wait_for_device"] = wait_dev.as_str().into();
     }
     cx.emit(
         Some(&req.board),
@@ -984,6 +998,14 @@ fn check_claimable_new(
             "add it without claim, or without not_before if it should start now",
         ));
     }
+    if let Some(ref wait_dev) = req.wait_for_device {
+        return Err(bad_transition(
+            format!(
+                "a claimed task starts in doing, but it waits for device {wait_dev} to come online"
+            ),
+            "add it without claim so it parks until the device heartbeats online, or omit wait_for_device",
+        ));
+    }
     if let Some((cause, _)) = board_paused_hold(board) {
         return Ok(Some(cause));
     }
@@ -1039,6 +1061,7 @@ pub(crate) fn sweep_icebox(cx: &mut Ctx<'_>) -> Result<usize> {
              WHERE bd.status = 'active' \
                AND t.status = 'open' \
                AND t.cooled_at IS NULL \
+               AND t.wait_for_device IS NULL \
                AND t.expedited = 0 \
                AND t.rank IS NULL \
                AND t.priority = 'p3' \
@@ -1364,6 +1387,38 @@ pub(crate) fn check_not_before(cx: &Ctx<'_>, task: &Task) -> Result<()> {
         )),
         _ => Ok(()),
     }
+}
+
+/// Validates that `device` names an active (non-revoked) registered device.
+fn check_wait_for_device_exists(cx: &Ctx<'_>, device: &DeviceName) -> Result<()> {
+    if !cx.exists(
+        "SELECT 1 FROM devices WHERE name = ?1 AND revoked_at IS NULL",
+        [device.as_str()],
+    )? {
+        return Err(invalid(
+            format!("wait_for_device names unknown or revoked device {device}"),
+            "GET /v1/devices lists the active devices",
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses starting a task that is still parked waiting for a device to come online.
+pub(crate) fn check_wait_for_device(task: &Task) -> Result<()> {
+    if let Some(ref device) = task.wait_for_device {
+        return Err(bad_transition(
+            format!(
+                "{} waits for device {device} to come online, so it cannot start yet",
+                task.id
+            ),
+            format!(
+                "wait for {device} to heartbeat online, or clear the wait (task_update {} \
+                 wait_for_device=none) if it should start now",
+                task.id
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// A time as stored: whole milliseconds.
@@ -2137,6 +2192,7 @@ pub(crate) fn claim(
         }
         check_blockers_done(cx, &task, agent)?;
         check_not_before(cx, &task)?;
+        check_wait_for_device(&task)?;
         if !override_limit && let Some((cause, next)) = board_paused_hold(&board) {
             return Err(refused(cause, next));
         }
@@ -2297,6 +2353,7 @@ pub(crate) fn claim(
     }
     check_blockers_done(cx, &task, agent)?;
     check_not_before(cx, &task)?;
+    check_wait_for_device(&task)?;
     if !override_limit && let Some((cause, next)) = board_paused_hold(&board) {
         return Err(refused(cause, next));
     }
@@ -2428,6 +2485,7 @@ fn resume(cx: &mut Ctx<'_>, task: &Task, agent: &AgentId, override_limit: bool) 
         ));
     }
     check_not_before(cx, task)?;
+    check_wait_for_device(task)?;
     update_inner(
         cx,
         id,
@@ -2460,6 +2518,7 @@ fn resume(cx: &mut Ctx<'_>, task: &Task, agent: &AgentId, override_limit: bool) 
             before: None,
             after: None,
             expedited: None,
+            wait_for_device: None,
         },
         false,
         override_limit,
@@ -2554,6 +2613,7 @@ pub(crate) fn take(cx: &mut Ctx<'_>, id: &TaskId, agent: &AgentId, by_user: bool
     if task.status == TaskStatus::Open {
         check_blockers_done(cx, &task, agent)?;
         check_not_before(cx, &task)?;
+        check_wait_for_device(&task)?;
     }
     if status == TaskStatus::Doing {
         let board = get_board_uncounted(cx, &task.board)?;
@@ -2751,6 +2811,7 @@ pub(crate) fn approved_take(
     let previous_owner = task.owner.clone();
     cx.db.execute(
         "UPDATE tasks SET owner = ?2, status = 'doing', blocked_reason = NULL, \
+         wait_for_device = NULL, wait_resume_status = NULL, \
          cooled_at = NULL, ready_at = NULL, doing_since = ?3, version = version + 1, \
          updated_at = ?3 WHERE id = ?1",
         params![id.as_str(), agent.as_str(), now],
@@ -2873,6 +2934,7 @@ pub(crate) fn approved_accept(
         }
         check_blockers_done(cx, &task, agent)?;
         check_not_before(cx, &task)?;
+        check_wait_for_device(&task)?;
         let board = get_board_uncounted(cx, &task.board)?;
         if let Some((cause, next)) = board_paused_hold(&board) {
             return Err(refused(cause, next));
@@ -3658,6 +3720,7 @@ pub(crate) fn release(
     let ready_at = ready_after_release.then_some(now);
     cx.db.execute(
         "UPDATE tasks SET status = 'open', owner = NULL, doing_since = NULL, blocked_reason = NULL, \
+         wait_for_device = NULL, wait_resume_status = NULL, \
          cooled_at = NULL, ready_at = ?3, version = version + 1, updated_at = ?2 WHERE id = ?1",
         params![id.as_str(), now, ready_at],
     )?;
@@ -3690,11 +3753,12 @@ fn check_ready_to_start(
     task: &Task,
     blockers: &[TaskId],
     not_before: Option<Timestamp>,
+    wait_for_device: Option<&DeviceName>,
     owner: &AgentId,
 ) -> Result<()> {
     let id = &task.id;
     let waiting = holding_blockers(cx, task.parent.as_ref(), blockers, owner)?;
-    // Both waits at once, so one refusal names everything that holds the task.
+    // All waits at once, so one refusal names everything that holds the task.
     let mut waits: Vec<String> = Vec::new();
     let mut drop: Vec<&str> = Vec::new();
     if !waiting.is_empty() {
@@ -3704,6 +3768,10 @@ fn check_ready_to_start(
     if let Some(at) = not_before.filter(|&at| at > cx.now) {
         waits.push(format!("until {}", at.format("%Y-%m-%d %H:%MZ")));
         drop.push("not_before=none");
+    }
+    if let Some(device) = wait_for_device {
+        waits.push(format!("for device {device} to come online"));
+        drop.push("wait_for_device=none");
     }
     if waits.is_empty() {
         return Ok(());
@@ -3944,16 +4012,71 @@ fn update_inner(
         None => task.blockers.clone(),
     };
 
+    // Validate `wait_for_device` before checking blocked-reason rules so a `blocked` task parked
+    // on a sleeping device does not require a separate `blocked_reason` or `blockers`.
+    if let Some(Some(ref wait_dev)) = req.wait_for_device {
+        if to.is_closed() {
+            return Err(invalid(
+                format!("closed tasks cannot wait for a device ({id})"),
+                format!("reopen {id} first (status=open), or omit wait_for_device"),
+            ));
+        }
+        if to == TaskStatus::Doing {
+            return Err(invalid(
+                format!("a doing task cannot wait for a device ({id})"),
+                format!(
+                    "park {id} with status=blocked (or status=open or status=review) alongside \
+                     wait_for_device={wait_dev}"
+                ),
+            ));
+        }
+        check_wait_for_device_exists(cx, wait_dev)?;
+    }
+    let wait_for_device = if to.is_closed() {
+        None
+    } else {
+        match req.wait_for_device {
+            Some(new) => new,
+            None => task.wait_for_device.clone(),
+        }
+    };
+    if wait_for_device != task.wait_for_device {
+        fields.push("wait_for_device");
+    }
+    let wait_resume_status: Option<String> = if wait_for_device.is_none() {
+        None
+    } else if to == TaskStatus::Review {
+        Some("review".to_owned())
+    } else if to == TaskStatus::Open {
+        Some("open".to_owned())
+    } else if from == TaskStatus::Review {
+        Some("review".to_owned())
+    } else if task.wait_for_device.is_some() {
+        cx.db
+            .prepare_cached("SELECT wait_resume_status FROM tasks WHERE id = ?1")?
+            .query_row([id.as_str()], |r| r.get::<_, Option<String>>(0))
+            .optional()?
+            .flatten()
+            .or_else(|| Some("open".to_owned()))
+    } else {
+        Some("open".to_owned())
+    };
+
     // Blank reasons were read as absent at the boundary; stored ones are never blank.
     let blocked_reason = if to == TaskStatus::Blocked {
         let reason = req
             .blocked_reason
             .clone()
             .or_else(|| task.blocked_reason.clone());
-        if reason.is_none() && undone_blockers(cx, &blockers)?.is_empty() {
+        if reason.is_none()
+            && wait_for_device.is_none()
+            && undone_blockers(cx, &blockers)?.is_empty()
+        {
             return Err(invalid(
-                format!("blocked needs a reason or a blocker that is not done ({id})"),
-                "send blocked_reason, or blockers naming the tasks it waits on",
+                format!(
+                    "blocked needs a reason, wait_for_device, or a blocker that is not done ({id})"
+                ),
+                "send blocked_reason, wait_for_device, or blockers naming the tasks it waits on",
             ));
         }
         reason
@@ -4136,7 +4259,14 @@ fn update_inner(
     if to == TaskStatus::Doing && from != TaskStatus::Doing {
         // A move to doing always leaves an agent owner; actor_agent is the fallback all the same.
         if let Some(starter) = owner.as_ref().or(actor_agent) {
-            check_ready_to_start(cx, &task, &blockers, not_before, starter)?;
+            check_ready_to_start(
+                cx,
+                &task,
+                &blockers,
+                not_before,
+                wait_for_device.as_ref(),
+                starter,
+            )?;
         }
     }
     // A task entering doing, or changing hands in doing, counts against its owner's limit.
@@ -4210,6 +4340,7 @@ fn update_inner(
         board_proto::is_unaccepted_proposal(auto, &body, task.feedback.is_some());
     let unblocked_open = to == TaskStatus::Open
         && cooled_at.is_none()
+        && wait_for_device.is_none()
         && !is_proposal_after
         && undone_blockers(cx, &blockers)?.is_empty();
     let ready_at_ms: Option<i64> = if unblocked_open {
@@ -4220,7 +4351,11 @@ fn update_inner(
         } else {
             task.ready_at.map(|t| t.timestamp_millis())
         }
-    } else if cooled_at.is_some() || to.is_closed() || to == TaskStatus::Blocked {
+    } else if cooled_at.is_some()
+        || wait_for_device.is_some()
+        || to.is_closed()
+        || to == TaskStatus::Blocked
+    {
         None
     } else {
         task.ready_at.map(|t| t.timestamp_millis())
@@ -4245,7 +4380,8 @@ fn update_inner(
          requires_json = ?17, \
          tolerations_json = CASE WHEN ?23 THEN ?18 ELSE tolerations_json END, \
          conflict_keys_json = ?19, affinity_json = ?20, \
-         preferred_runner = ?21, size = ?24, cooled_at = ?25, ready_at = ?26, expedited = ?27 \
+         preferred_runner = ?21, size = ?24, cooled_at = ?25, ready_at = ?26, expedited = ?27, \
+         wait_for_device = ?28, wait_resume_status = ?29 \
          WHERE id = ?1",
         params![
             id.as_str(),
@@ -4275,6 +4411,8 @@ fn update_inner(
             cooled_at.map(|at| at.timestamp_millis()),
             ready_at_ms,
             expedited,
+            wait_for_device.as_ref().map(DeviceName::as_str),
+            wait_resume_status,
         ],
     )?;
     if fields.contains(&"blockers") {
@@ -4331,6 +4469,9 @@ fn update_inner(
     if fields.contains(&"expedited") {
         payload["expedited"] = serde_json::json!(expedited);
         payload["expedited_from"] = serde_json::json!(task.expedited);
+    }
+    if fields.contains(&"wait_for_device") {
+        payload["wait_for_device"] = serde_json::json!(wait_for_device);
     }
     if fields.contains(&"owner") {
         payload["owner"] = serde_json::json!(owner);
@@ -4881,7 +5022,8 @@ pub(crate) fn done(cx: &mut Ctx<'_>, id: &TaskId, req: DoneTask) -> Result<Task>
     let claim_doing_since = claimed.then_some(now);
     cx.db.execute(
         "UPDATE tasks SET status = 'done', done_at = ?2, blocked_reason = NULL, summary = ?3, \
-         rank = NULL, cooled_at = NULL, ready_at = NULL, expedited = 0, owner = ?4, \
+         rank = NULL, cooled_at = NULL, ready_at = NULL, expedited = 0, \
+         wait_for_device = NULL, wait_resume_status = NULL, owner = ?4, \
          doing_since = COALESCE(doing_since, ?5), \
          version = version + 1, updated_at = ?2 WHERE id = ?1",
         params![
@@ -4899,7 +5041,7 @@ pub(crate) fn done(cx: &mut Ctx<'_>, id: &TaskId, req: DoneTask) -> Result<Task>
              ELSE ?2 \
          END \
          WHERE id IN (SELECT task FROM task_blockers WHERE blocker = ?1) \
-           AND status = 'open' AND cooled_at IS NULL \
+           AND status = 'open' AND cooled_at IS NULL AND wait_for_device IS NULL \
            AND NOT EXISTS ( \
                SELECT 1 FROM task_blockers b JOIN tasks bt ON bt.id = b.blocker \
                WHERE b.task = tasks.id AND bt.status != 'done' \

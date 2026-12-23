@@ -529,6 +529,7 @@ pub(crate) fn prepare_claim(cx: &Ctx<'_>, req: ValidatedClaim) -> Result<Prepare
         let mut load_spread_grace = None;
         if let Ok(chosen_runner) = filter_candidate(
             &cand,
+            &req.device,
             &eff_taints,
             eff_caps,
             eff_runners,
@@ -545,6 +546,7 @@ pub(crate) fn prepare_claim(cx: &Ctx<'_>, req: ValidatedClaim) -> Result<Prepare
                 for peer in &online_peers {
                     if let Ok(peer_runner) = filter_candidate(
                         &cand,
+                        &peer.entry.name,
                         &peer.eff_taints,
                         &peer.entry.capabilities,
                         &peer.entry.runners,
@@ -929,6 +931,7 @@ pub(crate) fn commit_claim(
                         && !has_saturated_conflict_key(cand, &state.conflict_locks)
                         && candidate_runnable_on_any_device(
                             cand,
+                            &req.device,
                             &eff_taints,
                             eff_caps,
                             eff_runners,
@@ -957,6 +960,7 @@ pub(crate) fn commit_claim(
             // Stage 3: Filter (re-checked in memory against fresh device state).
             let chosen_runner = match filter_candidate(
                 cand,
+                &req.device,
                 &eff_taints,
                 eff_caps,
                 eff_runners,
@@ -1468,8 +1472,10 @@ fn has_saturated_conflict_key(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn candidate_runnable_on_any_device(
     cand: &Candidate,
+    req_device: &DeviceName,
     req_taints: &[Taint],
     req_caps: &[String],
     req_runners: &[String],
@@ -1479,6 +1485,7 @@ fn candidate_runnable_on_any_device(
 ) -> bool {
     if filter_candidate(
         cand,
+        req_device,
         req_taints,
         req_caps,
         req_runners,
@@ -1492,6 +1499,7 @@ fn candidate_runnable_on_any_device(
     online_peers.iter().any(|peer| {
         filter_candidate(
             cand,
+            &peer.entry.name,
             &peer.eff_taints,
             &peer.entry.capabilities,
             &peer.entry.runners,
@@ -1587,6 +1595,7 @@ fn should_yield_to_peer(
         }
         let Ok(peer_runner) = filter_candidate(
             cand,
+            &peer.entry.name,
             &peer.eff_taints,
             &peer.entry.capabilities,
             &peer.entry.runners,
@@ -2483,7 +2492,8 @@ fn revalidate_candidate_db(
         RunKind::Review => {
             for tid in &cand.tasks {
                 if !cx.exists(
-                    "SELECT 1 FROM tasks WHERE id = ?1 AND board = ?2 AND status = 'review'",
+                    "SELECT 1 FROM tasks WHERE id = ?1 AND board = ?2 AND status = 'review' \
+                     AND wait_for_device IS NULL",
                     params![tid.as_str(), cand.board.as_str()],
                 )? {
                     return Ok(false);
@@ -2523,7 +2533,8 @@ fn revalidate_candidate_db(
         RunKind::Merge => {
             for tid in &cand.tasks {
                 if !cx.exists(
-                    "SELECT 1 FROM tasks WHERE id = ?1 AND board = ?2 AND status = 'review'",
+                    "SELECT 1 FROM tasks WHERE id = ?1 AND board = ?2 AND status = 'review' \
+                     AND wait_for_device IS NULL",
                     params![tid.as_str(), cand.board.as_str()],
                 )? {
                     return Ok(false);
@@ -3638,6 +3649,9 @@ fn enumerate_candidates(
     }
     let mut pre_merge_entries: Vec<PreMergeEntry<'_>> = Vec::new();
     for task in review_tasks {
+        if task.wait_for_device.is_some() {
+            continue;
+        }
         boards_with_review.insert(task.board.clone());
         let Some(board) = boards_map.get(&task.board) else {
             continue;
@@ -6845,6 +6859,7 @@ pub(crate) fn supports_on_demand_clone(
 /// Returns the selected runner name on match.
 fn filter_candidate(
     cand: &Candidate,
+    device_name: &DeviceName,
     taints: &[Taint],
     capabilities: &[String],
     runners: &[String],
@@ -6867,7 +6882,7 @@ fn filter_candidate(
 
     // 2. Hard capability predicates (`requires`).
     for req_cap in &cand.requires {
-        if !capabilities.contains(req_cap) {
+        if !board_proto::device_has_capability(device_name, capabilities, req_cap) {
             return Err((
                 DispatchHoldReason::Requires,
                 format!("device lacks required capability {req_cap:?}"),

@@ -300,8 +300,9 @@ pub fn has_upgrade_conf() -> bool {
     upgrade_conf_path().is_some_and(|p| p.is_file())
 }
 
-/// Advertised device capability tags: auto-detected `os:<os>` and `arch:<arch>` plus any
-/// non-empty user-configured `config.capabilities` (deduplicated preserving order).
+/// Advertised device capability tags: auto-detected `os:<os>`, `arch:<arch>`, and
+/// `device:<name>` (when `config.device` is set) plus any non-empty user-configured
+/// `config.capabilities` (deduplicated preserving order).
 pub fn effective_capabilities(config: &Config) -> Vec<String> {
     effective_capabilities_with_upgrade_conf(config, false)
 }
@@ -312,15 +313,21 @@ pub fn effective_capabilities(config: &Config) -> Vec<String> {
 /// Strips [`GIT_CLONE_CAPABILITY`] (`"git:cloneable"`) because `board watch` does not
 /// implement on-demand repository cloning (`agent-board-889`); withholding it from
 /// heartbeats and `dispatch/claim` also protects upgraded daemons talking to older servers.
+/// Also strips foreign `device:*` tags so a device only ever advertises its own
+/// `device:<name>` identity capability.
 pub fn effective_capabilities_with_upgrade_conf(
     config: &Config,
     has_upgrade_conf: bool,
 ) -> Vec<String> {
     let mut out = vec![format!("os:{}", host_os()), format!("arch:{}", host_arch())];
+    if let Some(ref dev) = config.device {
+        out.push(board_proto::device_capability(dev));
+    }
     for cap in &config.capabilities {
         let trimmed = cap.trim();
         if trimmed.is_empty()
             || trimmed == GIT_CLONE_CAPABILITY
+            || trimmed.starts_with(board_proto::DEVICE_CAPABILITY_PREFIX)
             || out.iter().any(|existing| existing == trimmed)
         {
             continue;
@@ -1498,11 +1505,12 @@ mod tests {
         assert_eq!(effective_weight_units(&config, Some(4), None), 10);
 
         // Capabilities include auto-detected os/arch plus deduped configured tags,
-        // stripping unimplemented `git:cloneable` (`agent-board-889`).
+        // stripping unimplemented `git:cloneable` (`agent-board-889`) and foreign `device:*`.
         config.capabilities = vec![
             "git:cloneable".into(),
             "tool:xcode".into(),
             "git:cloneable".into(),
+            "device:other-host".into(),
             format!("os:{}", host_os()),
         ];
         let caps = effective_capabilities(&config);
@@ -1510,7 +1518,26 @@ mod tests {
         assert_eq!(caps[1], format!("arch:{}", host_arch()));
         assert_eq!(caps.len(), 3);
         assert!(!caps.contains(&"git:cloneable".to_owned()));
+        assert!(!caps.contains(&"device:other-host".to_owned()));
         assert!(caps.contains(&"tool:xcode".to_owned()));
+
+        // When `config.device` is configured, `device:<name>` is automatically advertised
+        // and deduplicated, while foreign `device:*` tags remain stripped.
+        config.device = Some("laptop-pro".parse().unwrap());
+        config.capabilities.push("device:laptop-pro".into());
+        let with_device = effective_capabilities(&config);
+        assert_eq!(with_device[0], format!("os:{}", host_os()));
+        assert_eq!(with_device[1], format!("arch:{}", host_arch()));
+        assert_eq!(with_device[2], "device:laptop-pro");
+        assert_eq!(
+            with_device
+                .iter()
+                .filter(|c| c.as_str() == "device:laptop-pro")
+                .count(),
+            1
+        );
+        assert!(!with_device.contains(&"device:other-host".to_owned()));
+        config.device = None;
 
         // Runners and protocol features default cleanly and honor overrides.
         assert_eq!(effective_runners(&config, "t3"), vec!["t3"]);
