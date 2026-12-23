@@ -951,7 +951,7 @@ fn edit_outside_repo_or_without_origin_records_nothing_and_succeeds() {
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(e.stub.requests_to("POST /v1/touches").is_empty());
 
-    // Inside a git repo with no origin remote.
+    // Inside a git repo with no origin remote: derives `local://<name>` for touches.
     let no_origin_dir = tempfile::tempdir().unwrap();
     let no_origin = no_origin_dir.path().join("local-only");
     std::fs::create_dir_all(&no_origin).unwrap();
@@ -978,9 +978,13 @@ fn edit_outside_repo_or_without_origin_records_nothing_and_succeeds() {
         .to_string(),
     );
     assert!(out.status.success(), "{}", stderr(&out));
-    assert!(e.stub.requests_to("POST /v1/touches").is_empty());
+    let touches = e.stub.requests_to("POST /v1/touches");
+    assert_eq!(touches.len(), 1, "{touches:?}");
+    assert_eq!(touches[0].body["repo"], "local://local-only");
+    assert_eq!(touches[0].body["paths"], json!(["README.md"]));
 
     // Also when the session itself runs inside the origin-less repo.
+    e.stub.clear();
     let in_local_only = json!({
         "session_id": SESSION,
         "cwd": no_origin,
@@ -994,6 +998,38 @@ fn edit_outside_repo_or_without_origin_records_nothing_and_succeeds() {
         &[],
         &["hook", "post-tool-use", "--runtime", "claude"],
         &in_local_only.to_string(),
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let touches = e.stub.requests_to("POST /v1/touches");
+    assert_eq!(touches.len(), 1, "{touches:?}");
+    assert_eq!(touches[0].body["repo"], "local://local-only");
+    assert_eq!(touches[0].body["paths"], json!(["README.md"]));
+
+    // An origin-less repo whose folder name has spaces yields no local key, so no touches post.
+    e.stub.clear();
+    let bad_local = no_origin_dir.path().join("bad repo name");
+    std::fs::create_dir_all(&bad_local).unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(&bad_local)
+            .args(["init", "-q", "-b", "main"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let bad_file = bad_local.join("README.md");
+    std::fs::write(&bad_file, "local\n").unwrap();
+    let out = board(
+        &e.home,
+        &e.repo,
+        &[],
+        &["hook", "post-tool-use", "--runtime", "claude"],
+        &e.with(
+            "PostToolUse",
+            json!({"tool_name": "Edit", "tool_input": {"file_path": bad_file}}),
+        )
+        .to_string(),
     );
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(e.stub.requests_to("POST /v1/touches").is_empty());
@@ -2023,11 +2059,14 @@ fn a_turn_begun_after_the_pause_goes_on_when_it_claims_the_boards_work() {
     );
     assert_eq!(stop(&e), None);
 
-    // A pause after the turn began still ends it.
+    // A pause after the turn began opens the closing step, then ends the turn.
     serve_hold_at(&e, "2030-01-01T11:00:00Z", None);
     prompt(&e, "go on");
     serve_hold_at(&e, "2030-01-01T11:02:00Z", Some("2030-01-01T11:01:00Z"));
     heartbeat_due_again(&e);
+    let (closing, _) = read_tool(&e);
+    assert!(not_halted(&closing), "{closing:?}");
+    assert!(context(&closing, "PostToolUse").contains("closing step"));
     let (reply, _) = read_tool(&e);
     assert_eq!(reply.expect("a halt")["continue"], false);
 }
@@ -2044,9 +2083,11 @@ fn a_turn_told_of_a_hold_is_halted_by_a_later_pause_and_a_turn_without_a_prompt_
     heartbeat_due_again(&e);
     let (reply, _) = read_tool(&e);
     assert!(not_halted(&reply), "{reply:?}");
-    // Paused again during the turn: it ends.
+    // Paused again during the turn: opens closing step, then ends.
     serve_hold_at(&e, "2030-01-01T10:06:00Z", Some("2030-01-01T10:05:00Z"));
     heartbeat_due_again(&e);
+    let (closing, _) = read_tool(&e);
+    assert!(context(&closing, "PostToolUse").contains("closing step"));
     let (reply, _) = read_tool(&e);
     assert_eq!(reply.expect("a halt")["continue"], false);
     assert_eq!(stop(&e), None, "the halted turn ends quietly");
@@ -2054,6 +2095,8 @@ fn a_turn_told_of_a_hold_is_halted_by_a_later_pause_and_a_turn_without_a_prompt_
     // A turn with no prompt of its own (a runtime notification) is halted while held.
     serve_hold_at(&e, "2030-01-01T10:10:00Z", Some("2030-01-01T09:00:00Z"));
     heartbeat_due_again(&e);
+    let (closing, _) = read_tool(&e);
+    assert!(context(&closing, "PostToolUse").contains("closing step"));
     let (reply, _) = read_tool(&e);
     assert_eq!(reply.expect("a halt")["continue"], false);
 }
@@ -2117,11 +2160,14 @@ fn a_subagent_of_a_turn_the_user_unblocked_works_on_through_the_hold() {
         assert!(text.contains("began while held and went on"), "{text}");
         assert!(!text.contains("-> stop"), "no refusal hold line: {text}");
     }
-    // The subagent's heartbeat leaves the agent's own: a turn with no prompt still halts.
+    // The subagent's heartbeat leaves the agent's own: a turn with no prompt still halts
+    // (closing step first, then halt).
     let snapshots = e.stub.requests_to("GET /v1/snapshot").len();
+    let (closing, _) = read_tool(&e);
+    assert!(context(&closing, "PostToolUse").contains("closing step"));
+    assert_eq!(e.stub.requests_to("GET /v1/snapshot").len(), snapshots + 1);
     let (reply, _) = read_tool(&e);
     assert_eq!(reply.expect("the parent's halt")["continue"], false);
-    assert_eq!(e.stub.requests_to("GET /v1/snapshot").len(), snapshots + 1);
     // A foreground subagent runs within the turn that launched it, so that turn decides.
     prompt(&e, "and the docs");
     heartbeat_due_again(&e);
@@ -2145,6 +2191,8 @@ fn a_subagent_of_a_turn_the_user_did_not_unblock_is_held() {
     launch_background(&e, "a-review");
     serve_hold_at(&e, "2030-01-01T10:06:00Z", Some("2030-01-01T10:05:00Z"));
     heartbeat_due_again(&e);
+    let (closing, _) = read_tool(&e);
+    assert!(context(&closing, "PostToolUse").contains("closing step"));
     let (reply, _) = read_tool(&e);
     assert_eq!(reply.expect("the parent's halt")["continue"], false);
     heartbeat_due_again(&e);
@@ -2425,6 +2473,11 @@ fn the_weekly_usage_at_the_reserve_stops_a_running_turn_with_a_usage_reason() {
     snap.held_by = vec!["factory".parse().unwrap()];
     snap.held_for_usage = true;
     e.stub.on("GET /v1/snapshot", snap);
+    let (closing, _) = read_tool(&e);
+    assert!(
+        context(&closing, "PostToolUse").contains("closing step"),
+        "{closing:?}"
+    );
     let (reply, _) = read_tool(&e);
     let reply = reply.expect("a halt");
     assert_eq!(reply["continue"], false, "{reply}");
@@ -2446,8 +2499,18 @@ fn a_paused_board_stops_a_running_turn_and_only_tells_a_new_one() {
     serve_hold(&e, false);
     prompt(&e, "go");
 
-    // The board is paused while the turn runs: its next heartbeat ends it.
+    // The board is paused while the turn runs: its next heartbeat opens the closing step,
+    // and the following non-closing tool / heartbeat ends it.
     serve_hold(&e, true);
+    let (closing, _) = read_tool(&e);
+    assert!(not_halted(&closing), "{closing:?}");
+    let closing_ctx = context(&closing, "PostToolUse");
+    assert!(
+        closing_ctx.contains("factory paused")
+            && closing_ctx.contains("closing step")
+            && closing_ctx.contains("handoff_set"),
+        "{closing_ctx}"
+    );
     let (reply, _) = read_tool(&e);
     let reply = reply.expect("a halt");
     assert_eq!(reply["continue"], false, "{reply}");
@@ -2456,10 +2519,10 @@ fn a_paused_board_stops_a_running_turn_and_only_tells_a_new_one() {
         reason.contains("factory paused") && reason.contains("board resume"),
         "{reason}"
     );
-    assert_eq!(
-        e.stub.requests_to(&state_path()).last().unwrap().body["state"],
-        "idle"
-    );
+    let last_state = e.stub.requests_to(&state_path()).pop().unwrap().body;
+    assert_eq!(last_state["state"], "idle");
+    assert_eq!(last_state["stop"]["closing_step_ran"], true);
+    assert_eq!(last_state["stop"]["boards"], json!(["factory"]));
     // A runtime that went on anyway (a subagent's tool call) is halted again, with no
     // handoff reminder: the halt is all it says.
     heartbeat_due_again(&e);
@@ -5750,6 +5813,227 @@ fn paused_board_launch_hook_refuses_t3_delegate_agent_and_invoke_subagent_and_ke
     assert!(refused_launches(&e).is_empty());
 }
 
+#[test]
+fn paused_board_launch_hook_respects_held_by_slugs_prefers_paused_task_and_unwraps_wrappers() {
+    let paused_board = |slug: &str| {
+        let mut board = board_fixture(slug, &[]);
+        board.status = board_proto::BoardStatus::Paused;
+        board.paused_at = Some(at());
+        board
+    };
+
+    // 1. An agent with `local_agent.held = true` on an active board (e.g. usage hard-line
+    //    hold or coordinator stand-down on `active`) is NOT refused when an unrelated board
+    //    `paused-other` is paused.
+    for stood_down_only in [false, true] {
+        let e = env();
+        e.agent_ok();
+        let mut snap = snapshot_fixture(SnapshotKind::Delta, "hold: active", 2);
+        snap.held_by = vec!["active".parse().unwrap()];
+        if stood_down_only {
+            snap.stood_down = vec![board_proto::StoodDownHold {
+                board: "active".parse().unwrap(),
+                reason: "another coordinator took over".to_owned(),
+            }];
+        } else {
+            snap.held_for_usage = true;
+        }
+        e.stub.on("GET /v1/snapshot", snap);
+        prompt(&e, "keep working on active");
+
+        e.stub.on(
+            "GET /v1/boards",
+            vec![board_fixture("active", &[]), paused_board("paused-other")],
+        );
+        let mut active_task = task_fixture("active-1", "Active work");
+        active_task.board = "active".parse().unwrap();
+        active_task.status = TaskStatus::Doing;
+        e.stub.on("GET /v1/tasks", vec![active_task]);
+
+        let (reply, text) = e.hook(
+            "pre-tool-use",
+            "claude",
+            launch(
+                &e,
+                "mcp__t3-code__t3_thread_launch",
+                json!({"title": "Active child", "message": "Do active work."}),
+            ),
+        );
+        assert_eq!(
+            (reply, text.as_str()),
+            (None, ""),
+            "stood_down_only={stood_down_only}: unrelated paused board must not refuse active-board launch"
+        );
+        assert!(refused_launches(&e).is_empty());
+    }
+
+    // 2. Delegated child with `local_agent.held_by = ["paused-b"]` (when both `paused-a` and
+    //    `paused-b` are paused and the child has no doing tasks) is refused citing `paused-b`,
+    //    not `paused-a`.
+    {
+        let e = env();
+        e.agent_ok();
+        let mut snap = snapshot_fixture(SnapshotKind::Delta, "hold: paused-b", 3);
+        snap.held_by = vec!["paused-b".parse().unwrap()];
+        e.stub.on("GET /v1/snapshot", snap);
+        prompt(&e, "delegated child turn");
+
+        e.stub.on(
+            "GET /v1/boards",
+            vec![paused_board("paused-a"), paused_board("paused-b")],
+        );
+        e.stub.on("GET /v1/tasks", Vec::<board_proto::Task>::new());
+
+        let (reply, _) = e.hook(
+            "pre-tool-use",
+            "claude",
+            launch(
+                &e,
+                "mcp__t3-code__t3_thread_launch",
+                json!({"title": "Grandchild", "message": "More work."}),
+            ),
+        );
+        let reason = reply.expect("refusal")["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            reason.contains("paused-b") && !reason.contains("paused-a"),
+            "must cite paused-b from held_by, not paused_boards.first(): {reason}"
+        );
+    }
+
+    // 3. When the agent has doing tasks on both an active board (first) and the paused board
+    //    (second), `check_paused` posts the refusal note on the paused board's doing task.
+    {
+        let e = env();
+        e.stub.on(
+            "GET /v1/boards",
+            vec![board_fixture("active", &[]), paused_board("factory")],
+        );
+        let mut active_task = task_fixture("active-1", "Active work");
+        active_task.board = "active".parse().unwrap();
+        active_task.status = TaskStatus::Doing;
+        let mut paused_task = task_fixture("factory-4", "Paused work");
+        paused_task.board = "factory".parse().unwrap();
+        paused_task.status = TaskStatus::Doing;
+        e.stub.on("GET /v1/tasks", vec![active_task, paused_task]);
+        e.stub.on(
+            "POST /v1/tasks/factory-4/notes",
+            json!({
+                "id": 95, "task": "factory-4", "agent": CLAUDE_AGENT, "kind": "note",
+                "text": "x", "at": at(),
+            }),
+        );
+
+        let (reply, _) = e.hook(
+            "pre-tool-use",
+            "claude",
+            launch(
+                &e,
+                "Agent",
+                json!({"description": "Subagent", "prompt": "Search."}),
+            ),
+        );
+        let reason = reply.expect("refusal")["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            reason.contains("Note #95 on factory-4"),
+            "must prefer doing task on paused.slug: {reason}"
+        );
+        assert!(
+            e.stub
+                .requests_to("POST /v1/tasks/active-1/notes")
+                .is_empty()
+        );
+        assert_eq!(
+            e.stub.requests_to("POST /v1/tasks/factory-4/notes").len(),
+            1
+        );
+    }
+
+    // 4. Antigravity `call_mcp_tool` -> `t3_thread_launch` and `tool_call` -> `delegate_task`
+    //    are refused on a paused board, save the full wrapper `tool_input` in refused-launches/,
+    //    and quote the unwrapped title in the doing task note.
+    for (tool_name, args, expected_title) in [
+        (
+            "call_mcp_tool",
+            json!({
+                "ServerName": "t3-code",
+                "ToolName": "t3_thread_launch",
+                "Arguments": { "title": "Wrapped AGY launch", "message": "Run child." }
+            }),
+            "Wrapped AGY launch",
+        ),
+        (
+            "tool_call",
+            json!({
+                "name": "delegate_task",
+                "arguments": { "title": "Deferred AGY delegate", "task": "Run delegate." }
+            }),
+            "Deferred AGY delegate",
+        ),
+    ] {
+        let e = env();
+        e.stub.on("GET /v1/boards", vec![paused_board("factory")]);
+        let mut doing = task_fixture("factory-4", "Paused AGY work");
+        doing.status = TaskStatus::Doing;
+        e.stub.on("GET /v1/tasks", vec![doing]);
+        e.stub.on(
+            "POST /v1/tasks/factory-4/notes",
+            json!({
+                "id": 96, "task": "factory-4", "agent": AGY_AGENT, "kind": "note",
+                "text": "x", "at": at(),
+            }),
+        );
+
+        let (reply, _) = e.hook(
+            "pre-tool-use",
+            "antigravity",
+            agy_base(
+                &e,
+                "PreToolUse",
+                json!({
+                    "toolCall": {
+                        "id": "call-wrap-1",
+                        "name": tool_name,
+                        "args": args,
+                    }
+                }),
+            ),
+        );
+        let reply = reply.unwrap_or_else(|| panic!("no Antigravity deny for {tool_name}"));
+        assert_eq!(reply["decision"], "deny", "{tool_name}: {reply}");
+        let reason = reply["reason"].as_str().unwrap();
+        assert!(
+            reason.contains("factory") && reason.contains("paused"),
+            "{tool_name}: {reason}"
+        );
+        assert!(
+            reason.contains("Note #96 on factory-4"),
+            "{tool_name}: {reason}"
+        );
+
+        let kept = refused_launches(&e);
+        assert_eq!(kept.len(), 1, "{tool_name}");
+        assert_eq!(
+            kept[0]["input"], args,
+            "{tool_name} must save full tool_input"
+        );
+        assert_eq!(kept[0]["tool"], tool_name, "{tool_name}");
+
+        let notes = e.stub.requests_to("POST /v1/tasks/factory-4/notes");
+        assert_eq!(notes.len(), 1, "{tool_name}");
+        let note_text = notes[0].body["text"].as_str().unwrap();
+        assert!(
+            note_text.contains(expected_title),
+            "{tool_name} note must quote unwrapped title: {note_text}"
+        );
+    }
+}
+
 const AGY_SESSION: &str = "conv-agy-1";
 const AGY_AGENT: &str = "antigravity:conv-agy-1";
 
@@ -5816,7 +6100,7 @@ fn antigravity_post_tool_use_halt_is_proto_valid_and_stops_on_pre_tool_use_and_p
     assert_eq!(reply, Some(json!({})));
 
     // Board is paused mid-turn: PostToolUse heartbeat must emit proto-valid `{}` (no
-    // unknown `injectSteps` or `terminationBehavior`) and mark the agent idle.
+    // unknown `injectSteps` or `terminationBehavior`) and open the closing step.
     serve_hold_at(&e, "2030-01-01T10:02:00Z", Some("2030-01-01T10:01:00Z"));
     let (reply, _) = e.hook(
         "post-tool-use",
@@ -5833,12 +6117,9 @@ fn antigravity_post_tool_use_halt_is_proto_valid_and_stops_on_pre_tool_use_and_p
         "PostToolHookResult accepts only empty JSON: {}",
         e.ran()
     );
-    assert_eq!(
-        e.stub.requests_to(&agy_state_path()).last().unwrap().body["state"],
-        "idle"
-    );
 
-    // Any tool call attempted while halted is immediately denied on PreToolUse.
+    // Non-closing tool calls are immediately denied on PreToolUse, while board write tools
+    // (`handoff_set`, `task_note`, `task_add`) pass during the closing step.
     let (reply, _) = e.hook(
         "pre-tool-use",
         "antigravity",
@@ -5855,9 +6136,7 @@ fn antigravity_post_tool_use_halt_is_proto_valid_and_stops_on_pre_tool_use_and_p
         "{deny}"
     );
 
-    // The next mid-turn PreInvocation terminates the turn with an errorMessage even though
-    // Antigravity increases initialNumSteps on every model invocation within the same turn.
-    let states_before = e.stub.requests_to(&agy_state_path()).len();
+    // First mid-turn PreInvocation delivers the closing-step hold message.
     let (reply, _) = e.hook(
         "user-prompt-submit",
         "antigravity",
@@ -5865,6 +6144,22 @@ fn antigravity_post_tool_use_halt_is_proto_valid_and_stops_on_pre_tool_use_and_p
             &e,
             "PreInvocation",
             json!({"initialNumSteps": 7, "invocationNum": 1, "lastUserInput": "continue"}),
+        ),
+    );
+    assert!(
+        agy_system_message(&reply).contains("closing step"),
+        "first mid-turn PreInvocation delivers closing step: {reply:?}"
+    );
+
+    // The next mid-turn PreInvocation terminates the turn with an errorMessage and marks
+    // the agent idle with a stop record even though Antigravity increases initialNumSteps.
+    let (reply, _) = e.hook(
+        "user-prompt-submit",
+        "antigravity",
+        agy_base(
+            &e,
+            "PreInvocation",
+            json!({"initialNumSteps": 9, "invocationNum": 2, "lastUserInput": "continue"}),
         ),
     );
     let halt = reply.expect("PreInvocation halt");
@@ -5876,11 +6171,9 @@ fn antigravity_post_tool_use_halt_is_proto_valid_and_stops_on_pre_tool_use_and_p
             .contains("factory paused"),
         "{halt}"
     );
-    assert_eq!(
-        e.stub.requests_to(&agy_state_path()).len(),
-        states_before,
-        "pending halt does not flip the idle agent back to running"
-    );
+    let last_state = e.stub.requests_to(&agy_state_path()).pop().unwrap().body;
+    assert_eq!(last_state["state"], "idle");
+    assert_eq!(last_state["stop"]["closing_step_ran"], true);
 
     // Stop clears the turn hold.
     let (reply, _) = e.hook("stop", "antigravity", agy_base(&e, "Stop", json!({})));
@@ -5938,8 +6231,8 @@ fn antigravity_mid_turn_pre_invocation_halts_newly_paused_board() {
     );
 
     // Board pauses before the next 60s PostToolUse heartbeat: mid-turn PreInvocation catches
-    // it directly and terminates the turn without overwriting turn_seen_at, even though
-    // initialNumSteps grew after the first model call's tool executions.
+    // it directly, opens the closing step on invocation 1, and terminates on invocation 2
+    // without overwriting turn_seen_at.
     serve_hold_at(&e, "2030-01-01T10:00:20Z", Some("2030-01-01T10:00:10Z"));
     let (reply, _) = e.hook(
         "user-prompt-submit",
@@ -5948,6 +6241,19 @@ fn antigravity_mid_turn_pre_invocation_halts_newly_paused_board() {
             &e,
             "PreInvocation",
             json!({"initialNumSteps": 8, "invocationNum": 1, "lastUserInput": "work"}),
+        ),
+    );
+    assert!(
+        agy_system_message(&reply).contains("closing step"),
+        "expected closing step system message: {reply:?}"
+    );
+    let (reply, _) = e.hook(
+        "user-prompt-submit",
+        "antigravity",
+        agy_base(
+            &e,
+            "PreInvocation",
+            json!({"initialNumSteps": 10, "invocationNum": 2, "lastUserInput": "work"}),
         ),
     );
     let halt = reply.expect("mid-turn PreInvocation halt");
@@ -6092,7 +6398,8 @@ fn antigravity_mid_turn_anchors_turn_seen_at_after_offline_invocation_zero() {
         "already-paused board must not halt once mid-turn recovery anchored turn_seen_at: {reply:?}"
     );
 
-    // A genuine new pause AFTER the anchored turn_seen_at (10:00:10Z) still halts mid-turn.
+    // A genuine new pause AFTER the anchored turn_seen_at (10:00:10Z) opens the closing step
+    // and then halts on the following mid-turn invocation.
     serve_hold_at(&e, "2030-01-01T10:00:40Z", Some("2030-01-01T10:00:30Z"));
     let (reply, _) = e.hook(
         "user-prompt-submit",
@@ -6101,6 +6408,19 @@ fn antigravity_mid_turn_anchors_turn_seen_at_after_offline_invocation_zero() {
             &e,
             "PreInvocation",
             json!({"initialNumSteps": 14, "invocationNum": 3, "lastUserInput": "work"}),
+        ),
+    );
+    assert!(
+        agy_system_message(&reply).contains("closing step"),
+        "{reply:?}"
+    );
+    let (reply, _) = e.hook(
+        "user-prompt-submit",
+        "antigravity",
+        agy_base(
+            &e,
+            "PreInvocation",
+            json!({"initialNumSteps": 16, "invocationNum": 4, "lastUserInput": "work"}),
         ),
     );
     let halt = reply.expect("new pause after anchored turn_seen_at must halt");
@@ -6226,10 +6546,53 @@ fn antigravity_background_stop_does_not_falsely_halt_on_preexisting_pause() {
         ),
     );
     assert_eq!(reply, Some(json!({})), "{}", e.ran());
+    let (reply, _) = e.hook(
+        "pre-tool-use",
+        "antigravity",
+        agy_base(
+            &e,
+            "PreToolUse",
+            json!({"toolCall": {"id": "call-bg-deny", "name": "run_command", "args": {"CommandLine": "ls"}}}),
+        ),
+    );
+    assert_eq!(
+        reply.as_ref().and_then(|v| v["decision"].as_str()),
+        Some("deny"),
+        "a genuine new pause after turn start must open closing step and deny non-closing tools: {reply:?}"
+    );
+    let (reply, _) = e.hook(
+        "user-prompt-submit",
+        "antigravity",
+        agy_base(
+            &e,
+            "PreInvocation",
+            json!({"initialNumSteps": 8, "invocationNum": 1, "lastUserInput": "continue please"}),
+        ),
+    );
+    assert!(
+        agy_system_message(&reply).contains("closing step"),
+        "{reply:?}"
+    );
+    let (reply, _) = e.hook(
+        "user-prompt-submit",
+        "antigravity",
+        agy_base(
+            &e,
+            "PreInvocation",
+            json!({"initialNumSteps": 9, "invocationNum": 2, "lastUserInput": "continue please"}),
+        ),
+    );
+    assert_eq!(
+        reply
+            .as_ref()
+            .and_then(|v| v["terminationBehavior"].as_str()),
+        Some("terminate"),
+        "a genuine new pause after turn start must terminate after closing step: {reply:?}"
+    );
     assert_eq!(
         e.stub.requests_to(&agy_state_path()).last().unwrap().body["state"],
         "idle",
-        "a genuine new pause after turn start must still halt after background Stop: {}",
+        "a genuine new pause after turn start must still mark idle after closing step: {}",
         e.ran()
     );
 }
@@ -6436,12 +6799,6 @@ fn t3_scheduled_thread_is_exempt_from_pause_usage_and_notification_holds() {
         &t3_env,
     );
     assert_eq!(reply, Some(json!({})), "{}", e.ran());
-    assert_eq!(
-        e.stub.requests_to(&sched_state_path).last().unwrap().body["state"],
-        "idle",
-        "coordinator stand-down must still halt a scheduled thread: {}",
-        e.ran()
-    );
     let (reply, _) = e.hook_env(
         "pre-tool-use",
         "antigravity",
@@ -6452,7 +6809,7 @@ fn t3_scheduled_thread_is_exempt_from_pause_usage_and_notification_holds() {
         ),
         &t3_env,
     );
-    let pre = reply.expect("stand-down pending_halt must deny PreToolUse");
+    let pre = reply.expect("stand-down closing step must deny PreToolUse");
     assert_eq!(pre["decision"], "deny", "{pre}");
     assert!(
         pre["reason"]
@@ -6471,8 +6828,28 @@ fn t3_scheduled_thread_is_exempt_from_pause_usage_and_notification_holds() {
         ),
         &t3_env,
     );
-    let halt = reply.expect("stand-down pending_halt must terminate mid-turn PreInvocation");
+    assert!(
+        agy_system_message(&reply).contains("closing step"),
+        "stand-down delivers closing step before terminating: {reply:?}"
+    );
+    let (reply, _) = e.hook_env(
+        "user-prompt-submit",
+        "antigravity",
+        agy_base(
+            &e,
+            "PreInvocation",
+            json!({"initialNumSteps": 23, "invocationNum": 2, "lastUserInput": "Daily upstream sync"}),
+        ),
+        &t3_env,
+    );
+    let halt = reply.expect("stand-down must terminate mid-turn PreInvocation after closing step");
     assert_eq!(halt["terminationBehavior"], "terminate", "{halt}");
+    assert_eq!(
+        e.stub.requests_to(&sched_state_path).last().unwrap().body["state"],
+        "idle",
+        "coordinator stand-down must still halt a scheduled thread: {}",
+        e.ran()
+    );
 }
 
 #[test]
@@ -9418,5 +9795,460 @@ fn board_and_nested_hook_helpers_clear_managed_hook_env_by_default() {
             Some(None),
             "nested_hook_command must clear inherited BOARD_MANAGED"
         );
+    }
+}
+
+#[test]
+fn closing_step_allows_board_writes_and_refuses_every_other_tool_then_records_stop() {
+    let e = env();
+    nothing_doing(&e);
+    serve_hold_at(&e, "2030-01-01T10:00:00Z", None);
+    prompt(&e, "work on task");
+
+    // Seed a cached T3 link for this session so the stop record carries the thread link.
+    let link = "https://app.t3.codes/threads/env1/claude-closing-test";
+    let sess = board::state::SessionLocal {
+        t3_link: Some(link.to_owned()),
+        ..Default::default()
+    };
+    board::state::save_session(
+        &board::config::Home::at(e.home.clone()),
+        board_proto::Runtime::Claude,
+        SESSION,
+        &sess,
+    )
+    .unwrap();
+
+    // Board pauses mid-turn: PostToolUse heartbeat opens the closing step with a hold message
+    // telling the agent to write its handoff and file each unfiled finding.
+    serve_hold_at(&e, "2030-01-01T10:02:00Z", Some("2030-01-01T10:01:00Z"));
+    heartbeat_due_again(&e);
+    let (reply, _) = read_tool(&e);
+    assert!(
+        not_halted(&reply),
+        "first halt opens closing step: {reply:?}"
+    );
+    let msg = context(&reply, "PostToolUse");
+    assert!(msg.contains("factory paused"), "{msg}");
+    assert!(msg.contains("handoff_set"), "{msg}");
+    assert!(msg.contains("task_note"), "{msg}");
+    assert!(msg.contains("task_add"), "{msg}");
+    assert!(msg.contains("unfiled finding"), "{msg}");
+
+    // During the closing step, handoff_set, task_note, and task_add pass PreToolUse
+    // (both MCP-prefixed and bare names) and their PostToolUse calls do not halt early.
+    for allowed in [
+        "mcp__board__handoff_set",
+        "mcp__board__task_note",
+        "mcp__board__task_add",
+        "handoff_set",
+        "task_note",
+        "task_add",
+    ] {
+        let (pre, raw) = e.hook(
+            "pre-tool-use",
+            "claude",
+            e.with(
+                "PreToolUse",
+                json!({"tool_name": allowed, "tool_input": {}}),
+            ),
+        );
+        assert_eq!(
+            pre, None,
+            "{allowed} must pass closing step PreToolUse: {raw}"
+        );
+        let (post, _) = e.hook(
+            "post-tool-use",
+            "claude",
+            e.with(
+                "PostToolUse",
+                json!({"tool_name": allowed, "tool_input": {}}),
+            ),
+        );
+        assert!(
+            not_halted(&post),
+            "{allowed} PostToolUse must not halt early: {post:?}"
+        );
+    }
+
+    // Every other tool is refused during the closing step.
+    for refused in [
+        "Bash",
+        "Read",
+        "Edit",
+        "Write",
+        "Grep",
+        "mcp__board__task_claim",
+        "mcp__board__task_update",
+        "mcp__board__task_done",
+        "mcp__board__board_snapshot",
+        "mcp__t3-code__delegate_task",
+        "mcp__t3-code__t3_thread_launch",
+    ] {
+        let (pre, raw) = e.hook(
+            "pre-tool-use",
+            "claude",
+            e.with(
+                "PreToolUse",
+                json!({"tool_name": refused, "tool_input": {"command": "ls"}}),
+            ),
+        );
+        let pre = pre.unwrap_or_else(|| panic!("{refused} must be refused: {raw}"));
+        assert_eq!(
+            pre["hookSpecificOutput"]["permissionDecision"], "deny",
+            "{refused}: {pre}"
+        );
+        let reason = pre["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap();
+        assert!(
+            reason.contains("handoff_set")
+                && reason.contains("task_note")
+                && reason.contains("task_add"),
+            "{refused}: {reason}"
+        );
+    }
+
+    // When the agent finishes its closing step and stops, Stop sends the stop record once.
+    assert_eq!(stop(&e), None);
+    let stop_posts: Vec<Value> = e
+        .stub
+        .requests_to(&state_path())
+        .into_iter()
+        .filter(|r| !r.body["stop"].is_null())
+        .map(|r| r.body)
+        .collect();
+    assert_eq!(stop_posts.len(), 1, "{stop_posts:?}");
+    assert_eq!(stop_posts[0]["state"], "idle");
+    assert_eq!(stop_posts[0]["stop"]["cause"], "factory paused");
+    assert_eq!(stop_posts[0]["stop"]["closing_step_ran"], true);
+    assert_eq!(stop_posts[0]["stop"]["thread_link"], link);
+    assert_eq!(stop_posts[0]["stop"]["boards"], json!(["factory"]));
+    assert!(stop_posts[0]["stop"]["at"].as_str().is_some());
+
+    // After Stop, a new turn is not stuck in the closing step.
+    serve_hold_at(&e, "2030-01-01T10:05:00Z", None);
+    prompt(&e, "resumed work");
+    let (pre, _) = e.hook(
+        "pre-tool-use",
+        "claude",
+        e.with(
+            "PreToolUse",
+            json!({"tool_name": "Bash", "tool_input": {"command": "ls"}}),
+        ),
+    );
+    assert_eq!(pre, None, "Bash must be allowed again in a new turn");
+}
+
+#[test]
+fn antigravity_closing_step_allows_board_writes_refuses_others_and_records_stop() {
+    let e = env();
+    e.stub.on(
+        "POST /v1/agents",
+        agent_fixture(AGY_AGENT, DEVICE, AgentState::Running),
+    );
+    e.stub.on(
+        &agy_state_path(),
+        agent_fixture(AGY_AGENT, DEVICE, AgentState::Running),
+    );
+    let link = "https://app.t3.codes/threads/env1/agy-closing-test";
+    board::state::save_session(
+        &board::config::Home::at(e.home.clone()),
+        board_proto::Runtime::Antigravity,
+        AGY_SESSION,
+        &board::state::SessionLocal {
+            t3_link: Some(link.to_owned()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Start turn while active, then pause mid-turn.
+    serve_hold_at(&e, "2030-01-01T10:00:00Z", None);
+    e.hook(
+        "user-prompt-submit",
+        "antigravity",
+        agy_base(
+            &e,
+            "PreInvocation",
+            json!({"initialNumSteps": 2, "lastUserInput": "work"}),
+        ),
+    );
+    serve_hold_at(&e, "2030-01-01T10:02:00Z", Some("2030-01-01T10:01:00Z"));
+    let (reply, _) = e.hook(
+        "user-prompt-submit",
+        "antigravity",
+        agy_base(
+            &e,
+            "PreInvocation",
+            json!({"initialNumSteps": 5, "invocationNum": 1, "lastUserInput": "work"}),
+        ),
+    );
+    let msg = agy_system_message(&reply);
+    assert!(
+        msg.contains("closing step")
+            && msg.contains("handoff_set")
+            && msg.contains("task_note")
+            && msg.contains("task_add"),
+        "{msg}"
+    );
+
+    // Allowed board writes pass PreToolUse in both eager and lazy `call_mcp_tool` forms.
+    for tool_call in [
+        json!({"id": "c1", "name": "mcp_board_handoff_set", "args": {}}),
+        json!({"id": "c2", "name": "mcp_board_task_note", "args": {}}),
+        json!({"id": "c3", "name": "mcp_board_task_add", "args": {}}),
+        json!({"id": "c4", "name": "call_mcp_tool", "args": {"ServerName": "board", "ToolName": "handoff_set", "Arguments": {}}}),
+        json!({"id": "c5", "name": "call_mcp_tool", "args": {"ServerName": "board", "ToolName": "task_note", "Arguments": {}}}),
+        json!({"id": "c6", "name": "call_mcp_tool", "args": {"ServerName": "board", "ToolName": "task_add", "Arguments": {}}}),
+    ] {
+        let (pre, _) = e.hook(
+            "pre-tool-use",
+            "antigravity",
+            agy_base(&e, "PreToolUse", json!({"toolCall": tool_call})),
+        );
+        assert_eq!(pre, Some(json!({"decision": "allow"})), "{tool_call}");
+    }
+
+    // Every other tool (including other board tools and other MCP servers) is denied.
+    for tool_call in [
+        json!({"id": "d1", "name": "run_command", "args": {"CommandLine": "ls"}}),
+        json!({"id": "d2", "name": "edit_file", "args": {"Path": "/x"}}),
+        json!({"id": "d3", "name": "read_file", "args": {"Path": "/x"}}),
+        json!({"id": "d4", "name": "call_mcp_tool", "args": {"ServerName": "board", "ToolName": "task_claim", "Arguments": {}}}),
+        json!({"id": "d5", "name": "call_mcp_tool", "args": {"ServerName": "other", "ToolName": "task_note", "Arguments": {}}}),
+        json!({"id": "d6", "name": "mcp_t3-code_delegate_task", "args": {}}),
+    ] {
+        let (pre, _) = e.hook(
+            "pre-tool-use",
+            "antigravity",
+            agy_base(&e, "PreToolUse", json!({"toolCall": tool_call})),
+        );
+        assert_eq!(
+            pre.as_ref().and_then(|v| v["decision"].as_str()),
+            Some("deny"),
+            "{tool_call}: {pre:?}"
+        );
+    }
+
+    // Next mid-turn PreInvocation terminates the turn and records the stop once.
+    let (reply, _) = e.hook(
+        "user-prompt-submit",
+        "antigravity",
+        agy_base(
+            &e,
+            "PreInvocation",
+            json!({"initialNumSteps": 10, "invocationNum": 2, "lastUserInput": "work"}),
+        ),
+    );
+    assert_eq!(
+        reply
+            .as_ref()
+            .and_then(|v| v["terminationBehavior"].as_str()),
+        Some("terminate"),
+        "{reply:?}"
+    );
+    // Subsequent Stop must NOT send a duplicate stop record.
+    let (reply, _) = e.hook("stop", "antigravity", agy_base(&e, "Stop", json!({})));
+    assert_eq!(reply, Some(json!({"decision": "allow"})));
+
+    let stop_posts: Vec<Value> = e
+        .stub
+        .requests_to(&agy_state_path())
+        .into_iter()
+        .filter(|r| !r.body["stop"].is_null())
+        .map(|r| r.body)
+        .collect();
+    assert_eq!(
+        stop_posts.len(),
+        1,
+        "must record stop exactly once: {stop_posts:?}"
+    );
+    assert_eq!(stop_posts[0]["state"], "idle");
+    assert_eq!(stop_posts[0]["stop"]["cause"], "factory paused");
+    assert_eq!(stop_posts[0]["stop"]["closing_step_ran"], true);
+    assert_eq!(stop_posts[0]["stop"]["thread_link"], link);
+    assert_eq!(stop_posts[0]["stop"]["boards"], json!(["factory"]));
+}
+
+#[test]
+fn antigravity_closing_step_offline_halt_preserves_stop_record_for_stop_retry() {
+    let e = env();
+    e.stub.on(
+        "POST /v1/agents",
+        agent_fixture(AGY_AGENT, DEVICE, AgentState::Running),
+    );
+    e.stub.on(
+        &agy_state_path(),
+        agent_fixture(AGY_AGENT, DEVICE, AgentState::Running),
+    );
+    let link = "https://app.t3.codes/threads/env1/agy-offline-retry";
+    board::state::save_session(
+        &board::config::Home::at(e.home.clone()),
+        board_proto::Runtime::Antigravity,
+        AGY_SESSION,
+        &board::state::SessionLocal {
+            t3_link: Some(link.to_owned()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Start turn active, then pause mid-turn so PreInvocation opens the closing step.
+    serve_hold_at(&e, "2030-01-01T10:00:00Z", None);
+    e.hook(
+        "user-prompt-submit",
+        "antigravity",
+        agy_base(
+            &e,
+            "PreInvocation",
+            json!({"initialNumSteps": 2, "lastUserInput": "work"}),
+        ),
+    );
+    serve_hold_at(&e, "2030-01-01T10:02:00Z", Some("2030-01-01T10:01:00Z"));
+    let (reply, _) = e.hook(
+        "user-prompt-submit",
+        "antigravity",
+        agy_base(
+            &e,
+            "PreInvocation",
+            json!({"initialNumSteps": 5, "invocationNum": 1, "lastUserInput": "work"}),
+        ),
+    );
+    assert!(agy_system_message(&reply).contains("closing step"));
+
+    // Next mid-turn PreInvocation fails to reach the server on `set_state_update` (502 -> offline()).
+    // It must still terminate the turn, WITHOUT marking `stop_recorded=true` or dropping `closing_step`.
+    e.stub.clear();
+    e.stub.on_status(&agy_state_path(), 502, "bad gateway");
+    let (reply, _) = e.hook(
+        "user-prompt-submit",
+        "antigravity",
+        agy_base(
+            &e,
+            "PreInvocation",
+            json!({"initialNumSteps": 10, "invocationNum": 2, "lastUserInput": "work"}),
+        ),
+    );
+    assert_eq!(
+        reply
+            .as_ref()
+            .and_then(|v| v["terminationBehavior"].as_str()),
+        Some("terminate"),
+        "offline fallback must still halt the turn: {reply:?}"
+    );
+
+    // Server recovers before `Stop` runs: `Stop` must retry and deliver the stop record.
+    let _ = std::fs::remove_file(e.home.join("state/offline.json"));
+    e.stub.clear();
+    e.stub.on(
+        &agy_state_path(),
+        agent_fixture(AGY_AGENT, DEVICE, AgentState::Idle),
+    );
+    let (reply, _) = e.hook("stop", "antigravity", agy_base(&e, "Stop", json!({})));
+    assert_eq!(reply, Some(json!({"decision": "allow"})));
+
+    let stop_posts: Vec<Value> = e
+        .stub
+        .requests_to(&agy_state_path())
+        .into_iter()
+        .filter(|r| !r.body["stop"].is_null())
+        .map(|r| r.body)
+        .collect();
+    assert_eq!(
+        stop_posts.len(),
+        1,
+        "Stop must retry recording the stop after offline PreInvocation halt: {stop_posts:?}"
+    );
+    assert_eq!(stop_posts[0]["state"], "idle");
+    assert_eq!(stop_posts[0]["stop"]["cause"], "factory paused");
+    assert_eq!(stop_posts[0]["stop"]["closing_step_ran"], true);
+    assert_eq!(stop_posts[0]["stop"]["thread_link"], link);
+    assert_eq!(stop_posts[0]["stop"]["boards"], json!(["factory"]));
+}
+
+#[test]
+fn claude_closing_step_failed_post_tool_use_preserves_stop_record_for_stop_retry() {
+    // 1. Non-closing tool branch in `post_tool_use`: transient failure on `set_state_update`
+    //    must leave `stop_recorded=false` so `Stop` retries recording the stop.
+    {
+        let e = env();
+        nothing_doing(&e);
+        serve_hold_at(&e, "2030-01-01T10:00:00Z", None);
+        prompt(&e, "work on task");
+
+        serve_hold_at(&e, "2030-01-01T10:02:00Z", Some("2030-01-01T10:01:00Z"));
+        heartbeat_due_again(&e);
+        let (reply, _) = read_tool(&e);
+        assert!(not_halted(&reply));
+
+        e.stub.clear();
+        e.stub
+            .once_error(&state_path(), 503, "internal", "transient state failure");
+        let _ = read_tool(&e);
+
+        e.stub.clear();
+        assert_eq!(stop(&e), None);
+        let stop_posts: Vec<Value> = e
+            .stub
+            .requests_to(&state_path())
+            .into_iter()
+            .filter(|r| !r.body["stop"].is_null())
+            .map(|r| r.body)
+            .collect();
+        assert_eq!(
+            stop_posts.len(),
+            1,
+            "Stop must retry recording stop after non-closing PostToolUse state failure: {stop_posts:?}"
+        );
+        assert_eq!(stop_posts[0]["stop"]["closing_step_ran"], true);
+    }
+
+    // 2. Heartbeat branch in `post_tool_use` (with an allowed closing-step tool): transient
+    //    failure on `set_state_update` must likewise leave `stop_recorded=false` for `Stop`.
+    {
+        let e = env();
+        nothing_doing(&e);
+        serve_hold_at(&e, "2030-01-01T10:00:00Z", None);
+        prompt(&e, "work on task");
+
+        serve_hold_at(&e, "2030-01-01T10:02:00Z", Some("2030-01-01T10:01:00Z"));
+        heartbeat_due_again(&e);
+        let (reply, _) = read_tool(&e);
+        assert!(not_halted(&reply));
+
+        heartbeat_due_again(&e);
+        e.stub.clear();
+        // `beat_and_fetch` succeeds first (heartbeat POST), then the halt `set_state_update` fails.
+        e.stub.once(
+            &state_path(),
+            agent_fixture(CLAUDE_AGENT, DEVICE, AgentState::Running),
+        );
+        e.stub
+            .once_error(&state_path(), 503, "internal", "transient halt failure");
+        let _ = e.hook(
+            "post-tool-use",
+            "claude",
+            e.with(
+                "PostToolUse",
+                json!({"tool_name": "mcp__board__task_note", "tool_input": {}}),
+            ),
+        );
+
+        e.stub.clear();
+        assert_eq!(stop(&e), None);
+        let stop_posts: Vec<Value> = e
+            .stub
+            .requests_to(&state_path())
+            .into_iter()
+            .filter(|r| !r.body["stop"].is_null())
+            .map(|r| r.body)
+            .collect();
+        assert_eq!(
+            stop_posts.len(),
+            1,
+            "Stop must retry recording stop after heartbeat PostToolUse state failure: {stop_posts:?}"
+        );
+        assert_eq!(stop_posts[0]["stop"]["closing_step_ran"], true);
     }
 }

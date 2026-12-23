@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -17,6 +17,7 @@ use board_proto::{
     ScheduleSource, ScheduleState, ScheduledJobReport, ServiceState, ServiceStatus, Timestamp,
 };
 use chrono::{DateTime, Datelike as _, Local, TimeDelta, TimeZone as _, Timelike as _, Utc};
+use futures_util::stream::{self, StreamExt as _};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
@@ -25,6 +26,20 @@ use tokio::task::JoinHandle;
 use crate::client::{Client, is_endpoint_unsupported};
 use crate::config::{Config, Home, SchedulesConfig, TelemetryConfig};
 use crate::daemon::Shutdown;
+
+/// Default per-command timeout for external host probes (`docker`, `tailscale`, `systemctl`,
+/// `launchctl`, `plutil`, `df`, `sysctl`, `vm_stat`, `crontab`, `journalctl`, and
+/// user-configured `version_probes`). Leaves comfortable headroom inside the 8s
+/// `host.report_now` (`POST /v1/health/refresh`) RPC deadline.
+const PROBE_CMD_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Maximum time to wait for a `SIGKILL`'d probe child to be reaped before falling back to
+/// Tokio's background `kill_on_drop` reaper.
+const PROBE_REAP_GRACE: Duration = Duration::from_secs(1);
+
+/// Maximum concurrent subprocess probes inside a single collector (e.g. `version_probes`,
+/// LaunchAgent plists, launchd services, or failing systemd unit journal tails).
+const PROBE_CONCURRENCY: usize = 8;
 
 /// Built-in Linux OS maintenance timer prefixes classified as [`ScheduleCategory::Os`].
 const DEFAULT_OS_TIMER_PREFIXES: &[&str] = &[
@@ -92,14 +107,90 @@ pub fn load_file_config(path: &Path) -> Result<HostReportFileConfig> {
 }
 
 /// Collects host health and schedules according to `telemetry` and `schedules` configs.
-/// Independent subprocess probes run in parallel on scoped threads.
-pub fn collect(
+/// Independent subprocess probes run concurrently via async [`tokio::process::Command`]
+/// tasks with bounded per-command timeouts and `kill_on_drop(true)`.
+pub async fn collect(
     telemetry: Option<&TelemetryConfig>,
     schedules: Option<&SchedulesConfig>,
     now: Timestamp,
 ) -> CollectedHostReport {
+    collect_with_timeout(telemetry, schedules, now, PROBE_CMD_TIMEOUT).await
+}
+
+async fn collect_with_timeout(
+    telemetry: Option<&TelemetryConfig>,
+    schedules: Option<&SchedulesConfig>,
+    now: Timestamp,
+    cmd_timeout: Duration,
+) -> CollectedHostReport {
     let tel = telemetry.cloned().unwrap_or_default();
     let active_schedules = schedules.filter(|sc| sc.enabled);
+
+    let uptime_fut = collect_uptime_secs(now, cmd_timeout);
+    let resources_fut = async {
+        if tel.resources {
+            collect_host_resources(tel.cpu_cap_slice.as_deref(), cmd_timeout).await
+        } else {
+            None
+        }
+    };
+    let network_fut = async {
+        if tel.tailscale {
+            collect_tailscale_status(cmd_timeout).await
+        } else {
+            None
+        }
+    };
+    let versions_fut = collect_versions(&tel.version_probes, cmd_timeout);
+    let containers_fut = async {
+        if tel.docker {
+            collect_docker_containers(cmd_timeout).await
+        } else {
+            Vec::new()
+        }
+    };
+    let services_fut = collect_services(&tel, now, cmd_timeout);
+
+    let launchd_fut = async {
+        match active_schedules.filter(|sc| sc.launchd) {
+            Some(sc) => Some(collect_launchd_schedules(sc, now, cmd_timeout).await),
+            None => None,
+        }
+    };
+    let systemd_fut = async {
+        match active_schedules.filter(|sc| sc.systemd_timers) {
+            Some(sc) => Some(collect_systemd_timers(sc, cmd_timeout).await),
+            None => None,
+        }
+    };
+    let cron_fut = async {
+        match active_schedules.filter(|sc| sc.crontab) {
+            Some(sc) => Some(collect_crontab_schedules(sc, cmd_timeout).await),
+            None => None,
+        }
+    };
+    let t3_fut = async {
+        let sc = active_schedules?;
+        let db_path = sc.t3_state_db.clone()?;
+        let sc_owned = sc.clone();
+        match tokio::task::spawn_blocking(move || collect_t3_schedules(&db_path, &sc_owned)).await {
+            Ok(Ok(jobs)) => Some(jobs),
+            Ok(Err(err)) => {
+                tracing::debug!(
+                    "reading T3 scheduled_tasks {}: {err:#}",
+                    sc.t3_state_db
+                        .as_deref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default()
+                );
+                None
+            }
+            Err(err) => {
+                tracing::debug!("T3 scheduled_tasks collector task failed: {err}");
+                None
+            }
+        }
+    };
 
     let (
         uptime_secs,
@@ -112,54 +203,18 @@ pub fn collect(
         systemd_jobs,
         cron_jobs,
         t3_jobs,
-    ) = std::thread::scope(|s| {
-        let uptime_h = s.spawn(collect_uptime_secs);
-        let resources_h = tel.resources.then(|| {
-            let cap = tel.cpu_cap_slice.as_deref();
-            s.spawn(move || collect_host_resources(cap))
-        });
-        let network_h = tel.tailscale.then(|| s.spawn(collect_tailscale_status));
-        let versions_h = s.spawn(|| collect_versions(&tel.version_probes));
-        let containers_h = tel.docker.then(|| s.spawn(collect_docker_containers));
-        let services_h = s.spawn(|| collect_services(&tel));
-
-        let launchd_h = active_schedules
-            .filter(|sc| sc.launchd)
-            .map(|sc| s.spawn(move || collect_launchd_schedules(sc, now)));
-        let systemd_h = active_schedules
-            .filter(|sc| sc.systemd_timers)
-            .map(|sc| s.spawn(move || collect_systemd_timers(sc)));
-        let cron_h = active_schedules
-            .filter(|sc| sc.crontab)
-            .map(|sc| s.spawn(move || collect_crontab_schedules(sc)));
-        let t3_h = active_schedules.and_then(|sc| {
-            sc.t3_state_db.as_deref().map(|db_path| {
-                s.spawn(move || match collect_t3_schedules(db_path, sc) {
-                    Ok(jobs) => Some(jobs),
-                    Err(err) => {
-                        tracing::debug!(
-                            "reading T3 scheduled_tasks {}: {err:#}",
-                            db_path.display()
-                        );
-                        None
-                    }
-                })
-            })
-        });
-
-        (
-            uptime_h.join().unwrap_or(None),
-            resources_h.and_then(|h| h.join().unwrap_or(None)),
-            network_h.and_then(|h| h.join().unwrap_or(None)),
-            versions_h.join().unwrap_or_default(),
-            containers_h.map_or_else(Vec::new, |h| h.join().unwrap_or_default()),
-            services_h.join().unwrap_or_default(),
-            launchd_h.map(|h| h.join().unwrap_or_default()),
-            systemd_h.map(|h| h.join().unwrap_or_default()),
-            cron_h.map(|h| h.join().unwrap_or_default()),
-            t3_h.and_then(|h| h.join().unwrap_or(None)),
-        )
-    });
+    ) = tokio::join!(
+        uptime_fut,
+        resources_fut,
+        network_fut,
+        versions_fut,
+        containers_fut,
+        services_fut,
+        launchd_fut,
+        systemd_fut,
+        cron_fut,
+        t3_fut,
+    );
 
     let mut health = HostHealthReport {
         collector: if tel.collector.trim().is_empty() {
@@ -233,12 +288,7 @@ pub async fn collect_and_push(
     telemetry: Option<&TelemetryConfig>,
     schedules: Option<&SchedulesConfig>,
 ) -> Result<ReportPushSummary> {
-    let tel = telemetry.cloned();
-    let sch = schedules.cloned();
-    let collected =
-        tokio::task::spawn_blocking(move || collect(tel.as_ref(), sch.as_ref(), Utc::now()))
-            .await
-            .context("host report collector task failed")?;
+    let collected = collect(telemetry, schedules, Utc::now()).await;
 
     let push_health = telemetry.is_some_and(|t| t.enabled) || schedules.is_none_or(|s| !s.enabled);
     let health_fut = async {
@@ -297,14 +347,16 @@ pub fn spawn_periodic(
                 .map(|t| t.interval_secs.max(30))
                 .unwrap_or(60);
             if is_enabled(&cfg) {
-                match collect_and_push(
-                    &client,
-                    &device,
-                    cfg.telemetry.as_ref(),
-                    cfg.schedules.as_ref(),
-                )
-                .await
-                {
+                let outcome = tokio::select! {
+                    () = shutdown.wait() => break,
+                    res = collect_and_push(
+                        &client,
+                        &device,
+                        cfg.telemetry.as_ref(),
+                        cfg.schedules.as_ref(),
+                    ) => res,
+                };
+                match outcome {
                     Ok(summary) => {
                         logged_unsupported = false;
                         tracing::debug!(
@@ -368,7 +420,7 @@ pub async fn run_cli(
         .or(base_config.schedules.clone());
 
     if dry_run {
-        let collected = collect(Some(&telemetry), schedules.as_ref(), Utc::now());
+        let collected = collect(Some(&telemetry), schedules.as_ref(), Utc::now()).await;
         println!("{}", serde_json::to_string_pretty(&collected)?);
         return Ok(());
     }
@@ -419,65 +471,210 @@ pub use board_proto::{redact_secrets, redact_tail};
 // Host resources, uptime, versions, and Tailscale
 // ---------------------------------------------------------------------------
 
-fn run_cmd(bin: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(bin).args(args).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    String::from_utf8(out.stdout).ok()
+enum CmdOutcome {
+    Output(String),
+    Failed,
+    TimedOut,
 }
 
-fn collect_versions(probes: &BTreeMap<String, Vec<String>>) -> BTreeMap<String, String> {
+#[cfg(unix)]
+struct ProcessGroupGuard {
+    pgid: Option<rustix::process::Pid>,
+}
+
+#[cfg(unix)]
+impl ProcessGroupGuard {
+    fn new(child: &tokio::process::Child) -> Self {
+        let pgid = child
+            .id()
+            .and_then(|raw| i32::try_from(raw).ok())
+            .and_then(rustix::process::Pid::from_raw);
+        Self { pgid }
+    }
+
+    fn kill_now(&self) {
+        if let Some(pgid) = self.pgid {
+            let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.pgid = None;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill_now();
+    }
+}
+
+async fn run_cmd_with_timeout(bin: &str, args: &[&str], timeout: Duration) -> Option<String> {
+    match run_cmd_outcome(bin, args, timeout).await {
+        CmdOutcome::Output(out) => Some(out),
+        CmdOutcome::Failed | CmdOutcome::TimedOut => None,
+    }
+}
+
+async fn run_cmd_outcome(bin: &str, args: &[&str], timeout: Duration) -> CmdOutcome {
+    use tokio::io::AsyncReadExt as _;
+
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            tracing::debug!(bin, "failed to spawn host probe: {err}");
+            return CmdOutcome::Failed;
+        }
+    };
+    // Declare `pg_guard` after `child` so drop runs `kill_process_group` while `child`
+    // is still un-reaped (preventing PID/PGID reuse), and then `child`'s `kill_on_drop`
+    // signals and registers the child with Tokio's orphan reaper.
+    #[cfg(unix)]
+    let mut pg_guard = ProcessGroupGuard::new(&child);
+
+    let Some(mut stdout_pipe) = child.stdout.take() else {
+        #[cfg(unix)]
+        pg_guard.kill_now();
+        let _ = child.start_kill();
+        if tokio::time::timeout(PROBE_REAP_GRACE, child.wait())
+            .await
+            .is_ok()
+        {
+            #[cfg(unix)]
+            pg_guard.disarm();
+        }
+        return CmdOutcome::Failed;
+    };
+
+    let outcome = tokio::time::timeout(timeout, async {
+        let mut stdout = Vec::new();
+        let read_res = stdout_pipe.read_to_end(&mut stdout).await;
+        let status_res = child.wait().await;
+        (read_res, status_res, stdout)
+    })
+    .await;
+
+    match outcome {
+        Ok((Ok(_), Ok(status), stdout)) => {
+            #[cfg(unix)]
+            pg_guard.disarm();
+            if !status.success() {
+                return CmdOutcome::Failed;
+            }
+            match String::from_utf8(stdout) {
+                Ok(text) => CmdOutcome::Output(text),
+                Err(_) => CmdOutcome::Failed,
+            }
+        }
+        Ok((_read_res, status_res, _)) => {
+            if status_res.is_ok() {
+                #[cfg(unix)]
+                pg_guard.disarm();
+            } else {
+                drop(stdout_pipe);
+                #[cfg(unix)]
+                pg_guard.kill_now();
+                let _ = child.start_kill();
+                if tokio::time::timeout(PROBE_REAP_GRACE, child.wait())
+                    .await
+                    .is_ok()
+                {
+                    #[cfg(unix)]
+                    pg_guard.disarm();
+                }
+            }
+            CmdOutcome::Failed
+        }
+        Err(_) => {
+            drop(stdout_pipe);
+            let redacted_args = redact_secrets(&args.join(" "));
+            tracing::warn!(
+                bin,
+                args = %redacted_args,
+                timeout_ms = timeout.as_millis() as u64,
+                "host probe subprocess timed out; killing and reaping process"
+            );
+            #[cfg(unix)]
+            pg_guard.kill_now();
+            let _ = child.start_kill();
+            if tokio::time::timeout(PROBE_REAP_GRACE, child.wait())
+                .await
+                .is_ok()
+            {
+                #[cfg(unix)]
+                pg_guard.disarm();
+            }
+            CmdOutcome::TimedOut
+        }
+    }
+}
+
+async fn collect_versions(
+    probes: &BTreeMap<String, Vec<String>>,
+    timeout: Duration,
+) -> BTreeMap<String, String> {
     let mut versions = BTreeMap::new();
     if crate::COMMIT != "unknown" {
         versions.insert("board".to_owned(), crate::COMMIT.to_owned());
     }
-    let probed: Vec<(String, String)> = std::thread::scope(|s| {
-        let handles: Vec<_> = probes
-            .iter()
-            .filter_map(|(comp, argv)| {
-                let (bin, args) = argv.split_first()?;
-                Some(s.spawn(move || {
-                    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                    let raw = run_cmd(bin, &arg_refs)?;
-                    let line = raw
-                        .lines()
-                        .map(str::trim)
-                        .find(|l| !l.is_empty())
-                        .unwrap_or("")
-                        .chars()
-                        .take(80)
-                        .collect::<String>();
-                    (!line.is_empty()).then(|| (comp.clone(), line))
-                }))
-            })
-            .collect();
-        handles
-            .into_iter()
-            .filter_map(|h| h.join().ok().flatten())
-            .collect()
-    });
+    let items: Vec<(String, String, Vec<String>)> = probes
+        .iter()
+        .filter_map(|(comp, argv)| {
+            let (bin, args) = argv.split_first()?;
+            Some((comp.clone(), bin.clone(), args.to_vec()))
+        })
+        .collect();
+    let probed: Vec<(String, String)> = stream::iter(items)
+        .map(|(comp, bin, args)| async move {
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let raw = run_cmd_with_timeout(&bin, &arg_refs, timeout).await?;
+            let line = raw
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("")
+                .chars()
+                .take(80)
+                .collect::<String>();
+            (!line.is_empty()).then_some((comp, line))
+        })
+        .buffer_unordered(PROBE_CONCURRENCY)
+        .filter_map(|entry| async move { entry })
+        .collect()
+        .await;
     for (comp, line) in probed {
         versions.insert(comp, line);
     }
     versions
 }
 
-#[allow(clippy::disallowed_methods)] // host OS probe wall-clock boundary
-fn collect_uptime_secs() -> Option<u64> {
+async fn collect_uptime_secs(now: Timestamp, timeout: Duration) -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
-        let raw = std::fs::read_to_string("/proc/uptime").ok()?;
+        let _ = (now, timeout);
+        let raw = tokio::fs::read_to_string("/proc/uptime").await.ok()?;
         let secs: f64 = raw.split_whitespace().next()?.parse().ok()?;
         (secs.is_finite() && secs >= 0.0).then_some(secs as u64)
     }
     #[cfg(target_os = "macos")]
     {
-        let raw = run_cmd("/usr/sbin/sysctl", &["-n", "kern.boottime"])?;
-        parse_macos_boottime(&raw, Utc::now().timestamp())
+        let raw =
+            run_cmd_with_timeout("/usr/sbin/sysctl", &["-n", "kern.boottime"], timeout).await?;
+        parse_macos_boottime(&raw, now.timestamp())
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
+        let _ = (now, timeout);
         None
     }
 }
@@ -489,17 +686,38 @@ fn parse_macos_boottime(raw: &str, now_secs: i64) -> Option<u64> {
     (now_secs >= boot_secs).then_some((now_secs - boot_secs) as u64)
 }
 
-fn collect_host_resources(cpu_cap_slice: Option<&str>) -> Option<HostResources> {
+async fn collect_host_resources(
+    cpu_cap_slice: Option<&str>,
+    timeout: Duration,
+) -> Option<HostResources> {
     let mut res = HostResources::default();
-    if let Some((used, total, free)) = collect_root_disk_gib() {
-        res.disk_used_gib = Some(used);
-        res.disk_total_gib = Some(total);
-        res.disk_free_gib = Some(free);
-    }
 
     #[cfg(target_os = "linux")]
     {
-        if let Ok(loadavg) = std::fs::read_to_string("/proc/loadavg") {
+        let (disk, loadavg, meminfo, slice_raw) = tokio::join!(
+            collect_root_disk_gib(timeout),
+            tokio::fs::read_to_string("/proc/loadavg"),
+            tokio::fs::read_to_string("/proc/meminfo"),
+            async {
+                match cpu_cap_slice {
+                    Some(slice) => {
+                        run_cmd_with_timeout(
+                            "systemctl",
+                            &["show", slice, "--property=CPUQuotaPerSecUSec"],
+                            timeout,
+                        )
+                        .await
+                    }
+                    None => None,
+                }
+            }
+        );
+        if let Some((used, total, free)) = disk {
+            res.disk_used_gib = Some(used);
+            res.disk_total_gib = Some(total);
+            res.disk_free_gib = Some(free);
+        }
+        if let Ok(loadavg) = loadavg {
             let parts: Vec<f64> = loadavg
                 .split_whitespace()
                 .take(3)
@@ -516,17 +734,13 @@ fn collect_host_resources(cpu_cap_slice: Option<&str>) -> Option<HostResources> 
                 }
             }
         }
-        if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo")
+        if let Ok(meminfo) = meminfo
             && let Some((used, total)) = parse_linux_meminfo_gib(&meminfo)
         {
             res.mem_used_gib = Some(used);
             res.mem_total_gib = Some(total);
         }
-        if let Some(slice) = cpu_cap_slice
-            && let Some(raw) = run_cmd(
-                "systemctl",
-                &["show", slice, "--property=CPUQuotaPerSecUSec"],
-            )
+        if let Some(raw) = slice_raw
             && let Some(cap) = parse_systemd_cpu_quota(&raw)
         {
             res.slice_cpu_cap_pct = Some(cap);
@@ -536,7 +750,18 @@ fn collect_host_resources(cpu_cap_slice: Option<&str>) -> Option<HostResources> 
     #[cfg(target_os = "macos")]
     {
         let _ = cpu_cap_slice;
-        if let Some(raw) = run_cmd("/usr/sbin/sysctl", &["-n", "vm.loadavg"]) {
+        let (disk, load_raw, mem_raw, vm_out) = tokio::join!(
+            collect_root_disk_gib(timeout),
+            run_cmd_with_timeout("/usr/sbin/sysctl", &["-n", "vm.loadavg"], timeout),
+            run_cmd_with_timeout("/usr/sbin/sysctl", &["-n", "hw.memsize"], timeout),
+            run_cmd_with_timeout("/usr/bin/vm_stat", &[], timeout),
+        );
+        if let Some((used, total, free)) = disk {
+            res.disk_used_gib = Some(used);
+            res.disk_total_gib = Some(total);
+            res.disk_free_gib = Some(free);
+        }
+        if let Some(raw) = load_raw {
             let nums: Vec<f64> = raw
                 .trim_matches(|c: char| c == '{' || c == '}' || c.is_whitespace())
                 .split_whitespace()
@@ -553,10 +778,10 @@ fn collect_host_resources(cpu_cap_slice: Option<&str>) -> Option<HostResources> 
                 }
             }
         }
-        if let Some(total_bytes) = crate::daemon::device::host_memory() {
+        if let Some(total_bytes) = mem_raw.and_then(|s| s.trim().parse::<u64>().ok()) {
             let total_gib = total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
             res.mem_total_gib = Some((total_gib * 10.0).round() / 10.0);
-            if let Some(vm_out) = run_cmd("/usr/bin/vm_stat", &[])
+            if let Some(vm_out) = vm_out
                 && let Some(used_gib) = parse_macos_vm_stat_used_gib(&vm_out)
             {
                 res.mem_used_gib = Some((used_gib.min(total_gib) * 10.0).round() / 10.0);
@@ -564,11 +789,21 @@ fn collect_host_resources(cpu_cap_slice: Option<&str>) -> Option<HostResources> 
         }
     }
 
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = cpu_cap_slice;
+        if let Some((used, total, free)) = collect_root_disk_gib(timeout).await {
+            res.disk_used_gib = Some(used);
+            res.disk_total_gib = Some(total);
+            res.disk_free_gib = Some(free);
+        }
+    }
+
     Some(res)
 }
 
-fn collect_root_disk_gib() -> Option<(f64, f64, f64)> {
-    let raw = run_cmd("df", &["-kP", "/"])?;
+async fn collect_root_disk_gib(timeout: Duration) -> Option<(f64, f64, f64)> {
+    let raw = run_cmd_with_timeout("df", &["-kP", "/"], timeout).await?;
     let (used, total, free) = parse_df_kp_gib(&raw)?;
     // On macOS APFS, `/` is a sealed read-only snapshot whose `Used` excludes the shared
     // Data volume in the same container; `total - free` reflects real container usage.
@@ -665,13 +900,20 @@ pub fn parse_macos_vm_stat_used_gib(raw: &str) -> Option<f64> {
     (used_bytes > 0).then(|| used_bytes as f64 / (1024.0 * 1024.0 * 1024.0))
 }
 
-fn collect_tailscale_status() -> Option<HostNetworkStatus> {
-    let raw = run_cmd("tailscale", &["status", "--json"]).or_else(|| {
-        run_cmd(
-            "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
-            &["status", "--json"],
-        )
-    })?;
+async fn collect_tailscale_status(timeout: Duration) -> Option<HostNetworkStatus> {
+    let raw = match run_cmd_outcome("tailscale", &["status", "--json"], timeout).await {
+        CmdOutcome::Output(raw) => raw,
+        // Do not spend a second timeout budget against the same hung tailscaled daemon.
+        CmdOutcome::TimedOut => return None,
+        CmdOutcome::Failed => {
+            run_cmd_with_timeout(
+                "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+                &["status", "--json"],
+                timeout,
+            )
+            .await?
+        }
+    };
     parse_tailscale_status_json(&raw)
 }
 
@@ -728,19 +970,34 @@ pub fn parse_tailscale_status_json(raw: &str) -> Option<HostNetworkStatus> {
 // Services & Docker containers
 // ---------------------------------------------------------------------------
 
-fn collect_services(tel: &TelemetryConfig) -> Vec<ServiceStatus> {
-    let mut out = Vec::new();
-    if !tel.systemd_services.is_empty() {
-        out.extend(collect_systemd_services(&tel.systemd_services));
-    }
-    if !tel.launchd_services.is_empty() {
-        out.extend(collect_launchd_services(&tel.launchd_services));
-    }
+async fn collect_services(
+    tel: &TelemetryConfig,
+    now: Timestamp,
+    timeout: Duration,
+) -> Vec<ServiceStatus> {
+    let systemd_fut = async {
+        if tel.systemd_services.is_empty() {
+            Vec::new()
+        } else {
+            collect_systemd_services(&tel.systemd_services, now, timeout).await
+        }
+    };
+    let launchd_fut = async {
+        if tel.launchd_services.is_empty() {
+            Vec::new()
+        } else {
+            collect_launchd_services(&tel.launchd_services, timeout).await
+        }
+    };
+    let (mut out, launchd) = tokio::join!(systemd_fut, launchd_fut);
+    out.extend(launchd);
     out
 }
 
-fn collect_docker_containers() -> Vec<ContainerStatus> {
-    let Some(raw) = run_cmd("docker", &["ps", "-a", "--format", "{{json .}}"]) else {
+async fn collect_docker_containers(timeout: Duration) -> Vec<ContainerStatus> {
+    let Some(raw) =
+        run_cmd_with_timeout("docker", &["ps", "-a", "--format", "{{json .}}"], timeout).await
+    else {
         return Vec::new();
     };
     parse_docker_ps_lines(&raw)
@@ -797,8 +1054,11 @@ pub fn parse_docker_ps_lines(raw: &str) -> Vec<ContainerStatus> {
     out
 }
 
-#[allow(clippy::disallowed_methods)] // host OS probe wall-clock boundary
-fn collect_systemd_services(units: &[String]) -> Vec<ServiceStatus> {
+async fn collect_systemd_services(
+    units: &[String],
+    now: Timestamp,
+    timeout: Duration,
+) -> Vec<ServiceStatus> {
     let mut args = vec![
         "show".to_owned(),
         "--property=Id,ActiveState,SubState,MainPID,MemoryCurrent,ActiveEnterTimestampUSec,NRestarts"
@@ -806,10 +1066,10 @@ fn collect_systemd_services(units: &[String]) -> Vec<ServiceStatus> {
     ];
     args.extend(units.iter().cloned());
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let Some(raw) = run_cmd("systemctl", &arg_refs) else {
+    let Some(raw) = run_cmd_with_timeout("systemctl", &arg_refs, timeout).await else {
         return Vec::new();
     };
-    parse_systemd_show_services(&raw, Utc::now())
+    parse_systemd_show_services(&raw, now)
 }
 
 /// Parses batched `systemctl show` output (blank-line-separated property blocks) into services.
@@ -856,39 +1116,41 @@ pub fn parse_systemd_show_services(raw: &str, now: Timestamp) -> Vec<ServiceStat
     out
 }
 
-fn collect_launchd_services(labels: &[String]) -> Vec<ServiceStatus> {
-    let uid = current_uid_string();
-    let mut out = Vec::new();
-    for label in labels {
-        let target = format!("gui/{uid}/{label}");
-        match run_cmd("/bin/launchctl", &["print", &target]) {
-            Some(raw) => {
-                let parsed = parse_launchctl_print(&raw);
-                let state = if parsed.state.as_deref() == Some("running")
-                    || (parsed.pid.is_some() && !parsed.last_exit_code.is_some_and(|c| c != 0))
-                {
-                    ServiceState::Running
-                } else if parsed.last_exit_code.is_some_and(|c| c != 0) {
-                    ServiceState::Failed
-                } else {
-                    ServiceState::Stopped
-                };
-                out.push(ServiceStatus {
-                    name: label.clone(),
-                    kind: "launchd".to_owned(),
-                    state,
-                    pid: parsed.pid,
-                    memory_mib: None,
-                    uptime_secs: None,
-                    restarts: parsed
-                        .runs
-                        .and_then(|r| u32::try_from(r.saturating_sub(1)).ok()),
-                    detail: parsed.state,
-                });
-            }
-            None => {
-                out.push(ServiceStatus {
-                    name: label.clone(),
+async fn collect_launchd_services(labels: &[String], timeout: Duration) -> Vec<ServiceStatus> {
+    let uid = current_uid_string(timeout).await;
+    let items: Vec<(String, String)> = labels
+        .iter()
+        .map(|label| (label.clone(), format!("gui/{uid}/{label}")))
+        .collect();
+    stream::iter(items)
+        .map(|(label, target)| async move {
+            match run_cmd_with_timeout("/bin/launchctl", &["print", &target], timeout).await {
+                Some(raw) => {
+                    let parsed = parse_launchctl_print(&raw);
+                    let state = if parsed.state.as_deref() == Some("running")
+                        || (parsed.pid.is_some() && !parsed.last_exit_code.is_some_and(|c| c != 0))
+                    {
+                        ServiceState::Running
+                    } else if parsed.last_exit_code.is_some_and(|c| c != 0) {
+                        ServiceState::Failed
+                    } else {
+                        ServiceState::Stopped
+                    };
+                    ServiceStatus {
+                        name: label,
+                        kind: "launchd".to_owned(),
+                        state,
+                        pid: parsed.pid,
+                        memory_mib: None,
+                        uptime_secs: None,
+                        restarts: parsed
+                            .runs
+                            .and_then(|r| u32::try_from(r.saturating_sub(1)).ok()),
+                        detail: parsed.state,
+                    }
+                }
+                None => ServiceStatus {
+                    name: label,
                     kind: "launchd".to_owned(),
                     state: ServiceState::Stopped,
                     pid: None,
@@ -896,11 +1158,12 @@ fn collect_launchd_services(labels: &[String]) -> Vec<ServiceStatus> {
                     uptime_secs: None,
                     restarts: None,
                     detail: Some("not loaded".to_owned()),
-                });
+                },
             }
-        }
-    }
-    out
+        })
+        .buffered(PROBE_CONCURRENCY)
+        .collect()
+        .await
 }
 
 // ---------------------------------------------------------------------------
@@ -959,14 +1222,27 @@ pub fn parse_launchctl_print(raw: &str) -> LaunchctlPrintInfo {
     info
 }
 
-fn current_uid_string() -> String {
-    run_cmd("/usr/bin/id", &["-u"])
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "501".to_owned())
+async fn current_uid_string(timeout: Duration) -> String {
+    #[cfg(unix)]
+    {
+        let _ = timeout;
+        rustix::process::geteuid().as_raw().to_string()
+    }
+    #[cfg(not(unix))]
+    {
+        run_cmd_with_timeout("/usr/bin/id", &["-u"], timeout)
+            .await
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "501".to_owned())
+    }
 }
 
-fn collect_launchd_schedules(cfg: &SchedulesConfig, now: Timestamp) -> Vec<ScheduledJobReport> {
+async fn collect_launchd_schedules(
+    cfg: &SchedulesConfig,
+    now: Timestamp,
+    timeout: Duration,
+) -> Vec<ScheduledJobReport> {
     let dir = cfg
         .launchd_dir
         .clone()
@@ -974,38 +1250,45 @@ fn collect_launchd_schedules(cfg: &SchedulesConfig, now: Timestamp) -> Vec<Sched
     let Some(dir) = dir else {
         return Vec::new();
     };
-    let Ok(entries) = std::fs::read_dir(&dir) else {
+    let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
         return Vec::new();
     };
-    let uid = current_uid_string();
-    let mut jobs = Vec::new();
-    for entry in entries.flatten() {
+    let mut plist_paths = Vec::new();
+    while let Ok(Some(entry)) = entries.next_entry().await {
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("plist") {
-            continue;
-        }
-        let Some(json_text) = run_cmd(
-            "/usr/bin/plutil",
-            &["-convert", "json", "-o", "-", &path.to_string_lossy()],
-        ) else {
-            continue;
-        };
-        let Ok(plist) = serde_json::from_str::<serde_json::Value>(&json_text) else {
-            continue;
-        };
-        let Some(label) = plist.get("Label").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        if !matches_include_exclude(label, &cfg.launchd_include, &cfg.launchd_exclude) {
-            continue;
-        }
-        let target = format!("gui/{uid}/{label}");
-        let lc_info =
-            run_cmd("/bin/launchctl", &["print", &target]).map(|out| parse_launchctl_print(&out));
-        if let Some(job) = build_launchd_job(&plist, lc_info.as_ref(), cfg, now) {
-            jobs.push(job);
+        if path.extension().and_then(|e| e.to_str()) == Some("plist") {
+            plist_paths.push(path);
         }
     }
+    let uid = current_uid_string(timeout).await;
+    let items: Vec<(PathBuf, String, SchedulesConfig)> = plist_paths
+        .into_iter()
+        .map(|path| (path, uid.clone(), cfg.clone()))
+        .collect();
+    let mut jobs: Vec<ScheduledJobReport> = stream::iter(items)
+        .map(|(path, uid, cfg)| async move {
+            let path_str = path.to_string_lossy().into_owned();
+            let json_text = run_cmd_with_timeout(
+                "/usr/bin/plutil",
+                &["-convert", "json", "-o", "-", &path_str],
+                timeout,
+            )
+            .await?;
+            let plist = serde_json::from_str::<serde_json::Value>(&json_text).ok()?;
+            let label = plist.get("Label").and_then(|v| v.as_str())?;
+            if !matches_include_exclude(label, &cfg.launchd_include, &cfg.launchd_exclude) {
+                return None;
+            }
+            let target = format!("gui/{uid}/{label}");
+            let lc_info = run_cmd_with_timeout("/bin/launchctl", &["print", &target], timeout)
+                .await
+                .map(|out| parse_launchctl_print(&out));
+            build_launchd_job(&plist, lc_info.as_ref(), &cfg, now)
+        })
+        .buffer_unordered(PROBE_CONCURRENCY)
+        .filter_map(|job| async move { job })
+        .collect()
+        .await;
     jobs.sort_by(|a, b| a.id.cmp(&b.id));
     jobs
 }
@@ -1541,11 +1824,17 @@ struct SystemdTimerJson {
     last: Option<u64>,
 }
 
-fn collect_systemd_timers(cfg: &SchedulesConfig) -> Vec<ScheduledJobReport> {
-    let Some(raw) = run_cmd(
+async fn collect_systemd_timers(
+    cfg: &SchedulesConfig,
+    timeout: Duration,
+) -> Vec<ScheduledJobReport> {
+    let Some(raw) = run_cmd_with_timeout(
         "systemctl",
         &["list-timers", "--all", "--output=json", "--no-pager"],
-    ) else {
+        timeout,
+    )
+    .await
+    else {
         return Vec::new();
     };
     let Ok(timers) = serde_json::from_str::<Vec<SystemdTimerJson>>(&raw) else {
@@ -1567,19 +1856,35 @@ fn collect_systemd_timers(cfg: &SchedulesConfig) -> Vec<ScheduledJobReport> {
         }
     }
     let arg_refs: Vec<&str> = show_args.iter().map(String::as_str).collect();
-    let show_raw = run_cmd("systemctl", &arg_refs).unwrap_or_default();
+    let show_raw = run_cmd_with_timeout("systemctl", &arg_refs, timeout)
+        .await
+        .unwrap_or_default();
     let mut jobs = parse_systemd_timers_with_show(&raw, &show_raw, cfg);
 
-    // Populate redacted journal tails only for failing units.
-    for job in &mut jobs {
-        if job.state == ScheduleState::Failing {
-            let svc_unit = job.id.replace(".timer", ".service");
-            if let Some(log) = run_cmd(
+    // Populate redacted journal tails only for failing units (with bounded concurrency).
+    let failing_indices: Vec<(usize, String)> = jobs
+        .iter()
+        .enumerate()
+        .filter(|(_, job)| job.state == ScheduleState::Failing)
+        .map(|(idx, job)| (idx, job.id.replace(".timer", ".service")))
+        .collect();
+    let tails: Vec<(usize, Option<String>)> = stream::iter(failing_indices)
+        .map(|(idx, svc_unit)| async move {
+            let tail = run_cmd_with_timeout(
                 "journalctl",
                 &["-u", &svc_unit, "-n", "20", "--no-pager", "-o", "cat"],
-            ) {
-                job.last_error = redact_tail(&log, 15, SCHEDULE_ERROR_BYTES_MAX);
-            }
+                timeout,
+            )
+            .await
+            .and_then(|log| redact_tail(&log, 15, SCHEDULE_ERROR_BYTES_MAX));
+            (idx, tail)
+        })
+        .buffer_unordered(PROBE_CONCURRENCY)
+        .collect()
+        .await;
+    for (idx, tail) in tails {
+        if let Some(tail) = tail {
+            jobs[idx].last_error = Some(tail);
         }
     }
     jobs
@@ -1847,8 +2152,11 @@ fn parse_systemd_usec(raw: &str) -> Option<Timestamp> {
     usec_to_timestamp(v)
 }
 
-fn collect_crontab_schedules(cfg: &SchedulesConfig) -> Vec<ScheduledJobReport> {
-    let Some(raw) = run_cmd("crontab", &["-l"]) else {
+async fn collect_crontab_schedules(
+    cfg: &SchedulesConfig,
+    timeout: Duration,
+) -> Vec<ScheduledJobReport> {
+    let Some(raw) = run_cmd_with_timeout("crontab", &["-l"], timeout).await else {
         return Vec::new();
     };
     parse_crontab(&raw, cfg)
@@ -2680,5 +2988,253 @@ gui/501/dev.agent-board.watch = {\n\
         );
         assert_eq!(human_legacy, "Mon,Fri 09:30 JST");
         assert_eq!(interval_legacy, Some(604_800));
+    }
+
+    #[test]
+    fn probe_cmd_timeout_leaves_margin_inside_rpc_deadline() {
+        assert!(PROBE_CMD_TIMEOUT > Duration::ZERO);
+        assert!(PROBE_CMD_TIMEOUT <= Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    fn process_exists(raw_pid: u32) -> bool {
+        let Ok(raw) = i32::try_from(raw_pid) else {
+            return false;
+        };
+        let Some(pid) = rustix::process::Pid::from_raw(raw) else {
+            return false;
+        };
+        !matches!(
+            rustix::process::test_kill_process(pid),
+            Err(rustix::io::Errno::SRCH)
+        )
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_pid_file(path: &Path, limit: Duration) -> u32 {
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            if let Ok(text) = tokio::fs::read_to_string(path).await
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                return pid;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for pid file {}",
+                path.display()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[cfg(unix)]
+    async fn wait_until_reaped(pid: u32, limit: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + limit;
+        while tokio::time::Instant::now() < deadline {
+            if !process_exists(pid) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        !process_exists(pid)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_cmd_with_timeout_captures_stdout_and_rejects_failures() {
+        let out = run_cmd_with_timeout(
+            "/bin/sh",
+            &["-c", "printf 'ok-output\\n'"],
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(out.as_deref(), Some("ok-output\n"));
+
+        let failed =
+            run_cmd_with_timeout("/bin/sh", &["-c", "exit 7"], Duration::from_secs(2)).await;
+        assert_eq!(failed, None);
+
+        let missing = run_cmd_with_timeout(
+            "/nonexistent-host-report-probe-binary",
+            &[],
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(missing, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_cmd_with_timeout_bounds_kills_and_reaps_hanging_probe_and_grandchild() {
+        let dir = tempfile::tempdir().unwrap();
+        let child_pid_file = dir.path().join("child.pid");
+        let grandchild_pid_file = dir.path().join("grandchild.pid");
+        let script = r#"
+echo $$ > "$1.tmp" && mv "$1.tmp" "$1"
+sleep 30 &
+echo $! > "$2.tmp" && mv "$2.tmp" "$2"
+wait
+"#;
+
+        let started = tokio::time::Instant::now();
+        let out = run_cmd_with_timeout(
+            "/bin/sh",
+            &[
+                "-c",
+                script,
+                "probe",
+                child_pid_file.to_str().unwrap(),
+                grandchild_pid_file.to_str().unwrap(),
+            ],
+            Duration::from_millis(250),
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(out, None);
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "hanging probe took {elapsed:?}, expected bounded timeout"
+        );
+
+        let child_pid: u32 = std::fs::read_to_string(&child_pid_file)
+            .expect("child pid file written")
+            .trim()
+            .parse()
+            .expect("valid child pid");
+        let grandchild_pid: u32 = std::fs::read_to_string(&grandchild_pid_file)
+            .expect("grandchild pid file written")
+            .trim()
+            .parse()
+            .expect("valid grandchild pid");
+
+        // Direct child must already be killed AND reaped before `run_cmd_with_timeout` returns
+        // (an unreaped zombie still responds `Ok(())` to `kill(pid, 0)`).
+        assert!(
+            !process_exists(child_pid),
+            "timed-out probe child {child_pid} was still alive or unreaped"
+        );
+        // Grandchild in the same process group must also be terminated by `kill_process_group`.
+        assert!(
+            wait_until_reaped(grandchild_pid, Duration::from_secs(2)).await,
+            "timed-out probe grandchild {grandchild_pid} survived process-group kill"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_collect_future_kills_and_reaps_inflight_probes() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("rpc-cancel.pid");
+        let script = r#"echo $$ > "$1.tmp" && mv "$1.tmp" "$1"; exec sleep 30"#;
+
+        let mut tel = TelemetryConfig {
+            enabled: true,
+            resources: false,
+            tailscale: false,
+            docker: false,
+            ..TelemetryConfig::default()
+        };
+        tel.version_probes.insert(
+            "hung".to_owned(),
+            vec![
+                "/bin/sh".to_owned(),
+                "-c".to_owned(),
+                script.to_owned(),
+                "probe".to_owned(),
+                pid_file.to_str().unwrap().to_owned(),
+            ],
+        );
+
+        let now = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+        // Use a long per-command timeout (30s) so termination can ONLY come from dropping
+        // the `collect` future (the same path as `host.report_now` RPC `timeout_at`).
+        let mut collect_fut = Box::pin(collect_with_timeout(
+            Some(&tel),
+            None,
+            now,
+            Duration::from_secs(30),
+        ));
+
+        let pid = tokio::select! {
+            _ = &mut collect_fut => panic!("collect returned before cancellation"),
+            pid = wait_for_pid_file(&pid_file, Duration::from_secs(5)) => pid,
+        };
+        assert!(
+            process_exists(pid),
+            "probe child {pid} should be running prior to cancellation"
+        );
+
+        // Cancel the in-flight collection by dropping the future.
+        drop(collect_fut);
+
+        assert!(
+            wait_until_reaped(pid, Duration::from_secs(2)).await,
+            "in-flight probe child {pid} was not killed and reaped when collect future dropped"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn single_hung_probe_returns_none_while_sibling_probes_and_next_tick_proceed() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+
+        for tick in 0..2 {
+            let pid_file = dir.path().join(format!("tick-{tick}.pid"));
+            let script = r#"echo $$ > "$1.tmp" && mv "$1.tmp" "$1"; exec sleep 30"#;
+
+            let mut tel = TelemetryConfig {
+                enabled: true,
+                resources: false,
+                tailscale: false,
+                docker: false,
+                ..TelemetryConfig::default()
+            };
+            tel.version_probes.insert(
+                "hung".to_owned(),
+                vec![
+                    "/bin/sh".to_owned(),
+                    "-c".to_owned(),
+                    script.to_owned(),
+                    "probe".to_owned(),
+                    pid_file.to_str().unwrap().to_owned(),
+                ],
+            );
+            tel.version_probes.insert(
+                "fast".to_owned(),
+                vec![
+                    "/bin/sh".to_owned(),
+                    "-c".to_owned(),
+                    format!("printf 'v1.2.{tick}\\n'"),
+                ],
+            );
+
+            let started = tokio::time::Instant::now();
+            let report =
+                collect_with_timeout(Some(&tel), None, now, Duration::from_millis(250)).await;
+            let elapsed = started.elapsed();
+
+            assert!(
+                elapsed < Duration::from_secs(3),
+                "tick {tick} took {elapsed:?}, expected bounded timeout"
+            );
+            assert_eq!(
+                report.health.versions.get("fast").map(String::as_str),
+                Some(format!("v1.2.{tick}").as_str())
+            );
+            assert!(!report.health.versions.contains_key("hung"));
+
+            let pid: u32 = std::fs::read_to_string(&pid_file)
+                .expect("hung probe pid file written")
+                .trim()
+                .parse()
+                .expect("valid pid");
+            assert!(
+                !process_exists(pid),
+                "tick {tick} hung probe {pid} was still alive or unreaped"
+            );
+        }
     }
 }

@@ -34,6 +34,12 @@ pub struct AgentLocal {
     /// The last snapshot said a paused board holds the agent (`Snapshot::held_by`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub held: bool,
+    /// Board slugs holding the agent on the latest snapshot (excluding coordinator
+    /// stand-downs, i.e. `paused_boards(snap)`). Matched against live paused boards by
+    /// `hook/launch.rs` so usage or stand-down holds on active boards never trigger a
+    /// refusal for an unrelated paused board.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held_by: Vec<BoardSlug>,
     /// When the latest board that holds the agent was paused (`Snapshot::held_since`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_since: Option<Timestamp>,
@@ -75,6 +81,11 @@ pub struct AgentLocal {
     /// Cleared at turn boundaries ([`AgentLocal::end_turn_hold`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_halt: Option<String>,
+    /// One-step closing window active before a mid-turn hook halt ends the turn
+    /// (`agent-board-619`). While set, `PreToolUse` allows only `handoff_set`, `task_note`,
+    /// and `task_add` and refuses every other tool; cleared at turn boundaries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closing_step: Option<ClosingStep>,
     /// Active primary Antigravity `conversationId` recorded at `SessionStart`, used to
     /// distinguish mid-turn `invoke_subagent` conversations sharing the parent's `T3CODE_THREAD_ID`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -110,6 +121,30 @@ pub struct AgentLocal {
     pub registered: bool,
 }
 
+/// One-step closing window before a mid-turn hook halt ends the turn (`agent-board-619`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClosingStep {
+    /// Human-readable cause of the hold (e.g. `factory paused`).
+    pub cause: String,
+    /// Halt reason shown when the closing step finishes and the turn stops.
+    pub halt_reason: String,
+    /// When the hold that triggered this closing step started (`held_since`), if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_since: Option<Timestamp>,
+    /// Paused board slugs that triggered this hold (empty for stand-down/usage-only holds).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boards: Vec<BoardSlug>,
+    /// Whether the closing-step hold message has been delivered to the model.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prompt_delivered: bool,
+    /// Whether at least one closing-step board write tool has passed `PreToolUse`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub used: bool,
+    /// Whether the server stop record has already been sent for this halt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stop_recorded: bool,
+}
+
 /// An overlap alert the hooks showed: a peer's lease or edit of a path in a repo, as of `at`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ShownOverlap {
@@ -142,6 +177,7 @@ impl AgentLocal {
         self.last_turn_seen_at = None;
         self.last_turn_hold_told = false;
         self.pending_halt = None;
+        self.closing_step = None;
     }
 
     /// Ends the active turn at `Stop`, clearing `turn_seen_at`, `hold_told`, and
@@ -157,6 +193,7 @@ impl AgentLocal {
         self.turn_active_at = None;
         self.hold_told = false;
         self.pending_halt = None;
+        self.closing_step = None;
     }
 
     /// Queues mid-turn context for delivery on the next `UserPromptSubmit` / `PreInvocation`
@@ -756,7 +793,13 @@ pub fn prune_launched_threads(home: &Home, age: std::time::Duration) -> Result<(
 
 /// The file stems of agent ids begin with their source and an encoded `:` ([`file_stem`]);
 /// the named state files (the daemon's, the hooks' breaker) never do.
-const AGENT_STEMS: [&str; 3] = ["t3_3a", "claude_3a", "codex_3a"];
+const AGENT_STEMS: [&str; 5] = [
+    "t3_3a",
+    "claude_3a",
+    "codex_3a",
+    "opencode_3a",
+    "antigravity_3a",
+];
 
 /// Removes the hook state (`state/<agent>.json`) and cached snapshots (`cache/<agent>.json`)
 /// not written for `age`: agents whose sessions ended long ago. An agent that comes back
@@ -1206,8 +1249,16 @@ mod tests {
             "kind": "full", "seq": 3, "at": chrono::Utc::now(), "text": "x"
         }))
         .unwrap();
-        let ids = ["t3:old", "claude:old", "codex:old", "t3:new"].map(|id| id.parse().unwrap());
-        for agent in &ids {
+        let expired = [
+            "t3:old",
+            "claude:old",
+            "codex:old",
+            "opencode:old",
+            "antigravity:old",
+        ]
+        .map(|id| id.parse().unwrap());
+        let fresh = ["t3:new", "opencode:new", "antigravity:new"].map(|id| id.parse().unwrap());
+        for agent in expired.iter().chain(&fresh) {
             save_agent(&home, agent, &AgentLocal::default()).unwrap();
             save_cached_snapshot(&home, agent, &snap).unwrap();
         }
@@ -1224,7 +1275,7 @@ mod tests {
                 .set_modified(old)
                 .unwrap();
         };
-        for agent in &ids[..3] {
+        for agent in &expired {
             backdate(&agent_state_path(&home, agent));
             backdate(&cache_path(&home, agent));
         }
@@ -1234,12 +1285,14 @@ mod tests {
         backdate(&tmp);
 
         prune_agents(&home, age).unwrap();
-        for agent in &ids[..3] {
+        for agent in &expired {
             assert!(!agent_state_path(&home, agent).exists(), "{agent}");
             assert!(!cache_path(&home, agent).exists(), "{agent}");
         }
-        assert!(agent_state_path(&home, &ids[3]).exists());
-        assert!(load_cached_snapshot(&home, &ids[3]).is_some());
+        for agent in &fresh {
+            assert!(agent_state_path(&home, agent).exists(), "{agent}");
+            assert!(load_cached_snapshot(&home, agent).is_some(), "{agent}");
+        }
         assert!(home.state_dir().join("watch.json").exists());
         assert!(home.state_dir().join("offline.json").exists());
         assert!(tmp.exists(), "a write in progress is left alone");

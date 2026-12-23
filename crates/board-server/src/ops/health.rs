@@ -2160,7 +2160,10 @@ fn build_deploy_trains(cx: &Ctx<'_>, active_boards: &[&Board]) -> Result<Vec<Dep
             .db
             .prepare_cached(
                 "SELECT COALESCE(ended_at, updated_at), state, \
-                        json_extract(outcome_json, '$.commit') \
+                        COALESCE( \
+                            NULLIF(json_extract(outcome_json, '$.merge_commit'), ''), \
+                            NULLIF(json_extract(outcome_json, '$.commit'), '') \
+                        ) \
                  FROM runs \
                  WHERE board = ?1 AND kind = 'merge' \
                    AND title LIKE 'after-merge-deploy %' \

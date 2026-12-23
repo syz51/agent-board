@@ -258,7 +258,7 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "task_show",
         description: ToolDescription::Static(
-            "Show task(s): acceptance, findings, decisions, notes, evidence, asks, links. Takes id, ids alone, or both.",
+            "Show one task in full, or <=20 (id, ids alone, or both) compactly: header (closed time), body, acceptance, latest decision, counts of findings/older decisions/plain notes, capped.",
         ),
         params: || {
             vec![
@@ -2443,6 +2443,27 @@ mod tests {
             ids_desc.contains("alone") && ids_desc.contains("with id"),
             "task_show.ids description must say ids alone and id+ids are accepted: {ids_desc}"
         );
+    }
+
+    #[test]
+    fn task_show_schema_describes_several_id_compact_form() {
+        let tools = tools();
+        let show = tools.iter().find(|t| t.name == "task_show").unwrap();
+        let desc = show.description.as_deref().unwrap().to_lowercase();
+        for needle in [
+            "closed time",
+            "body",
+            "acceptance",
+            "latest decision",
+            "findings",
+            "older decisions",
+            "capped",
+        ] {
+            assert!(
+                desc.contains(needle),
+                "task_show description must document `{needle}` for several-id form: {desc}"
+            );
+        }
     }
 
     /// `validate_done` caps combined evidence items at `EVIDENCE_ITEMS_MAX`. Pin that

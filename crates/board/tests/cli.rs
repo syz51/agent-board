@@ -3332,6 +3332,74 @@ fn show_reads_several_tasks_in_one_call_in_a_compact_form() {
     );
 }
 
+#[test]
+fn show_multi_id_counts_findings_older_decisions_and_caps_oversized_tasks() {
+    let e = env();
+    let mut done_detail = noted_detail(&[
+        ("finding", "first finding text", 1),
+        ("finding", "second finding text", 2),
+        ("decision", "older decision text", 3),
+        ("decision", "latest decision text", 4),
+        ("note", "plain note text", 5),
+    ]);
+    done_detail["task"]["status"] = json!("done");
+    done_detail["task"]["body"] = json!("Done task body");
+    done_detail["task"]["acceptance"] = json!("Done task acceptance");
+    done_detail["history"] = json!([{
+        "seq": 10, "at": "2026-11-25T15:12:20Z", "board": "factory",
+        "actor": "t3:peer", "type": "task_done", "task": "factory-12",
+        "payload": {},
+    }]);
+    e.stub.on("GET /v1/tasks/factory-12", done_detail);
+
+    let mut big_detail = noted_detail(&[("decision", "big task decision", 1)]);
+    big_detail["task"] = serde_json::to_value({
+        let mut t = task_fixture("factory-13", "Big body task");
+        t.body = format!("{}TAIL_MARKER", "a".repeat(9_000));
+        t.acceptance = "Big task acceptance".into();
+        t
+    })
+    .unwrap();
+    e.stub.on("GET /v1/tasks/factory-13", big_detail);
+
+    let out = e.run(&["show", "factory-12", "factory-13"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains(" · done 2026-11-25 15:12Z"), "{text}");
+    assert!(text.contains("Done task body"), "{text}");
+    assert!(text.contains("Done task acceptance"), "{text}");
+    assert!(text.contains("latest decision text"), "{text}");
+    assert!(!text.contains("first finding text"), "{text}");
+    assert!(!text.contains("older decision text"), "{text}");
+    assert!(!text.contains("plain note text"), "{text}");
+    assert!(
+        text.contains("2 findings, 1 older decision, 1 plain note not shown: task_show factory-12"),
+        "{text}"
+    );
+    assert!(!text.contains("TAIL_MARKER"), "{text}");
+    assert!(text.contains("Big task acceptance"), "{text}");
+    assert!(text.contains("big task decision"), "{text}");
+    assert!(
+        text.contains("text truncated: task_show factory-13"),
+        "{text}"
+    );
+    assert!(
+        text.contains("\"field\":\"truncated\"") && text.contains("task_show factory-13"),
+        "{text}"
+    );
+
+    // Single-id `board show` keeps all findings and older decisions.
+    let single = e.run(&["show", "factory-12"]);
+    assert!(single.status.success(), "{}", stderr(&single));
+    let single_text = stdout(&single);
+    assert!(single_text.contains("first finding text"), "{single_text}");
+    assert!(single_text.contains("older decision text"), "{single_text}");
+    assert!(
+        single_text.contains("latest decision text"),
+        "{single_text}"
+    );
+}
+
 /// `board status` and `board asks` are bounded by default; `--detailed` and `--limit` give
 /// the rest.
 #[test]
@@ -3601,6 +3669,136 @@ fn a_repository_names_its_board_and_add_names_likely_duplicates() {
     ]);
     assert!(!out.status.success());
     assert_eq!(e.stub.requests_to("POST /v1/tasks").len(), sent);
+}
+
+#[test]
+fn local_repo_key_resolves_board_for_add_and_lists_in_boards() {
+    let e = env();
+    e.stub.on(
+        "GET /v1/boards",
+        [
+            board_fixture("factory", &["github.com/acme/factory"]),
+            board_fixture("research", &["local://masters"]),
+        ],
+    );
+    e.stub.on("GET /v1/tasks", json!([]));
+
+    // `board boards` lists both remote and local repo keys, and `--repo` filters by local key.
+    let out = e.run(&["boards"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains(" · repos local://masters"), "{text}");
+    assert!(text.contains(" · repos github.com/acme/factory"), "{text}");
+
+    let out = e.run(&["boards", "--repo", "local://Masters"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains("research") && text.contains("local://masters"),
+        "{text}"
+    );
+    assert!(!text.contains("factory"), "{text}");
+
+    for bad in ["/Users/roy/masters", "local:///Users/roy/masters"] {
+        let out = e.run(&["boards", "--repo", bad]);
+        assert_eq!(out.status.code(), Some(1), "{bad}");
+        assert!(
+            stderr(&out).contains("is not a repository"),
+            "{bad}: {}",
+            stderr(&out)
+        );
+    }
+
+    // In a git checkout with no origin, `board add` with no --board resolves via `local://<name>`.
+    let work_dir = tempfile::tempdir().unwrap();
+    let masters = work_dir.path().join("Masters");
+    std::fs::create_dir_all(&masters).unwrap();
+    let git_ok = |dir: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git_ok(&masters, &["init", "-q", "-b", "main"]);
+    git_ok(&masters, &["config", "user.email", "test@example.com"]);
+    git_ok(&masters, &["config", "user.name", "Test"]);
+    std::fs::write(masters.join("README.md"), "thesis\n").unwrap();
+    git_ok(&masters, &["add", "."]);
+    git_ok(&masters, &["commit", "-q", "-m", "init"]);
+
+    e.stub
+        .on("POST /v1/tasks", task_fixture("research-1", "Draft thesis"));
+    let out = board(
+        &e.home,
+        &masters,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["add", "Draft thesis"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        e.stub.requests_to("POST /v1/tasks")[0].body["board"],
+        "research"
+    );
+
+    // Linked worktree in a differently named directory resolves to the same `local://masters` board.
+    let wt = work_dir.path().join("task-masters-7-wt");
+    git_ok(
+        &masters,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "task/masters-7",
+            wt.to_str().unwrap(),
+        ],
+    );
+    e.stub.clear();
+    let out = board(
+        &e.home,
+        &wt,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["add", "Revise thesis"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        e.stub.requests_to("POST /v1/tasks")[0].body["board"],
+        "research"
+    );
+
+    // A checkout with an origin remote keeps its remote repo key even if its folder is named `Masters`.
+    let with_origin_dir = tempfile::tempdir().unwrap();
+    let with_origin = with_origin_dir.path().join("Masters");
+    std::fs::create_dir_all(&with_origin).unwrap();
+    git_ok(&with_origin, &["init", "-q", "-b", "main"]);
+    git_ok(
+        &with_origin,
+        &["remote", "add", "origin", "git@github.com:acme/factory.git"],
+    );
+    e.stub.clear();
+    e.stub
+        .on("POST /v1/tasks", task_fixture("factory-1", "Ship fix"));
+    let out = board(
+        &e.home,
+        &with_origin,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["add", "Ship fix"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        e.stub.requests_to("POST /v1/tasks")[0].body["board"],
+        "factory"
+    );
 }
 
 #[test]

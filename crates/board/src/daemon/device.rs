@@ -59,6 +59,16 @@ pub const THREADS_SHOWN: usize = 6;
 /// How long T3 has to list the running threads for one check.
 pub const COUNT_BUDGET: Duration = Duration::from_millis(4500);
 
+/// Minimum remaining wait budget required before starting another T3 probe once an
+/// observation already exists; shorter final slices cannot realistically run the T3 CLI
+/// and would only overwrite the last count with a sub-second probe timeout.
+const MIN_WAIT_PROBE_BUDGET: Duration = Duration::from_millis(200);
+
+/// Deadline-truncated final probe timeout below which an existing observation is preserved
+/// instead of reporting T3 as unresponsive (a probe that exhausts the full `count_budget`
+/// or waits at least this long still reports T3 as unresponsive).
+const TRUNCATED_PROBE_PRESERVE_CUTOFF: Duration = Duration::from_secs(1);
+
 /// Default timeout for `board device wait`.
 pub const DEFAULT_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -573,24 +583,39 @@ pub async fn wait_for_slot<T: T3>(
         options.poll.min(options.timeout / 2)
     }
     .max(Duration::from_millis(1));
+    let min_probe_budget = MIN_WAIT_PROBE_BUDGET.min(options.count_budget);
     let device = config.device.as_ref().map(|d| d.as_str().to_owned());
     let mut last_running: usize = 0;
     let mut last_unknown: Option<String> = None;
+    let mut have_observation = false;
 
     loop {
         let budget = if options.timeout.is_zero() {
             options.count_budget
         } else {
             let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
-            if remaining == Some(Duration::ZERO) {
-                return Err(WaitError::TimedOut {
-                    device,
-                    timeout: options.timeout,
-                    slots: options.slots,
-                    running: last_running,
-                    limit,
-                    unknown: last_unknown,
-                });
+            if let Some(remaining) = remaining {
+                if remaining.is_zero() {
+                    return Err(WaitError::TimedOut {
+                        device,
+                        timeout: options.timeout,
+                        slots: options.slots,
+                        running: last_running,
+                        limit,
+                        unknown: last_unknown,
+                    });
+                }
+                if have_observation && remaining < min_probe_budget {
+                    tokio::time::sleep(remaining).await;
+                    return Err(WaitError::TimedOut {
+                        device,
+                        timeout: options.timeout,
+                        slots: options.slots,
+                        running: last_running,
+                        limit,
+                        unknown: last_unknown,
+                    });
+                }
             }
             remaining.map_or(options.count_budget, |r| options.count_budget.min(r))
         };
@@ -599,6 +624,7 @@ pub async fn wait_for_slot<T: T3>(
                 let count = running.threads.len();
                 last_running = count;
                 last_unknown = running.unknown();
+                have_observation = true;
                 if last_unknown.is_none() && fits(count, options.slots, limit) {
                     return Ok(WaitReady {
                         device,
@@ -611,8 +637,14 @@ pub async fn wait_for_slot<T: T3>(
                 }
             }
             Err(_) => {
-                last_running = 0;
-                last_unknown = Some(format!("T3 listed no threads within {budget:?}"));
+                let truncated_final = have_observation
+                    && budget < options.count_budget
+                    && budget < TRUNCATED_PROBE_PRESERVE_CUTOFF;
+                if !truncated_final {
+                    last_running = 0;
+                    last_unknown = Some(format!("T3 listed no threads within {budget:?}"));
+                    have_observation = true;
+                }
             }
         }
         if options.timeout.is_zero() {
@@ -1334,6 +1366,117 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("timed out after 3s"), "{msg}");
         assert!(msg.contains("T3 listed no threads within"), "{msg}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_slot_preserves_last_observation_on_near_deadline_polls() {
+        let config = config_with_project();
+
+        // Sub-floor remaining budget (5ms, matching the CI near-deadline flake): after poll 1
+        // reports 2/2 and the poll sleep leaves only 5ms, wait_for_slot skips starting a doomed
+        // final probe, sleeps until the deadline, and preserves the 2/2 full-capacity error.
+        let started = Instant::now();
+        let t3 = ScriptedT3::new(vec![
+            (Duration::from_millis(495), Ok(vec!["t1", "t2"])),
+            (Duration::from_millis(10), Ok(vec!["t1", "t2"])),
+        ]);
+        let err = wait_for_slot(
+            &t3,
+            &config,
+            2,
+            WaitOptions {
+                slots: 1,
+                timeout: Duration::from_secs(1),
+                poll: Duration::from_millis(500),
+                count_budget: COUNT_BUDGET,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(t3.calls(), 1);
+        assert_eq!(started.elapsed(), Duration::from_secs(1));
+        let msg = err.to_string();
+        assert!(msg.contains("timed out after 1s"), "{msg}");
+        assert!(
+            msg.contains("still has 2 of 2 agent turns running"),
+            "{msg}"
+        );
+        assert!(!msg.contains("T3 listed no threads within"), "{msg}");
+
+        // Deadline-truncated final probe above the skip floor (300ms remaining, < 1s and <
+        // count_budget): poll 2 starts, hits the overall 1s deadline while T3 is slow, and
+        // preserves poll 1's valid 2/2 count instead of blaming T3.
+        let started = Instant::now();
+        let t3 = ScriptedT3::new(vec![
+            (Duration::from_millis(200), Ok(vec!["t1", "t2"])),
+            (Duration::from_millis(400), Ok(vec!["t1", "t2"])),
+        ]);
+        let err = wait_for_slot(
+            &t3,
+            &config,
+            2,
+            WaitOptions {
+                slots: 1,
+                timeout: Duration::from_secs(1),
+                poll: Duration::from_millis(500),
+                count_budget: COUNT_BUDGET,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(t3.calls(), 2);
+        assert_eq!(started.elapsed(), Duration::from_secs(1));
+        let msg = err.to_string();
+        assert!(msg.contains("timed out after 1s"), "{msg}");
+        assert!(
+            msg.contains("still has 2 of 2 agent turns running"),
+            "{msg}"
+        );
+        assert!(!msg.contains("T3 listed no threads within"), "{msg}");
+
+        // A near-deadline probe above the skip floor still runs and succeeds if a slot frees.
+        let t3 = ScriptedT3::new(vec![
+            (Duration::from_millis(200), Ok(vec!["t1", "t2"])),
+            (Duration::from_millis(50), Ok(vec!["t1"])),
+        ]);
+        let ready = wait_for_slot(
+            &t3,
+            &config,
+            2,
+            WaitOptions {
+                slots: 1,
+                timeout: Duration::from_secs(1),
+                poll: Duration::from_millis(500),
+                count_budget: COUNT_BUDGET,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(t3.calls(), 2);
+        assert_eq!(ready.free, 1);
+
+        // Exhausting a full custom count_budget (< 1s) still reports a T3 timeout.
+        let t3 = ScriptedT3::new(vec![
+            (Duration::from_millis(10), Ok(vec!["t1", "t2"])),
+            (Duration::from_secs(10), Ok(vec![])),
+            (Duration::from_secs(10), Ok(vec![])),
+        ]);
+        let err = wait_for_slot(
+            &t3,
+            &config,
+            2,
+            WaitOptions {
+                slots: 1,
+                timeout: Duration::from_secs(2),
+                poll: Duration::from_millis(500),
+                count_budget: Duration::from_millis(250),
+            },
+        )
+        .await
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("could not count agent turns"), "{msg}");
+        assert!(msg.contains("T3 listed no threads within 250ms"), "{msg}");
     }
 
     #[test]

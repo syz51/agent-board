@@ -63,19 +63,90 @@ const UNCHECKED_NOTE_EVERY: chrono::TimeDelta = chrono::TimeDelta::hours(1);
 /// How long the server has to take the note of a refusal; later, the file is the record.
 const NOTE_BUDGET: Duration = Duration::from_secs(2);
 
+/// Strips an MCP server prefix (`mcp__<server>__<tool>` or `mcp_t3-code_<tool>`) when present.
+fn strip_mcp_prefix(tool: &str) -> Option<&str> {
+    tool.strip_prefix("mcp__")
+        .and_then(|t| t.rsplit_once("__"))
+        .map(|(_, name)| name)
+        .or_else(|| tool.strip_prefix("mcp_t3-code_"))
+}
+
+/// Parses `val` as a JSON object when it is already an object or a JSON-stringified object.
+fn parse_object_arg(val: Option<&Value>) -> Option<Value> {
+    match val? {
+        v @ Value::Object(_) => Some(v.clone()),
+        Value::String(s) => match serde_json::from_str::<Value>(s).ok()? {
+            v @ Value::Object(_) => Some(v),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Unwraps a `tool_call({ name, arguments })` payload into `(inner_tool, inner_args)` when
+/// the inner tool is one of [`T3_LAUNCH_TOOLS`].
+fn unwrap_tool_call_launch(args: &Value) -> Option<(String, Value)> {
+    let raw_inner = ["name", "tool_name", "ToolName"]
+        .iter()
+        .find_map(|k| args[*k].as_str())?
+        .trim()
+        .trim_matches('"');
+    let inner = strip_mcp_prefix(raw_inner).unwrap_or(raw_inner);
+    if !T3_LAUNCH_TOOLS.contains(&inner) {
+        return None;
+    }
+    let inner_args = parse_object_arg(args.get("arguments").or_else(|| args.get("Arguments")))
+        .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+    Some((inner.to_owned(), inner_args))
+}
+
+/// Unwraps a T3 thread-launch tool call — direct MCP (`mcp__<server>__<tool>`,
+/// `mcp_t3-code_<tool>`), `tool_call`, or Antigravity `call_mcp_tool` (including nested
+/// `call_mcp_tool` -> `tool_call`) — into `(launch_tool_name, unwrapped_args)`.
+///
+/// Bare unprefixed launch names (`delegate_task` without MCP prefix or wrapper) return `None`.
+fn unwrap_t3_launch(input: &Value) -> Option<(String, Value)> {
+    let tool = input["tool_name"].as_str()?.trim().trim_matches('"');
+    let tool_input = &input["tool_input"];
+    if let Some(name) = strip_mcp_prefix(tool) {
+        if T3_LAUNCH_TOOLS.contains(&name) {
+            return Some((name.to_owned(), tool_input.clone()));
+        }
+        if name == "tool_call" {
+            return unwrap_tool_call_launch(tool_input);
+        }
+        return None;
+    }
+    if tool == "tool_call" {
+        return unwrap_tool_call_launch(tool_input);
+    }
+    if tool == "call_mcp_tool" {
+        let raw_outer = ["ToolName", "tool_name", "name"]
+            .iter()
+            .find_map(|k| tool_input[*k].as_str())?
+            .trim()
+            .trim_matches('"');
+        let outer = strip_mcp_prefix(raw_outer).unwrap_or(raw_outer);
+        let outer_args = parse_object_arg(
+            tool_input
+                .get("Arguments")
+                .or_else(|| tool_input.get("arguments")),
+        )
+        .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+        if T3_LAUNCH_TOOLS.contains(&outer) {
+            return Some((outer.to_owned(), outer_args));
+        }
+        if outer == "tool_call" {
+            return unwrap_tool_call_launch(&outer_args);
+        }
+    }
+    None
+}
+
 /// Whether the tool call of `input` starts a T3 thread (subject to both paused-board and
 /// device-limit checks).
 fn is_t3_launch(input: &Value) -> bool {
-    let Some(tool) = input["tool_name"].as_str() else {
-        return false;
-    };
-    if let Some((_, name)) = tool.strip_prefix("mcp__").and_then(|t| t.rsplit_once("__")) {
-        return T3_LAUNCH_TOOLS.contains(&name);
-    }
-    if let Some(rest) = tool.strip_prefix("mcp_t3-code_") {
-        return T3_LAUNCH_TOOLS.contains(&rest);
-    }
-    false
+    unwrap_t3_launch(input).is_some()
 }
 
 /// Whether the tool call of `input` starts a subagent (`Agent`, `invoke_subagent`), subject
@@ -225,6 +296,11 @@ pub(super) async fn check(
     let tool = input["tool_name"].as_str().unwrap_or_default();
     let tool_use = input["tool_use_id"].as_str().filter(|s| !s.is_empty());
 
+    let unwrapped_t3 = unwrap_t3_launch(input);
+    let call_args = unwrapped_t3
+        .as_ref()
+        .map_or(&input["tool_input"], |(_, args)| args);
+
     if let Some(reply) = check_paused(
         home,
         &config,
@@ -233,6 +309,7 @@ pub(super) async fn check(
         runtime,
         explicit_agent,
         input,
+        call_args,
         at,
         thread,
         session,
@@ -246,13 +323,13 @@ pub(super) async fn check(
 
     // Subagents (`Agent`, `invoke_subagent`) run inside this session and are subject to the
     // paused-board check only, not the T3 device run limit.
-    if !is_t3_launch(input) {
+    if unwrapped_t3.is_none() {
         return Ok(Reply::Nothing);
     }
 
     let limit = device::effective_run_limit(&config);
     let local = local_environment(home, runtime, session);
-    let asked = threads_asked(&input["tool_input"], local.as_deref());
+    let asked = threads_asked(call_args, local.as_deref());
     if asked == 0 {
         return Ok(Reply::Nothing);
     }
@@ -275,7 +352,7 @@ pub(super) async fn check(
             return Ok(Reply::Nothing);
         };
         // The launch runs: the threads T3 did count leave it room. Its record comes first.
-        let title = title(&input["tool_input"]);
+        let title = title(call_args);
         let record = Unchecked {
             at,
             cause: &cause,
@@ -361,7 +438,7 @@ pub(super) async fn check(
     };
     // Before the refusal: a call that is not kept is not refused.
     let file = state::save_refused_launch(home, &name, &record)?;
-    let text = note_text(&load, tool, title(&input["tool_input"]), thread, &file);
+    let text = note_text(&load, tool, title(call_args), thread, &file);
     let noted = tokio::time::timeout(
         NOTE_BUDGET,
         note(home, server, runtime, explicit_agent, input, text),
@@ -431,6 +508,7 @@ async fn check_paused(
     runtime: Runtime,
     explicit_agent: Option<&str>,
     input: &Value,
+    call_args: &Value,
     at: Timestamp,
     thread: Option<&str>,
     session: Option<&str>,
@@ -549,8 +627,12 @@ async fn check_paused(
     };
     // Before the refusal: a call that is not kept is not refused.
     let file = state::save_refused_launch(home, &name, &record)?;
-    let noted = if let (Some(agent), Some(task)) = (agent, doing.first()) {
-        let text = pause_note_text(&cause, tool, title(&input["tool_input"]), thread, &file);
+    let note_task = doing
+        .iter()
+        .find(|t| t.board == paused.slug)
+        .or_else(|| doing.first());
+    let noted = if let (Some(agent), Some(task)) = (agent, note_task) {
+        let text = pause_note_text(&cause, tool, title(call_args), thread, &file);
         let body = AddNote {
             agent,
             kind: NoteKind::Note,
@@ -605,6 +687,13 @@ async fn find_paused_board<'a>(
     {
         return Some(board);
     }
+    if let Some(local) = local_agent {
+        for slug in &local.held_by {
+            if let Some(&board) = paused_boards.iter().find(|b| &b.slug == slug) {
+                return Some(board);
+            }
+        }
+    }
     let cwd = super::input_cwd(input);
     let repo_key = tokio::time::timeout(
         REPO_CHECK_BUDGET,
@@ -621,9 +710,6 @@ async fn find_paused_board<'a>(
         if !has_active && let Some(&board) = paused_boards.iter().find(|b| b.repos.contains(&key)) {
             return Some(board);
         }
-    }
-    if local_agent.is_some_and(|l| l.held) {
-        return paused_boards.first().copied();
     }
     None
 }
@@ -833,6 +919,93 @@ mod tests {
         assert!(is_launch(&call("invoke_subagent", json!({}))));
         assert!(!is_t3_launch(&call("invoke_subagent", json!({}))));
         assert!(!is_launch(&json!({})));
+    }
+
+    #[test]
+    fn call_mcp_tool_and_tool_call_wrappers_are_recognized_and_unwrapped() {
+        let call = |tool: &str, input: Value| json!({"tool_name": tool, "tool_input": input});
+
+        // Antigravity `call_mcp_tool` wrapping each T3 launch tool.
+        for tool in ["t3_thread_launch", "delegate_task", "create_threads"] {
+            let input = call(
+                "call_mcp_tool",
+                json!({
+                    "ServerName": "t3-code",
+                    "ToolName": tool,
+                    "Arguments": { "title": format!("Launch {tool}") }
+                }),
+            );
+            assert!(is_t3_launch(&input), "{tool}");
+            assert!(is_launch(&input), "{tool}");
+            let (inner, args) = unwrap_t3_launch(&input).expect("unwrapped");
+            assert_eq!(inner, tool);
+            assert_eq!(title(&args), format!("Launch {tool}"));
+        }
+
+        // `tool_call` (direct, `mcp__*__tool_call`, `mcp_t3-code_tool_call`, and nested inside `call_mcp_tool`).
+        for wrapper in [
+            call(
+                "tool_call",
+                json!({
+                    "name": "delegate_task",
+                    "arguments": { "title": "Direct tool_call", "environmentId": "env-2" }
+                }),
+            ),
+            call(
+                "mcp__t3-code__tool_call",
+                json!({
+                    "name": "t3_thread_launch",
+                    "arguments": { "title": "MCP tool_call", "environmentId": "env-2" }
+                }),
+            ),
+            call(
+                "mcp_t3-code_tool_call",
+                json!({
+                    "name": "t3_thread_launch",
+                    "arguments": { "title": "Underscore tool_call", "environmentId": "env-2" }
+                }),
+            ),
+            call(
+                "call_mcp_tool",
+                json!({
+                    "ToolName": "tool_call",
+                    "Arguments": "{\"name\":\"create_threads\",\"arguments\":{\"threads\":[{\"title\":\"A\"},{\"title\":\"B\",\"environmentId\":\"env-2\"}]}}"
+                }),
+            ),
+        ] {
+            assert!(is_t3_launch(&wrapper), "{wrapper}");
+            let (_, args) = unwrap_t3_launch(&wrapper).expect("unwrapped");
+            assert!(!title(&args).is_empty(), "{wrapper}: {args}");
+        }
+
+        // Unwrapped `threads_asked` and `title` work on `call_mcp_tool` -> `create_threads`.
+        let wrapped_create = call(
+            "call_mcp_tool",
+            json!({
+                "tool_name": "create_threads",
+                "arguments": {
+                    "threads": [
+                        { "title": "Local 1" },
+                        { "title": "Remote", "target": { "environmentId": "env-2" } },
+                        { "title": "Local 2", "target": { "environmentId": "env-1" } }
+                    ]
+                }
+            }),
+        );
+        let (inner, args) = unwrap_t3_launch(&wrapped_create).expect("unwrapped");
+        assert_eq!(inner, "create_threads");
+        assert_eq!(threads_asked(&args, Some("env-1")), 2);
+        assert_eq!(title(&args), "Local 1; Remote; Local 2");
+
+        // Non-launch tools inside wrappers are NOT treated as launches.
+        assert!(!is_launch(&call(
+            "call_mcp_tool",
+            json!({"ToolName": "task_add", "Arguments": {"title": "x"}})
+        )));
+        assert!(!is_launch(&call(
+            "tool_call",
+            json!({"name": "t3_thread_send", "arguments": {"threadId": "t1"}})
+        )));
     }
 
     #[test]

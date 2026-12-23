@@ -1100,7 +1100,13 @@ pub fn pull_request_url(text: &str) -> Option<String> {
 /// The last pull request URL in `text` belonging to one of `repos` (or any repository when
 /// `repos` is empty).
 pub fn pull_request_url_in(text: &str, repos: &[String]) -> Option<String> {
-    let mut found = None;
+    pull_request_urls_in(text, repos).pop()
+}
+
+/// Every pull request URL in `text` belonging to one of `repos` (or any repository when
+/// `repos` is empty), in order of appearance.
+pub fn pull_request_urls_in(text: &str, repos: &[String]) -> Vec<String> {
+    let mut found = Vec::new();
     let mut rest = text;
     while let Some(at) = rest.find("https://") {
         let from = &rest[at..];
@@ -1112,7 +1118,7 @@ pub fn pull_request_url_in(text: &str, repos: &[String]) -> Option<String> {
             let digits: String = number.chars().take_while(char::is_ascii_digit).collect();
             let known = repos.is_empty() || repos.iter().any(|k| k.eq_ignore_ascii_case(repo));
             if repo.split('/').count() == 3 && !digits.is_empty() && known {
-                found = Some(format!("https://{repo}/pull/{digits}"));
+                found.push(format!("https://{repo}/pull/{digits}"));
             }
         }
         rest = &from[end.max("https://".len())..];
@@ -1318,6 +1324,16 @@ mod tests {
         assert_eq!(
             repo_of("https://github.com/o/r/pull/12").as_deref(),
             Some("github.com/o/r")
+        );
+        assert_eq!(
+            pull_request_urls_in(
+                "see https://github.com/o/r/pull/3, https://github.com/o/other/pull/9, and https://github.com/o/r/pull/45/files",
+                &["github.com/o/r".to_owned()],
+            ),
+            vec![
+                "https://github.com/o/r/pull/3".to_owned(),
+                "https://github.com/o/r/pull/45".to_owned(),
+            ]
         );
     }
 

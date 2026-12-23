@@ -238,7 +238,12 @@ impl Ctx {
             .collect();
         match active.as_slice() {
             [only] => Ok(only.slug.clone()),
-            [] => bail!("no board for this repo: pass a board (see `board boards`)"),
+            [] => match self.repo.key.as_deref() {
+                Some(key) => {
+                    bail!("no board for this repo ({key}): pass a board (see `board boards`)")
+                }
+                None => bail!("no board for this repo: pass a board (see `board boards`)"),
+            },
             many => {
                 let names: Vec<&str> = many.iter().map(|b| b.slug.as_str()).collect();
                 bail!(
@@ -910,10 +915,12 @@ pub fn show_since(value: &str, now: Timestamp) -> Result<render::Since> {
 /// Most tasks one `task_show` reads.
 pub const TASK_SHOW_MAX: usize = 20;
 
-/// One task, or several in one call. Several come in a compact form: each task's state,
-/// evidence, text, findings and decisions. They are read at the same time; one that cannot
-/// be read is named with the reason and does not fail the others. An id named twice is
-/// read once, so the same id alone is the full form.
+/// One task, or several in one call. Several come in a compact form: each task's header
+/// (with resolution time when closed), evidence, body, acceptance, and latest decision,
+/// with counts of findings, older decisions, and plain notes, and a per-task peer-text cap.
+/// They are read at the same time; one that cannot be read is named with the reason and
+/// does not fail the others. An id named twice is read once, so the same id alone is the
+/// full form.
 ///
 /// `since` shows one task's changes after that point instead ([`render::task_changes`]).
 pub async fn tasks_show(
@@ -1228,7 +1235,10 @@ async fn likely_duplicates(ctx: &Ctx, task: &Task) -> Result<String> {
 /// The key of the repository an agent named, as boards list it.
 fn repo_key(raw: &str) -> Result<String> {
     board_proto::normalize_repo(raw).ok_or_else(|| {
-        anyhow!("{raw} is not a repository: pass its URL or key, such as github.com/owner/name")
+        anyhow!(
+            "{raw} is not a repository: pass its URL or key, such as github.com/owner/name or \
+             local://<name>"
+        )
     })
 }
 
@@ -1906,8 +1916,8 @@ struct LeaseTarget {
 }
 
 /// Resolves the repo key (and checkout root when local) to lease in: an explicit `dir`'s git
-/// origin, else the current checkout's origin, else (when `dir` was omitted and `task` was
-/// given) `task.repo` or the task's board's sole repo.
+/// repo key (origin remote or `local://<name>`), else the current checkout's repo key, else
+/// (when `dir` was omitted and `task` was given) `task.repo` or the task's board's sole repo.
 async fn resolve_lease_target(
     ctx: &Ctx,
     task: Option<&TaskId>,
@@ -1916,8 +1926,8 @@ async fn resolve_lease_target(
     if let Some(dir) = dir {
         if dir.as_os_str().is_empty() {
             bail!(
-                "dir is empty: pass a directory inside a git checkout with an origin remote, \
-                 or omit dir to use the current checkout"
+                "dir is empty: pass a directory inside a git checkout, or omit dir to use the \
+                 current checkout"
             );
         }
         let expanded = crate::cli::expand_tilde(dir.clone());
@@ -1951,16 +1961,16 @@ async fn resolve_lease_target(
         let detected = tokio::task::spawn_blocking(move || RepoInfo::detect(&path)).await?;
         let Some(root) = detected.root else {
             bail!(
-                "{} is not in a git repo: pass a directory inside a git checkout with an origin \
-                 remote in dir (CLI: --dir)",
+                "{} is not in a git repo: pass a directory inside a git checkout in dir (CLI: --dir)",
                 dir.display()
             );
         };
         let repo = detected.key.with_context(|| {
             format!(
-                "git repo at {} has no origin remote: add an origin remote, pass another \
-                 checkout with an origin remote in dir (CLI: --dir), or omit dir with task to \
-                 use the task's board repo",
+                "git repo at {} has no valid repo key (origin URL is not a remote, or the \
+                 origin-less folder name cannot form a local://<name> key): fix the origin \
+                 remote or folder name, pass another checkout in dir (CLI: --dir), or omit dir \
+                 with task to use the task's board repo",
                 dir.display()
             )
         })?;
@@ -1991,12 +2001,12 @@ async fn resolve_lease_target(
                 checkout_root: None,
             }),
             [] => bail!(
-                "not in a git repo with an origin remote, and board {} lists no repo: pass dir \
-                 (CLI: --dir) naming a checkout with an origin remote",
+                "not in a git repo with a valid repo key, and board {} lists no repo: pass dir \
+                 (CLI: --dir) naming a git checkout",
                 board.slug
             ),
             many => bail!(
-                "not in a git repo with an origin remote, and board {} covers several repos ({}): \
+                "not in a git repo with a valid repo key, and board {} covers several repos ({}): \
                  pass dir (CLI: --dir) naming the checkout directory",
                 board.slug,
                 many.join(", ")
@@ -2004,7 +2014,7 @@ async fn resolve_lease_target(
         };
     }
     bail!(
-        "not in a git repo with an origin remote: run from the repo, pass dir (CLI: --dir) \
+        "not in a git repo with a valid repo key: run from the repo, pass dir (CLI: --dir) \
          naming the checkout directory, or pass task to use its board repo"
     )
 }

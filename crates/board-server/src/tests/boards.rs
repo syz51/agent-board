@@ -655,6 +655,166 @@ async fn mixed_case_board_repos_match_agents_from_any_url_form() {
 }
 
 #[tokio::test]
+async fn local_repo_keys_record_list_match_and_refuse_absolute_paths() {
+    let t = T::new();
+
+    // A board can record a local repo key (normalized to lowercase), and GET /v1/boards lists it.
+    let board = t
+        .ok(
+            "POST",
+            "/v1/boards",
+            None,
+            Some(json!({
+                "slug": "research",
+                "title": "Research",
+                "repos": ["LOCAL://Masters", "github.com/Acme/Paper"],
+            })),
+        )
+        .await;
+    assert_eq!(
+        board["repos"],
+        json!(["local://masters", "github.com/acme/paper"])
+    );
+    let list = t.ok("GET", "/v1/boards", None, None).await;
+    assert_eq!(
+        list[0]["repos"],
+        json!(["local://masters", "github.com/acme/paper"])
+    );
+
+    // Server refuses absolute device paths and multi-segment paths in local keys everywhere.
+    for bad in [
+        "/Users/roy/masters",
+        "local:///Users/roy/masters",
+        "local://Users/roy/masters",
+        "local://C:\\Users\\roy\\masters",
+        "local://C:/Users/roy/masters",
+        "local://../masters",
+        "local://",
+        "file:///Users/roy/masters",
+    ] {
+        let (code, err, v) = t
+            .fail(
+                "POST",
+                "/v1/boards",
+                None,
+                Some(json!({ "slug": "bad", "title": "Bad", "repos": [bad] })),
+            )
+            .await;
+        assert_eq!((code, err.as_str()), (400, "invalid"), "create {bad}: {v}");
+
+        let (code, err, v) = t
+            .fail(
+                "PATCH",
+                "/v1/boards/research",
+                None,
+                Some(json!({ "repos": [bad] })),
+            )
+            .await;
+        assert_eq!((code, err.as_str()), (400, "invalid"), "update {bad}: {v}");
+
+        let (code, err, v) = t
+            .fail(
+                "POST",
+                "/v1/leases",
+                Some("t3:alpha"),
+                Some(json!({ "agent": "t3:alpha", "repo": bad, "globs": ["src/**"] })),
+            )
+            .await;
+        assert_eq!((code, err.as_str()), (400, "invalid"), "lease {bad}: {v}");
+
+        let (code, err, v) = t
+            .fail(
+                "POST",
+                "/v1/touches",
+                Some("t3:alpha"),
+                Some(json!({ "agent": "t3:alpha", "repo": bad, "paths": ["src/a.rs"] })),
+            )
+            .await;
+        assert_eq!((code, err.as_str()), (400, "invalid"), "touch {bad}: {v}");
+
+        let (code, err, v) = t
+            .fail(
+                "POST",
+                "/v1/agents",
+                None,
+                Some(json!({
+                    "id": "t3:bad-repo",
+                    "runtime": "claude",
+                    "device": "mac",
+                    "repo": bad,
+                })),
+            )
+            .await;
+        assert_eq!((code, err.as_str()), (400, "invalid"), "agent {bad}: {v}");
+
+        let (code, err, v) = t
+            .fail(
+                "POST",
+                "/v1/tasks",
+                None,
+                Some(json!({
+                    "board": "research",
+                    "title": "Bad repo task",
+                    "repo": bad,
+                })),
+            )
+            .await;
+        assert_eq!((code, err.as_str()), (400, "invalid"), "task {bad}: {v}");
+    }
+
+    // Agents, tasks, leases, and touches match `local://masters` like any remote repo key.
+    let alpha = t.register("t3:alpha", Some("local://Masters"), None).await;
+    assert_eq!(alpha["repo"], "local://masters");
+    assert_eq!(
+        t.count(
+            "SELECT count(*) FROM board_members WHERE board = 'research' AND agent = 't3:alpha'"
+        ),
+        1
+    );
+    let beta = t.register("t3:beta", Some("local://masters"), None).await;
+    assert_eq!(beta["repo"], "local://masters");
+
+    let task = t.task("t3:alpha", "research", "Draft chapter").await;
+    let leased = t
+        .ok(
+            "POST",
+            "/v1/leases",
+            Some("t3:alpha"),
+            Some(json!({
+                "agent": "t3:alpha",
+                "repo": "local://masters",
+                "task": task,
+                "globs": ["notes/**"],
+            })),
+        )
+        .await;
+    assert_eq!(leased["leases"][0]["repo"], "local://masters");
+    assert_eq!(leased["warning"], Value::Null);
+
+    let listed = t
+        .ok("GET", "/v1/leases?repo=local%3A%2F%2Fmasters", None, None)
+        .await;
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed[0]["repo"], "local://masters");
+
+    let touched = t
+        .ok(
+            "POST",
+            "/v1/touches",
+            Some("t3:beta"),
+            Some(json!({
+                "agent": "t3:beta",
+                "repo": "local://masters",
+                "paths": ["notes/ch1.md"],
+            })),
+        )
+        .await;
+    assert_eq!(touched["overlaps"].as_array().unwrap().len(), 1);
+    assert_eq!(touched["overlaps"][0]["agent"], "t3:alpha");
+    assert_eq!(touched["overlaps"][0]["path"], "notes/ch1.md");
+}
+
+#[tokio::test]
 async fn only_the_user_raises_parallel_tasks_and_anyone_lowers_it() {
     let t = T::new();
     let board = t.board("factory", &[]).await;

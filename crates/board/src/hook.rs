@@ -20,9 +20,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use board_proto::{
-    AgentId, AgentState, AgentStateUpdate, EDIT_OVERLAP_ACTION, LEASE_OVERLAP_ACTION,
-    PATH_CHARS_MAX, Runtime, Snapshot, SnapshotFormat, SnapshotKind, TOUCH_PATHS_MAX, TaskStatus,
-    Timestamp, Touches, normalize_repo,
+    AgentId, AgentState, AgentStateUpdate, AgentStopRecord, EDIT_OVERLAP_ACTION,
+    LEASE_OVERLAP_ACTION, PATH_CHARS_MAX, Runtime, Snapshot, SnapshotFormat, SnapshotKind,
+    T3_LINK_PREFIX, TOUCH_PATHS_MAX, TaskStatus, Timestamp, Touches,
 };
 use chrono::{DateTime, Local, NaiveTime, SubsecRound as _, TimeZone, Utc};
 use clap::ValueEnum;
@@ -33,11 +33,14 @@ use tokio::process::Child;
 use crate::acp_runner::{AGENT_BOARD_HOOKS_ENV, BOARD_MANAGED_ENV};
 use crate::client::{Client, RelayFailure, SnapshotQuery, TaskQuery, relay_failure};
 use crate::config::{Config, Home, load_token};
-use crate::identity::{RepoInfo, T3_THREAD_ENV, nested_here, resolve_agent, t3_identity_applies};
+use crate::identity::{
+    RepoInfo, T3_THREAD_ENV, derive_repo_key, nested_here, parse_rev_parse, resolve_agent,
+    t3_identity_applies,
+};
 use crate::local_db::LocalDb;
 use crate::mcp;
 use crate::render;
-use crate::state::{self, AgentLocal, SessionLocal, ThreadRead, ToolStart};
+use crate::state::{self, AgentLocal, ClosingStep, SessionLocal, ThreadRead, ToolStart};
 use crate::t3::{T3Cli, ThreadFacts, is_notification_prompt};
 
 mod launch;
@@ -435,6 +438,9 @@ struct Hook<'a> {
     /// At `Stop`, the turn's last assistant message extracted locally before the server's
     /// share of the budget is measured.
     stop_said: Option<String>,
+    /// At `Stop`, an unrecorded closing step extracted before `end_turn_hold`/`stop_turn_hold`
+    /// clears local state so `Hook::stop` still records the stop note on the server.
+    stop_closing: Option<ClosingStep>,
     home: Home,
     device: board_proto::DeviceName,
     client: Client,
@@ -838,17 +844,16 @@ async fn handle(
         .then(|| input["tool_use_id"].as_str().filter(|s| !s.is_empty()))
         .flatten();
     if event == HookEvent::PreToolUse {
+        if !hooks_disabled
+            && let Some(reply) =
+                pre_tool_halt_or_closing_step(&home, runtime, explicit_agent, input).await?
+        {
+            return Ok(reply);
+        }
         if launch::is_launch(input) {
             let reply = launch::check(&home, runtime, explicit_agent, input).await?;
             if reply != Reply::Nothing {
                 return Ok(reply);
-            }
-            if runtime == Runtime::Antigravity
-                && !hooks_disabled
-                && let Some(reason) =
-                    antigravity_pre_tool_halt(&home, explicit_agent, input).await?
-            {
-                return Ok(Reply::Deny(reason));
             }
             if !(runtime == Runtime::Antigravity && input["tool_name"] == "invoke_subagent") {
                 return Ok(Reply::Nothing);
@@ -865,11 +870,6 @@ async fn handle(
             {
                 return Ok(Reply::Nothing);
             }
-        }
-        if runtime == Runtime::Antigravity
-            && let Some(reason) = antigravity_pre_tool_halt(&home, explicit_agent, input).await?
-        {
-            return Ok(Reply::Deny(reason));
         }
         // When hooks match `invoke_subagent` on PreToolUse, record the launch timestamp
         // before the subagent can start so a fast subagent `SessionStart` is caught even
@@ -1223,8 +1223,14 @@ async fn handle(
         Vec::new()
     };
     let heartbeat = post && heartbeat_due(last_beat, now);
+    let closing_halt_due = post
+        && subagent.is_none()
+        && local
+            .closing_step
+            .as_ref()
+            .is_some_and(|cs| cs.prompt_delivered && !is_closing_step_allowed_tool(input));
     steps.mark("local");
-    if post && touches.is_empty() && !heartbeat && target_syncs.is_empty() {
+    if post && touches.is_empty() && !heartbeat && target_syncs.is_empty() && !closing_halt_due {
         // Nothing to send: no server call and no Keychain lookup.
         return Ok(Reply::Nothing);
     }
@@ -1271,6 +1277,7 @@ async fn handle(
         mid_turn,
         primary_takeover,
         stop_said,
+        stop_closing: None,
         device: device.clone(),
         client,
         local,
@@ -1334,6 +1341,13 @@ async fn handle(
         // `Stop`; on other runtimes (such as Claude Code), `Stop` ends the turn outright so
         // a later promptless turn is still halted while held.
         HookEvent::Stop => {
+            if hook.subagent.is_none() {
+                hook.stop_closing = hook
+                    .local
+                    .closing_step
+                    .take()
+                    .filter(|cs| !cs.stop_recorded);
+            }
             if hook.runtime == Runtime::Antigravity {
                 hook.local.stop_turn_hold();
             } else {
@@ -1845,6 +1859,7 @@ async fn sync_resolved_t3_targets(
             paused_until: None,
             said: None,
             token_usage: sync.token_usage,
+            stop: None,
         };
         match target_client.set_state(&sync.agent_id, &update).await {
             Ok(_) => {
@@ -2477,6 +2492,78 @@ fn hold_cause(snap: &Snapshot) -> String {
         parts.push(stood_down_cause(snap));
     }
     parts.join("; ")
+}
+
+/// Board write tools allowed during a hook-halt closing step (`agent-board-619`).
+const CLOSING_STEP_TOOLS: [&str; 3] = ["handoff_set", "task_note", "task_add"];
+
+/// Whether `input` invokes one of the board closing-step write tools (`handoff_set`,
+/// `task_note`, `task_add`) in any runtime's MCP or bare naming shape.
+fn is_closing_step_allowed_tool(input: &Value) -> bool {
+    let Some(raw) = input["tool_name"].as_str() else {
+        return false;
+    };
+    let tool = unwrap_tool_name(raw);
+    if CLOSING_STEP_TOOLS.contains(&tool) {
+        return true;
+    }
+    if let Some((server, name)) = tool.strip_prefix("mcp__").and_then(|t| t.rsplit_once("__"))
+        && !server.is_empty()
+        && CLOSING_STEP_TOOLS.contains(&name)
+    {
+        return true;
+    }
+    if let Some(name) = tool.strip_prefix("mcp_board_")
+        && CLOSING_STEP_TOOLS.contains(&name)
+    {
+        return true;
+    }
+    if tool == "call_mcp_tool" {
+        let tool_input = &input["tool_input"];
+        let server = ["ServerName", "server_name", "server"]
+            .iter()
+            .find_map(|k| tool_input[k].as_str().map(unwrap_tool_name));
+        let name = ["ToolName", "tool_name", "name"]
+            .iter()
+            .find_map(|k| tool_input[k].as_str().map(unwrap_tool_name));
+        if server.is_none_or(|s| s == crate::mcp::SERVER_NAME)
+            && name.is_some_and(|n| CLOSING_STEP_TOOLS.contains(&n))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Hold message injected to open the one-step closing window before a mid-turn hook halt
+/// ends the turn (`agent-board-619`).
+fn closing_step_hold_message(cause: &str) -> String {
+    format!(
+        "hold: {cause} -> closing step before this turn stops. Only board write tools \
+         (handoff_set, task_note, task_add) pass in this step; every other tool will be \
+         refused. Write your handoff (handoff_set) and file each unfiled finding or \
+         sub-task (task_note, task_add) now, then stop."
+    )
+}
+
+/// Refusal reason returned by `PreToolUse` for any tool outside `handoff_set`, `task_note`,
+/// and `task_add` while a closing step is active.
+fn closing_step_deny_reason(step: &ClosingStep) -> String {
+    format!(
+        "{} Closing step active: only board write tools (handoff_set, task_note, task_add) \
+         are allowed before this turn stops; every other tool is refused. Write your handoff \
+         and file any unfiled findings now, then stop.",
+        step.halt_reason
+    )
+}
+
+/// Paused board slugs to attach to a stop record for `board resume` (excludes usage-only
+/// holds and coordinator stand-downs).
+fn paused_boards_for_stop(snap: &Snapshot) -> Vec<board_proto::BoardSlug> {
+    if snap.held_for_usage {
+        return Vec::new();
+    }
+    paused_boards(snap)
 }
 
 /// What the user sees when the hold stops a held agent's turn: a pause or the weekly
@@ -3336,6 +3423,7 @@ impl Hook<'_> {
                     paused_until: None,
                     said: None,
                     token_usage,
+                    stop: None,
                 })
                 .await?;
                 Ok(Reply::Nothing)
@@ -3352,6 +3440,25 @@ impl Hook<'_> {
                 reply => reply,
             },
             HookEvent::UserPromptSubmit => {
+                if self.mid_turn
+                    && let Some(step) = self.local.closing_step.clone()
+                {
+                    if !is_stand_down_halt_reason(&step.halt_reason) && self.is_scheduled_thread() {
+                        self.local.closing_step = None;
+                    } else if !step.prompt_delivered {
+                        if let Some(cs) = self.local.closing_step.as_mut() {
+                            cs.prompt_delivered = true;
+                        }
+                        self.local.pending_context.clear();
+                        return Reply::Context(closing_step_hold_message(&step.cause));
+                    } else {
+                        // Keep `closing_step` intact (with `stop_recorded = false` if the
+                        // server never received it) so `Stop` can still retry recording it.
+                        self.local.pending_halt = None;
+                        self.local.pending_context.clear();
+                        return Reply::Halt(step.halt_reason);
+                    }
+                }
                 if self.mid_turn
                     && let Some(reason) = self.local.pending_halt.as_deref()
                 {
@@ -3500,8 +3607,31 @@ impl Hook<'_> {
             paused_until,
             said: None,
             token_usage: None,
+            stop: None,
         })
         .await
+    }
+
+    /// Builds the server [`AgentStopRecord`] for a halted closing step, attaching the
+    /// session's cached `t3_link` when known (the server also falls back to registered
+    /// `native_ids["t3_link"]`).
+    fn build_stop_record(&self, step: &ClosingStep, closing_step_ran: bool) -> AgentStopRecord {
+        let session = self.input["session_id"].as_str().filter(|s| !s.is_empty());
+        let thread_link = session
+            .and_then(|s| state::load_session(&self.home, self.runtime, s))
+            .and_then(|s| s.t3_link)
+            .filter(|link| {
+                link.starts_with(T3_LINK_PREFIX)
+                    && link.len() > T3_LINK_PREFIX.len()
+                    && !link.chars().any(char::is_whitespace)
+            });
+        AgentStopRecord {
+            cause: step.cause.clone(),
+            closing_step_ran,
+            at: Some(self.now),
+            thread_link,
+            boards: step.boards.clone(),
+        }
     }
 
     /// Best-effort bounded extraction of cumulative local token usage for interactive runs
@@ -3635,6 +3765,7 @@ impl Hook<'_> {
             paused_until: None,
             said: None,
             token_usage: None,
+            stop: None,
         };
         let (beat, snap) = tokio::join!(
             self.client.set_state(&self.agent, &running),
@@ -3700,6 +3831,7 @@ impl Hook<'_> {
     /// next heartbeat. The subagent gets the lines it can use ([`subagent_alerts`]).
     fn keep(&mut self, snap: Snapshot) -> Result<String> {
         self.local.held = !snap.held_by.is_empty();
+        self.local.held_by = paused_boards(&snap);
         self.local.held_since = snap.held_since;
         if self.subagent.is_some() {
             self.local.subagent_seq = Some(snap.seq);
@@ -3965,6 +4097,39 @@ impl Hook<'_> {
 
     async fn user_prompt_submit(&mut self) -> Result<Reply> {
         if self.mid_turn
+            && let Some(step) = self.local.closing_step.clone()
+        {
+            if !is_stand_down_halt_reason(&step.halt_reason) && self.is_scheduled_thread() {
+                self.local.closing_step = None;
+            } else if !step.prompt_delivered {
+                if let Some(cs) = self.local.closing_step.as_mut() {
+                    cs.prompt_delivered = true;
+                }
+                self.local.pending_context.clear();
+                return Ok(Reply::Context(closing_step_hold_message(&step.cause)));
+            } else {
+                let reason = step.halt_reason.clone();
+                let stop = (!step.stop_recorded).then(|| self.build_stop_record(&step, true));
+                // Record `pending_halt` before `set_state_update(Idle)` so a timeout/failure
+                // still halts via `offline()` or the next hook.
+                self.local.pending_halt = Some(reason.clone());
+                self.local.pending_context.clear();
+                self.set_state_update(AgentStateUpdate {
+                    state: AgentState::Idle,
+                    paused_until: None,
+                    said: None,
+                    token_usage: None,
+                    stop,
+                })
+                .await?;
+                if let Some(cs) = self.local.closing_step.as_mut() {
+                    cs.stop_recorded = true;
+                }
+                self.local.pending_halt = None;
+                return Ok(Reply::Halt(reason));
+            }
+        }
+        if self.mid_turn
             && let Some(reason) = self.local.pending_halt.as_deref()
         {
             if !is_stand_down_halt_reason(reason) && self.is_scheduled_thread() {
@@ -3985,21 +4150,28 @@ impl Hook<'_> {
         };
         if self.mid_turn {
             // Antigravity's `PreInvocation` runs before every mid-turn model call: fetch
-            // first so a board paused during this turn halts before the model runs without
-            // marking the agent running, overwriting `turn_seen_at` / `hold_told`, or
-            // advancing `seq` past undelivered alerts.
+            // first so a board paused during this turn opens its closing step (and then
+            // halts on the following invocation) without overwriting `turn_seen_at` /
+            // `hold_told`, or advancing `seq` past undelivered alerts.
             let snap = self.fetch(kind).await?;
             self.local.held = !snap.held_by.is_empty();
+            self.local.held_by = paused_boards(&snap);
             self.local.held_since = snap.held_since;
             if self.local.halted() {
+                let cause = hold_cause(&snap);
                 let reason = halt_reason(&snap);
-                // Record before `set_state(Idle)` so a timeout/failure still halts via
-                // `offline()` or the next hook.
-                self.local.pending_halt = Some(reason.clone());
+                let boards = paused_boards_for_stop(&snap);
+                self.local.closing_step = Some(ClosingStep {
+                    cause: cause.clone(),
+                    halt_reason: reason,
+                    held_since: snap.held_since,
+                    boards,
+                    prompt_delivered: true,
+                    used: false,
+                    stop_recorded: false,
+                });
                 self.local.pending_context.clear();
-                self.set_state(AgentState::Idle, None).await?;
-                self.local.pending_halt = None;
-                return Ok(Reply::Halt(reason));
+                return Ok(Reply::Context(closing_step_hold_message(&cause)));
             }
             if self.local.turn_seen_at.is_none()
                 && self.local.last_turn_seen_at.is_none()
@@ -4055,6 +4227,7 @@ impl Hook<'_> {
                         self.local.turn_started = None;
                         self.local.end_turn_hold();
                         self.local.held = true;
+                        self.local.held_by = paused_boards(&snap);
                         self.local.held_since = snap.held_since;
                         return Ok(Reply::Halt(format!(
                             "{} (recorded in {})",
@@ -4123,6 +4296,36 @@ impl Hook<'_> {
                 .retain(|o| self.local.first_sight(&touches.repo, o, self.now));
             lines.extend(render::overlaps(&result));
         }
+        // If the primary agent already received its closing-step hold message and then ran
+        // a non-closing tool (or bypassed `PreToolUse`), end the turn now and record the stop.
+        if self.subagent.is_none()
+            && !is_closing_step_allowed_tool(self.input)
+            && let Some(step) = self
+                .local
+                .closing_step
+                .clone()
+                .filter(|cs| cs.prompt_delivered)
+        {
+            let reason = step.halt_reason.clone();
+            let stop = (!step.stop_recorded).then(|| self.build_stop_record(&step, true));
+            self.local.overlaps_shown = shown;
+            if self.runtime == Runtime::Antigravity {
+                self.local.pending_halt = Some(reason.clone());
+                self.local.pending_context.clear();
+            }
+            self.set_state_update(AgentStateUpdate {
+                state: AgentState::Idle,
+                paused_until: None,
+                said: None,
+                token_usage: None,
+                stop,
+            })
+            .await?;
+            if let Some(cs) = self.local.closing_step.as_mut() {
+                cs.stop_recorded = true;
+            }
+            return Ok(Reply::Halt(reason));
+        }
         // A subagent's heartbeat runs on a clock of its own, so a subagent the hold lets
         // work on never takes the heartbeat that halts the agent's own held turn.
         let beat = match self.subagent {
@@ -4134,26 +4337,82 @@ impl Hook<'_> {
             let snap = self.beat_and_fetch(SnapshotKind::Alerts).await?;
             let cause = hold_cause(&snap);
             let reason = halt_reason(&snap);
+            let boards = paused_boards_for_stop(&snap);
             let mut alerts = self.keep(snap)?;
             if self.local.held && self.subagent_passes() {
                 // The subagent's turn holds no user message, so the hold line would stop
                 // the work its launching turn went on with.
                 alerts = subagent_hold(&alerts, &cause);
             } else if self.local.halted() {
-                // A turn that was running when its board was paused stops here, at every
-                // heartbeat until it ends: a runtime may not end it at the first (a
-                // subagent's tool call, or a runtime that ignores the halt).
-                self.local.overlaps_shown = shown;
-                if self.runtime == Runtime::Antigravity {
-                    // Antigravity's `PostToolHookResult` proto accepts only `{}`; record
-                    // the halt before `set_state(Idle)` so even a timeout on the idle
-                    // update leaves `pending_halt` persisted for the next `PreToolUse`
-                    // and `PreInvocation`.
-                    self.local.pending_halt = Some(reason.clone());
-                    self.local.pending_context.clear();
+                // Subagents hold no handoff of their own and halt immediately as before.
+                if self.subagent.is_some() {
+                    self.local.overlaps_shown = shown;
+                    if self.runtime == Runtime::Antigravity {
+                        self.local.pending_halt = Some(reason.clone());
+                        self.local.pending_context.clear();
+                    }
+                    self.set_state(AgentState::Idle, None).await?;
+                    return Ok(Reply::Halt(reason));
                 }
-                self.set_state(AgentState::Idle, None).await?;
-                return Ok(Reply::Halt(reason));
+                self.local.overlaps_shown = shown;
+                match self.local.closing_step.clone() {
+                    None => {
+                        // First halt of this turn: open the one-step closing window so the
+                        // agent can write its handoff and file findings (`agent-board-619`).
+                        if self.runtime == Runtime::Antigravity {
+                            self.local.closing_step = Some(ClosingStep {
+                                cause,
+                                halt_reason: reason,
+                                held_since: self.local.held_since,
+                                boards,
+                                prompt_delivered: false,
+                                used: false,
+                                stop_recorded: false,
+                            });
+                            self.local.pending_context.clear();
+                            return Ok(Reply::Nothing);
+                        }
+                        self.local.closing_step = Some(ClosingStep {
+                            cause: cause.clone(),
+                            halt_reason: reason,
+                            held_since: self.local.held_since,
+                            boards,
+                            prompt_delivered: true,
+                            used: false,
+                            stop_recorded: false,
+                        });
+                        return Ok(Reply::Context(closing_step_hold_message(&cause)));
+                    }
+                    Some(step)
+                        if self.runtime == Runtime::Antigravity && !step.prompt_delivered =>
+                    {
+                        // Waiting for Antigravity's next `PreInvocation` to inject the
+                        // closing-step prompt; `PreToolUse` already denies non-closing tools.
+                        return Ok(Reply::Nothing);
+                    }
+                    Some(step) => {
+                        // Closing step already ran; now end the turn and record the stop.
+                        let halt_reason = step.halt_reason.clone();
+                        let stop =
+                            (!step.stop_recorded).then(|| self.build_stop_record(&step, true));
+                        if self.runtime == Runtime::Antigravity {
+                            self.local.pending_halt = Some(halt_reason.clone());
+                            self.local.pending_context.clear();
+                        }
+                        self.set_state_update(AgentStateUpdate {
+                            state: AgentState::Idle,
+                            paused_until: None,
+                            said: None,
+                            token_usage: None,
+                            stop,
+                        })
+                        .await?;
+                        if let Some(cs) = self.local.closing_step.as_mut() {
+                            cs.stop_recorded = true;
+                        }
+                        return Ok(Reply::Halt(halt_reason));
+                    }
+                }
             }
             if !alerts.is_empty() {
                 lines.push(alerts);
@@ -4204,12 +4463,17 @@ impl Hook<'_> {
     async fn stop(&mut self) -> Result<Reply> {
         let said = self.stop_said.take();
         let token_usage = self.extract_hook_token_usage().await;
+        let stop = self
+            .stop_closing
+            .take()
+            .map(|cs| self.build_stop_record(&cs, true));
         // The state first: it matters most within the hook's budget.
         self.set_state_update(AgentStateUpdate {
             state: AgentState::Idle,
             paused_until: None,
             said,
             token_usage,
+            stop,
         })
         .await?;
         self.register_again().await;
@@ -4567,11 +4831,14 @@ fn enclosing_git_root(dir: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-/// Detects a foreign file's git top-level root and `origin` repo key asynchronously, using
-/// `kill_on_drop` children so expiring [`OTHER_REPO_BUDGET`] stops `git` immediately.
+/// Detects a foreign file's git top-level root and repo key (`origin` remote key, or
+/// `local://<name>` when origin-less) asynchronously, using `kill_on_drop` children so
+/// expiring [`OTHER_REPO_BUDGET`] stops `git` immediately.
 async fn detect_other_repo(dir: &Path) -> RepoInfo {
-    let (root_out, origin_out) = tokio::join!(
-        git(dir).args(["rev-parse", "--show-toplevel"]).output(),
+    let (rev_out, origin_out) = tokio::join!(
+        git(dir)
+            .args(["rev-parse", "--show-toplevel", "--git-common-dir"])
+            .output(),
         git(dir).args(["remote", "get-url", "origin"]).output(),
     );
     let read = |out: std::io::Result<std::process::Output>| -> Option<String> {
@@ -4580,12 +4847,13 @@ async fn detect_other_repo(dir: &Path) -> RepoInfo {
             .success()
             .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
     };
-    let root = read(root_out)
-        .map(|out| PathBuf::from(out.trim_end_matches('\n')))
-        .filter(|root| !root.as_os_str().is_empty());
-    let key = read(origin_out)
-        .filter(|_| root.is_some())
-        .and_then(|u| normalize_repo(&u));
+    let (root, common_dir) = read(rev_out)
+        .map(|out| parse_rev_parse(&out))
+        .unwrap_or((None, None));
+    let origin = read(origin_out);
+    let key = root
+        .as_deref()
+        .and_then(|r| derive_repo_key(dir, r, common_dir.as_deref(), origin.as_deref()));
     RepoInfo {
         cwd: dir.to_path_buf(),
         key,
@@ -5024,56 +5292,84 @@ fn is_antigravity_mid_turn(runtime: Runtime, input: &Value, local: &AgentLocal) 
     if input["initialNumSteps"].as_u64().is_some() || input["hookEventName"] == "PreInvocation" {
         return false;
     }
-    local.pending_halt.is_some()
+    local.pending_halt.is_some() || local.closing_step.is_some()
 }
 
-/// Checks the agent's local state before an Antigravity tool call and returns a deny reason
-/// if a mid-turn halt has been queued for the active turn. Local-only (no server or Keychain
-/// call). Only `pending_halt` triggers a denial so a stale `held` flag from a prior turn
-/// cannot falsely block a new user turn when `UserPromptSubmit` was offline.
-async fn antigravity_pre_tool_halt(
+/// Checks the agent's local state before a tool call (for any runtime) to enforce an active
+/// hook-halt closing step (`agent-board-619`) or a queued Antigravity mid-turn halt.
+/// Local-only (no server or Keychain call).
+///
+/// - During an active `closing_step`, `handoff_set`, `task_note`, and `task_add` pass
+///   (`Some(Reply::Nothing)`) and every other tool is refused (`Some(Reply::Deny(...))`).
+/// - On Antigravity with `pending_halt` (no closing step), every tool is refused.
+/// - Returns `Ok(None)` when no halt/closing step applies so normal `PreToolUse` checks run.
+async fn pre_tool_halt_or_closing_step(
     home: &Home,
+    runtime: Runtime,
     explicit_agent: Option<&str>,
     input: &Value,
-) -> Result<Option<String>> {
+) -> Result<Option<Reply>> {
     let config = Config::load(home)?;
     if config.require_login().is_err() {
         return Ok(None);
     }
     let session = input["session_id"].as_str().filter(|s| !s.is_empty());
+    let env = |name: &str| std::env::var(name).ok();
+    let subagent = detect_subagent_from_input_and_env(runtime, input, env, session);
+    if runtime == Runtime::Antigravity && subagent.is_some() {
+        return Ok(None);
+    }
     let nested = nested_session(
         home,
         HookEvent::PreToolUse,
-        Runtime::Antigravity,
+        runtime,
         session,
         explicit_agent,
     )
     .await?;
-    let env = |name: &str| std::env::var(name).ok();
-    let Some(agent) = resolve_agent(
-        explicit_agent,
-        env,
-        session.map(|s| (Runtime::Antigravity, s)),
-        nested,
-    )?
+    let Some(agent) = resolve_agent(explicit_agent, env, session.map(|s| (runtime, s)), nested)?
     else {
         return Ok(None);
     };
-    let local = state::load_agent(home, &agent);
-    let Some(reason) = local.pending_halt else {
-        return Ok(None);
-    };
-    if !is_stand_down_halt_reason(&reason) {
-        let scheduled = local.scheduled_thread
+    let mut local = state::load_agent(home, &agent);
+    let is_scheduled = || {
+        local.scheduled_thread
             || t3_thread_id()
                 .or_else(|| agent.as_str().strip_prefix("t3:").map(str::to_owned))
                 .zip(t3_state_db_path(&config))
-                .is_some_and(|(tid, db)| crate::runner::is_t3_scheduled_thread(&db, &tid));
-        if scheduled {
+                .is_some_and(|(tid, db)| crate::runner::is_t3_scheduled_thread(&db, &tid))
+    };
+    if let Some(step) = local.closing_step.clone() {
+        if !is_stand_down_halt_reason(&step.halt_reason) && is_scheduled() {
             return Ok(None);
         }
+        if let Some(ref sub_id) = subagent
+            && state::load_launched(home, &agent, sub_id)
+                .unwrap_or_else(|| local.turn_launch())
+                .passes(local.held_since)
+        {
+            return Ok(None);
+        }
+        if is_closing_step_allowed_tool(input) {
+            if !step.used {
+                if let Some(cs) = local.closing_step.as_mut() {
+                    cs.used = true;
+                }
+                let _ = state::save_agent(home, &agent, &local);
+            }
+            return Ok(Some(Reply::Nothing));
+        }
+        return Ok(Some(Reply::Deny(closing_step_deny_reason(&step))));
     }
-    Ok(Some(reason))
+    if runtime == Runtime::Antigravity
+        && let Some(reason) = local.pending_halt
+    {
+        if !is_stand_down_halt_reason(&reason) && is_scheduled() {
+            return Ok(None);
+        }
+        return Ok(Some(Reply::Deny(reason)));
+    }
+    Ok(None)
 }
 
 /// Extracts the turn's last assistant message for `Stop` before the server share is

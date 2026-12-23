@@ -828,7 +828,7 @@ async fn resolve_is_for_the_owner_or_the_user() {
     // Other tasks are not feedback items.
     t.board("factory", &[]).await;
     let plain = t.task(A, "factory", "Plain").await;
-    let (code, _, _) = t
+    let (code, _, v) = t
         .fail(
             "POST",
             &format!("/v1/feedback/{plain}/resolve"),
@@ -836,7 +836,18 @@ async fn resolve_is_for_the_owner_or_the_user() {
             Some(declined),
         )
         .await;
-    assert_eq!(code, 400);
+    assert_eq!(code, 400, "{v}");
+    let next = v["next"].as_str().unwrap();
+    assert!(
+        next.contains(&format!("task_done {plain}"))
+            && next.contains(&format!("board done {plain}"))
+            && next.contains("--check")
+            && next.contains("--exit")
+            && next.contains("--commit")
+            && next.contains("--pr")
+            && next.contains("--artifact"),
+        "{next}"
+    );
 }
 
 #[tokio::test]

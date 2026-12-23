@@ -944,7 +944,7 @@ pub(crate) fn create(cx: &mut Ctx<'_>, req: CreateTask, by_user: bool) -> Result
         )?;
         crate::ops::runs::sync_agent_doing_task(cx, &req.agent)?;
     } else if let Some(ref cause) = claim_held {
-        record_refusal(cx, &id, &req.agent, cause, "held")?;
+        record_refusal(cx, &id, req.agent.as_str(), cause, "held")?;
     }
     let mut task = get_task(cx, &id)?;
     task.claim_held = claim_held;
@@ -2446,20 +2446,36 @@ fn resume(cx: &mut Ctx<'_>, task: &Task, agent: &AgentId, override_limit: bool) 
 }
 
 /// Records a refused or held claim in `claim_refusals` (Trail Rule: time, cause, agent, task,
-/// and kind `'refused'` or `'held'`). For refused claims the claim transaction itself rolled
-/// back, so the API handler calls this in its own write transaction.
+/// and kind `'refused'`, `'take_refused'`, or `'held'`). For refused claims the claim
+/// transaction itself rolled back, so the API handler calls this in its own write transaction.
 pub(crate) fn record_refusal(
     cx: &mut Ctx<'_>,
     id: &TaskId,
-    agent: &AgentId,
+    agent: &str,
     cause: &str,
     kind: &str,
 ) -> Result<()> {
     cx.db.execute(
         "INSERT INTO claim_refusals (task, agent, at, cause, kind) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![id.as_str(), agent.as_str(), cx.now_ms(), cause, kind],
+        params![id.as_str(), agent, cx.now_ms(), cause, kind],
     )?;
     Ok(())
+}
+
+/// Resolves the agent label for a `PATCH /v1/tasks/{id}` refusal when a user session sends
+/// no `X-Board-Agent` header and no `owner`: prefers the task's current owner, else `"user"`.
+pub(crate) fn task_owner_or_user(cx: &Ctx<'_>, id: &TaskId) -> String {
+    cx.db
+        .query_row(
+            "SELECT owner FROM tasks WHERE id = ?1",
+            [id.as_str()],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .flatten()
+        .unwrap_or_else(|| "user".to_owned())
 }
 
 /// Takes a task whose owner is stale, whose owner the caller stands in for
@@ -2693,7 +2709,23 @@ pub(crate) fn approved_take(
         ));
     }
     check_not_before(cx, &task)?;
+    let board = get_board_uncounted(cx, &task.board)?;
+    if let Some((cause, next)) = board_paused_hold(&board) {
+        return Err(refused(cause, next));
+    }
     check_doing_limit(cx, agent, id)?;
+    if task.status != TaskStatus::Doing
+        && let Some((cause, next)) = board_limit_hold(
+            cx,
+            &board,
+            agent,
+            Some(id),
+            task.parent.as_ref(),
+            task.expedited,
+        )?
+    {
+        return Err(refused(cause, next));
+    }
     let now = cx.now_ms();
     let previous_owner = task.owner.clone();
     cx.db.execute(
@@ -2820,7 +2852,21 @@ pub(crate) fn approved_accept(
         }
         check_blockers_done(cx, &task, agent)?;
         check_not_before(cx, &task)?;
+        let board = get_board_uncounted(cx, &task.board)?;
+        if let Some((cause, next)) = board_paused_hold(&board) {
+            return Err(refused(cause, next));
+        }
         check_doing_limit(cx, agent, id)?;
+        if let Some((cause, next)) = board_limit_hold(
+            cx,
+            &board,
+            agent,
+            Some(id),
+            task.parent.as_ref(),
+            task.expedited,
+        )? {
+            return Err(refused(cause, next));
+        }
     }
 
     let priority = req.priority.unwrap_or(task.priority);
@@ -3524,6 +3570,14 @@ fn take_hint(id: &TaskId) -> String {
     format!("task_claim {id} take=true, or board take {id}")
 }
 
+/// How to mark `id` done with evidence, through MCP or the CLI.
+pub(crate) fn done_hint(id: &TaskId) -> String {
+    format!(
+        "task_done {id} (checks/commits/prs/artifacts), or board done {id} \
+         --check <cmd> --exit 0 | --commit <sha> | --pr <url> | --artifact <path>"
+    )
+}
+
 /// How to close a stale owner's review task in one step, through MCP or the CLI.
 pub(crate) fn done_take_hint(id: &TaskId) -> String {
     format!("task_done {id} take=true and a pr or a passed check, or board done {id} --take")
@@ -3721,7 +3775,7 @@ fn update_inner(
                 TaskStatus::Doing if from == TaskStatus::Open => {
                     format!("claim it with task_claim {id}")
                 }
-                TaskStatus::Done => format!("mark it done with task_done {id} and evidence"),
+                TaskStatus::Done => format!("mark it done with {}", done_hint(id)),
                 _ => format!(
                     "from {} it can move to: {}",
                     status_str(from),
@@ -4427,7 +4481,7 @@ pub(crate) fn owner_left(cx: &Ctx<'_>, owner: &AgentId) -> Result<bool> {
 /// `agent` works on one of the board's repositories, as the agents told of such a task do.
 /// A take that starts work still waits until the owner is stale.
 fn left_unrun(cx: &Ctx<'_>, task: &Task, owner: &AgentId, agent: &AgentId) -> Result<bool> {
-    if task.status.is_closed() {
+    if task.status.is_closed() || has_live_managed_run(cx, task, owner)? {
         return Ok(false);
     }
     let board = get_board_uncounted(cx, &task.board)?;
@@ -4561,7 +4615,8 @@ fn done_take(
         }
         let hours = cx.s.owner_stale_after_secs / 3600;
         let ask = format!("ask the owner in a note (task_note {id}); {STAND_IN_RULE}");
-        let reason_desc = if has_live_managed_run(cx, task, owner)? {
+        let live_managed = has_live_managed_run(cx, task, owner)?;
+        let reason_desc = if live_managed {
             "a managed run is still active on it".to_owned()
         } else {
             owner_session_desc(cx, owner)?
@@ -4571,7 +4626,11 @@ fn done_take(
                 "take refused: {} owns {id} ({reason_desc}); owners count as stale after {hours}h unseen",
                 owner_desc(cx, owner)?,
             ),
-            if !task.status.is_closed() && nobody_runs(&get_board_uncounted(cx, &task.board)?) {
+            if live_managed {
+                format!("wait for the active managed run on {id} to finish, then try again")
+            } else if !task.status.is_closed()
+                && nobody_runs(&get_board_uncounted(cx, &task.board)?)
+            {
                 format!(
                     "{ask}; nobody runs this board, so an agent on one of its repositories \
                      may drop it with a reason, or close it with take, once the owner's \

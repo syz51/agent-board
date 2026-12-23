@@ -8859,7 +8859,8 @@ async fn waiting_external_merge_obsolete_sweep_rank_filter_and_deploy_train_coal
         "expected merge_wait_obsolete Trail Rule event: {evs}"
     );
 
-    // 3. Turning off board autopilot cancels a parked waiting_external merge run on sweep.
+    // 3. Turning off board autopilot keeps a parked waiting_external merge run alive on sweep
+    //    so active off-autopilot boards still finish reviewing and merging tasks in `review`.
     let t_ap = make_reviewed_task(
         &t,
         "obs",
@@ -8909,10 +8910,16 @@ async fn waiting_external_merge_obsolete_sweep_rank_filter_and_deploy_train_coal
     t.sweep_runs();
     let r_ap_after = t.ok("GET", &format!("/v1/runs/{r_ap}"), None, None).await;
     assert_eq!(
-        r_ap_after["state"], "cancelled",
-        "disabling autopilot must cancel parked waiting_external merge run: {r_ap_after}"
+        r_ap_after["state"], "waiting_external",
+        "disabling autopilot on an active board must keep parked waiting_external merge run alive: {r_ap_after}"
     );
     assert_eq!(t.done(WORKER, &t_ap, check(0)).await.0.as_u16(), 200);
+    t.sweep_runs();
+    let r_ap_done = t.ok("GET", &format!("/v1/runs/{r_ap}"), None, None).await;
+    assert_eq!(
+        r_ap_done["state"], "cancelled",
+        "closing the task must cancel its parked waiting_external merge run: {r_ap_done}"
+    );
     assert_eq!(t.done(WORKER, &t_rank, check(0)).await.0.as_u16(), 200);
 
     // 4. Batched after-merge-deploy train reuses a parked waiting_external run AND cancels any
@@ -14335,4 +14342,981 @@ async fn worker_rework_boost_requires_pr_for_prior_started_worker_run() {
     assert!(claimed[0]["score_breakdown"]["rank"].as_f64().unwrap() >= 2_450.0);
     assert!(claimed[1]["score_breakdown"]["rank"].as_f64().unwrap() <= 2_400.0);
     assert!(claimed[2]["score_breakdown"]["rank"].as_f64().unwrap() <= 2_000.0);
+}
+
+#[tokio::test]
+async fn prior_lease_globs_exclude_explicitly_released_speculative_leases() {
+    let t = T::new();
+    let tok = create_device(&t, "mac-prior-rel").await;
+    t.register(WORKER, Some(REPO), None).await;
+    t.register("t3:peer-proto", Some(REPO), None).await;
+    autopilot_board(&t, "prel", &[REPO], 4).await;
+
+    // Task body names no paths; prior leases are the sole source of `likely_paths`.
+    let target = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "prel",
+                "title": "Narrow prior leases after explicit release",
+                "body": "Fix scheduler behavior",
+                "priority": "p2"
+            }),
+        )
+        .await;
+    assert_eq!(t.claim(WORKER, &target).await.0, 200);
+    let leased = t
+        .ok(
+            "POST",
+            "/v1/leases",
+            Some(WORKER),
+            Some(json!({
+                "agent": WORKER,
+                "task": target,
+                "repo": REPO,
+                "globs": [
+                    "crates/board-proto/src/lib.rs",
+                    "crates/board-server/src/ops/dispatch.rs"
+                ]
+            })),
+        )
+        .await;
+    let proto_lease_id = leased["leases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["glob"] == "crates/board-proto/src/lib.rs")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    // Worker explicitly releases the speculative `board-proto` lease before reopening `target`.
+    t.ok(
+        "DELETE",
+        &format!("/v1/leases/{proto_lease_id}"),
+        Some(WORKER),
+        None,
+    )
+    .await;
+    assert_eq!(
+        t.patch(WORKER, &target, json!({ "status": "open" }))
+            .await
+            .0,
+        200
+    );
+
+    // An unrelated doing task holds `crates/board-proto/src/lib.rs`.
+    let peer_proto = t.task("t3:peer-proto", "prel", "Peer proto change").await;
+    assert_eq!(t.claim("t3:peer-proto", &peer_proto).await.0, 200);
+    t.ok(
+        "POST",
+        "/v1/leases",
+        Some("t3:peer-proto"),
+        Some(json!({
+            "agent": "t3:peer-proto",
+            "task": peer_proto,
+            "repo": REPO,
+            "globs": ["crates/board-proto/src/lib.rs"]
+        })),
+    )
+    .await;
+
+    // Positive control first: if an active doing task holds `ops/dispatch.rs` (which was NOT
+    // explicitly released), `target` IS still held with `lease_overlap`.
+    t.ok(
+        "POST",
+        "/v1/leases",
+        Some("t3:peer-proto"),
+        Some(json!({
+            "agent": "t3:peer-proto",
+            "task": peer_proto,
+            "repo": REPO,
+            "globs": ["crates/board-server/src/ops/dispatch.rs"]
+        })),
+    )
+    .await;
+    let (s, r_held) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-prior-rel",
+            "free_units": 8,
+            "runners": ["acp"],
+            "repos": [REPO],
+            "supported_kinds": ["worker"]
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{r_held}");
+    assert!(r_held["claimed"].as_array().unwrap().is_empty(), "{r_held}");
+    assert_eq!(r_held["holds_summary"][0]["reason"], "lease_overlap");
+
+    // Now release the peer's `ops/dispatch.rs` lease, leaving ONLY `board-proto/src/lib.rs` held.
+    // Because `target` explicitly released `board-proto/src/lib.rs`, `target` MUST be claimed!
+    let peer_leases = t
+        .ok("GET", "/v1/leases?agent=t3:peer-proto", Some(WORKER), None)
+        .await;
+    let peer_dispatch_id = peer_leases
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["glob"] == "crates/board-server/src/ops/dispatch.rs")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    t.ok(
+        "DELETE",
+        &format!("/v1/leases/{peer_dispatch_id}"),
+        Some("t3:peer-proto"),
+        None,
+    )
+    .await;
+
+    let (s, r_ok) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-prior-rel",
+            "free_units": 8,
+            "runners": ["acp"],
+            "repos": [REPO],
+            "supported_kinds": ["worker"]
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{r_ok}");
+    assert_eq!(r_ok["claimed"].as_array().unwrap().len(), 1, "{r_ok}");
+    assert_eq!(r_ok["claimed"][0]["task_id"], target);
+}
+
+#[tokio::test]
+async fn prior_lease_globs_restrict_to_latest_attempt_and_touched_review_paths() {
+    let t = T::new();
+    let tok = create_device(&t, "mac-prior-latest").await;
+    t.register(WORKER, Some(REPO), None).await;
+    t.register("t3:worker2", Some(REPO), None).await;
+    t.register("t3:peer-hold", Some(REPO), None).await;
+    autopilot_board(&t, "plat", &[REPO], 4).await;
+
+    // 1. Multi-attempt task: Run 1 speculatively leased `board-proto/src/lib.rs` + `daemon.rs`,
+    //    Run 2 only leased `daemon.rs`. Only Run 2's globs should survive.
+    let multi = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "plat",
+                "title": "Latest attempt narrows globs",
+                "body": "No file paths in body",
+                "priority": "p2"
+            }),
+        )
+        .await;
+    assert_eq!(t.claim(WORKER, &multi).await.0, 200);
+    t.ok(
+        "POST",
+        "/v1/leases",
+        Some(WORKER),
+        Some(json!({
+            "agent": WORKER,
+            "task": multi,
+            "repo": REPO,
+            "globs": ["crates/board-proto/src/lib.rs", "crates/board/src/daemon.rs"]
+        })),
+    )
+    .await;
+    assert_eq!(
+        t.patch(WORKER, &multi, json!({ "status": "open" })).await.0,
+        200
+    );
+
+    assert_eq!(t.claim("t3:worker2", &multi).await.0, 200);
+    t.ok(
+        "POST",
+        "/v1/leases",
+        Some("t3:worker2"),
+        Some(json!({
+            "agent": "t3:worker2",
+            "task": multi,
+            "repo": REPO,
+            "globs": ["crates/board/src/daemon.rs"]
+        })),
+    )
+    .await;
+    assert_eq!(
+        t.patch("t3:worker2", &multi, json!({ "status": "open" }))
+            .await
+            .0,
+        200
+    );
+
+    // 2. Single completed run reaching `review`: leased 2 files, only touched `ops/dispatch.rs`.
+    let touched_only = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "plat",
+                "title": "Review bounce narrows to touched paths",
+                "body": "No file paths in body",
+                "priority": "p2"
+            }),
+        )
+        .await;
+    assert_eq!(t.claim("t3:worker2", &touched_only).await.0, 200);
+    t.ok(
+        "POST",
+        "/v1/leases",
+        Some("t3:worker2"),
+        Some(json!({
+            "agent": "t3:worker2",
+            "task": touched_only,
+            "repo": REPO,
+            "globs": [
+                "crates/board-proto/src/lib.rs",
+                "crates/board-server/src/ops/dispatch.rs"
+            ]
+        })),
+    )
+    .await;
+    t.ok(
+        "POST",
+        "/v1/touches",
+        Some("t3:worker2"),
+        Some(json!({
+            "agent": "t3:worker2",
+            "repo": REPO,
+            "paths": ["crates/board-server/src/ops/dispatch.rs"]
+        })),
+    )
+    .await;
+    assert_eq!(
+        t.patch("t3:worker2", &touched_only, json!({ "status": "review" }))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        t.patch("t3:worker2", &touched_only, json!({ "status": "open" }))
+            .await
+            .0,
+        200
+    );
+
+    // Peer doing task holds `crates/board-proto/src/lib.rs` (neither task needs it anymore!).
+    let peer = t.task("t3:peer-hold", "plat", "Active proto edit").await;
+    assert_eq!(t.claim("t3:peer-hold", &peer).await.0, 200);
+    t.ok(
+        "POST",
+        "/v1/leases",
+        Some("t3:peer-hold"),
+        Some(json!({
+            "agent": "t3:peer-hold",
+            "task": peer,
+            "repo": REPO,
+            "globs": ["crates/board-proto/src/lib.rs"]
+        })),
+    )
+    .await;
+
+    let (s, r) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-prior-latest",
+            "free_units": 8,
+            "runners": ["acp"],
+            "repos": [REPO],
+            "supported_kinds": ["worker"],
+            "max_claims": 3
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{r}");
+    let claimed_ids: Vec<&str> = r["claimed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["task_id"].as_str().unwrap())
+        .collect();
+    assert!(
+        claimed_ids.contains(&multi.as_str()),
+        "latest attempt should drop stale board-proto glob: {r}"
+    );
+    assert!(
+        claimed_ids.contains(&touched_only.as_str()),
+        "completed review attempt should narrow to touched files: {r}"
+    );
+}
+
+#[tokio::test]
+async fn hot_file_reservation_prevents_lower_ranked_task_from_starving_top_ranked_waiter() {
+    let t = T::new();
+    let tok = create_device(&t, "mac-hot-res").await;
+    t.register(WORKER, Some(REPO), None).await;
+    autopilot_board(&t, "hres", &[REPO], 4).await;
+
+    // Active doing task currently holds `daemon.rs`.
+    let active = t.task(WORKER, "hres", "Active daemon edit").await;
+    assert_eq!(t.claim(WORKER, &active).await.0, 200);
+    t.ok(
+        "POST",
+        "/v1/leases",
+        Some(WORKER),
+        Some(json!({
+            "agent": WORKER,
+            "task": active,
+            "repo": REPO,
+            "globs": ["crates/board/src/daemon.rs"]
+        })),
+    )
+    .await;
+
+    // Rank 1 needs `daemon.rs` + `tests/daemon.rs` (currently held by `active` on `daemon.rs`).
+    let top_r1 = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "hres",
+                "title": "Top ranked daemon work",
+                "body": "Update `crates/board/src/daemon.rs` and `crates/board/tests/daemon.rs`",
+                "priority": "p2",
+                "rank": 1
+            }),
+        )
+        .await;
+    // Rank 5 wants `tests/daemon.rs` (disjoint from `active`, but would starve `top_r1` once
+    // `active` finishes!).
+    let low_hot = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "hres",
+                "title": "Lower ranked hot test edit",
+                "body": "Update `crates/board/tests/daemon.rs`",
+                "priority": "p2",
+                "rank": 5
+            }),
+        )
+        .await;
+    // Rank 6 is completely disjoint (`render.rs`) and SHOULD still be dispatched!
+    let low_disjoint = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "hres",
+                "title": "Disjoint render edit",
+                "body": "Update `crates/board/src/render.rs`",
+                "priority": "p2",
+                "rank": 6
+            }),
+        )
+        .await;
+
+    let (s, r) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-hot-res",
+            "free_units": 8,
+            "runners": ["acp"],
+            "repos": [REPO],
+            "supported_kinds": ["worker"],
+            "max_claims": 3
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{r}");
+    let claimed = r["claimed"].as_array().unwrap();
+    assert_eq!(
+        claimed.len(),
+        1,
+        "only disjoint task should claim while rank 1 reserves tests/daemon.rs: {r}"
+    );
+    assert_eq!(claimed[0]["task_id"], low_disjoint);
+    assert_eq!(r["holds_summary"][0]["reason"], "lease_overlap");
+    assert_eq!(r["holds_summary"][0]["count"], 2, "{r}");
+    assert_eq!(
+        t.count(&format!(
+            "SELECT COUNT(*) FROM scheduler_holds \
+             WHERE task_id = '{low_hot}' AND reason = 'lease_overlap' \
+               AND detail LIKE '%reserved for higher-ranked waiting task%'"
+        )),
+        1,
+        "low_hot should record a Trail Rule reservation hold"
+    );
+
+    // Once `active` finishes, `top_r1` claims immediately without being starved by `low_hot`.
+    assert_eq!(t.done(WORKER, &active, check(0)).await.0, 200);
+    let (s, r2) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-hot-res",
+            "free_units": 8,
+            "runners": ["acp"],
+            "repos": [REPO],
+            "supported_kinds": ["worker"],
+            "max_claims": 2
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{r2}");
+    let claimed2 = r2["claimed"].as_array().unwrap();
+    assert_eq!(claimed2.len(), 1, "{r2}");
+    assert_eq!(claimed2[0]["task_id"], top_r1);
+}
+
+#[tokio::test]
+async fn top_ranked_lease_overlap_hold_ages_out_with_trail_record_and_resets_after_run() {
+    let t = T::new();
+    let tok = create_device(&t, "mac-ageout").await;
+    t.register(WORKER, Some(REPO), None).await;
+    autopilot_board(&t, "ageo", &[REPO], 4).await;
+
+    let active = t.task(WORKER, "ageo", "Long-running daemon edit").await;
+    assert_eq!(t.claim(WORKER, &active).await.0, 200);
+    t.ok(
+        "POST",
+        "/v1/leases",
+        Some(WORKER),
+        Some(json!({
+            "agent": WORKER,
+            "task": active,
+            "repo": REPO,
+            "globs": ["crates/board/src/daemon.rs"],
+            "ttl_secs": 3600
+        })),
+    )
+    .await;
+
+    let top_r2 = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "ageo",
+                "title": "Rank 2 daemon fix",
+                "body": "Edit `crates/board/src/daemon.rs`",
+                "priority": "p2",
+                "rank": 2
+            }),
+        )
+        .await;
+    let low_r5 = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "ageo",
+                "title": "Rank 5 daemon cleanup",
+                "body": "Edit `crates/board/src/daemon.rs`",
+                "priority": "p2",
+                "rank": 5
+            }),
+        )
+        .await;
+
+    let claim_body = || {
+        json!({
+            "device": "mac-ageout",
+            "free_units": 8,
+            "runners": ["acp"],
+            "repos": [REPO],
+            "supported_kinds": ["worker"],
+            "max_claims": 2
+        })
+    };
+
+    // t = 0: both held by `lease_overlap`.
+    let (s, r0) = claim_as(&t, &tok, claim_body()).await;
+    assert_eq!(s, 200, "{r0}");
+    assert!(r0["claimed"].as_array().unwrap().is_empty(), "{r0}");
+    assert_eq!(r0["holds_summary"][0]["reason"], "lease_overlap");
+
+    // t = 15m: still under the 30m age-out threshold.
+    t.advance(TimeDelta::minutes(15));
+    let (s, r15) = claim_as(&t, &tok, claim_body()).await;
+    assert_eq!(s, 200, "{r15}");
+    assert!(r15["claimed"].as_array().unwrap().is_empty(), "{r15}");
+
+    // t = 31m: rank 2 ages out and claims; rank 5 stays held!
+    t.advance(TimeDelta::minutes(16));
+    let (s, r31) = claim_as(&t, &tok, claim_body()).await;
+    assert_eq!(s, 200, "{r31}");
+    let claimed31 = r31["claimed"].as_array().unwrap();
+    assert_eq!(claimed31.len(), 1, "{r31}");
+    assert_eq!(claimed31[0]["task_id"], top_r2);
+    let run_id = claimed31[0]["run"]["id"].as_str().unwrap().to_owned();
+
+    // Trail Rule: `run_created` event records `lease_overlap_aged_out` cause and wait duration.
+    let ev_payload: String = t.state.db().read(t.state.now(), t.state.settings(), |cx| {
+        Ok(cx.db.query_row(
+            "SELECT payload FROM events WHERE task = ?1 AND type = 'run_created' ORDER BY seq DESC LIMIT 1",
+            [top_r2.as_str()],
+            |r| r.get(0),
+        )?)
+    }).unwrap();
+    let ev: Value = serde_json::from_str(&ev_payload).unwrap();
+    assert!(
+        ev["lease_overlap_aged_out"]["waited_ms"].as_i64().unwrap() >= 30 * 60 * 1000,
+        "expected aged-out trail payload: {ev}"
+    );
+    assert_eq!(
+        ev["lease_overlap_aged_out"]["path"],
+        "crates/board/src/daemon.rs"
+    );
+    assert_eq!(ev["lease_overlap_aged_out"]["holder"], active);
+
+    // If that run fails after >30s (no spawn backoff) and `active` still holds the lease,
+    // `top_r2` starts a fresh 30m hold timer (no spin-loop!) and records a fresh hold row.
+    t.advance(TimeDelta::minutes(2));
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{run_id}"),
+            None,
+            Some(json!({ "state": "running" })),
+        )
+        .await
+        .0,
+        200
+    );
+    t.advance(TimeDelta::minutes(2));
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{run_id}"),
+            None,
+            Some(json!({ "state": "failed" })),
+        )
+        .await
+        .0,
+        200
+    );
+    t.advance(TimeDelta::minutes(1));
+    let (s, r_reset) = claim_as(&t, &tok, claim_body()).await;
+    assert_eq!(s, 200, "{r_reset}");
+    assert!(
+        r_reset["claimed"].as_array().unwrap().is_empty(),
+        "post-run retry should restart fresh age-out window: {r_reset}"
+    );
+    let holds_for_top = t.count(&format!(
+        "SELECT COUNT(*) FROM scheduler_holds WHERE task_id = '{top_r2}' AND reason = 'lease_overlap'"
+    ));
+    assert_eq!(
+        holds_for_top, 2,
+        "fresh post-run lease_overlap hold should not be deduped against pre-run hold"
+    );
+    assert_ne!(low_r5, top_r2);
+}
+
+#[tokio::test]
+async fn reservation_hold_does_not_prematurely_age_out_rank2_behind_rank1() {
+    let t = T::new();
+    let tok = create_device(&t, "mac-res-age").await;
+    t.register(WORKER, Some(REPO), None).await;
+    t.register("t3:r1-worker", Some(REPO), None).await;
+    autopilot_board(&t, "rage", &[REPO], 4).await;
+
+    let active = t.task(WORKER, "rage", "Active daemon edit").await;
+    assert_eq!(t.claim(WORKER, &active).await.0, 200);
+    t.ok(
+        "POST",
+        "/v1/leases",
+        Some(WORKER),
+        Some(json!({
+            "agent": WORKER,
+            "task": active,
+            "repo": REPO,
+            "globs": ["crates/board/src/daemon.rs"],
+            "ttl_secs": 3600
+        })),
+    )
+    .await;
+
+    let r1 = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "rage",
+                "title": "Rank 1 daemon and tests",
+                "body": "Edit `crates/board/src/daemon.rs` and `crates/board/tests/daemon.rs`",
+                "priority": "p2",
+                "rank": 1
+            }),
+        )
+        .await;
+    let r2 = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "rage",
+                "title": "Rank 2 tests only",
+                "body": "Edit `crates/board/tests/daemon.rs`",
+                "priority": "p2",
+                "rank": 2
+            }),
+        )
+        .await;
+
+    let claim_body = || {
+        json!({
+            "device": "mac-res-age",
+            "free_units": 8,
+            "runners": ["acp"],
+            "repos": [REPO],
+            "supported_kinds": ["worker"],
+            "max_claims": 2
+        })
+    };
+
+    // t = 0: `r1` held by active lease `active`, `r2` held by `r1`'s reservation.
+    let (s, res0) = claim_as(&t, &tok, claim_body()).await;
+    assert_eq!(s, 200, "{res0}");
+    assert!(res0["claimed"].as_array().unwrap().is_empty(), "{res0}");
+    assert_eq!(
+        t.count(&format!(
+            "SELECT COUNT(*) FROM scheduler_holds \
+             WHERE task_id = '{r2}' AND reason = 'lease_overlap' \
+               AND detail LIKE '%reserved for higher-ranked waiting task%'"
+        )),
+        1,
+        "r2 should record a reservation hold at t = 0"
+    );
+
+    // t = 31m: `r1` ages out and claims; `r2` must NOT claim in the same burst.
+    t.advance(TimeDelta::minutes(31));
+    let (s, res31) = claim_as(&t, &tok, claim_body()).await;
+    assert_eq!(s, 200, "{res31}");
+    let claimed31 = res31["claimed"].as_array().unwrap();
+    assert_eq!(claimed31.len(), 1, "{res31}");
+    assert_eq!(claimed31[0]["task_id"], r1);
+
+    // `r1` claims the task and leases `tests/daemon.rs`.
+    assert_eq!(t.claim("t3:r1-worker", &r1).await.0, 200);
+    t.ok(
+        "POST",
+        "/v1/leases",
+        Some("t3:r1-worker"),
+        Some(json!({
+            "agent": "t3:r1-worker",
+            "task": r1,
+            "repo": REPO,
+            "globs": ["crates/board/tests/daemon.rs"],
+            "ttl_secs": 3600
+        })),
+    )
+    .await;
+
+    // t = 32m: `r2`'s earlier reservation hold from t = 0 must NOT prematurely age out `r2`
+    // against `r1`'s brand-new active lease!
+    t.advance(TimeDelta::minutes(1));
+    let (s, res32) = claim_as(&t, &tok, claim_body()).await;
+    assert_eq!(s, 200, "{res32}");
+    assert!(
+        res32["claimed"].as_array().unwrap().is_empty(),
+        "r2 should wait for its own active-lease hold window against r1: {res32}"
+    );
+}
+
+#[tokio::test]
+async fn off_autopilot_board_dispatches_review_and_merge_without_starting_new_workers() {
+    let t = T::new();
+    let tok = create_device(&t, "mac-off-ap").await;
+    t.register(WORKER, Some(REPO), None).await;
+    t.register(REVIEWER, Some(REPO), None).await;
+    t.board("manual-rev", &[REPO]).await;
+    // Board starts with `autopilot: false` and `status: active`.
+    let b = t.ok("GET", "/v1/boards/manual-rev", None, None).await;
+    assert_eq!(b["autopilot"], false);
+    assert_eq!(b["status"], "active");
+
+    // 1. A ready `auto = true` task must NOT dispatch a `worker` when autopilot is off.
+    let _ready_task = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "manual-rev",
+                "title": "New ready task",
+                "auto": true
+            }),
+        )
+        .await;
+    let (s, worker_claim) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-off-ap",
+            "free_units": 8,
+            "runners": ["acp", "deterministic"],
+            "repos": [REPO],
+            "supported_kinds": ["worker", "goal", "curate", "triage"],
+            "max_claims": 4
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{worker_claim}");
+    assert!(
+        worker_claim["claimed"].as_array().unwrap().is_empty(),
+        "off-autopilot board must not start new workers: {worker_claim}"
+    );
+
+    // 2. A task parked in `review` with a PR note dispatches `review` even when autopilot is off.
+    let review_task = make_reviewed_task(&t, "manual-rev", "Task needing review", None).await;
+    let (s, rev_claim) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-off-ap",
+            "free_units": 8,
+            "runners": ["acp", "deterministic"],
+            "repos": [REPO],
+            "supported_kinds": ["worker", "review", "merge"],
+            "max_claims": 1
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{rev_claim}");
+    let rev_arr = rev_claim["claimed"].as_array().unwrap();
+    assert_eq!(rev_arr.len(), 1, "expected Review claim: {rev_claim}");
+    assert_eq!(rev_arr[0]["run"]["kind"], "review");
+    assert_eq!(rev_arr[0]["task_id"], review_task);
+
+    // Complete the review run with a standing `review: pass` note.
+    let rev_run_id = rev_arr[0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{rev_run_id}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": REVIEWER })),
+        )
+        .await
+        .0,
+        200
+    );
+    // While the managed Review run is active (even if the owner ended), peers on the repo must
+    // NOT be able to close (take=true) or drop the task out from under it, and snapshots must
+    // suppress the "owner is gone and autopilot is off" alert.
+    t.ok(
+        "POST",
+        &format!("/v1/agents/{WORKER}/state"),
+        Some(WORKER),
+        Some(json!({ "state": "ended" })),
+    )
+    .await;
+    let peer = "t3:peer-off-ap";
+    t.register(peer, Some(REPO), None).await;
+    let ver_in_rev = t.get_task(&review_task).await["version"].as_i64().unwrap();
+    let (done_status, done_body) = t
+        .call(
+            "POST",
+            &format!("/v1/tasks/{review_task}/done"),
+            Some(peer),
+            Some(json!({
+                "agent": peer,
+                "version": ver_in_rev,
+                "take": true,
+                "evidence": check(0)
+            })),
+        )
+        .await;
+    assert_eq!(done_status.as_u16(), 409, "{done_body}");
+    assert!(
+        done_body["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("a managed run is still active on it"),
+        "{done_body}"
+    );
+    assert!(
+        !done_body["next"]
+            .as_str()
+            .unwrap_or("")
+            .contains("nobody runs this board"),
+        "{done_body}"
+    );
+    let (drop_status, drop_body) = t
+        .call(
+            "PATCH",
+            &format!("/v1/tasks/{review_task}"),
+            Some(peer),
+            Some(json!({
+                "agent": peer,
+                "version": ver_in_rev,
+                "status": "dropped",
+                "reason": "should not drop while review runs"
+            })),
+        )
+        .await;
+    assert_eq!(drop_status.as_u16(), 403, "{drop_body}");
+    let snap_during_review = t
+        .ok(
+            "GET",
+            &format!("/v1/snapshot?agent={peer}&kind=full"),
+            Some(peer),
+            None,
+        )
+        .await;
+    assert!(
+        !snap_during_review["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&format!("{review_task} is in review; its owner is gone")),
+        "active managed Review must suppress unrun_review alert: {snap_during_review}"
+    );
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{review_task}/notes"),
+        Some(REVIEWER),
+        Some(json!({
+            "agent": REVIEWER,
+            "kind": "decision",
+            "text": "review: pass — LGTM.\npr: https://github.com/example/repo/pull/1"
+        })),
+    )
+    .await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{rev_run_id}"),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // 3. After `review: pass`, the off-autopilot board dispatches `merge`.
+    let (s, merge_claim) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-off-ap",
+            "free_units": 8,
+            "runners": ["acp", "deterministic"],
+            "repos": [REPO],
+            "supported_kinds": ["worker", "review", "merge"],
+            "max_claims": 1
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{merge_claim}");
+    let merge_arr = merge_claim["claimed"].as_array().unwrap();
+    assert_eq!(merge_arr.len(), 1, "expected Merge claim: {merge_claim}");
+    assert_eq!(merge_arr[0]["run"]["kind"], "merge");
+    assert_eq!(merge_arr[0]["task_id"], review_task);
+
+    // Park the merge run in `waiting_external` and confirm sweep keeps it alive while active.
+    let merge_run_id = merge_arr[0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{merge_run_id}"),
+            None,
+            Some(json!({ "state": "running" })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{merge_run_id}"),
+            None,
+            Some(json!({
+                "state": "waiting_external",
+                "outcome": { "status": "deferred", "reason": "checks pending", "poll_count": 1 }
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+    t.sweep_runs();
+    let parked = t
+        .ok("GET", &format!("/v1/runs/{merge_run_id}"), None, None)
+        .await;
+    assert_eq!(parked["state"], "waiting_external", "{parked}");
+    let snap_during_merge_wait = t
+        .ok(
+            "GET",
+            &format!("/v1/snapshot?agent={peer}&kind=full"),
+            Some(peer),
+            None,
+        )
+        .await;
+    assert!(
+        !snap_during_merge_wait["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&format!("{review_task} is in review; its owner is gone")),
+        "parked waiting_external Merge must suppress unrun_review alert: {snap_during_merge_wait}"
+    );
+
+    // 4. Pausing the board blocks both Review and Merge dispatch.
+    let review_task_2 = make_reviewed_task(&t, "manual-rev", "Paused review task", None).await;
+    assert_eq!(
+        t.as_user(
+            "PATCH",
+            "/v1/boards/manual-rev",
+            Some(json!({ "status": "paused" })),
+        )
+        .await
+        .0
+        .as_u16(),
+        200
+    );
+    t.advance(TimeDelta::minutes(10));
+    let (s, paused_claim) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-off-ap",
+            "free_units": 8,
+            "runners": ["acp", "deterministic"],
+            "repos": [REPO],
+            "supported_kinds": ["worker", "review", "merge"],
+            "max_claims": 4
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{paused_claim}");
+    assert!(
+        paused_claim["claimed"].as_array().unwrap().is_empty(),
+        "paused board must dispatch neither Review nor Merge: {paused_claim}"
+    );
+    let _ = review_task_2;
+
+    // 5. Closing the board cancels the parked waiting_external merge run on sweep.
+    assert_eq!(
+        t.as_user(
+            "PATCH",
+            "/v1/boards/manual-rev",
+            Some(json!({ "status": "closed" })),
+        )
+        .await
+        .0
+        .as_u16(),
+        200
+    );
+    t.sweep_runs();
+    let closed_merge = t
+        .ok("GET", &format!("/v1/runs/{merge_run_id}"), None, None)
+        .await;
+    assert_eq!(
+        closed_merge["state"], "cancelled",
+        "closing a board must cancel parked waiting_external merge runs: {closed_merge}"
+    );
 }

@@ -124,7 +124,16 @@ async fn every_status_change_follows_the_table() {
                     assert!(next.contains("task_claim"), "{next}");
                 }
                 if to == Done {
-                    assert!(next.contains("task_done"), "{next}");
+                    assert!(
+                        next.contains(&format!("task_done {id}"))
+                            && next.contains(&format!("board done {id}"))
+                            && next.contains("--check")
+                            && next.contains("--exit")
+                            && next.contains("--commit")
+                            && next.contains("--pr")
+                            && next.contains("--artifact"),
+                        "{next}"
+                    );
                 } else if from != Open || to != Doing {
                     // The hint lists exactly the moves the table allows.
                     let targets: Vec<&str> = all
@@ -10307,4 +10316,301 @@ async fn user_token_override_limit_passes_one_claim_and_agent_token_cannot_set_i
     );
     let msg = v["message"].as_str().unwrap();
     assert!(msg.contains(&t1) && msg.contains(&t2), "{v}");
+}
+
+#[tokio::test]
+async fn approved_take_and_approved_accept_enforce_pause_and_limit_and_record_refusals() {
+    let t = setup().await;
+    // Create a scoped --approver device token (not a full --user token) to cover both paths.
+    let created = t
+        .as_user(
+            "POST",
+            "/v1/admin/devices",
+            Some(json!({ "name": "mac-approver", "approver": true })),
+        )
+        .await;
+    assert!(created.0.is_success(), "{:?}", created);
+    let approver_bearer = format!("Bearer {}", created.1["token"].as_str().unwrap());
+    let approver_b = [
+        ("authorization", approver_bearer.as_str()),
+        ("x-board-agent", B),
+    ];
+
+    let holder = t.task(A, "factory", "Holds the 1 slot").await;
+    let open_task = t.task(A, "factory", "Second task for approved-take").await;
+    let proposal = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Proposal: test approved-accept gate",
+                "body": "Proposal: verify pause and limit gate on approved-accept",
+                "priority": "p2",
+            }),
+        )
+        .await;
+    let proposal_no_claim = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Proposal: accept without claim while paused",
+                "body": "Proposal: stays open when accepted without claim on paused board",
+                "priority": "p2",
+            }),
+        )
+        .await;
+
+    // 1. Full board (parallel_tasks=1, holder in doing):
+    assert!(t.claim(A, &holder).await.0.is_success());
+
+    // approved-take on a non-doing task is refused with 409 claim_refused naming holder.
+    let (s, v) = t
+        .send(
+            "POST",
+            &format!("/v1/tasks/{open_task}/approved-take"),
+            &approver_b,
+            Some(json!({ "said": "take it" })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (409, Some("claim_refused")),
+        "{v}"
+    );
+    assert!(v["message"].as_str().unwrap().contains(&holder), "{v}");
+
+    // approved-accept with claim=true is refused with 409 claim_refused naming holder and
+    // leaves the proposal unaccepted (auto=false, status=open).
+    let (s, v) = t
+        .send(
+            "POST",
+            &format!("/v1/tasks/{proposal}/approved-accept"),
+            &approver_b,
+            Some(json!({ "said": "accept and claim it", "claim": true })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (409, Some("claim_refused")),
+        "{v}"
+    );
+    assert!(v["message"].as_str().unwrap().contains(&holder), "{v}");
+    let unchanged = t.get_task(&proposal).await;
+    assert_eq!(unchanged["status"], "open");
+    assert_eq!(unchanged["auto"], false);
+
+    // 2. Paused board: both approved-take (even on a task already in doing) and
+    //    approved-accept(claim=true) are refused with 409 claim_refused naming paused.
+    //    approved-accept(claim=false) still succeeds (keeps new decisions without starting work).
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/factory",
+            Some(json!({ "status": "paused" })),
+        )
+        .await;
+    assert!(s.is_success(), "{v}");
+
+    // Mark A idle so active-owner check would not mask the paused-board refusal.
+    t.ok(
+        "POST",
+        &format!("/v1/agents/{A}/state"),
+        Some(A),
+        Some(json!({ "state": "idle" })),
+    )
+    .await;
+
+    let (s, v) = t
+        .send(
+            "POST",
+            &format!("/v1/tasks/{holder}/approved-take"),
+            &approver_b,
+            Some(json!({ "said": "take holder while paused" })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (409, Some("claim_refused")),
+        "{v}"
+    );
+    assert!(v["message"].as_str().unwrap().contains("paused"), "{v}");
+
+    let (s, v) = t
+        .send(
+            "POST",
+            &format!("/v1/tasks/{proposal}/approved-accept"),
+            &approver_b,
+            Some(json!({ "said": "accept and claim while paused", "claim": true })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (409, Some("claim_refused")),
+        "{v}"
+    );
+    assert!(v["message"].as_str().unwrap().contains("paused"), "{v}");
+
+    let (s, accepted) = t
+        .send(
+            "POST",
+            &format!("/v1/tasks/{proposal_no_claim}/approved-accept"),
+            &approver_b,
+            Some(json!({ "said": "accept without claiming", "claim": false })),
+        )
+        .await;
+    assert!(s.is_success(), "{accepted}");
+    assert_eq!(accepted["status"], "open");
+    assert_eq!(accepted["auto"], true);
+
+    // Trail Rule: all 4 refusals (2 take_refused, 2 refused) are recorded in claim_refusals.
+    let rows: Vec<(String, String, i64, String, String)> = t
+        .state
+        .db()
+        .read(t.state.now(), t.state.settings(), |cx| {
+            let mut stmt = cx
+                .db
+                .prepare("SELECT task, agent, at, cause, kind FROM claim_refusals ORDER BY id")?;
+            let out = stmt
+                .query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(out)
+        })
+        .unwrap();
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    assert_eq!(
+        (&rows[0].0, &rows[0].1, &rows[0].4),
+        (&open_task, &B.to_owned(), &"take_refused".to_owned())
+    );
+    assert!(rows[0].3.contains(&holder), "{:?}", rows[0]);
+    assert_eq!(
+        (&rows[1].0, &rows[1].1, &rows[1].4),
+        (&proposal, &B.to_owned(), &"refused".to_owned())
+    );
+    assert!(rows[1].3.contains(&holder), "{:?}", rows[1]);
+    assert_eq!(
+        (&rows[2].0, &rows[2].1, &rows[2].4),
+        (&holder, &B.to_owned(), &"take_refused".to_owned())
+    );
+    assert!(rows[2].3.contains("paused"), "{:?}", rows[2]);
+    assert_eq!(
+        (&rows[3].0, &rows[3].1, &rows[3].4),
+        (&proposal, &B.to_owned(), &"refused".to_owned())
+    );
+    assert!(rows[3].3.contains("paused"), "{:?}", rows[3]);
+
+    // 3. After resuming the full board, approved-take on `holder` (already in `doing` with A
+    //    idle) transfers the existing slot rather than consuming a new one, matching `take`.
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/factory",
+            Some(json!({ "status": "active" })),
+        )
+        .await;
+    assert!(s.is_success(), "{v}");
+    let (s, taken) = t
+        .send(
+            "POST",
+            &format!("/v1/tasks/{holder}/approved-take"),
+            &approver_b,
+            Some(json!({ "said": "take over the doing task now" })),
+        )
+        .await;
+    assert!(s.is_success(), "{taken}");
+    assert_eq!(taken["status"], "doing");
+    assert_eq!(taken["owner"], B);
+}
+
+#[tokio::test]
+async fn user_session_patch_to_doing_records_claim_refusal_trail() {
+    let t = setup().await;
+    let first = t.task(A, "factory", "Holds slot").await;
+    let parked = t.task(B, "factory", "Parked in review").await;
+
+    // Move `parked` to doing -> review while a slot is available.
+    assert!(t.claim(B, &parked).await.0.is_success());
+    let ver = t.get_task(&parked).await["version"].as_i64().unwrap();
+    t.ok(
+        "PATCH",
+        &format!("/v1/tasks/{parked}"),
+        Some(B),
+        Some(json!({ "agent": B, "version": ver, "status": "review" })),
+    )
+    .await;
+
+    // Now A takes the 1 slot on factory.
+    assert!(t.claim(A, &first).await.0.is_success());
+
+    // User session (no X-Board-Agent header -> resolve_task_actor returns None) tries to
+    // move `parked` to doing via PATCH with `owner: B` on the full board.
+    let ver = t.get_task(&parked).await["version"].as_i64().unwrap();
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            &format!("/v1/tasks/{parked}"),
+            Some(json!({ "version": ver, "status": "doing", "owner": B })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (409, Some("claim_refused")),
+        "{v}"
+    );
+
+    // Pause the board and retry via user session: also refused and recorded.
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/factory",
+            Some(json!({ "status": "paused" })),
+        )
+        .await;
+    assert!(s.is_success(), "{v}");
+
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            &format!("/v1/tasks/{parked}"),
+            Some(json!({ "version": ver, "status": "doing", "owner": B })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (409, Some("claim_refused")),
+        "{v}"
+    );
+
+    let rows: Vec<(String, String, i64, String, String)> = t
+        .state
+        .db()
+        .read(t.state.now(), t.state.settings(), |cx| {
+            let mut stmt = cx
+                .db
+                .prepare("SELECT task, agent, at, cause, kind FROM claim_refusals ORDER BY id")?;
+            let out = stmt
+                .query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(out)
+        })
+        .unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(
+        (&rows[0].0, &rows[0].1, &rows[0].4),
+        (&parked, &B.to_owned(), &"refused".to_owned())
+    );
+    assert!(rows[0].2 > 0 && rows[0].3.contains(&first), "{:?}", rows[0]);
+    assert_eq!(
+        (&rows[1].0, &rows[1].1, &rows[1].4),
+        (&parked, &B.to_owned(), &"refused".to_owned())
+    );
+    assert!(
+        rows[1].2 > 0 && rows[1].3.contains("paused"),
+        "{:?}",
+        rows[1]
+    );
 }

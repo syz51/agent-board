@@ -413,7 +413,7 @@ pub enum Command {
         /// Filter to leases naming this task.
         #[arg(long)]
         task: Option<TaskId>,
-        /// Filter to leases in this repository (URL or key such as github.com/owner/name).
+        /// Filter to leases in this repository (URL or key such as github.com/owner/name or local://<name>).
         #[arg(long)]
         repo: Option<String>,
     },
@@ -489,7 +489,7 @@ pub enum Command {
     /// List boards.
     Boards {
         /// Only the boards that cover this repository: its URL, or its key such as
-        /// github.com/owner/name.
+        /// github.com/owner/name or local://<name>.
         #[arg(long)]
         repo: Option<String>,
     },
@@ -1189,11 +1189,16 @@ pub struct UpdateArgs {
     clear_requires: bool,
     // With `--status dropped`, why it is dropped, kept as a decision note (required to drop
     // a task whose owner has left, on a board nobody runs); otherwise why it is blocked.
-    #[arg(long, help = at_most(
-        "Why it is blocked, only with --status blocked or on a blocked task (leave it out \
-         otherwise), or with --status dropped why it is dropped",
-        limits().note_chars,
-    ))]
+    #[arg(
+        long,
+        visible_alias = "blocked-reason",
+        alias = "blocked_reason",
+        help = at_most(
+            "Why it is blocked, only with --status blocked or on a blocked task (leave it out \
+             otherwise), or with --status dropped why it is dropped",
+            limits().note_chars,
+        )
+    )]
     reason: Option<String>,
     /// May the coordinator start it? Set false only when the user must act or decide, or for
     /// a pending proposal; set a proposal true only on an accept verdict.
@@ -1298,6 +1303,24 @@ impl DoneArgs {
     fn resolved_summary(&self) -> Option<&str> {
         self.summary.as_deref().or(self.summary_pos.as_deref())
     }
+
+    fn check_evidence(&self) -> Result<()> {
+        if self.checks.len() != self.exits.len() {
+            bail!("pair every --check with an --exit code");
+        }
+        if self.checks.is_empty()
+            && self.commits.is_empty()
+            && self.prs.is_empty()
+            && self.artifacts.is_empty()
+        {
+            bail!(
+                "done needs evidence: a check with its exit code (--check <cmd> --exit <code>), \
+                 a commit (--commit <sha>), a PR (--pr <url>) or an artifact (--artifact <path>). \
+                 The summary is for the user, not evidence."
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -1309,7 +1332,7 @@ pub enum BoardCommand {
         title: String,
         #[arg(long, default_value = "", help = at_most("What the board is for", limits().body_chars))]
         goal: String,
-        /// A repo key such as github.com/owner/repo; repeat for more.
+        /// A repo key such as github.com/owner/repo or local://<name>; repeat for more.
         #[arg(long = "repo")]
         repos: Vec<String>,
         #[arg(long)]
@@ -1841,6 +1864,9 @@ impl Command {
             Self::Update(a) => {
                 a.parsed_blockers()?;
             }
+            Self::Done(a) => {
+                a.check_evidence()?;
+            }
             Self::Feedback {
                 about,
                 activity,
@@ -2209,9 +2235,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
         }
         Command::Rank { ids, clear_others } => ops::task_rank(&ctx()?, ids, clear_others).await?,
         Command::Done(a) => {
-            if a.checks.len() != a.exits.len() {
-                bail!("pair every --check with an --exit code");
-            }
+            a.check_evidence()?;
             let evidence = ops::Evidence {
                 checks: a.checks.into_iter().zip(a.exits).collect(),
                 commits: a.commits,
@@ -3731,6 +3755,71 @@ mod tests {
     }
 
     #[test]
+    fn done_guard_requires_evidence_and_names_cli_flags() {
+        for bad in [
+            &["board", "done", "factory-12"][..],
+            &["board", "done", "factory-12", "Shipped it"],
+            &["board", "done", "factory-12", "--summary", "Shipped it"],
+            &["board", "done", "factory-12", "--take"],
+        ] {
+            let cli = Cli::try_parse_from(bad).unwrap();
+            let err = cli.command.check_cli_guards().unwrap_err().to_string();
+            assert!(
+                err.contains("done needs evidence")
+                    && err.contains("--check <cmd> --exit <code>")
+                    && err.contains("--commit <sha>")
+                    && err.contains("--pr <url>")
+                    && err.contains("--artifact <path>"),
+                "{bad:?}: {err}"
+            );
+        }
+
+        // Unpaired --check or --exit fails locally with the pairing hint.
+        for unpaired in [
+            &["board", "done", "factory-12", "--check", "cargo test"][..],
+            &["board", "done", "factory-12", "--exit", "0"],
+        ] {
+            let cli = Cli::try_parse_from(unpaired).unwrap();
+            let err = cli.command.check_cli_guards().unwrap_err().to_string();
+            assert!(
+                err.contains("pair every --check with an --exit code"),
+                "{unpaired:?}: {err}"
+            );
+        }
+
+        // Any valid evidence flag passes the local guard.
+        for good in [
+            &[
+                "board",
+                "done",
+                "factory-12",
+                "--check",
+                "cargo test",
+                "--exit",
+                "0",
+            ][..],
+            &["board", "done", "factory-12", "--commit", "abc1234"],
+            &[
+                "board",
+                "done",
+                "factory-12",
+                "--pr",
+                "https://github.com/syz51/agent-board/pull/1",
+            ],
+            &[
+                "board",
+                "done",
+                "factory-12",
+                "--artifact",
+                "docs/report.md",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(good).unwrap();
+            assert!(cli.command.check_cli_guards().is_ok(), "{good:?}");
+        }
+    }
+
+    #[test]
     fn add_and_update_blocker_and_blockers_flags_parse_all_forms_and_show_aliases() {
         let ids = |xs: &[&str]| -> Vec<TaskId> { xs.iter().map(|s| s.parse().unwrap()).collect() };
 
@@ -3913,6 +4002,118 @@ mod tests {
             update_help.contains("--blockers <BLOCKERS>")
                 && update_help.contains("[alias: --blocker]"),
             "{update_help}"
+        );
+    }
+
+    #[test]
+    fn update_reason_accepts_blocked_reason_aliases_and_shows_visible_alias() {
+        for argv in [
+            &[
+                "board",
+                "update",
+                "factory-12",
+                "--status",
+                "blocked",
+                "--reason",
+                "waiting on ask #1",
+            ][..],
+            &[
+                "board",
+                "update",
+                "factory-12",
+                "--status",
+                "blocked",
+                "--blocked-reason",
+                "waiting on ask #1",
+            ],
+            &[
+                "board",
+                "update",
+                "factory-12",
+                "--status",
+                "blocked",
+                "--blocked-reason=waiting on ask #1",
+            ],
+            &[
+                "board",
+                "update",
+                "factory-12",
+                "--status",
+                "blocked",
+                "--blocked_reason",
+                "waiting on ask #1",
+            ],
+            &[
+                "board",
+                "update",
+                "factory-12",
+                "--status",
+                "blocked",
+                "--blocked_reason=waiting on ask #1",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            assert!(cli.command.check_cli_guards().is_ok(), "{argv:?}");
+            assert!(cli.command.check_text_limits().is_ok(), "{argv:?}");
+            let Command::Update(update) = cli.command else {
+                panic!("expected update");
+            };
+            assert_eq!(update.id.as_str(), "factory-12", "{argv:?}");
+            assert_eq!(update.status, Some(TaskStatus::Blocked), "{argv:?}");
+            assert_eq!(
+                update.reason.as_deref(),
+                Some("waiting on ask #1"),
+                "{argv:?}"
+            );
+        }
+
+        // Passing the canonical flag alongside an alias (or two aliases) is refused as a duplicate.
+        for bad in [
+            &[
+                "board",
+                "update",
+                "factory-12",
+                "--status",
+                "blocked",
+                "--reason",
+                "a",
+                "--blocked-reason",
+                "b",
+            ][..],
+            &[
+                "board",
+                "update",
+                "factory-12",
+                "--status",
+                "blocked",
+                "--blocked-reason",
+                "a",
+                "--blocked_reason",
+                "b",
+            ],
+        ] {
+            let err = Cli::try_parse_from(bad).unwrap_err().to_string();
+            assert!(
+                err.contains("cannot be used multiple times") && err.contains("--reason"),
+                "{bad:?}: {err}"
+            );
+        }
+
+        // `board update --help` shows `--blocked-reason` as a visible alias on `--reason`,
+        // while keeping `--blocked_reason` hidden.
+        let mut cmd = command();
+        let update_help = cmd
+            .try_get_matches_from_mut(["board", "update", "--help"])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            update_help.contains("--reason <REASON>")
+                && update_help.contains("[alias: --blocked-reason]"),
+            "{update_help}"
+        );
+        assert!(
+            !update_help.contains("--blocked_reason"),
+            "underscore alias should stay hidden from --help: {update_help}"
         );
     }
 }
