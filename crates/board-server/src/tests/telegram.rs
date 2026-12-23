@@ -1514,6 +1514,45 @@ async fn a_coordinator_ended_during_a_limit_holds_its_board_until_the_reset() {
 }
 
 #[tokio::test]
+async fn an_ended_coordinator_without_a_limit_does_not_suppress_stalled() {
+    let t = T::new();
+    t.register(A, None, None).await;
+    t.board("factory", &[]).await;
+    t.task_with(
+        A,
+        json!({ "board": "factory", "title": "Ready", "auto": true }),
+    )
+    .await;
+    // T3 closed an idle coordinator session while not paused on a usage limit
+    // (state = 'ended', paused_until IS NULL), while the coordinator lease stays live.
+    end(&t, A).await;
+    autopilot(&t, "factory");
+
+    // First check records the start of the stall; after quiet_ms, the board is due and
+    // still reports the ended coordinator holding the live lease.
+    assert!(stalled_now(&t).await.is_empty());
+    t.advance(stalled_after() + TimeDelta::minutes(1));
+    let quiet_ms = stalled_after().num_milliseconds();
+    let due = t
+        .state
+        .write(move |cx| crate::ops::telegram::stalled(cx, quiet_ms))
+        .await
+        .unwrap();
+    assert_eq!(
+        due.len(),
+        1,
+        "ended coordinator with NULL paused_until must stall"
+    );
+    assert_eq!(due[0].board, "factory");
+    assert_eq!(due[0].ready, 1);
+    let (_, state, _) = due[0]
+        .coordinator
+        .as_ref()
+        .expect("live coordinator lease should be reported");
+    assert_eq!(state, "ended");
+}
+
+#[tokio::test]
 async fn stalled_alert_skips_board_held_by_antigravity_usage_bucket() {
     let t = T::new();
     t.register(A, None, None).await;
