@@ -1087,6 +1087,33 @@ mod tests {
     }
 
     #[test]
+    fn judge_shared_prompt_bounds_test_output_and_skips_redundant_ci_reruns() {
+        let shared = flat(JUDGE_SHARED_PROMPT);
+        for rule in [
+            "--quiet",
+            "tail -n 60",
+            "Skip full-workspace test reruns when required CI passed on exact `HEAD` SHA",
+        ] {
+            assert!(shared.contains(rule), "missing {rule:?} in {shared}");
+        }
+        for kind in [
+            JudgeKind::Review,
+            JudgeKind::AfterMerge,
+            JudgeKind::Verdict,
+            JudgeKind::Goal,
+            JudgeKind::Curate,
+            JudgeKind::Triage,
+        ] {
+            let brief = judge_brief(kind, &board(), &[task(7)]);
+            let chars = brief.chars().count();
+            assert!(
+                chars < JUDGE_BRIEF_CHARS_MAX,
+                "{kind:?} judge brief has {chars} chars (limit {JUDGE_BRIEF_CHARS_MAX})"
+            );
+        }
+    }
+
+    #[test]
     fn review_brief_warns_against_after_merge_for_blocked_child_config_sync_or_t3_restart() {
         let review = flat(&judge_brief(JudgeKind::Review, &board(), &[task(7)]));
         for rule in [

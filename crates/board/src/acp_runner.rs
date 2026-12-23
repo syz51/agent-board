@@ -1073,9 +1073,12 @@ impl AcpRunner {
         run_id: &str,
         workdir: &Path,
         spec_model: Option<&ThreadModel>,
-        rpc_id: u64,
+        next_rpc_id: &mut u64,
         handshake_events: &mut Vec<PendingRunEvent>,
     ) -> Result<String> {
+        let rpc_id = *next_rpc_id;
+        *next_rpc_id += 1;
+
         let mut params = Map::new();
         params.insert("cwd".to_owned(), json!(workdir.to_string_lossy()));
         params.insert("mcpServers".to_owned(), json!([]));
@@ -1130,19 +1133,36 @@ impl AcpRunner {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .context("ACP session/new response missing non-empty sessionId")?;
-        Ok(session_id.to_owned())
+            .context("ACP session/new response missing non-empty sessionId")?
+            .to_owned();
+        self.rpc_apply_session_config(
+            proc,
+            run_id,
+            &session_id,
+            result,
+            model,
+            &options,
+            next_rpc_id,
+            handshake_events,
+        )
+        .await;
+        Ok(session_id)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn rpc_session_load(
         &self,
         proc: &mut SpawnedProcess,
         run_id: &str,
         session_id: &str,
         workdir: &Path,
-        rpc_id: u64,
+        spec_model: Option<&ThreadModel>,
+        next_rpc_id: &mut u64,
         handshake_events: &mut Vec<PendingRunEvent>,
     ) -> Result<()> {
+        let rpc_id = *next_rpc_id;
+        *next_rpc_id += 1;
+
         let req = json!({
             "jsonrpc": "2.0",
             "id": rpc_id,
@@ -1177,8 +1197,195 @@ impl AcpRunner {
         )
         .await
         .context("ACP session/load failed")?;
-        let _ = extract_rpc_result(&resp, "session/load")?;
+        let result = extract_rpc_result(&resp, "session/load")?;
+        let model = spec_model
+            .map(|m| m.model.as_str())
+            .or(self.inner.config.model.as_deref());
+        let mut options = self.inner.config.options.clone();
+        if let Some(tm) = spec_model {
+            for (k, v) in &tm.options {
+                options.insert(k.clone(), v.clone());
+            }
+        }
+        self.rpc_apply_session_config(
+            proc,
+            run_id,
+            session_id,
+            result,
+            model,
+            &options,
+            next_rpc_id,
+            handshake_events,
+        )
+        .await;
         Ok(())
+    }
+
+    /// Applies requested `model` and `options` (such as `thought_level` / `effort`) via
+    /// standard ACP `session/set_config_option` / `session/set_model` calls when the
+    /// `session/new` or `session/load` result advertises `configOptions` or `models`.
+    ///
+    /// Agents like Antigravity ACP ignore non-standard `model`/`options` fields in
+    /// `session/new` and start every session at their default (`gemini-4-neon-high`); sending
+    /// `session/set_config_option` (or `session/set_model`) ensures tiered judge models and
+    /// thinking levels actually take effect before the first `session/prompt`.
+    #[allow(clippy::too_many_arguments)]
+    async fn rpc_apply_session_config(
+        &self,
+        proc: &mut SpawnedProcess,
+        run_id: &str,
+        session_id: &str,
+        session_result: &Value,
+        requested_model: Option<&str>,
+        requested_options: &BTreeMap<String, String>,
+        next_rpc_id: &mut u64,
+        handshake_events: &mut Vec<PendingRunEvent>,
+    ) {
+        let mut config_options: Vec<Value> = session_result
+            .get("configOptions")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let models = session_result.get("models");
+        if config_options.is_empty() && models.is_none() {
+            return;
+        }
+        let mut current_model_id = models
+            .and_then(|m| m.get("currentModelId"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+
+        // 1. Apply requested model first (switching models can refresh configOptions).
+        if let Some(model) = requested_model
+            && let Some(call) =
+                resolve_model_call(&config_options, models, current_model_id.as_deref(), model)
+        {
+            match self
+                .send_session_config_call(
+                    proc,
+                    run_id,
+                    session_id,
+                    &call,
+                    next_rpc_id,
+                    handshake_events,
+                )
+                .await
+            {
+                Ok(result) => {
+                    if let Some(updated) = result.get("configOptions").and_then(Value::as_array) {
+                        config_options = updated.clone();
+                    }
+                    if let SessionConfigCall::SetModel { model_id } = call {
+                        current_model_id = Some(model_id);
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "ACP run {run_id}: applying session model {model:?} failed: {err:#}"
+                    );
+                }
+            }
+        }
+
+        // 2. Apply requested options (`thought_level`, `effort`, etc.).
+        for (key, value) in requested_options {
+            let Some(call) = resolve_option_call(
+                &config_options,
+                models,
+                current_model_id.as_deref(),
+                requested_model,
+                key,
+                value,
+            ) else {
+                continue;
+            };
+            match self
+                .send_session_config_call(
+                    proc,
+                    run_id,
+                    session_id,
+                    &call,
+                    next_rpc_id,
+                    handshake_events,
+                )
+                .await
+            {
+                Ok(result) => {
+                    if let Some(updated) = result.get("configOptions").and_then(Value::as_array) {
+                        config_options = updated.clone();
+                    }
+                    if let SessionConfigCall::SetModel { model_id } = call {
+                        current_model_id = Some(model_id);
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "ACP run {run_id}: applying session option {key}={value:?} failed: {err:#}"
+                    );
+                }
+            }
+        }
+    }
+
+    async fn send_session_config_call(
+        &self,
+        proc: &mut SpawnedProcess,
+        run_id: &str,
+        session_id: &str,
+        call: &SessionConfigCall,
+        next_rpc_id: &mut u64,
+        handshake_events: &mut Vec<PendingRunEvent>,
+    ) -> Result<Value> {
+        let rpc_id = *next_rpc_id;
+        *next_rpc_id += 1;
+        let (method, params) = match call {
+            SessionConfigCall::SetConfigOption { config_id, value } => (
+                "session/set_config_option",
+                json!({
+                    "sessionId": session_id,
+                    "configId": config_id,
+                    "value": value,
+                }),
+            ),
+            SessionConfigCall::SetModel { model_id } => (
+                "session/set_model",
+                json!({
+                    "sessionId": session_id,
+                    "modelId": model_id,
+                }),
+            ),
+        };
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "method": method,
+            "params": params,
+        });
+        write_json_line(&mut proc.stdin, &req).await?;
+        let _ = self.inner.transcripts.append(
+            run_id,
+            (self.inner.clock)(),
+            "client",
+            Some(session_id),
+            req,
+            false,
+        );
+        let resp = read_rpc_response(
+            &mut proc.stdout,
+            &mut proc.stdin,
+            rpc_id,
+            self.inner.handshake_timeout,
+            &self.inner.transcripts,
+            run_id,
+            &self.inner.clock,
+            Some(session_id),
+            &proc.stderr_tail,
+            self.inner.config.permission_policy,
+            handshake_events,
+        )
+        .await
+        .with_context(|| format!("ACP {method} failed"))?;
+        Ok(extract_rpc_result(&resp, method)?.clone())
     }
 
     fn persist_spawn_in_db(
@@ -1285,13 +1492,14 @@ impl Runner for AcpRunner {
                 let _supports_load = self
                     .rpc_initialize(&mut proc, &spec.run_id, 1, &mut handshake_events)
                     .await?;
+                let mut next_id = 2u64;
                 let session_id = self
                     .rpc_session_new(
                         &mut proc,
                         &spec.run_id,
                         workdir,
                         spec.model.as_ref(),
-                        2,
+                        &mut next_id,
                         &mut handshake_events,
                     )
                     .await?;
@@ -1306,22 +1514,23 @@ impl Runner for AcpRunner {
                     now,
                 )?;
                 persisted_in_db = true;
+                let prompt_id = next_id;
                 send_session_prompt(
                     &mut proc.stdin,
                     &self.inner.transcripts,
                     &spec.run_id,
                     &session_id,
-                    3,
+                    prompt_id,
                     &spec.prompt,
                     &self.inner.clock,
                 )
                 .await?;
                 self.inner.transcripts.flush(&spec.run_id);
-                Ok::<(String, Timestamp), anyhow::Error>((session_id, now))
+                Ok::<(String, Timestamp, u64), anyhow::Error>((session_id, now, prompt_id))
             }
             .await;
 
-            let (session_id, now) = match setup {
+            let (session_id, now, prompt_id) = match setup {
                 Ok(pair) => pair,
                 Err(err) => {
                     teardown_spawned_process(
@@ -1407,7 +1616,8 @@ impl Runner for AcpRunner {
                 shared.push_user_message(now, &SteerMessage::new(&spec.prompt));
             }
 
-            let (cmd_tx, supervisor) = self.launch_supervisor(Arc::clone(&slot), proc, 3, 4);
+            let (cmd_tx, supervisor) =
+                self.launch_supervisor(Arc::clone(&slot), proc, prompt_id, prompt_id + 1);
             {
                 let mut control = slot.control.lock().await;
                 control.cmd_tx = Some(cmd_tx);
@@ -1624,17 +1834,14 @@ impl Runner for AcpRunner {
                             &run_id,
                             &prev_session_id,
                             &workdir,
-                            next_id,
+                            model.as_ref(),
+                            &mut next_id,
                             &mut handshake_events,
                         )
                         .await
                     {
-                        Ok(()) => {
-                            next_id += 1;
-                            (prev_session_id.clone(), None)
-                        }
+                        Ok(()) => (prev_session_id.clone(), None),
                         Err(err) => {
-                            next_id += 1;
                             let err_text = format!("{err:#}");
                             let trail_now = (self.inner.clock)();
                             // Trail Rule: write fallback record BEFORE acting on session/new.
@@ -1656,11 +1863,10 @@ impl Runner for AcpRunner {
                                     &run_id,
                                     &workdir,
                                     model.as_ref(),
-                                    next_id,
+                                    &mut next_id,
                                     &mut handshake_events,
                                 )
                                 .await?;
-                            next_id += 1;
                             (new_id, Some((err_text, trail_path, trail_now)))
                         }
                     }
@@ -1685,11 +1891,10 @@ impl Runner for AcpRunner {
                             &run_id,
                             &workdir,
                             model.as_ref(),
-                            next_id,
+                            &mut next_id,
                             &mut handshake_events,
                         )
                         .await?;
-                    next_id += 1;
                     (new_id, Some((err_text, trail_path, trail_now)))
                 };
 
@@ -2927,6 +3132,127 @@ fn record_dropped_prompts(
             meta,
         );
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SessionConfigCall {
+    SetConfigOption { config_id: String, value: String },
+    SetModel { model_id: String },
+}
+
+fn select_option_supports_value(opt: &Value, target: &str) -> bool {
+    let Some(options) = opt.get("options").and_then(Value::as_array) else {
+        return true;
+    };
+    if options.is_empty() {
+        return true;
+    }
+    options.iter().any(|item| {
+        if item.get("value").and_then(Value::as_str) == Some(target) {
+            return true;
+        }
+        item.get("options")
+            .and_then(Value::as_array)
+            .is_some_and(|group| {
+                group
+                    .iter()
+                    .any(|choice| choice.get("value").and_then(Value::as_str) == Some(target))
+            })
+    })
+}
+
+fn find_matching_config_option<'a>(config_options: &'a [Value], key: &str) -> Option<&'a Value> {
+    let is_select = |opt: &Value| {
+        opt.get("type")
+            .and_then(Value::as_str)
+            .is_none_or(|t| t == "select")
+    };
+    let find_by_id = |needle: &str| {
+        config_options
+            .iter()
+            .find(|opt| is_select(opt) && opt.get("id").and_then(Value::as_str) == Some(needle))
+    };
+    let find_by_category = |needle: &str| {
+        config_options.iter().find(|opt| {
+            is_select(opt) && opt.get("category").and_then(Value::as_str) == Some(needle)
+        })
+    };
+    find_by_id(key)
+        .or_else(|| find_by_category(key))
+        .or_else(|| match key {
+            "effort" => find_by_category("thought_level").or_else(|| find_by_id("thought_level")),
+            "thought_level" => find_by_category("effort").or_else(|| find_by_id("effort")),
+            _ => None,
+        })
+}
+
+fn models_contains(models: Option<&Value>, model_id: &str) -> bool {
+    models
+        .and_then(|m| m.get("availableModels"))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|entry| entry.get("modelId").and_then(Value::as_str) == Some(model_id))
+        })
+}
+
+fn resolve_model_call(
+    config_options: &[Value],
+    models: Option<&Value>,
+    current_model_id: Option<&str>,
+    requested_model: &str,
+) -> Option<SessionConfigCall> {
+    if let Some(opt) = find_matching_config_option(config_options, "model") {
+        let opt_id = opt.get("id").and_then(Value::as_str)?;
+        if !select_option_supports_value(opt, requested_model) {
+            return None;
+        }
+        if opt.get("currentValue").and_then(Value::as_str) == Some(requested_model) {
+            return None;
+        }
+        return Some(SessionConfigCall::SetConfigOption {
+            config_id: opt_id.to_owned(),
+            value: requested_model.to_owned(),
+        });
+    }
+    if models_contains(models, requested_model) && current_model_id != Some(requested_model) {
+        return Some(SessionConfigCall::SetModel {
+            model_id: requested_model.to_owned(),
+        });
+    }
+    None
+}
+
+fn resolve_option_call(
+    config_options: &[Value],
+    models: Option<&Value>,
+    current_model_id: Option<&str>,
+    requested_model: Option<&str>,
+    key: &str,
+    value: &str,
+) -> Option<SessionConfigCall> {
+    if let Some(opt) = find_matching_config_option(config_options, key) {
+        let opt_id = opt.get("id").and_then(Value::as_str)?;
+        if !select_option_supports_value(opt, value) {
+            return None;
+        }
+        if opt.get("currentValue").and_then(Value::as_str) == Some(value) {
+            return None;
+        }
+        return Some(SessionConfigCall::SetConfigOption {
+            config_id: opt_id.to_owned(),
+            value: value.to_owned(),
+        });
+    }
+    if matches!(key, "thought_level" | "effort")
+        && let Some(base_model) = requested_model
+    {
+        let combined = format!("{base_model}-{value}");
+        if models_contains(models, &combined) && current_model_id != Some(combined.as_str()) {
+            return Some(SessionConfigCall::SetModel { model_id: combined });
+        }
+    }
+    None
 }
 
 async fn send_session_prompt(
@@ -5015,5 +5341,133 @@ done
         let control = slot.control.lock().await;
         assert!(control.cmd_tx.is_none());
         assert!(control.supervisor.is_none());
+    }
+
+    #[test]
+    fn resolve_session_config_calls_applies_model_and_thought_level_variants() {
+        let agy_config = vec![
+            json!({
+                "id": "model",
+                "category": "model",
+                "type": "select",
+                "currentValue": "gemini-4-neon",
+                "options": [
+                    { "name": "Gemini Neon", "value": "gemini-4-neon" },
+                    { "name": "Gemini Carbon", "value": "gemini-4-carbon" }
+                ]
+            }),
+            json!({
+                "id": "thought_level",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": "high",
+                "options": [
+                    { "name": "Low", "value": "low" },
+                    { "name": "Medium", "value": "medium" },
+                    { "name": "High", "value": "high" }
+                ]
+            }),
+        ];
+        let agy_models = json!({
+            "currentModelId": "gemini-4-neon-high",
+            "availableModels": [
+                { "modelId": "gemini-4-neon-high" },
+                { "modelId": "gemini-4-neon-medium" },
+                { "modelId": "gemini-4-neon-low" }
+            ]
+        });
+
+        // Already on gemini-4-neon -> no model call needed; switching to gemini-4-carbon sends
+        // session/set_config_option.
+        assert_eq!(
+            resolve_model_call(
+                &agy_config,
+                Some(&agy_models),
+                Some("gemini-4-neon-high"),
+                "gemini-4-neon"
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_model_call(
+                &agy_config,
+                Some(&agy_models),
+                Some("gemini-4-neon-high"),
+                "gemini-4-carbon"
+            ),
+            Some(SessionConfigCall::SetConfigOption {
+                config_id: "model".to_owned(),
+                value: "gemini-4-carbon".to_owned(),
+            })
+        );
+
+        // thought_level = "low" (and alias effort = "medium") emit session/set_config_option.
+        assert_eq!(
+            resolve_option_call(
+                &agy_config,
+                Some(&agy_models),
+                Some("gemini-4-neon-high"),
+                Some("gemini-4-neon"),
+                "thought_level",
+                "low"
+            ),
+            Some(SessionConfigCall::SetConfigOption {
+                config_id: "thought_level".to_owned(),
+                value: "low".to_owned(),
+            })
+        );
+        assert_eq!(
+            resolve_option_call(
+                &agy_config,
+                Some(&agy_models),
+                Some("gemini-4-neon-high"),
+                Some("gemini-4-neon"),
+                "effort",
+                "medium"
+            ),
+            Some(SessionConfigCall::SetConfigOption {
+                config_id: "thought_level".to_owned(),
+                value: "medium".to_owned(),
+            })
+        );
+        // No-op when already at "high" or value not in choices.
+        assert_eq!(
+            resolve_option_call(
+                &agy_config,
+                Some(&agy_models),
+                Some("gemini-4-neon-high"),
+                Some("gemini-4-neon"),
+                "thought_level",
+                "high"
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_option_call(
+                &agy_config,
+                Some(&agy_models),
+                Some("gemini-4-neon-high"),
+                Some("gemini-4-neon"),
+                "thought_level",
+                "nonexistent"
+            ),
+            None
+        );
+
+        // When configOptions is empty, models.availableModels supports combined model-effort
+        // ids via session/set_model.
+        assert_eq!(
+            resolve_option_call(
+                &[],
+                Some(&agy_models),
+                Some("gemini-4-neon-high"),
+                Some("gemini-4-neon"),
+                "thought_level",
+                "low"
+            ),
+            Some(SessionConfigCall::SetModel {
+                model_id: "gemini-4-neon-low".to_owned(),
+            })
+        );
     }
 }
