@@ -4169,8 +4169,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn acp_runner_propagates_board_agent_env_and_accumulates_token_usage() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = tempfile::tempdir().unwrap();
         let home = Home::at(dir.path().join("home"));
         let db = LocalDb::open_for_home(&home).unwrap();
@@ -4197,8 +4195,7 @@ done
 "#,
             env_dump = env_dump.display(),
         );
-        std::fs::write(&script_path, script).unwrap();
-        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_script::write_script(&script_path, &script);
 
         let cfg = AcpRunnerConfig {
             bin: Some(script_path),
@@ -4469,8 +4466,6 @@ done
     #[cfg(unix)]
     #[tokio::test]
     async fn close_keeps_slot_when_timed_out_so_drop_kills_live_process_group() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = tempfile::tempdir().unwrap();
         let home = Home::at(dir.path().join("home"));
         let db = LocalDb::open_for_home(&home).unwrap();
@@ -4496,8 +4491,7 @@ done
 "#,
             ready = ready_file.display(),
         );
-        std::fs::write(&script_path, script).unwrap();
-        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_script::write_script(&script_path, &script);
 
         let runner = AcpRunner::new(
             AcpRunnerConfig {
@@ -4566,8 +4560,6 @@ done
     #[cfg(unix)]
     #[tokio::test]
     async fn transcript_writer_does_not_leak_entries_on_late_stderr_after_close() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = tempfile::tempdir().unwrap();
         let home = Home::at(dir.path().join("home"));
         let now: Timestamp = "2026-12-22T20:00:00Z".parse().unwrap();
@@ -4622,8 +4614,7 @@ while IFS= read -r line; do
   esac
 done
 "#;
-        std::fs::write(&script_path, script).unwrap();
-        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_script::write_script(&script_path, script);
 
         let runner = AcpRunner::new(
             AcpRunnerConfig {

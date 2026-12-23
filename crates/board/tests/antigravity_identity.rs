@@ -398,8 +398,6 @@ fn cli_and_mcp_resolve_antigravity_conversation_id_and_keep_precedence() {
 #[cfg(unix)]
 #[tokio::test]
 async fn acp_runner_propagates_board_agent_to_board_mcp_grandchild_and_scrubs_ambient_env() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     use board::acp_runner::AcpRunner;
     use board::config::{AcpRunnerConfig, Home};
     use board::local_db::LocalDb;
@@ -451,8 +449,7 @@ done
         board_bin = board_bin,
         mcp_out = mcp_out.display(),
     );
-    std::fs::write(&script_path, script).unwrap();
-    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    common::script::write_script(&script_path, &script);
 
     let mut cfg = AcpRunnerConfig {
         bin: Some(script_path),

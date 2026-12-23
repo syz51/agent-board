@@ -1863,8 +1863,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn fetch_archived_transcript_runs_storagectl_get_verifies_sha_and_cleans_up_temp() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let tmp = tempfile::tempdir().unwrap();
         let record_path = tmp.path().join("recorded-dest.txt");
         let payload = "{\"at\":\"2026-12-22T18:00:00Z\",\"dir\":\"runner\",\"payload\":{\"event\":\"done\"}}\n";
@@ -1881,8 +1879,7 @@ mod tests {
             record_path.display(),
             src_file.display()
         );
-        std::fs::write(&fake_bin, script).unwrap();
-        std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_script::write_script(&fake_bin, &script);
 
         let fetched = fetch_archived_transcript_with_bin(
             fake_bin.as_os_str(),

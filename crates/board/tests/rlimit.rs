@@ -2,8 +2,9 @@
 
 #![cfg(unix)]
 
+mod common;
+
 use std::collections::BTreeMap;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -74,10 +75,7 @@ while IFS= read -r line; do
     esac
 done
 "#;
-    std::fs::write(&path, script).unwrap();
-    let mut perms = std::fs::metadata(&path).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&path, perms).unwrap();
+    common::script::write_script(&path, script);
     path
 }
 

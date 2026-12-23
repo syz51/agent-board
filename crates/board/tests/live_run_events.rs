@@ -10,6 +10,8 @@
 //! - Regression test for `agent-board-689` preserving passive `hook.sock` rows in
 //!   `resource_ledger` across `Daemon::sync_resource_ledger`.
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -705,8 +707,6 @@ async fn sticky_cancel_wake_interrupts_live_t3_runner_thread_and_cleans_up() {
 #[cfg(unix)]
 #[tokio::test]
 async fn transcript_archival_retries_offline_failures_and_reconciles_orphans() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let srv = TestServer::start().await;
     let board = srv.create_autopilot_board("gamma").await;
     let _task = srv.create_ready_task(&board, "Archive transcript").await;
@@ -735,8 +735,7 @@ async fn transcript_archival_retries_offline_failures_and_reconciles_orphans() {
          echo \"s3://archive-bucket/runs/$3/$2.jsonl\"\n",
         marker = marker_path.display(),
     );
-    std::fs::write(&script_path, script).unwrap();
-    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    common::script::write_script(&script_path, &script);
 
     let archive_cfg = ArchiveConfig {
         enabled: true,
@@ -1031,8 +1030,6 @@ async fn sync_resource_ledger_preserves_passive_hook_rows_for_t3_and_non_t3_daem
 #[cfg(unix)]
 #[tokio::test]
 async fn archive_command_ignores_human_status_stdout_and_records_default_uri() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let srv = TestServer::start().await;
     let token = srv.create_device("mac-air");
     let home_dir = tempfile::tempdir().unwrap();
@@ -1043,14 +1040,12 @@ async fn archive_command_ignores_human_status_stdout_and_records_default_uri() {
 
     // Mimic `storagectl put {file} {uri}`, which prints `sent <file> to <uri>` on stdout.
     let script_path = home_dir.path().join("fake-storagectl.sh");
-    std::fs::write(
+    common::script::write_script(
         &script_path,
         "#!/bin/sh\n\
          if [ \"$1\" != \"put\" ] || [ ! -f \"$2\" ]; then exit 2; fi\n\
          echo \"sent $2 to $3\"\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let archive_cfg = ArchiveConfig {
         enabled: true,
