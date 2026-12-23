@@ -9,9 +9,10 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use board_proto::{
-    Agent, AgentState, Ask, Board, ErrorLog, Event, EventType, Evidence, Handoff, Lease,
-    LeaseResult, Note, NoteKind, Run, RunEventRecord, SchedulerEvaluation, Stats, Task, TaskDetail,
-    TaskId, TaskStatus, Timestamp, TouchResult, Usage, UsageReserve,
+    Agent, AgentState, Ask, Board, DeviceEntry, DeviceStatus, DeviceStatusSource, ErrorLog, Event,
+    EventType, Evidence, Handoff, Lease, LeaseResult, Note, NoteKind, Run, RunEventRecord,
+    SchedulerEvaluation, Stats, Task, TaskDetail, TaskId, TaskStatus, Timestamp, TouchResult,
+    Usage, UsageReserve,
 };
 use chrono::{TimeDelta, Utc};
 use serde_json::{Value, json};
@@ -1950,6 +1951,30 @@ pub fn scheduler_autotune_line(eval: &SchedulerEvaluation) -> String {
         let _ = write!(line, " · {task}");
     }
     line
+}
+
+/// Concise device status label shared by CLI (`board devices`) and MCP (`device_list`).
+///
+/// Matches the web UI: token-only identities always render as `token-only`; sleepable
+/// non-online devices render as `asleep`; telemetry-backed statuses append `(telemetry)`.
+pub fn device_status_label(device: &DeviceEntry) -> String {
+    match device.status_source {
+        DeviceStatusSource::TokenOnly => "token-only".to_owned(),
+        DeviceStatusSource::Telemetry => {
+            if device.sleepable && device.status != DeviceStatus::Online {
+                "asleep".to_owned()
+            } else {
+                format!("{} (telemetry)", enum_str(&device.status))
+            }
+        }
+        DeviceStatusSource::Heartbeat | DeviceStatusSource::Unknown => {
+            if device.sleepable && device.status != DeviceStatus::Online {
+                "asleep".to_owned()
+            } else {
+                enum_str(&device.status)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
