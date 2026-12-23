@@ -4746,7 +4746,9 @@ done
     #[cfg(unix)]
     #[tokio::test]
     async fn send_respawn_prompt_write_error_does_not_leave_local_runs_running() {
-        use std::os::unix::fs::PermissionsExt as _;
+        // Match `DEFAULT_HANDSHAKE_TIMEOUT` so loaded CI runners running the full workspace
+        // test suite in parallel do not spuriously time out on shell spawn + exit.
+        const SYNC_TIMEOUT: Duration = Duration::from_secs(30);
 
         let dir = tempfile::tempdir().unwrap();
         let home = Home::at(dir.path().join("home"));
@@ -4774,8 +4776,7 @@ while IFS= read -r line; do
   esac
 done
 "#;
-        std::fs::write(&script_path, script).unwrap();
-        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_script::write_script(&script_path, script);
 
         let runner = AcpRunner::new(
             AcpRunnerConfig {
@@ -4796,17 +4797,37 @@ done
         };
         let handle = runner.spawn(&spec, dir.path()).await.unwrap();
 
-        for _ in 0..100 {
+        // Wait for turn 1 to finish AND for supervisor #1 to observe EOF, persist
+        // `LocalRunState::Finished` with `pid == None`, and exit so `send()` is guaranteed to
+        // take the respawn (`session/load`) path instead of racing onto process #1's stdin pipe.
+        let idle_deadline = tokio::time::Instant::now() + SYNC_TIMEOUT;
+        loop {
             let st = runner.status(&handle).await.unwrap();
-            if st.state == RunnerState::Idle && !st.busy {
+            let db_finished = db
+                .get_local_run("run-epipe")
+                .unwrap()
+                .is_some_and(|r| r.state == LocalRunState::Finished && r.pid.is_none());
+            let supervisor_finished = match runner.lookup_slot(&handle.native_id) {
+                Some(slot) => {
+                    let control = slot.control.lock().await;
+                    control.supervisor.as_ref().is_none_or(|t| t.is_finished())
+                }
+                None => false,
+            };
+            if st.state == RunnerState::Idle && !st.busy && db_finished && supervisor_finished {
                 break;
             }
+            assert!(
+                tokio::time::Instant::now() < idle_deadline,
+                "turn 1 never reached idle with exited supervisor (state={:?}, busy={}, db_finished={db_finished}, supervisor_finished={supervisor_finished})",
+                st.state,
+                st.busy,
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert_eq!(
-            db.get_local_run("run-epipe").unwrap().unwrap().state,
-            LocalRunState::Finished
-        );
+        let rec_before = db.get_local_run("run-epipe").unwrap().unwrap();
+        assert_eq!(rec_before.state, LocalRunState::Finished);
+        assert_eq!(rec_before.pid, None);
 
         let err = runner
             .send(&handle, &SteerMessage::new("turn 2"))
