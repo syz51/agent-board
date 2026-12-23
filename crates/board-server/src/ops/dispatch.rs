@@ -19,7 +19,9 @@ use board_proto::{
 use chrono::DateTime;
 use rusqlite::{OptionalExtension, named_params, params};
 
-use crate::db::{Ctx, enum_str, parse_enum, parse_id, parse_json, proposal_sql, ready_sql, ts};
+use crate::db::{
+    Ctx, enum_str, live_sql, parse_enum, parse_id, parse_json, proposal_sql, ready_sql, ts,
+};
 use crate::error::{Result, invalid};
 use crate::ops::devices::{
     check_token_list, get_active_entry,
@@ -4799,7 +4801,7 @@ fn enumerate_housekeeping(
     //     or pending sticky wake is actively handling wake-up for that agent.
     let gone_asks: Vec<(i64, BoardSlug, TaskId, AgentId, Priority, i64, bool)> = cx
         .db
-        .prepare_cached(
+        .prepare_cached(&format!(
             "SELECT a.id, a.board, a.task, a.agent, t.priority, COALESCE(a.answered_at, a.created_at), t.expedited \
              FROM asks a \
              JOIN boards b ON b.slug = a.board \
@@ -4813,16 +4815,15 @@ fn enumerate_housekeeping(
                        t.status IN ('doing', 'blocked', 'review') \
                        AND (t.owner IS NULL OR t.owner = a.agent) \
                        AND ( \
-                           ag.id IS NULL \
-                           OR (ag.state = 'ended' AND (ag.paused_until IS NULL OR ag.paused_until <= ?1)) \
-                           OR (ag.last_seen <= ?2 AND NOT (ag.state = 'paused' AND ag.paused_until > ?1)) \
+                           (ag.state = 'ended' AND (ag.paused_until IS NULL OR ag.paused_until <= :now)) \
+                           OR NOT {live} \
                        ) \
                        AND NOT EXISTS ( \
                            SELECT 1 FROM runs r \
                            WHERE r.agent_id = a.agent \
                              AND r.origin = 'managed' \
                              AND r.state IN ('leased', 'starting', 'running', 'waiting_external') \
-                             AND (r.lease_expires_at IS NULL OR r.lease_expires_at > ?1) \
+                             AND (r.lease_expires_at IS NULL OR r.lease_expires_at > :now) \
                        ) \
                    ) \
                    OR ( \
@@ -4840,11 +4841,12 @@ fn enumerate_housekeeping(
                    SELECT 1 FROM sticky_wakes sw \
                    WHERE sw.agent_id = a.agent \
                      AND sw.delivered_at IS NULL \
-                     AND (sw.expires_at IS NULL OR sw.expires_at > ?1) \
+                     AND (sw.expires_at IS NULL OR sw.expires_at > :now) \
                ) \
              ORDER BY a.answered_at, a.id",
-        )?
-        .query_map(params![now, cutoff], |r| {
+            live = live_sql("a.agent"),
+        ))?
+        .query_map(named_params! { ":now": now, ":cutoff": cutoff }, |r| {
             Ok((
                 r.get(0)?,
                 parse_id(&r.get::<_, String>(1)?)?,
