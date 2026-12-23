@@ -232,7 +232,7 @@ const TOOLS: &[ToolSpec] = &[
                 (
                     "q",
                     s(
-                        "Search id/title/body/acceptance/notes (<=8 words), best match first.",
+                        "Search id/title/body/acceptance/notes; first 8 words used, rest dropped.",
                         board_proto::TASKS_Q_CHARS_MAX,
                     ),
                     false,

@@ -20674,6 +20674,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                 updated_at: now,
                 snippet: None,
                 any_word: false,
+                dropped_words: Vec::new(),
                 repo: Some("github.com/o/r".to_owned()),
                 weight: None,
                 resource_units: None,

@@ -31,7 +31,9 @@ const ROLLING_DAY_MS: i64 = 24 * 3_600_000;
 /// Maximum running duration (ms) for a failed run to count as a fast spawn failure (30s).
 const FAST_SPAWN_FAIL_MS: i64 = 30_000;
 /// Minimum conflict-key holds in 24h before `conflict_hot` can trigger.
-const CONFLICT_HOT_MIN_HOLDS: u32 = 3;
+/// Keeps brief single-file `:merge` serialization holds (e.g. 6-17 holds across active hours)
+/// from firing false alerts while still catching sustained lock contention.
+const CONFLICT_HOT_MIN_HOLDS: u32 = 30;
 /// Minimum distinct UTC hours with conflict-key holds in 24h before `conflict_hot` can trigger.
 const CONFLICT_HOT_MIN_HELD_HOURS: u32 = 3;
 /// Minimum non-duplicate/non-shipped agent drops in 24h on one board before `drop_burst` fires.
@@ -704,7 +706,9 @@ fn detect_orphan_storm(cx: &mut Ctx<'_>, out: &mut PathologySweepSummary) -> Res
 }
 
 /// 4. `signal:scheduler:conflict_hot` — a `conflict_key` held claims for >= `conflict_hot_percent`
-///    (default 30%) of active hours over a rolling 24h window (with at least 3 holds).
+///    (default 30%) of active hours over a rolling 24h window (with at least
+///    [`CONFLICT_HOT_MIN_HOLDS`] holds across at least [`CONFLICT_HOT_MIN_HELD_HOURS`] distinct
+///    UTC hours).
 fn detect_conflict_hot(cx: &mut Ctx<'_>, out: &mut PathologySweepSummary) -> Result<()> {
     let now = cx.now_ms();
     let from = now.saturating_sub(ROLLING_DAY_MS);
@@ -740,10 +744,12 @@ fn detect_conflict_hot(cx: &mut Ctx<'_>, out: &mut PathologySweepSummary) -> Res
         .collect::<rusqlite::Result<_>>()?;
 
     for (key, holds, held_hours, first_at) in rows {
-        let ratio_pct = (f64::from(held_hours) / f64::from(active_hours)) * 100.0;
-        if ratio_pct < pct_threshold {
+        if u64::from(held_hours) * 100
+            < u64::from(active_hours) * u64::from(cx.s.conflict_hot_percent)
+        {
             continue;
         }
+        let ratio_pct = (f64::from(held_hours) * 100.0) / f64::from(active_hours);
         let signature = bounded_signature("signal:scheduler:conflict_hot", &key);
         let title = format!(
             "scheduler: conflict key {key} hot ({ratio_pct:.0}% of active hours, {holds} holds)"

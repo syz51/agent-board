@@ -1485,6 +1485,12 @@ pub struct Task {
     /// one of them. Absent otherwise, and from servers that predate it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub any_word: bool,
+    /// In the result of a search (`q` of `GET /v1/tasks`): words past
+    /// [`crate::TASKS_Q_WORDS_MAX`] that were dropped so the search ran on the first 8
+    /// words. Absent when `q` has at most 8 words, outside a search, and from servers that
+    /// predate it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dropped_words: Vec<String>,
     /// Normalized repository key (`host/owner/repo`) this task targets; overrides
     /// `board.repos` when set. Absent when unset, and from servers that predate it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2142,6 +2148,14 @@ mod tests {
             serde_json::to_value(&read)
                 .unwrap()
                 .get("claim_held")
+                .is_none()
+        );
+        // An older server sends no `dropped_words`; it defaults to empty and is omitted when empty.
+        assert!(read.dropped_words.is_empty());
+        assert!(
+            serde_json::to_value(&read)
+                .unwrap()
+                .get("dropped_words")
                 .is_none()
         );
     }

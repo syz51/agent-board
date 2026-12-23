@@ -5238,10 +5238,107 @@ async fn q_lists_the_tasks_that_hold_every_word() {
     let found = t.ok("GET", "/v1/tasks?q=%20", None, None).await;
     assert_eq!(found.as_array().unwrap().len(), 6);
 
-    for q in [&"x".repeat(201), "a%20b%20c%20d%20e%20f%20g%20h%20i"] {
-        let (s, code, v) = t.fail("GET", &format!("/v1/tasks?q={q}"), None, None).await;
-        assert_eq!((s, code.as_str()), (400, "invalid"), "{v}");
-    }
+    // The 200-character cap still refuses a longer q.
+    let (s, code, v) = t
+        .fail(
+            "GET",
+            &format!("/v1/tasks?q={}", "x".repeat(201)),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!((s, code.as_str()), (400, "invalid"), "{v}");
+}
+
+#[tokio::test]
+async fn q_with_more_than_8_words_searches_first_8_and_reports_dropped_words() {
+    let t = setup().await;
+    let first_eight = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "alpha beta gamma delta",
+                "body": "epsilon zeta eta theta",
+            }),
+        )
+        .await;
+    let only_dropped = t.task(A, "factory", "iota kappa").await;
+    let one_kept = t.task(A, "factory", "alpha only").await;
+
+    // 10 words: runs on the first 8 words, matches `first_eight` (not `only_dropped`),
+    // and reports the dropped words in JSON on every returned task.
+    let found = t
+        .ok(
+            "GET",
+            "/v1/tasks?q=alpha+beta+gamma+delta+epsilon+zeta+eta+theta+iota+kappa",
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(listed(&found), vec![first_eight.clone()], "{found}");
+    assert_eq!(found[0].get("any_word"), None);
+    assert_eq!(found[0]["dropped_words"], json!(["iota", "kappa"]));
+
+    // Exactly 8 words: no words dropped, so `dropped_words` is omitted from JSON.
+    let exact = t
+        .ok(
+            "GET",
+            "/v1/tasks?q=alpha+beta+gamma+delta+epsilon+zeta+eta+theta",
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(listed(&exact), vec![first_eight.clone()], "{exact}");
+    assert_eq!(exact[0].get("dropped_words"), None);
+
+    // 9+ words with any-word fallback: still ignores dropped words (so `only_dropped`
+    // is never matched) and carries `dropped_words` on both pages.
+    let fallback = t
+        .ok(
+            "GET",
+            "/v1/tasks?q=alpha+missing2+missing3+missing4+missing5+missing6+missing7+missing8+iota+kappa",
+            None,
+            None,
+        )
+        .await;
+    let fallback_ids = listed(&fallback);
+    assert!(fallback_ids.contains(&first_eight), "{fallback}");
+    assert!(fallback_ids.contains(&one_kept), "{fallback}");
+    assert!(!fallback_ids.contains(&only_dropped), "{fallback}");
+    assert!(
+        fallback
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|task| task["any_word"] == true
+                && task["dropped_words"] == json!(["iota", "kappa"])),
+        "{fallback}"
+    );
+    let page2 = t
+        .ok(
+            "GET",
+            &format!(
+                "/v1/tasks?q=alpha+missing2+missing3+missing4+missing5+missing6+missing7+missing8+iota+kappa&after={}",
+                fallback_ids[0]
+            ),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(listed(&page2), vec![fallback_ids[1].clone()]);
+    assert_eq!(page2[0]["dropped_words"], json!(["iota", "kappa"]));
+
+    // The 200-character cap still refuses a multi-word query over 200 chars.
+    let over_200 = (1..=30)
+        .map(|i| format!("word{i:02}"))
+        .collect::<Vec<_>>()
+        .join("+");
+    assert!(over_200.len() > 200);
+    let (s, code, v) = t
+        .fail("GET", &format!("/v1/tasks?q={over_200}"), None, None)
+        .await;
+    assert_eq!((s, code.as_str()), (400, "invalid"), "{v}");
 }
 
 #[tokio::test]

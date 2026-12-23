@@ -810,6 +810,13 @@ pub async fn task_list(
     } else {
         notice
     };
+    // The server drops words past TASKS_Q_WORDS_MAX and reports them on each task.
+    let dropped = dropped_words_notice(&tasks, query.q.as_deref());
+    let notice = if dropped.is_empty() {
+        notice
+    } else {
+        format!("{dropped}{notice}")
+    };
     // A list across boards says which ones it holds; a parent's children are on its board.
     let notice = if query.board.is_none() && query.parent.is_none() && !tasks.is_empty() {
         let boards: BTreeSet<&str> = tasks.iter().map(|t| t.board.as_str()).collect();
@@ -854,8 +861,41 @@ looked{board} at open tasks only: done and dropped ones are left out"
     Ok(Output::new(text, &picked))
 }
 
+/// Builds the trailing notice line when a task search dropped words past
+/// `TASKS_Q_WORDS_MAX`. Reads `Task::dropped_words` from the server response; on an
+/// empty result list (where no task carries the field), derives the dropped words from
+/// `q` so CLI and MCP callers still see what was ignored.
+pub(crate) fn dropped_words_notice(tasks: &[Task], q: Option<&str>) -> String {
+    let dropped: Vec<String> = tasks
+        .iter()
+        .find(|t| !t.dropped_words.is_empty())
+        .map(|t| t.dropped_words.clone())
+        .unwrap_or_else(|| {
+            if tasks.is_empty() {
+                q.map(|raw| {
+                    raw.split_whitespace()
+                        .skip(board_proto::TASKS_Q_WORDS_MAX)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        });
+    if dropped.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\nsearched the first {} words; dropped: {}",
+            board_proto::TASKS_Q_WORDS_MAX,
+            dropped.join(", ")
+        )
+    }
+}
+
 /// The fields of a task in JSON (`board_proto::Task`), which `board ls --fields` picks from.
-const TASK_FIELDS: [&str; 44] = [
+const TASK_FIELDS: [&str; 45] = [
     "id",
     "board",
     "parent",
@@ -886,6 +926,7 @@ const TASK_FIELDS: [&str; 44] = [
     "child_count",
     "snippet",
     "any_word",
+    "dropped_words",
     "repo",
     "weight",
     "resource_units",

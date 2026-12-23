@@ -192,8 +192,8 @@ const TOOLS: &[ToolSpec] = &[
                 (
                     "q",
                     s(
-                        "Case-insensitive text search across title, body, and notes.",
-                        200,
+                        "Case-insensitive text search across title, body, and notes (uses first 8 words, drops extra words with notice; <=200 chars).",
+                        board_proto::TASKS_Q_CHARS_MAX,
                     ),
                     false,
                 ),
@@ -1203,7 +1203,8 @@ impl FleetMcp {
                     limit: Some(a.limit.unwrap_or(30)),
                 };
                 let tasks = self.user_client.tasks(&q).await?;
-                Ok(render::task_list(&tasks))
+                let notice = crate::ops::dropped_words_notice(&tasks, q.q.as_deref());
+                Ok(render::task_list(&tasks) + &notice)
             }
             "task_show" => {
                 let a: TaskShowArgs = parse(name, args)?;
@@ -3042,6 +3043,22 @@ mod tests {
             board_proto::RESOLUTION_REASON_CHARS_MAX as u64,
             "feedback_resolve.reason maxLength must match board_proto::RESOLUTION_REASON_CHARS_MAX"
         );
+    }
+
+    #[test]
+    fn tasks_list_q_schema_states_first_8_words_truncation() {
+        let all = tools();
+        let list = all
+            .iter()
+            .find(|t| t.name == "tasks_list")
+            .expect("tasks_list tool must exist");
+        let q = &list.input_schema["properties"]["q"];
+        let desc = q["description"].as_str().unwrap();
+        assert!(
+            desc.contains("first 8 words") && desc.contains("drops"),
+            "{desc}"
+        );
+        assert_eq!(q["maxLength"], board_proto::TASKS_Q_CHARS_MAX);
     }
 
     #[test]

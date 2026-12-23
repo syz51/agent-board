@@ -398,7 +398,8 @@ pub const TASKS_LIMIT_DEFAULT: u32 = 200;
 pub const TASKS_LIMIT_MAX: u32 = 1_000;
 /// Longest `q` search of `GET /v1/tasks`, in characters.
 pub const TASKS_Q_CHARS_MAX: usize = 200;
-/// Most words one `q` search of `GET /v1/tasks` takes.
+/// Most words one `q` search of `GET /v1/tasks` uses; extra words are dropped and
+/// reported in [`crate::Task::dropped_words`].
 pub const TASKS_Q_WORDS_MAX: usize = 8;
 
 /// `POST /v1/errors`: an error the client answered itself, before sending the request it

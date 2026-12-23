@@ -1081,7 +1081,7 @@ async fn automated_pathology_signals_detect_and_deduplicate_all_five_conditions(
 
     // -------------------------------------------------------------------------
     // 4. `signal:scheduler:conflict_hot` (conflict key held >= 30% of active hours
-    //    across >= 3 distinct hours; a burst of 3 holds in 1 single hour must NOT fire!)
+    //    across >= 3 distinct hours with >= 30 holds; a burst in 1 single hour must NOT fire!)
     // -------------------------------------------------------------------------
     autopilot_board(&t, "contended", &[repo_b], 4).await;
     let lock_task = t.task(WORKER, "contended", "Holder").await;
@@ -1142,7 +1142,6 @@ async fn automated_pathology_signals_detect_and_deduplicate_all_five_conditions(
         "3 holds in a single hour must not trigger conflict_hot"
     );
 
-    let wait_task = t.task(WORKER, "contended", "Blocked by conflict").await;
     let hot_key = "repo:github.com/example/busy:merge";
     let (s, _) = send_as(
         &t,
@@ -1161,17 +1160,22 @@ async fn automated_pathology_signals_detect_and_deduplicate_all_five_conditions(
     )
     .await;
     assert_eq!(s, 200);
-    // Attach the same conflict key to `wait_task` and trigger 3 holds across 3 hours.
-    assert_eq!(
-        t.patch(
-            WORKER,
-            &wait_task,
-            json!({ "conflict_keys": [{ "key": hot_key, "max": 1 }] })
-        )
-        .await
-        .0,
-        200
-    );
+    // Attach the same conflict key to 10 waiter tasks and trigger 30 holds across 3 hours.
+    for i in 0..10 {
+        let wait_task = t
+            .task(WORKER, "contended", &format!("Blocked by conflict {i}"))
+            .await;
+        assert_eq!(
+            t.patch(
+                WORKER,
+                &wait_task,
+                json!({ "conflict_keys": [{ "key": hot_key, "max": 1 }] })
+            )
+            .await
+            .0,
+            200
+        );
+    }
     for _ in 0..3 {
         t.advance(TimeDelta::minutes(65));
         let (s, r) = send_as(
@@ -2691,5 +2695,132 @@ async fn sleepable_offline_and_wait_for_device_suppress_unschedulable_false_posi
     assert!(
         !fb_sigs_after.contains(&format!("signal:scheduler:unschedulable:{t_macos}")),
         "os:macos task must stay suppressed while sleep-laptop is stale: {fb_sigs_after:?}"
+    );
+}
+
+#[tokio::test]
+async fn conflict_hot_hold_floor_filters_brief_merge_serialization() {
+    let t = T::new();
+    let _runner_tok = create_device(&t, "runner-a").await;
+    autopilot_board(&t, "vps", &[REPO], 2).await;
+
+    // Align to the current UTC hour boundary so `at / 3_600_000` buckets are exact.
+    let now_ms = t.state.now().timestamp_millis();
+    let base_hour_ms = (now_ms / 3_600_000) * 3_600_000;
+    let advance_to = |t: &T, target_ms: i64| {
+        let delta = target_ms - t.state.now().timestamp_millis();
+        if delta > 0 {
+            t.advance(TimeDelta::milliseconds(delta));
+        }
+    };
+    let seed_run_hour = |t: &T, hr: i64| {
+        let at = base_hour_ms + hr * 3_600_000 + 1_000;
+        t.exec(&format!(
+            "INSERT INTO runs ( \
+                 id, board, kind, origin, device, runner, state, cost_units, \
+                 policy_version, created_at, updated_at \
+             ) VALUES ( \
+                 'run-active-hr-{hr}', 'vps', 'merge', 'managed', 'runner-a', 'deterministic', \
+                 'succeeded', 1, 'v1-default', {at}, {at} \
+             );"
+        ));
+    };
+    let seed_hold = |t: &T, hr: i64, idx: usize, key: &str| {
+        let at = base_hour_ms + hr * 3_600_000 + 2_000 + (idx as i64) * 1_000;
+        t.exec(&format!(
+            "INSERT INTO scheduler_holds (at, board, reason, detail, conflict_key) \
+             VALUES ({at}, 'vps', 'conflict_key', 'at capacity (1/1)', '{key}');"
+        ));
+    };
+
+    // 1. 6 active hours (hours 0..6): 35 holds concentrated in only 2/6 hours (33.3% >= 30%)
+    //    must NOT fire because fewer than 3 distinct UTC hours were held.
+    for hr in 0..6 {
+        seed_run_hour(&t, hr);
+    }
+    let two_hour_key = "repo:github.com/syz51/burst:merge";
+    for idx in 0..35 {
+        seed_hold(&t, (idx % 2) as i64, idx, two_hour_key);
+    }
+    advance_to(&t, base_hour_ms + 5 * 3_600_000 + 60_000);
+    t.sweep_pathologies();
+    assert_eq!(
+        t.count(&format!(
+            "SELECT COUNT(*) FROM feedback WHERE signature = 'signal:scheduler:conflict_hot:{two_hour_key}'"
+        )),
+        0,
+        "holds in only 2 distinct UTC hours must not trigger conflict_hot even above the hold floor"
+    );
+
+    // 2. 8 active hours (hours 0..8): 6 brief `:merge` holds across 3/8 active hours (37.5%)
+    //    must NOT fire `signal:scheduler:conflict_hot`.
+    for hr in 6..8 {
+        seed_run_hour(&t, hr);
+    }
+    let vps_merge_key = "repo:github.com/syz51/vps:merge";
+    for idx in 0..6 {
+        seed_hold(&t, (idx % 3) as i64, idx, vps_merge_key);
+    }
+    advance_to(&t, base_hour_ms + 7 * 3_600_000 + 60_000);
+    t.sweep_pathologies();
+    assert_eq!(
+        t.count(&format!(
+            "SELECT COUNT(*) FROM feedback WHERE signature = 'signal:scheduler:conflict_hot:{vps_merge_key}'"
+        )),
+        0,
+        "6 brief :merge holds across 3/8 active hours must not trigger conflict_hot"
+    );
+
+    // 3. 20 active hours (hours 0..20): 17 brief `:merge` holds across 6/20 active hours (30.0%)
+    //    and 29 holds across 6/20 active hours (just below the 30-hold floor) must NOT fire.
+    for hr in 8..20 {
+        seed_run_hour(&t, hr);
+    }
+    let ab_merge_key = "repo:github.com/syz51/agent-board:merge";
+    for idx in 0..17 {
+        seed_hold(&t, (idx % 6) as i64, idx, ab_merge_key);
+    }
+    advance_to(&t, base_hour_ms + 19 * 3_600_000 + 60_000);
+    t.sweep_pathologies();
+    assert_eq!(
+        t.count(&format!(
+            "SELECT COUNT(*) FROM feedback WHERE signature = 'signal:scheduler:conflict_hot:{ab_merge_key}'"
+        )),
+        0,
+        "17 brief :merge holds across 6/20 active hours must not trigger conflict_hot"
+    );
+    for idx in 17..29 {
+        seed_hold(&t, (idx % 6) as i64, idx, ab_merge_key);
+    }
+    t.sweep_pathologies();
+    assert_eq!(
+        t.count(&format!(
+            "SELECT COUNT(*) FROM feedback WHERE signature = 'signal:scheduler:conflict_hot:{ab_merge_key}'"
+        )),
+        0,
+        "29 holds across 6/20 active hours (below floor 30) must not trigger conflict_hot"
+    );
+
+    // 4. Adding the 30th hold crosses the floor (30 holds across 6/20 active hours = 30.0%)
+    //    and fires `signal:scheduler:conflict_hot`, as does sustained `:write` contention.
+    seed_hold(&t, 5, 29, ab_merge_key);
+    let write_key = "repo:github.com/syz51/dotfiles:write";
+    for idx in 0..60 {
+        seed_hold(&t, (idx % 10) as i64, idx, write_key);
+    }
+    let sweep = t.sweep_pathologies();
+    assert_eq!(
+        t.count(&format!(
+            "SELECT COUNT(*) FROM feedback WHERE signature = 'signal:scheduler:conflict_hot:{ab_merge_key}'"
+        )),
+        1,
+        "30 holds across 6/20 active hours (exact 30.0%) must trigger conflict_hot ({sweep:?})"
+    );
+    assert_eq!(
+        t.count(&format!(
+            "SELECT COUNT(*) FROM feedback WHERE signature = 'signal:scheduler:conflict_hot:{write_key}'"
+        )),
+        1,
+        "sustained :write contention (60 holds across 10/20 active hours) must trigger conflict_hot"
     );
 }
