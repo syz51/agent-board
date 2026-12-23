@@ -620,7 +620,8 @@ pub fn read_t3_thread_token_usage_window(
     };
 
     let slack = chrono::TimeDelta::seconds(T3_TURN_WINDOW_SLACK_SECS);
-    let mut total = RunTokenUsage::default();
+    let mut other_total = RunTokenUsage::default();
+    let mut antigravity_convs: BTreeMap<String, (RunTokenUsage, bool)> = BTreeMap::new();
     for (payload, started_at, completed_at) in rows_data {
         if since.is_some() || until.is_some() {
             let started_ts = started_at
@@ -649,31 +650,491 @@ pub fn read_t3_thread_token_usage_window(
         let Ok(val) = serde_json::from_str::<serde_json::Value>(&payload) else {
             continue;
         };
-        let Some(usage) = val.get("turnTokenUsage") else {
-            continue;
+        let turn_usage = val
+            .get("turnTokenUsage")
+            .map(|usage| RunTokenUsage {
+                tokens_in: usage
+                    .get("inputTokens")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
+                cached_tokens: usage
+                    .get("cachedInputTokens")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
+                tokens_out: usage
+                    .get("outputTokens")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
+                reasoning_tokens: usage
+                    .get("reasoningTokens")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
+            })
+            .filter(RunTokenUsage::is_non_zero);
+
+        if let Some(conv_id) = antigravity_conv_id_from_turn_payload(&val) {
+            let entry = antigravity_convs
+                .entry(conv_id)
+                .or_insert_with(|| (RunTokenUsage::default(), false));
+            if let Some(u) = turn_usage {
+                entry.0.add(u);
+            } else {
+                entry.1 = true;
+            }
+        } else if let Some(u) = turn_usage {
+            other_total.add(u);
+        }
+    }
+
+    let mut total = other_total;
+    if !antigravity_convs.is_empty() {
+        let needs_fallback = antigravity_convs.values().any(|(_, missing)| *missing);
+        let search_dirs = if needs_fallback {
+            t3_antigravity_conversation_dirs(db_path)
+        } else {
+            Vec::new()
         };
-        let input = usage
-            .get("inputTokens")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0);
-        let cached = usage
-            .get("cachedInputTokens")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0);
-        let output = usage
-            .get("outputTokens")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0);
-        let reasoning = usage
-            .get("reasoningTokens")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0);
-        total.add(RunTokenUsage {
-            tokens_in: input,
-            cached_tokens: cached,
-            tokens_out: output,
-            reasoning_tokens: reasoning,
-        });
+        for (conv_id, (t3_usage, missing)) in antigravity_convs {
+            if missing
+                && let Some(conv_db) = find_antigravity_conversation_db(&search_dirs, &conv_id)
+                && let Some(db_usage) =
+                    read_antigravity_conversation_token_usage(&conv_db, since, until)
+            {
+                total.add(db_usage);
+            } else {
+                total.add(t3_usage);
+            }
+        }
+    }
+    total.is_non_zero().then_some(total)
+}
+
+/// Returns `true` when `conv_id` is a safe single path component (no slashes, `..`, or NUL).
+fn is_safe_conversation_id(conv_id: &str) -> bool {
+    !conv_id.is_empty()
+        && conv_id.len() <= 128
+        && conv_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Extracts the Antigravity conversation UUID from a T3 provider turn's `nativeTurnRef`
+/// (`{"driver":"antigravity","nativeId":"<conv_id>:turn:<n>"}`).
+fn antigravity_conv_id_from_turn_payload(val: &serde_json::Value) -> Option<String> {
+    let turn_ref = val.get("nativeTurnRef")?;
+    if turn_ref.get("driver").and_then(serde_json::Value::as_str) != Some("antigravity") {
+        return None;
+    }
+    let native_id = turn_ref
+        .get("nativeId")
+        .and_then(serde_json::Value::as_str)?;
+    let conv_id = native_id.split(':').next()?;
+    is_safe_conversation_id(conv_id).then(|| conv_id.to_owned())
+}
+
+/// Returns the Antigravity ACP conversation directories stored alongside a T3 Code
+/// `statev2.sqlite` (`<t3_userdata>/providers/antigravity/*/antigravity-acp/conversations`).
+pub fn t3_antigravity_conversation_dirs(t3_db_path: &Path) -> Vec<PathBuf> {
+    let Some(userdata_dir) = t3_db_path.parent() else {
+        return Vec::new();
+    };
+    let providers_dir = userdata_dir.join("providers").join("antigravity");
+    let Ok(entries) = std::fs::read_dir(&providers_dir) else {
+        return Vec::new();
+    };
+    let mut dirs = Vec::new();
+    for entry in entries.flatten() {
+        let candidate = entry.path().join("antigravity-acp").join("conversations");
+        if candidate.is_dir() {
+            dirs.push(candidate);
+        }
+    }
+    dirs.sort();
+    dirs
+}
+
+/// Default local directories where Antigravity persists per-conversation SQLite databases
+/// (`<conv_id>.db`) for standalone CLI/IDE sessions and T3 Code Antigravity profiles.
+pub fn default_antigravity_conversation_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        for rel in [
+            [".gemini", "antigravity-cli", "conversations"],
+            [".gemini", "antigravity", "conversations"],
+        ] {
+            let candidate = home.join(rel[0]).join(rel[1]).join(rel[2]);
+            if candidate.is_dir() {
+                dirs.push(candidate);
+            }
+        }
+    }
+    if let Some(t3_db) = default_t3_state_db_path() {
+        dirs.extend(t3_antigravity_conversation_dirs(&t3_db));
+    }
+    dirs
+}
+
+/// Locates `<conv_id>.db` in `search_dirs` after validating that `conv_id` is a safe filename stem.
+pub fn find_antigravity_conversation_db(search_dirs: &[PathBuf], conv_id: &str) -> Option<PathBuf> {
+    if !is_safe_conversation_id(conv_id) {
+        return None;
+    }
+    let filename = format!("{conv_id}.db");
+    search_dirs
+        .iter()
+        .map(|dir| dir.join(&filename))
+        .find(|p| p.is_file())
+}
+
+enum ProtoVal<'a> {
+    Varint(u64),
+    Bytes(&'a [u8]),
+}
+
+fn read_proto_varint(bytes: &[u8], offset: &mut usize) -> Option<u64> {
+    let mut value = 0u64;
+    for shift in (0..70u32).step_by(7) {
+        let byte = *bytes.get(*offset)?;
+        *offset += 1;
+        if shift == 63 && byte > 1 {
+            return None;
+        }
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte < 0x80 {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn parse_proto_fields<'a>(bytes: &'a [u8], wanted: &[u32]) -> Option<Vec<(u32, ProtoVal<'a>)>> {
+    let mut offset = 0usize;
+    let mut out = Vec::new();
+    while offset < bytes.len() {
+        let tag = read_proto_varint(bytes, &mut offset)?;
+        let field_num = u32::try_from(tag >> 3).ok()?;
+        let wire = tag & 0x07;
+        if field_num == 0 {
+            return None;
+        }
+        match wire {
+            0 => {
+                let v = read_proto_varint(bytes, &mut offset)?;
+                if wanted.contains(&field_num) {
+                    out.push((field_num, ProtoVal::Varint(v)));
+                }
+            }
+            1 => {
+                offset = offset.checked_add(8)?;
+                if offset > bytes.len() {
+                    return None;
+                }
+            }
+            5 => {
+                offset = offset.checked_add(4)?;
+                if offset > bytes.len() {
+                    return None;
+                }
+            }
+            2 => {
+                let len = usize::try_from(read_proto_varint(bytes, &mut offset)?).ok()?;
+                let end = offset.checked_add(len)?;
+                if end > bytes.len() {
+                    return None;
+                }
+                if wanted.contains(&field_num) {
+                    out.push((field_num, ProtoVal::Bytes(&bytes[offset..end])));
+                }
+                offset = end;
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn proto_u64(fields: &[(u32, ProtoVal<'_>)], num: u32) -> u64 {
+    fields
+        .iter()
+        .find_map(|(k, v)| match (*k == num, v) {
+            (true, ProtoVal::Varint(n)) => Some(*n),
+            _ => None,
+        })
+        .unwrap_or(0)
+}
+
+fn proto_bytes<'a>(fields: &[(u32, ProtoVal<'a>)], num: u32) -> Option<&'a [u8]> {
+    fields.iter().find_map(|(k, v)| match (*k == num, v) {
+        (true, ProtoVal::Bytes(b)) => Some(*b),
+        _ => None,
+    })
+}
+
+fn proto_str(fields: &[(u32, ProtoVal<'_>)], num: u32) -> Option<String> {
+    let raw = proto_bytes(fields, num)?;
+    let trimmed = std::str::from_utf8(raw).ok()?.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn proto_timestamp_ms(bytes: &[u8]) -> Option<i64> {
+    let fields = parse_proto_fields(bytes, &[1, 2])?;
+    let secs = proto_u64(&fields, 1);
+    if secs == 0 {
+        return None;
+    }
+    let nanos = proto_u64(&fields, 2);
+    i64::try_from(secs)
+        .ok()?
+        .checked_mul(1_000)?
+        .checked_add(i64::try_from(nanos / 1_000_000).ok()?)
+}
+
+struct AntigravityUsageGroup {
+    parent: usize,
+    usage: RunTokenUsage,
+    timestamp_ms: Option<i64>,
+    timestamp_quality: u8,
+}
+
+fn extract_antigravity_usage_entry(
+    usage_bytes: &[u8],
+    timestamp_ms: Option<i64>,
+    timestamp_quality: u8,
+    groups: &mut Vec<AntigravityUsageGroup>,
+    key_index: &mut BTreeMap<String, usize>,
+) {
+    let Some(fields) = parse_proto_fields(usage_bytes, &[2, 3, 4, 5, 7, 9, 10, 11, 12]) else {
+        return;
+    };
+    let uncached = proto_u64(&fields, 2);
+    let cache_write = proto_u64(&fields, 4);
+    let cached_read = proto_u64(&fields, 5);
+    let out_raw = proto_u64(&fields, 3);
+    let reasoning_raw = proto_u64(&fields, 9);
+    let non_reasoning_out = proto_u64(&fields, 10);
+    let tokens_out = out_raw.max(reasoning_raw.saturating_add(non_reasoning_out));
+    let reasoning_tokens = reasoning_raw.min(tokens_out);
+    let tokens_in = uncached
+        .saturating_add(cached_read)
+        .saturating_add(cache_write);
+    let usage = RunTokenUsage {
+        tokens_in,
+        cached_tokens: cached_read,
+        tokens_out,
+        reasoning_tokens,
+    };
+    if !usage.is_non_zero() {
+        return;
+    }
+    let mut keys = Vec::new();
+    for tag in [11u32, 12, 7] {
+        if let Some(id) = proto_str(&fields, tag) {
+            keys.push(format!("{tag}:{id}"));
+        }
+    }
+
+    let find_root = |groups: &mut [AntigravityUsageGroup], mut idx: usize| -> usize {
+        let mut root = idx;
+        while groups[root].parent != root {
+            root = groups[root].parent;
+        }
+        while idx != root {
+            let next = groups[idx].parent;
+            groups[idx].parent = root;
+            idx = next;
+        }
+        root
+    };
+
+    let idx = groups.len();
+    groups.push(AntigravityUsageGroup {
+        parent: idx,
+        usage,
+        timestamp_ms,
+        timestamp_quality,
+    });
+
+    let mut root = idx;
+    for key in keys {
+        if let Some(&existing) = key_index.get(&key) {
+            let a = find_root(groups, root);
+            let b = find_root(groups, existing);
+            if a != b {
+                let (keep, drop) = if a < b { (a, b) } else { (b, a) };
+                let drop_ts = groups[drop].timestamp_ms;
+                let drop_q = groups[drop].timestamp_quality;
+                let keep_ts = groups[keep].timestamp_ms;
+                let keep_q = groups[keep].timestamp_quality;
+                if drop_q > keep_q
+                    || (drop_q == keep_q
+                        && matches!((drop_ts, keep_ts), (Some(dt), Some(kt)) if dt < kt))
+                {
+                    groups[keep].timestamp_ms = drop_ts;
+                    groups[keep].timestamp_quality = drop_q;
+                }
+                groups[drop].parent = keep;
+                root = keep;
+            }
+        } else {
+            key_index.insert(key, root);
+        }
+    }
+}
+
+/// Strictly read-only reader summing deduplicated per-step and per-generation protobuf token
+/// usage from an Antigravity conversation SQLite database (`<conv_id>.db`).
+///
+/// When `since` or `until` is given, usage entries carrying a timestamp are filtered to
+/// `[since - 60s, until + 60s]` so sequential runs sharing a conversation are not
+/// double-counted. Fails closed (`None`) on missing, locked, or malformed databases.
+pub fn read_antigravity_conversation_token_usage(
+    db_path: &Path,
+    since: Option<Timestamp>,
+    until: Option<Timestamp>,
+) -> Option<RunTokenUsage> {
+    if !db_path.is_file() {
+        return None;
+    }
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let _ = conn.busy_timeout(Duration::from_millis(250));
+    let _ = conn.execute_batch("PRAGMA query_only = ON;");
+
+    let mut tables = std::collections::HashSet::new();
+    if let Ok(mut stmt) = conn.prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        && let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0))
+    {
+        for name in rows.flatten() {
+            tables.insert(name);
+        }
+    }
+    if !tables.contains("steps") && !tables.contains("gen_metadata") {
+        return None;
+    }
+
+    let mut trajectory_ts_ms: Option<i64> = None;
+    if tables.contains("trajectory_metadata_blob")
+        && let Ok(mut stmt) = conn.prepare("SELECT data FROM trajectory_metadata_blob")
+        && let Ok(rows) = stmt.query_map([], |row| row.get::<_, Vec<u8>>(0))
+    {
+        for blob in rows.flatten() {
+            if let Some(root) = parse_proto_fields(&blob, &[2])
+                && let Some(ts_bytes) = proto_bytes(&root, 2)
+                && let Some(ts) = proto_timestamp_ms(ts_bytes)
+            {
+                trajectory_ts_ms = Some(ts);
+                break;
+            }
+        }
+    }
+
+    let mut groups = Vec::new();
+    let mut key_index = BTreeMap::new();
+
+    if tables.contains("steps")
+        && let Ok(mut stmt) =
+            conn.prepare("SELECT metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx ASC")
+        && let Ok(mut rows) = stmt.query([])
+    {
+        while let Ok(Some(row)) = rows.next() {
+            let Ok(blob) = row.get::<_, Vec<u8>>(0) else {
+                continue;
+            };
+            let Some(data) = parse_proto_fields(&blob, &[1, 8, 9, 28]) else {
+                continue;
+            };
+            let own_ts = proto_bytes(&data, 8)
+                .and_then(proto_timestamp_ms)
+                .or_else(|| proto_bytes(&data, 1).and_then(proto_timestamp_ms));
+            let (ts_ms, ts_q) = match own_ts {
+                Some(ts) => (Some(ts), 2u8),
+                None => (trajectory_ts_ms, u8::from(trajectory_ts_ms.is_some())),
+            };
+            if let Some(primary) = proto_bytes(&data, 9) {
+                extract_antigravity_usage_entry(primary, ts_ms, ts_q, &mut groups, &mut key_index);
+            }
+            for (field_num, val) in &data {
+                if *field_num == 28
+                    && let ProtoVal::Bytes(retry_bytes) = val
+                    && let Some(retry_fields) = parse_proto_fields(retry_bytes, &[2])
+                    && let Some(retry_usage) = proto_bytes(&retry_fields, 2)
+                {
+                    extract_antigravity_usage_entry(
+                        retry_usage,
+                        ts_ms,
+                        ts_q,
+                        &mut groups,
+                        &mut key_index,
+                    );
+                }
+            }
+        }
+    }
+
+    if tables.contains("gen_metadata")
+        && let Ok(mut stmt) =
+            conn.prepare("SELECT data FROM gen_metadata WHERE data IS NOT NULL ORDER BY idx ASC")
+        && let Ok(mut rows) = stmt.query([])
+    {
+        while let Ok(Some(row)) = rows.next() {
+            let Ok(blob) = row.get::<_, Vec<u8>>(0) else {
+                continue;
+            };
+            let Some(root) = parse_proto_fields(&blob, &[1]) else {
+                continue;
+            };
+            let Some(gen_bytes) = proto_bytes(&root, 1) else {
+                continue;
+            };
+            let Some(data) = parse_proto_fields(gen_bytes, &[4, 9, 17]) else {
+                continue;
+            };
+            let own_ts = proto_bytes(&data, 9)
+                .and_then(|tw| parse_proto_fields(tw, &[4]))
+                .and_then(|tw_fields| proto_bytes(&tw_fields, 4).and_then(proto_timestamp_ms));
+            let (ts_ms, ts_q) = match own_ts {
+                Some(ts) => (Some(ts), 2u8),
+                None => (trajectory_ts_ms, u8::from(trajectory_ts_ms.is_some())),
+            };
+            if let Some(primary) = proto_bytes(&data, 4) {
+                extract_antigravity_usage_entry(primary, ts_ms, ts_q, &mut groups, &mut key_index);
+            }
+            for (field_num, val) in &data {
+                if *field_num == 17
+                    && let ProtoVal::Bytes(retry_bytes) = val
+                    && let Some(retry_fields) = parse_proto_fields(retry_bytes, &[2])
+                    && let Some(retry_usage) = proto_bytes(&retry_fields, 2)
+                {
+                    extract_antigravity_usage_entry(
+                        retry_usage,
+                        ts_ms,
+                        ts_q,
+                        &mut groups,
+                        &mut key_index,
+                    );
+                }
+            }
+        }
+    }
+
+    let slack = chrono::TimeDelta::seconds(T3_TURN_WINDOW_SLACK_SECS);
+    let since_ms = since.map(|s| (s - slack).timestamp_millis());
+    let until_ms = until.map(|u| (u + slack).timestamp_millis());
+
+    let mut total = RunTokenUsage::default();
+    for (idx, group) in groups.iter().enumerate() {
+        if group.parent != idx {
+            continue;
+        }
+        if let Some(ts) = group.timestamp_ms
+            && (since_ms.is_some_and(|s| ts < s) || until_ms.is_some_and(|u| ts > u))
+        {
+            continue;
+        }
+        total.add(group.usage);
     }
     total.is_non_zero().then_some(total)
 }
@@ -2399,6 +2860,315 @@ mod tests {
             read_t3_thread_token_usage_window(&db_path, "thr-1", Some(since), Some(orphan_until))
                 .unwrap();
         assert_eq!(orphan_scoped, scoped);
+    }
+
+    fn pb_varint(buf: &mut Vec<u8>, mut val: u64) {
+        loop {
+            let mut byte = (val & 0x7f) as u8;
+            val >>= 7;
+            if val != 0 {
+                byte |= 0x80;
+            }
+            buf.push(byte);
+            if val == 0 {
+                break;
+            }
+        }
+    }
+
+    fn pb_field_varint(buf: &mut Vec<u8>, field: u32, val: u64) {
+        pb_varint(buf, u64::from(field) << 3);
+        pb_varint(buf, val);
+    }
+
+    fn pb_field_bytes(buf: &mut Vec<u8>, field: u32, payload: &[u8]) {
+        pb_varint(buf, (u64::from(field) << 3) | 2);
+        pb_varint(buf, payload.len() as u64);
+        buf.extend_from_slice(payload);
+    }
+
+    fn pb_timestamp(secs: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        pb_field_varint(&mut out, 1, secs);
+        out
+    }
+
+    fn pb_usage(
+        uncached: u64,
+        cached_read: u64,
+        cache_write: u64,
+        output: u64,
+        reasoning: u64,
+        key11: Option<&str>,
+        key12: Option<&str>,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        if uncached > 0 {
+            pb_field_varint(&mut out, 2, uncached);
+        }
+        if output > 0 {
+            pb_field_varint(&mut out, 3, output);
+        }
+        if cache_write > 0 {
+            pb_field_varint(&mut out, 4, cache_write);
+        }
+        if cached_read > 0 {
+            pb_field_varint(&mut out, 5, cached_read);
+        }
+        if reasoning > 0 {
+            pb_field_varint(&mut out, 9, reasoning);
+        }
+        if let Some(k) = key11 {
+            pb_field_bytes(&mut out, 11, k.as_bytes());
+        }
+        if let Some(k) = key12 {
+            pb_field_bytes(&mut out, 12, k.as_bytes());
+        }
+        out
+    }
+
+    fn pb_step_meta(ts_secs: u64, usage: &[u8], retries: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        pb_field_bytes(&mut out, 8, &pb_timestamp(ts_secs));
+        pb_field_bytes(&mut out, 9, usage);
+        for retry in retries {
+            let mut retry_msg = Vec::new();
+            pb_field_bytes(&mut retry_msg, 2, retry);
+            pb_field_bytes(&mut out, 28, &retry_msg);
+        }
+        out
+    }
+
+    fn pb_gen_meta(ts_secs: u64, usage: &[u8]) -> Vec<u8> {
+        let mut tw = Vec::new();
+        pb_field_bytes(&mut tw, 4, &pb_timestamp(ts_secs));
+        let mut inner = Vec::new();
+        pb_field_bytes(&mut inner, 4, usage);
+        pb_field_bytes(&mut inner, 9, &tw);
+        let mut root = Vec::new();
+        pb_field_bytes(&mut root, 1, &inner);
+        root
+    }
+
+    #[test]
+    fn read_antigravity_conversation_token_usage_decodes_dedups_and_windows_protobuf_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let conv_dir = dir.path().join("conversations");
+        std::fs::create_dir_all(&conv_dir).unwrap();
+        let db_path = conv_dir.join("conv-alpha-1.db");
+
+        // Reject path-traversal conversation ids cleanly.
+        assert_eq!(
+            find_antigravity_conversation_db(std::slice::from_ref(&conv_dir), "../conv-alpha-1"),
+            None
+        );
+        assert_eq!(
+            find_antigravity_conversation_db(std::slice::from_ref(&conv_dir), "sub/conv"),
+            None
+        );
+
+        let ts1: Timestamp = "2026-12-23T00:10:00Z".parse().unwrap();
+        let ts2: Timestamp = "2026-12-23T01:10:00Z".parse().unwrap();
+        let u1 = pb_usage(10_000, 90_000, 0, 500, 200, Some("req-1"), Some("resp-1"));
+        let u1_retry = pb_usage(2_000, 8_000, 0, 100, 40, Some("req-1r"), None);
+        // Same API call duplicated in gen_metadata sharing only key 12 -> must deduplicate.
+        let u1_gen_dup = pb_usage(10_000, 90_000, 0, 500, 200, None, Some("resp-1"));
+        let u2 = pb_usage(5_000, 45_000, 1_000, 300, 120, Some("req-2"), None);
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);
+                 CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO steps (idx, metadata) VALUES (0, ?1), (1, ?2)",
+                (
+                    pb_step_meta(ts1.timestamp() as u64, &u1, &[&u1_retry]),
+                    &[0xffu8, 0xff, 0xff][..], // corrupt blob ignored gracefully
+                ),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO gen_metadata (idx, data) VALUES (0, ?1), (1, ?2)",
+                (
+                    pb_gen_meta(ts1.timestamp() as u64, &u1_gen_dup),
+                    pb_gen_meta(ts2.timestamp() as u64, &u2),
+                ),
+            )
+            .unwrap();
+        }
+
+        assert_eq!(
+            find_antigravity_conversation_db(std::slice::from_ref(&conv_dir), "conv-alpha-1"),
+            Some(db_path.clone())
+        );
+
+        // Full conversation sums u1 (100k) + u1_retry (10k) + u2 (51k) without duplicating u1_gen_dup.
+        assert_eq!(
+            read_antigravity_conversation_token_usage(&db_path, None, None),
+            Some(RunTokenUsage {
+                tokens_in: 161_000,
+                cached_tokens: 143_000,
+                tokens_out: 900,
+                reasoning_tokens: 360,
+            })
+        );
+
+        // Windowing isolates only the second run around ts2.
+        let since: Timestamp = "2026-12-23T01:05:00Z".parse().unwrap();
+        let until: Timestamp = "2026-12-23T01:15:00Z".parse().unwrap();
+        assert_eq!(
+            read_antigravity_conversation_token_usage(&db_path, Some(since), Some(until)),
+            Some(RunTokenUsage {
+                tokens_in: 51_000,
+                cached_tokens: 45_000,
+                tokens_out: 300,
+                reasoning_tokens: 120,
+            })
+        );
+    }
+
+    #[test]
+    fn read_t3_thread_token_usage_falls_back_to_antigravity_db_on_unavailable_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let userdata = dir.path().join("userdata");
+        let conv_dir = userdata
+            .join("providers")
+            .join("antigravity")
+            .join("profile-default")
+            .join("antigravity-acp")
+            .join("conversations");
+        std::fs::create_dir_all(&conv_dir).unwrap();
+
+        let t3_db = userdata.join("statev2.sqlite");
+        let conv_id = "b01677de-c5b3-4753-8862-008b198c5969";
+        let conv_db = conv_dir.join(format!("{conv_id}.db"));
+
+        let ts1: Timestamp = "2026-12-23T00:50:00Z".parse().unwrap();
+        let ts2: Timestamp = "2026-12-23T00:59:00Z".parse().unwrap();
+        {
+            let conn = Connection::open(&conv_db).unwrap();
+            conn.execute_batch("CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);")
+                .unwrap();
+            let u1 = pb_usage(100_000, 900_000, 0, 4_000, 2_000, Some("g-1"), None);
+            let u2 = pb_usage(120_000, 1_080_000, 0, 6_000, 3_000, Some("g-2"), None);
+            conn.execute(
+                "INSERT INTO steps (idx, metadata) VALUES (0, ?1), (1, ?2)",
+                (
+                    pb_step_meta(ts1.timestamp() as u64, &u1, &[]),
+                    pb_step_meta(ts2.timestamp() as u64, &u2, &[]),
+                ),
+            )
+            .unwrap();
+        }
+
+        {
+            let conn = Connection::open(&t3_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE orchestration_v2_projection_provider_turns (
+                    provider_turn_id TEXT PRIMARY KEY,
+                    thread_id TEXT NOT NULL,
+                    started_at TEXT,
+                    completed_at TEXT,
+                    payload_json TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+            // Thread 1: two turns, both marked usageStatus: unavailable (the real 75% worker gap).
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_provider_turns
+                 (provider_turn_id, thread_id, started_at, completed_at, payload_json)
+                 VALUES (?1, 'thr-unavail', ?2, ?3, ?4)",
+                (
+                    "t1",
+                    "2026-12-23T00:49:47Z",
+                    "2026-12-23T00:57:51Z",
+                    format!(
+                        r#"{{"nativeTurnRef":{{"driver":"antigravity","nativeId":"{conv_id}:turn:1"}},"turnTokenUsage":{{"usageStatus":"unavailable"}}}}"#
+                    ),
+                ),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_provider_turns
+                 (provider_turn_id, thread_id, started_at, completed_at, payload_json)
+                 VALUES (?1, 'thr-unavail', ?2, ?3, ?4)",
+                (
+                    "t2",
+                    "2026-12-23T00:58:05Z",
+                    "2026-12-23T01:06:08Z",
+                    format!(
+                        r#"{{"nativeTurnRef":{{"driver":"antigravity","nativeId":"{conv_id}:turn:2"}},"turnTokenUsage":{{"usageStatus":"unavailable"}}}}"#
+                    ),
+                ),
+            )
+            .unwrap();
+
+            // Thread 2: mixed conversation where turn 1 had complete T3 usage and turn 2 was
+            // unavailable -> reading the conversation DB replaces (not adds to) turn 1, plus a
+            // separate non-Antigravity turn is still added.
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_provider_turns
+                 (provider_turn_id, thread_id, started_at, completed_at, payload_json)
+                 VALUES (?1, 'thr-mixed', ?2, ?3, ?4)",
+                (
+                    "m1",
+                    "2026-12-23T00:49:47Z",
+                    "2026-12-23T00:57:51Z",
+                    format!(
+                        r#"{{"nativeTurnRef":{{"driver":"antigravity","nativeId":"{conv_id}:turn:1"}},"turnTokenUsage":{{"usageStatus":"complete","inputTokens":1000000,"cachedInputTokens":900000,"outputTokens":4000,"reasoningTokens":2000}}}}"#
+                    ),
+                ),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_provider_turns
+                 (provider_turn_id, thread_id, started_at, completed_at, payload_json)
+                 VALUES (?1, 'thr-mixed', ?2, ?3, ?4)",
+                (
+                    "m2",
+                    "2026-12-23T00:58:05Z",
+                    "2026-12-23T01:06:08Z",
+                    format!(
+                        r#"{{"nativeTurnRef":{{"driver":"antigravity","nativeId":"{conv_id}:turn:2"}},"turnTokenUsage":{{"usageStatus":"unavailable"}}}}"#
+                    ),
+                ),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_provider_turns
+                 (provider_turn_id, thread_id, started_at, completed_at, payload_json)
+                 VALUES (?1, 'thr-mixed', ?2, ?3, ?4)",
+                (
+                    "m3",
+                    "2026-12-23T01:07:00Z",
+                    "2026-12-23T01:08:00Z",
+                    r#"{"nativeTurnRef":{"driver":"claude","nativeId":"sess-9:turn:1"},"turnTokenUsage":{"usageStatus":"complete","inputTokens":50000,"cachedInputTokens":30000,"outputTokens":500,"reasoningTokens":100}}"#,
+                ),
+            )
+            .unwrap();
+        }
+
+        assert_eq!(
+            read_t3_thread_token_usage(&t3_db, "thr-unavail"),
+            Some(RunTokenUsage {
+                tokens_in: 2_200_000,
+                cached_tokens: 1_980_000,
+                tokens_out: 10_000,
+                reasoning_tokens: 5_000,
+            })
+        );
+        assert_eq!(
+            read_t3_thread_token_usage(&t3_db, "thr-mixed"),
+            Some(RunTokenUsage {
+                tokens_in: 2_250_000,
+                cached_tokens: 2_010_000,
+                tokens_out: 10_500,
+                reasoning_tokens: 5_100,
+            })
+        );
     }
 
     #[test]
