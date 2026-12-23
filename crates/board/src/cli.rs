@@ -380,6 +380,10 @@ pub enum Command {
     Lease {
         #[arg(required_unless_present = "release")]
         globs: Vec<String>,
+        /// Check that the checkout or task belongs to this board, or resolve its sole repo
+        /// when outside a git checkout.
+        #[arg(long, conflicts_with = "release")]
+        board: Option<BoardSlug>,
         /// The task the work is for; the leases end when it moves to done, dropped or open.
         #[arg(long, conflicts_with = "release")]
         task: Option<TaskId>,
@@ -394,7 +398,7 @@ pub enum Command {
             long,
             num_args = 1..,
             value_name = "ID_OR_GLOB",
-            conflicts_with_all = ["globs", "task", "ttl_secs", "force"]
+            conflicts_with_all = ["globs", "board", "task", "ttl_secs", "force"]
         )]
         release: Vec<String>,
         /// Allow leasing a glob that looks like a subcommand word (e.g. `list`, `release`)
@@ -2284,6 +2288,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
         }
         Command::Lease {
             globs,
+            board,
             task,
             dir,
             ttl_secs,
@@ -2297,7 +2302,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     .collect();
                 ops::release_leases(&ctx()?, targets, dir).await?
             } else {
-                ops::lease_paths(&ctx()?, globs, task, dir, ttl_secs, force).await?
+                ops::lease_paths(&ctx()?, globs, board, task, dir, ttl_secs, force).await?
             }
         }
         Command::Leases {
@@ -3375,9 +3380,28 @@ mod tests {
         assert_eq!(globs, vec!["list"]);
         assert!(force);
 
+        let cli = Cli::try_parse_from(["board", "lease", "--board", "agent-board", "src/lib.rs"])
+            .unwrap();
+        let Command::Lease { globs, board, .. } = cli.command else {
+            panic!("expected lease");
+        };
+        assert_eq!(globs, vec!["src/lib.rs"]);
+        assert_eq!(board.as_ref().map(BoardSlug::as_str), Some("agent-board"));
+
         assert!(Cli::try_parse_from(["board", "lease"]).is_err());
         assert!(Cli::try_parse_from(["board", "lease", "src/**", "--release", "42"]).is_err());
         assert!(Cli::try_parse_from(["board", "lease", "--release", "42", "--force"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "board",
+                "lease",
+                "--board",
+                "agent-board",
+                "--release",
+                "42"
+            ])
+            .is_err()
+        );
     }
 
     #[test]

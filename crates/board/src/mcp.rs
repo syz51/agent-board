@@ -1293,7 +1293,7 @@ impl BoardMcp {
             }
             "lease_paths" => {
                 let a: LeaseArgs = parse(name, args)?;
-                ops::lease_paths(&ctx, a.globs, a.task, a.dir, a.ttl_secs, false).await?
+                ops::lease_paths(&ctx, a.globs, None, a.task, a.dir, a.ttl_secs, false).await?
             }
             "lease_list" => {
                 let a: LeaseListArgs = parse(name, args)?;

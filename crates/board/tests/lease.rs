@@ -939,3 +939,254 @@ fn lease_refuses_subcommand_word_when_no_path_exists_and_allows_existing_or_forc
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(stub.requests_to("POST /v1/leases").len(), 1);
 }
+
+#[test]
+fn lease_board_validates_checkout_and_task_and_resolves_single_repo_board() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start();
+    let home = home_for(dir.path(), &stub.url);
+    let repo_web = git_repo(dir.path(), "git@github.com:acme/web.git");
+    let skills_dir = tempfile::tempdir().unwrap();
+    let repo_skills = git_repo(skills_dir.path(), "git@github.com:acme/skills.git");
+    let scratch = tempfile::tempdir().unwrap();
+
+    stub.on(
+        &format!("GET /v1/agents/{}", enc(ME)),
+        agent_fixture(ME, DEVICE, AgentState::Running),
+    );
+    stub.on(
+        "GET /v1/boards/acme",
+        board_fixture("acme", &["github.com/acme/web"]),
+    );
+    stub.on(
+        "GET /v1/boards/multi",
+        board_fixture("multi", &["github.com/acme/web", "github.com/acme/skills"]),
+    );
+    stub.on("GET /v1/boards/empty", board_fixture("empty", &[]));
+    stub.on_error(
+        "GET /v1/boards/missing",
+        404,
+        "not_found",
+        "board missing not found",
+        "check `board boards`",
+    );
+    stub.on(
+        "POST /v1/leases",
+        LeaseResult {
+            leases: vec![lease(95, ME, Some("acme-8"), "src/**")],
+            conflicts: vec![],
+            later_conflicts: vec![],
+            warning: None,
+        },
+    );
+
+    // 1. Matching checkout + --board succeeds.
+    let out = board(
+        &home,
+        &repo_web,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["lease", "--board", "acme", "src/**"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        stub.requests_to("POST /v1/leases")[0].body["repo"],
+        "github.com/acme/web"
+    );
+
+    // 2. Matching checkout + --board + matching --task succeeds.
+    stub.clear();
+    let out = board(
+        &home,
+        &repo_web,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["lease", "--board", "acme", "--task", "acme-8", "src/**"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let req = &stub.requests_to("POST /v1/leases")[0];
+    assert_eq!(req.body["repo"], "github.com/acme/web");
+    assert_eq!(req.body["task"], "acme-8");
+
+    // 3. Mismatched --board and --task fails before hitting the server.
+    stub.clear();
+    let out = board(
+        &home,
+        &repo_web,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["lease", "--board", "multi", "--task", "acme-8", "src/**"],
+        "",
+    );
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("acme-8")
+            && err.contains("belongs to board acme")
+            && err.contains("--board multi"),
+        "{err}"
+    );
+    assert!(stub.requests_to("POST /v1/leases").is_empty());
+    assert!(stub.requests_to("GET /v1/boards/multi").is_empty());
+
+    // 4. Mismatched current checkout repo vs --board fails clearly.
+    stub.clear();
+    let out = board(
+        &home,
+        &repo_skills,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["lease", "--board", "acme", "src/**"],
+        "",
+    );
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("github.com/acme/skills")
+            && err.contains("not in board acme")
+            && err.contains("github.com/acme/web")
+            && err.contains("--dir"),
+        "{err}"
+    );
+    assert!(stub.requests_to("POST /v1/leases").is_empty());
+
+    // 5. Explicit --dir matching --board succeeds even when cwd is in another repo.
+    stub.clear();
+    let repo_web_str = repo_web.to_string_lossy().into_owned();
+    let out = board(
+        &home,
+        &repo_skills,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["lease", "--board", "acme", "--dir", &repo_web_str, "src/**"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        stub.requests_to("POST /v1/leases")[0].body["repo"],
+        "github.com/acme/web"
+    );
+
+    // 6. Explicit --dir outside --board fails clearly.
+    stub.clear();
+    let repo_skills_str = repo_skills.to_string_lossy().into_owned();
+    let out = board(
+        &home,
+        &repo_web,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &[
+            "lease",
+            "--board",
+            "acme",
+            "--dir",
+            &repo_skills_str,
+            "src/**",
+        ],
+        "",
+    );
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("github.com/acme/skills")
+            && err.contains("not in board acme")
+            && err.contains("--dir"),
+        "{err}"
+    );
+    assert!(stub.requests_to("POST /v1/leases").is_empty());
+
+    // 7. Checkout against a board with no repos fails clearly.
+    stub.clear();
+    let out = board(
+        &home,
+        &repo_web,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["lease", "--board", "empty", "src/**"],
+        "",
+    );
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("github.com/acme/web")
+            && err.contains("empty")
+            && err.contains("lists no repos")
+            && err.contains("drop --board"),
+        "{err}"
+    );
+    assert!(stub.requests_to("POST /v1/leases").is_empty());
+
+    // 8. Outside any git repo, --board on a single-repo board resolves that repo.
+    stub.clear();
+    let out = board(
+        &home,
+        scratch.path(),
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["lease", "--board", "acme", "src/**"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        stub.requests_to("POST /v1/leases")[0].body["repo"],
+        "github.com/acme/web"
+    );
+
+    // 9. Outside any git repo, --board on a multi-repo board errors naming the repos and --dir.
+    stub.clear();
+    let out = board(
+        &home,
+        scratch.path(),
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["lease", "--board", "multi", "src/**"],
+        "",
+    );
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("covers several repos")
+            && err.contains("github.com/acme/web")
+            && err.contains("github.com/acme/skills")
+            && err.contains("--dir"),
+        "{err}"
+    );
+    assert!(stub.requests_to("POST /v1/leases").is_empty());
+
+    // 10. Outside any git repo, --board on a board with no repos errors naming --dir.
+    stub.clear();
+    let out = board(
+        &home,
+        scratch.path(),
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["lease", "--board", "empty", "src/**"],
+        "",
+    );
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("lists no repo") && err.contains("--dir"),
+        "{err}"
+    );
+    assert!(stub.requests_to("POST /v1/leases").is_empty());
+
+    // 11. Unknown --board propagates the server's 404 without posting leases.
+    stub.clear();
+    let out = board(
+        &home,
+        scratch.path(),
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["lease", "--board", "missing", "src/**"],
+        "",
+    );
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("board missing not found"), "{err}");
+    assert!(stub.requests_to("POST /v1/leases").is_empty());
+
+    // 12. --board conflicts with --release.
+    stub.clear();
+    let out = board(
+        &home,
+        &repo_web,
+        &[("T3CODE_THREAD_ID", "thread-1")],
+        &["lease", "--board", "acme", "--release", "42"],
+        "",
+    );
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("--release"), "{err}");
+}
