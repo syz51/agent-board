@@ -2892,8 +2892,7 @@ async fn t3_hold_alert_off_when_zero_suppresses_sleepable_replays_on_re_pair_and
             .unwrap()
             .contains("mac-air · /work/app")
     );
-    // Let `alert_loop` finish persisting `sent_at` before re-pairing clears it, so
-    // `record_t3_holds` cannot race `redeem`'s `sent_at = NULL`.
+    // Confirm the alert is recorded once (no duplicate on subsequent checks) before re-pairing.
     assert_eq!(notifier.sent_after_check(&fake).await.len(), 2);
 
     // Re-pairing a new chat resets `telegram_t3_holds.sent_at` so the new chat receives active holds.
@@ -2929,4 +2928,252 @@ async fn t3_hold_alert_off_when_zero_suppresses_sleepable_replays_on_re_pair_and
         "expected replayed T3 hold alert for chat 9999: {replayed:?}"
     );
     t.state.shutdown();
+}
+
+#[tokio::test]
+async fn stale_paired_target_does_not_overwrite_re_pair_reset_for_scheduled_alerts() {
+    use std::collections::BTreeSet;
+
+    use crate::ops::telegram as telegram_ops;
+    use board_proto::ScheduleCategory;
+
+    let t = T::new();
+    let _tok = t
+        .state
+        .create_device(&"mac-air".parse().unwrap(), false)
+        .unwrap();
+    t.register(A, None, None).await;
+    t.board("factory", &[]).await;
+    t.board("stuck-board", &[]).await;
+    // Enable autopilot on `factory` with one ready auto task (and nothing in doing) for the stalled-board alert.
+    let (status, body) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/factory",
+            Some(json!({ "autopilot": true })),
+        )
+        .await;
+    assert!(status.is_success(), "{status} {body}");
+    let ready_task = t
+        .task_with(
+            A,
+            json!({ "board": "factory", "title": "Ready task", "auto": true }),
+        )
+        .await;
+    let stuck_task = t.task(A, "stuck-board", "Stuck task").await;
+    let (status, body) = t.claim(A, &stuck_task).await;
+    assert!(status.is_success(), "{status} {body}");
+    // One open ask for digest.
+    let _ask_id = ask(&t, "Need a decision").await;
+
+    // Pair initial chat 4242.
+    let code = t
+        .state
+        .db()
+        .create_telegram_pairing(false, t.state.now())
+        .unwrap();
+    let paired = t
+        .state
+        .write(move |cx| telegram_ops::redeem(cx, &code, CHAT))
+        .await
+        .unwrap();
+    assert!(paired);
+
+    // Seed stalled-board tracking, a T3 hold, and two consecutive failing schedule reports.
+    let _ = t
+        .state
+        .write(|cx| telegram_ops::stalled(cx, 60_000))
+        .await
+        .unwrap();
+    put_heartbeat(
+        &t,
+        "mac-air",
+        Some(json!([{ "project": "/work/app", "error": "down" }])),
+    )
+    .await;
+    let job = json!([{
+        "id": "nightly",
+        "name": "Nightly backup",
+        "category": "backup",
+        "enabled": true,
+        "schedule_human": "daily",
+        "state": "failing",
+        "last_exit_code": 1,
+        "last_error": "boom",
+    }]);
+    post_schedules(&t, "mac-air", "launchd", job.clone()).await;
+    t.advance(t3_hold_after() * 2);
+    put_heartbeat(
+        &t,
+        "mac-air",
+        Some(json!([{ "project": "/work/app", "error": "down" }])),
+    )
+    .await;
+    post_schedules(&t, "mac-air", "launchd", job).await;
+
+    let categories: BTreeSet<_> = [ScheduleCategory::Backup].into_iter().collect();
+    let cats_for_read = categories.clone();
+    let (stale_target, stuck, stalled, due_sched, due_holds) = t
+        .state
+        .write(move |cx| {
+            let target = telegram_ops::resolve_target(cx, None)?.expect("chat 4242 paired");
+            let stuck = telegram_ops::stuck(cx, 60_000)?;
+            let stalled = telegram_ops::stalled(cx, 60_000)?;
+            let due_sched = telegram_ops::due_schedule_alerts(cx, &cats_for_read, 2)?;
+            let due_holds = telegram_ops::due_t3_holds(cx, 60_000)?;
+            Ok((target, stuck, stalled, due_sched, due_holds))
+        })
+        .await
+        .unwrap();
+    assert_eq!(stale_target.chat, CHAT);
+    assert_eq!(stuck.len(), 1);
+    assert_eq!(stalled.len(), 1);
+    assert_eq!(due_sched.len(), 1);
+    assert_eq!(due_holds.len(), 1);
+
+    // Concurrent re-pair to chat 9999 happens while sends to chat 4242 are in flight.
+    let replace = t
+        .state
+        .db()
+        .create_telegram_pairing(true, t.state.now())
+        .unwrap();
+    let replaced = t
+        .state
+        .write(move |cx| telegram_ops::redeem(cx, &replace, 9999))
+        .await
+        .unwrap();
+    assert!(replaced);
+
+    // Late record_* calls carrying stale_target (chat 4242) must not suppress chat 9999.
+    let stuck_sent: Vec<_> = stuck.iter().map(|s| (s.id.clone(), s.seq)).collect();
+    let stalled_sent: Vec<_> = stalled.iter().map(|s| (s.board.clone(), s.since)).collect();
+    let sched_sent: Vec<_> = due_sched
+        .iter()
+        .map(|s| (s.job_key.clone(), s.unhealthy_since))
+        .collect();
+    let holds_sent: Vec<_> = due_holds
+        .iter()
+        .map(|h| (h.device.clone(), h.project.clone(), h.since))
+        .collect();
+
+    let (ss, sts, scs, hs) = (
+        stuck_sent.clone(),
+        stalled_sent.clone(),
+        sched_sent.clone(),
+        holds_sent.clone(),
+    );
+    t.state
+        .write(move |cx| {
+            telegram_ops::record_stuck(cx, stale_target, &ss)?;
+            telegram_ops::record_stalled(cx, stale_target, &sts)?;
+            telegram_ops::record_digest(cx, stale_target, "2026-12-23")?;
+            telegram_ops::record_schedule_alerts(cx, stale_target, &scs)?;
+            telegram_ops::record_t3_holds(cx, stale_target, &hs)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // Every alert must still be due for newly paired chat 9999.
+    let cats_for_check = categories.clone();
+    let (new_target, stuck2, stalled2, digest2, sched2, holds2) = t
+        .state
+        .write(move |cx| {
+            let target = telegram_ops::resolve_target(cx, None)?.expect("chat 9999 paired");
+            Ok((
+                target,
+                telegram_ops::stuck(cx, 60_000)?,
+                telegram_ops::stalled(cx, 60_000)?,
+                telegram_ops::digest_sent(cx)?,
+                telegram_ops::due_schedule_alerts(cx, &cats_for_check, 2)?,
+                telegram_ops::due_t3_holds(cx, 60_000)?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert_eq!(new_target.chat, 9999);
+    assert_eq!(stuck2.len(), 1, "stale record_stuck suppressed new chat");
+    assert_eq!(
+        stalled2.len(),
+        1,
+        "stale record_stalled suppressed new chat"
+    );
+    assert!(digest2.is_none(), "stale record_digest suppressed new chat");
+    assert_eq!(
+        sched2.len(),
+        1,
+        "stale record_schedule_alerts suppressed new chat"
+    );
+    assert_eq!(holds2.len(), 1, "stale record_t3_holds suppressed new chat");
+    assert!(!ready_task.is_empty());
+
+    // Recording with the current target (chat 9999) succeeds and suppresses duplicates.
+    let (ss, sts, scs, hs) = (
+        stuck_sent.clone(),
+        stalled_sent.clone(),
+        sched_sent.clone(),
+        holds_sent.clone(),
+    );
+    t.state
+        .write(move |cx| {
+            telegram_ops::record_stuck(cx, new_target, &ss)?;
+            telegram_ops::record_stalled(cx, new_target, &sts)?;
+            telegram_ops::record_digest(cx, new_target, "2026-12-23")?;
+            telegram_ops::record_schedule_alerts(cx, new_target, &scs)?;
+            telegram_ops::record_t3_holds(cx, new_target, &hs)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let cats_for_after = categories.clone();
+    let (stuck3, stalled3, digest3, sched3, holds3) = t
+        .state
+        .write(move |cx| {
+            Ok((
+                telegram_ops::stuck(cx, 60_000)?,
+                telegram_ops::stalled(cx, 60_000)?,
+                telegram_ops::digest_sent(cx)?,
+                telegram_ops::due_schedule_alerts(cx, &cats_for_after, 2)?,
+                telegram_ops::due_t3_holds(cx, 60_000)?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert!(stuck3.is_empty());
+    assert!(stalled3.is_empty());
+    assert_eq!(digest3.as_deref(), Some("2026-12-23"));
+    assert!(sched3.is_empty());
+    assert!(holds3.is_empty());
+
+    // A configured chat_id target ignores paired-chat changes and records regardless.
+    let replace2 = t
+        .state
+        .db()
+        .create_telegram_pairing(true, t.state.now())
+        .unwrap();
+    let configured = t
+        .state
+        .read(|cx| telegram_ops::resolve_target(cx, Some(7777)))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(configured.chat, 7777);
+    t.state
+        .write(move |cx| {
+            assert!(telegram_ops::redeem(cx, &replace2, 8888)?);
+            telegram_ops::record_t3_holds(cx, configured, &holds_sent)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let holds4 = t
+        .state
+        .read(|cx| telegram_ops::due_t3_holds(cx, 60_000))
+        .await
+        .unwrap();
+    assert!(
+        holds4.is_empty(),
+        "configured chat_id target must record even if paired chat changes"
+    );
 }
