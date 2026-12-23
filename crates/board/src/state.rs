@@ -90,6 +90,12 @@ pub struct AgentLocal {
     /// distinguish mid-turn `invoke_subagent` conversations sharing the parent's `T3CODE_THREAD_ID`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub antigravity_session_id: Option<String>,
+    /// Primary Antigravity `conversationId` last confirmed on the server via `POST /v1/agents`
+    /// (`native_ids.antigravity_session`), tracked separately from `antigravity_session_id` so
+    /// an offline, halted, or failed takeover keeps retrying registration without breaking
+    /// mid-turn or subagent heuristics during the turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registered_antigravity_session_id: Option<String>,
     /// When the primary Antigravity session last finished an `invoke_subagent` tool call,
     /// so a delayed subagent `SessionStart` arriving shortly after `Stop` (when `turn_seen_at`
     /// is already cleared and `PostToolUse` omitted `tool_response`) is still treated as a
@@ -97,10 +103,16 @@ pub struct AgentLocal {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_subagent_launch_at: Option<Timestamp>,
     /// Antigravity `step_index` values of `t3_thread_launch` / `create_threads` tool calls
-    /// whose result had not flushed to `transcript.jsonl` yet when `PostToolUse` ran, so a
-    /// following parent hook can still record `$BOARD_HOME/state/launched-threads/<child>.json`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pending_launch_steps: Vec<u64>,
+    /// whose result had not flushed to `transcript.jsonl` yet when `PostToolUse` ran, scoped
+    /// to the recording Antigravity `session_id` so a following parent hook in the same
+    /// session can still record `$BOARD_HOME/state/launched-threads/<child>.json` without
+    /// ever flushing stale steps against a new session's transcript.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_pending_launch_steps"
+    )]
+    pub pending_launch_steps: Vec<PendingLaunchStep>,
     /// Pause-comparison anchor preserved across `Stop` (`turn_seen_at` / `hold_told`) so a
     /// background command's `PostToolUse` heartbeat arriving after Antigravity's pre-wait
     /// `Stop` still knows when this turn began and whether it was already told of a hold.
@@ -119,6 +131,37 @@ pub struct AgentLocal {
     /// file touches instead of triggering a server-logged `404 not_found`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub registered: bool,
+}
+
+/// An unflushed Antigravity `t3_thread_launch` / `create_threads` transcript step queued
+/// for retry on a following parent hook in the same Antigravity session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingLaunchStep {
+    pub session_id: String,
+    pub step_idx: u64,
+}
+
+fn deserialize_pending_launch_steps<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<PendingLaunchStep>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Entry {
+        Scoped(PendingLaunchStep),
+        Legacy(#[allow(dead_code)] u64),
+    }
+
+    let entries = Vec::<Entry>::deserialize(deserializer)?;
+    Ok(entries
+        .into_iter()
+        .filter_map(|entry| match entry {
+            Entry::Scoped(step) if !step.session_id.is_empty() => Some(step),
+            Entry::Scoped(_) | Entry::Legacy(_) => None,
+        })
+        .collect())
 }
 
 /// One-step closing window before a mid-turn hook halt ends the turn (`agent-board-619`).
@@ -791,17 +834,29 @@ pub fn prune_launched_threads(home: &Home, age: std::time::Duration) -> Result<(
     prune_dir(&home.state_dir().join("launched-threads"), age)
 }
 
-/// Active standalone Antigravity agent recorded by a hook for an `agy` process PID,
-/// read by a sibling `board mcp` whose ancestor is that `agy` PID when no env or
-/// `--agent` identity was set at start-up (or when nested inside another runtime).
+/// Active standalone Antigravity agent id recorded for an ancestor `agy` / `antigravity`
+/// process id (`$BOARD_HOME/state/antigravity-pids/<pid>.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AntigravityPidAgent {
     pub agent: AgentId,
     pub at: Timestamp,
-    /// Kernel-backed identity of the ancestor `agy` process, verified by `board mcp` so
-    /// stale files left across PID reuse or reboot are ignored (fail-closed).
+    /// Kernel-backed identity of the ancestor `agy` process, verified by `board mcp` and
+    /// `board hook` so stale files left across PID reuse or reboot fail closed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process: Option<crate::process_identity::ProcessIdentity>,
+}
+
+impl AntigravityPidAgent {
+    /// True when this record's persisted process identity matches the live ancestor `agy`
+    /// process identity (fail closed if one side has an identity and the other lacks or
+    /// mismatches it).
+    pub fn matches_process(&self, live: Option<&crate::process_identity::ProcessIdentity>) -> bool {
+        match (live, self.process.as_ref()) {
+            (Some(live), Some(saved)) => live == saved,
+            (None, None) => true,
+            _ => false,
+        }
+    }
 }
 
 fn antigravity_pid_path(home: &Home, pid: u32) -> PathBuf {
@@ -810,7 +865,8 @@ fn antigravity_pid_path(home: &Home, pid: u32) -> PathBuf {
         .join(format!("{pid}.json"))
 }
 
-/// Records the active standalone Antigravity agent for `pid`.
+/// Records the active standalone Antigravity agent id for an ancestor `agy`/`antigravity`
+/// process id.
 pub fn save_antigravity_pid_agent(
     home: &Home,
     pid: u32,
@@ -819,18 +875,31 @@ pub fn save_antigravity_pid_agent(
     write_json(&antigravity_pid_path(home, pid), record)
 }
 
-/// Loads the active standalone Antigravity agent recorded for `pid`, if any.
+/// Loads the recorded standalone Antigravity agent id for `pid`, if present and readable.
 pub fn load_antigravity_pid_agent(home: &Home, pid: u32) -> Option<AntigravityPidAgent> {
     read_json(&antigravity_pid_path(home, pid))
 }
 
-/// Removes the standalone Antigravity PID -> agent record for `pid` if present.
-pub fn remove_antigravity_pid_agent(home: &Home, pid: u32) -> Result<()> {
-    remove_if_exists(&antigravity_pid_path(home, pid))
+/// Removes the PID mapping for `pid` when it still names `agent` and matches `process`;
+/// a missing file, a mapping updated for a newer conversation, or one belonging to a
+/// different live process is left alone.
+pub fn remove_antigravity_pid_agent_if_matches(
+    home: &Home,
+    pid: u32,
+    agent: &AgentId,
+    process: Option<&crate::process_identity::ProcessIdentity>,
+) -> Result<()> {
+    let path = antigravity_pid_path(home, pid);
+    if read_json::<AntigravityPidAgent>(&path)
+        .is_some_and(|rec| &rec.agent == agent && rec.matches_process(process))
+    {
+        remove_if_exists(&path)?;
+    }
+    Ok(())
 }
 
-/// Removes standalone Antigravity PID -> agent records older than `age`.
-pub fn prune_antigravity_pid_agents(home: &Home, age: std::time::Duration) -> Result<()> {
+/// Removes ancestor Antigravity PID mappings not written for `age`.
+pub fn prune_antigravity_pids(home: &Home, age: std::time::Duration) -> Result<()> {
     prune_dir(&home.state_dir().join("antigravity-pids"), age)
 }
 
@@ -1051,6 +1120,70 @@ mod tests {
         prune_launched_threads(&home, std::time::Duration::ZERO).unwrap();
         assert_eq!(load_launched_thread(&home, child), None);
         assert_eq!(load_launched_thread(&home, &long_child), None);
+    }
+
+    #[test]
+    fn antigravity_pid_agents_save_load_conditional_remove_and_prune() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().to_path_buf());
+        let at: Timestamp = "2030-01-01T10:00:00Z".parse().unwrap();
+        let a1: AgentId = "antigravity:conv-1".parse().unwrap();
+        let a2: AgentId = "antigravity:conv-2".parse().unwrap();
+        let proc1 = crate::process_identity::ProcessIdentity {
+            boot_session: "boot-1".into(),
+            start_time: "2030-01-01T09:00:00Z".into(),
+            executable: Some("/usr/local/bin/agy".into()),
+            argv_fingerprint: Some("fp-1".into()),
+        };
+        let proc_other = crate::process_identity::ProcessIdentity {
+            boot_session: "boot-2".into(),
+            start_time: "2030-01-01T09:00:00Z".into(),
+            executable: Some("/usr/local/bin/agy".into()),
+            argv_fingerprint: Some("fp-1".into()),
+        };
+        let rec1 = AntigravityPidAgent {
+            agent: a1.clone(),
+            at,
+            process: Some(proc1.clone()),
+        };
+        let rec2 = AntigravityPidAgent {
+            agent: a2.clone(),
+            at,
+            process: Some(proc1.clone()),
+        };
+
+        assert_eq!(load_antigravity_pid_agent(&home, 4242), None);
+        save_antigravity_pid_agent(&home, 4242, &rec1).unwrap();
+        assert_eq!(load_antigravity_pid_agent(&home, 4242), Some(rec1));
+        assert!(rec2.matches_process(Some(&proc1)));
+        assert!(!rec2.matches_process(Some(&proc_other)));
+        assert!(!rec2.matches_process(None));
+
+        // Removing with a different agent id or different process identity leaves a newer
+        // conversation's mapping intact.
+        save_antigravity_pid_agent(&home, 4242, &rec2).unwrap();
+        remove_antigravity_pid_agent_if_matches(&home, 4242, &a1, Some(&proc1)).unwrap();
+        assert_eq!(load_antigravity_pid_agent(&home, 4242), Some(rec2.clone()));
+        remove_antigravity_pid_agent_if_matches(&home, 4242, &a2, Some(&proc_other)).unwrap();
+        assert_eq!(load_antigravity_pid_agent(&home, 4242), Some(rec2.clone()));
+
+        // Removing with the matching agent id and process identity deletes it.
+        remove_antigravity_pid_agent_if_matches(&home, 4242, &a2, Some(&proc1)).unwrap();
+        assert_eq!(load_antigravity_pid_agent(&home, 4242), None);
+
+        // Pruning drops stale entries and keeps fresh ones.
+        save_antigravity_pid_agent(&home, 1001, &rec2).unwrap();
+        save_antigravity_pid_agent(&home, 1002, &rec2).unwrap();
+        let old = antigravity_pid_path(&home, 1001);
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(120))
+            .unwrap();
+        prune_antigravity_pids(&home, std::time::Duration::from_secs(60)).unwrap();
+        assert_eq!(load_antigravity_pid_agent(&home, 1001), None);
+        assert_eq!(load_antigravity_pid_agent(&home, 1002), Some(rec2));
     }
 
     #[test]
@@ -1449,43 +1582,44 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_pid_agent_round_trips_and_prunes_old_entries() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = Home::at(dir.path().to_path_buf());
-        let at: Timestamp = "2026-12-23T01:00:00Z".parse().unwrap();
-
-        let proc_id = crate::process_identity::ProcessIdentity {
-            boot_session: "boot-1".into(),
-            start_time: "2026-12-23T01:00:00Z".into(),
-            executable: Some("/usr/local/bin/agy".into()),
-            argv_fingerprint: Some("abc123".into()),
+    fn pending_launch_steps_round_trip_and_drop_legacy_unscoped_entries() {
+        let scoped = AgentLocal {
+            seq: Some(42),
+            antigravity_session_id: Some("conv-1".into()),
+            pending_launch_steps: vec![PendingLaunchStep {
+                session_id: "conv-1".into(),
+                step_idx: 13,
+            }],
+            ..AgentLocal::default()
         };
-        let old = AntigravityPidAgent {
-            agent: "antigravity:conv-old".parse().unwrap(),
-            at,
-            process: Some(proc_id.clone()),
-        };
-        let fresh = AntigravityPidAgent {
-            agent: "antigravity:conv-fresh".parse().unwrap(),
-            at,
-            process: Some(proc_id),
-        };
-        save_antigravity_pid_agent(&home, 1001, &old).unwrap();
-        save_antigravity_pid_agent(&home, 1002, &fresh).unwrap();
-        assert_eq!(load_antigravity_pid_agent(&home, 1001), Some(old));
-        assert_eq!(load_antigravity_pid_agent(&home, 1002), Some(fresh.clone()));
+        let encoded = serde_json::to_string(&scoped).unwrap();
+        let decoded: AgentLocal = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, scoped);
 
-        let file = std::fs::File::options()
-            .write(true)
-            .open(antigravity_pid_path(&home, 1001))
-            .unwrap();
-        file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(120))
-            .unwrap();
-        prune_antigravity_pid_agents(&home, std::time::Duration::from_secs(60)).unwrap();
-        assert_eq!(load_antigravity_pid_agent(&home, 1001), None);
-        assert_eq!(load_antigravity_pid_agent(&home, 1002), Some(fresh));
-
-        remove_antigravity_pid_agent(&home, 1002).unwrap();
-        assert_eq!(load_antigravity_pid_agent(&home, 1002), None);
+        // Legacy on-disk state files with bare u64 step indices deserialize cleanly without
+        // losing other AgentLocal fields, and drop unscoped or empty-session entries.
+        let legacy = serde_json::json!({
+            "seq": 99,
+            "last_heartbeat": null,
+            "turn_started": null,
+            "reminded_for": null,
+            "offline_notified": false,
+            "antigravity_session_id": "conv-old",
+            "pending_launch_steps": [
+                12,
+                {"session_id": "", "step_idx": 14},
+                {"session_id": "conv-keep", "step_idx": 15}
+            ]
+        });
+        let migrated: AgentLocal = serde_json::from_value(legacy).unwrap();
+        assert_eq!(migrated.seq, Some(99));
+        assert_eq!(migrated.antigravity_session_id.as_deref(), Some("conv-old"));
+        assert_eq!(
+            migrated.pending_launch_steps,
+            vec![PendingLaunchStep {
+                session_id: "conv-keep".into(),
+                step_idx: 15,
+            }]
+        );
     }
 }

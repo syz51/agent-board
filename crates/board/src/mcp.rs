@@ -10,10 +10,10 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use board_proto::{
-    ASK_OPTION_CHARS_MAX, AgentId, AskKind, BoardSlug, CreateFeedback, EVIDENCE_ITEMS_MAX,
-    EVIDENCE_VALUE_CHARS_MAX, FEEDBACK_ABOUT_MAX, FeedbackActivity, NoteKind, PATH_CHARS_MAX,
-    Priority, RESOLUTION_REASON_CHARS_MAX, ResolutionKind, ResolveFeedback, SUMMARY_CHARS_MAX,
-    SnapshotFormat, SnapshotKind, TaskId, TaskStatus,
+    ASK_OPTION_CHARS_MAX, AgentId, AgentSource, AskKind, BoardSlug, CreateFeedback,
+    EVIDENCE_ITEMS_MAX, EVIDENCE_VALUE_CHARS_MAX, FEEDBACK_ABOUT_MAX, FeedbackActivity, NoteKind,
+    PATH_CHARS_MAX, Priority, RESOLUTION_REASON_CHARS_MAX, ResolutionKind, ResolveFeedback,
+    SUMMARY_CHARS_MAX, SnapshotFormat, SnapshotKind, TaskId, TaskStatus,
 };
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ClientJsonRpcMessage, ClientRequest,
@@ -925,7 +925,9 @@ pub fn tools() -> Vec<Tool> {
 /// Runs the MCP server on stdin and stdout until the client disconnects.
 /// `register` lets an unknown `--agent` given at start-up register; `agent=` never does.
 pub async fn serve(home: Home, explicit_agent: Option<String>, register: bool) -> Result<()> {
-    // Decided once: whether this server's session runs inside another agent session.
+    // Decided once: whether this server's session runs inside another agent session, and
+    // any ancestor Antigravity runtime PID + kernel process identity for verified dynamic
+    // standalone hook handoff.
     let (
         default_agent,
         own,
@@ -1091,7 +1093,7 @@ struct BoardMcp {
     /// Antigravity conversation id recorded by sibling `board hook` calls.
     antigravity_pid: Option<u32>,
     /// Kernel-backed identity of `antigravity_pid` captured at start-up; verified against
-    /// the persisted PID handoff record so stale files from PID reuse or reboot are ignored.
+    /// the persisted PID handoff record so stale files from PID reuse or reboot fail closed.
     antigravity_process: Option<crate::process_identity::ProcessIdentity>,
     /// When `true` (nested inside another runtime), a verified PID handoff record takes
     /// precedence over inherited parent runtime env vars (`CLAUDE_CODE_SESSION_ID`, etc.).
@@ -1108,12 +1110,9 @@ impl BoardMcp {
     fn pid_handoff_agent(&self) -> Option<AgentId> {
         let pid = self.antigravity_pid?;
         let rec = crate::state::load_antigravity_pid_agent(&self.home, pid)?;
-        let verified = match (&self.antigravity_process, &rec.process) {
-            (Some(expected), Some(recorded)) => expected == recorded,
-            (None, None) => true,
-            _ => false,
-        };
-        verified.then_some(rec.agent)
+        (rec.agent.source() == AgentSource::Antigravity
+            && rec.matches_process(self.antigravity_process.as_ref()))
+        .then_some(rec.agent)
     }
 
     fn resolved_default_agent(&self) -> Result<Option<AgentId>> {
@@ -1129,13 +1128,12 @@ impl BoardMcp {
         }
     }
 
-    async fn ctx(&self, agent: Option<&str>) -> Result<Ctx> {
+    async fn ctx(&self, agent: Option<AgentId>) -> Result<Ctx> {
         let mut cached = self.ctx.lock().await;
         if cached.is_none() {
-            let default = self.default_agent.clone().map_err(anyhow::Error::msg)?;
             let mut ctx = Ctx::load(
                 self.home.clone(),
-                default,
+                None,
                 Some(crate::client::REQUEST_TIMEOUT),
             )?;
             // A read the proxy fails while the server restarts is sent again, not left to
@@ -1147,13 +1145,8 @@ impl BoardMcp {
         }
         let base = cached.as_ref().expect("set above");
         Ok(match agent {
-            Some(agent) => base.as_agent(Some(agent.parse::<AgentId>().context("agent")?)),
-            None => match self.resolved_default_agent()? {
-                Some(resolved) if base.client.agent() != Some(&resolved) => {
-                    base.as_agent(Some(resolved))
-                }
-                _ => base.clone(),
-            },
+            Some(agent) => base.as_agent(Some(agent)),
+            None => base.clone(),
         })
     }
 
@@ -1169,19 +1162,24 @@ impl BoardMcp {
                  again with a string, or leave agent out to act as yourself."
             ),
         };
-        if let Some(named) = &agent {
-            let named: AgentId = named.parse().context("agent")?;
-            crate::identity::refuse_borrowed(self.own.as_ref(), &named, "agent=")?;
-        }
-        let default_for_call = self.resolved_default_agent().ok().flatten();
-        let ctx = self.ctx(agent.as_deref()).await?;
+        let named_agent = match &agent {
+            Some(named) => {
+                let parsed: AgentId = named.parse().context("agent")?;
+                crate::identity::refuse_borrowed(self.own.as_ref(), &parsed, "agent=")?;
+                Some(parsed)
+            }
+            None => None,
+        };
+        let effective_default = self.resolved_default_agent()?;
+        let acting_agent = named_agent.clone().or_else(|| effective_default.clone());
+        let ctx = self.ctx(acting_agent).await?;
         if let Some(acting) = ctx.client.agent()
             && !self.registered.lock().await.contains(acting)
         {
             // An agent named by hand that the server does not know is refused, not
             // registered; agent= naming the default agent is the default.
-            let unknown = match &agent {
-                Some(_) if default_for_call.as_ref() != Some(acting) => {
+            let unknown = match &named_agent {
+                Some(named) if effective_default.as_ref() != Some(named) => {
                     Some(ops::NamedAgent::McpArg)
                 }
                 _ => self.unknown_default,

@@ -10682,6 +10682,185 @@ async fn reconcile_local_t3_agents_syncs_archived_interrupted_and_idle_archived_
 }
 
 #[tokio::test]
+async fn reconcile_local_t3_agents_windows_tokens_for_resumed_interactive_sessions() {
+    let tid = "mcp:resumed:interactive-1";
+    let agent_id: board_proto::AgentId = format!("t3:{tid}").parse().unwrap();
+
+    let mut e = env();
+    let home = Home::at(e._dir.path().join("home"));
+    let t3_db = e._dir.path().join("statev2.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&t3_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE orchestration_v2_projection_provider_turns (
+                provider_turn_id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                started_at TEXT,
+                completed_at TEXT,
+                payload_json TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_provider_turns
+             (provider_turn_id, thread_id, started_at, completed_at, payload_json)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            (
+                "turn-session-1",
+                tid,
+                "2026-12-07T10:01:00Z",
+                "2026-12-07T10:03:00Z",
+                r#"{"turnTokenUsage":{"inputTokens":10000,"cachedInputTokens":4000,"outputTokens":500,"reasoningTokens":100}}"#,
+            ),
+        )
+        .unwrap();
+    }
+    e.daemon = e.daemon.with_t3_state_db_path(Some(t3_db.clone()));
+
+    let state_route = format!("POST /v1/agents/{}/state", enc(agent_id.as_str()));
+    let state_path = format!("/v1/agents/{}/state", enc(agent_id.as_str()));
+
+    // Session 1 starts at 10:00Z and stops/interrupts at 10:05Z -> Running -> Idle.
+    let s1_start: Timestamp = "2026-12-07T10:00:00Z".parse().unwrap();
+    let s1_now: Timestamp = "2026-12-07T10:05:00Z".parse().unwrap();
+    board::state::save_agent(
+        &home,
+        &agent_id,
+        &board::state::AgentLocal {
+            session_started_at: Some(s1_start),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mut s1_agent = agent_fixture(agent_id.as_str(), DEVICE, AgentState::Running);
+    s1_agent.last_seen = s1_now - chrono::Duration::seconds(10);
+    s1_agent
+        .native_ids
+        .insert("t3_thread".to_owned(), tid.to_owned());
+
+    e.t3.threads.lock().unwrap().insert(
+        tid.to_owned(),
+        ThreadInfo {
+            archived: false,
+            runtime: Runtime::Antigravity,
+            worktree: None,
+            runs: Some(1),
+            busy: false,
+        },
+    );
+    e.t3.runs.lock().unwrap().insert(tid.to_owned(), 1);
+    e.stub.on("GET /v1/agents", vec![s1_agent]);
+    e.stub.on("GET /v1/tasks", Vec::<TaskDetail>::new());
+    e.stub.on(
+        &state_route,
+        agent_fixture(agent_id.as_str(), DEVICE, AgentState::Idle),
+    );
+
+    assert_eq!(e.daemon.reconcile_local_t3_agents(s1_now).await, 1);
+
+    // Session 2 resumes the same T3 thread at 10:20Z, runs a turn at 10:21Z..10:23Z,
+    // and is archived at 10:25Z (a later turn at 10:30Z is also outside the [10:20Z, 10:25Z] window).
+    {
+        let conn = rusqlite::Connection::open(&t3_db).unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_provider_turns
+             (provider_turn_id, thread_id, started_at, completed_at, payload_json)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            (
+                "turn-session-2",
+                tid,
+                "2026-12-07T10:21:00Z",
+                "2026-12-07T10:23:00Z",
+                r#"{"turnTokenUsage":{"inputTokens":3000,"cachedInputTokens":1000,"outputTokens":200,"reasoningTokens":50}}"#,
+            ),
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_provider_turns
+             (provider_turn_id, thread_id, started_at, completed_at, payload_json)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            (
+                "turn-future",
+                tid,
+                "2026-12-07T10:30:00Z",
+                "2026-12-07T10:31:00Z",
+                r#"{"turnTokenUsage":{"inputTokens":99000,"cachedInputTokens":0,"outputTokens":900,"reasoningTokens":0}}"#,
+            ),
+        )
+        .unwrap();
+    }
+
+    let s2_start: Timestamp = "2026-12-07T10:20:00Z".parse().unwrap();
+    let s2_now: Timestamp = "2026-12-07T10:25:00Z".parse().unwrap();
+    board::state::save_agent(
+        &home,
+        &agent_id,
+        &board::state::AgentLocal {
+            session_started_at: Some(s2_start),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mut s2_agent = agent_fixture(agent_id.as_str(), DEVICE, AgentState::Running);
+    s2_agent.last_seen = s2_now - chrono::Duration::seconds(10);
+    s2_agent
+        .native_ids
+        .insert("t3_thread".to_owned(), tid.to_owned());
+
+    e.t3.threads.lock().unwrap().insert(
+        tid.to_owned(),
+        ThreadInfo {
+            archived: true,
+            runtime: Runtime::Antigravity,
+            worktree: None,
+            runs: Some(2),
+            busy: false,
+        },
+    );
+    e.t3.runs.lock().unwrap().insert(tid.to_owned(), 2);
+    e.stub.on("GET /v1/agents", vec![s2_agent]);
+    e.stub.on(
+        &state_route,
+        agent_fixture(agent_id.as_str(), DEVICE, AgentState::Ended),
+    );
+
+    assert_eq!(e.daemon.reconcile_local_t3_agents(s2_now).await, 1);
+
+    let state_bodies: Vec<serde_json::Value> = e
+        .stub
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "POST" && r.path == state_path)
+        .map(|r| r.body)
+        .collect();
+    assert_eq!(state_bodies.len(), 2, "expected two state sync requests");
+    assert_eq!(state_bodies[0]["state"], json!("idle"));
+    assert_eq!(
+        state_bodies[0]["token_usage"],
+        json!({
+            "tokens_in": 10_000,
+            "cached_tokens": 4_000,
+            "tokens_out": 500,
+            "reasoning_tokens": 100,
+        }),
+        "session 1 sync must report only session 1 tokens"
+    );
+    assert_eq!(state_bodies[1]["state"], json!("ended"));
+    assert_eq!(
+        state_bodies[1]["token_usage"],
+        json!({
+            "tokens_in": 3_000,
+            "cached_tokens": 1_000,
+            "tokens_out": 200,
+            "reasoning_tokens": 50,
+        }),
+        "resumed session 2 sync must not double-count session 1 or include turns past now"
+    );
+}
+
+#[tokio::test]
 async fn follow_fast_syncs_interrupted_local_t3_thread_before_reconcile_every() {
     assert_eq!(
         board::daemon::Timing::default().local_t3_sync_every,
@@ -12047,4 +12226,289 @@ async fn verdict_judge_holds_proposal_with_already_dropped_blocker() {
             "second judge leaving pending with now-dropped blocker must stay held"
         );
     }
+}
+
+#[tokio::test]
+async fn reconcile_local_t3_agents_skips_task_queries_without_local_idle_t3_agents() {
+    let now = at() + chrono::Duration::minutes(2);
+    let make_agent =
+        |id: &str, device: &str, state: AgentState, paused_until: Option<Timestamp>| {
+            let mut a = agent_fixture(id, device, state);
+            a.last_seen = now - chrono::Duration::minutes(1);
+            a.paused_until = paused_until;
+            a.native_ids
+                .insert("t3_thread".to_owned(), a.id.native().to_owned());
+            a
+        };
+
+    let running_tid = "mcp:idle-filter:running-1";
+    let managed_tid = "mcp:idle-filter:managed-2";
+    let paused_tid = "mcp:idle-filter:paused-3";
+    let remote_tid = "mcp:idle-filter:remote-4";
+    let managed_agent_id: board_proto::AgentId = format!("t3:{managed_tid}").parse().unwrap();
+
+    let mut e = env();
+    e.t3.threads.lock().unwrap().insert(
+        running_tid.to_owned(),
+        ThreadInfo {
+            archived: false,
+            runtime: Runtime::Antigravity,
+            worktree: None,
+            runs: Some(1),
+            busy: true,
+        },
+    );
+    e.daemon.state.workers.insert(
+        "factory-77".parse().unwrap(),
+        board::daemon::Worker {
+            thread: Some(managed_tid.to_owned()),
+            title: "factory-77 Managed".to_owned(),
+            branch: Some("task/factory-77".to_owned()),
+            runner: None,
+            agent_id: Some(managed_agent_id.clone()),
+            worktree_id: None,
+            worktree_path: None,
+            run_id: None,
+            cost_units: None,
+            started_at: at(),
+            claimed: true,
+            noted: true,
+        },
+    );
+
+    let agents = vec![
+        make_agent(
+            &format!("t3:{running_tid}"),
+            DEVICE,
+            AgentState::Running,
+            None,
+        ),
+        // Duplicate of an already-running local agent (must be skipped via seen_ids).
+        make_agent(&format!("t3:{running_tid}"), DEVICE, AgentState::Idle, None),
+        // Local idle agent tracked as an active managed worker.
+        make_agent(managed_agent_id.as_str(), DEVICE, AgentState::Idle, None),
+        // Local idle T3 agent currently paused into the future.
+        make_agent(
+            &format!("t3:{paused_tid}"),
+            DEVICE,
+            AgentState::Idle,
+            Some(now + chrono::Duration::minutes(10)),
+        ),
+        // Idle T3 agent on another device.
+        make_agent(
+            &format!("t3:{remote_tid}"),
+            "other-device",
+            AgentState::Idle,
+            None,
+        ),
+        // Local idle non-T3 agent.
+        make_agent("claude:local-idle", DEVICE, AgentState::Idle, None),
+    ];
+
+    e.stub.on("GET /v1/agents", agents);
+    e.stub.on("GET /v1/tasks", Vec::<board_proto::Task>::new());
+
+    let synced = e.daemon.reconcile_local_t3_agents(now).await;
+    assert_eq!(synced, 0);
+
+    let agent_queries: Vec<Option<String>> = e
+        .stub
+        .requests_to("GET /v1/agents")
+        .into_iter()
+        .map(|r| r.query_pairs().get("state").cloned())
+        .collect();
+    assert_eq!(
+        agent_queries,
+        vec![Some("running".to_owned()), Some("idle".to_owned())],
+        "expected running then idle agent listings: {agent_queries:?}"
+    );
+    assert!(
+        e.stub.requests_to("GET /v1/tasks").is_empty(),
+        "must issue zero task queries when no eligible local idle t3: agents exist: {:?}",
+        e.stub.requests_to("GET /v1/tasks")
+    );
+}
+
+#[tokio::test]
+async fn reconcile_local_t3_agents_skips_idle_queries_when_running_fills_sync_limit() {
+    let now = at() + chrono::Duration::minutes(2);
+    let mut e = env();
+    let mut agents = Vec::new();
+    for i in 0..32 {
+        let tid = format!("mcp:full-limit:running-{i}");
+        let mut a = agent_fixture(&format!("t3:{tid}"), DEVICE, AgentState::Running);
+        a.last_seen = now - chrono::Duration::seconds(1);
+        a.native_ids.insert("t3_thread".to_owned(), tid.clone());
+        e.t3.threads.lock().unwrap().insert(
+            tid,
+            ThreadInfo {
+                archived: false,
+                runtime: Runtime::Antigravity,
+                worktree: None,
+                runs: Some(1),
+                busy: true,
+            },
+        );
+        agents.push(a);
+    }
+    let mut extra_idle = agent_fixture("t3:mcp:full-limit:idle-extra", DEVICE, AgentState::Idle);
+    extra_idle.last_seen = now - chrono::Duration::seconds(10);
+    extra_idle.native_ids.insert(
+        "t3_thread".to_owned(),
+        "mcp:full-limit:idle-extra".to_owned(),
+    );
+    agents.push(extra_idle);
+
+    e.stub.on("GET /v1/agents", agents);
+    e.stub.on("GET /v1/tasks", Vec::<board_proto::Task>::new());
+
+    let synced = e.daemon.reconcile_local_t3_agents(now).await;
+    assert_eq!(synced, 0);
+
+    let agent_queries: Vec<Option<String>> = e
+        .stub
+        .requests_to("GET /v1/agents")
+        .into_iter()
+        .map(|r| r.query_pairs().get("state").cloned())
+        .collect();
+    assert_eq!(
+        agent_queries,
+        vec![Some("running".to_owned())],
+        "must skip GET /v1/agents?state=idle once running candidates fill LOCAL_T3_SYNC_LIMIT: {agent_queries:?}"
+    );
+    assert!(
+        e.stub.requests_to("GET /v1/tasks").is_empty(),
+        "must issue zero task queries when running candidates fill LOCAL_T3_SYNC_LIMIT: {:?}",
+        e.stub.requests_to("GET /v1/tasks")
+    );
+}
+
+#[tokio::test]
+async fn reconcile_local_t3_agents_probes_idle_owners_by_owner_most_recently_seen_first() {
+    let now = at() + chrono::Duration::minutes(2);
+    let newer_tid = "mcp:idle-owner:newer-review";
+    let middle_tid = "mcp:idle-owner:middle-none";
+    let older_tid = "mcp:idle-owner:older-open-only";
+
+    let newer_id: board_proto::AgentId = format!("t3:{newer_tid}").parse().unwrap();
+    let middle_id: board_proto::AgentId = format!("t3:{middle_tid}").parse().unwrap();
+    let older_id: board_proto::AgentId = format!("t3:{older_tid}").parse().unwrap();
+
+    let make_idle = |id: &board_proto::AgentId, last_seen: Timestamp| {
+        let mut a = agent_fixture(id.as_str(), DEVICE, AgentState::Idle);
+        a.last_seen = last_seen;
+        a.native_ids
+            .insert("t3_thread".to_owned(), id.native().to_owned());
+        a
+    };
+
+    // Return agents unsorted (oldest first) so the test verifies most-recently-seen-first sorting.
+    let idle_agents = vec![
+        make_idle(&older_id, now - chrono::Duration::minutes(20)),
+        make_idle(&middle_id, now - chrono::Duration::minutes(5)),
+        make_idle(&newer_id, now - chrono::Duration::seconds(10)),
+    ];
+
+    let mut owned_review = task_fixture("factory-901", "In review owned by archived idle agent");
+    owned_review.status = TaskStatus::Review;
+    owned_review.owner = Some(newer_id.clone());
+
+    let mut non_active_open = task_fixture("factory-902", "Open task does not count as active");
+    non_active_open.status = TaskStatus::Open;
+    non_active_open.owner = Some(older_id.clone());
+
+    let mut e = env();
+    for tid in [newer_tid, middle_tid, older_tid] {
+        e.t3.threads.lock().unwrap().insert(
+            tid.to_owned(),
+            ThreadInfo {
+                archived: true,
+                runtime: Runtime::Antigravity,
+                worktree: None,
+                runs: Some(1),
+                busy: false,
+            },
+        );
+        e.t3.runs.lock().unwrap().insert(tid.to_owned(), 1);
+    }
+
+    e.stub.on("GET /v1/agents", idle_agents);
+    // Probed in last_seen-descending order: newer_id, middle_id, older_id.
+    e.stub.once("GET /v1/tasks", vec![owned_review]);
+    e.stub
+        .once("GET /v1/tasks", Vec::<board_proto::Task>::new());
+    e.stub.once("GET /v1/tasks", vec![non_active_open]);
+    for id in [&newer_id, &middle_id, &older_id] {
+        e.stub.on(
+            &format!("POST /v1/agents/{}/state", enc(id.as_str())),
+            agent_fixture(id.as_str(), DEVICE, AgentState::Ended),
+        );
+    }
+
+    let synced = e.daemon.reconcile_local_t3_agents(now).await;
+    assert_eq!(
+        synced, 1,
+        "only the idle agent owning an active (doing/review/blocked) task should sync to ended"
+    );
+
+    let task_reqs = e.stub.requests_to("GET /v1/tasks");
+    assert_eq!(
+        task_reqs.len(),
+        3,
+        "expected one owner-filtered task query per local idle t3: agent: {task_reqs:?}"
+    );
+    let probed_owners: Vec<Option<String>> = task_reqs
+        .iter()
+        .map(|r| {
+            let pairs = r.query_pairs();
+            assert_eq!(
+                pairs.get("closed").map(String::as_str),
+                Some("false"),
+                "idle-owner probe must pass closed=false: {pairs:?}"
+            );
+            assert_eq!(
+                pairs.get("limit").map(String::as_str),
+                Some("1"),
+                "idle-owner probe must pass limit=1: {pairs:?}"
+            );
+            assert!(
+                !pairs.contains_key("status"),
+                "idle-owner probe must not use global status queries: {pairs:?}"
+            );
+            pairs.get("owner").cloned()
+        })
+        .collect();
+    assert_eq!(
+        probed_owners,
+        vec![
+            Some(newer_id.as_str().to_owned()),
+            Some(middle_id.as_str().to_owned()),
+            Some(older_id.as_str().to_owned()),
+        ],
+        "idle-owner probes must run most-recently-seen first: {probed_owners:?}"
+    );
+
+    let state_calls: Vec<(String, Option<String>)> = e
+        .stub
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "POST" && r.path.ends_with("/state"))
+        .map(|r| {
+            (
+                r.path,
+                r.body
+                    .get("state")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned),
+            )
+        })
+        .collect();
+    assert_eq!(
+        state_calls,
+        vec![(
+            format!("/v1/agents/{}/state", enc(newer_id.as_str())),
+            Some("ended".to_owned()),
+        )],
+        "expected only archived idle review-task owner to sync to ended: {state_calls:?}"
+    );
 }

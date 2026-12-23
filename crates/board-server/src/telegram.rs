@@ -572,37 +572,41 @@ async fn alert_loop(
 }
 
 async fn check(state: &AppState, bot: &Bot, schedule: &Schedule) {
-    let chat = match bot.chat(state).await {
-        Ok(Some(chat)) => chat,
+    // Fast path when no chat is paired: skip alert queries (and `stalled`'s write
+    // transaction) until a chat exists. Each helper resolves its target chat inside the
+    // same DB transaction as its due-alert query so a concurrent re-pair cannot pair a
+    // stale chat with freshly reset sent markers.
+    match bot.chat(state).await {
+        Ok(Some(_)) => {}
         // Nothing is recorded without a chat, so a chat paired later gets the alerts.
         Ok(None) => return,
         Err(error) => {
             tracing::error!(%error, "telegram: reading the chat failed");
             return;
         }
-    };
+    }
     if schedule.stuck_after_secs > 0
-        && let Err(error) = send_stuck(state, bot, chat, schedule).await
+        && let Err(error) = send_stuck(state, bot, schedule).await
     {
         tracing::error!(%error, "telegram: the stuck-task alert failed; retrying at the next check");
     }
     if schedule.stalled_after_secs > 0
-        && let Err(error) = send_stalled(state, bot, chat, schedule).await
+        && let Err(error) = send_stalled(state, bot, schedule).await
     {
         tracing::error!(%error, "telegram: the stalled-board alert failed; retrying at the next check");
     }
     if schedule.t3_hold_after_secs > 0
-        && let Err(error) = send_t3_holds(state, bot, chat, schedule).await
+        && let Err(error) = send_t3_holds(state, bot, schedule).await
     {
         tracing::error!(%error, "telegram: the T3 hold alert failed; retrying at the next check");
     }
     if let Some(at) = schedule.digest_at
-        && let Err(error) = send_digest(state, bot, chat, at, bot.utc_offset).await
+        && let Err(error) = send_digest(state, bot, at, bot.utc_offset).await
     {
         tracing::error!(%error, "telegram: the digest failed; retrying at the next check");
     }
     if !schedule.schedule_alert_categories.is_empty()
-        && let Err(error) = send_schedule_alerts(state, bot, chat, schedule).await
+        && let Err(error) = send_schedule_alerts(state, bot, schedule).await
     {
         tracing::error!(%error, "telegram: the scheduled-job alert failed; retrying at the next check");
     }
@@ -611,24 +615,34 @@ async fn check(state: &AppState, bot: &Bot, schedule: &Schedule) {
 /// Reports the tasks that went quiet past the threshold in one message, each once until it
 /// changes. Only what was sent is recorded, so a failed send, or tasks past the message's
 /// length, go in the next check's message.
-async fn send_stuck(state: &AppState, bot: &Bot, chat: i64, schedule: &Schedule) -> Result<()> {
+async fn send_stuck(state: &AppState, bot: &Bot, schedule: &Schedule) -> Result<()> {
     let quiet_ms =
         i64::try_from(schedule.stuck_after_secs.saturating_mul(1000)).unwrap_or(i64::MAX);
-    let stuck = state
-        .read(move |cx| telegram_ops::stuck(cx, quiet_ms))
-        .await?;
+    let configured = bot.configured;
+    let Some((target, stuck)) = state
+        .read(move |cx| {
+            let Some(target) = telegram_ops::resolve_target(cx, configured)? else {
+                return Ok(None);
+            };
+            Ok(Some((target, telegram_ops::stuck(cx, quiet_ms)?)))
+        })
+        .await?
+    else {
+        return Ok(());
+    };
     if stuck.is_empty() {
         return Ok(());
     }
     let (text, shown) = stuck_text(state, &stuck, schedule, bot.utc_offset);
-    bot.send(json!({ "chat_id": chat, "text": text })).await?;
+    bot.send(json!({ "chat_id": target.chat, "text": text }))
+        .await?;
     let sent: Vec<_> = stuck
         .into_iter()
         .take(shown)
         .map(|task| (task.id, task.seq))
         .collect();
     state
-        .write(move |cx| telegram_ops::record_stuck(cx, &sent))
+        .write(move |cx| telegram_ops::record_stuck(cx, target, &sent))
         .await
 }
 
@@ -685,24 +699,34 @@ fn stuck_text(
 /// Reports the autopilot boards whose ready work sits unclaimed, in one message, each once
 /// until it stalls anew. Only what was sent is recorded, so a failed send, or boards past
 /// the message's length, go in the next check's message.
-async fn send_stalled(state: &AppState, bot: &Bot, chat: i64, schedule: &Schedule) -> Result<()> {
+async fn send_stalled(state: &AppState, bot: &Bot, schedule: &Schedule) -> Result<()> {
     let quiet_ms =
         i64::try_from(schedule.stalled_after_secs.saturating_mul(1000)).unwrap_or(i64::MAX);
-    let stalled = state
-        .write(move |cx| telegram_ops::stalled(cx, quiet_ms))
-        .await?;
+    let configured = bot.configured;
+    let Some((target, stalled)) = state
+        .write(move |cx| {
+            let Some(target) = telegram_ops::resolve_target(cx, configured)? else {
+                return Ok(None);
+            };
+            Ok(Some((target, telegram_ops::stalled(cx, quiet_ms)?)))
+        })
+        .await?
+    else {
+        return Ok(());
+    };
     if stalled.is_empty() {
         return Ok(());
     }
     let (text, shown) = stalled_text(state, &stalled, schedule, bot.utc_offset);
-    bot.send(json!({ "chat_id": chat, "text": text })).await?;
+    bot.send(json!({ "chat_id": target.chat, "text": text }))
+        .await?;
     let sent: Vec<_> = stalled
         .into_iter()
         .take(shown)
         .map(|b| (b.board, b.since))
         .collect();
     state
-        .write(move |cx| telegram_ops::record_stalled(cx, &sent))
+        .write(move |cx| telegram_ops::record_stalled(cx, target, &sent))
         .await
 }
 
@@ -762,7 +786,6 @@ fn stalled_text(
 async fn send_digest(
     state: &AppState,
     bot: &Bot,
-    chat: i64,
     at: NaiveTime,
     offset: FixedOffset,
 ) -> Result<()> {
@@ -770,18 +793,31 @@ async fn send_digest(
         return Ok(());
     };
     let day = day.to_string();
-    let sent = state.read(telegram_ops::digest_sent).await?;
-    // Dates as `YYYY-MM-DD` sort as they compare.
-    if sent.is_some_and(|sent| sent >= day) {
+    let day_for_read = day.clone();
+    let configured = bot.configured;
+    let Some((target, digest)) = state
+        .read(move |cx| {
+            let Some(target) = telegram_ops::resolve_target(cx, configured)? else {
+                return Ok(None);
+            };
+            let sent = telegram_ops::digest_sent(cx)?;
+            // Dates as `YYYY-MM-DD` sort as they compare.
+            if sent.is_some_and(|sent| sent >= day_for_read) {
+                return Ok(None);
+            }
+            Ok(Some((target, telegram_ops::digest(cx)?)))
+        })
+        .await?
+    else {
         return Ok(());
-    }
-    let digest = state.read(telegram_ops::digest).await?;
+    };
     if !digest.is_empty() {
         let text = digest_text(state, &digest, &day);
-        bot.send(json!({ "chat_id": chat, "text": text })).await?;
+        bot.send(json!({ "chat_id": target.chat, "text": text }))
+            .await?;
     }
     state
-        .write(move |cx| telegram_ops::record_digest(cx, &day))
+        .write(move |cx| telegram_ops::record_digest(cx, target, &day))
         .await
 }
 
@@ -833,29 +869,37 @@ fn digest_text(state: &AppState, digest: &telegram_ops::Digest, day: &str) -> St
 /// `schedule_alert_consecutive` consecutive reports, in one message, each once until it
 /// recovers. Only what was sent is recorded, so a failed send, or jobs past the message's
 /// length, go in the next check's message.
-async fn send_schedule_alerts(
-    state: &AppState,
-    bot: &Bot,
-    chat: i64,
-    schedule: &Schedule,
-) -> Result<()> {
+async fn send_schedule_alerts(state: &AppState, bot: &Bot, schedule: &Schedule) -> Result<()> {
     let categories = schedule.schedule_alert_categories.clone();
     let min_consecutive = schedule.schedule_alert_consecutive;
-    let due = state
-        .read(move |cx| telegram_ops::due_schedule_alerts(cx, &categories, min_consecutive))
-        .await?;
+    let configured = bot.configured;
+    let Some((target, due)) = state
+        .read(move |cx| {
+            let Some(target) = telegram_ops::resolve_target(cx, configured)? else {
+                return Ok(None);
+            };
+            Ok(Some((
+                target,
+                telegram_ops::due_schedule_alerts(cx, &categories, min_consecutive)?,
+            )))
+        })
+        .await?
+    else {
+        return Ok(());
+    };
     if due.is_empty() {
         return Ok(());
     }
     let (text, shown) = schedule_alert_text(state, &due, schedule, bot.utc_offset);
-    bot.send(json!({ "chat_id": chat, "text": text })).await?;
+    bot.send(json!({ "chat_id": target.chat, "text": text }))
+        .await?;
     let sent: Vec<_> = due
         .into_iter()
         .take(shown)
         .map(|job| (job.job_key, job.unhealthy_since))
         .collect();
     state
-        .write(move |cx| telegram_ops::record_schedule_alerts(cx, &sent))
+        .write(move |cx| telegram_ops::record_schedule_alerts(cx, target, &sent))
         .await
 }
 
@@ -951,24 +995,34 @@ fn schedule_alert_text(
 /// `t3_hold_after_secs`, in one message per check, once per hold spell until T3 lists the
 /// project again (or it is removed from `config.toml`). Only what was sent is recorded, so a
 /// failed send, or holds past the message's length, go in the next check's message.
-async fn send_t3_holds(state: &AppState, bot: &Bot, chat: i64, schedule: &Schedule) -> Result<()> {
+async fn send_t3_holds(state: &AppState, bot: &Bot, schedule: &Schedule) -> Result<()> {
     let hold_ms =
         i64::try_from(schedule.t3_hold_after_secs.saturating_mul(1000)).unwrap_or(i64::MAX);
-    let holds = state
-        .read(move |cx| telegram_ops::due_t3_holds(cx, hold_ms))
-        .await?;
+    let configured = bot.configured;
+    let Some((target, holds)) = state
+        .read(move |cx| {
+            let Some(target) = telegram_ops::resolve_target(cx, configured)? else {
+                return Ok(None);
+            };
+            Ok(Some((target, telegram_ops::due_t3_holds(cx, hold_ms)?)))
+        })
+        .await?
+    else {
+        return Ok(());
+    };
     if holds.is_empty() {
         return Ok(());
     }
     let (text, shown) = t3_hold_text(state, &holds, schedule, bot.utc_offset);
-    bot.send(json!({ "chat_id": chat, "text": text })).await?;
+    bot.send(json!({ "chat_id": target.chat, "text": text }))
+        .await?;
     let sent: Vec<_> = holds
         .into_iter()
         .take(shown)
         .map(|h| (h.device, h.project, h.since))
         .collect();
     state
-        .write(move |cx| telegram_ops::record_t3_holds(cx, &sent))
+        .write(move |cx| telegram_ops::record_t3_holds(cx, target, &sent))
         .await
 }
 

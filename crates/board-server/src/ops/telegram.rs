@@ -19,14 +19,50 @@ const ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
 /// 12 characters from 31: about 59 bits.
 const CODE_LEN: usize = 12;
 
-/// The paired chat, if any.
-pub(crate) fn paired_chat(cx: &Ctx<'_>) -> Result<Option<i64>> {
+/// The chat a scheduled alert is bound to, resolved in the same DB transaction as the
+/// due-alert query. When `paired` is `Some((chat_id, paired_at))`, recording the sent
+/// alert requires that `telegram_chat` still holds the same pairing, so a concurrent
+/// re-pair (`redeem`) that cleared sent markers for a new chat cannot be overwritten by
+/// an in-flight send to the old chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AlertTarget {
+    pub chat: i64,
+    paired: Option<(i64, i64)>,
+}
+
+/// Resolves the target chat inside the caller's transaction: `configured` when set, else
+/// the currently paired chat and its pairing timestamp.
+pub(crate) fn resolve_target(cx: &Ctx<'_>, configured: Option<i64>) -> Result<Option<AlertTarget>> {
+    if let Some(chat) = configured {
+        return Ok(Some(AlertTarget { chat, paired: None }));
+    }
+    Ok(paired_chat_row(cx)?.map(|(chat, paired_at)| AlertTarget {
+        chat,
+        paired: Some((chat, paired_at)),
+    }))
+}
+
+fn paired_chat_row(cx: &Ctx<'_>) -> Result<Option<(i64, i64)>> {
     Ok(cx
         .db
-        .query_row("SELECT chat_id FROM telegram_chat WHERE id = 1", [], |r| {
-            r.get(0)
-        })
+        .query_row(
+            "SELECT chat_id, paired_at FROM telegram_chat WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
         .optional()?)
+}
+
+fn target_is_current(cx: &Ctx<'_>, target: AlertTarget) -> Result<bool> {
+    match target.paired {
+        None => Ok(true),
+        Some(expected) => Ok(paired_chat_row(cx)? == Some(expected)),
+    }
+}
+
+/// The paired chat, if any.
+pub(crate) fn paired_chat(cx: &Ctx<'_>) -> Result<Option<i64>> {
+    Ok(paired_chat_row(cx)?.map(|(chat, _)| chat))
 }
 
 /// Creates a pairing code and returns it; only its hash is stored. Refused while a chat is
@@ -199,8 +235,15 @@ pub(crate) fn stuck(cx: &Ctx<'_>, quiet_ms: i64) -> Result<Vec<Stuck>> {
 
 /// Records the stuck alerts sent, each against its task's newest event, so a task is
 /// reported again only after it changes. Forgets the alerts of tasks that left doing and
-/// review.
-pub(crate) fn record_stuck(cx: &mut Ctx<'_>, sent: &[(TaskId, i64)]) -> Result<()> {
+/// review. Skips writing if a paired chat was replaced while the alert was in flight.
+pub(crate) fn record_stuck(
+    cx: &mut Ctx<'_>,
+    target: AlertTarget,
+    sent: &[(TaskId, i64)],
+) -> Result<()> {
+    if !target_is_current(cx, target)? {
+        return Ok(());
+    }
     cx.db.execute(
         "DELETE FROM telegram_stuck WHERE task NOT IN \
          (SELECT id FROM tasks WHERE status IN ('doing', 'review'))",
@@ -350,8 +393,16 @@ pub(crate) fn stalled(cx: &mut Ctx<'_>, quiet_ms: i64) -> Result<Vec<Stalled>> {
 }
 
 /// Records the stalled alerts sent, each against when its board was first seen stalled, so
-/// a board is reported again only once it stalls anew.
-pub(crate) fn record_stalled(cx: &mut Ctx<'_>, sent: &[(String, Timestamp)]) -> Result<()> {
+/// a board is reported again only once it stalls anew. Skips writing if a paired chat was
+/// replaced while the alert was in flight.
+pub(crate) fn record_stalled(
+    cx: &mut Ctx<'_>,
+    target: AlertTarget,
+    sent: &[(String, Timestamp)],
+) -> Result<()> {
+    if !target_is_current(cx, target)? {
+        return Ok(());
+    }
     let now = cx.now_ms();
     for (board, since) in sent {
         cx.db.execute(
@@ -372,8 +423,12 @@ pub(crate) fn digest_sent(cx: &Ctx<'_>) -> Result<Option<String>> {
         .optional()?)
 }
 
-/// Records the digest of local date `day` as sent.
-pub(crate) fn record_digest(cx: &mut Ctx<'_>, day: &str) -> Result<()> {
+/// Records the digest of local date `day` as sent. Skips writing if a paired chat was
+/// replaced while the digest was in flight.
+pub(crate) fn record_digest(cx: &mut Ctx<'_>, target: AlertTarget, day: &str) -> Result<()> {
+    if !target_is_current(cx, target)? {
+        return Ok(());
+    }
     cx.db.execute(
         "INSERT INTO telegram_digest (id, day) VALUES (1, ?1) \
          ON CONFLICT (id) DO UPDATE SET day = excluded.day",
@@ -520,8 +575,16 @@ pub(crate) fn due_schedule_alerts(
 
 /// Records the scheduled-job alerts sent, each against its job's current `unhealthy_since`
 /// episode, so a job is reported again only after it recovers and hits the threshold anew.
-/// Drops stale alert rows whose job has recovered or been disabled.
-pub(crate) fn record_schedule_alerts(cx: &mut Ctx<'_>, sent: &[(String, Timestamp)]) -> Result<()> {
+/// Drops stale alert rows whose job has recovered or been disabled. Skips writing if a
+/// paired chat was replaced while the alert was in flight.
+pub(crate) fn record_schedule_alerts(
+    cx: &mut Ctx<'_>,
+    target: AlertTarget,
+    sent: &[(String, Timestamp)],
+) -> Result<()> {
+    if !target_is_current(cx, target)? {
+        return Ok(());
+    }
     cx.db.execute(
         "DELETE FROM telegram_schedule_alerts \
          WHERE job_key NOT IN ( \
@@ -589,10 +652,15 @@ pub(crate) fn due_t3_holds(cx: &Ctx<'_>, hold_ms: i64) -> Result<Vec<T3Hold>> {
 
 /// Records the T3 list-hold alerts sent, each against its `(device, project, since)` spell,
 /// so daemon or server restarts repeat none and a new spell after recovery may alert again.
+/// Skips writing if a paired chat was replaced while the alert was in flight.
 pub(crate) fn record_t3_holds(
     cx: &mut Ctx<'_>,
+    target: AlertTarget,
     sent: &[(DeviceName, String, Timestamp)],
 ) -> Result<()> {
+    if !target_is_current(cx, target)? {
+        return Ok(());
+    }
     let now = cx.now_ms();
     for (device, project, since) in sent {
         cx.db.execute(

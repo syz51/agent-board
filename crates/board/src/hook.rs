@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use board_proto::{
-    AgentId, AgentState, AgentStateUpdate, AgentStopRecord, EDIT_OVERLAP_ACTION,
+    AgentId, AgentSource, AgentState, AgentStateUpdate, AgentStopRecord, EDIT_OVERLAP_ACTION,
     LEASE_OVERLAP_ACTION, PATH_CHARS_MAX, Runtime, Snapshot, SnapshotFormat, SnapshotKind,
     T3_LINK_PREFIX, TOUCH_PATHS_MAX, TaskStatus, Timestamp, Touches,
 };
@@ -34,13 +34,15 @@ use crate::acp_runner::{AGENT_BOARD_HOOKS_ENV, BOARD_MANAGED_ENV};
 use crate::client::{Client, RelayFailure, SnapshotQuery, TaskQuery, relay_failure};
 use crate::config::{Config, Home, load_token};
 use crate::identity::{
-    RepoInfo, T3_THREAD_ENV, derive_repo_key, nested_here, parse_rev_parse, resolve_agent,
-    t3_identity_applies,
+    RepoInfo, T3_THREAD_ENV, ancestor_antigravity_pid_here, derive_repo_key, nested_here,
+    parse_rev_parse, resolve_agent, t3_identity_applies,
 };
 use crate::local_db::LocalDb;
 use crate::mcp;
 use crate::render;
-use crate::state::{self, AgentLocal, ClosingStep, SessionLocal, ThreadRead, ToolStart};
+use crate::state::{
+    self, AgentLocal, ClosingStep, PendingLaunchStep, SessionLocal, ThreadRead, ToolStart,
+};
 use crate::t3::{T3Cli, ThreadFacts, is_notification_prompt};
 
 mod launch;
@@ -435,6 +437,10 @@ struct Hook<'a> {
     /// conversation (`USER_INPUT` transcript) is taking over from a different recorded
     /// `antigravity_session_id` (e.g. after a mid-turn crash whose `SessionStart` was skipped).
     primary_takeover: bool,
+    /// Whether this non-`SessionStart` Antigravity hook needs `register_again` to confirm
+    /// the active primary `conversationId` on the server (including retries after an offline,
+    /// halted, or failed takeover).
+    reregister_antigravity_session: bool,
     /// At `Stop`, the turn's last assistant message extracted locally before the server's
     /// share of the budget is measured.
     stop_said: Option<String>,
@@ -796,13 +802,13 @@ async fn handle(
         if !hooks_explicitly_off
             && t3_identity_applies(explicit_agent, env)
             && let Some(parent) = t3_thread_id()
-            && matches!(
+            && (matches!(
                 event,
                 HookEvent::PostToolUse
                     | HookEvent::UserPromptSubmit
                     | HookEvent::Stop
                     | HookEvent::SessionEnd
-            )
+            ) || (runtime == Runtime::Antigravity && event == HookEvent::SessionStart))
         {
             let session = input["session_id"].as_str().filter(|s| !s.is_empty());
             let is_subagent = detect_subagent_from_input_and_env(runtime, input, env, session)
@@ -953,8 +959,8 @@ async fn handle(
         if let Err(err) = state::prune_launched_threads(&home, AGENT_FILE_AGE) {
             tracing::debug!("pruning launched thread records: {err:#}");
         }
-        // Records of standalone Antigravity PID -> agent mappings older than a week.
-        if let Err(err) = state::prune_antigravity_pid_agents(&home, AGENT_FILE_AGE) {
+        // Ancestor Antigravity PID -> standalone agent id mappings older than a week.
+        if let Err(err) = state::prune_antigravity_pids(&home, AGENT_FILE_AGE) {
             tracing::debug!("pruning antigravity pid records: {err:#}");
         }
     }
@@ -1030,13 +1036,13 @@ async fn handle(
         if subagent.is_none()
             && own_thread
             && let Some(parent) = t3_thread_id()
-            && matches!(
+            && (matches!(
                 event,
                 HookEvent::PostToolUse
                     | HookEvent::UserPromptSubmit
                     | HookEvent::Stop
                     | HookEvent::SessionEnd
-            )
+            ) || (runtime == Runtime::Antigravity && event == HookEvent::SessionStart))
         {
             let now = Utc::now();
             if runtime == Runtime::Antigravity {
@@ -1110,45 +1116,36 @@ async fn handle(
         return Ok(Reply::Nothing);
     }
     // Standalone Antigravity (`agy` / `agy acp`) spawns `board mcp` at boot without
-    // `ANTIGRAVITY_CONVERSATION_ID`, so `SessionStart` / `UserPromptSubmit` (excluding
-    // mid-turn `PreInvocation` steps and non-nested sessions with explicit `BOARD_AGENT`)
-    // records the active `antigravity:<conversationId>` alongside the ancestor `agy`
-    // process's kernel identity for the sibling `board mcp` process to verify and pick up.
+    // `ANTIGRAVITY_CONVERSATION_ID`, so `SessionStart` / fresh-turn `UserPromptSubmit`
+    // (skipping mid-turn `PreInvocation` steps and non-nested sessions with explicit
+    // `BOARD_AGENT`) records the active `antigravity:<conversationId>` alongside the
+    // ancestor `agy` process's kernel identity for the sibling `board mcp` process to
+    // verify and pick up; `SessionEnd` clears matching records.
     let skip_mid_turn_pid_handoff =
         event == HookEvent::UserPromptSubmit && is_antigravity_mid_turn(runtime, input, &local);
     let has_own_board_agent =
         !nested && env(crate::identity::BOARD_AGENT_ENV).is_some_and(|v| !v.trim().is_empty());
     if runtime == Runtime::Antigravity
         && subagent.is_none()
-        && agent.source() == board_proto::AgentSource::Antigravity
+        && agent.source() == AgentSource::Antigravity
         && !has_own_board_agent
         && ((matches!(event, HookEvent::SessionStart | HookEvent::UserPromptSubmit)
             && !skip_mid_turn_pid_handoff)
             || event == HookEvent::SessionEnd)
-        && let Ok(Some((pid, process))) = tokio::task::spawn_blocking(|| {
-            let pid = crate::identity::ancestor_antigravity_pid_here()?;
-            let process = crate::process_identity::capture_process_identity(pid);
-            Some((pid, process))
-        })
-        .await
+        && let Some((pid, process)) = capture_ancestor_antigravity_process().await
     {
-        let existing = state::load_antigravity_pid_agent(&home, pid).filter(|rec| {
-            match (&process, &rec.process) {
-                (Some(live), Some(saved)) => live == saved,
-                (None, None) => true,
-                _ => false,
-            }
-        });
         if event == HookEvent::SessionEnd {
-            if existing.as_ref().is_some_and(|rec| rec.agent == agent)
-                && let Err(err) = state::remove_antigravity_pid_agent(&home, pid)
+            if let Err(err) =
+                state::remove_antigravity_pid_agent_if_matches(&home, pid, &agent, process.as_ref())
             {
-                tracing::debug!("removing antigravity pid agent: {err:#}");
+                tracing::debug!("removing antigravity pid mapping for {pid}: {err:#}");
             }
         } else {
+            let existing = state::load_antigravity_pid_agent(&home, pid)
+                .filter(|rec| rec.matches_process(process.as_ref()));
             // Standalone Antigravity subagents resolve to a distinct `antigravity:<sub_id>`,
             // so check the existing parent agent recorded for this `agy` PID before letting
-            // a subagent SessionStart hijack the parent's `board mcp` identity.
+            // a subagent hook hijack the parent's `board mcp` identity.
             let standalone_subagent = existing
                 .as_ref()
                 .filter(|rec| rec.agent != agent)
@@ -1179,7 +1176,7 @@ async fn handle(
                 process,
             };
             if let Err(err) = state::save_antigravity_pid_agent(&home, pid, &record) {
-                tracing::debug!("saving antigravity pid agent: {err:#}");
+                tracing::debug!("saving antigravity pid mapping for {pid}: {err:#}");
             }
         }
     }
@@ -1268,9 +1265,28 @@ async fn handle(
                 .as_deref()
                 .is_some_and(|prev| prev != sess)
         });
-    // A later hook that registers the thread's title (or a primary session takeover whose
-    // SessionStart was skipped) registers where the agent runs too.
-    let reregister = event != HookEvent::SessionStart && (t3.is_some() || primary_takeover);
+    let reregister_antigravity_session = runtime == Runtime::Antigravity
+        && subagent.is_none()
+        && matches!(
+            event,
+            HookEvent::UserPromptSubmit
+                | HookEvent::Stop
+                | HookEvent::PostToolUse
+                | HookEvent::PostToolUseFailure
+        )
+        && (!post
+            || heartbeat_due(last_beat, now)
+            || !edited.is_empty()
+            || shell_start.is_some()
+            || !sync_targets.is_empty())
+        && (primary_takeover
+            || session.is_some_and(|sess| {
+                local.registered_antigravity_session_id.as_deref() != Some(sess)
+            }));
+    // A later hook that registers the thread's title (or an unconfirmed Antigravity
+    // primary session) registers where the agent runs too.
+    let reregister =
+        event != HookEvent::SessionStart && (t3.is_some() || reregister_antigravity_session);
     let cwd = input_cwd(input);
     // `git status` needs the directory only, not the repo's root, so a shell call's scan
     // starts here and runs while the repo is detected.
@@ -1354,6 +1370,7 @@ async fn handle(
         delegated,
         mid_turn,
         primary_takeover,
+        reregister_antigravity_session,
         stop_said,
         stop_closing: None,
         device: device.clone(),
@@ -1385,6 +1402,7 @@ async fn handle(
             hook.local.turn_active_at = Some(hook.now);
             if hook.primary_takeover {
                 hook.local.pending_context.clear();
+                hook.local.pending_launch_steps.clear();
             }
             if hook.runtime == Runtime::Antigravity
                 && let Some(sess) = session
@@ -1406,6 +1424,7 @@ async fn handle(
             hook.local.turn_started = None;
             hook.local.end_turn_hold();
             hook.local.pending_context.clear();
+            hook.local.pending_launch_steps.clear();
             if hook.runtime == Runtime::Antigravity
                 && let Some(sess) = session
             {
@@ -2182,11 +2201,24 @@ fn record_launched_t3_threads_with_fallback(
         unresolved.push(idx);
     }
     save_launched_t3_threads(home, parent, &found, now);
-    if !unresolved.is_empty() {
+    if !unresolved.is_empty()
+        && let Some(sess) = session.filter(|s| !s.is_empty())
+    {
         let mut changed = false;
+        let before = local.pending_launch_steps.len();
+        local
+            .pending_launch_steps
+            .retain(|step| step.session_id == sess);
+        if local.pending_launch_steps.len() != before {
+            changed = true;
+        }
         for idx in unresolved {
-            if !local.pending_launch_steps.contains(&idx) {
-                local.pending_launch_steps.push(idx);
+            let entry = PendingLaunchStep {
+                session_id: sess.to_owned(),
+                step_idx: idx,
+            };
+            if !local.pending_launch_steps.contains(&entry) {
+                local.pending_launch_steps.push(entry);
                 changed = true;
             }
         }
@@ -2202,7 +2234,8 @@ fn record_launched_t3_threads_with_fallback(
 }
 
 /// Retries any previously unflushed Antigravity `t3_thread_launch` / `create_threads`
-/// transcript steps queued in `local.pending_launch_steps`.
+/// transcript steps queued in `local.pending_launch_steps` for the same Antigravity
+/// session, clearing stale steps from any earlier session before touching the transcript.
 #[allow(clippy::too_many_arguments)]
 fn flush_pending_antigravity_launch_steps(
     home: &Home,
@@ -2215,31 +2248,81 @@ fn flush_pending_antigravity_launch_steps(
     session: Option<&str>,
     now: Timestamp,
 ) {
-    if local.pending_launch_steps.is_empty()
-        || !matches!(
-            event,
-            HookEvent::PostToolUse
-                | HookEvent::UserPromptSubmit
-                | HookEvent::Stop
-                | HookEvent::SessionEnd
-        )
-    {
+    if local.pending_launch_steps.is_empty() {
         return;
     }
-    let mut unresolved = local.pending_launch_steps.clone();
-    if let Some(path) = antigravity_transcript_path(input, env, session) {
+    let session = session.filter(|s| !s.is_empty());
+    if event == HookEvent::SessionStart {
+        let mut changed = false;
+        if input["source"] != "compact" {
+            local.pending_launch_steps.clear();
+            changed = true;
+        } else if let Some(sess) = session {
+            let before = local.pending_launch_steps.len();
+            local
+                .pending_launch_steps
+                .retain(|step| step.session_id == sess);
+            changed = local.pending_launch_steps.len() != before;
+        }
+        if changed {
+            let _ = state::save_agent(home, agent, local);
+        }
+        return;
+    }
+    if !matches!(
+        event,
+        HookEvent::PostToolUse
+            | HookEvent::UserPromptSubmit
+            | HookEvent::Stop
+            | HookEvent::SessionEnd
+    ) {
+        return;
+    }
+    let Some(sess) = session else {
+        if matches!(event, HookEvent::Stop | HookEvent::SessionEnd) {
+            local.pending_launch_steps.clear();
+            let _ = state::save_agent(home, agent, local);
+        }
+        return;
+    };
+    let mut matching_indices = Vec::new();
+    let mut dropped_other_session = false;
+    for step in &local.pending_launch_steps {
+        if step.session_id == sess {
+            matching_indices.push(step.step_idx);
+        } else {
+            dropped_other_session = true;
+        }
+    }
+    let mut unresolved: Vec<PendingLaunchStep> = if matching_indices.is_empty() {
+        Vec::new()
+    } else if let Some(path) = antigravity_transcript_path(input, env, Some(sess)) {
         let (found, missing) = extract_launched_t3_threads_from_antigravity_transcript(
             &path,
-            &local.pending_launch_steps,
+            &matching_indices,
             false,
         );
         save_launched_t3_threads(home, parent, &found, now);
-        unresolved = missing;
-    }
+        missing
+            .into_iter()
+            .map(|step_idx| PendingLaunchStep {
+                session_id: sess.to_owned(),
+                step_idx,
+            })
+            .collect()
+    } else {
+        matching_indices
+            .into_iter()
+            .map(|step_idx| PendingLaunchStep {
+                session_id: sess.to_owned(),
+                step_idx,
+            })
+            .collect()
+    };
     if matches!(event, HookEvent::Stop | HookEvent::SessionEnd) {
         unresolved.clear();
     }
-    if unresolved != local.pending_launch_steps {
+    if dropped_other_session || unresolved != local.pending_launch_steps {
         local.pending_launch_steps = unresolved;
         let _ = state::save_agent(home, agent, local);
     }
@@ -2939,6 +3022,18 @@ async fn nested_session(
         state::save_session(home, runtime, session, &local)?;
     }
     Ok(nested)
+}
+
+async fn capture_ancestor_antigravity_process()
+-> Option<(u32, Option<crate::process_identity::ProcessIdentity>)> {
+    tokio::task::spawn_blocking(|| {
+        let pid = ancestor_antigravity_pid_here()?;
+        let process = crate::process_identity::capture_process_identity(pid);
+        Some((pid, process))
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// The directory a hook's tool call runs in: the payload's non-empty `cwd`, else this
@@ -4051,8 +4146,9 @@ impl Hook<'_> {
             }
         } else {
             session
-        };
-        if let Some(session) = register_session {
+        }
+        .map(str::to_owned);
+        if let Some(session) = register_session.as_deref() {
             let key = match self.runtime {
                 Runtime::Claude => "claude_session",
                 Runtime::Codex => "codex_session",
@@ -4102,6 +4198,11 @@ impl Hook<'_> {
             .await?;
         self.registered = true;
         self.local.registered = true;
+        if self.runtime == Runtime::Antigravity
+            && let Some(session) = register_session
+        {
+            self.local.registered_antigravity_session_id = Some(session);
+        }
         if self.event != HookEvent::SessionEnd
             && self.subagent.is_none()
             && let Some(session) = session
@@ -4586,7 +4687,7 @@ impl Hook<'_> {
         if self.registered
             || self.subagent.is_some()
             || self.repo.is_none()
-            || (self.t3.is_none() && !self.primary_takeover)
+            || (self.t3.is_none() && !self.reregister_antigravity_session)
         {
             return;
         }
@@ -6836,6 +6937,220 @@ mod tests {
                 "Arguments": {"name": "t3_thread_launch", "arguments": {"title": "Nested"}}
             }
         })));
+    }
+
+    #[test]
+    fn antigravity_pending_launch_steps_are_scoped_to_recording_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().to_path_buf());
+        let agent: AgentId = "t3:parent-thread-1".parse().unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 12, 23, 3, 0, 0).unwrap();
+        let no_env = |_: &str| None;
+
+        let old_transcript = dir.path().join("conv-old.jsonl");
+        std::fs::write(
+            &old_transcript,
+            serde_json::to_string(&json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "content": "Old session"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let new_transcript = dir.path().join("conv-new.jsonl");
+        std::fs::write(
+            &new_transcript,
+            format!(
+                "{}\n{}\n",
+                json!({
+                    "step_index": 0,
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "content": "New session"
+                }),
+                json!({
+                    "step_index": 13,
+                    "source": "MODEL",
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": "{\"threadId\":\"mcp:unrelated-new-session\",\"status\":\"ok\"}"
+                }),
+            ),
+        )
+        .unwrap();
+
+        let launch_input = |transcript: &Path, step_idx: u64| {
+            json!({
+                "transcript_path": transcript,
+                "step_idx": step_idx,
+                "tool_name": "mcp_t3-code_tool_call",
+                "tool_input": {"name": "t3_thread_launch", "arguments": {"title": "Child"}}
+            })
+        };
+
+        // 1. Missing session never queues unscoped steps.
+        let mut local = AgentLocal::default();
+        record_launched_t3_threads_with_fallback(
+            &home,
+            &agent,
+            &mut local,
+            Runtime::Antigravity,
+            "parent-thread-1",
+            &launch_input(&old_transcript, 13),
+            no_env,
+            None,
+            now,
+        );
+        assert!(local.pending_launch_steps.is_empty());
+
+        // 2. Crashed session `conv-old` queues step 13; a later hook in `conv-new` must NOT
+        //    extract step 13 from `conv-new`'s transcript and must clear the stale entry.
+        record_launched_t3_threads_with_fallback(
+            &home,
+            &agent,
+            &mut local,
+            Runtime::Antigravity,
+            "parent-thread-1",
+            &launch_input(&old_transcript, 13),
+            no_env,
+            Some("conv-old"),
+            now,
+        );
+        assert_eq!(
+            local.pending_launch_steps,
+            vec![PendingLaunchStep {
+                session_id: "conv-old".into(),
+                step_idx: 13,
+            }]
+        );
+
+        // Missing session on flush must not extract against an arbitrary transcript either.
+        flush_pending_antigravity_launch_steps(
+            &home,
+            &agent,
+            &mut local,
+            HookEvent::PostToolUse,
+            "parent-thread-1",
+            &json!({"transcript_path": new_transcript}),
+            no_env,
+            None,
+            now,
+        );
+        assert_eq!(
+            state::load_launched_thread(&home, "mcp:unrelated-new-session"),
+            None
+        );
+
+        // Session mismatch on UserPromptSubmit drops stale `conv-old` steps without flushing.
+        flush_pending_antigravity_launch_steps(
+            &home,
+            &agent,
+            &mut local,
+            HookEvent::UserPromptSubmit,
+            "parent-thread-1",
+            &json!({"transcript_path": new_transcript}),
+            no_env,
+            Some("conv-new"),
+            now,
+        );
+        assert_eq!(
+            state::load_launched_thread(&home, "mcp:unrelated-new-session"),
+            None
+        );
+        assert!(local.pending_launch_steps.is_empty());
+        assert!(
+            state::load_agent(&home, &agent)
+                .pending_launch_steps
+                .is_empty()
+        );
+
+        // 3. Compact SessionStart retains same-session steps while dropping other-session
+        //    steps; non-compact SessionStart clears all queued steps.
+        local.pending_launch_steps = vec![
+            PendingLaunchStep {
+                session_id: "conv-old".into(),
+                step_idx: 13,
+            },
+            PendingLaunchStep {
+                session_id: "conv-keep".into(),
+                step_idx: 14,
+            },
+        ];
+        flush_pending_antigravity_launch_steps(
+            &home,
+            &agent,
+            &mut local,
+            HookEvent::SessionStart,
+            "parent-thread-1",
+            &json!({"source": "compact", "transcript_path": new_transcript}),
+            no_env,
+            Some("conv-keep"),
+            now,
+        );
+        assert_eq!(
+            local.pending_launch_steps,
+            vec![PendingLaunchStep {
+                session_id: "conv-keep".into(),
+                step_idx: 14,
+            }]
+        );
+        flush_pending_antigravity_launch_steps(
+            &home,
+            &agent,
+            &mut local,
+            HookEvent::SessionStart,
+            "parent-thread-1",
+            &json!({"source": "startup", "transcript_path": new_transcript}),
+            no_env,
+            Some("conv-keep"),
+            now,
+        );
+        assert!(local.pending_launch_steps.is_empty());
+
+        // 4. Same-session flush still extracts and saves the launched child once flushed.
+        std::fs::write(
+            &old_transcript,
+            format!(
+                "{}\n{}\n",
+                json!({
+                    "step_index": 0,
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "content": "Old session"
+                }),
+                json!({
+                    "step_index": 13,
+                    "source": "MODEL",
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": "{\"threadId\":\"mcp:legit-same-session\",\"status\":\"preparing\"}"
+                }),
+            ),
+        )
+        .unwrap();
+        local.pending_launch_steps = vec![PendingLaunchStep {
+            session_id: "conv-old".into(),
+            step_idx: 13,
+        }];
+        flush_pending_antigravity_launch_steps(
+            &home,
+            &agent,
+            &mut local,
+            HookEvent::PostToolUse,
+            "parent-thread-1",
+            &json!({"transcript_path": old_transcript}),
+            no_env,
+            Some("conv-old"),
+            now,
+        );
+        assert_eq!(
+            state::load_launched_thread(&home, "mcp:legit-same-session").map(|r| r.parent),
+            Some("parent-thread-1".into())
+        );
+        assert!(local.pending_launch_steps.is_empty());
     }
 
     #[test]

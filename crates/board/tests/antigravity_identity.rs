@@ -512,48 +512,219 @@ done
 }
 
 #[cfg(unix)]
-#[test]
-fn standalone_agy_hook_hands_off_conversation_id_to_sibling_board_mcp() {
-    use std::os::unix::fs::symlink;
+struct MockAgyHarness {
+    child: Child,
+    stdin: ChildStdin,
+    lines: Receiver<String>,
+    pid: u32,
+}
 
+#[cfg(unix)]
+impl MockAgyHarness {
+    /// Spawns a symlinked `/bin/sh` named `agy` that hosts a long-lived `board mcp`
+    /// process alongside `board hook --runtime antigravity` invocations under the same
+    /// ancestor `agy` PID.
+    fn spawn(dir: &Path, home: &Path, cwd: &Path, extra_env: &[(&str, &str)]) -> Self {
+        let agy_bin = dir.join("agy");
+        if !agy_bin.exists() {
+            std::os::unix::fs::symlink("/bin/sh", &agy_bin).unwrap();
+        }
+        let mcp_in = dir.join("mcp.in");
+        let mcp_out = dir.join("mcp.out");
+        let status = Command::new("mkfifo")
+            .args([&mcp_in, &mcp_out])
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed");
+
+        let board_bin = env!("CARGO_BIN_EXE_board");
+        let script = format!(
+            r#"
+"{board_bin}" mcp < "{mcp_in}" > "{mcp_out}" 2>/dev/null &
+mcp_pid=$!
+exec 3>"{mcp_in}"
+exec 4<"{mcp_out}"
+printf 'READY %s\n' "$$"
+while IFS= read -r line; do
+  cmd=${{line%% *}}
+  rest=${{line#* }}
+  case "$cmd" in
+    mcp_send)
+      printf '%s\n' "$rest" >&3
+      ;;
+    mcp_recv)
+      IFS= read -r reply <&4
+      printf '%s\n' "$reply"
+      ;;
+    hook)
+      event=${{rest%% *}}
+      payload=${{rest#* }}
+      printf '%s' "$payload" | "{board_bin}" hook "$event" --runtime antigravity >/dev/null 2>&1
+      printf 'HOOK_OK\n'
+      ;;
+    quit)
+      break
+      ;;
+  esac
+done
+exec 3>&-
+exec 4<&-
+wait "$mcp_pid" 2>/dev/null || true
+"#,
+            board_bin = board_bin,
+            mcp_in = mcp_in.display(),
+            mcp_out = mcp_out.display(),
+        );
+
+        let mut command = Command::new(&agy_bin);
+        command
+            .arg("-c")
+            .arg(script)
+            .current_dir(cwd)
+            .env("BOARD_HOME", home)
+            .env("BOARD_TOKEN", TOKEN)
+            .env("BOARD_KEYCHAIN", "0")
+            .env_remove("T3CODE_THREAD_ID")
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env_remove("OPENCODE_SESSION_ID")
+            .env_remove("ANTIGRAVITY_CONVERSATION_ID")
+            .env_remove("ANTIGRAVITY_APP_DATA_DIR")
+            .env_remove("BOARD_AGENT")
+            .env_remove("AGENT_BOARD_HOOKS")
+            .env_remove("BOARD_MANAGED")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        for (k, v) in extra_env {
+            command.env(k, v);
+        }
+        let mut child = command.spawn().unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, lines) = channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let ready = lines
+            .recv_timeout(Duration::from_secs(20))
+            .expect("mock agy ready");
+        let pid: u32 = ready
+            .strip_prefix("READY ")
+            .unwrap_or_else(|| panic!("unexpected ready line: {ready:?}"))
+            .parse()
+            .unwrap();
+        Self {
+            child,
+            stdin,
+            lines,
+            pid,
+        }
+    }
+
+    fn mcp_send(&mut self, message: Value) {
+        writeln!(self.stdin, "mcp_send {message}").unwrap();
+        self.stdin.flush().unwrap();
+    }
+
+    fn mcp_request(&mut self, id: i64, method: &str, params: Value) -> Value {
+        self.mcp_send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        loop {
+            writeln!(self.stdin, "mcp_recv").unwrap();
+            self.stdin.flush().unwrap();
+            let line = self
+                .lines
+                .recv_timeout(Duration::from_secs(20))
+                .expect("MCP response from mock agy");
+            let message: Value = serde_json::from_str(&line).unwrap();
+            if message["id"] == id {
+                assert!(message.get("error").is_none(), "{message}");
+                return message["result"].clone();
+            }
+        }
+    }
+
+    fn mcp_init(&mut self) {
+        self.mcp_request(
+            1,
+            "initialize",
+            json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "agy-standalone-test", "version": "1.0"}
+            }),
+        );
+        self.mcp_send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    }
+
+    fn mcp_call(&mut self, id: i64, name: &str, arguments: Value) -> Value {
+        self.mcp_request(
+            id,
+            "tools/call",
+            json!({"name": name, "arguments": arguments}),
+        )
+    }
+
+    fn hook(&mut self, event: &str, payload: Value) {
+        writeln!(self.stdin, "hook {event} {payload}").unwrap();
+        self.stdin.flush().unwrap();
+        let reply = self
+            .lines
+            .recv_timeout(Duration::from_secs(20))
+            .expect("hook completion from mock agy");
+        assert_eq!(reply, "HOOK_OK");
+    }
+}
+
+#[cfg(unix)]
+impl Drop for MockAgyHarness {
+    fn drop(&mut self) {
+        let _ = writeln!(self.stdin, "quit");
+        let _ = self.stdin.flush();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn standalone_agy_hook_to_mcp_pid_handoff_resolves_agent_dynamically() {
     let dir = tempfile::tempdir().unwrap();
     let stub = Stub::start();
-    let conv1 = "conv-standalone-1";
-    let conv2 = "conv-standalone-2";
-    let agent1 = format!("antigravity:{conv1}");
-    let agent2 = format!("antigravity:{conv2}");
+    let conv1 = "antigravity:conv-standalone-1";
+    let conv2 = "antigravity:conv-standalone-2";
 
     stub.on(
         "POST /v1/agents",
-        agent_fixture(&agent1, DEVICE, board_proto::AgentState::Running),
+        agent_fixture(conv1, DEVICE, board_proto::AgentState::Running),
     );
     stub.on(
-        &format!("GET /v1/agents/{}", enc(&agent1)),
-        agent_fixture(&agent1, DEVICE, board_proto::AgentState::Running),
+        "GET /v1/snapshot",
+        json!({"kind": "full", "seq": 1, "at": at(), "text": "snapshot"}),
     );
     stub.on(
-        &format!("GET /v1/agents/{}", enc(&agent2)),
-        agent_fixture(&agent2, DEVICE, board_proto::AgentState::Running),
+        &format!("GET /v1/agents/{}", enc(conv1)),
+        agent_fixture(conv1, DEVICE, board_proto::AgentState::Running),
     );
+    stub.on(
+        &format!("PATCH /v1/agents/{}", enc(conv1)),
+        agent_fixture(conv1, DEVICE, board_proto::AgentState::Ended),
+    );
+    // conv2 is not pre-known on GET so `board mcp` auto-registers it with Runtime::Antigravity.
     stub.on_error(
-        &format!("GET /v1/agents/{}", enc("antigravity:unknown-other")),
+        &format!("GET /v1/agents/{}", enc(conv2)),
         404,
         "not_found",
         "agent not found",
         "register first",
     );
     stub.on(
-        "GET /v1/snapshot",
-        board_proto::Snapshot {
-            kind: board_proto::SnapshotKind::Full,
-            seq: 1,
-            at: at(),
-            text: "board snapshot".into(),
-            held_by: vec![],
-            held_since: None,
-            held_for_usage: false,
-            stood_down: vec![],
-        },
+        &format!("PATCH /v1/agents/{}", enc(conv2)),
+        agent_fixture(conv2, DEVICE, board_proto::AgentState::Ended),
     );
     stub.on("GET /v1/boards", [board_fixture("factory", &[])]);
     stub.on("GET /v1/boards/factory", board_fixture("factory", &[]));
@@ -561,181 +732,335 @@ fn standalone_agy_hook_hands_off_conversation_id_to_sibling_board_mcp() {
         "POST /v1/boards/factory/join",
         board_fixture("factory", &[]),
     );
-    stub.on("GET /v1/agents", Vec::<board_proto::Agent>::new());
+    stub.on(
+        "GET /v1/agents",
+        [agent_fixture(
+            conv1,
+            DEVICE,
+            board_proto::AgentState::Running,
+        )],
+    );
     stub.on(
         "POST /v1/tasks/factory-12/notes",
         Note {
             id: 9,
             task: "factory-12".parse().unwrap(),
-            agent: agent1.parse().unwrap(),
+            agent: conv1.parse().unwrap(),
             kind: NoteKind::Note,
-            text: "standalone note".into(),
+            text: "from standalone agy".into(),
             at: at(),
         },
     );
 
-    let home = home_for(dir.path(), &stub.url);
+    let home_path = home_for(dir.path(), &stub.url);
+    let home = board::config::Home::at(home_path.clone());
     let cwd = dir.path().join("work");
     std::fs::create_dir_all(&cwd).unwrap();
 
-    // Symlink named `agy` pointing to `/bin/sh` so `ps -A -o comm=` / `/proc/<pid>/cmdline`
-    // sees an ancestor executable whose basename is `agy`, matching real `agy` / `agy acp`.
-    let fake_agy = dir.path().join("agy");
-    symlink("/bin/sh", &fake_agy).unwrap();
-
-    let fifo = dir.path().join("mcp-in.fifo");
-    let mcp_out = dir.path().join("mcp-out.jsonl");
-    let mkfifo_ok = Command::new("mkfifo")
-        .arg(&fifo)
-        .status()
+    // Seed one stale PID mapping (>7 days old) and one fresh peer PID mapping.
+    let stale_rec = board::state::AntigravityPidAgent {
+        agent: "antigravity:stale".parse().unwrap(),
+        at: at(),
+        process: None,
+    };
+    let fresh_rec = board::state::AntigravityPidAgent {
+        agent: "antigravity:peer-fresh".parse().unwrap(),
+        at: at(),
+        process: None,
+    };
+    board::state::save_antigravity_pid_agent(&home, 999_999, &stale_rec).unwrap();
+    board::state::save_antigravity_pid_agent(&home, 888_888, &fresh_rec).unwrap();
+    let stale_file = home.state_dir().join("antigravity-pids/999999.json");
+    std::fs::File::options()
+        .write(true)
+        .open(&stale_file)
         .unwrap()
-        .success();
-    assert!(mkfifo_ok, "mkfifo failed");
-
-    let board_bin = env!("CARGO_BIN_EXE_board");
-    let script = format!(
-        r#"set -eu
-"{board_bin}" mcp < "{fifo}" > "{mcp_out}" 2>/dev/null &
-mcp_pid=$!
-exec 3> "{fifo}"
-
-wait_resp() {{
-  target_id="$1"
-  i=0
-  while [ "$i" -lt 200 ]; do
-    if grep -Eq "\"id\":${{target_id}}[,}}]" "{mcp_out}" 2>/dev/null; then
-      return 0
-    fi
-    sleep 0.05
-    i=$((i + 1))
-  done
-  return 1
-}}
-
-printf '%s\n' '{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2024-11-05","capabilities":{{}},"clientInfo":{{"name":"agy","version":"1"}}}}}}' >&3
-wait_resp 1
-printf '%s\n' '{{"jsonrpc":"2.0","method":"notifications/initialized"}}' >&3
-
-# 1. Pre-seed a stale PID record from a previous boot/PID reuse: board mcp must fail closed (no agent id).
-mkdir -p "{home}/state/antigravity-pids"
-printf '%s\n' '{{"agent":"antigravity:stale-dead-conv","at":"2026-12-23T00:00:00Z","process":{{"boot_session":"other-boot","start_time":"2026-01-01T00:00:00Z"}}}}' > "{home}/state/antigravity-pids/$$.json"
-printf '%s\n' '{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"board_status","arguments":{{"board":"factory"}}}}}}' >&3
-wait_resp 2
-
-# 2. SessionStart hook runs as a sibling child of the same `agy` process.
-printf '%s' '{{"conversationId":"{conv1}","cwd":"{cwd}"}}' | "{board_bin}" hook session-start --runtime antigravity >/dev/null
-
-# 3. Already-running board mcp picks up antigravity:{conv1} for status, join, and note.
-printf '%s\n' '{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"board_status","arguments":{{"board":"factory"}}}}}}' >&3
-wait_resp 3
-printf '%s\n' '{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"board_join","arguments":{{"board":"factory"}}}}}}' >&3
-wait_resp 4
-printf '%s\n' '{{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{{"name":"task_note","arguments":{{"id":"factory-12","text":"standalone note"}}}}}}' >&3
-wait_resp 5
-
-# 4. An explicit unknown agent= is still refused.
-printf '%s\n' '{{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{{"name":"board_join","arguments":{{"board":"factory","agent":"antigravity:unknown-other"}}}}}}' >&3
-wait_resp 6
-
-# 5. Switching to a new top-level conversation (after conv1 has no active turn) updates the PID handoff dynamically.
-printf '%s' '{{"conversationId":"{conv2}","cwd":"{cwd}"}}' | "{board_bin}" hook user-prompt-submit --runtime antigravity >/dev/null
-printf '%s\n' '{{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{{"name":"board_status","arguments":{{"board":"factory"}}}}}}' >&3
-wait_resp 7
-
-# 6. A standalone subagent SessionStart while parent conv2 is active must NOT hijack antigravity-pids/<pid>.json.
-printf '%s' '{{"conversationId":"{conv2}","cwd":"{cwd}","toolCall":{{"id":"tc-sub","name":"invoke_subagent","args":{{}}}}}}' | "{board_bin}" hook post-tool-use --runtime antigravity >/dev/null
-printf '%s' '{{"conversationId":"conv-subagent-1","cwd":"{cwd}"}}' | "{board_bin}" hook session-start --runtime antigravity >/dev/null
-printf '%s\n' '{{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{{"name":"board_status","arguments":{{"board":"factory"}}}}}}' >&3
-wait_resp 8
-
-exec 3>&-
-wait "$mcp_pid" || true
-"#,
-        fifo = fifo.display(),
-        board_bin = board_bin,
-        mcp_out = mcp_out.display(),
-        home = home.display(),
-        conv1 = conv1,
-        conv2 = conv2,
-        cwd = cwd.display(),
-    );
-
-    let out = Command::new(&fake_agy)
-        .arg("-c")
-        .arg(&script)
-        .current_dir(&cwd)
-        .env("BOARD_HOME", &home)
-        .env("BOARD_TOKEN", TOKEN)
-        .env("BOARD_KEYCHAIN", "0")
-        .env_remove("T3CODE_THREAD_ID")
-        .env_remove("CLAUDE_CODE_SESSION_ID")
-        .env_remove("OPENCODE_SESSION_ID")
-        .env_remove("ANTIGRAVITY_CONVERSATION_ID")
-        .env_remove("ANTIGRAVITY_APP_DATA_DIR")
-        .env_remove("BOARD_AGENT")
-        .env_remove("BOARD_MANAGED")
-        .env_remove("AGENT_BOARD_HOOKS")
-        .output()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000))
         .unwrap();
-    assert!(
-        out.status.success(),
-        "fake agy harness failed: stdout={} stderr={}",
-        stdout(&out),
-        stderr(&out)
-    );
 
-    let responses: BTreeMap<i64, Value> = std::fs::read_to_string(&mcp_out)
-        .unwrap()
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter_map(|msg| Some((msg.get("id")?.as_i64()?, msg["result"].clone())))
-        .collect();
+    // 1. Spawn `agy` which boots `board mcp` BEFORE any hook runs (no session env vars).
+    let mut agy = MockAgyHarness::spawn(dir.path(), &home_path, &cwd, &[]);
+    agy.mcp_init();
 
+    // Seed a PID file for `agy.pid` with a mismatched boot_session (simulating PID reuse
+    // or reboot): `board mcp` must fail closed and stay device-only.
+    board::state::save_antigravity_pid_agent(
+        &home,
+        agy.pid,
+        &board::state::AntigravityPidAgent {
+            agent: "antigravity:dead-from-prior-boot".parse().unwrap(),
+            at: at(),
+            process: Some(board::process_identity::ProcessIdentity {
+                boot_session: "other-boot-session".into(),
+                start_time: "2020-01-01T00:00:00Z".into(),
+                executable: Some("/usr/local/bin/agy".into()),
+                argv_fingerprint: Some("stale-fp".into()),
+            }),
+        },
+    )
+    .unwrap();
+    let pre_status = agy.mcp_call(2, "board_status", json!({"board": "factory"}));
     assert!(
-        text(&responses[&2]).contains("no agent id"),
-        "stale PID record from another boot must fail closed to device-only: {}",
-        responses[&2]
+        text(&pre_status).contains("no agent id"),
+        "mismatched ProcessIdentity must fail closed to device-only: {}",
+        text(&pre_status)
     );
+    let pre_join = agy.mcp_call(3, "board_join", json!({"board": "factory"}));
+    assert_eq!(pre_join.get("isError"), Some(&Value::Bool(true)));
     assert!(
-        text(&responses[&3]).contains(&format!("you: {agent1}")),
-        "after SessionStart hook, board_status must resolve {agent1}: {}",
-        responses[&3]
-    );
-    assert!(
-        text(&responses[&4]).contains("joined"),
-        "board_join must succeed without explicit agent=: {}",
-        responses[&4]
-    );
-    text(&responses[&5]);
-    assert_eq!(
-        responses[&6].get("isError"),
-        Some(&Value::Bool(true)),
-        "explicit unknown agent= must still be refused: {}",
-        responses[&6]
-    );
-    assert!(
-        responses[&6]["content"][0]["text"]
+        pre_join["content"][0]["text"]
             .as_str()
             .unwrap()
-            .contains("which the server does not know"),
+            .contains("no agent id"),
+        "{pre_join}"
+    );
+
+    // 2. Standalone Antigravity SessionStart hook runs under the same `agy` PID.
+    agy.hook(
+        "session-start",
+        json!({
+            "conversationId": "conv-standalone-1",
+            "workspacePath": cwd,
+        }),
+    );
+
+    assert_eq!(
+        board::state::load_antigravity_pid_agent(&home, 999_999),
+        None,
+        "SessionStart must prune stale PID mappings"
+    );
+    assert_eq!(
+        board::state::load_antigravity_pid_agent(&home, 888_888),
+        Some(fresh_rec),
+        "SessionStart must keep fresh PID mappings"
+    );
+    let live_rec = board::state::load_antigravity_pid_agent(&home, agy.pid).unwrap();
+    assert_eq!(live_rec.agent.as_str(), conv1);
+    assert!(
+        live_rec.process.is_some(),
+        "SessionStart must persist kernel ProcessIdentity for ancestor agy PID"
+    );
+
+    // 3. Explicit subagent hook under the same `agy` PID must NOT overwrite the parent mapping.
+    agy.hook(
+        "session-start",
+        json!({
+            "conversationId": "conv-subagent-1",
+            "agentId": "sub-1",
+            "workspacePath": cwd,
+        }),
+    );
+    assert_eq!(
+        board::state::load_antigravity_pid_agent(&home, agy.pid)
+            .map(|rec| rec.agent.as_str().to_owned()),
+        Some(conv1.to_owned())
+    );
+
+    // 4. The SAME already-running `board mcp` resolves `antigravity:conv-standalone-1`
+    //    dynamically and succeeds on mutating tools without explicit `agent=`.
+    let post_status = agy.mcp_call(4, "board_status", json!({"board": "factory"}));
+    assert!(
+        text(&post_status).contains(&format!("you: {conv1}")),
         "{}",
-        responses[&6]
+        text(&post_status)
     );
-    assert!(
-        text(&responses[&7]).contains(&format!("you: {agent2}")),
-        "after UserPromptSubmit hook for {conv2}, board_status must switch to {agent2}: {}",
-        responses[&7]
-    );
-    assert!(
-        text(&responses[&8]).contains(&format!("you: {agent2}")),
-        "standalone subagent SessionStart must not hijack parent {agent2}: {}",
-        responses[&8]
-    );
+    text(&agy.mcp_call(5, "board_join", json!({"board": "factory"})));
+    text(&agy.mcp_call(
+        6,
+        "task_note",
+        json!({"id": "factory-12", "text": "from standalone agy"}),
+    ));
 
     let joins = stub.requests_to("POST /v1/boards/factory/join");
     assert_eq!(joins.len(), 1);
-    assert_eq!(joins[0].agent.as_deref(), Some(agent1.as_str()));
+    assert_eq!(joins[0].agent.as_deref(), Some(conv1));
     let notes = stub.requests_to("POST /v1/tasks/factory-12/notes");
     assert_eq!(notes.len(), 1);
-    assert_eq!(notes[0].agent.as_deref(), Some(agent1.as_str()));
+    assert_eq!(notes[0].agent.as_deref(), Some(conv1));
+
+    // 5. A new top-level conversation on the same `agy` PID updates the handoff via
+    //    UserPromptSubmit (PreInvocation) and `board mcp` picks it up on the next tool call.
+    agy.hook(
+        "user-prompt-submit",
+        json!({
+            "conversationId": "conv-standalone-2",
+            "hookEventName": "PreInvocation",
+            "workspacePath": cwd,
+        }),
+    );
+    assert_eq!(
+        board::state::load_antigravity_pid_agent(&home, agy.pid)
+            .map(|rec| rec.agent.as_str().to_owned()),
+        Some(conv2.to_owned())
+    );
+    text(&agy.mcp_call(
+        7,
+        "task_note",
+        json!({"id": "factory-12", "text": "second conversation"}),
+    ));
+    let notes = stub.requests_to("POST /v1/tasks/factory-12/notes");
+    assert_eq!(notes.len(), 2);
+    assert_eq!(notes[1].agent.as_deref(), Some(conv2));
+
+    // 5b. A standalone subagent SessionStart (WITHOUT explicit agentId) arriving after
+    //     conv2 runs `invoke_subagent` must NOT overwrite conv2's PID mapping.
+    agy.hook(
+        "post-tool-use",
+        json!({
+            "conversationId": "conv-standalone-2",
+            "workspacePath": cwd,
+            "toolCall": {"id": "tc-sub", "name": "invoke_subagent", "args": {}}
+        }),
+    );
+    agy.hook(
+        "session-start",
+        json!({
+            "conversationId": "conv-subagent-implicit",
+            "workspacePath": cwd,
+        }),
+    );
+    assert_eq!(
+        board::state::load_antigravity_pid_agent(&home, agy.pid)
+            .map(|rec| rec.agent.as_str().to_owned()),
+        Some(conv2.to_owned()),
+        "implicit standalone subagent SessionStart must not hijack parent PID mapping"
+    );
+
+    // 6. Stale SessionEnd for conv1 leaves conv2's mapping intact; SessionEnd for conv2
+    //    clears the mapping and returns `board mcp` to device-only.
+    agy.hook(
+        "session-end",
+        json!({"conversationId": "conv-standalone-1", "workspacePath": cwd}),
+    );
+    assert_eq!(
+        board::state::load_antigravity_pid_agent(&home, agy.pid)
+            .map(|rec| rec.agent.as_str().to_owned()),
+        Some(conv2.to_owned())
+    );
+    agy.hook(
+        "session-end",
+        json!({"conversationId": "conv-standalone-2", "workspacePath": cwd}),
+    );
+    assert_eq!(
+        board::state::load_antigravity_pid_agent(&home, agy.pid),
+        None
+    );
+    let end_status = agy.mcp_call(8, "board_status", json!({"board": "factory"}));
+    assert!(
+        text(&end_status).contains("no agent id"),
+        "{}",
+        text(&end_status)
+    );
+
+    // 7. A PID file naming a non-Antigravity source (e.g. `t3:*`) is ignored (fail closed),
+    //    even if its ProcessIdentity matches.
+    board::state::save_antigravity_pid_agent(
+        &home,
+        agy.pid,
+        &board::state::AntigravityPidAgent {
+            agent: "t3:spoofed-thread".parse().unwrap(),
+            at: at(),
+            process: live_rec.process,
+        },
+    )
+    .unwrap();
+    let spoof_status = agy.mcp_call(9, "board_status", json!({"board": "factory"}));
+    assert!(
+        text(&spoof_status).contains("no agent id"),
+        "non-Antigravity PID mapping must be ignored: {}",
+        text(&spoof_status)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn nested_agy_ignores_inherited_t3_and_runtime_session_envs_for_hook_and_mcp_handoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start();
+    let nested_id = "antigravity:nested-conv-1";
+
+    stub.on(
+        "POST /v1/agents",
+        agent_fixture(nested_id, DEVICE, board_proto::AgentState::Running),
+    );
+    stub.on(
+        "GET /v1/snapshot",
+        json!({"kind": "full", "seq": 1, "at": at(), "text": "snapshot"}),
+    );
+    stub.on(
+        &format!("GET /v1/agents/{}", enc(nested_id)),
+        agent_fixture(nested_id, DEVICE, board_proto::AgentState::Running),
+    );
+    stub.on("GET /v1/boards", [board_fixture("factory", &[])]);
+    stub.on("GET /v1/boards/factory", board_fixture("factory", &[]));
+    stub.on(
+        "POST /v1/boards/factory/join",
+        board_fixture("factory", &[]),
+    );
+
+    let home_path = home_for(dir.path(), &stub.url);
+    let cwd = dir.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    // Outer `agy` (with inherited `T3CODE_THREAD_ID`, `CLAUDE_CODE_SESSION_ID`, and
+    // `BOARD_AGENT`) launches an inner `agy` that runs both `board hook --runtime antigravity`
+    // and `board mcp`. Because `is_runtime` recognizes `agy`, both see two runtimes above
+    // them (`nested = true`), ignore the inherited parent env vars, and hand off
+    // `antigravity:nested-conv-1` via inner `agy` PID.
+    let agy_bin = dir.path().join("agy");
+    std::os::unix::fs::symlink("/bin/sh", &agy_bin).unwrap();
+    let board_bin = env!("CARGO_BIN_EXE_board");
+    let mcp_out = dir.path().join("nested-mcp.jsonl");
+    let inner_script = format!(
+        r#"
+printf '{{"conversationId":"nested-conv-1","workspacePath":"{cwd}"}}' \
+  | "{board_bin}" hook session-start --runtime antigravity >/dev/null 2>&1
+{{
+  printf '%s\n' '{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2024-11-05","capabilities":{{}},"clientInfo":{{"name":"nested-agy","version":"1"}}}}}}'
+  printf '%s\n' '{{"jsonrpc":"2.0","method":"notifications/initialized"}}'
+  printf '%s\n' '{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"board_join","arguments":{{"board":"factory"}}}}}}'
+}} | "{board_bin}" mcp > "{mcp_out}" 2>/dev/null
+true
+"#,
+        cwd = cwd.display(),
+        board_bin = board_bin,
+        mcp_out = mcp_out.display(),
+    );
+    let outer_script = format!(
+        r#""{agy}" -c '{inner}'; true"#,
+        agy = agy_bin.display(),
+        inner = inner_script.replace('\'', r#"'\''"#),
+    );
+
+    let out = Command::new(&agy_bin)
+        .arg("-c")
+        .arg(outer_script)
+        .current_dir(&cwd)
+        .env("BOARD_HOME", &home_path)
+        .env("BOARD_TOKEN", TOKEN)
+        .env("BOARD_KEYCHAIN", "0")
+        .env("T3CODE_THREAD_ID", "outer-t3-thread")
+        .env("CLAUDE_CODE_SESSION_ID", "outer-claude-sess")
+        .env("BOARD_AGENT", "antigravity:outer-board-agent")
+        .env_remove("OPENCODE_SESSION_ID")
+        .env_remove("ANTIGRAVITY_CONVERSATION_ID")
+        .env_remove("ANTIGRAVITY_APP_DATA_DIR")
+        .env_remove("AGENT_BOARD_HOOKS")
+        .env_remove("BOARD_MANAGED")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    let joins = stub.requests_to("POST /v1/boards/factory/join");
+    assert_eq!(
+        joins.len(),
+        1,
+        "mcp output: {}",
+        std::fs::read_to_string(&mcp_out).unwrap()
+    );
+    assert_eq!(
+        joins[0].agent.as_deref(),
+        Some(nested_id),
+        "nested agy must use its verified PID handoff id, not inherited parent env vars"
+    );
 }

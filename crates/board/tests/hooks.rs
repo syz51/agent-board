@@ -4864,6 +4864,319 @@ fn antigravity_t3_thread_launch_recovers_parent_from_transcript_and_delayed_flus
     );
 }
 
+#[test]
+fn antigravity_stale_pending_launch_steps_do_not_flush_across_sessions() {
+    const PARENT: &str = "22bf084a-bf76-4693-b343-463f93951024";
+    const BOGUS_INTERACTIVE: &str = "mcp:bogus-interactive-1";
+    const BOGUS_MANAGED_START: &str = "mcp:bogus-managed-start-2";
+    const BOGUS_MANAGED_MISMATCH: &str = "mcp:bogus-managed-mismatch-3";
+    const BOGUS_LOCAL_RUN: &str = "mcp:bogus-local-run-4";
+
+    let e = env();
+    let home = board::config::Home::at(e.home.clone());
+    let parent_agent: board_proto::AgentId = format!("t3:{PARENT}").parse().unwrap();
+    let (t3, _, answer) = fake_t3(&e.home, false);
+    std::fs::write(
+        &answer,
+        json!({"thread": {
+            "title": "Parent thread",
+            "link": "https://t3.example/t/parent",
+            "parentThreadId": null,
+            "relationshipToParent": null,
+            "delegatedFrom": null
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    e.stub.on(
+        "POST /v1/agents",
+        agent_fixture(parent_agent.as_str(), DEVICE, AgentState::Running),
+    );
+    e.stub.on(
+        &format!("POST /v1/agents/{}/state", enc(parent_agent.as_str())),
+        agent_fixture(parent_agent.as_str(), DEVICE, AgentState::Running),
+    );
+
+    let logs = e.home.join("agy-crash-logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let write_transcript = |name: &str, step_idx: u64, bogus_child: &str| {
+        let path = logs.join(name);
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n{}\n",
+                json!({
+                    "step_index": 0,
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "content": "Fresh session"
+                }),
+                json!({
+                    "step_index": step_idx,
+                    "source": "MODEL",
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": format!(
+                        "{{\"threadId\":\"{bogus_child}\",\"status\":\"read_only\"}}"
+                    )
+                }),
+            ),
+        )
+        .unwrap();
+        path
+    };
+    let old_transcript = logs.join("old-empty.jsonl");
+    std::fs::write(
+        &old_transcript,
+        format!(
+            "{}\n",
+            json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "content": "Old session before crash"
+            })
+        ),
+    )
+    .unwrap();
+
+    // 1. Interactive crash + primary takeover: conv-1 queues unflushed step 13, then crashes
+    //    without Stop/SessionEnd. conv-2 takes over on PreInvocation with an unrelated step 13.
+    let t3_env = [
+        ("T3CODE_THREAD_ID", PARENT),
+        ("T3CODE_CLI_PATH", t3.as_str()),
+    ];
+    e.hook_env(
+        "session-start",
+        "antigravity",
+        json!({
+            "conversationId": "conv-crashed-1",
+            "transcriptPath": old_transcript,
+            "workingDirectory": e.repo,
+        }),
+        &t3_env,
+    );
+    e.hook_env(
+        "post-tool-use",
+        "antigravity",
+        json!({
+            "conversationId": "conv-crashed-1",
+            "transcriptPath": old_transcript,
+            "workingDirectory": e.repo,
+            "stepIdx": 13,
+            "toolCall": {
+                "id": "call-crash-1",
+                "name": "mcp_t3-code_tool_call",
+                "args": {"name": "t3_thread_launch", "arguments": {"title": "Lost"}}
+            }
+        }),
+        &t3_env,
+    );
+    assert!(
+        !board::state::load_agent(&home, &parent_agent)
+            .pending_launch_steps
+            .is_empty(),
+        "unflushed launch step must be queued before crash"
+    );
+
+    let new_interactive_transcript =
+        write_transcript("new-interactive.jsonl", 13, BOGUS_INTERACTIVE);
+    e.hook_env(
+        "user-prompt-submit",
+        "antigravity",
+        json!({
+            "conversationId": "conv-restarted-2",
+            "transcriptPath": new_interactive_transcript,
+            "workingDirectory": e.repo,
+            "initialNumSteps": 5,
+            "invocationNum": 1,
+            "hookEventName": "PreInvocation",
+        }),
+        &t3_env,
+    );
+    assert_eq!(
+        board::state::load_launched_thread(&home, BOGUS_INTERACTIVE),
+        None,
+        "stale pending_launch_steps must not extract threadId from new interactive session"
+    );
+    assert!(
+        board::state::load_agent(&home, &parent_agent)
+            .pending_launch_steps
+            .is_empty(),
+        "stale pending_launch_steps must be cleared on primary takeover"
+    );
+
+    // 2. Managed (BOARD_MANAGED=1) crash + SessionStart on new session: managed paths never
+    //    set antigravity_session_id, so step scoping + SessionStart clear must protect them.
+    let managed_env = [
+        ("T3CODE_THREAD_ID", PARENT),
+        ("T3CODE_CLI_PATH", t3.as_str()),
+        ("BOARD_MANAGED", "1"),
+    ];
+    e.hook_env(
+        "post-tool-use",
+        "antigravity",
+        json!({
+            "conversationId": "conv-managed-1",
+            "transcriptPath": old_transcript,
+            "workingDirectory": e.repo,
+            "stepIdx": 7,
+            "toolCall": {
+                "id": "call-managed-1",
+                "name": "mcp_t3-code_tool_call",
+                "args": {"name": "t3_thread_launch", "arguments": {"title": "Managed 1"}}
+            }
+        }),
+        &managed_env,
+    );
+    assert!(
+        !board::state::load_agent(&home, &parent_agent)
+            .pending_launch_steps
+            .is_empty()
+    );
+    let new_managed_transcript = write_transcript("new-managed-1.jsonl", 7, BOGUS_MANAGED_START);
+    e.hook_env(
+        "session-start",
+        "antigravity",
+        json!({
+            "conversationId": "conv-managed-2",
+            "transcriptPath": new_managed_transcript,
+            "workingDirectory": e.repo,
+        }),
+        &managed_env,
+    );
+    assert!(
+        board::state::load_agent(&home, &parent_agent)
+            .pending_launch_steps
+            .is_empty(),
+        "managed SessionStart must clear stale pending_launch_steps"
+    );
+    e.hook_env(
+        "post-tool-use",
+        "antigravity",
+        json!({
+            "conversationId": "conv-managed-2",
+            "transcriptPath": new_managed_transcript,
+            "workingDirectory": e.repo,
+            "stepIdx": 7,
+            "toolCall": {"id": "call-read", "name": "mcp_t3-code_t3_thread_read", "args": {}}
+        }),
+        &managed_env,
+    );
+    assert_eq!(
+        board::state::load_launched_thread(&home, BOGUS_MANAGED_START),
+        None,
+        "stale pending_launch_steps must not extract threadId after managed SessionStart"
+    );
+
+    // 3. Managed (BOARD_MANAGED=1) crash where SessionStart is skipped: session mismatch on
+    //    PostToolUse still refuses to flush against the new session's transcript.
+    e.hook_env(
+        "post-tool-use",
+        "antigravity",
+        json!({
+            "conversationId": "conv-managed-1",
+            "transcriptPath": old_transcript,
+            "workingDirectory": e.repo,
+            "stepIdx": 8,
+            "toolCall": {
+                "id": "call-managed-2",
+                "name": "mcp_t3-code_tool_call",
+                "args": {"name": "t3_thread_launch", "arguments": {"title": "Managed 2"}}
+            }
+        }),
+        &managed_env,
+    );
+    let mismatch_transcript = write_transcript("new-managed-2.jsonl", 8, BOGUS_MANAGED_MISMATCH);
+    e.hook_env(
+        "post-tool-use",
+        "antigravity",
+        json!({
+            "conversationId": "conv-managed-3",
+            "transcriptPath": mismatch_transcript,
+            "workingDirectory": e.repo,
+            "stepIdx": 8,
+            "toolCall": {"id": "call-read-2", "name": "mcp_t3-code_t3_thread_read", "args": {}}
+        }),
+        &managed_env,
+    );
+    assert_eq!(
+        board::state::load_launched_thread(&home, BOGUS_MANAGED_MISMATCH),
+        None,
+        "stale pending_launch_steps must not flush on managed session mismatch"
+    );
+    assert!(
+        board::state::load_agent(&home, &parent_agent)
+            .pending_launch_steps
+            .is_empty()
+    );
+
+    // 4. Managed local_runs path (daemon.db suppression without BOARD_MANAGED=1):
+    //    session mismatch prevents flushing stale steps from an earlier session.
+    let db = board::local_db::LocalDb::open_for_home(&home).unwrap();
+    let now = chrono::Utc::now();
+    db.upsert_local_run(&board::local_db::LocalRunRecord {
+        run_id: "run-managed-launch-steps".into(),
+        task_id: Some("agent-board-874".parse().unwrap()),
+        board: "agent-board".parse().unwrap(),
+        kind: "worker".into(),
+        runner: "t3".into(),
+        session_id: Some(PARENT.into()),
+        worktree_path: Some(e.repo.clone()),
+        branch: Some("task/agent-board-874".into()),
+        cost_units: 1,
+        pid: None,
+        process_identity: None,
+        state: board::local_db::LocalRunState::Running,
+        lease_expires_at: None,
+        created_at: now,
+        updated_at: now,
+        meta_json: None,
+    })
+    .unwrap();
+    drop(db);
+
+    e.hook_env(
+        "post-tool-use",
+        "antigravity",
+        json!({
+            "conversationId": "conv-localrun-1",
+            "transcriptPath": old_transcript,
+            "workingDirectory": e.repo,
+            "stepIdx": 9,
+            "toolCall": {
+                "id": "call-localrun-1",
+                "name": "mcp_t3-code_tool_call",
+                "args": {"name": "t3_thread_launch", "arguments": {"title": "LocalRun 1"}}
+            }
+        }),
+        &t3_env,
+    );
+    let localrun_transcript = write_transcript("new-localrun.jsonl", 9, BOGUS_LOCAL_RUN);
+    e.hook_env(
+        "post-tool-use",
+        "antigravity",
+        json!({
+            "conversationId": "conv-localrun-2",
+            "transcriptPath": localrun_transcript,
+            "workingDirectory": e.repo,
+            "stepIdx": 9,
+            "toolCall": {"id": "call-read-3", "name": "mcp_t3-code_t3_thread_read", "args": {}}
+        }),
+        &t3_env,
+    );
+    assert_eq!(
+        board::state::load_launched_thread(&home, BOGUS_LOCAL_RUN),
+        None,
+        "stale pending_launch_steps must not flush on local_runs managed session mismatch"
+    );
+    assert!(
+        board::state::load_agent(&home, &parent_agent)
+            .pending_launch_steps
+            .is_empty()
+    );
+}
+
 #[cfg(unix)]
 fn nested_hook_command(e: &Env, thread: &str, event: &str) -> std::process::Command {
     let bin = e.home.parent().unwrap().join("bin");
@@ -8904,6 +9217,310 @@ fn antigravity_primary_takeover_on_pre_invocation_clears_stale_turn_state_and_up
         e.stub.requests_to(&parent_state_path).len(),
         1,
         "Stop for taken-over primary conv-restarted-2 must reach server"
+    );
+}
+
+#[test]
+fn antigravity_primary_takeover_retries_registration_after_offline_and_failed_register() {
+    let e = env();
+    let parent_thread = "parent-thread-takeover-offline";
+    let parent_t3 = format!("t3:{parent_thread}");
+    let parent_state_path = format!("POST /v1/agents/{}/state", enc(&parent_t3));
+    e.stub.on(
+        "POST /v1/agents",
+        agent_fixture(&parent_t3, DEVICE, AgentState::Running),
+    );
+    e.stub.on(
+        &parent_state_path,
+        agent_fixture(&parent_t3, DEVICE, AgentState::Running),
+    );
+    e.stub.on(
+        "GET /v1/snapshot",
+        snapshot_fixture(SnapshotKind::Full, &started(), 950),
+    );
+    let t3_env = [("T3CODE_THREAD_ID", parent_thread)];
+
+    // 1. Primary conv-1 registers on the server and starts a turn.
+    let _ = e.hook_env(
+        "session-start",
+        "antigravity",
+        json!({
+            "conversationId": "conv-offline-1",
+            "workingDirectory": e.repo,
+            "hookEventName": "SessionStart",
+        }),
+        &t3_env,
+    );
+    e.stub.on(
+        "GET /v1/snapshot",
+        snapshot_fixture(SnapshotKind::Delta, "", 950),
+    );
+    let _ = e.hook_env(
+        "user-prompt-submit",
+        "antigravity",
+        json!({
+            "conversationId": "conv-offline-1",
+            "workingDirectory": e.repo,
+            "initialNumSteps": 1,
+            "hookEventName": "PreInvocation",
+        }),
+        &t3_env,
+    );
+
+    // 2. Open the offline breaker, then restarted primary conv-2 takes over on PreInvocation.
+    let breaker_path = e.home.join("state/offline.json");
+    std::fs::write(
+        &breaker_path,
+        json!({"until": "2099-01-01T00:00:00Z", "slow": false, "strikes": 3}).to_string(),
+    )
+    .unwrap();
+    let primary2_transcript = e._dir.path().join("conv-offline-2-transcript.jsonl");
+    std::fs::write(
+        &primary2_transcript,
+        format!(
+            "{}\n",
+            json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "content": "<USER_REQUEST>takeover while offline</USER_REQUEST>"
+            })
+        ),
+    )
+    .unwrap();
+    e.stub.clear();
+    let _ = e.hook_env(
+        "user-prompt-submit",
+        "antigravity",
+        json!({
+            "conversationId": "conv-offline-2",
+            "transcriptPath": primary2_transcript,
+            "workingDirectory": e.repo,
+            "initialNumSteps": 1,
+            "invocationNum": 1,
+            "hookEventName": "PreInvocation",
+        }),
+        &t3_env,
+    );
+    assert!(
+        e.stub.requests().is_empty(),
+        "breaker open must prevent server requests during offline takeover"
+    );
+
+    // 3. During the active turn (before re-registration succeeds), a subagent with a different
+    //    conversationId must still be suppressed rather than treated as primary.
+    let _ = std::fs::remove_file(&breaker_path);
+    let (sub_reply, _) = e.hook_env(
+        "session-start",
+        "antigravity",
+        json!({
+            "conversationId": "conv-subagent-99",
+            "workingDirectory": e.repo,
+            "hookEventName": "SessionStart",
+        }),
+        &t3_env,
+    );
+    assert_eq!(sub_reply, Some(json!({})));
+    assert!(
+        e.stub.requests().is_empty(),
+        "subagent SessionStart during unconfirmed takeover turn must not hit server: {:?}",
+        e.stub.requests()
+    );
+
+    // 4. Mid-turn PreInvocation of conv-2 (with invocationNum=1 and its USER_INPUT transcript)
+    //    must keep mid-turn semantics (flushing queued pending_context instead of re-triggering
+    //    primary_takeover and clearing it), and if POST /v1/agents fails (500) it stays pending.
+    let agent_path = e.home.join("state").join(format!(
+        "{}.json",
+        board::state::file_stem(&parent_t3.parse().unwrap())
+    ));
+    let mut local: Value = serde_json::from_slice(&std::fs::read(&agent_path).unwrap()).unwrap();
+    local["pending_context"] = json!(["mid-turn overlap warning"]);
+    std::fs::write(&agent_path, serde_json::to_vec(&local).unwrap()).unwrap();
+
+    e.stub
+        .once_error("POST /v1/agents", 500, "internal", "try again");
+    let (mid_reply, _) = e.hook_env(
+        "user-prompt-submit",
+        "antigravity",
+        json!({
+            "conversationId": "conv-offline-2",
+            "transcriptPath": primary2_transcript,
+            "workingDirectory": e.repo,
+            "initialNumSteps": 3,
+            "invocationNum": 1,
+            "hookEventName": "PreInvocation",
+        }),
+        &t3_env,
+    );
+    let mid_msg = agy_system_message(&mid_reply);
+    assert!(
+        mid_msg.contains("mid-turn overlap warning"),
+        "mid-turn PreInvocation must preserve mid_turn and flush pending_context: {mid_msg}"
+    );
+    assert_eq!(
+        e.stub.requests_to("POST /v1/agents").len(),
+        1,
+        "mid-turn PreInvocation must retry POST /v1/agents after offline takeover"
+    );
+
+    // 5. Because the previous POST /v1/agents returned 500, the next non-halted PreInvocation
+    //    (even without transcriptPath) retries POST /v1/agents and confirms conv-offline-2.
+    e.stub.clear();
+    let _ = e.hook_env(
+        "user-prompt-submit",
+        "antigravity",
+        json!({
+            "conversationId": "conv-offline-2",
+            "workingDirectory": e.repo,
+            "initialNumSteps": 4,
+            "invocationNum": 2,
+            "hookEventName": "PreInvocation",
+        }),
+        &t3_env,
+    );
+    assert_eq!(
+        e.first_registered()["native_ids"]["antigravity_session"],
+        "conv-offline-2",
+        "retry after failed registration must update server native_ids.antigravity_session"
+    );
+
+    // 6. Once confirmed on the server, subsequent hooks do not send redundant registrations.
+    e.stub.clear();
+    let _ = e.hook_env(
+        "stop",
+        "antigravity",
+        json!({
+            "conversationId": "conv-offline-2",
+            "workingDirectory": e.repo,
+            "hookEventName": "Stop",
+        }),
+        &t3_env,
+    );
+    assert!(
+        e.stub.requests_to("POST /v1/agents").is_empty(),
+        "Stop after server-confirmed takeover must not re-register: {:?}",
+        e.stub.requests_to("POST /v1/agents")
+    );
+    assert_eq!(e.stub.requests_to(&parent_state_path).len(), 1);
+}
+
+#[test]
+fn antigravity_primary_takeover_retries_registration_after_halted_notification() {
+    let e = env();
+    let parent_thread = "parent-thread-takeover-halted";
+    let parent_t3 = format!("t3:{parent_thread}");
+    let parent_state_path = format!("POST /v1/agents/{}/state", enc(&parent_t3));
+    e.stub.on(
+        "POST /v1/agents",
+        agent_fixture(&parent_t3, DEVICE, AgentState::Running),
+    );
+    e.stub.on(
+        &parent_state_path,
+        agent_fixture(&parent_t3, DEVICE, AgentState::Running),
+    );
+    e.stub.on(
+        "GET /v1/snapshot",
+        snapshot_fixture(SnapshotKind::Full, &started(), 960),
+    );
+    let t3_env = [("T3CODE_THREAD_ID", parent_thread)];
+
+    // 1. Primary conv-1 registers on the server.
+    let _ = e.hook_env(
+        "session-start",
+        "antigravity",
+        json!({
+            "conversationId": "conv-halted-1",
+            "workingDirectory": e.repo,
+            "hookEventName": "SessionStart",
+        }),
+        &t3_env,
+    );
+
+    // 2. Board is paused; restarted primary conv-2 takes over on a T3 notification prompt
+    //    and halts before register_again() can run.
+    let mut held = snapshot_fixture(SnapshotKind::Delta, "", 961);
+    held.text = "<board>\nhold: factory paused -> stop\n</board>".into();
+    held.held_by = vec!["factory".parse().unwrap()];
+    e.stub.on("GET /v1/snapshot", held);
+
+    let primary2_transcript = e._dir.path().join("conv-halted-2-transcript.jsonl");
+    std::fs::write(
+        &primary2_transcript,
+        format!(
+            "{}\n",
+            json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "content": "<USER_REQUEST>Delegated task node:delegated-task:7 (Check) [completed]:\ndone</USER_REQUEST>"
+            })
+        ),
+    )
+    .unwrap();
+    e.stub.clear();
+    let (halt_reply, _) = e.hook_env(
+        "user-prompt-submit",
+        "antigravity",
+        json!({
+            "conversationId": "conv-halted-2",
+            "transcriptPath": primary2_transcript,
+            "workingDirectory": e.repo,
+            "initialNumSteps": 1,
+            "lastUserInput": "Delegated task node:delegated-task:7 (Check) [completed]:\ndone",
+            "hookEventName": "PreInvocation",
+        }),
+        &t3_env,
+    );
+    let halt = halt_reply.expect("held notification takeover should halt");
+    assert_eq!(halt["terminationBehavior"], "terminate", "{halt}");
+    assert!(
+        e.stub.requests_to("POST /v1/agents").is_empty(),
+        "halted primary takeover must not register while halted"
+    );
+
+    // 3. Next non-halted user prompt on conv-2 (without needing transcriptPath) retries
+    //    POST /v1/agents and updates native_ids.antigravity_session on the server.
+    e.stub.clear();
+    let (prompt_reply, _) = e.hook_env(
+        "user-prompt-submit",
+        "antigravity",
+        json!({
+            "conversationId": "conv-halted-2",
+            "workingDirectory": e.repo,
+            "initialNumSteps": 1,
+            "lastUserInput": "continue work anyway",
+            "hookEventName": "PreInvocation",
+        }),
+        &t3_env,
+    );
+    assert!(
+        prompt_reply
+            .as_ref()
+            .is_some_and(|r| r.get("terminationBehavior").is_none()),
+        "user prompt after halted takeover must not halt: {prompt_reply:?}"
+    );
+    assert_eq!(
+        e.first_registered()["native_ids"]["antigravity_session"],
+        "conv-halted-2",
+        "next non-halted prompt must retry POST /v1/agents and update antigravity_session"
+    );
+
+    // 4. Subsequent Stop does not re-register again.
+    e.stub.clear();
+    let _ = e.hook_env(
+        "stop",
+        "antigravity",
+        json!({
+            "conversationId": "conv-halted-2",
+            "workingDirectory": e.repo,
+            "hookEventName": "Stop",
+        }),
+        &t3_env,
+    );
+    assert!(
+        e.stub.requests_to("POST /v1/agents").is_empty(),
+        "Stop after confirmed retry must not send duplicate POST /v1/agents"
     );
 }
 
