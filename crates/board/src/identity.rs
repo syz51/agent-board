@@ -79,6 +79,22 @@ pub fn t3_identity_applies(explicit: Option<&str>, env: impl Fn(&str) -> Option<
     explicit.is_none() && env(T3_THREAD_ENV).is_some_and(|v| !v.trim().is_empty())
 }
 
+/// True when any runtime session environment variable (`T3CODE_THREAD_ID`, `BOARD_AGENT`,
+/// `CLAUDE_CODE_SESSION_ID`, `OPENCODE_SESSION_ID`, or `ANTIGRAVITY_CONVERSATION_ID`)
+/// would decide the identity unless this process runs nested inside another runtime.
+pub fn env_identity_applies(explicit: Option<&str>, env: impl Fn(&str) -> Option<String>) -> bool {
+    explicit.is_none()
+        && [
+            T3_THREAD_ENV,
+            BOARD_AGENT_ENV,
+            CLAUDE_SESSION_ENV,
+            OPENCODE_SESSION_ENV,
+            ANTIGRAVITY_CONVERSATION_ENV,
+        ]
+        .into_iter()
+        .any(|name| env(name).is_some_and(|v| !v.trim().is_empty()))
+}
+
 /// Resolves the agent from the process environment, checking the process ancestry only
 /// when the T3 thread id would decide the identity.
 pub fn agent_from_env(explicit: Option<&str>) -> Result<Option<AgentId>> {
@@ -722,6 +738,21 @@ mod tests {
             (95, 90, "board"),
         ]));
         assert!(is_nested(&run, 95));
+        // `agy` inside Claude Code, by full path, and `claude` inside `agy`.
+        run.extend(table(&[
+            (100, 50, "/Users/me/.local/bin/agy"),
+            (105, 100, "/Users/me/.cargo/bin/board"),
+        ]));
+        assert!(is_nested(&run, 105));
+        let agy_host = table(&[
+            (1, 0, "/sbin/launchd"),
+            (20, 1, "/Users/me/.local/bin/agy"),
+            (30, 20, "/bin/zsh"),
+            (40, 30, "claude"),
+            (50, 40, "board"),
+        ]);
+        assert!(!is_nested(&agy_host, 30));
+        assert!(is_nested(&agy_host, 50));
 
         // No runtime at all (a script or the daemon), a missing parent, or a cycle.
         let plain = table(&[(1, 0, "/sbin/launchd"), (5, 1, "/bin/zsh"), (6, 5, "board")]);
@@ -798,6 +829,13 @@ mod tests {
             ancestor_antigravity_pid(&table(&[(6, 99, "board")]), 6),
             None
         );
+        // Lookalike names that merely contain `agy` do not match.
+        let lookalike = table(&[
+            (1, 0, "/sbin/launchd"),
+            (2, 1, "agy-helper"),
+            (3, 2, "board"),
+        ]);
+        assert_eq!(ancestor_antigravity_pid(&lookalike, 3), None);
     }
 
     #[test]

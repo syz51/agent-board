@@ -588,6 +588,7 @@ wait "$mcp_pid" 2>/dev/null || true
             .env_remove("CLAUDE_CODE_SESSION_ID")
             .env_remove("OPENCODE_SESSION_ID")
             .env_remove("ANTIGRAVITY_CONVERSATION_ID")
+            .env_remove("ANTIGRAVITY_APP_DATA_DIR")
             .env_remove("BOARD_AGENT")
             .env_remove("AGENT_BOARD_HOOKS")
             .env_remove("BOARD_MANAGED")
@@ -760,10 +761,12 @@ fn standalone_agy_hook_to_mcp_pid_handoff_resolves_agent_dynamically() {
     let stale_rec = board::state::AntigravityPidAgent {
         agent: "antigravity:stale".parse().unwrap(),
         at: at(),
+        process: None,
     };
     let fresh_rec = board::state::AntigravityPidAgent {
         agent: "antigravity:peer-fresh".parse().unwrap(),
         at: at(),
+        process: None,
     };
     board::state::save_antigravity_pid_agent(&home, 999_999, &stale_rec).unwrap();
     board::state::save_antigravity_pid_agent(&home, 888_888, &fresh_rec).unwrap();
@@ -779,11 +782,27 @@ fn standalone_agy_hook_to_mcp_pid_handoff_resolves_agent_dynamically() {
     let mut agy = MockAgyHarness::spawn(dir.path(), &home_path, &cwd, &[]);
     agy.mcp_init();
 
-    // Before SessionStart, `board mcp` is device-only and caches `Ctx`.
+    // Seed a PID file for `agy.pid` with a mismatched boot_session (simulating PID reuse
+    // or reboot): `board mcp` must fail closed and stay device-only.
+    board::state::save_antigravity_pid_agent(
+        &home,
+        agy.pid,
+        &board::state::AntigravityPidAgent {
+            agent: "antigravity:dead-from-prior-boot".parse().unwrap(),
+            at: at(),
+            process: Some(board::process_identity::ProcessIdentity {
+                boot_session: "other-boot-session".into(),
+                start_time: "2020-01-01T00:00:00Z".into(),
+                executable: Some("/usr/local/bin/agy".into()),
+                argv_fingerprint: Some("stale-fp".into()),
+            }),
+        },
+    )
+    .unwrap();
     let pre_status = agy.mcp_call(2, "board_status", json!({"board": "factory"}));
     assert!(
         text(&pre_status).contains("no agent id"),
-        "expected device-only before hook: {}",
+        "mismatched ProcessIdentity must fail closed to device-only: {}",
         text(&pre_status)
     );
     let pre_join = agy.mcp_call(3, "board_join", json!({"board": "factory"}));
@@ -815,13 +834,14 @@ fn standalone_agy_hook_to_mcp_pid_handoff_resolves_agent_dynamically() {
         Some(fresh_rec),
         "SessionStart must keep fresh PID mappings"
     );
-    assert_eq!(
-        board::state::load_antigravity_pid_agent(&home, agy.pid)
-            .map(|rec| rec.agent.as_str().to_owned()),
-        Some(conv1.to_owned())
+    let live_rec = board::state::load_antigravity_pid_agent(&home, agy.pid).unwrap();
+    assert_eq!(live_rec.agent.as_str(), conv1);
+    assert!(
+        live_rec.process.is_some(),
+        "SessionStart must persist kernel ProcessIdentity for ancestor agy PID"
     );
 
-    // 3. A subagent hook under the same `agy` PID must NOT overwrite the parent mapping.
+    // 3. Explicit subagent hook under the same `agy` PID must NOT overwrite the parent mapping.
     agy.hook(
         "session-start",
         json!({
@@ -858,8 +878,8 @@ fn standalone_agy_hook_to_mcp_pid_handoff_resolves_agent_dynamically() {
     assert_eq!(notes.len(), 1);
     assert_eq!(notes[0].agent.as_deref(), Some(conv1));
 
-    // 5. A new conversation on the same `agy` PID updates the handoff via UserPromptSubmit
-    //    (PreInvocation) and `board mcp` picks it up on the next tool call.
+    // 5. A new top-level conversation on the same `agy` PID updates the handoff via
+    //    UserPromptSubmit (PreInvocation) and `board mcp` picks it up on the next tool call.
     agy.hook(
         "user-prompt-submit",
         json!({
@@ -881,6 +901,53 @@ fn standalone_agy_hook_to_mcp_pid_handoff_resolves_agent_dynamically() {
     let notes = stub.requests_to("POST /v1/tasks/factory-12/notes");
     assert_eq!(notes.len(), 2);
     assert_eq!(notes[1].agent.as_deref(), Some(conv2));
+
+    // 5b. A standalone subagent SessionStart (WITHOUT explicit agentId) arriving after
+    //     conv2 runs `invoke_subagent` must NOT overwrite conv2's PID mapping, and its
+    //     subsequent PostToolUse / Stop hooks must NOT register a zombie peer.
+    agy.hook(
+        "post-tool-use",
+        json!({
+            "conversationId": "conv-standalone-2",
+            "workspacePath": cwd,
+            "toolCall": {"id": "tc-sub", "name": "invoke_subagent", "args": {}}
+        }),
+    );
+    agy.hook(
+        "session-start",
+        json!({
+            "conversationId": "conv-subagent-implicit",
+            "workspacePath": cwd,
+        }),
+    );
+    agy.hook(
+        "post-tool-use",
+        json!({
+            "conversationId": "conv-subagent-implicit",
+            "workspacePath": cwd,
+            "toolCall": {"id": "tc-sub-1", "name": "read_file", "args": {"Path": "README.md"}}
+        }),
+    );
+    agy.hook(
+        "stop",
+        json!({
+            "conversationId": "conv-subagent-implicit",
+            "workspacePath": cwd,
+        }),
+    );
+    assert_eq!(
+        board::state::load_antigravity_pid_agent(&home, agy.pid)
+            .map(|rec| rec.agent.as_str().to_owned()),
+        Some(conv2.to_owned()),
+        "implicit standalone subagent SessionStart must not hijack parent PID mapping"
+    );
+    assert!(
+        !stub
+            .requests_to("POST /v1/agents")
+            .iter()
+            .any(|req| req.body["id"] == "antigravity:conv-subagent-implicit"),
+        "implicit standalone subagent must not register a zombie peer on the server"
+    );
 
     // 6. Stale SessionEnd for conv1 leaves conv2's mapping intact; SessionEnd for conv2
     //    clears the mapping and returns `board mcp` to device-only.
@@ -908,13 +975,15 @@ fn standalone_agy_hook_to_mcp_pid_handoff_resolves_agent_dynamically() {
         text(&end_status)
     );
 
-    // 7. A PID file naming a non-Antigravity source (e.g. `t3:*`) is ignored (fail closed).
+    // 7. A PID file naming a non-Antigravity source (e.g. `t3:*`) is ignored (fail closed),
+    //    even if its ProcessIdentity matches.
     board::state::save_antigravity_pid_agent(
         &home,
         agy.pid,
         &board::state::AntigravityPidAgent {
             agent: "t3:spoofed-thread".parse().unwrap(),
             at: at(),
+            process: live_rec.process,
         },
     )
     .unwrap();
@@ -928,7 +997,7 @@ fn standalone_agy_hook_to_mcp_pid_handoff_resolves_agent_dynamically() {
 
 #[cfg(unix)]
 #[test]
-fn nested_agy_ignores_inherited_t3_thread_id_for_hook_and_mcp_handoff() {
+fn nested_agy_ignores_inherited_t3_and_runtime_session_envs_for_hook_and_mcp_handoff() {
     let dir = tempfile::tempdir().unwrap();
     let stub = Stub::start();
     let nested_id = "antigravity:nested-conv-1";
@@ -947,6 +1016,7 @@ fn nested_agy_ignores_inherited_t3_thread_id_for_hook_and_mcp_handoff() {
     );
     stub.on("GET /v1/boards", [board_fixture("factory", &[])]);
     stub.on("GET /v1/boards/factory", board_fixture("factory", &[]));
+    stub.on("GET /v1/agents", Vec::<board_proto::Agent>::new());
     stub.on(
         "POST /v1/boards/factory/join",
         board_fixture("factory", &[]),
@@ -956,18 +1026,33 @@ fn nested_agy_ignores_inherited_t3_thread_id_for_hook_and_mcp_handoff() {
     let cwd = dir.path().join("work");
     std::fs::create_dir_all(&cwd).unwrap();
 
-    // Outer `agy` (with inherited `T3CODE_THREAD_ID`) launches an inner `agy` that runs
-    // both `board hook --runtime antigravity` and `board mcp`. Because `is_runtime`
-    // recognizes `agy`, both see two runtimes above them (`nested = true`), ignore the
-    // inherited T3 thread id, and hand off `antigravity:nested-conv-1` via inner `agy` PID.
+    // Outer `agy` (with NO `T3CODE_THREAD_ID`, only inherited `CLAUDE_CODE_SESSION_ID`
+    // and `BOARD_AGENT`) launches an inner `agy` that boots `board mcp` before its
+    // `SessionStart` hook runs. Before `SessionStart`, `board mcp` must fail closed to
+    // device-only (never falling back to outer `BOARD_AGENT` / `CLAUDE_CODE_SESSION_ID`);
+    // after `SessionStart`, `board_join` must act as `antigravity:nested-conv-1`.
     let agy_bin = dir.path().join("agy");
     std::os::unix::fs::symlink("/bin/sh", &agy_bin).unwrap();
     let board_bin = env!("CARGO_BIN_EXE_board");
+    let pre_mcp_out = dir.path().join("nested-pre-mcp.jsonl");
     let mcp_out = dir.path().join("nested-mcp.jsonl");
     let inner_script = format!(
         r#"
+{{
+  printf '%s\n' '{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2024-11-05","capabilities":{{}},"clientInfo":{{"name":"nested-agy","version":"1"}}}}}}'
+  printf '%s\n' '{{"jsonrpc":"2.0","method":"notifications/initialized"}}'
+  printf '%s\n' '{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"board_status","arguments":{{"board":"factory"}}}}}}'
+}} | "{board_bin}" mcp > "{pre_mcp_out}" 2>/dev/null
 printf '{{"conversationId":"nested-conv-1","workspacePath":"{cwd}"}}' \
   | "{board_bin}" hook session-start --runtime antigravity >/dev/null 2>&1
+printf '{{"conversationId":"nested-conv-1","workspacePath":"{cwd}","toolCall":{{"id":"tc-nested-sub","name":"invoke_subagent","args":{{}}}}}}' \
+  | "{board_bin}" hook post-tool-use --runtime antigravity >/dev/null 2>&1
+printf '{{"conversationId":"nested-sub-1","workspacePath":"{cwd}"}}' \
+  | "{board_bin}" hook session-start --runtime antigravity >/dev/null 2>&1
+printf '{{"conversationId":"nested-sub-1","workspacePath":"{cwd}","toolCall":{{"id":"tc-nested-sub-1","name":"read_file","args":{{"Path":"README.md"}}}}}}' \
+  | "{board_bin}" hook post-tool-use --runtime antigravity >/dev/null 2>&1
+printf '{{"conversationId":"nested-sub-1","workspacePath":"{cwd}"}}' \
+  | "{board_bin}" hook session-end --runtime antigravity >/dev/null 2>&1
 {{
   printf '%s\n' '{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2024-11-05","capabilities":{{}},"clientInfo":{{"name":"nested-agy","version":"1"}}}}}}'
   printf '%s\n' '{{"jsonrpc":"2.0","method":"notifications/initialized"}}'
@@ -977,6 +1062,7 @@ true
 "#,
         cwd = cwd.display(),
         board_bin = board_bin,
+        pre_mcp_out = pre_mcp_out.display(),
         mcp_out = mcp_out.display(),
     );
     let outer_script = format!(
@@ -992,17 +1078,23 @@ true
         .env("BOARD_HOME", &home_path)
         .env("BOARD_TOKEN", TOKEN)
         .env("BOARD_KEYCHAIN", "0")
-        .env("T3CODE_THREAD_ID", "outer-t3-thread")
-        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env_remove("T3CODE_THREAD_ID")
+        .env("CLAUDE_CODE_SESSION_ID", "outer-claude-sess")
+        .env("BOARD_AGENT", "antigravity:outer-board-agent")
         .env_remove("OPENCODE_SESSION_ID")
         .env_remove("ANTIGRAVITY_CONVERSATION_ID")
-        .env_remove("BOARD_AGENT")
+        .env_remove("ANTIGRAVITY_APP_DATA_DIR")
         .env_remove("AGENT_BOARD_HOOKS")
         .env_remove("BOARD_MANAGED")
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
 
+    let pre_mcp = std::fs::read_to_string(&pre_mcp_out).unwrap();
+    assert!(
+        pre_mcp.contains("no agent id"),
+        "nested agy board mcp must fail closed before SessionStart rather than borrowing outer env: {pre_mcp}"
+    );
     let joins = stub.requests_to("POST /v1/boards/factory/join");
     assert_eq!(
         joins.len(),
@@ -1013,6 +1105,22 @@ true
     assert_eq!(
         joins[0].agent.as_deref(),
         Some(nested_id),
-        "nested agy must use standalone antigravity id, not inherited T3 thread id"
+        "nested agy must use its verified PID handoff id, not inherited parent env vars"
+    );
+    assert!(
+        !stub
+            .requests_to("POST /v1/agents")
+            .iter()
+            .any(|req| req.body["id"] == "antigravity:nested-sub-1"),
+        "implicit subagent SessionEnd in nested agy must not register a zombie peer"
+    );
+    assert_eq!(
+        board::state::load_session(
+            &board::config::Home::at(home_path),
+            board_proto::Runtime::Antigravity,
+            "nested-sub-1",
+        ),
+        None,
+        "subagent SessionEnd must clean up its session cache file"
     );
 }

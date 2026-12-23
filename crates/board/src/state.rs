@@ -381,6 +381,11 @@ pub struct SessionLocal {
     /// The session runs inside another agent session, so it does not take the T3 thread
     /// id it inherited (`identity::is_nested`).
     pub nested: bool,
+    /// Marked when a standalone Antigravity conversation was classified as an implicit
+    /// subagent via the parent's `antigravity-pids/<pid>.json` record so subsequent
+    /// `PostToolUse`/`Stop`/`SessionEnd`/mid-turn hooks stay silent without re-scanning `ps`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub antigravity_subagent: bool,
     /// The T3 thread that delegated this session's thread, once T3 or local launch state named it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub t3_parent: Option<String>,
@@ -840,6 +845,23 @@ pub fn prune_launched_threads(home: &Home, age: std::time::Duration) -> Result<(
 pub struct AntigravityPidAgent {
     pub agent: AgentId,
     pub at: Timestamp,
+    /// Kernel-backed identity of the ancestor `agy` process, verified by `board mcp` and
+    /// `board hook` so stale files left across PID reuse or reboot fail closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<crate::process_identity::ProcessIdentity>,
+}
+
+impl AntigravityPidAgent {
+    /// True when this record's persisted process identity matches the live ancestor `agy`
+    /// process identity (fail closed if one side has an identity and the other lacks or
+    /// mismatches it).
+    pub fn matches_process(&self, live: Option<&crate::process_identity::ProcessIdentity>) -> bool {
+        match (live, self.process.as_ref()) {
+            (Some(live), Some(saved)) => live == saved,
+            (None, None) => true,
+            _ => false,
+        }
+    }
 }
 
 fn antigravity_pid_path(home: &Home, pid: u32) -> PathBuf {
@@ -863,15 +885,19 @@ pub fn load_antigravity_pid_agent(home: &Home, pid: u32) -> Option<AntigravityPi
     read_json(&antigravity_pid_path(home, pid))
 }
 
-/// Removes the PID mapping for `pid` when it still names `agent`; a missing file or a
-/// mapping already updated for a newer conversation is left alone.
+/// Removes the PID mapping for `pid` when it still names `agent` and matches `process`;
+/// a missing file, a mapping updated for a newer conversation, or one belonging to a
+/// different live process is left alone.
 pub fn remove_antigravity_pid_agent_if_matches(
     home: &Home,
     pid: u32,
     agent: &AgentId,
+    process: Option<&crate::process_identity::ProcessIdentity>,
 ) -> Result<()> {
     let path = antigravity_pid_path(home, pid);
-    if read_json::<AntigravityPidAgent>(&path).is_some_and(|rec| &rec.agent == agent) {
+    if read_json::<AntigravityPidAgent>(&path)
+        .is_some_and(|rec| &rec.agent == agent && rec.matches_process(process))
+    {
         remove_if_exists(&path)?;
     }
     Ok(())
@@ -1108,26 +1134,46 @@ mod tests {
         let at: Timestamp = "2030-01-01T10:00:00Z".parse().unwrap();
         let a1: AgentId = "antigravity:conv-1".parse().unwrap();
         let a2: AgentId = "antigravity:conv-2".parse().unwrap();
+        let proc1 = crate::process_identity::ProcessIdentity {
+            boot_session: "boot-1".into(),
+            start_time: "2030-01-01T09:00:00Z".into(),
+            executable: Some("/usr/local/bin/agy".into()),
+            argv_fingerprint: Some("fp-1".into()),
+        };
+        let proc_other = crate::process_identity::ProcessIdentity {
+            boot_session: "boot-2".into(),
+            start_time: "2030-01-01T09:00:00Z".into(),
+            executable: Some("/usr/local/bin/agy".into()),
+            argv_fingerprint: Some("fp-1".into()),
+        };
         let rec1 = AntigravityPidAgent {
             agent: a1.clone(),
             at,
+            process: Some(proc1.clone()),
         };
         let rec2 = AntigravityPidAgent {
             agent: a2.clone(),
             at,
+            process: Some(proc1.clone()),
         };
 
         assert_eq!(load_antigravity_pid_agent(&home, 4242), None);
         save_antigravity_pid_agent(&home, 4242, &rec1).unwrap();
         assert_eq!(load_antigravity_pid_agent(&home, 4242), Some(rec1));
+        assert!(rec2.matches_process(Some(&proc1)));
+        assert!(!rec2.matches_process(Some(&proc_other)));
+        assert!(!rec2.matches_process(None));
 
-        // Removing with a different agent id leaves a newer conversation's mapping intact.
+        // Removing with a different agent id or different process identity leaves a newer
+        // conversation's mapping intact.
         save_antigravity_pid_agent(&home, 4242, &rec2).unwrap();
-        remove_antigravity_pid_agent_if_matches(&home, 4242, &a1).unwrap();
+        remove_antigravity_pid_agent_if_matches(&home, 4242, &a1, Some(&proc1)).unwrap();
+        assert_eq!(load_antigravity_pid_agent(&home, 4242), Some(rec2.clone()));
+        remove_antigravity_pid_agent_if_matches(&home, 4242, &a2, Some(&proc_other)).unwrap();
         assert_eq!(load_antigravity_pid_agent(&home, 4242), Some(rec2.clone()));
 
-        // Removing with the matching agent id deletes it.
-        remove_antigravity_pid_agent_if_matches(&home, 4242, &a2).unwrap();
+        // Removing with the matching agent id and process identity deletes it.
+        remove_antigravity_pid_agent_if_matches(&home, 4242, &a2, Some(&proc1)).unwrap();
         assert_eq!(load_antigravity_pid_agent(&home, 4242), None);
 
         // Pruning drops stale entries and keeps fresh ones.
@@ -1314,6 +1360,7 @@ mod tests {
         assert_eq!(load_session(&home, Runtime::Claude, "s/1"), None);
         let nested = SessionLocal {
             nested: true,
+            antigravity_subagent: false,
             t3_parent: Some("parent-1".into()),
             t3_parent_thread: None,
             t3_thread: Some("thread-1".into()),

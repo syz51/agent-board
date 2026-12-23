@@ -30,7 +30,6 @@ use tokio::sync::Mutex;
 
 use crate::client::TaskQuery;
 use crate::config::Home;
-use crate::identity::agent_from_env;
 use crate::ops::{
     self, BODY_AIM_CHARS, Ctx, HANDOFF_FIELD_AIM_CHARS, HANDOFF_NOW_AIM_CHARS, NOTE_AIM_CHARS,
     Output, SUMMARY_AIM_CHARS, TITLE_AIM_CHARS, limits,
@@ -927,39 +926,64 @@ pub fn tools() -> Vec<Tool> {
 /// `register` lets an unknown `--agent` given at start-up register; `agent=` never does.
 pub async fn serve(home: Home, explicit_agent: Option<String>, register: bool) -> Result<()> {
     // Decided once: whether this server's session runs inside another agent session, and
-    // any ancestor Antigravity runtime PID for dynamic standalone hook handoff.
-    let (default_agent, own, unknown_default, antigravity_pid) =
-        tokio::task::spawn_blocking(move || {
-            let mut default =
-                agent_from_env(explicit_agent.as_deref()).map_err(|e| format!("{e:#}"));
-            let proven = crate::identity::proven_identity();
-            let Some(_) = &explicit_agent else {
-                let antigravity_pid = if matches!(default, Ok(None)) {
-                    crate::identity::ancestor_antigravity_pid_here()
-                } else {
-                    None
-                };
-                return (default, proven, None, antigravity_pid);
-            };
-            // In a T3 thread, `--agent` may name only the thread's own agent.
-            if let (Ok(Some(named)), Some(_)) = (&default, &proven)
-                && let Err(err) =
-                    crate::identity::refuse_borrowed(proven.as_ref(), named, "--agent")
-            {
-                default = Err(format!("{err:#}"));
-            }
-            // An identity given at start-up is this server's, refused when unknown unless it is
-            // the one the thread proves or `--register` was given.
-            let own = default.clone().ok().flatten();
-            let unknown = (!register && proven.is_none()).then_some(ops::NamedAgent::McpStart);
-            (default, own, unknown, None)
-        })
-        .await?;
+    // any ancestor Antigravity runtime PID + kernel process identity for verified dynamic
+    // standalone hook handoff.
+    let (
+        default_agent,
+        own,
+        unknown_default,
+        antigravity_pid,
+        antigravity_process,
+        antigravity_pid_overrides_env,
+    ) = tokio::task::spawn_blocking(move || {
+        let env = |name: &str| std::env::var(name).ok();
+        let table = crate::identity::SystemProcesses::read().ok();
+        let me = std::process::id();
+        let nested = table
+            .as_ref()
+            .is_some_and(|t| crate::identity::is_nested(t, me));
+        let mut default =
+            crate::identity::resolve_agent(explicit_agent.as_deref(), env, None, nested)
+                .map_err(|e| format!("{e:#}"));
+        let proven = if crate::identity::t3_identity_applies(None, env) && !nested {
+            crate::identity::resolve_agent(None, env, None, false)
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        let Some(_) = &explicit_agent else {
+            let need_ag_handoff = matches!(default, Ok(None)) || nested;
+            let ag_pid = need_ag_handoff
+                .then(|| {
+                    table
+                        .as_ref()
+                        .and_then(|t| crate::identity::ancestor_antigravity_pid(t, me))
+                })
+                .flatten();
+            let ag_proc = ag_pid.and_then(crate::process_identity::capture_process_identity);
+            return (default, proven, None, ag_pid, ag_proc, nested);
+        };
+        // In a T3 thread, `--agent` may name only the thread's own agent.
+        if let (Ok(Some(named)), Some(_)) = (&default, &proven)
+            && let Err(err) = crate::identity::refuse_borrowed(proven.as_ref(), named, "--agent")
+        {
+            default = Err(format!("{err:#}"));
+        }
+        // An identity given at start-up is this server's, refused when unknown unless it is
+        // the one the thread proves or `--register` was given.
+        let own = default.clone().ok().flatten();
+        let unknown = (!register && proven.is_none()).then_some(ops::NamedAgent::McpStart);
+        (default, own, unknown, None, None, false)
+    })
+    .await?;
     let server = BoardMcp {
         home,
         default_agent,
-        antigravity_pid,
         unknown_default,
+        antigravity_pid,
+        antigravity_process,
+        antigravity_pid_overrides_env,
         own,
         ctx: Mutex::new(None),
         registered: Mutex::default(),
@@ -1061,14 +1085,19 @@ struct BoardMcp {
     /// The agent this server acts as unless a tool call names one, resolved at start-up;
     /// an error is reported on each call that needs it.
     default_agent: std::result::Result<Option<AgentId>, String>,
-    /// Ancestor `agy`/`antigravity` PID captured at start-up when `default_agent` is
-    /// `Ok(None)`, used to read `$BOARD_HOME/state/antigravity-pids/<pid>.json` on tool
-    /// calls so standalone Antigravity sessions resolve their `antigravity:<id>` even
-    /// though `agy` spawns `board mcp` before any conversation exists.
-    antigravity_pid: Option<u32>,
     /// Set when the default agent was named by hand at start-up (`--agent` without
     /// `--register`), so an unknown one is refused, not registered.
     unknown_default: Option<ops::NamedAgent>,
+    /// Ancestor `agy` / `antigravity` PID when no env or `--agent` identity was set at
+    /// start-up (or when nested inside another runtime), used to pick up the standalone
+    /// Antigravity conversation id recorded by sibling `board hook` calls.
+    antigravity_pid: Option<u32>,
+    /// Kernel-backed identity of `antigravity_pid` captured at start-up; verified against
+    /// the persisted PID handoff record so stale files from PID reuse or reboot fail closed.
+    antigravity_process: Option<crate::process_identity::ProcessIdentity>,
+    /// When `true` (nested inside another runtime), a verified PID handoff record takes
+    /// precedence over inherited parent runtime env vars (`CLAUDE_CODE_SESSION_ID`, etc.).
+    antigravity_pid_overrides_env: bool,
     /// The identity this server proves; `agent=` may name no other.
     own: Option<AgentId>,
     /// Built on first use, so a server started before `board login` still works after it.
@@ -1078,15 +1107,25 @@ struct BoardMcp {
 }
 
 impl BoardMcp {
+    fn pid_handoff_agent(&self) -> Option<AgentId> {
+        let pid = self.antigravity_pid?;
+        let rec = crate::state::load_antigravity_pid_agent(&self.home, pid)?;
+        (rec.agent.source() == AgentSource::Antigravity
+            && rec.matches_process(self.antigravity_process.as_ref()))
+        .then_some(rec.agent)
+    }
+
     fn resolved_default_agent(&self) -> Result<Option<AgentId>> {
+        if self.antigravity_pid_overrides_env && self.antigravity_pid.is_some() {
+            // Inside a nested `agy` process, never fall back to inherited parent runtime
+            // env vars (`CLAUDE_CODE_SESSION_ID`, `BOARD_AGENT`, etc.) when no verified
+            // PID handoff record exists; fail closed to device-only instead.
+            return Ok(self.pid_handoff_agent());
+        }
         match &self.default_agent {
             Ok(Some(id)) => Ok(Some(id.clone())),
-            Err(err) => Err(anyhow::Error::msg(err.clone())),
-            Ok(None) => Ok(self
-                .antigravity_pid
-                .and_then(|pid| crate::state::load_antigravity_pid_agent(&self.home, pid))
-                .filter(|rec| rec.agent.source() == AgentSource::Antigravity)
-                .map(|rec| rec.agent)),
+            Ok(None) => Ok(self.pid_handoff_agent()),
+            Err(msg) => Err(anyhow::Error::msg(msg.clone())),
         }
     }
 

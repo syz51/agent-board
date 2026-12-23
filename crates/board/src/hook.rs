@@ -976,6 +976,22 @@ async fn handle(
     // `[Message] ... sender=`), recorded `launched/` entries, or a differing `conversationId`
     // against the parent's `local.antigravity_session_id`.
     let mut subagent = detect_subagent_from_input_and_env(runtime, input, env, session);
+    // Check cached standalone implicit subagent classification BEFORE `nested_session`
+    // (which removes the session cache file on `SessionEnd`), so `PostToolUse`, `Stop`,
+    // mid-turn `UserPromptSubmit`, and `SessionEnd` stay suppressed without re-scanning
+    // `ps` or registering a zombie peer.
+    if subagent.is_none()
+        && runtime == Runtime::Antigravity
+        && let Some(sess) = session
+        && state::load_session(&home, runtime, sess).is_some_and(|s| s.antigravity_subagent)
+    {
+        if event == HookEvent::SessionEnd
+            && let Err(err) = state::remove_session(&home, runtime, sess)
+        {
+            tracing::warn!("forgetting subagent session {sess}: {err:#}");
+        }
+        subagent = Some(sess.to_owned());
+    }
     let transcript_kind = if runtime == Runtime::Antigravity && subagent.is_none() {
         antigravity_transcript_path(input, env, session)
             .map(|path| classify_antigravity_transcript(&path))
@@ -1115,25 +1131,91 @@ async fn handle(
         // server state, or `AgentLocal` state (or register zombie peers).
         return Ok(Reply::Nothing);
     }
-    // Standalone Antigravity sessions (`agent.source() == AgentSource::Antigravity`,
-    // non-subagent) hand off their conversation id to the sibling `board mcp` process
-    // spawned at `agy` boot (before `ANTIGRAVITY_CONVERSATION_ID` exists) via the shared
-    // ancestor `agy`/`antigravity` PID.
+    // Standalone Antigravity (`agy` / `agy acp`) spawns `board mcp` at boot without
+    // `ANTIGRAVITY_CONVERSATION_ID`, so `SessionStart` / fresh-turn `UserPromptSubmit`
+    // (skipping mid-turn `PreInvocation` steps and non-nested sessions with explicit
+    // `BOARD_AGENT`) records the active `antigravity:<conversationId>` alongside the
+    // ancestor `agy` process's kernel identity for the sibling `board mcp` process to
+    // verify and pick up; `SessionEnd` clears matching records.
+    let skip_mid_turn_pid_handoff =
+        event == HookEvent::UserPromptSubmit && is_antigravity_mid_turn(runtime, input, &local);
+    let has_own_board_agent =
+        !nested && env(crate::identity::BOARD_AGENT_ENV).is_some_and(|v| !v.trim().is_empty());
     if runtime == Runtime::Antigravity
         && subagent.is_none()
         && agent.source() == AgentSource::Antigravity
+        && !has_own_board_agent
+        && ((matches!(event, HookEvent::SessionStart | HookEvent::UserPromptSubmit)
+            && !skip_mid_turn_pid_handoff)
+            || event == HookEvent::SessionEnd)
+        && let Some((pid, process)) = capture_ancestor_antigravity_process().await
     {
-        match event {
-            HookEvent::SessionStart => {
-                record_antigravity_pid_agent(&home, &agent, now).await;
+        if event == HookEvent::SessionEnd {
+            if let Err(err) =
+                state::remove_antigravity_pid_agent_if_matches(&home, pid, &agent, process.as_ref())
+            {
+                tracing::debug!("removing antigravity pid mapping for {pid}: {err:#}");
             }
-            HookEvent::UserPromptSubmit if !is_antigravity_mid_turn(runtime, input, &local) => {
-                record_antigravity_pid_agent(&home, &agent, now).await;
+        } else {
+            let existing_raw = state::load_antigravity_pid_agent(&home, pid);
+            // If `capture_process_identity` transiently failed (`process.is_none()`), keep
+            // checking `existing_raw` for the subagent guard so a transient read failure
+            // cannot bypass subagent classification or clobber a verified PID record.
+            let candidate_parent = existing_raw
+                .as_ref()
+                .filter(|rec| process.is_none() || rec.matches_process(process.as_ref()));
+            // Standalone Antigravity subagents resolve to a distinct `antigravity:<sub_id>`,
+            // so check the existing parent agent recorded for this `agy` PID before letting
+            // a subagent hook hijack the parent's `board mcp` identity.
+            let standalone_subagent = candidate_parent
+                .filter(|rec| rec.agent != agent)
+                .zip(session)
+                .is_some_and(|(rec, sess)| {
+                    let parent_local = state::load_agent(&home, &rec.agent);
+                    let parent_recent_turn = parent_local
+                        .turn_active_at
+                        .or(parent_local.turn_seen_at)
+                        .is_some_and(|t| now.signed_duration_since(t) <= SUBAGENT_HEURISTIC_WINDOW);
+                    let parent_recent_launch = parent_local
+                        .last_subagent_launch_at
+                        .is_some_and(|t| now.signed_duration_since(t) <= SUBAGENT_LAUNCH_WINDOW);
+                    let is_fresh_session_start =
+                        event == HookEvent::SessionStart && input["source"] != "compact";
+                    state::load_launched(&home, &rec.agent, sess).is_some()
+                        || (transcript_kind != AntigravityTranscriptKind::Primary
+                            && (parent_recent_turn
+                                || parent_recent_launch
+                                || (event == HookEvent::SessionStart && !is_fresh_session_start)))
+                });
+            if standalone_subagent {
+                if let Some(sess) = session {
+                    let mut sess_local =
+                        state::load_session(&home, runtime, sess).unwrap_or_default();
+                    sess_local.antigravity_subagent = true;
+                    if let Err(err) = state::save_session(&home, runtime, sess, &sess_local) {
+                        tracing::debug!("saving standalone subagent session flag: {err:#}");
+                    }
+                }
+                return Ok(Reply::Nothing);
             }
-            HookEvent::SessionEnd => {
-                clear_antigravity_pid_agent(&home, &agent).await;
+            if process.is_none()
+                && existing_raw
+                    .as_ref()
+                    .is_some_and(|rec| rec.process.is_some())
+            {
+                tracing::debug!(
+                    "skipping antigravity pid mapping overwrite for {pid}: live process identity unavailable"
+                );
+            } else {
+                let record = state::AntigravityPidAgent {
+                    agent: agent.clone(),
+                    at: now,
+                    process,
+                };
+                if let Err(err) = state::save_antigravity_pid_agent(&home, pid, &record) {
+                    tracing::debug!("saving antigravity pid mapping for {pid}: {err:#}");
+                }
             }
-            _ => {}
         }
     }
     // Before any return below: the background subagent works on after the turn that
@@ -2945,7 +3027,7 @@ async fn nested_session(
     session: Option<&str>,
     explicit_agent: Option<&str>,
 ) -> Result<bool> {
-    if !t3_identity_applies(explicit_agent, |name| std::env::var(name).ok()) {
+    if !crate::identity::env_identity_applies(explicit_agent, |name| std::env::var(name).ok()) {
         return Ok(false);
     }
     if event != HookEvent::SessionStart
@@ -2980,34 +3062,16 @@ async fn nested_session(
     Ok(nested)
 }
 
-async fn record_antigravity_pid_agent(home: &Home, agent: &AgentId, now: Timestamp) {
-    let Some(pid) = tokio::task::spawn_blocking(ancestor_antigravity_pid_here)
-        .await
-        .ok()
-        .flatten()
-    else {
-        return;
-    };
-    let record = state::AntigravityPidAgent {
-        agent: agent.clone(),
-        at: now,
-    };
-    if let Err(err) = state::save_antigravity_pid_agent(home, pid, &record) {
-        tracing::debug!("saving antigravity pid mapping for {pid}: {err:#}");
-    }
-}
-
-async fn clear_antigravity_pid_agent(home: &Home, agent: &AgentId) {
-    let Some(pid) = tokio::task::spawn_blocking(ancestor_antigravity_pid_here)
-        .await
-        .ok()
-        .flatten()
-    else {
-        return;
-    };
-    if let Err(err) = state::remove_antigravity_pid_agent_if_matches(home, pid, agent) {
-        tracing::debug!("removing antigravity pid mapping for {pid}: {err:#}");
-    }
+async fn capture_ancestor_antigravity_process()
+-> Option<(u32, Option<crate::process_identity::ProcessIdentity>)> {
+    tokio::task::spawn_blocking(|| {
+        let pid = ancestor_antigravity_pid_here()?;
+        let process = crate::process_identity::capture_process_identity(pid);
+        Some((pid, process))
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// The directory a hook's tool call runs in: the payload's non-empty `cwd`, else this
