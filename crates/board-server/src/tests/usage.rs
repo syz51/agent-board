@@ -2147,3 +2147,462 @@ async fn reserve_exempt_guard_audit_and_hard_line_snapshot_isolation() {
         "usage_stop_at must still stop an exempt board: {ex_over}"
     );
 }
+
+fn week_reading_ts(
+    read_at: chrono::DateTime<chrono::Utc>,
+    week: f64,
+    resets_at: chrono::DateTime<chrono::Utc>,
+) -> Value {
+    json!({
+        "seven_day": {
+            "percent": week,
+            "resets_at": resets_at.to_rfc3339_opts(SecondsFormat::Secs, true),
+        },
+        "read_at": read_at.to_rfc3339_opts(SecondsFormat::Secs, true),
+    })
+}
+
+#[tokio::test]
+async fn pace_anchor_survives_minute_boundary_resets_at_jitter() {
+    let t = T::new();
+    t.register(ME, Some(REPO), None).await;
+    t.ok(
+        "PUT",
+        "/v1/usage/antigravity/default/reserve",
+        Some(ME),
+        Some(json!({ "reserve": 5.0 })),
+    )
+    .await;
+
+    // 4d 12h 03m 29s ahead -> rounds down to :03:00Z, 5 pace days left.
+    let base_reset = start()
+        + TimeDelta::days(4)
+        + TimeDelta::hours(12)
+        + TimeDelta::minutes(3)
+        + TimeDelta::seconds(29);
+    let first = t
+        .ok(
+            "PUT",
+            "/v1/usage/antigravity/default",
+            None,
+            Some(week_reading_ts(start(), 61.34, base_reset)),
+        )
+        .await;
+    let initial_day_start = first["pace"]["day_start"].clone();
+    let initial_line = first["pace"]["line"].as_f64().unwrap();
+    assert_eq!(first["pace"]["anchor"], 61.34, "{first}");
+
+    // 15 minutes later: resets_at jitters by +1s across :30s (rounds to :04:00Z).
+    // Anchor, day_start, and pace line must stay unchanged, while burn-rate still projects.
+    t.advance(TimeDelta::minutes(15));
+    let jittered_1s = t
+        .ok(
+            "PUT",
+            "/v1/usage/antigravity/default",
+            None,
+            Some(week_reading_ts(
+                start() + TimeDelta::minutes(15),
+                64.34,
+                base_reset + TimeDelta::seconds(1),
+            )),
+        )
+        .await;
+    assert_eq!(jittered_1s["pace"]["anchor"], 61.34, "{jittered_1s}");
+    assert_eq!(
+        jittered_1s["pace"]["day_start"], initial_day_start,
+        "{jittered_1s}"
+    );
+    assert!(
+        (jittered_1s["pace"]["line"].as_f64().unwrap() - initial_line).abs() < 1e-9,
+        "1s resets_at jitter across :30s must not raise pace line: {jittered_1s}"
+    );
+    // +3.0% over 15m -> +1.0% over 5m => projected ~65.34%.
+    let projected = jittered_1s["pace"]["projected"].as_f64().unwrap();
+    assert!(
+        (projected - 65.34).abs() < 0.05,
+        "burn rate must still project across same-window jitter (~65.34%), got {projected}: {jittered_1s}"
+    );
+
+    // 15 minutes later: larger endpoint drift (+5m, within jitter tolerance) still keeps anchor.
+    t.advance(TimeDelta::minutes(15));
+    let jittered_5m = t
+        .ok(
+            "PUT",
+            "/v1/usage/antigravity/default",
+            None,
+            Some(week_reading_ts(
+                start() + TimeDelta::minutes(30),
+                66.0,
+                base_reset + TimeDelta::minutes(5),
+            )),
+        )
+        .await;
+    assert_eq!(jittered_5m["pace"]["anchor"], 61.34, "{jittered_5m}");
+    assert!(
+        (jittered_5m["pace"]["line"].as_f64().unwrap() - initial_line).abs() < 1e-9,
+        "{jittered_5m}"
+    );
+
+    // Crossing into the genuine next pace day (24h later) re-anchors at that day's first reading.
+    t.advance(TimeDelta::hours(24));
+    let next_day = t
+        .ok(
+            "PUT",
+            "/v1/usage/antigravity/default",
+            None,
+            Some(week_reading_ts(
+                start() + TimeDelta::hours(24) + TimeDelta::minutes(30),
+                67.0,
+                base_reset + TimeDelta::seconds(1),
+            )),
+        )
+        .await;
+    assert_eq!(next_day["pace"]["anchor"], 67.0, "{next_day}");
+    assert_ne!(
+        next_day["pace"]["day_start"], initial_day_start,
+        "{next_day}"
+    );
+}
+
+#[tokio::test]
+async fn pace_anchor_survives_flapping_and_backward_resets_at() {
+    let t = T::new();
+    t.register(ME, Some(REPO), None).await;
+    for provider in ["antigravity", "openai"] {
+        t.ok(
+            "PUT",
+            &format!("/v1/usage/{provider}/default/reserve"),
+            Some(ME),
+            Some(json!({ "reserve": 5.0 })),
+        )
+        .await;
+    }
+
+    // Direction 1 (live 2026-11-26 incident): old window -> new window -> old window -> new window.
+    let old_reset = start()
+        + TimeDelta::days(4)
+        + TimeDelta::hours(12)
+        + TimeDelta::minutes(3)
+        + TimeDelta::seconds(2);
+    let new_reset = start() + TimeDelta::days(7) + TimeDelta::minutes(3) + TimeDelta::seconds(36);
+
+    let old_anchor_reading = t
+        .ok(
+            "PUT",
+            "/v1/usage/antigravity/default",
+            None,
+            Some(week_reading_ts(start(), 61.34, old_reset)),
+        )
+        .await;
+    let old_line = old_anchor_reading["pace"]["line"].as_f64().unwrap();
+    assert_eq!(old_anchor_reading["pace"]["anchor"], 61.34);
+
+    t.advance(TimeDelta::minutes(60));
+    let old_midday = t
+        .ok(
+            "PUT",
+            "/v1/usage/antigravity/default",
+            None,
+            Some(week_reading_ts(
+                start() + TimeDelta::minutes(60),
+                74.43,
+                old_reset,
+            )),
+        )
+        .await;
+    assert_eq!(old_midday["pace"]["anchor"], 61.34, "{old_midday}");
+
+    // Replica returns the new weekly window.
+    t.advance(TimeDelta::minutes(5));
+    let new_first = t
+        .ok(
+            "PUT",
+            "/v1/usage/antigravity/default",
+            None,
+            Some(week_reading_ts(
+                start() + TimeDelta::minutes(65),
+                0.01,
+                new_reset,
+            )),
+        )
+        .await;
+    assert_eq!(new_first["pace"]["anchor"], 0.01, "{new_first}");
+
+    // Older replica flaps back with earlier resets_at and mid-day 74.43%:
+    // original old-day anchor (61.34%) and pace line must NOT be clobbered!
+    t.advance(TimeDelta::minutes(2));
+    let flapped_old = t
+        .ok(
+            "PUT",
+            "/v1/usage/antigravity/default",
+            None,
+            Some(week_reading_ts(
+                start() + TimeDelta::minutes(67),
+                74.43,
+                old_reset,
+            )),
+        )
+        .await;
+    assert_eq!(
+        flapped_old["pace"]["anchor"], 61.34,
+        "flap back to old window must preserve original 61.34% anchor: {flapped_old}"
+    );
+    assert!(
+        (flapped_old["pace"]["line"].as_f64().unwrap() - old_line).abs() < 1e-9,
+        "flap back to old window must not inflate pace line: {flapped_old}"
+    );
+
+    // Next poll returns to the new window at 0.50%: its 0.01% anchor must also stay intact!
+    t.advance(TimeDelta::minutes(3));
+    let back_to_new = t
+        .ok(
+            "PUT",
+            "/v1/usage/antigravity/default",
+            None,
+            Some(week_reading_ts(
+                start() + TimeDelta::minutes(70),
+                0.50,
+                new_reset,
+            )),
+        )
+        .await;
+    assert_eq!(
+        back_to_new["pace"]["anchor"], 0.01,
+        "returning to new window must preserve original 0.01% anchor: {back_to_new}"
+    );
+
+    // Direction 2 (vice versa): new window climbs -> transient old replica -> new window returns.
+    let new_start = t
+        .ok(
+            "PUT",
+            "/v1/usage/openai/default",
+            None,
+            Some(week_reading_ts(
+                start() + TimeDelta::minutes(70),
+                1.0,
+                new_reset,
+            )),
+        )
+        .await;
+    assert_eq!(new_start["pace"]["anchor"], 1.0, "{new_start}");
+
+    t.advance(TimeDelta::minutes(10));
+    let new_mid = t
+        .ok(
+            "PUT",
+            "/v1/usage/openai/default",
+            None,
+            Some(week_reading_ts(
+                start() + TimeDelta::minutes(80),
+                12.0,
+                new_reset,
+            )),
+        )
+        .await;
+    assert_eq!(new_mid["pace"]["anchor"], 1.0, "{new_mid}");
+
+    t.advance(TimeDelta::minutes(2));
+    t.ok(
+        "PUT",
+        "/v1/usage/openai/default",
+        None,
+        Some(week_reading_ts(
+            start() + TimeDelta::minutes(82),
+            74.43,
+            old_reset,
+        )),
+    )
+    .await;
+
+    t.advance(TimeDelta::minutes(3));
+    let new_after_flap = t
+        .ok(
+            "PUT",
+            "/v1/usage/openai/default",
+            None,
+            Some(week_reading_ts(
+                start() + TimeDelta::minutes(85),
+                12.5,
+                new_reset,
+            )),
+        )
+        .await;
+    assert_eq!(
+        new_after_flap["pace"]["anchor"], 1.0,
+        "transient old-window reading must not clobber new window's 1.0% anchor: {new_after_flap}"
+    );
+
+    // Edge case: two distinct weekly windows whose resets_at are an exact integer number of days
+    // apart (so pace_day computes the same day_start) must still maintain independent anchors.
+    t.ok(
+        "PUT",
+        "/v1/usage/antigravity/same-day/reserve",
+        Some(ME),
+        Some(json!({ "reserve": 5.0 })),
+    )
+    .await;
+    let win_a_reset = start() + TimeDelta::days(4) + TimeDelta::minutes(10);
+    let win_b_reset = start() + TimeDelta::days(7) + TimeDelta::minutes(10);
+    let win_a = t
+        .ok(
+            "PUT",
+            "/v1/usage/antigravity/same-day",
+            None,
+            Some(week_reading_ts(
+                start() + TimeDelta::minutes(85),
+                60.0,
+                win_a_reset,
+            )),
+        )
+        .await;
+    assert_eq!(win_a["pace"]["anchor"], 60.0, "{win_a}");
+
+    t.advance(TimeDelta::minutes(1));
+    let win_b = t
+        .ok(
+            "PUT",
+            "/v1/usage/antigravity/same-day",
+            None,
+            Some(week_reading_ts(
+                start() + TimeDelta::minutes(86),
+                0.5,
+                win_b_reset,
+            )),
+        )
+        .await;
+    assert_eq!(
+        win_b["pace"]["anchor"], 0.5,
+        "new window with same day_start must not inherit old window's 60.0% anchor: {win_b}"
+    );
+
+    t.advance(TimeDelta::minutes(1));
+    let win_a_back = t
+        .ok(
+            "PUT",
+            "/v1/usage/antigravity/same-day",
+            None,
+            Some(week_reading_ts(
+                start() + TimeDelta::minutes(87),
+                65.0,
+                win_a_reset,
+            )),
+        )
+        .await;
+    assert_eq!(
+        win_a_back["pace"]["anchor"], 60.0,
+        "flapping back to win_a must still preserve its 60.0% anchor: {win_a_back}"
+    );
+}
+
+#[tokio::test]
+async fn burn_rate_projection_isolates_samples_across_resets_at_windows() {
+    let t = T::new();
+    t.register(ME, Some(REPO), None).await;
+    for provider in ["antigravity", "openai"] {
+        t.ok(
+            "PUT",
+            &format!("/v1/usage/{provider}/default/reserve"),
+            Some(ME),
+            Some(json!({ "reserve": 5.0 })),
+        )
+        .await;
+    }
+
+    let old_reset = start() + TimeDelta::days(4) + TimeDelta::hours(12);
+    let new_reset = start() + TimeDelta::days(7);
+
+    // Case A: 0.01% (new window) followed 15m later (inside RATE_FROM_MINUTES 10..30m) by 74.43%
+    // (old window). Must NOT compute a bogus +24.8% burn-rate spike from the 0.01% sample.
+    t.ok(
+        "PUT",
+        "/v1/usage/antigravity/default",
+        None,
+        Some(week_reading_ts(start(), 0.01, new_reset)),
+    )
+    .await;
+    t.advance(TimeDelta::minutes(15));
+    let flapped = t
+        .ok(
+            "PUT",
+            "/v1/usage/antigravity/default",
+            None,
+            Some(week_reading_ts(
+                start() + TimeDelta::minutes(15),
+                74.43,
+                old_reset,
+            )),
+        )
+        .await;
+    let projected = flapped["pace"]["projected"].as_f64().unwrap();
+    assert!(
+        (projected - 74.43).abs() < 1e-6,
+        "cross-window sample must not spike projected usage (expected 74.43, got {projected}): {flapped}"
+    );
+
+    // Case B: interleaved samples from both windows inside the 10-30m window; each window's
+    // burn rate must use ONLY samples from its own resets_at window.
+    t.ok(
+        "PUT",
+        "/v1/usage/openai/default",
+        None,
+        Some(week_reading_ts(
+            start() + TimeDelta::minutes(15),
+            74.0,
+            old_reset,
+        )),
+    )
+    .await;
+    t.advance(TimeDelta::minutes(5));
+    t.ok(
+        "PUT",
+        "/v1/usage/openai/default",
+        None,
+        Some(week_reading_ts(
+            start() + TimeDelta::minutes(20),
+            0.01,
+            new_reset,
+        )),
+    )
+    .await;
+    t.advance(TimeDelta::minutes(15));
+    // At +35m: old window rose 74.0 -> 74.6 over 20m (+0.03%/min -> +0.15% in 5m = 74.75%).
+    // The 0.01% new-window sample at +20m (15m ago) must be ignored.
+    let old_next = t
+        .ok(
+            "PUT",
+            "/v1/usage/openai/default",
+            None,
+            Some(week_reading_ts(
+                start() + TimeDelta::minutes(35),
+                74.6,
+                old_reset,
+            )),
+        )
+        .await;
+    let old_proj = old_next["pace"]["projected"].as_f64().unwrap();
+    assert!(
+        (old_proj - 74.75).abs() < 0.05,
+        "old-window burn rate must use only old-window samples (~74.75%), got {old_proj}: {old_next}"
+    );
+
+    t.advance(TimeDelta::minutes(3));
+    // At +38m: new window rose 0.01 -> 0.91 over 18m (+0.05%/min -> +0.25% in 5m = 1.16%).
+    // The 74.0% old-window sample at +15m (23m ago) must be ignored.
+    let new_next = t
+        .ok(
+            "PUT",
+            "/v1/usage/openai/default",
+            None,
+            Some(week_reading_ts(
+                start() + TimeDelta::minutes(38),
+                0.91,
+                new_reset,
+            )),
+        )
+        .await;
+    let new_proj = new_next["pace"]["projected"].as_f64().unwrap();
+    assert!(
+        (new_proj - 1.16).abs() < 0.05,
+        "new-window burn rate must use only new-window samples (~1.16%), got {new_proj}: {new_next}"
+    );
+}
