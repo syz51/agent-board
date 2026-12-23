@@ -510,3 +510,216 @@ done
         Some(agent_id)
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn standalone_agy_hook_hands_off_conversation_id_to_sibling_board_mcp() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start();
+    let conv1 = "conv-standalone-1";
+    let conv2 = "conv-standalone-2";
+    let agent1 = format!("antigravity:{conv1}");
+    let agent2 = format!("antigravity:{conv2}");
+
+    stub.on(
+        "POST /v1/agents",
+        agent_fixture(&agent1, DEVICE, board_proto::AgentState::Running),
+    );
+    stub.on(
+        &format!("GET /v1/agents/{}", enc(&agent1)),
+        agent_fixture(&agent1, DEVICE, board_proto::AgentState::Running),
+    );
+    stub.on(
+        &format!("GET /v1/agents/{}", enc(&agent2)),
+        agent_fixture(&agent2, DEVICE, board_proto::AgentState::Running),
+    );
+    stub.on_error(
+        &format!("GET /v1/agents/{}", enc("antigravity:unknown-other")),
+        404,
+        "not_found",
+        "agent not found",
+        "register first",
+    );
+    stub.on(
+        "GET /v1/snapshot",
+        board_proto::Snapshot {
+            kind: board_proto::SnapshotKind::Full,
+            seq: 1,
+            at: at(),
+            text: "board snapshot".into(),
+            held_by: vec![],
+            held_since: None,
+            held_for_usage: false,
+            stood_down: vec![],
+        },
+    );
+    stub.on("GET /v1/boards", [board_fixture("factory", &[])]);
+    stub.on("GET /v1/boards/factory", board_fixture("factory", &[]));
+    stub.on(
+        "POST /v1/boards/factory/join",
+        board_fixture("factory", &[]),
+    );
+    stub.on("GET /v1/agents", Vec::<board_proto::Agent>::new());
+    stub.on(
+        "POST /v1/tasks/factory-12/notes",
+        Note {
+            id: 9,
+            task: "factory-12".parse().unwrap(),
+            agent: agent1.parse().unwrap(),
+            kind: NoteKind::Note,
+            text: "standalone note".into(),
+            at: at(),
+        },
+    );
+
+    let home = home_for(dir.path(), &stub.url);
+    let cwd = dir.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    // Symlink named `agy` pointing to `/bin/sh` so `ps -A -o comm=` / `/proc/<pid>/cmdline`
+    // sees an ancestor executable whose basename is `agy`, matching real `agy` / `agy acp`.
+    let fake_agy = dir.path().join("agy");
+    symlink("/bin/sh", &fake_agy).unwrap();
+
+    let fifo = dir.path().join("mcp-in.fifo");
+    let mcp_out = dir.path().join("mcp-out.jsonl");
+    let mkfifo_ok = Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success();
+    assert!(mkfifo_ok, "mkfifo failed");
+
+    let board_bin = env!("CARGO_BIN_EXE_board");
+    let script = format!(
+        r#"set -eu
+"{board_bin}" mcp < "{fifo}" > "{mcp_out}" 2>/dev/null &
+mcp_pid=$!
+exec 3> "{fifo}"
+
+wait_resp() {{
+  target_id="$1"
+  i=0
+  while [ "$i" -lt 200 ]; do
+    if grep -Eq "\"id\":${{target_id}}[,}}]" "{mcp_out}" 2>/dev/null; then
+      return 0
+    fi
+    sleep 0.05
+    i=$((i + 1))
+  done
+  return 1
+}}
+
+printf '%s\n' '{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2024-11-05","capabilities":{{}},"clientInfo":{{"name":"agy","version":"1"}}}}}}' >&3
+wait_resp 1
+printf '%s\n' '{{"jsonrpc":"2.0","method":"notifications/initialized"}}' >&3
+
+# 1. Before SessionStart hook runs, board mcp has no agent id.
+printf '%s\n' '{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"board_status","arguments":{{"board":"factory"}}}}}}' >&3
+wait_resp 2
+
+# 2. SessionStart hook runs as a sibling child of the same `agy` process.
+printf '%s' '{{"conversationId":"{conv1}","cwd":"{cwd}"}}' | "{board_bin}" hook session-start --runtime antigravity >/dev/null
+
+# 3. Already-running board mcp picks up antigravity:{conv1} for status, join, and note.
+printf '%s\n' '{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"board_status","arguments":{{"board":"factory"}}}}}}' >&3
+wait_resp 3
+printf '%s\n' '{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"board_join","arguments":{{"board":"factory"}}}}}}' >&3
+wait_resp 4
+printf '%s\n' '{{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{{"name":"task_note","arguments":{{"id":"factory-12","text":"standalone note"}}}}}}' >&3
+wait_resp 5
+
+# 4. An explicit unknown agent= is still refused.
+printf '%s\n' '{{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{{"name":"board_join","arguments":{{"board":"factory","agent":"antigravity:unknown-other"}}}}}}' >&3
+wait_resp 6
+
+# 5. UserPromptSubmit for a new conversation updates the PID handoff dynamically.
+printf '%s' '{{"conversationId":"{conv2}","cwd":"{cwd}"}}' | "{board_bin}" hook user-prompt-submit --runtime antigravity >/dev/null
+printf '%s\n' '{{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{{"name":"board_status","arguments":{{"board":"factory"}}}}}}' >&3
+wait_resp 7
+
+exec 3>&-
+wait "$mcp_pid" || true
+"#,
+        fifo = fifo.display(),
+        board_bin = board_bin,
+        mcp_out = mcp_out.display(),
+        conv1 = conv1,
+        conv2 = conv2,
+        cwd = cwd.display(),
+    );
+
+    let out = Command::new(&fake_agy)
+        .arg("-c")
+        .arg(&script)
+        .current_dir(&cwd)
+        .env("BOARD_HOME", &home)
+        .env("BOARD_TOKEN", TOKEN)
+        .env("BOARD_KEYCHAIN", "0")
+        .env_remove("T3CODE_THREAD_ID")
+        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env_remove("OPENCODE_SESSION_ID")
+        .env_remove("ANTIGRAVITY_CONVERSATION_ID")
+        .env_remove("BOARD_AGENT")
+        .env_remove("AGENT_BOARD_HOOKS")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "fake agy harness failed: stdout={} stderr={}",
+        stdout(&out),
+        stderr(&out)
+    );
+
+    let responses: BTreeMap<i64, Value> = std::fs::read_to_string(&mcp_out)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|msg| Some((msg.get("id")?.as_i64()?, msg["result"].clone())))
+        .collect();
+
+    assert!(
+        text(&responses[&2]).contains("no agent id"),
+        "before hook, board_status should be device-only: {}",
+        responses[&2]
+    );
+    assert!(
+        text(&responses[&3]).contains(&format!("you: {agent1}")),
+        "after SessionStart hook, board_status must resolve {agent1}: {}",
+        responses[&3]
+    );
+    assert!(
+        text(&responses[&4]).contains("joined"),
+        "board_join must succeed without explicit agent=: {}",
+        responses[&4]
+    );
+    text(&responses[&5]);
+    assert_eq!(
+        responses[&6].get("isError"),
+        Some(&Value::Bool(true)),
+        "explicit unknown agent= must still be refused: {}",
+        responses[&6]
+    );
+    assert!(
+        responses[&6]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("which the server does not know"),
+        "{}",
+        responses[&6]
+    );
+    assert!(
+        text(&responses[&7]).contains(&format!("you: {agent2}")),
+        "after UserPromptSubmit hook for {conv2}, board_status must switch to {agent2}: {}",
+        responses[&7]
+    );
+
+    let joins = stub.requests_to("POST /v1/boards/factory/join");
+    assert_eq!(joins.len(), 1);
+    assert_eq!(joins[0].agent.as_deref(), Some(agent1.as_str()));
+    let notes = stub.requests_to("POST /v1/tasks/factory-12/notes");
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].agent.as_deref(), Some(agent1.as_str()));
+}

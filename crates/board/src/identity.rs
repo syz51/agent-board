@@ -109,7 +109,43 @@ impl ProcessTable for std::collections::HashMap<u32, ProcessEntry> {
 /// Agent runtimes whose sessions may run inside one another.
 fn is_runtime(name: &str) -> bool {
     let base = name.rsplit('/').next().unwrap_or(name);
-    matches!(base, "claude" | "codex" | "antigravity")
+    matches!(base, "claude" | "codex" | "antigravity" | "agy")
+}
+
+/// Antigravity runtime executables (`agy` CLI / ACP server and legacy `antigravity`).
+fn is_antigravity_runtime(name: &str) -> bool {
+    let base = name.rsplit('/').next().unwrap_or(name);
+    matches!(base, "antigravity" | "agy")
+}
+
+/// Nearest ancestor PID of `pid` running an Antigravity executable (`agy` or
+/// `antigravity`), or `None` if no ancestor matches.
+pub fn ancestor_antigravity_pid(table: &impl ProcessTable, pid: u32) -> Option<u32> {
+    let mut current = pid;
+    let mut seen = Vec::new();
+    while !seen.contains(&current) {
+        seen.push(current);
+        let entry = table.entry(current)?;
+        if current != pid && is_antigravity_runtime(&entry.name) {
+            return Some(current);
+        }
+        if entry.ppid == 0 {
+            return None;
+        }
+        current = entry.ppid;
+    }
+    None
+}
+
+/// [`ancestor_antigravity_pid`] for this process, from one read of the process table.
+pub fn ancestor_antigravity_pid_here() -> Option<u32> {
+    match SystemProcesses::read() {
+        Ok(table) => ancestor_antigravity_pid(&table, std::process::id()),
+        Err(err) => {
+            tracing::debug!("reading the process table: {err:#}");
+            None
+        }
+    }
 }
 
 /// Is `pid` part of a session nested in another agent session? Walks up from `pid`'s
@@ -680,6 +716,21 @@ mod tests {
             (95, 90, "board"),
         ]));
         assert!(is_nested(&run, 95));
+        // `agy` inside Claude Code, by full path, and `claude` inside `agy`.
+        run.extend(table(&[
+            (100, 50, "/Users/me/.local/bin/agy"),
+            (105, 100, "/Users/me/.cargo/bin/board"),
+        ]));
+        assert!(is_nested(&run, 105));
+        let agy_host = table(&[
+            (1, 0, "/sbin/launchd"),
+            (20, 1, "/Users/me/.local/bin/agy"),
+            (30, 20, "/bin/zsh"),
+            (40, 30, "claude"),
+            (50, 40, "board"),
+        ]);
+        assert!(!is_nested(&agy_host, 30));
+        assert!(is_nested(&agy_host, 50));
 
         // No runtime at all (a script or the daemon), a missing parent, or a cycle.
         let plain = table(&[(1, 0, "/sbin/launchd"), (5, 1, "/bin/zsh"), (6, 5, "board")]);
@@ -692,6 +743,35 @@ mod tests {
         // Names that merely contain a runtime's name do not count.
         let lookalike = table(&[(6, 7, "board"), (7, 8, "claude"), (8, 1, "claude-helper")]);
         assert!(!is_nested(&lookalike, 6));
+    }
+
+    #[test]
+    fn ancestor_antigravity_pid_finds_nearest_agy_or_antigravity_parent() {
+        let tree = table(&[
+            (1, 0, "/sbin/launchd"),
+            (10, 1, "/Users/me/.local/bin/agy"),
+            (20, 10, "/bin/sh"),
+            (30, 20, "/Users/me/.cargo/bin/board"),
+            (40, 10, "/Users/me/.cargo/bin/board"),
+            // Nested `agy` inside outer `agy`: inner child sees inner PID.
+            (50, 20, "antigravity"),
+            (60, 50, "board"),
+        ]);
+        assert_eq!(ancestor_antigravity_pid(&tree, 30), Some(10));
+        assert_eq!(ancestor_antigravity_pid(&tree, 40), Some(10));
+        assert_eq!(ancestor_antigravity_pid(&tree, 60), Some(50));
+        // The process itself does not count as its own ancestor.
+        assert_eq!(ancestor_antigravity_pid(&tree, 10), None);
+        // Non-antigravity parents and cycles return None.
+        let other = table(&[
+            (1, 0, "/sbin/launchd"),
+            (2, 1, "claude"),
+            (3, 2, "agy-helper"),
+            (4, 3, "board"),
+        ]);
+        assert_eq!(ancestor_antigravity_pid(&other, 4), None);
+        let cycle = table(&[(6, 7, "board"), (7, 8, "zsh"), (8, 7, "sh")]);
+        assert_eq!(ancestor_antigravity_pid(&cycle, 6), None);
     }
 
     #[test]

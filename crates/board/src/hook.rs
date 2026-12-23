@@ -953,6 +953,10 @@ async fn handle(
         if let Err(err) = state::prune_launched_threads(&home, AGENT_FILE_AGE) {
             tracing::debug!("pruning launched thread records: {err:#}");
         }
+        // Records of standalone Antigravity PID -> agent mappings older than a week.
+        if let Err(err) = state::prune_antigravity_pid_agents(&home, AGENT_FILE_AGE) {
+            tracing::debug!("pruning antigravity pid records: {err:#}");
+        }
     }
     let config = Config::load(&home)?;
     let Ok((server, device)) = config.require_login() else {
@@ -1104,6 +1108,24 @@ async fn handle(
         // Antigravity, subagent hooks would also clobber the parent's `native_ids`,
         // server state, or `AgentLocal` state (or register zombie peers).
         return Ok(Reply::Nothing);
+    }
+    // Standalone Antigravity (`agy` / `agy acp`) spawns `board mcp` at boot without
+    // `ANTIGRAVITY_CONVERSATION_ID`, so `SessionStart` / `UserPromptSubmit` records the
+    // active `antigravity:<conversationId>` under the ancestor `agy` PID for the sibling
+    // `board mcp` process to pick up automatically.
+    if runtime == Runtime::Antigravity
+        && subagent.is_none()
+        && matches!(event, HookEvent::SessionStart | HookEvent::UserPromptSubmit)
+        && agent.source() == board_proto::AgentSource::Antigravity
+        && let Some(pid) = crate::identity::ancestor_antigravity_pid_here()
+    {
+        let record = state::AntigravityPidAgent {
+            agent: agent.clone(),
+            at: now,
+        };
+        if let Err(err) = state::save_antigravity_pid_agent(&home, pid, &record) {
+            tracing::debug!("saving antigravity pid agent: {err:#}");
+        }
     }
     // Before any return below: the background subagent works on after the turn that
     // launched it ends, which clears what the agent's state knew of that turn; and a local
