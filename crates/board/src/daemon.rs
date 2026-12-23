@@ -18735,8 +18735,8 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
     #[test]
     fn merge_backoff_scopes_resets_to_matching_task_and_newer_events() {
         let now: Timestamp = "2026-11-24T12:00:00Z".parse().unwrap();
-        let t1: TaskId = "dotfiles-355".parse().unwrap();
-        let t2: TaskId = "dotfiles-356".parse().unwrap();
+        let t1: TaskId = "app-1".parse().unwrap();
+        let t2: TaskId = "app-2".parse().unwrap();
 
         let mut backoff = MergeBackoff::default();
         backoff.record(t1.clone(), now + TimeDelta::minutes(2), now);
@@ -18745,7 +18745,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
         let make_event = |task: &TaskId, event_type: EventType, at: Timestamp| Event {
             seq: 1,
             at,
-            board: Some("dotfiles".parse().unwrap()),
+            board: Some("app".parse().unwrap()),
             actor: "t3:other".to_owned(),
             event_type,
             task: Some(task.clone()),

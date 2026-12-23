@@ -3581,7 +3581,7 @@ async fn board_counts_split_ready_auto_work_from_ready_work_for_the_user() {
     assert_eq!(listed[0]["counts"], *counts, "{listed}");
 }
 
-/// dotfiles-48: a pending proposal was claimed and fixed with no verdict. A proposal is
+/// Regression: a pending proposal was claimed and fixed with no verdict. A proposal is
 /// stored not auto on every board, is not ready, and cannot be claimed until accepted.
 #[tokio::test]
 async fn a_pending_proposal_waits_for_a_verdict_before_it_is_work() {
