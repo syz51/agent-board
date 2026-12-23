@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use board_proto::{
-    AgentId, AgentState, AgentStateUpdate, AgentStopRecord, EDIT_OVERLAP_ACTION,
+    AgentId, AgentSource, AgentState, AgentStateUpdate, AgentStopRecord, EDIT_OVERLAP_ACTION,
     LEASE_OVERLAP_ACTION, PATH_CHARS_MAX, Runtime, Snapshot, SnapshotFormat, SnapshotKind,
     T3_LINK_PREFIX, TOUCH_PATHS_MAX, TaskStatus, Timestamp, Touches,
 };
@@ -34,8 +34,8 @@ use crate::acp_runner::{AGENT_BOARD_HOOKS_ENV, BOARD_MANAGED_ENV};
 use crate::client::{Client, RelayFailure, SnapshotQuery, TaskQuery, relay_failure};
 use crate::config::{Config, Home, load_token};
 use crate::identity::{
-    RepoInfo, T3_THREAD_ENV, derive_repo_key, nested_here, parse_rev_parse, resolve_agent,
-    t3_identity_applies,
+    RepoInfo, T3_THREAD_ENV, ancestor_antigravity_pid_here, derive_repo_key, nested_here,
+    parse_rev_parse, resolve_agent, t3_identity_applies,
 };
 use crate::local_db::LocalDb;
 use crate::mcp;
@@ -955,6 +955,10 @@ async fn handle(
         if let Err(err) = state::prune_launched_threads(&home, AGENT_FILE_AGE) {
             tracing::debug!("pruning launched thread records: {err:#}");
         }
+        // Ancestor Antigravity PID -> standalone agent id mappings older than a week.
+        if let Err(err) = state::prune_antigravity_pids(&home, AGENT_FILE_AGE) {
+            tracing::debug!("pruning antigravity pid records: {err:#}");
+        }
     }
     let config = Config::load(&home)?;
     let Ok((server, device)) = config.require_login() else {
@@ -1106,6 +1110,27 @@ async fn handle(
         // Antigravity, subagent hooks would also clobber the parent's `native_ids`,
         // server state, or `AgentLocal` state (or register zombie peers).
         return Ok(Reply::Nothing);
+    }
+    // Standalone Antigravity sessions (`agent.source() == AgentSource::Antigravity`,
+    // non-subagent) hand off their conversation id to the sibling `board mcp` process
+    // spawned at `agy` boot (before `ANTIGRAVITY_CONVERSATION_ID` exists) via the shared
+    // ancestor `agy`/`antigravity` PID.
+    if runtime == Runtime::Antigravity
+        && subagent.is_none()
+        && agent.source() == AgentSource::Antigravity
+    {
+        match event {
+            HookEvent::SessionStart => {
+                record_antigravity_pid_agent(&home, &agent, now).await;
+            }
+            HookEvent::UserPromptSubmit if !is_antigravity_mid_turn(runtime, input, &local) => {
+                record_antigravity_pid_agent(&home, &agent, now).await;
+            }
+            HookEvent::SessionEnd => {
+                clear_antigravity_pid_agent(&home, &agent).await;
+            }
+            _ => {}
+        }
     }
     // Before any return below: the background subagent works on after the turn that
     // launched it ends, which clears what the agent's state knew of that turn; and a local
@@ -2929,6 +2954,36 @@ async fn nested_session(
         state::save_session(home, runtime, session, &local)?;
     }
     Ok(nested)
+}
+
+async fn record_antigravity_pid_agent(home: &Home, agent: &AgentId, now: Timestamp) {
+    let Some(pid) = tokio::task::spawn_blocking(ancestor_antigravity_pid_here)
+        .await
+        .ok()
+        .flatten()
+    else {
+        return;
+    };
+    let record = state::AntigravityPidAgent {
+        agent: agent.clone(),
+        at: now,
+    };
+    if let Err(err) = state::save_antigravity_pid_agent(home, pid, &record) {
+        tracing::debug!("saving antigravity pid mapping for {pid}: {err:#}");
+    }
+}
+
+async fn clear_antigravity_pid_agent(home: &Home, agent: &AgentId) {
+    let Some(pid) = tokio::task::spawn_blocking(ancestor_antigravity_pid_here)
+        .await
+        .ok()
+        .flatten()
+    else {
+        return;
+    };
+    if let Err(err) = state::remove_antigravity_pid_agent_if_matches(home, pid, agent) {
+        tracing::debug!("removing antigravity pid mapping for {pid}: {err:#}");
+    }
 }
 
 /// The directory a hook's tool call runs in: the payload's non-empty `cwd`, else this
