@@ -1131,6 +1131,16 @@ async fn the_relay_absorbs_transient_early_eof_without_tripping_breaker() {
                     return;
                 }
                 let head = String::from_utf8_lossy(&buf[..n]);
+                if head.starts_with("GET /healthz") {
+                    // Reply with `Connection: close` so `keep_warm` does not leave a live
+                    // keep-alive tunnel that bypasses our `/v1/snapshot` inspection below.
+                    let _ = inbound
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: 2\r\n\r\n{}",
+                        )
+                        .await;
+                    return;
+                }
                 if head.starts_with("GET /v1/snapshot")
                     && snapshot_bg.fetch_add(1, Ordering::SeqCst) == 0
                 {
