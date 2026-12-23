@@ -617,6 +617,7 @@ async fn leases_end_with_their_task() {
     const E: &str = "t3:epsilon";
     let t = T::new();
     t.board("app", &[REPO]).await;
+    t.set_parallel_tasks("app", 4).await;
     for agent in [A, B, C, D, E] {
         t.register(agent, Some(REPO), None).await;
     }
@@ -785,6 +786,7 @@ async fn leases_end_on_release_review_done_and_unowned_drop_but_not_for_another_
     const D: &str = "t3:delta";
     let t = T::new();
     t.board("app", &[REPO]).await;
+    t.set_parallel_tasks("app", 4).await;
     for agent in [A, B, C, D] {
         t.register(agent, Some(REPO), None).await;
     }
@@ -924,6 +926,7 @@ async fn lease_created_at_and_touch_overlaps_identify_the_earlier_lease() {
     t.register(A, Some(REPO), None).await;
     t.register(B, Some(REPO), None).await;
     t.board("acme", &[REPO]).await;
+    t.set_parallel_tasks("acme", 2).await;
     let first_task = t.task(A, "acme", "Earlier lease holder").await;
     let second_task = t.task(B, "acme", "Later lease taker").await;
     assert!(t.claim(A, &first_task).await.0.is_success());

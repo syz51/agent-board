@@ -811,7 +811,7 @@ pub(crate) fn stats(cx: &Ctx<'_>, days: u32) -> Result<Stats> {
         tasks_created: count_events("task_created")?,
         tasks_done: count_events("task_done")?,
         claims_refused: cx.db.query_row(
-            "SELECT COUNT(*) FROM claim_refusals WHERE at >= ?1",
+            "SELECT COUNT(*) FROM claim_refusals WHERE at >= ?1 AND kind = 'refused'",
             [from],
             |r| r.get(0),
         )?,

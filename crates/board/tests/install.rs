@@ -62,10 +62,10 @@ fn install_claude_merges_into_existing_settings_without_losing_keys() {
     let pre = v["hooks"]["PreToolUse"].as_array().unwrap();
     assert_eq!(pre.len(), 3, "the user's hook is kept: {pre:?}");
     assert_eq!(pre[1]["matcher"], "Bash");
-    // The launch check of the device limit, with time for T3 to list the threads.
+    // The launch check of paused boards and the device limit, with time for T3 to list the threads.
     assert_eq!(
         pre[2]["matcher"],
-        "mcp__.*__(delegate_task|t3_thread_launch|create_threads)"
+        "Agent|mcp__.*__(delegate_task|t3_thread_launch|create_threads)"
     );
     assert_eq!(pre[2]["hooks"][0]["timeout"], 10);
     for entry in &pre[1..] {
@@ -369,7 +369,7 @@ fn wrapper_settings(launch: bool) -> Value {
     ];
     if launch {
         pre_tool_use.push(json!({
-            "matcher": "mcp__.*__(delegate_task|t3_thread_launch|create_threads)",
+            "matcher": "Agent|mcp__.*__(delegate_task|t3_thread_launch|create_threads)",
             "hooks": wrapper("pre-tool-use")
         }));
     }
@@ -432,7 +432,7 @@ fn install_claude_adds_no_second_entry_beside_wrapper_hooks() {
         .as_array_mut()
         .unwrap()
         .push(json!({
-            "matcher": "mcp__.*__(delegate_task|t3_thread_launch|create_threads)",
+            "matcher": "Agent|mcp__.*__(delegate_task|t3_thread_launch|create_threads)",
             "hooks": [{
                 "type": "command",
                 "command": "/opt/bin/board hook pre-tool-use --runtime claude",
@@ -484,7 +484,7 @@ fn install_check_reports_missing_and_doubled_hooks_without_writing() {
         listed.lines().collect::<Vec<_>>(),
         [
             "runs more than once: SessionStart (matcher `startup|resume|clear|compact`) (1 direct, 1 through a wrapper)",
-            "missing: PreToolUse (matcher `mcp__.*__(delegate_task|t3_thread_launch|create_threads)`)",
+            "missing: PreToolUse (matcher `Agent|mcp__.*__(delegate_task|t3_thread_launch|create_threads)`)",
         ]
     );
     let err = stderr(&out);

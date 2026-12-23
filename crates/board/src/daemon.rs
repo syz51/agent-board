@@ -20686,6 +20686,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                 report_count: 0,
                 effective_priority: None,
                 expedited: false,
+                claim_held: None,
             }
         };
         let files =

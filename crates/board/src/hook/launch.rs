@@ -20,7 +20,10 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::Result;
-use board_proto::{AddNote, AgentId, NoteKind, Runtime, TaskId, TaskStatus, Timestamp};
+use board_proto::{
+    AddNote, AgentId, Board, BoardSlug, BoardStatus, NoteKind, Runtime, TaskId, TaskStatus,
+    Timestamp,
+};
 use chrono::Utc;
 use serde::Serialize;
 use serde_json::Value;
@@ -29,15 +32,25 @@ use super::{HookEvent, Reply, direct_client, nested_session, spawn_token};
 use crate::client::{Client, TaskQuery};
 use crate::config::{Config, Home};
 use crate::daemon::device;
-use crate::identity::{T3_THREAD_ENV, resolve_agent};
+use crate::identity::{RepoInfo, T3_THREAD_ENV, resolve_agent};
 use crate::state;
 
 /// The T3 tools that start a thread, as their MCP server names them.
-const LAUNCH_TOOLS: [&str; 3] = ["delegate_task", "t3_thread_launch", "create_threads"];
+const T3_LAUNCH_TOOLS: [&str; 3] = ["delegate_task", "t3_thread_launch", "create_threads"];
 
-/// What the hook of a launch may take in all: [`device::COUNT_BUDGET`], [`NOTE_BUDGET`] and the
-/// local steps. `board install` gives the hook more than this.
+/// Subagent launch tools (Claude Code `Agent`, Antigravity `invoke_subagent`). Refused on a
+/// paused board; never counted against the T3 device run limit.
+const SUBAGENT_LAUNCH_TOOLS: [&str; 2] = ["Agent", "invoke_subagent"];
+
+/// What the hook of a launch may take in all: [`PAUSE_CHECK_BUDGET`], [`device::COUNT_BUDGET`],
+/// [`NOTE_BUDGET`] and the local steps. `board install` gives the hook more than this.
 pub(super) const BUDGET: Duration = Duration::from_secs(8);
+
+/// How long the server has to answer the paused-board check before the check fails open.
+const PAUSE_CHECK_BUDGET: Duration = Duration::from_secs(2);
+
+/// How long git has to resolve the caller's repo when checking whether its board is paused.
+const REPO_CHECK_BUDGET: Duration = Duration::from_millis(500);
 
 /// How long T3 has to list the running threads; later, the launch runs unchecked, with a
 /// record.
@@ -50,18 +63,103 @@ const UNCHECKED_NOTE_EVERY: chrono::TimeDelta = chrono::TimeDelta::hours(1);
 /// How long the server has to take the note of a refusal; later, the file is the record.
 const NOTE_BUDGET: Duration = Duration::from_secs(2);
 
-/// Whether the tool call of `input` starts a T3 thread.
+/// Strips an MCP server prefix (`mcp__<server>__<tool>` or `mcp_t3-code_<tool>`) when present.
+fn strip_mcp_prefix(tool: &str) -> Option<&str> {
+    tool.strip_prefix("mcp__")
+        .and_then(|t| t.rsplit_once("__"))
+        .map(|(_, name)| name)
+        .or_else(|| tool.strip_prefix("mcp_t3-code_"))
+}
+
+/// Parses `val` as a JSON object when it is already an object or a JSON-stringified object.
+fn parse_object_arg(val: Option<&Value>) -> Option<Value> {
+    match val? {
+        v @ Value::Object(_) => Some(v.clone()),
+        Value::String(s) => match serde_json::from_str::<Value>(s).ok()? {
+            v @ Value::Object(_) => Some(v),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Unwraps a `tool_call({ name, arguments })` payload into `(inner_tool, inner_args)` when
+/// the inner tool is one of [`T3_LAUNCH_TOOLS`].
+fn unwrap_tool_call_launch(args: &Value) -> Option<(String, Value)> {
+    let raw_inner = ["name", "tool_name", "ToolName"]
+        .iter()
+        .find_map(|k| args[*k].as_str())?
+        .trim()
+        .trim_matches('"');
+    let inner = strip_mcp_prefix(raw_inner).unwrap_or(raw_inner);
+    if !T3_LAUNCH_TOOLS.contains(&inner) {
+        return None;
+    }
+    let inner_args = parse_object_arg(args.get("arguments").or_else(|| args.get("Arguments")))
+        .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+    Some((inner.to_owned(), inner_args))
+}
+
+/// Unwraps a T3 thread-launch tool call — direct MCP (`mcp__<server>__<tool>`,
+/// `mcp_t3-code_<tool>`), `tool_call`, or Antigravity `call_mcp_tool` (including nested
+/// `call_mcp_tool` -> `tool_call`) — into `(launch_tool_name, unwrapped_args)`.
+///
+/// Bare unprefixed launch names (`delegate_task` without MCP prefix or wrapper) return `None`.
+fn unwrap_t3_launch(input: &Value) -> Option<(String, Value)> {
+    let tool = input["tool_name"].as_str()?.trim().trim_matches('"');
+    let tool_input = &input["tool_input"];
+    if let Some(name) = strip_mcp_prefix(tool) {
+        if T3_LAUNCH_TOOLS.contains(&name) {
+            return Some((name.to_owned(), tool_input.clone()));
+        }
+        if name == "tool_call" {
+            return unwrap_tool_call_launch(tool_input);
+        }
+        return None;
+    }
+    if tool == "tool_call" {
+        return unwrap_tool_call_launch(tool_input);
+    }
+    if tool == "call_mcp_tool" {
+        let raw_outer = ["ToolName", "tool_name", "name"]
+            .iter()
+            .find_map(|k| tool_input[*k].as_str())?
+            .trim()
+            .trim_matches('"');
+        let outer = strip_mcp_prefix(raw_outer).unwrap_or(raw_outer);
+        let outer_args = parse_object_arg(
+            tool_input
+                .get("Arguments")
+                .or_else(|| tool_input.get("arguments")),
+        )
+        .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+        if T3_LAUNCH_TOOLS.contains(&outer) {
+            return Some((outer.to_owned(), outer_args));
+        }
+        if outer == "tool_call" {
+            return unwrap_tool_call_launch(&outer_args);
+        }
+    }
+    None
+}
+
+/// Whether the tool call of `input` starts a T3 thread (subject to both paused-board and
+/// device-limit checks).
+fn is_t3_launch(input: &Value) -> bool {
+    unwrap_t3_launch(input).is_some()
+}
+
+/// Whether the tool call of `input` starts a subagent (`Agent`, `invoke_subagent`), subject
+/// to the paused-board check only.
+fn is_subagent_launch(input: &Value) -> bool {
+    input["tool_name"]
+        .as_str()
+        .is_some_and(|tool| SUBAGENT_LAUNCH_TOOLS.contains(&tool))
+}
+
+/// Whether the tool call of `input` starts a T3 thread or a subagent.
 pub(super) fn is_launch(input: &Value) -> bool {
-    let Some(tool) = input["tool_name"].as_str() else {
-        return false;
-    };
-    if let Some((_, name)) = tool.strip_prefix("mcp__").and_then(|t| t.rsplit_once("__")) {
-        return LAUNCH_TOOLS.contains(&name);
-    }
-    if let Some(rest) = tool.strip_prefix("mcp_t3-code_") {
-        return LAUNCH_TOOLS.contains(&rest);
-    }
-    false
+    is_t3_launch(input) || is_subagent_launch(input)
 }
 
 /// The T3 environment a call or one thread of its list names, when it names one.
@@ -154,7 +252,32 @@ struct Refused<'a> {
     input: &'a Value,
 }
 
-/// Decides the launch of `input`: lets it run, or refuses it with a record.
+/// The record of a launch refused because a board is paused, as the file keeps it.
+#[derive(Debug, Serialize)]
+struct PauseRefused<'a> {
+    at: Timestamp,
+    cause: &'a str,
+    board: &'a str,
+    device: &'a str,
+    thread: Option<&'a str>,
+    session: Option<&'a str>,
+    tool: &'a str,
+    tool_use: Option<&'a str>,
+    input: &'a Value,
+}
+
+/// One more refusal for a paused board of a call whose record is kept already.
+#[derive(Debug, Serialize)]
+struct PauseAgain<'a> {
+    at: Timestamp,
+    cause: &'a str,
+    board: &'a str,
+    tool_use: Option<&'a str>,
+}
+
+/// Decides the launch of `input`: refuses it on a paused board (for T3 threads and
+/// subagents) or past the device run limit (for T3 threads), writing its Trail Rule record
+/// before refusing.
 pub(super) async fn check(
     home: &Home,
     runtime: Runtime,
@@ -165,10 +288,48 @@ pub(super) async fn check(
     let Ok((server, device_name)) = config.require_login() else {
         return Ok(Reply::Nothing);
     };
-    let limit = device::effective_run_limit(&config);
     let session = input["session_id"].as_str().filter(|s| !s.is_empty());
+    #[allow(clippy::disallowed_methods)] // hook wall-clock boundary
+    let at = Utc::now();
+    let thread = std::env::var(T3_THREAD_ENV).ok();
+    let thread = thread.as_deref().map(str::trim).filter(|t| !t.is_empty());
+    let tool = input["tool_name"].as_str().unwrap_or_default();
+    let tool_use = input["tool_use_id"].as_str().filter(|s| !s.is_empty());
+
+    let unwrapped_t3 = unwrap_t3_launch(input);
+    let call_args = unwrapped_t3
+        .as_ref()
+        .map_or(&input["tool_input"], |(_, args)| args);
+
+    if let Some(reply) = check_paused(
+        home,
+        &config,
+        server,
+        device_name.as_str(),
+        runtime,
+        explicit_agent,
+        input,
+        call_args,
+        at,
+        thread,
+        session,
+        tool,
+        tool_use,
+    )
+    .await?
+    {
+        return Ok(reply);
+    }
+
+    // Subagents (`Agent`, `invoke_subagent`) run inside this session and are subject to the
+    // paused-board check only, not the T3 device run limit.
+    if unwrapped_t3.is_none() {
+        return Ok(Reply::Nothing);
+    }
+
+    let limit = device::effective_run_limit(&config);
     let local = local_environment(home, runtime, session);
-    let asked = threads_asked(&input["tool_input"], local.as_deref());
+    let asked = threads_asked(call_args, local.as_deref());
     if asked == 0 {
         return Ok(Reply::Nothing);
     }
@@ -186,18 +347,12 @@ pub(super) async fn check(
             Some(format!("T3 listed no threads within {COUNT_BUDGET:?}")),
         ),
     };
-    #[allow(clippy::disallowed_methods)] // hook wall-clock boundary
-    let at = Utc::now();
-    let thread = std::env::var(T3_THREAD_ENV).ok();
-    let thread = thread.as_deref().map(str::trim).filter(|t| !t.is_empty());
-    let tool = input["tool_name"].as_str().unwrap_or_default();
-    let tool_use = input["tool_use_id"].as_str().filter(|s| !s.is_empty());
     if device::fits(running.len(), asked, limit) {
         let Some(cause) = unknown else {
             return Ok(Reply::Nothing);
         };
         // The launch runs: the threads T3 did count leave it room. Its record comes first.
-        let title = title(&input["tool_input"]);
+        let title = title(call_args);
         let record = Unchecked {
             at,
             cause: &cause,
@@ -283,7 +438,7 @@ pub(super) async fn check(
     };
     // Before the refusal: a call that is not kept is not refused.
     let file = state::save_refused_launch(home, &name, &record)?;
-    let text = note_text(&load, tool, title(&input["tool_input"]), thread, &file);
+    let text = note_text(&load, tool, title(call_args), thread, &file);
     let noted = tokio::time::timeout(
         NOTE_BUDGET,
         note(home, server, runtime, explicit_agent, input, text),
@@ -341,7 +496,225 @@ fn load(device: &str, limit: usize, running: usize, asked: usize) -> String {
     format!("device {device} has {running} of {limit} agent turns running and {asks}")
 }
 
-/// The title the call gives its thread, or the titles of `create_threads`' list.
+/// Checks whether a paused board holds this launcher, refusing the launch with a Trail Rule
+/// file under `$BOARD_HOME/state/refused-launches/` and a note on the launcher's `doing` task.
+/// Fails open if the server is unreachable or times out.
+#[allow(clippy::too_many_arguments)]
+async fn check_paused(
+    home: &Home,
+    config: &Config,
+    server: &str,
+    device_name: &str,
+    runtime: Runtime,
+    explicit_agent: Option<&str>,
+    input: &Value,
+    call_args: &Value,
+    at: Timestamp,
+    thread: Option<&str>,
+    session: Option<&str>,
+    tool: &str,
+    tool_use: Option<&str>,
+) -> Result<Option<Reply>> {
+    let nested = nested_session(
+        home,
+        HookEvent::PreToolUse,
+        runtime,
+        session,
+        explicit_agent,
+    )
+    .await?;
+    let env = |name: &str| std::env::var(name).ok();
+    let agent = resolve_agent(explicit_agent, env, session.map(|s| (runtime, s)), nested)?;
+    let local_agent = agent.as_ref().map(|a| state::load_agent(home, a));
+    // T3 scheduled-task threads are exempt from board pause holds (`docs/DESIGN.md`).
+    let scheduled = local_agent.as_ref().is_some_and(|l| l.scheduled_thread)
+        || thread
+            .map(str::to_owned)
+            .or_else(|| {
+                agent
+                    .as_ref()
+                    .and_then(|a| a.as_str().strip_prefix("t3:").map(str::to_owned))
+            })
+            .zip(super::t3_state_db_path(config))
+            .is_some_and(|(tid, db)| crate::runner::is_t3_scheduled_thread(&db, &tid));
+    if scheduled {
+        return Ok(None);
+    }
+    let Some(client) = client_opt(home, server, agent.as_ref()).await? else {
+        return Ok(None);
+    };
+    let boards = match tokio::time::timeout(PAUSE_CHECK_BUDGET, client.boards()).await {
+        Ok(Ok(boards)) => boards,
+        Ok(Err(err)) => {
+            tracing::debug!("launch pause check: failed to list boards: {err:#}");
+            return Ok(None);
+        }
+        Err(_) => {
+            tracing::debug!(
+                "launch pause check: listing boards timed out after {PAUSE_CHECK_BUDGET:?}"
+            );
+            return Ok(None);
+        }
+    };
+    let paused_boards: Vec<&Board> = boards
+        .iter()
+        .filter(|b| b.status == BoardStatus::Paused)
+        .collect();
+    if paused_boards.is_empty() {
+        return Ok(None);
+    }
+    let doing = match &agent {
+        Some(agent) => match tokio::time::timeout(
+            PAUSE_CHECK_BUDGET,
+            client.tasks(&TaskQuery {
+                owner: Some(agent.clone()),
+                status: Some(TaskStatus::Doing),
+                ..TaskQuery::default()
+            }),
+        )
+        .await
+        {
+            Ok(Ok(tasks)) => tasks,
+            _ => Vec::new(),
+        },
+        None => Vec::new(),
+    };
+    let paused = find_paused_board(
+        &boards,
+        &paused_boards,
+        agent.as_ref(),
+        local_agent.as_ref(),
+        &doing,
+        input,
+    )
+    .await;
+    let Some(paused) = paused else {
+        return Ok(None);
+    };
+    let since = paused
+        .paused_at
+        .map(|t| format!(" since {}", t.format("%Y-%m-%d %H:%MZ")))
+        .unwrap_or_default();
+    let cause = format!("board {} is paused{since}", paused.slug);
+    let name = record_name(session, tool, &input["tool_input"]);
+    let again = PauseAgain {
+        at,
+        cause: &cause,
+        board: paused.slug.as_str(),
+        tool_use,
+    };
+    if let Some(file) = state::repeat_refused_launch(home, &name, &again)? {
+        return Ok(Some(Reply::Deny(format!(
+            "Board {} is paused, so this launch was refused again: {cause}. Nothing is lost: the \
+             whole call is kept in {}, and this refusal is added to it. Wait until the board \
+             resumes (`board resume {}`) and make the same call again. Do not start the thread \
+             or subagent another way.",
+            paused.slug,
+            file.display(),
+            paused.slug
+        ))));
+    }
+    let record = PauseRefused {
+        at,
+        cause: &cause,
+        board: paused.slug.as_str(),
+        device: device_name,
+        thread,
+        session,
+        tool,
+        tool_use,
+        input: &input["tool_input"],
+    };
+    // Before the refusal: a call that is not kept is not refused.
+    let file = state::save_refused_launch(home, &name, &record)?;
+    let note_task = doing
+        .iter()
+        .find(|t| t.board == paused.slug)
+        .or_else(|| doing.first());
+    let noted = if let (Some(agent), Some(task)) = (agent, note_task) {
+        let text = pause_note_text(&cause, tool, title(call_args), thread, &file);
+        let body = AddNote {
+            agent,
+            kind: NoteKind::Note,
+            text,
+        };
+        match tokio::time::timeout(NOTE_BUDGET, client.add_note(&task.id, &body)).await {
+            Ok(Ok(note)) => Some((task.id.clone(), note.id)),
+            Ok(Err(err)) => {
+                tracing::debug!("launch pause check: no note of the refusal: {err:#}");
+                None
+            }
+            Err(_) => {
+                tracing::debug!(
+                    "launch pause check: no note of the refusal within {NOTE_BUDGET:?}"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    Ok(Some(Reply::Deny(pause_refusal(
+        &paused.slug,
+        &cause,
+        &file,
+        noted.as_ref(),
+    ))))
+}
+
+/// Identifies the paused board holding this launcher, if any:
+/// 1. the board of a task the agent currently has in `doing`,
+/// 2. a paused board the agent coordinates,
+/// 3. a paused board that held the agent on its latest snapshot (covering delegated children),
+/// 4. a paused board covering the caller's git repository (when no active board covers it).
+async fn find_paused_board<'a>(
+    all_boards: &'a [Board],
+    paused_boards: &[&'a Board],
+    agent: Option<&AgentId>,
+    local_agent: Option<&state::AgentLocal>,
+    doing: &[board_proto::Task],
+    input: &Value,
+) -> Option<&'a Board> {
+    for task in doing {
+        if let Some(&board) = paused_boards.iter().find(|b| b.slug == task.board) {
+            return Some(board);
+        }
+    }
+    if let Some(agent) = agent
+        && let Some(&board) = paused_boards
+            .iter()
+            .find(|b| b.coordinator.as_ref() == Some(agent))
+    {
+        return Some(board);
+    }
+    if let Some(local) = local_agent {
+        for slug in &local.held_by {
+            if let Some(&board) = paused_boards.iter().find(|b| &b.slug == slug) {
+                return Some(board);
+            }
+        }
+    }
+    let cwd = super::input_cwd(input);
+    let repo_key = tokio::time::timeout(
+        REPO_CHECK_BUDGET,
+        tokio::task::spawn_blocking(move || RepoInfo::detect(&cwd).key),
+    )
+    .await
+    .ok()
+    .and_then(std::result::Result::ok)
+    .flatten();
+    if let Some(key) = repo_key {
+        let has_active = all_boards
+            .iter()
+            .any(|b| b.status == BoardStatus::Active && b.repos.contains(&key));
+        if !has_active && let Some(&board) = paused_boards.iter().find(|b| b.repos.contains(&key)) {
+            return Some(board);
+        }
+    }
+    None
+}
+
+/// The title the call gives its thread or subagent, or the titles of `create_threads`' list.
 fn title(call: &Value) -> String {
     match call["threads"].as_array() {
         Some(threads) => threads
@@ -349,7 +722,12 @@ fn title(call: &Value) -> String {
             .filter_map(|t| t["title"].as_str())
             .collect::<Vec<_>>()
             .join("; "),
-        None => call["title"].as_str().unwrap_or_default().to_owned(),
+        None => call["title"]
+            .as_str()
+            .or_else(|| call["description"].as_str())
+            .or_else(|| call["Role"].as_str())
+            .unwrap_or_default()
+            .to_owned(),
     }
 }
 
@@ -393,6 +771,39 @@ fn note_text(load: &str, tool: &str, title: String, thread: Option<&str>, file: 
     format!(
         "The device limit refused a launch{thread}: {load}. Tool {tool}, title \"{title}\". \
          The whole call is kept on the device in {}.",
+        file.display()
+    )
+}
+
+fn pause_note_text(
+    cause: &str,
+    tool: &str,
+    title: String,
+    thread: Option<&str>,
+    file: &Path,
+) -> String {
+    let title = cut(&title, TITLE_CHARS);
+    let thread = thread.map_or_else(String::new, |t| format!(" from thread {t}"));
+    format!(
+        "A paused board refused a launch{thread}: {cause}. Tool {tool}, title \"{title}\". \
+         The whole call is kept on the device in {}.",
+        file.display()
+    )
+}
+
+fn pause_refusal(
+    board: &BoardSlug,
+    cause: &str,
+    file: &Path,
+    noted: Option<&(TaskId, i64)>,
+) -> String {
+    let noted = noted.map_or_else(String::new, |(task, note)| {
+        format!(" Note #{note} on {task} records the refusal.")
+    });
+    format!(
+        "Board {board} is paused, so this launch was refused: {cause}. Nothing is lost: the \
+         whole call is kept in {}.{noted} Wait until the board resumes (`board resume {board}`) \
+         and make the same call again. Do not start the thread or subagent another way.",
         file.display()
     )
 }
@@ -455,9 +866,10 @@ async fn note(
     Ok(Some((task.id.clone(), note.id)))
 }
 
-/// The hook's client for `agent`: through the device daemon's relay, else with the device
-/// token; none when the device has no token.
-async fn client(home: &Home, server: &str, agent: &AgentId) -> Result<Option<Client>> {
+/// The hook's client for `agent` (or anonymous device client when `agent` is `None`):
+/// through the device daemon's relay, else with the device token; none when the device has
+/// no token.
+async fn client_opt(home: &Home, server: &str, agent: Option<&AgentId>) -> Result<Option<Client>> {
     let socket = std::env::var_os("BOARD_TOKEN")
         .is_none_or(|t| t.is_empty())
         .then(|| crate::relay::safe_socket(home))
@@ -465,14 +877,18 @@ async fn client(home: &Home, server: &str, agent: &AgentId) -> Result<Option<Cli
     if let Some(socket) = &socket
         && let Some(client) = crate::relay::connect(socket, server).await
     {
-        return Ok(Some(client.with_agent(Some(agent.clone()))));
+        return Ok(Some(client.with_agent(agent.cloned())));
     }
     let Some(token) = spawn_token(home).await?? else {
         return Ok(None);
     };
     let connects = std::sync::Arc::default();
-    let client = direct_client(server, token, Some(agent.clone()), &connects)?;
+    let client = direct_client(server, token, agent.cloned(), &connects)?;
     Ok(Some(client.with_timeout(NOTE_BUDGET)))
+}
+
+async fn client(home: &Home, server: &str, agent: &AgentId) -> Result<Option<Client>> {
+    client_opt(home, server, Some(agent)).await
 }
 
 #[cfg(test)]
@@ -486,14 +902,110 @@ mod tests {
         let call = |tool: &str, input: Value| json!({"tool_name": tool, "tool_input": input});
         for tool in ["delegate_task", "t3_thread_launch", "create_threads"] {
             let tool = format!("mcp__t3-code__{tool}");
+            assert!(is_t3_launch(&call(&tool, json!({"title": "x"}))), "{tool}");
             assert!(is_launch(&call(&tool, json!({"title": "x"}))), "{tool}");
         }
         // Any name of the T3 server counts; other tools and other servers' tools do not.
-        assert!(is_launch(&call("mcp__t3__delegate_task", json!({}))));
+        assert!(is_t3_launch(&call("mcp__t3__delegate_task", json!({}))));
+        assert!(is_t3_launch(&call(
+            "mcp_t3-code_t3_thread_launch",
+            json!({})
+        )));
         assert!(!is_launch(&call("mcp__t3-code__t3_thread_send", json!({}))));
         assert!(!is_launch(&call("delegate_task", json!({}))));
-        assert!(!is_launch(&call("Agent", json!({}))));
+        // Subagent launch tools are checked for board pause, not the T3 device run limit.
+        assert!(is_launch(&call("Agent", json!({}))));
+        assert!(!is_t3_launch(&call("Agent", json!({}))));
+        assert!(is_launch(&call("invoke_subagent", json!({}))));
+        assert!(!is_t3_launch(&call("invoke_subagent", json!({}))));
         assert!(!is_launch(&json!({})));
+    }
+
+    #[test]
+    fn call_mcp_tool_and_tool_call_wrappers_are_recognized_and_unwrapped() {
+        let call = |tool: &str, input: Value| json!({"tool_name": tool, "tool_input": input});
+
+        // Antigravity `call_mcp_tool` wrapping each T3 launch tool.
+        for tool in ["t3_thread_launch", "delegate_task", "create_threads"] {
+            let input = call(
+                "call_mcp_tool",
+                json!({
+                    "ServerName": "t3-code",
+                    "ToolName": tool,
+                    "Arguments": { "title": format!("Launch {tool}") }
+                }),
+            );
+            assert!(is_t3_launch(&input), "{tool}");
+            assert!(is_launch(&input), "{tool}");
+            let (inner, args) = unwrap_t3_launch(&input).expect("unwrapped");
+            assert_eq!(inner, tool);
+            assert_eq!(title(&args), format!("Launch {tool}"));
+        }
+
+        // `tool_call` (direct, `mcp__*__tool_call`, `mcp_t3-code_tool_call`, and nested inside `call_mcp_tool`).
+        for wrapper in [
+            call(
+                "tool_call",
+                json!({
+                    "name": "delegate_task",
+                    "arguments": { "title": "Direct tool_call", "environmentId": "env-2" }
+                }),
+            ),
+            call(
+                "mcp__t3-code__tool_call",
+                json!({
+                    "name": "t3_thread_launch",
+                    "arguments": { "title": "MCP tool_call", "environmentId": "env-2" }
+                }),
+            ),
+            call(
+                "mcp_t3-code_tool_call",
+                json!({
+                    "name": "t3_thread_launch",
+                    "arguments": { "title": "Underscore tool_call", "environmentId": "env-2" }
+                }),
+            ),
+            call(
+                "call_mcp_tool",
+                json!({
+                    "ToolName": "tool_call",
+                    "Arguments": "{\"name\":\"create_threads\",\"arguments\":{\"threads\":[{\"title\":\"A\"},{\"title\":\"B\",\"environmentId\":\"env-2\"}]}}"
+                }),
+            ),
+        ] {
+            assert!(is_t3_launch(&wrapper), "{wrapper}");
+            let (_, args) = unwrap_t3_launch(&wrapper).expect("unwrapped");
+            assert!(!title(&args).is_empty(), "{wrapper}: {args}");
+        }
+
+        // Unwrapped `threads_asked` and `title` work on `call_mcp_tool` -> `create_threads`.
+        let wrapped_create = call(
+            "call_mcp_tool",
+            json!({
+                "tool_name": "create_threads",
+                "arguments": {
+                    "threads": [
+                        { "title": "Local 1" },
+                        { "title": "Remote", "target": { "environmentId": "env-2" } },
+                        { "title": "Local 2", "target": { "environmentId": "env-1" } }
+                    ]
+                }
+            }),
+        );
+        let (inner, args) = unwrap_t3_launch(&wrapped_create).expect("unwrapped");
+        assert_eq!(inner, "create_threads");
+        assert_eq!(threads_asked(&args, Some("env-1")), 2);
+        assert_eq!(title(&args), "Local 1; Remote; Local 2");
+
+        // Non-launch tools inside wrappers are NOT treated as launches.
+        assert!(!is_launch(&call(
+            "call_mcp_tool",
+            json!({"ToolName": "task_add", "Arguments": {"title": "x"}})
+        )));
+        assert!(!is_launch(&call(
+            "tool_call",
+            json!({"name": "t3_thread_send", "arguments": {"threadId": "t1"}})
+        )));
     }
 
     #[test]

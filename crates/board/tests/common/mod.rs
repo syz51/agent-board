@@ -643,6 +643,7 @@ pub fn task_fixture(id: &str, title: &str) -> Task {
         report_count: 0,
         effective_priority: None,
         expedited: false,
+        claim_held: None,
         created_at: at(),
         updated_at: at(),
     }

@@ -771,3 +771,68 @@ fn device_heartbeat_t3_list_holds_is_strictly_additive() {
         serde_json::from_value(serde_json::to_value(&held).unwrap()).unwrap();
     assert_eq!(round_trip, held);
 }
+
+#[test]
+fn task_claim_held_and_claim_override_limit_are_strictly_additive() {
+    let ts = "2026-11-06T12:00:00Z";
+    let legacy_task: Task = serde_json::from_value(json!({
+        "id": "app-1",
+        "board": "app",
+        "parent": null,
+        "title": "Legacy",
+        "body": "",
+        "acceptance": "",
+        "status": "open",
+        "priority": "p2",
+        "blocked_reason": null,
+        "owner": null,
+        "owner_stale": false,
+        "blockers": [],
+        "ready": true,
+        "auto": true,
+        "created_by": "t3:a",
+        "version": 1,
+        "created_at": ts,
+        "updated_at": ts,
+    }))
+    .expect("legacy Task without claim_held must deserialize");
+    assert_eq!(legacy_task.claim_held, None);
+    assert!(
+        serde_json::to_value(&legacy_task)
+            .unwrap()
+            .get("claim_held")
+            .is_none(),
+        "None claim_held must be omitted"
+    );
+
+    let mut held_task = legacy_task;
+    held_task.claim_held = Some("board app is paused".to_owned());
+    let encoded_task = serde_json::to_value(&held_task).unwrap();
+    assert_eq!(encoded_task["claim_held"], "board app is paused");
+    assert_eq!(
+        serde_json::from_value::<Task>(encoded_task).unwrap(),
+        held_task
+    );
+
+    let legacy_claim: ClaimTask =
+        serde_json::from_value(json!({ "agent": "t3:a" })).expect("legacy ClaimTask");
+    assert!(!legacy_claim.override_limit);
+    assert!(
+        serde_json::to_value(&legacy_claim)
+            .unwrap()
+            .get("override_limit")
+            .is_none(),
+        "false override_limit must be omitted"
+    );
+
+    let override_claim = ClaimTask {
+        override_limit: true,
+        ..legacy_claim
+    };
+    let encoded_claim = serde_json::to_value(&override_claim).unwrap();
+    assert_eq!(encoded_claim["override_limit"], true);
+    assert_eq!(
+        serde_json::from_value::<ClaimTask>(encoded_claim).unwrap(),
+        override_claim
+    );
+}

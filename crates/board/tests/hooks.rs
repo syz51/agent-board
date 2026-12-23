@@ -5147,7 +5147,14 @@ fn a_launch_runs_while_the_device_has_a_free_slot() {
     let (reply, text) = e.hook("pre-tool-use", "claude", one);
     assert_eq!((reply, text.as_str()), (None, ""), "{}", e.ran());
     assert!(refused_launches(&e).is_empty());
-    assert!(e.stub.requests().is_empty(), "{}", e.ran());
+    assert!(
+        e.stub
+            .requests()
+            .iter()
+            .all(|r| r.method == "GET" && r.path == "/v1/boards"),
+        "{}",
+        e.ran()
+    );
     let asked = std::fs::read_to_string(&log).unwrap();
     assert!(asked.contains("thread list --json --project"), "{asked}");
 
@@ -5624,7 +5631,407 @@ fn a_launch_runs_when_the_check_cannot_count_or_keep_it() {
         stdout(&out),
         e.ran()
     );
-    assert!(e.stub.requests().is_empty(), "{}", e.ran());
+    assert!(
+        e.stub
+            .requests()
+            .iter()
+            .all(|r| r.method == "GET" && r.path == "/v1/boards"),
+        "{}",
+        e.ran()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn paused_board_launch_hook_refuses_t3_delegate_agent_and_invoke_subagent_and_keeps_call() {
+    let paused_board = |slug: &str| {
+        let mut board = board_fixture(slug, &[]);
+        board.status = board_proto::BoardStatus::Paused;
+        board.paused_at = Some(at());
+        board
+    };
+
+    // 1. Claude runtime: t3_thread_launch, delegate_task, and Agent are all refused when the
+    //    agent's doing task is on a paused board. Each keeps its full call in
+    //    $BOARD_HOME/state/refused-launches/, posts a note on the doing task naming the file,
+    //    and names both the file and the note in the refusal.
+    for (tool, call, expected_title) in [
+        (
+            "mcp__t3-code__t3_thread_launch",
+            json!({"title": "Launch child", "message": "Do work."}),
+            "Launch child",
+        ),
+        (
+            "mcp__t3-code__delegate_task",
+            json!({"title": "Delegate work", "task": "Implement feature."}),
+            "Delegate work",
+        ),
+        (
+            "Agent",
+            json!({"description": "Explore codebase", "prompt": "Find all callers."}),
+            "Explore codebase",
+        ),
+    ] {
+        let e = env();
+        e.stub.on("GET /v1/boards", vec![paused_board("factory")]);
+        let mut doing = task_fixture("factory-4", "Paused work");
+        doing.status = TaskStatus::Doing;
+        e.stub.on("GET /v1/tasks", vec![doing]);
+        e.stub.on(
+            "POST /v1/tasks/factory-4/notes",
+            json!({
+                "id": 91, "task": "factory-4", "agent": CLAUDE_AGENT, "kind": "note",
+                "text": "x", "at": at(),
+            }),
+        );
+
+        let (reply, _) = e.hook("pre-tool-use", "claude", launch(&e, tool, call.clone()));
+        let out = &reply.unwrap_or_else(|| panic!("no refusal for {tool}\n{}", e.ran()))["hookSpecificOutput"];
+        assert_eq!(out["hookEventName"], "PreToolUse", "{tool}");
+        assert_eq!(out["permissionDecision"], "deny", "{tool}");
+        let reason = out["permissionDecisionReason"].as_str().unwrap();
+        assert!(
+            reason.contains("factory") && reason.contains("paused"),
+            "{tool}: {reason}"
+        );
+        assert!(
+            reason.contains("Note #91 on factory-4 records the refusal."),
+            "{tool}: {reason}"
+        );
+
+        // Full call kept in $BOARD_HOME/state/refused-launches/<hash>.json.
+        let kept = refused_launches(&e);
+        assert_eq!(kept.len(), 1, "{tool}");
+        assert_eq!(kept[0]["input"], call, "{tool}");
+        assert_eq!(kept[0]["board"], "factory", "{tool}");
+        assert_eq!(kept[0]["tool"], tool, "{tool}");
+        assert!(
+            kept[0]["at"].is_string() && kept[0]["cause"].is_string(),
+            "{tool}"
+        );
+        let file = std::fs::read_dir(e.home.join("state/refused-launches"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert!(
+            reason.contains(file.to_str().unwrap()),
+            "{tool}: refusal must name file {}: {reason}",
+            file.display()
+        );
+
+        // Note on the launcher's doing task names the paused board, title, and file.
+        let notes = e.stub.requests_to("POST /v1/tasks/factory-4/notes");
+        assert_eq!(notes.len(), 1, "{tool}");
+        let note_text = notes[0].body["text"].as_str().unwrap();
+        assert!(
+            note_text.contains("factory") && note_text.contains("paused"),
+            "{note_text}"
+        );
+        assert!(note_text.contains(expected_title), "{note_text}");
+        assert!(note_text.contains(file.to_str().unwrap()), "{note_text}");
+
+        // Repeating the exact same call appends to `again` in the same file with no second note.
+        let (reply2, _) = e.hook("pre-tool-use", "claude", launch(&e, tool, call.clone()));
+        assert_eq!(
+            reply2.unwrap()["hookSpecificOutput"]["permissionDecision"],
+            "deny",
+            "{tool} repeat"
+        );
+        assert_eq!(refused_launches(&e).len(), 1, "{tool} repeat");
+        assert_eq!(
+            refused_launches(&e)[0]["again"].as_array().unwrap().len(),
+            1,
+            "{tool} repeat"
+        );
+        assert_eq!(
+            e.stub.requests_to("POST /v1/tasks/factory-4/notes").len(),
+            1,
+            "{tool} repeat must not add a second note"
+        );
+    }
+
+    // 2. Antigravity runtime: `invoke_subagent` on a paused board is denied with full call kept.
+    let e = env();
+    e.stub.on("GET /v1/boards", vec![paused_board("factory")]);
+    let mut doing = task_fixture("factory-4", "Paused AGY work");
+    doing.status = TaskStatus::Doing;
+    e.stub.on("GET /v1/tasks", vec![doing]);
+    e.stub.on(
+        "POST /v1/tasks/factory-4/notes",
+        json!({
+            "id": 92, "task": "factory-4", "agent": AGY_AGENT, "kind": "note",
+            "text": "x", "at": at(),
+        }),
+    );
+    let agy_call = json!({"TypeName": "self", "Role": "Code Auditor", "Prompt": "Audit diff."});
+    let (reply, _) = e.hook(
+        "pre-tool-use",
+        "antigravity",
+        agy_base(
+            &e,
+            "PreToolUse",
+            json!({
+                "toolCall": {
+                    "id": "call-sub-1",
+                    "name": "invoke_subagent",
+                    "args": agy_call,
+                }
+            }),
+        ),
+    );
+    let reply = reply.expect("Antigravity deny reply");
+    assert_eq!(reply["decision"], "deny", "{reply}");
+    let reason = reply["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("factory") && reason.contains("paused"),
+        "{reason}"
+    );
+    assert!(reason.contains("Note #92 on factory-4"), "{reason}");
+    let kept = refused_launches(&e);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0]["input"], agy_call);
+    assert_eq!(kept[0]["tool"], "invoke_subagent");
+
+    // 3. On an active board, subagents (`Agent`, `invoke_subagent`) are NOT blocked even when
+    //    the device is at its T3 run limit.
+    let e = env();
+    device_with_turns(&e, 1, &["thread-a"]);
+    e.stub
+        .on("GET /v1/boards", vec![board_fixture("factory", &[])]);
+    let (reply, text) = e.hook(
+        "pre-tool-use",
+        "claude",
+        launch(
+            &e,
+            "Agent",
+            json!({"description": "Quick search", "prompt": "Search."}),
+        ),
+    );
+    assert_eq!((reply, text.as_str()), (None, ""), "{}", e.ran());
+    assert!(refused_launches(&e).is_empty());
+}
+
+#[test]
+fn paused_board_launch_hook_respects_held_by_slugs_prefers_paused_task_and_unwraps_wrappers() {
+    let paused_board = |slug: &str| {
+        let mut board = board_fixture(slug, &[]);
+        board.status = board_proto::BoardStatus::Paused;
+        board.paused_at = Some(at());
+        board
+    };
+
+    // 1. An agent with `local_agent.held = true` on an active board (e.g. usage hard-line
+    //    hold or coordinator stand-down on `active`) is NOT refused when an unrelated board
+    //    `paused-other` is paused.
+    for stood_down_only in [false, true] {
+        let e = env();
+        e.agent_ok();
+        let mut snap = snapshot_fixture(SnapshotKind::Delta, "hold: active", 2);
+        snap.held_by = vec!["active".parse().unwrap()];
+        if stood_down_only {
+            snap.stood_down = vec![board_proto::StoodDownHold {
+                board: "active".parse().unwrap(),
+                reason: "another coordinator took over".to_owned(),
+            }];
+        } else {
+            snap.held_for_usage = true;
+        }
+        e.stub.on("GET /v1/snapshot", snap);
+        prompt(&e, "keep working on active");
+
+        e.stub.on(
+            "GET /v1/boards",
+            vec![board_fixture("active", &[]), paused_board("paused-other")],
+        );
+        let mut active_task = task_fixture("active-1", "Active work");
+        active_task.board = "active".parse().unwrap();
+        active_task.status = TaskStatus::Doing;
+        e.stub.on("GET /v1/tasks", vec![active_task]);
+
+        let (reply, text) = e.hook(
+            "pre-tool-use",
+            "claude",
+            launch(
+                &e,
+                "mcp__t3-code__t3_thread_launch",
+                json!({"title": "Active child", "message": "Do active work."}),
+            ),
+        );
+        assert_eq!(
+            (reply, text.as_str()),
+            (None, ""),
+            "stood_down_only={stood_down_only}: unrelated paused board must not refuse active-board launch"
+        );
+        assert!(refused_launches(&e).is_empty());
+    }
+
+    // 2. Delegated child with `local_agent.held_by = ["paused-b"]` (when both `paused-a` and
+    //    `paused-b` are paused and the child has no doing tasks) is refused citing `paused-b`,
+    //    not `paused-a`.
+    {
+        let e = env();
+        e.agent_ok();
+        let mut snap = snapshot_fixture(SnapshotKind::Delta, "hold: paused-b", 3);
+        snap.held_by = vec!["paused-b".parse().unwrap()];
+        e.stub.on("GET /v1/snapshot", snap);
+        prompt(&e, "delegated child turn");
+
+        e.stub.on(
+            "GET /v1/boards",
+            vec![paused_board("paused-a"), paused_board("paused-b")],
+        );
+        e.stub.on("GET /v1/tasks", Vec::<board_proto::Task>::new());
+
+        let (reply, _) = e.hook(
+            "pre-tool-use",
+            "claude",
+            launch(
+                &e,
+                "mcp__t3-code__t3_thread_launch",
+                json!({"title": "Grandchild", "message": "More work."}),
+            ),
+        );
+        let reason = reply.expect("refusal")["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            reason.contains("paused-b") && !reason.contains("paused-a"),
+            "must cite paused-b from held_by, not paused_boards.first(): {reason}"
+        );
+    }
+
+    // 3. When the agent has doing tasks on both an active board (first) and the paused board
+    //    (second), `check_paused` posts the refusal note on the paused board's doing task.
+    {
+        let e = env();
+        e.stub.on(
+            "GET /v1/boards",
+            vec![board_fixture("active", &[]), paused_board("factory")],
+        );
+        let mut active_task = task_fixture("active-1", "Active work");
+        active_task.board = "active".parse().unwrap();
+        active_task.status = TaskStatus::Doing;
+        let mut paused_task = task_fixture("factory-4", "Paused work");
+        paused_task.board = "factory".parse().unwrap();
+        paused_task.status = TaskStatus::Doing;
+        e.stub.on("GET /v1/tasks", vec![active_task, paused_task]);
+        e.stub.on(
+            "POST /v1/tasks/factory-4/notes",
+            json!({
+                "id": 95, "task": "factory-4", "agent": CLAUDE_AGENT, "kind": "note",
+                "text": "x", "at": at(),
+            }),
+        );
+
+        let (reply, _) = e.hook(
+            "pre-tool-use",
+            "claude",
+            launch(
+                &e,
+                "Agent",
+                json!({"description": "Subagent", "prompt": "Search."}),
+            ),
+        );
+        let reason = reply.expect("refusal")["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            reason.contains("Note #95 on factory-4"),
+            "must prefer doing task on paused.slug: {reason}"
+        );
+        assert!(
+            e.stub
+                .requests_to("POST /v1/tasks/active-1/notes")
+                .is_empty()
+        );
+        assert_eq!(
+            e.stub.requests_to("POST /v1/tasks/factory-4/notes").len(),
+            1
+        );
+    }
+
+    // 4. Antigravity `call_mcp_tool` -> `t3_thread_launch` and `tool_call` -> `delegate_task`
+    //    are refused on a paused board, save the full wrapper `tool_input` in refused-launches/,
+    //    and quote the unwrapped title in the doing task note.
+    for (tool_name, args, expected_title) in [
+        (
+            "call_mcp_tool",
+            json!({
+                "ServerName": "t3-code",
+                "ToolName": "t3_thread_launch",
+                "Arguments": { "title": "Wrapped AGY launch", "message": "Run child." }
+            }),
+            "Wrapped AGY launch",
+        ),
+        (
+            "tool_call",
+            json!({
+                "name": "delegate_task",
+                "arguments": { "title": "Deferred AGY delegate", "task": "Run delegate." }
+            }),
+            "Deferred AGY delegate",
+        ),
+    ] {
+        let e = env();
+        e.stub.on("GET /v1/boards", vec![paused_board("factory")]);
+        let mut doing = task_fixture("factory-4", "Paused AGY work");
+        doing.status = TaskStatus::Doing;
+        e.stub.on("GET /v1/tasks", vec![doing]);
+        e.stub.on(
+            "POST /v1/tasks/factory-4/notes",
+            json!({
+                "id": 96, "task": "factory-4", "agent": AGY_AGENT, "kind": "note",
+                "text": "x", "at": at(),
+            }),
+        );
+
+        let (reply, _) = e.hook(
+            "pre-tool-use",
+            "antigravity",
+            agy_base(
+                &e,
+                "PreToolUse",
+                json!({
+                    "toolCall": {
+                        "id": "call-wrap-1",
+                        "name": tool_name,
+                        "args": args,
+                    }
+                }),
+            ),
+        );
+        let reply = reply.unwrap_or_else(|| panic!("no Antigravity deny for {tool_name}"));
+        assert_eq!(reply["decision"], "deny", "{tool_name}: {reply}");
+        let reason = reply["reason"].as_str().unwrap();
+        assert!(
+            reason.contains("factory") && reason.contains("paused"),
+            "{tool_name}: {reason}"
+        );
+        assert!(
+            reason.contains("Note #96 on factory-4"),
+            "{tool_name}: {reason}"
+        );
+
+        let kept = refused_launches(&e);
+        assert_eq!(kept.len(), 1, "{tool_name}");
+        assert_eq!(
+            kept[0]["input"], args,
+            "{tool_name} must save full tool_input"
+        );
+        assert_eq!(kept[0]["tool"], tool_name, "{tool_name}");
+
+        let notes = e.stub.requests_to("POST /v1/tasks/factory-4/notes");
+        assert_eq!(notes.len(), 1, "{tool_name}");
+        let note_text = notes[0].body["text"].as_str().unwrap();
+        assert!(
+            note_text.contains(expected_title),
+            "{tool_name} note must quote unwrapped title: {note_text}"
+        );
+    }
 }
 
 const AGY_SESSION: &str = "conv-agy-1";
