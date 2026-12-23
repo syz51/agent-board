@@ -1110,21 +1110,77 @@ async fn handle(
         return Ok(Reply::Nothing);
     }
     // Standalone Antigravity (`agy` / `agy acp`) spawns `board mcp` at boot without
-    // `ANTIGRAVITY_CONVERSATION_ID`, so `SessionStart` / `UserPromptSubmit` records the
-    // active `antigravity:<conversationId>` under the ancestor `agy` PID for the sibling
-    // `board mcp` process to pick up automatically.
+    // `ANTIGRAVITY_CONVERSATION_ID`, so `SessionStart` / `UserPromptSubmit` (excluding
+    // mid-turn `PreInvocation` steps and non-nested sessions with explicit `BOARD_AGENT`)
+    // records the active `antigravity:<conversationId>` alongside the ancestor `agy`
+    // process's kernel identity for the sibling `board mcp` process to verify and pick up.
+    let skip_mid_turn_pid_handoff =
+        event == HookEvent::UserPromptSubmit && is_antigravity_mid_turn(runtime, input, &local);
+    let has_own_board_agent =
+        !nested && env(crate::identity::BOARD_AGENT_ENV).is_some_and(|v| !v.trim().is_empty());
     if runtime == Runtime::Antigravity
         && subagent.is_none()
-        && matches!(event, HookEvent::SessionStart | HookEvent::UserPromptSubmit)
         && agent.source() == board_proto::AgentSource::Antigravity
-        && let Some(pid) = crate::identity::ancestor_antigravity_pid_here()
+        && !has_own_board_agent
+        && ((matches!(event, HookEvent::SessionStart | HookEvent::UserPromptSubmit)
+            && !skip_mid_turn_pid_handoff)
+            || event == HookEvent::SessionEnd)
+        && let Ok(Some((pid, process))) = tokio::task::spawn_blocking(|| {
+            let pid = crate::identity::ancestor_antigravity_pid_here()?;
+            let process = crate::process_identity::capture_process_identity(pid);
+            Some((pid, process))
+        })
+        .await
     {
-        let record = state::AntigravityPidAgent {
-            agent: agent.clone(),
-            at: now,
-        };
-        if let Err(err) = state::save_antigravity_pid_agent(&home, pid, &record) {
-            tracing::debug!("saving antigravity pid agent: {err:#}");
+        let existing = state::load_antigravity_pid_agent(&home, pid).filter(|rec| {
+            match (&process, &rec.process) {
+                (Some(live), Some(saved)) => live == saved,
+                (None, None) => true,
+                _ => false,
+            }
+        });
+        if event == HookEvent::SessionEnd {
+            if existing.as_ref().is_some_and(|rec| rec.agent == agent)
+                && let Err(err) = state::remove_antigravity_pid_agent(&home, pid)
+            {
+                tracing::debug!("removing antigravity pid agent: {err:#}");
+            }
+        } else {
+            // Standalone Antigravity subagents resolve to a distinct `antigravity:<sub_id>`,
+            // so check the existing parent agent recorded for this `agy` PID before letting
+            // a subagent SessionStart hijack the parent's `board mcp` identity.
+            let standalone_subagent = existing
+                .as_ref()
+                .filter(|rec| rec.agent != agent)
+                .zip(session)
+                .is_some_and(|(rec, sess)| {
+                    let parent_local = state::load_agent(&home, &rec.agent);
+                    let parent_recent_turn = parent_local
+                        .turn_active_at
+                        .or(parent_local.turn_seen_at)
+                        .is_some_and(|t| now.signed_duration_since(t) <= SUBAGENT_HEURISTIC_WINDOW);
+                    let parent_recent_launch = parent_local
+                        .last_subagent_launch_at
+                        .is_some_and(|t| now.signed_duration_since(t) <= SUBAGENT_LAUNCH_WINDOW);
+                    let is_fresh_session_start =
+                        event == HookEvent::SessionStart && input["source"] != "compact";
+                    state::load_launched(&home, &rec.agent, sess).is_some()
+                        || (transcript_kind != AntigravityTranscriptKind::Primary
+                            && (parent_recent_turn
+                                || parent_recent_launch
+                                || (event == HookEvent::SessionStart && !is_fresh_session_start)))
+                });
+            if standalone_subagent {
+                return Ok(Reply::Nothing);
+            }
+            let record = state::AntigravityPidAgent {
+                agent: agent.clone(),
+                at: now,
+                process,
+            };
+            if let Err(err) = state::save_antigravity_pid_agent(&home, pid, &record) {
+                tracing::debug!("saving antigravity pid agent: {err:#}");
+            }
         }
     }
     // Before any return below: the background subagent works on after the turn that

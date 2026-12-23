@@ -793,11 +793,15 @@ pub fn prune_launched_threads(home: &Home, age: std::time::Duration) -> Result<(
 
 /// Active standalone Antigravity agent recorded by a hook for an `agy` process PID,
 /// read by a sibling `board mcp` whose ancestor is that `agy` PID when no env or
-/// `--agent` identity was set at start-up.
+/// `--agent` identity was set at start-up (or when nested inside another runtime).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AntigravityPidAgent {
     pub agent: AgentId,
     pub at: Timestamp,
+    /// Kernel-backed identity of the ancestor `agy` process, verified by `board mcp` so
+    /// stale files left across PID reuse or reboot are ignored (fail-closed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<crate::process_identity::ProcessIdentity>,
 }
 
 fn antigravity_pid_path(home: &Home, pid: u32) -> PathBuf {
@@ -818,6 +822,11 @@ pub fn save_antigravity_pid_agent(
 /// Loads the active standalone Antigravity agent recorded for `pid`, if any.
 pub fn load_antigravity_pid_agent(home: &Home, pid: u32) -> Option<AntigravityPidAgent> {
     read_json(&antigravity_pid_path(home, pid))
+}
+
+/// Removes the standalone Antigravity PID -> agent record for `pid` if present.
+pub fn remove_antigravity_pid_agent(home: &Home, pid: u32) -> Result<()> {
+    remove_if_exists(&antigravity_pid_path(home, pid))
 }
 
 /// Removes standalone Antigravity PID -> agent records older than `age`.
@@ -1445,13 +1454,21 @@ mod tests {
         let home = Home::at(dir.path().to_path_buf());
         let at: Timestamp = "2026-12-23T01:00:00Z".parse().unwrap();
 
+        let proc_id = crate::process_identity::ProcessIdentity {
+            boot_session: "boot-1".into(),
+            start_time: "2026-12-23T01:00:00Z".into(),
+            executable: Some("/usr/local/bin/agy".into()),
+            argv_fingerprint: Some("abc123".into()),
+        };
         let old = AntigravityPidAgent {
             agent: "antigravity:conv-old".parse().unwrap(),
             at,
+            process: Some(proc_id.clone()),
         };
         let fresh = AntigravityPidAgent {
             agent: "antigravity:conv-fresh".parse().unwrap(),
             at,
+            process: Some(proc_id),
         };
         save_antigravity_pid_agent(&home, 1001, &old).unwrap();
         save_antigravity_pid_agent(&home, 1002, &fresh).unwrap();
@@ -1467,5 +1484,8 @@ mod tests {
         prune_antigravity_pid_agents(&home, std::time::Duration::from_secs(60)).unwrap();
         assert_eq!(load_antigravity_pid_agent(&home, 1001), None);
         assert_eq!(load_antigravity_pid_agent(&home, 1002), Some(fresh));
+
+        remove_antigravity_pid_agent(&home, 1002).unwrap();
+        assert_eq!(load_antigravity_pid_agent(&home, 1002), None);
     }
 }

@@ -616,7 +616,9 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protoc
 wait_resp 1
 printf '%s\n' '{{"jsonrpc":"2.0","method":"notifications/initialized"}}' >&3
 
-# 1. Before SessionStart hook runs, board mcp has no agent id.
+# 1. Pre-seed a stale PID record from a previous boot/PID reuse: board mcp must fail closed (no agent id).
+mkdir -p "{home}/state/antigravity-pids"
+printf '%s\n' '{{"agent":"antigravity:stale-dead-conv","at":"2026-12-23T00:00:00Z","process":{{"boot_session":"other-boot","start_time":"2026-01-01T00:00:00Z"}}}}' > "{home}/state/antigravity-pids/$$.json"
 printf '%s\n' '{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"board_status","arguments":{{"board":"factory"}}}}}}' >&3
 wait_resp 2
 
@@ -635,10 +637,16 @@ wait_resp 5
 printf '%s\n' '{{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{{"name":"board_join","arguments":{{"board":"factory","agent":"antigravity:unknown-other"}}}}}}' >&3
 wait_resp 6
 
-# 5. UserPromptSubmit for a new conversation updates the PID handoff dynamically.
+# 5. Switching to a new top-level conversation (after conv1 has no active turn) updates the PID handoff dynamically.
 printf '%s' '{{"conversationId":"{conv2}","cwd":"{cwd}"}}' | "{board_bin}" hook user-prompt-submit --runtime antigravity >/dev/null
 printf '%s\n' '{{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{{"name":"board_status","arguments":{{"board":"factory"}}}}}}' >&3
 wait_resp 7
+
+# 6. A standalone subagent SessionStart while parent conv2 is active must NOT hijack antigravity-pids/<pid>.json.
+printf '%s' '{{"conversationId":"{conv2}","cwd":"{cwd}","toolCall":{{"id":"tc-sub","name":"invoke_subagent","args":{{}}}}}}' | "{board_bin}" hook post-tool-use --runtime antigravity >/dev/null
+printf '%s' '{{"conversationId":"conv-subagent-1","cwd":"{cwd}"}}' | "{board_bin}" hook session-start --runtime antigravity >/dev/null
+printf '%s\n' '{{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{{"name":"board_status","arguments":{{"board":"factory"}}}}}}' >&3
+wait_resp 8
 
 exec 3>&-
 wait "$mcp_pid" || true
@@ -646,6 +654,7 @@ wait "$mcp_pid" || true
         fifo = fifo.display(),
         board_bin = board_bin,
         mcp_out = mcp_out.display(),
+        home = home.display(),
         conv1 = conv1,
         conv2 = conv2,
         cwd = cwd.display(),
@@ -662,7 +671,9 @@ wait "$mcp_pid" || true
         .env_remove("CLAUDE_CODE_SESSION_ID")
         .env_remove("OPENCODE_SESSION_ID")
         .env_remove("ANTIGRAVITY_CONVERSATION_ID")
+        .env_remove("ANTIGRAVITY_APP_DATA_DIR")
         .env_remove("BOARD_AGENT")
+        .env_remove("BOARD_MANAGED")
         .env_remove("AGENT_BOARD_HOOKS")
         .output()
         .unwrap();
@@ -682,7 +693,7 @@ wait "$mcp_pid" || true
 
     assert!(
         text(&responses[&2]).contains("no agent id"),
-        "before hook, board_status should be device-only: {}",
+        "stale PID record from another boot must fail closed to device-only: {}",
         responses[&2]
     );
     assert!(
@@ -714,6 +725,11 @@ wait "$mcp_pid" || true
         text(&responses[&7]).contains(&format!("you: {agent2}")),
         "after UserPromptSubmit hook for {conv2}, board_status must switch to {agent2}: {}",
         responses[&7]
+    );
+    assert!(
+        text(&responses[&8]).contains(&format!("you: {agent2}")),
+        "standalone subagent SessionStart must not hijack parent {agent2}: {}",
+        responses[&8]
     );
 
     let joins = stub.requests_to("POST /v1/boards/factory/join");
