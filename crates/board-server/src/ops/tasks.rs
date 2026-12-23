@@ -1390,6 +1390,8 @@ pub(crate) struct TaskFilter {
     pub icebox: Option<bool>,
     /// A search for these words ([`search_words`]), best match first; none is no search.
     pub words: Vec<String>,
+    /// Words past [`TASKS_Q_WORDS_MAX`] dropped from `q` so the search ran on the first 8.
+    pub dropped_words: Vec<String>,
     /// Only tasks with an event after this point.
     pub since: Option<Since>,
     /// Only the tasks that follow this one in list order: the cursor of a cut list.
@@ -1426,24 +1428,34 @@ pub(crate) fn parse_since(since: Option<&str>) -> Result<Option<Since>> {
     })
 }
 
+/// Words extracted from a `q` search: at most [`TASKS_Q_WORDS_MAX`] kept for FTS5 and
+/// any remaining words returned as `dropped_words` so callers can report what was ignored.
+pub(crate) struct SearchWords {
+    pub words: Vec<String>,
+    pub dropped_words: Vec<String>,
+}
+
 /// The words of a `q` search: split at white space. A blank `q` is no search, as on
-/// `/v1/errors`.
-pub(crate) fn search_words(q: Option<&str>) -> Result<Vec<String>> {
+/// `/v1/errors`. Queries with more than [`TASKS_Q_WORDS_MAX`] words keep the first 8 and
+/// report the rest in `dropped_words`; `TASKS_Q_CHARS_MAX` still refuses longer queries.
+pub(crate) fn search_words(q: Option<&str>) -> Result<SearchWords> {
     let Some(q) = q.filter(|q| !q.trim().is_empty()) else {
-        return Ok(Vec::new());
+        return Ok(SearchWords {
+            words: Vec::new(),
+            dropped_words: Vec::new(),
+        });
     };
     check_line("q", q, TASKS_Q_CHARS_MAX)?;
-    let words: Vec<String> = q.split_whitespace().map(str::to_owned).collect();
-    if words.len() > TASKS_Q_WORDS_MAX {
-        return Err(invalid(
-            format!(
-                "q has {} words; the limit is {TASKS_Q_WORDS_MAX}",
-                words.len()
-            ),
-            "search for fewer, more specific words",
-        ));
-    }
-    Ok(words)
+    let mut words: Vec<String> = q.split_whitespace().map(str::to_owned).collect();
+    let dropped_words = if words.len() > TASKS_Q_WORDS_MAX {
+        words.split_off(TASKS_Q_WORDS_MAX)
+    } else {
+        Vec::new()
+    };
+    Ok(SearchWords {
+        words,
+        dropped_words,
+    })
 }
 
 /// Builds the FTS5 query for search words; see [`crate::search::search_query`].
@@ -1625,7 +1637,13 @@ pub(crate) fn list(cx: &Ctx<'_>, filter: TaskFilter) -> Result<Vec<Task>> {
     let page = found(&every, SEARCH_RANK, after, filter.limit)?;
     // One word: both searches are the same.
     if every == any || page.as_ref().is_some_and(|tasks| !tasks.is_empty()) {
-        return page.ok_or_else(not_listed);
+        let mut tasks = page.ok_or_else(not_listed)?;
+        if !filter.dropped_words.is_empty() {
+            for task in &mut tasks {
+                task.dropped_words = filter.dropped_words.clone();
+            }
+        }
+        return Ok(tasks);
     }
     // An empty page after a cursor is the end of a list that has tasks with every word.
     if after.is_some()
@@ -1636,6 +1654,9 @@ pub(crate) fn list(cx: &Ctx<'_>, filter: TaskFilter) -> Result<Vec<Task>> {
     let mut some = found(&any, SEARCH_RANK_ANY, after, filter.limit)?.ok_or_else(not_listed)?;
     for task in &mut some {
         task.any_word = true;
+        if !filter.dropped_words.is_empty() {
+            task.dropped_words = filter.dropped_words.clone();
+        }
     }
     Ok(some)
 }

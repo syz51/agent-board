@@ -979,6 +979,7 @@ async fn list_tasks(
     } else {
         q.owner
     };
+    let search = tasks::search_words(q.q.as_deref())?;
     let filter = TaskFilter {
         board: q.board,
         statuses: tasks::parse_statuses(q.status.as_deref())?,
@@ -989,7 +990,8 @@ async fn list_tasks(
         live: q.live,
         closed: q.closed,
         icebox: q.icebox,
-        words: tasks::search_words(q.q.as_deref())?,
+        words: search.words,
+        dropped_words: search.dropped_words,
         since: tasks::parse_since(q.since.as_deref())?,
         after: q.after,
         limit: q
