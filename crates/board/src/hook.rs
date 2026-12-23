@@ -1102,6 +1102,7 @@ async fn handle(
         let is_fresh_session_start =
             event == HookEvent::SessionStart && input["source"] != "compact";
         let inferred_subagent = state::load_launched(&home, &agent, sess).is_some()
+            || state::load_session(&home, runtime, sess).is_some_and(|s| s.antigravity_subagent)
             || (differs_from_parent
                 && transcript_kind != AntigravityTranscriptKind::Primary
                 && (!is_fresh_session_start || recent_turn || recent_launch));
@@ -1141,13 +1142,17 @@ async fn handle(
                 tracing::debug!("removing antigravity pid mapping for {pid}: {err:#}");
             }
         } else {
-            let existing = state::load_antigravity_pid_agent(&home, pid)
-                .filter(|rec| rec.matches_process(process.as_ref()));
+            let existing_raw = state::load_antigravity_pid_agent(&home, pid);
+            // If `capture_process_identity` transiently failed (`process.is_none()`), keep
+            // checking `existing_raw` for the subagent guard so a transient read failure
+            // cannot bypass subagent classification or clobber a verified PID record.
+            let candidate_parent = existing_raw
+                .as_ref()
+                .filter(|rec| process.is_none() || rec.matches_process(process.as_ref()));
             // Standalone Antigravity subagents resolve to a distinct `antigravity:<sub_id>`,
             // so check the existing parent agent recorded for this `agy` PID before letting
             // a subagent hook hijack the parent's `board mcp` identity.
-            let standalone_subagent = existing
-                .as_ref()
+            let standalone_subagent = candidate_parent
                 .filter(|rec| rec.agent != agent)
                 .zip(session)
                 .is_some_and(|(rec, sess)| {
@@ -1168,15 +1173,33 @@ async fn handle(
                                 || (event == HookEvent::SessionStart && !is_fresh_session_start)))
                 });
             if standalone_subagent {
+                if let Some(sess) = session {
+                    let mut sess_local =
+                        state::load_session(&home, runtime, sess).unwrap_or_default();
+                    sess_local.antigravity_subagent = true;
+                    if let Err(err) = state::save_session(&home, runtime, sess, &sess_local) {
+                        tracing::debug!("saving standalone subagent session flag: {err:#}");
+                    }
+                }
                 return Ok(Reply::Nothing);
             }
-            let record = state::AntigravityPidAgent {
-                agent: agent.clone(),
-                at: now,
-                process,
-            };
-            if let Err(err) = state::save_antigravity_pid_agent(&home, pid, &record) {
-                tracing::debug!("saving antigravity pid mapping for {pid}: {err:#}");
+            if process.is_none()
+                && existing_raw
+                    .as_ref()
+                    .is_some_and(|rec| rec.process.is_some())
+            {
+                tracing::debug!(
+                    "skipping antigravity pid mapping overwrite for {pid}: live process identity unavailable"
+                );
+            } else {
+                let record = state::AntigravityPidAgent {
+                    agent: agent.clone(),
+                    at: now,
+                    process,
+                };
+                if let Err(err) = state::save_antigravity_pid_agent(&home, pid, &record) {
+                    tracing::debug!("saving antigravity pid mapping for {pid}: {err:#}");
+                }
             }
         }
     }
@@ -2989,7 +3012,7 @@ async fn nested_session(
     session: Option<&str>,
     explicit_agent: Option<&str>,
 ) -> Result<bool> {
-    if !t3_identity_applies(explicit_agent, |name| std::env::var(name).ok()) {
+    if !crate::identity::env_identity_applies(explicit_agent, |name| std::env::var(name).ok()) {
         return Ok(false);
     }
     if event != HookEvent::SessionStart

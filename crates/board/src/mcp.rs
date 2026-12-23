@@ -1116,10 +1116,11 @@ impl BoardMcp {
     }
 
     fn resolved_default_agent(&self) -> Result<Option<AgentId>> {
-        if self.antigravity_pid_overrides_env
-            && let Some(id) = self.pid_handoff_agent()
-        {
-            return Ok(Some(id));
+        if self.antigravity_pid_overrides_env && self.antigravity_pid.is_some() {
+            // Inside a nested `agy` process, never fall back to inherited parent runtime
+            // env vars (`CLAUDE_CODE_SESSION_ID`, `BOARD_AGENT`, etc.) when no verified
+            // PID handoff record exists; fail closed to device-only instead.
+            return Ok(self.pid_handoff_agent());
         }
         match &self.default_agent {
             Ok(Some(id)) => Ok(Some(id.clone())),

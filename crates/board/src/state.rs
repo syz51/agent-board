@@ -381,6 +381,11 @@ pub struct SessionLocal {
     /// The session runs inside another agent session, so it does not take the T3 thread
     /// id it inherited (`identity::is_nested`).
     pub nested: bool,
+    /// Marked when a standalone Antigravity conversation was classified as an implicit
+    /// subagent via the parent's `antigravity-pids/<pid>.json` record so subsequent
+    /// `PostToolUse`/`Stop`/`SessionEnd`/mid-turn hooks stay silent without re-scanning `ps`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub antigravity_subagent: bool,
     /// The T3 thread that delegated this session's thread, once T3 or local launch state named it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub t3_parent: Option<String>,
@@ -1355,6 +1360,7 @@ mod tests {
         assert_eq!(load_session(&home, Runtime::Claude, "s/1"), None);
         let nested = SessionLocal {
             nested: true,
+            antigravity_subagent: false,
             t3_parent: Some("parent-1".into()),
             t3_parent_thread: None,
             t3_thread: Some("thread-1".into()),

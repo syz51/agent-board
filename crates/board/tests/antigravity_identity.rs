@@ -903,7 +903,8 @@ fn standalone_agy_hook_to_mcp_pid_handoff_resolves_agent_dynamically() {
     assert_eq!(notes[1].agent.as_deref(), Some(conv2));
 
     // 5b. A standalone subagent SessionStart (WITHOUT explicit agentId) arriving after
-    //     conv2 runs `invoke_subagent` must NOT overwrite conv2's PID mapping.
+    //     conv2 runs `invoke_subagent` must NOT overwrite conv2's PID mapping, and its
+    //     subsequent PostToolUse / Stop hooks must NOT register a zombie peer.
     agy.hook(
         "post-tool-use",
         json!({
@@ -919,11 +920,33 @@ fn standalone_agy_hook_to_mcp_pid_handoff_resolves_agent_dynamically() {
             "workspacePath": cwd,
         }),
     );
+    agy.hook(
+        "post-tool-use",
+        json!({
+            "conversationId": "conv-subagent-implicit",
+            "workspacePath": cwd,
+            "toolCall": {"id": "tc-sub-1", "name": "read_file", "args": {"Path": "README.md"}}
+        }),
+    );
+    agy.hook(
+        "stop",
+        json!({
+            "conversationId": "conv-subagent-implicit",
+            "workspacePath": cwd,
+        }),
+    );
     assert_eq!(
         board::state::load_antigravity_pid_agent(&home, agy.pid)
             .map(|rec| rec.agent.as_str().to_owned()),
         Some(conv2.to_owned()),
         "implicit standalone subagent SessionStart must not hijack parent PID mapping"
+    );
+    assert!(
+        !stub
+            .requests_to("POST /v1/agents")
+            .iter()
+            .any(|req| req.body["id"] == "antigravity:conv-subagent-implicit"),
+        "implicit standalone subagent must not register a zombie peer on the server"
     );
 
     // 6. Stale SessionEnd for conv1 leaves conv2's mapping intact; SessionEnd for conv2
@@ -993,6 +1016,7 @@ fn nested_agy_ignores_inherited_t3_and_runtime_session_envs_for_hook_and_mcp_han
     );
     stub.on("GET /v1/boards", [board_fixture("factory", &[])]);
     stub.on("GET /v1/boards/factory", board_fixture("factory", &[]));
+    stub.on("GET /v1/agents", Vec::<board_proto::Agent>::new());
     stub.on(
         "POST /v1/boards/factory/join",
         board_fixture("factory", &[]),
@@ -1002,17 +1026,23 @@ fn nested_agy_ignores_inherited_t3_and_runtime_session_envs_for_hook_and_mcp_han
     let cwd = dir.path().join("work");
     std::fs::create_dir_all(&cwd).unwrap();
 
-    // Outer `agy` (with inherited `T3CODE_THREAD_ID`, `CLAUDE_CODE_SESSION_ID`, and
-    // `BOARD_AGENT`) launches an inner `agy` that runs both `board hook --runtime antigravity`
-    // and `board mcp`. Because `is_runtime` recognizes `agy`, both see two runtimes above
-    // them (`nested = true`), ignore the inherited parent env vars, and hand off
-    // `antigravity:nested-conv-1` via inner `agy` PID.
+    // Outer `agy` (with NO `T3CODE_THREAD_ID`, only inherited `CLAUDE_CODE_SESSION_ID`
+    // and `BOARD_AGENT`) launches an inner `agy` that boots `board mcp` before its
+    // `SessionStart` hook runs. Before `SessionStart`, `board mcp` must fail closed to
+    // device-only (never falling back to outer `BOARD_AGENT` / `CLAUDE_CODE_SESSION_ID`);
+    // after `SessionStart`, `board_join` must act as `antigravity:nested-conv-1`.
     let agy_bin = dir.path().join("agy");
     std::os::unix::fs::symlink("/bin/sh", &agy_bin).unwrap();
     let board_bin = env!("CARGO_BIN_EXE_board");
+    let pre_mcp_out = dir.path().join("nested-pre-mcp.jsonl");
     let mcp_out = dir.path().join("nested-mcp.jsonl");
     let inner_script = format!(
         r#"
+{{
+  printf '%s\n' '{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2024-11-05","capabilities":{{}},"clientInfo":{{"name":"nested-agy","version":"1"}}}}}}'
+  printf '%s\n' '{{"jsonrpc":"2.0","method":"notifications/initialized"}}'
+  printf '%s\n' '{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"board_status","arguments":{{"board":"factory"}}}}}}'
+}} | "{board_bin}" mcp > "{pre_mcp_out}" 2>/dev/null
 printf '{{"conversationId":"nested-conv-1","workspacePath":"{cwd}"}}' \
   | "{board_bin}" hook session-start --runtime antigravity >/dev/null 2>&1
 {{
@@ -1024,6 +1054,7 @@ true
 "#,
         cwd = cwd.display(),
         board_bin = board_bin,
+        pre_mcp_out = pre_mcp_out.display(),
         mcp_out = mcp_out.display(),
     );
     let outer_script = format!(
@@ -1039,7 +1070,7 @@ true
         .env("BOARD_HOME", &home_path)
         .env("BOARD_TOKEN", TOKEN)
         .env("BOARD_KEYCHAIN", "0")
-        .env("T3CODE_THREAD_ID", "outer-t3-thread")
+        .env_remove("T3CODE_THREAD_ID")
         .env("CLAUDE_CODE_SESSION_ID", "outer-claude-sess")
         .env("BOARD_AGENT", "antigravity:outer-board-agent")
         .env_remove("OPENCODE_SESSION_ID")
@@ -1051,6 +1082,11 @@ true
         .unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
 
+    let pre_mcp = std::fs::read_to_string(&pre_mcp_out).unwrap();
+    assert!(
+        pre_mcp.contains("no agent id"),
+        "nested agy board mcp must fail closed before SessionStart rather than borrowing outer env: {pre_mcp}"
+    );
     let joins = stub.requests_to("POST /v1/boards/factory/join");
     assert_eq!(
         joins.len(),
