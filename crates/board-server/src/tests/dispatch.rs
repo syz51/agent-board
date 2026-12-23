@@ -2986,7 +2986,7 @@ async fn housekeeping_releases_late_first_idle_notice_ended_during_grace_and_ski
 {
     let t = T::new();
     let tok = create_device(&t, "runner-hk").await;
-    autopilot_board(&t, "hk-late", &[REPO], 2).await;
+    autopilot_board(&t, "hk-late", &[REPO], 3).await;
 
     let claim_hk = || {
         json!({

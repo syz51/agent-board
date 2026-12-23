@@ -86,8 +86,9 @@ const CLAUDE_HOOKS: &[HookSpec] = &[
         timeout: 5,
     },
     // Runs on every tool so closing-step refusals cover all tools, shell calls are marked
-    // for `PostToolUse`, and T3 launches past the device's run limit are refused
-    // (`hook/launch.rs`); the timeout covers T3 listing the device's threads.
+    // for `PostToolUse`, and threads or subagents started while a board is paused or the
+    // device is at its run limit are refused (`hook/launch.rs`); the timeout covers T3
+    // listing the device's threads.
     HookSpec {
         event: HookEvent::PreToolUse,
         matcher: Some("*"),

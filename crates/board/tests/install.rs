@@ -61,7 +61,7 @@ fn install_claude_merges_into_existing_settings_without_losing_keys() {
     );
     let pre = v["hooks"]["PreToolUse"].as_array().unwrap();
     assert_eq!(pre.len(), 2, "the user's hook is kept: {pre:?}");
-    // Single wildcard matcher covering closing-step refusals, shell marks, and T3 launch checks.
+    // Single wildcard matcher covering closing-step refusals, shell marks, and launch/pause checks.
     assert_eq!(pre[1]["matcher"], "*");
     assert_eq!(pre[1]["hooks"][0]["timeout"], 10);
     assert_eq!(
@@ -602,7 +602,7 @@ fn install_upgrades_legacy_pre_tool_use_matchers_without_duplicates() {
                 "PreToolUse": [
                     {"matcher": "Bash", "hooks": [{"type": "command", "command": "guard.sh"}]},
                     {"matcher": "Bash", "hooks": direct("pre-tool-use", "claude", 5)},
-                    {"matcher": "mcp__.*__(delegate_task|t3_thread_launch|create_threads)", "hooks": direct("pre-tool-use", "claude", 10)}
+                    {"matcher": "Agent|mcp__.*__(delegate_task|t3_thread_launch|create_threads)", "hooks": direct("pre-tool-use", "claude", 10)}
                 ],
                 "PostToolUse": [{"matcher": "*", "hooks": direct("post-tool-use", "claude", 5)}],
                 "PostToolUseFailure": [{"matcher": "Bash", "hooks": direct("post-tool-use-failure", "claude", 5)}],

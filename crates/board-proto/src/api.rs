@@ -681,6 +681,11 @@ pub struct ClaimTask {
     /// Required when `accept` is true: the verdict reasoning written to the `decision` note.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verdict: Option<String>,
+    /// User-token-only override: allows this one claim to pass over the board's
+    /// `parallel_tasks` / pace limit or paused status. Non-user tokens receive `403 forbidden`.
+    /// Sent only when true; servers that predate it ignore the field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub override_limit: bool,
 }
 
 /// `POST /v1/tasks/{id}/release`, `/take` (take a stale-owner task), and
@@ -3292,6 +3297,7 @@ mod tests {
                 agent: "t3:1111".parse().unwrap(),
                 accept: false,
                 verdict: None,
+                override_limit: false,
             }
         );
         assert_eq!(
@@ -3303,6 +3309,7 @@ mod tests {
             agent: "t3:2222".parse().unwrap(),
             accept: true,
             verdict: Some("confirmed live bug, size S".to_owned()),
+            override_limit: true,
         };
         let encoded = serde_json::to_value(&full).unwrap();
         assert_eq!(
@@ -3311,6 +3318,7 @@ mod tests {
                 "agent": "t3:2222",
                 "accept": true,
                 "verdict": "confirmed live bug, size S",
+                "override_limit": true,
             })
         );
         let decoded: ClaimTask = serde_json::from_value(encoded).unwrap();

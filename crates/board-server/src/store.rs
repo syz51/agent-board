@@ -155,6 +155,7 @@ fn task_row(r: &Row<'_>) -> rusqlite::Result<Task> {
         report_count: 0,
         effective_priority: None,
         expedited: r.get(31)?,
+        claim_held: None,
     })
 }
 

@@ -4601,8 +4601,12 @@ done
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     async fn cancel_during_send_respawn_preserves_local_runs_cancelled_state() {
-        use std::os::unix::fs::PermissionsExt as _;
         use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Match `DEFAULT_HANDSHAKE_TIMEOUT` so loaded CI runners running the full workspace
+        // test suite in parallel do not spuriously time out on shell spawn + handshake, while
+        // `tokio::select!` below still fails fast if `send()` exits early.
+        const SYNC_TIMEOUT: Duration = Duration::from_secs(30);
 
         let dir = tempfile::tempdir().unwrap();
         let home = Home::at(dir.path().join("home"));
@@ -4629,7 +4633,7 @@ while IFS= read -r line; do
     *'"method":"session/load"'*)
       printf '1' > "{flag}"
       printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{}}}}'
-      sleep 10
+      sleep 60
       ;;
     *'"method":"session/prompt"'*)
       id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
@@ -4642,8 +4646,7 @@ done
             spawns = spawn_count_file.display(),
             flag = load_replied_flag.display(),
         );
-        std::fs::write(&script_path, script).unwrap();
-        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_script::write_script(&script_path, &script);
 
         let (hit_tx, hit_rx) = oneshot::channel::<()>();
         let hit_tx = Arc::new(Mutex::new(Some(hit_tx)));
@@ -4662,7 +4665,7 @@ done
                 if let Some(tx) = hit_tx.lock().unwrap().take() {
                     let _ = tx.send(());
                 }
-                let _ = done_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                let _ = done_rx.lock().unwrap().recv_timeout(SYNC_TIMEOUT);
             }
             fixed_ts
         });
@@ -4688,11 +4691,32 @@ done
         };
         let handle = runner.spawn(&spec, dir.path()).await.unwrap();
 
-        for _ in 0..100 {
+        // Wait for turn 1 to finish AND for supervisor #1 to observe EOF, persist
+        // `LocalRunState::Finished`, and exit so `send()` is guaranteed to take the respawn
+        // (`session/load`) path instead of racing onto process #1's still-open stdin pipe.
+        let idle_deadline = tokio::time::Instant::now() + SYNC_TIMEOUT;
+        loop {
             let st = runner.status(&handle).await.unwrap();
-            if st.state == RunnerState::Idle && !st.busy {
+            let db_finished = db
+                .get_local_run("run-cancel-race")
+                .unwrap()
+                .is_some_and(|r| r.state == LocalRunState::Finished && r.pid.is_none());
+            let supervisor_finished = match runner.lookup_slot(&handle.native_id) {
+                Some(slot) => {
+                    let control = slot.control.lock().await;
+                    control.supervisor.as_ref().is_none_or(|t| t.is_finished())
+                }
+                None => false,
+            };
+            if st.state == RunnerState::Idle && !st.busy && db_finished && supervisor_finished {
                 break;
             }
+            assert!(
+                tokio::time::Instant::now() < idle_deadline,
+                "turn 1 never reached idle with exited supervisor (state={:?}, busy={}, db_finished={db_finished}, supervisor_finished={supervisor_finished})",
+                st.state,
+                st.busy,
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(
@@ -4702,17 +4726,23 @@ done
 
         let runner_send = runner.clone();
         let handle_send = handle.clone();
-        let send_task = tokio::spawn(async move {
+        let mut send_task = tokio::spawn(async move {
             runner_send
                 .send(&handle_send, &SteerMessage::new("turn 2"))
                 .await
         });
 
-        // Wait until `send()` has just read the `session/load` response (outside `slot.control`).
-        tokio::time::timeout(Duration::from_secs(5), hit_rx)
-            .await
-            .expect("send() never reached session/load completion")
-            .unwrap();
+        // Wait until `send()` has just read the `session/load` response (outside `slot.control`),
+        // failing immediately if `send()` exits early instead of waiting out the full timeout.
+        tokio::select! {
+            res = tokio::time::timeout(SYNC_TIMEOUT, hit_rx) => {
+                res.expect("send() never reached session/load completion")
+                    .unwrap();
+            }
+            early = &mut send_task => {
+                panic!("send() exited before reaching session/load completion: {early:?}");
+            }
+        }
 
         // Run `cancel()` to completion while `send()` is paused right after `session/load`.
         runner
@@ -4721,13 +4751,18 @@ done
             .unwrap();
         let _ = done_tx.send(());
 
-        let send_res = tokio::time::timeout(Duration::from_secs(5), send_task)
+        let send_res = tokio::time::timeout(SYNC_TIMEOUT, send_task)
             .await
             .expect("send() must finish promptly after cancel")
             .unwrap();
         assert!(
             send_res.is_err(),
             "expected cancelled send() to return Err, got: {send_res:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&spawn_count_file).unwrap(),
+            "2",
+            "send() must have spawned a second ACP process via respawn"
         );
         assert_eq!(
             runner.status(&handle).await.unwrap().state,
@@ -4746,7 +4781,9 @@ done
     #[cfg(unix)]
     #[tokio::test]
     async fn send_respawn_prompt_write_error_does_not_leave_local_runs_running() {
-        use std::os::unix::fs::PermissionsExt as _;
+        // Match `DEFAULT_HANDSHAKE_TIMEOUT` so loaded CI runners running the full workspace
+        // test suite in parallel do not spuriously time out on shell spawn + exit.
+        const SYNC_TIMEOUT: Duration = Duration::from_secs(30);
 
         let dir = tempfile::tempdir().unwrap();
         let home = Home::at(dir.path().join("home"));
@@ -4774,8 +4811,7 @@ while IFS= read -r line; do
   esac
 done
 "#;
-        std::fs::write(&script_path, script).unwrap();
-        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_script::write_script(&script_path, script);
 
         let runner = AcpRunner::new(
             AcpRunnerConfig {
@@ -4796,17 +4832,37 @@ done
         };
         let handle = runner.spawn(&spec, dir.path()).await.unwrap();
 
-        for _ in 0..100 {
+        // Wait for turn 1 to finish AND for supervisor #1 to observe EOF, persist
+        // `LocalRunState::Finished` with `pid == None`, and exit so `send()` is guaranteed to
+        // take the respawn (`session/load`) path instead of racing onto process #1's stdin pipe.
+        let idle_deadline = tokio::time::Instant::now() + SYNC_TIMEOUT;
+        loop {
             let st = runner.status(&handle).await.unwrap();
-            if st.state == RunnerState::Idle && !st.busy {
+            let db_finished = db
+                .get_local_run("run-epipe")
+                .unwrap()
+                .is_some_and(|r| r.state == LocalRunState::Finished && r.pid.is_none());
+            let supervisor_finished = match runner.lookup_slot(&handle.native_id) {
+                Some(slot) => {
+                    let control = slot.control.lock().await;
+                    control.supervisor.as_ref().is_none_or(|t| t.is_finished())
+                }
+                None => false,
+            };
+            if st.state == RunnerState::Idle && !st.busy && db_finished && supervisor_finished {
                 break;
             }
+            assert!(
+                tokio::time::Instant::now() < idle_deadline,
+                "turn 1 never reached idle with exited supervisor (state={:?}, busy={}, db_finished={db_finished}, supervisor_finished={supervisor_finished})",
+                st.state,
+                st.busy,
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert_eq!(
-            db.get_local_run("run-epipe").unwrap().unwrap().state,
-            LocalRunState::Finished
-        );
+        let rec_before = db.get_local_run("run-epipe").unwrap().unwrap();
+        assert_eq!(rec_before.state, LocalRunState::Finished);
+        assert_eq!(rec_before.pid, None);
 
         let err = runner
             .send(&handle, &SteerMessage::new("turn 2"))

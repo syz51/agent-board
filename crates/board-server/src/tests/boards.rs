@@ -282,6 +282,7 @@ async fn stats_give_each_board_its_wait_throughput_collision_and_limit_numbers()
         t.register(agent, Some(REPO), None).await;
     }
     t.board("factory", &[REPO]).await;
+    t.set_parallel_tasks("factory", 2).await;
     // Minute 0: two auto tasks, the second blocked by the first; b and c join the board.
     let first = t
         .task_with(
