@@ -1096,11 +1096,9 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn read_antigravity_cli_invokes_binary_with_clean_env() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("antigravity");
-        std::fs::write(
+        crate::test_script::write_script(
             &script,
             r#"#!/bin/sh
 set -eu
@@ -1122,11 +1120,7 @@ if [ -n "${SSH_CLIENT:-}${SSH_CONNECTION:-}${SSH_TTY:-}${GEMINI_HOME:-}" ]; then
 fi
 printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"buckets":[{"id":"gemini-5h","remaining_fraction":0.8,"reset_time":"2026-11-26T12:00:00Z"},{"id":"gemini-weekly","remaining_fraction":0.75,"reset_time":"2026-12-03T07:00:00Z"}]}]}}}'
 "#,
-        )
-        .unwrap();
-        let mut perms = std::fs::metadata(&script).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script, perms).unwrap();
+        );
 
         let now = at("2026-11-26T07:40:00Z");
         let report = read_antigravity_cli(&script, now)
@@ -1140,17 +1134,13 @@ printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{
         // Incidental stderr warning mentioning "authentication failed" must not discard a
         // successful stdout JSON reading.
         let noisy = dir.path().join("antigravity-noisy");
-        std::fs::write(
+        crate::test_script::write_script(
             &noisy,
             r#"#!/bin/sh
 echo "WARN mcp plugin: authentication failed for optional plugin" >&2
 printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.5,"reset_time":"2026-12-03T07:00:00Z"}]}]}}}'
 "#,
-        )
-        .unwrap();
-        let mut perms = std::fs::metadata(&noisy).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&noisy, perms).unwrap();
+        );
         let noisy_report = read_antigravity_cli(&noisy, now)
             .await
             .expect("noisy stderr ok")
@@ -1159,43 +1149,30 @@ printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{
 
         // Non-zero exit with auth error returns Ok(None); non-zero exit with another error returns Err.
         let unauth = dir.path().join("antigravity-unauth");
-        std::fs::write(
+        crate::test_script::write_script(
             &unauth,
             "#!/bin/sh\necho 'Error: authentication required.' >&2\nexit 1\n",
-        )
-        .unwrap();
-        let mut perms = std::fs::metadata(&unauth).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&unauth, perms).unwrap();
+        );
         assert_eq!(read_antigravity_cli(&unauth, now).await.unwrap(), None);
 
         let broken = dir.path().join("antigravity-broken");
-        std::fs::write(&broken, "#!/bin/sh\necho 'boom' >&2\nexit 2\n").unwrap();
-        let mut perms = std::fs::metadata(&broken).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&broken, perms).unwrap();
+        crate::test_script::write_script(&broken, "#!/bin/sh\necho 'boom' >&2\nexit 2\n");
         assert!(read_antigravity_cli(&broken, now).await.is_err());
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn read_antigravity_cli_aborts_interactive_oauth_and_enforces_timeout() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let now = at("2026-11-27T12:00:00Z");
 
         // Interactive OAuth launch on stderr must abort immediately as Ok(None) instead of
         // waiting out the full timeout.
         let oauth_hang = dir.path().join("antigravity-oauth");
-        std::fs::write(
+        crate::test_script::write_script(
             &oauth_hang,
             "#!/bin/sh\necho 'consumerOAuth: starting OAuth flow' >&2\nsleep 30\n",
-        )
-        .unwrap();
-        let mut perms = std::fs::metadata(&oauth_hang).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&oauth_hang, perms).unwrap();
+        );
 
         let started = std::time::Instant::now();
         let res = read_antigravity_cli_with_timeout(&oauth_hang, now, Duration::from_secs(10))
@@ -1210,10 +1187,7 @@ printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{
 
         // Silent hang hits the explicit timeout cleanly and kills the child.
         let silent_hang = dir.path().join("antigravity-hang");
-        std::fs::write(&silent_hang, "#!/bin/sh\nsleep 30\n").unwrap();
-        let mut perms = std::fs::metadata(&silent_hang).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&silent_hang, perms).unwrap();
+        crate::test_script::write_script(&silent_hang, "#!/bin/sh\nsleep 30\n");
 
         let started = std::time::Instant::now();
         let err = read_antigravity_cli_with_timeout(&silent_hang, now, Duration::from_millis(120))
