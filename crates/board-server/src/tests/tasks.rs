@@ -9269,11 +9269,12 @@ async fn done_refuses_unclaimable_unowned_tasks_and_keeps_403_for_other_owners()
     assert!(t.get_task(&deferred).await["owner"].is_null());
     assert_no_claim_or_done(&events_of(&t, &deferred).await, "not_before");
 
-    // 5. Unowned blocked task with blocked_reason (even set by caller): 400 invalid_transition.
-    let reason_blocked = t.task(A, "factory", "Reason blocked").await;
+    // 5. Unowned blocked task with blocked_reason set by another agent or by the user:
+    //    400 invalid_transition, keeping status, null owner, and blocked_reason.
+    let reason_blocked = t.task(A, "factory", "Reason blocked by other").await;
     assert!(
         t.patch(
-            B,
+            A,
             &reason_blocked,
             json!({ "status": "blocked", "blocked_reason": "waiting on vendor" })
         )
@@ -9291,9 +9292,64 @@ async fn done_refuses_unclaimable_unowned_tasks_and_keeps_403_for_other_owners()
         v["message"].as_str().unwrap().contains("waiting on vendor"),
         "{v}"
     );
-    assert_eq!(t.get_task(&reason_blocked).await["status"], "blocked");
-    assert!(t.get_task(&reason_blocked).await["owner"].is_null());
-    assert_no_claim_or_done(&events_of(&t, &reason_blocked).await, "blocked_reason");
+    assert!(
+        v["next"].as_str().unwrap().contains(&format!(
+            "task_update {reason_blocked} status=open, then mark it done (task_done {reason_blocked})"
+        )),
+        "{v}"
+    );
+    let kept = t.get_task(&reason_blocked).await;
+    assert_eq!(
+        (
+            kept["status"].as_str(),
+            kept["owner"].is_null(),
+            kept["blocked_reason"].as_str()
+        ),
+        (Some("blocked"), true, Some("waiting on vendor")),
+        "{kept}"
+    );
+    assert_no_claim_or_done(
+        &events_of(&t, &reason_blocked).await,
+        "other blocked_reason",
+    );
+
+    let user_reason_blocked = t.task(A, "factory", "Reason blocked by user").await;
+    let ver = t.get_task(&user_reason_blocked).await["version"].clone();
+    let bearer = format!("Bearer {}", t.user_token);
+    let (s, v) = t
+        .send(
+            "PATCH",
+            &format!("/v1/tasks/{user_reason_blocked}"),
+            &[("authorization", bearer.as_str())],
+            Some(json!({
+                "version": ver,
+                "status": "blocked",
+                "blocked_reason": "user hold",
+            })),
+        )
+        .await;
+    assert!(s.is_success(), "{v}");
+    let (s, v) = t.done(B, &user_reason_blocked, check(0)).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{v}"
+    );
+    assert!(v["message"].as_str().unwrap().contains("user hold"), "{v}");
+    let kept = t.get_task(&user_reason_blocked).await;
+    assert_eq!(
+        (
+            kept["status"].as_str(),
+            kept["owner"].is_null(),
+            kept["blocked_reason"].as_str()
+        ),
+        (Some("blocked"), true, Some("user hold")),
+        "{kept}"
+    );
+    assert_no_claim_or_done(
+        &events_of(&t, &user_reason_blocked).await,
+        "user blocked_reason",
+    );
 
     // 6. Unowned blocked task with an open ask: 400 invalid_transition naming ask.
     let ask_blocked = t
@@ -9425,6 +9481,231 @@ async fn done_refuses_unclaimable_unowned_tasks_and_keeps_403_for_other_owners()
     );
     assert!(
         v["message"].as_str().unwrap().contains("nobody owns"),
+        "{v}"
+    );
+}
+
+#[tokio::test]
+async fn done_clears_caller_blocked_reason_on_unowned_task() {
+    let t = setup_with(|c| c.defaults.max_doing_per_agent = 1).await;
+    t.register(B, Some(REPO), None).await;
+    let bearer = format!("Bearer {}", t.user_token);
+
+    // 1. Unowned blocked task where the caller itself set blocked_reason and no ask,
+    //    holding blocker, or future not_before applies: task_done claims and closes it,
+    //    clearing blocked_reason (even while the caller already holds another doing task).
+    let active = t.task(B, "factory", "Already doing").await;
+    assert!(t.claim(B, &active).await.0.is_success());
+    let self_blocked = t.task(A, "factory", "Unowned self-blocked").await;
+    let (s, v) = t
+        .patch(
+            B,
+            &self_blocked,
+            json!({ "status": "blocked", "blocked_reason": "waiting on external check" }),
+        )
+        .await;
+    assert!(s.is_success(), "{v}");
+    assert!(v["owner"].is_null(), "{v}");
+    let (s, v) = t.done(B, &self_blocked, check(0)).await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    assert_eq!(
+        (
+            v["status"].as_str(),
+            v["owner"].as_str(),
+            v["blocked_reason"].is_null()
+        ),
+        (Some("done"), Some(B), true),
+        "{v}"
+    );
+    let types: Vec<String> = events_of(&t, &self_blocked)
+        .await
+        .into_iter()
+        .map(|(k, _)| k)
+        .filter(|k| k == "task_claimed" || k == "task_done" || k == "task_taken")
+        .collect();
+    assert_eq!(types, vec!["task_claimed", "task_done"]);
+
+    // 2. Unowned self-blocked task with an open ask: refused naming the ask and keeping
+    //    blocked_reason; once the ask is answered, task_done succeeds and clears it.
+    let with_ask = t.task(A, "factory", "Unowned self-blocked with ask").await;
+    let ask = t
+        .ok(
+            "POST",
+            "/v1/asks",
+            Some(B),
+            Some(json!({
+                "agent": B, "board": "factory", "task": with_ask, "kind": "decision",
+                "question": "Proceed?", "options": ["yes", "no"],
+            })),
+        )
+        .await;
+    let (s, v) = t
+        .patch(
+            B,
+            &with_ask,
+            json!({
+                "status": "blocked",
+                "blocked_reason": format!("waiting on ask #{}", ask["id"]),
+            }),
+        )
+        .await;
+    assert!(s.is_success(), "{v}");
+    let (s, v) = t.done(B, &with_ask, check(0)).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{v}"
+    );
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("ask #{}", ask["id"])),
+        "{v}"
+    );
+    let kept = t.get_task(&with_ask).await;
+    assert_eq!(
+        (
+            kept["status"].as_str(),
+            kept["owner"].is_null(),
+            kept["blocked_reason"].is_string()
+        ),
+        (Some("blocked"), true, true),
+        "{kept}"
+    );
+    let (s, v) = t
+        .send(
+            "POST",
+            &format!("/v1/asks/{}/answer", ask["id"]),
+            &[("authorization", bearer.as_str())],
+            Some(json!({ "answer": "yes" })),
+        )
+        .await;
+    assert!(s.is_success(), "{v}");
+    let (s, v) = t.done(B, &with_ask, check(0)).await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    assert_eq!(
+        (
+            v["status"].as_str(),
+            v["owner"].as_str(),
+            v["blocked_reason"].is_null()
+        ),
+        (Some("done"), Some(B), true),
+        "{v}"
+    );
+
+    // 3. Unowned self-blocked task still enforces undone blockers and future not_before.
+    let gate = t.task(A, "factory", "Open gate").await;
+    let gated = t.task(A, "factory", "Self-blocked with blocker").await;
+    assert!(
+        t.patch(
+            B,
+            &gated,
+            json!({
+                "status": "blocked",
+                "blocked_reason": "self hold",
+                "blockers": [gate],
+            }),
+        )
+        .await
+        .0
+        .is_success()
+    );
+    let (s, v) = t.done(B, &gated, check(0)).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{v}"
+    );
+    assert!(v["message"].as_str().unwrap().contains(&gate), "{v}");
+    let kept = t.get_task(&gated).await;
+    assert_eq!(
+        (
+            kept["status"].as_str(),
+            kept["owner"].is_null(),
+            kept["blocked_reason"].as_str()
+        ),
+        (Some("blocked"), true, Some("self hold")),
+        "{kept}"
+    );
+
+    let later = super::iso(super::start() + TimeDelta::days(1));
+    let deferred = t
+        .task_with(
+            A,
+            json!({ "board": "factory", "title": "Self-blocked future", "not_before": later }),
+        )
+        .await;
+    assert!(
+        t.patch(
+            B,
+            &deferred,
+            json!({ "status": "blocked", "blocked_reason": "defer hold" }),
+        )
+        .await
+        .0
+        .is_success()
+    );
+    let (s, v) = t.done(B, &deferred, check(0)).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{v}"
+    );
+    assert!(
+        v["message"].as_str().unwrap().contains("waits until"),
+        "{v}"
+    );
+    let kept = t.get_task(&deferred).await;
+    assert_eq!(
+        (
+            kept["status"].as_str(),
+            kept["owner"].is_null(),
+            kept["blocked_reason"].as_str()
+        ),
+        (Some("blocked"), true, Some("defer hold")),
+        "{kept}"
+    );
+
+    // 4. When B overwrites A's blocked_reason on an unowned task, A is refused while B
+    //    (who last set it) can close it and clear blocked_reason.
+    let overwritten = t.task(A, "factory", "Overwritten blocked_reason").await;
+    assert!(
+        t.patch(
+            A,
+            &overwritten,
+            json!({ "status": "blocked", "blocked_reason": "A hold" }),
+        )
+        .await
+        .0
+        .is_success()
+    );
+    assert!(
+        t.patch(
+            B,
+            &overwritten,
+            json!({ "status": "blocked", "blocked_reason": "B hold" }),
+        )
+        .await
+        .0
+        .is_success()
+    );
+    let (s, v) = t.done(A, &overwritten, check(0)).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{v}"
+    );
+    assert!(v["message"].as_str().unwrap().contains("\"B hold\""), "{v}");
+    let (s, v) = t.done(B, &overwritten, check(0)).await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    assert_eq!(
+        (
+            v["status"].as_str(),
+            v["owner"].as_str(),
+            v["blocked_reason"].is_null()
+        ),
+        (Some("done"), Some(B), true),
         "{v}"
     );
 }
