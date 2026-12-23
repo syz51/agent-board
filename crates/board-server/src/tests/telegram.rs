@@ -2806,22 +2806,29 @@ async fn t3_hold_alert_off_when_zero_suppresses_sleepable_replays_on_re_pair_and
         );
     }
 
-    // 2. t3_hold_after_secs = 0 disables the alert.
+    // 2. t3_hold_after_secs = 0 disables the alert (isolated server state so this hold
+    //    spell does not leak into step 3's sleepable test).
     let (fake_off, api_off) = fake_api().await;
-    let mut notifier_off = Scheduled::start(&t, api_off, |c| {
+    let t_off = T::new();
+    let _tok_off = t_off
+        .state
+        .create_device(&"mac-air".parse().unwrap(), false)
+        .unwrap();
+    let mut notifier_off = Scheduled::start(&t_off, api_off, |c| {
         c.stuck_after_secs = 0;
         c.stalled_after_secs = 0;
         c.t3_hold_after_secs = 0;
         c.digest_at = Some(chrono::NaiveTime::from_hms_opt(9, 0, 0).unwrap());
     });
     put_heartbeat(
-        &t,
+        &t_off,
         "mac-air",
         Some(json!([{ "project": "/work/app", "error": "down" }])),
     )
     .await;
-    t.advance(t3_hold_after() * 2);
+    t_off.advance(t3_hold_after() * 2);
     assert!(notifier_off.sent_after_check(&fake_off).await.is_empty());
+    t_off.state.shutdown();
     drop(notifier_off);
 
     // 3. Sleepable device suppressed while stale/asleep; alerts once awake and re-pair replays it.
@@ -2859,6 +2866,11 @@ async fn t3_hold_alert_off_when_zero_suppresses_sleepable_replays_on_re_pair_and
         Some(json!([{ "project": "/work/app", "error": "down" }])),
     )
     .await;
+    assert_eq!(
+        notifier.sent_after_check(&fake).await.len(),
+        1,
+        "fresh hold below threshold must not trigger T3 hold alert"
+    );
     t.advance(t3_hold_after());
     assert_eq!(
         notifier.sent_after_check(&fake).await.len(),
@@ -2880,6 +2892,9 @@ async fn t3_hold_alert_off_when_zero_suppresses_sleepable_replays_on_re_pair_and
             .unwrap()
             .contains("mac-air · /work/app")
     );
+    // Let `alert_loop` finish persisting `sent_at` before re-pairing clears it, so
+    // `record_t3_holds` cannot race `redeem`'s `sent_at = NULL`.
+    assert_eq!(notifier.sent_after_check(&fake).await.len(), 2);
 
     // Re-pairing a new chat resets `telegram_t3_holds.sent_at` so the new chat receives active holds.
     let replace_code = t
@@ -2892,11 +2907,26 @@ async fn t3_hold_alert_off_when_zero_suppresses_sleepable_replays_on_re_pair_and
         "message": { "message_id": 2, "chat": { "id": 9999, "type": "private" }, "text": format!("/start {replace_code}") }
     }));
     let sent = fake.wait("sendMessage", 4).await;
-    assert_eq!(sent[3]["chat_id"], 9999);
+    // `poll_loop` ("Paired...") and `alert_loop` (replayed T3 hold) send concurrently once
+    // `redeem` commits, so the two messages to chat 9999 may arrive in either order.
+    let replayed = &sent[2..];
     assert!(
-        sent[3]["text"]
-            .as_str()
-            .unwrap()
-            .contains("mac-air · /work/app")
+        replayed.iter().all(|m| m["chat_id"] == 9999),
+        "expected both post-re-pair messages to go to chat 9999: {replayed:?}"
     );
+    assert!(
+        replayed
+            .iter()
+            .any(|m| m["text"].as_str().is_some_and(|t| t.starts_with("Paired"))),
+        "expected Paired confirmation for chat 9999: {replayed:?}"
+    );
+    assert!(
+        replayed.iter().any(|m| {
+            m["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("mac-air · /work/app"))
+        }),
+        "expected replayed T3 hold alert for chat 9999: {replayed:?}"
+    );
+    t.state.shutdown();
 }
