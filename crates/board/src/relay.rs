@@ -73,6 +73,9 @@ const BODY_MAX: usize = 1 << 20;
 /// Time for opening a connection to the server, TLS included; past it the server counts as
 /// unreachable, as for a hook calling it directly.
 const UPSTREAM_CONNECT: Duration = Duration::from_millis(500);
+/// Short bounded backoff before retrying a fast transient upstream connect error or
+/// retryable reverse-proxy `502`/`503` (and `504` on non-cursor GETs).
+const RETRY_BACKOFF: Duration = Duration::from_millis(50);
 /// Bounds one forwarded request. Longer than any hook's budget, so the hook gives up first
 /// and judges the server slow, but short enough that a connection that died silently (a
 /// Mac waking from sleep) leaves the pool soon.
@@ -978,6 +981,24 @@ fn apply_ledger_action(
     Ok(())
 }
 
+/// Whether a reverse-proxy failure status on an idempotent `GET` to `path` is safe to
+/// retry once inside the hook relay. Mirrors [`crate::client::Retry`]: `GET /v1/snapshot`
+/// advances an alert cursor so only `502`/`503` (where the proxy did not reach the server)
+/// are retried, never `504`.
+fn is_retryable_get_status(path: &str, status: StatusCode) -> bool {
+    if path == "/v1/snapshot" {
+        matches!(
+            status,
+            StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE
+        )
+    } else {
+        matches!(
+            status,
+            StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT
+        )
+    }
+}
+
 /// Forwards one hook request: the route and query, the caller's agent and the JSON body,
 /// with the device token; nothing else the caller sent.
 #[allow(clippy::disallowed_methods)] // HTTP relay request wall-clock boundary
@@ -1035,11 +1056,35 @@ async fn relay(State(up): State<Arc<Upstream>>, req: Request) -> Response {
         }
         forward(out)
     };
-    // A kept-alive connection the server closed as it was reused fails without a timeout or
-    // a connect error: try once more, on another connection.
+    // Retry once on transient upstream failures so a single Tailscale/DERP TLS EOF, fast
+    // connect reset, stale kept-alive socket, or reverse-proxy restart blip does not trip
+    // the device-wide 60s offline breaker and inject PreInvocation warnings:
+    // - Stale kept-alive connection closed on reuse (`!is_timeout && !is_connect`): immediate.
+    // - Fast connect error (`is_connect() && !is_timeout()`, safe for all methods because no
+    //   HTTP request bytes were sent): bounded `RETRY_BACKOFF` then one retry on a fresh
+    //   connection. Connect timeouts (`is_connect() && is_timeout()`) are NOT retried so a
+    //   blackholed server still fails within 500ms (`SERVER_SHARE_FAIR`) as `unreachable`.
+    // - Transient reverse-proxy 502/503 (and 504 on non-cursor GETs) on idempotent GETs:
+    //   bounded `RETRY_BACKOFF` then one retry.
     let answer = match send().await {
         Err(err) if !err.is_timeout() && !err.is_connect() => {
-            tracing::debug!("hook relay: retrying after {err}");
+            tracing::debug!("hook relay: retrying immediately after {err}");
+            send().await
+        }
+        Err(err) if err.is_connect() && !err.is_timeout() => {
+            tracing::debug!(
+                "hook relay: retrying after transient connect error ({RETRY_BACKOFF:?}): {err}"
+            );
+            tokio::time::sleep(RETRY_BACKOFF).await;
+            send().await
+        }
+        Ok((status, _, _))
+            if parts.method == Method::GET && is_retryable_get_status(path, status) =>
+        {
+            tracing::debug!(
+                "hook relay: retrying GET {path} after transient {status} ({RETRY_BACKOFF:?})"
+            );
+            tokio::time::sleep(RETRY_BACKOFF).await;
             send().await
         }
         answer => answer,
@@ -1388,5 +1433,30 @@ mod tests {
     #[should_panic(expected = "BOARD_RELAY_PROBE_MS")]
     fn probe_override_rejects_non_numeric_values() {
         let _ = parse_probe_override(Some("abc"));
+    }
+
+    #[test]
+    fn retryable_get_status_preserves_snapshot_cursor_safety() {
+        assert!(is_retryable_get_status(
+            "/v1/snapshot",
+            StatusCode::BAD_GATEWAY
+        ));
+        assert!(is_retryable_get_status(
+            "/v1/snapshot",
+            StatusCode::SERVICE_UNAVAILABLE
+        ));
+        assert!(
+            !is_retryable_get_status("/v1/snapshot", StatusCode::GATEWAY_TIMEOUT),
+            "504 on /v1/snapshot must never retry because the server may have moved the alert cursor"
+        );
+        assert!(is_retryable_get_status(
+            "/v1/boards",
+            StatusCode::GATEWAY_TIMEOUT
+        ));
+        assert!(!is_retryable_get_status("/v1/boards", StatusCode::OK));
+        assert!(!is_retryable_get_status(
+            "/v1/boards",
+            StatusCode::INTERNAL_SERVER_ERROR
+        ));
     }
 }

@@ -10869,3 +10869,83 @@ fn claude_closing_step_failed_post_tool_use_preserves_stop_record_for_stop_retry
         assert_eq!(stop_posts[0]["stop"]["closing_step_ran"], true);
     }
 }
+
+#[test]
+fn antigravity_pre_invocation_absorbs_transient_502_without_unreachable_notice() {
+    let e = env();
+    let agy_agent = "antigravity:conv-transient";
+    let state_path = format!("POST /v1/agents/{}/state", enc(agy_agent));
+    e.stub.on(
+        "POST /v1/agents",
+        agent_fixture(agy_agent, DEVICE, AgentState::Running),
+    );
+    e.stub.on(
+        &state_path,
+        agent_fixture(agy_agent, DEVICE, AgentState::Running),
+    );
+    e.stub.on(
+        "GET /v1/snapshot",
+        snapshot_fixture(SnapshotKind::Full, SNAPSHOT, 900),
+    );
+
+    let agy = |event_name: &str, extra: Value| {
+        let mut obj = json!({
+            "conversationId": "conv-transient",
+            "cwd": e.repo,
+            "hook_event_name": event_name,
+        });
+        if let Some(map) = extra.as_object() {
+            for (k, v) in map {
+                obj[k] = v.clone();
+            }
+        }
+        obj
+    };
+
+    // Seed SessionStart cleanly.
+    let (reply, _) = e.hook(
+        "session-start",
+        "antigravity",
+        agy("SessionStart", json!({})),
+    );
+    assert!(agy_system_message(&reply).contains("<board"));
+
+    // Inject a single transient 502 Bad Gateway on GET /v1/snapshot during PreInvocation.
+    e.stub.clear();
+    e.stub
+        .once_error("GET /v1/snapshot", 502, "internal", "bad gateway");
+    e.stub.on(
+        "GET /v1/snapshot",
+        snapshot_fixture(
+            SnapshotKind::Delta,
+            "<board agent=\"antigravity:conv-transient\" board=\"factory\" src=\"board server\" seq=\"901\">\n\
+             counts: open 1 · doing 1 · ready 0 (auto 0)\n\
+             </board>",
+            901,
+        ),
+    );
+
+    let (reply, _) = e.hook(
+        "user-prompt-submit",
+        "antigravity",
+        agy(
+            "PreInvocation",
+            json!({"initialNumSteps": 4, "invocationNum": 1, "lastUserInput": "continue"}),
+        ),
+    );
+    assert_eq!(
+        reply,
+        Some(json!({})),
+        "transient 502 on PreInvocation must retry cleanly without injecting unreachable notice: {reply:?}"
+    );
+    assert_eq!(
+        breaker(&e),
+        Value::Null,
+        "recovered transient 502 must not open state/offline.json"
+    );
+    assert_eq!(
+        e.stub.requests_to("GET /v1/snapshot").len(),
+        2,
+        "direct hook client must retry GET /v1/snapshot once on transient 502"
+    );
+}

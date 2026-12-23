@@ -120,7 +120,19 @@ while IFS= read -r line; do
                 sleep 30
                 exit 0
             fi
-            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$id" "$current_session"
+            if [ "${FAKE_ACP_ADVERTISE_CONFIG:-0}" = "1" ]; then
+                printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s","configOptions":[{"id":"model","category":"model","type":"select","currentValue":"gemini-4-neon","options":[{"name":"Gemini Neon","value":"gemini-4-neon"},{"name":"Gemini Carbon","value":"gemini-4-carbon"}]},{"id":"thought_level","category":"thought_level","type":"select","currentValue":"high","options":[{"name":"Low","value":"low"},{"name":"Medium","value":"medium"},{"name":"High","value":"high"}]}],"models":{"currentModelId":"gemini-4-neon-high","availableModels":[{"modelId":"gemini-4-neon-high"},{"modelId":"gemini-4-neon-medium"},{"modelId":"gemini-4-neon-low"}]}}}\n' "$id" "$current_session"
+            else
+                printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$id" "$current_session"
+            fi
+            ;;
+        *'"method":"session/set_config_option"'*)
+            id=$(extract_id "$line")
+            printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+            ;;
+        *'"method":"session/set_model"'*)
+            id=$(extract_id "$line")
+            printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
             ;;
         *'"method":"session/load"'*)
             id=$(extract_id "$line")
@@ -1983,5 +1995,97 @@ async fn cancel_does_not_block_behind_hung_send_resume_handshake() {
     assert_eq!(
         runner.status(&handle).await.unwrap().state,
         RunnerState::Cancelled
+    );
+}
+
+#[tokio::test]
+async fn acp_runner_applies_model_and_thought_level_via_session_set_config_option() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    let workdir = dir.path().join("work");
+    let fake_state = dir.path().join("fake-state");
+    std::fs::create_dir_all(&workdir).unwrap();
+    std::fs::create_dir_all(&fake_state).unwrap();
+    let bin = write_fake_acp_server(dir.path());
+    let db = LocalDb::open_for_home(&home).unwrap();
+
+    let mut env = BTreeMap::new();
+    env.insert(
+        "FAKE_ACP_DIR".to_owned(),
+        fake_state.to_string_lossy().into_owned(),
+    );
+    env.insert("FAKE_ACP_ADVERTISE_CONFIG".to_owned(), "1".to_owned());
+
+    let runner = AcpRunner::new(
+        AcpRunnerConfig {
+            bin: Some(bin),
+            env,
+            model: Some("gemini-4-neon".to_owned()),
+            turn_timeout_secs: 10,
+            cancel_grace_secs: 1,
+            ..AcpRunnerConfig::default()
+        },
+        home.clone(),
+        db.clone(),
+    )
+    .with_clock(fixed_clock("2026-12-24T04:30:00Z"));
+
+    let spec = RunSpec {
+        run_id: "run-tier-low".to_owned(),
+        title: "Routine triage judge".to_owned(),
+        prompt: "Triage feedback item".to_owned(),
+        model: Some(ThreadModel {
+            provider: "antigravity".to_owned(),
+            model: "gemini-4-neon".to_owned(),
+            options: BTreeMap::from([("thought_level".to_owned(), "low".to_owned())]),
+        }),
+        worktree: None,
+        metadata: BTreeMap::from([("board".to_owned(), "board-feedback".to_owned())]),
+    };
+
+    let handle = runner.spawn(&spec, &workdir).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let st = runner.status(&handle).await.unwrap();
+        if st.state == RunnerState::Idle && !st.busy {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "st={st:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let requests = std::fs::read_to_string(fake_state.join("requests.jsonl")).unwrap();
+    let methods: Vec<String> = requests
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|v| v.get("method").and_then(|m| m.as_str()).map(str::to_owned))
+        .collect();
+    assert_eq!(
+        methods,
+        vec![
+            "initialize",
+            "session/new",
+            "session/set_config_option",
+            "session/prompt",
+        ],
+        "expected session/set_config_option between session/new and session/prompt; requests={requests}"
+    );
+    let set_cfg = requests
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|v| v.get("method").and_then(|m| m.as_str()) == Some("session/set_config_option"))
+        .expect("session/set_config_option request");
+    assert_eq!(set_cfg["params"]["configId"], "thought_level");
+    assert_eq!(set_cfg["params"]["value"], "low");
+    assert_eq!(set_cfg["id"], 3);
+
+    let prompt_req = requests
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|v| v.get("method").and_then(|m| m.as_str()) == Some("session/prompt"))
+        .expect("session/prompt request");
+    assert_eq!(
+        prompt_req["id"], 4,
+        "prompt rpc_id must advance past session/set_config_option"
     );
 }

@@ -5721,7 +5721,9 @@ impl<T: T3 + 'static> Daemon<T> {
                 (
                     None,
                     brief,
-                    self.ctx.config.model_for_judge(judge_kind).cloned(),
+                    self.ctx
+                        .config
+                        .model_for_judge_run(judge_kind, &runner_kind),
                     title,
                 )
             }
@@ -5748,7 +5750,7 @@ impl<T: T3 + 'static> Daemon<T> {
                 (
                     None,
                     brief,
-                    self.ctx.config.model_for_curate().cloned(),
+                    self.ctx.config.model_for_curate_run(&runner_kind),
                     title,
                 )
             }

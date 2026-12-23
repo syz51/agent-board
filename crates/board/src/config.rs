@@ -148,12 +148,13 @@ pub struct Config {
     /// `[thread_model]`, then the project's defaults.
     #[serde(default, skip_serializing_if = "JudgeModels::is_empty")]
     pub judge_models: JudgeModels,
-    /// Whether `board watch` adapts `RunKind::Review` reasoning effort by diff/size/phase
-    /// (defaults to `true` when omitted): keeps `[judge_models.review]` (`thought_level = "high"`)
-    /// for substantive code PRs (`s`/`m`/`l`, unknown-size code PRs, and security-sensitive
-    /// diffs), and uses `[judge_models.review_light]` or downgrades `thought_level` / `effort`
+    /// Whether `board watch` adapts judge reasoning effort by risk/kind/diff (defaults to
+    /// `true` when omitted): keeps `[judge_models.review]` (`thought_level = "high"`) for
+    /// substantive code PRs (`s`/`m`/`l`, unknown-size code PRs, and security-sensitive
+    /// diffs), uses `[judge_models.review_light]` or downgrades `thought_level` / `effort`
     /// to `"medium"` for non-security `xs` PRs, docs/prompt-only diffs, and `after-merge`
-    /// verification reviews. Set `false` to always use `[judge_models.review]` unchanged.
+    /// verification reviews, and routes unconfigured routine `triage` and `curate` judges to
+    /// `"low"`. Set `false` to disable automatic tiering and keep configured models unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adaptive_review_effort: Option<bool>,
     /// Optional headless ACP runner configuration (`[acp_runner]`) for invoking an official,
@@ -709,23 +710,46 @@ fn is_high_reasoning_value(value: &str) -> bool {
     )
 }
 
-/// Downgrades high reasoning effort options (`thought_level`, `effort`) to `"medium"` in
-/// `target`. Checks `fallback_options` (e.g. `[acp_runner].options`) when a key is not
-/// explicitly present in `target` so runner-level defaults are overridden cleanly.
+fn is_above_low_reasoning_value(value: &str) -> bool {
+    is_high_reasoning_value(value) || value.trim().eq_ignore_ascii_case("medium")
+}
+
+/// Downgrades reasoning effort options (`thought_level`, `effort`) in `target` to `floor`
+/// (`"medium"` or `"low"`), never upgrading a lower configured level. Checks
+/// `fallback_options` (e.g. `[acp_runner].options`) when a key is not explicitly present in
+/// `target` so runner-level defaults are overridden cleanly. When `default_acp_thought_level`
+/// is `true` and neither `thought_level` nor `effort` is present in `target` or
+/// `fallback_options`, explicitly sets `thought_level = floor` so ACP agents that default to
+/// `"high"` (such as Antigravity ACP) actually run at the lighter tier.
 fn downgrade_reasoning_options(
     target: &mut BTreeMap<String, String>,
     fallback_options: Option<&BTreeMap<String, String>>,
+    floor: &str,
+    default_acp_thought_level: bool,
 ) {
+    let should_downgrade = |val: &str| match floor {
+        "low" => is_above_low_reasoning_value(val),
+        _ => is_high_reasoning_value(val),
+    };
+    let target_has_reasoning =
+        target.contains_key("thought_level") || target.contains_key("effort");
+    let mut saw_reasoning_key = target_has_reasoning;
     for key in ["thought_level", "effort"] {
         if let Some(val) = target.get(key) {
-            if is_high_reasoning_value(val) {
-                target.insert(key.to_owned(), "medium".to_owned());
+            if should_downgrade(val) {
+                target.insert(key.to_owned(), floor.to_owned());
             }
-        } else if let Some(val) = fallback_options.and_then(|opts| opts.get(key))
-            && is_high_reasoning_value(val)
+        } else if !target_has_reasoning
+            && let Some(val) = fallback_options.and_then(|opts| opts.get(key))
         {
-            target.insert(key.to_owned(), "medium".to_owned());
+            saw_reasoning_key = true;
+            if should_downgrade(val) {
+                target.insert(key.to_owned(), floor.to_owned());
+            }
         }
+    }
+    if default_acp_thought_level && !saw_reasoning_key {
+        target.insert("thought_level".to_owned(), floor.to_owned());
     }
 }
 
@@ -834,42 +858,32 @@ impl Config {
         self.adaptive_review_effort.unwrap_or(true)
     }
 
-    /// Model selection for a `RunKind::Review` judge with adaptive reasoning `effort` on
-    /// `runner_kind` (`"acp"`, `"t3"`, etc.).
-    ///
-    /// - For [`ReviewEffort::High`] (or when `adaptive_review_effort = false`), returns the
-    ///   standard review model (`[judge_models.review]`, else `[judge_model]`, else
-    ///   `[thread_model]`, else `None`) unchanged.
-    /// - For [`ReviewEffort::Medium`] with adaptive effort enabled:
-    ///   1. Uses explicit `[judge_models.review_light]` when configured.
-    ///   2. Otherwise clones the standard review model and downgrades any high reasoning
-    ///      option (`thought_level` or `effort` set to `"high"`, `"xhigh"`, `"max"`, or
-    ///      `"very_high"`) to `"medium"`, without upgrading lower configured levels (`"low"`,
-    ///      `"minimal"`, etc.). When running on `"acp"`, also overrides a high
-    ///      `[acp_runner].options` `thought_level`/`effort` down to `"medium"`.
-    pub fn model_for_review(&self, effort: ReviewEffort, runner_kind: &str) -> Option<ThreadModel> {
-        if effort == ReviewEffort::High || !self.adaptive_review_effort() {
-            return self.model_for_judge(JudgeKind::Review).cloned();
-        }
-        if let Some(light) = &self.judge_models.review_light {
-            return Some(light.clone());
-        }
-        let acp_opts = (runner_kind == "acp")
+    /// Applies a lighter reasoning-effort `floor` (`"medium"` or `"low"`) to `base` (or to an
+    /// ACP-only host's `[acp_runner].model` when `base` is `None` and `runner_kind == "acp"`).
+    fn apply_lighter_tier(
+        &self,
+        base: Option<&ThreadModel>,
+        floor: &str,
+        runner_kind: &str,
+    ) -> Option<ThreadModel> {
+        let is_acp = runner_kind == "acp";
+        let acp_opts = is_acp
             .then(|| self.acp_runner.as_ref().map(|a| &a.options))
             .flatten();
-        if let Some(base) = self.model_for_judge(JudgeKind::Review) {
+        if let Some(base) = base {
             let mut adjusted = base.clone();
-            downgrade_reasoning_options(&mut adjusted.options, acp_opts);
+            downgrade_reasoning_options(&mut adjusted.options, acp_opts, floor, is_acp);
             return Some(adjusted);
         }
-        // ACP-only host with `[acp_runner]` model + high reasoning option and no
-        // `[judge_models.review]` / `[judge_model]` / `[thread_model]`.
-        if runner_kind == "acp"
+        // ACP-only host with `[acp_runner].model` and no `[judge_models.<kind>]` /
+        // `[judge_model]` / `[thread_model]`: synthesize an override so ACP agents whose
+        // default thinking level is `"high"` actually downgrade to `floor`.
+        if is_acp
             && let Some(acp) = &self.acp_runner
             && let Some(model) = &acp.model
         {
             let mut override_opts = BTreeMap::new();
-            downgrade_reasoning_options(&mut override_opts, Some(&acp.options));
+            downgrade_reasoning_options(&mut override_opts, Some(&acp.options), floor, true);
             if !override_opts.is_empty() {
                 return Some(ThreadModel {
                     provider: "acp".to_owned(),
@@ -881,6 +895,55 @@ impl Config {
         None
     }
 
+    /// Model selection for a `RunKind::Review` judge with adaptive reasoning `effort` on
+    /// `runner_kind` (`"acp"`, `"t3"`, etc.).
+    ///
+    /// - For [`ReviewEffort::High`] (or when `adaptive_review_effort = false`), returns the
+    ///   standard review model (`[judge_models.review]`, else `[judge_model]`, else
+    ///   `[thread_model]`, else `None`) unchanged.
+    /// - For [`ReviewEffort::Medium`] with adaptive effort enabled:
+    ///   1. Uses explicit `[judge_models.review_light]` when configured.
+    ///   2. Otherwise clones the standard review model and downgrades any high reasoning
+    ///      option (`thought_level` or `effort` set to `"high"`, `"xhigh"`, `"max"`, or
+    ///      `"very_high"`) to `"medium"`, without upgrading lower configured levels (`"low"`,
+    ///      `"minimal"`, etc.). When running on `"acp"`, also overrides a high or omitted
+    ///      `thought_level`/`effort` down to `"medium"` so ACP defaults do not stay `"high"`.
+    pub fn model_for_review(&self, effort: ReviewEffort, runner_kind: &str) -> Option<ThreadModel> {
+        if effort == ReviewEffort::High || !self.adaptive_review_effort() {
+            return self.model_for_judge(JudgeKind::Review).cloned();
+        }
+        if let Some(light) = &self.judge_models.review_light {
+            return Some(light.clone());
+        }
+        self.apply_lighter_tier(
+            self.model_for_judge(JudgeKind::Review),
+            "medium",
+            runner_kind,
+        )
+    }
+
+    /// Runner-aware tiered model selection for a judge of `kind`.
+    ///
+    /// - Explicit `[judge_models.<kind>]` always wins unchanged.
+    /// - For routine `JudgeKind::Triage` runs without `[judge_models.triage]`, when
+    ///   `adaptive_review_effort` is enabled, routes to a lighter `"low"` reasoning tier
+    ///   (downgrading `medium`/`high` options and explicitly setting `thought_level = "low"`
+    ///   on `"acp"` when unset so ACP defaults do not stay `"high"`).
+    /// - Other kinds (`Review`, `Verdict`, `Goal`) fall back to [`Self::model_for_judge`].
+    pub fn model_for_judge_run(&self, kind: JudgeKind, runner_kind: &str) -> Option<ThreadModel> {
+        if let Some(explicit) = self.judge_models.for_kind(kind) {
+            return Some(explicit.clone());
+        }
+        if kind == JudgeKind::Triage && self.adaptive_review_effort() {
+            return self.apply_lighter_tier(
+                self.judge_model.as_ref().or(self.thread_model.as_ref()),
+                "low",
+                runner_kind,
+            );
+        }
+        self.model_for_judge(kind).cloned()
+    }
+
     /// Model selection for a `RunKind::Curate` judge: `[judge_models.curate]`, else
     /// `[judge_model]`, else `[thread_model]`, else `None` (project defaults).
     pub fn model_for_curate(&self) -> Option<&ThreadModel> {
@@ -889,6 +952,26 @@ impl Config {
             .as_ref()
             .or(self.judge_model.as_ref())
             .or(self.thread_model.as_ref())
+    }
+
+    /// Runner-aware tiered model selection for a `RunKind::Curate` judge.
+    ///
+    /// Explicit `[judge_models.curate]` always wins unchanged; otherwise when
+    /// `adaptive_review_effort` is enabled, routes routine curation to a lighter `"low"`
+    /// reasoning tier (downgrading `medium`/`high` options and explicitly setting
+    /// `thought_level = "low"` on `"acp"` when unset).
+    pub fn model_for_curate_run(&self, runner_kind: &str) -> Option<ThreadModel> {
+        if let Some(explicit) = &self.judge_models.curate {
+            return Some(explicit.clone());
+        }
+        if self.adaptive_review_effort() {
+            return self.apply_lighter_tier(
+                self.judge_model.as_ref().or(self.thread_model.as_ref()),
+                "low",
+                runner_kind,
+            );
+        }
+        self.model_for_curate().cloned()
     }
 
     /// Provider instance used to locate usage readings: `[thread_model]`, else
@@ -1669,6 +1752,211 @@ options = { thought_level = "high" }
         );
         // Never synthesizes an ACP model when running on t3.
         assert_eq!(acp_only.model_for_review(ReviewEffort::Medium, "t3"), None);
+
+        // ACP host with NO options on [acp_runner] still sets thought_level = "medium" for
+        // lighter reviews so Antigravity ACP does not stay on its "high" default.
+        let acp_unset: Config = toml::from_str(
+            r#"
+[acp_runner]
+bin = "/bin/sh"
+model = "gemini-4-neon"
+"#,
+        )
+        .unwrap();
+        assert_eq!(acp_unset.model_for_review(ReviewEffort::High, "acp"), None);
+        assert_eq!(
+            acp_unset
+                .model_for_review(ReviewEffort::Medium, "acp")
+                .unwrap()
+                .options
+                .get("thought_level")
+                .map(String::as_str),
+            Some("medium")
+        );
+    }
+
+    #[test]
+    fn tiered_judge_selection_routes_routine_triage_and_curate_to_low_and_preserves_high_risk() {
+        // Without explicit [judge_models.triage] / [judge_models.curate], routine triage and
+        // curate downgrade [judge_model] (medium/high) to "low", while goal and verdict stay
+        // unchanged.
+        let cfg: Config = toml::from_str(
+            r#"
+[judge_model]
+provider = "antigravity"
+model = "gemini-4-neon"
+options = { thought_level = "medium" }
+
+[judge_models.review]
+provider = "antigravity"
+model = "gemini-4-neon"
+options = { thought_level = "high" }
+
+[judge_models.goal]
+provider = "antigravity"
+model = "gemini-4-neon"
+options = { thought_level = "high" }
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.model_for_judge_run(JudgeKind::Triage, "acp")
+                .unwrap()
+                .options
+                .get("thought_level")
+                .map(String::as_str),
+            Some("low")
+        );
+        assert_eq!(
+            cfg.model_for_curate_run("acp")
+                .unwrap()
+                .options
+                .get("thought_level")
+                .map(String::as_str),
+            Some("low")
+        );
+        assert_eq!(
+            cfg.model_for_judge_run(JudgeKind::Verdict, "acp")
+                .unwrap()
+                .options
+                .get("thought_level")
+                .map(String::as_str),
+            Some("medium")
+        );
+        assert_eq!(
+            cfg.model_for_judge_run(JudgeKind::Goal, "acp")
+                .unwrap()
+                .options
+                .get("thought_level")
+                .map(String::as_str),
+            Some("high")
+        );
+        assert_eq!(
+            cfg.model_for_review(ReviewEffort::High, "acp")
+                .unwrap()
+                .options
+                .get("thought_level")
+                .map(String::as_str),
+            Some("high")
+        );
+
+        // Explicit [judge_models.triage] and [judge_models.curate] always win unchanged.
+        let explicit: Config = toml::from_str(
+            r#"
+[judge_models.triage]
+provider = "antigravity"
+model = "gemini-4-carbon"
+options = { thought_level = "medium" }
+
+[judge_models.curate]
+provider = "antigravity"
+model = "gemini-4-neon"
+options = { thought_level = "medium" }
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            explicit
+                .model_for_judge_run(JudgeKind::Triage, "acp")
+                .unwrap()
+                .model,
+            "gemini-4-carbon"
+        );
+        assert_eq!(
+            explicit
+                .model_for_curate_run("acp")
+                .unwrap()
+                .options
+                .get("thought_level")
+                .map(String::as_str),
+            Some("medium")
+        );
+
+        // ACP-only host without options synthesizes thought_level = "low" for triage/curate.
+        let acp_only: Config = toml::from_str(
+            r#"
+[acp_runner]
+bin = "/bin/sh"
+model = "gemini-4-neon"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            acp_only
+                .model_for_judge_run(JudgeKind::Triage, "acp")
+                .unwrap()
+                .options
+                .get("thought_level")
+                .map(String::as_str),
+            Some("low")
+        );
+        assert_eq!(
+            acp_only
+                .model_for_curate_run("acp")
+                .unwrap()
+                .options
+                .get("thought_level")
+                .map(String::as_str),
+            Some("low")
+        );
+        assert_eq!(acp_only.model_for_judge_run(JudgeKind::Triage, "t3"), None);
+        assert_eq!(acp_only.model_for_curate_run("t3"), None);
+
+        // Opt-out (`adaptive_review_effort = false`) preserves fallback unchanged.
+        let opt_out: Config = toml::from_str(
+            r#"
+adaptive_review_effort = false
+
+[judge_model]
+provider = "antigravity"
+model = "gemini-4-neon"
+options = { thought_level = "high" }
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            opt_out
+                .model_for_judge_run(JudgeKind::Triage, "acp")
+                .unwrap()
+                .options
+                .get("thought_level")
+                .map(String::as_str),
+            Some("high")
+        );
+        assert_eq!(
+            opt_out
+                .model_for_curate_run("acp")
+                .unwrap()
+                .options
+                .get("thought_level")
+                .map(String::as_str),
+            Some("high")
+        );
+
+        // When [judge_model] specifies `effort = "low"`, runner-level `thought_level = "high"`
+        // must NOT be copied alongside it.
+        let alias_cfg: Config = toml::from_str(
+            r#"
+[acp_runner]
+bin = "/bin/sh"
+model = "gemini-4-neon"
+options = { thought_level = "high" }
+
+[judge_model]
+provider = "antigravity"
+model = "gemini-4-neon"
+options = { effort = "low" }
+"#,
+        )
+        .unwrap();
+        let alias_review = alias_cfg
+            .model_for_review(ReviewEffort::Medium, "acp")
+            .unwrap();
+        assert_eq!(
+            alias_review.options.get("effort").map(String::as_str),
+            Some("low")
+        );
+        assert_eq!(alias_review.options.get("thought_level"), None);
     }
 
     #[test]

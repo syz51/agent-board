@@ -3204,7 +3204,9 @@ impl<T: T3 + 'static> Daemon<T> {
                 .config
                 .model_for_review(crate::config::ReviewEffort::Medium, self.runner.kind())
         } else {
-            self.ctx.config.model_for_judge(run.kind).cloned()
+            self.ctx
+                .config
+                .model_for_judge_run(run.kind, self.runner.kind())
         };
         let mut metadata = BTreeMap::from([
             ("board".to_owned(), board.slug.to_string()),
