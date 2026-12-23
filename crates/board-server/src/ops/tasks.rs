@@ -1012,7 +1012,7 @@ fn check_claimable_new(
     if let Some((cause, _)) = board_paused_hold(board) {
         return Ok(Some(cause));
     }
-    let doing = doing_tasks(cx, &req.agent, None)?;
+    let doing = doing_tasks(cx, &req.agent, None, req.parent.as_ref())?;
     if doing.len() >= cx.s.max_doing_per_agent as usize {
         return Err(refused(
             format!(
@@ -1774,18 +1774,45 @@ fn found_page(
     .map(Some)
 }
 
-/// The tasks the agent has in `doing`, other than `except`.
-fn doing_tasks(cx: &Ctx<'_>, agent: &AgentId, except: Option<&TaskId>) -> Result<Vec<String>> {
-    Ok(cx
-        .db
-        .prepare_cached(
-            "SELECT id FROM tasks WHERE owner = ?1 AND status = 'doing' AND id IS NOT ?2 \
-             ORDER BY id",
-        )?
-        .query_map(params![agent.as_str(), except.map(TaskId::as_str)], |r| {
-            r.get(0)
-        })?
-        .collect::<rusqlite::Result<_>>()?)
+/// The tasks the agent has in `doing`, other than `except` and any ancestor of a task under
+/// `parent`.
+fn doing_tasks(
+    cx: &Ctx<'_>,
+    agent: &AgentId,
+    except: Option<&TaskId>,
+    parent: Option<&TaskId>,
+) -> Result<Vec<String>> {
+    match parent {
+        None => Ok(cx
+            .db
+            .prepare_cached(
+                "SELECT id FROM tasks WHERE owner = ?1 AND status = 'doing' AND id IS NOT ?2 \
+                 ORDER BY id",
+            )?
+            .query_map(params![agent.as_str(), except.map(TaskId::as_str)], |r| {
+                r.get(0)
+            })?
+            .collect::<rusqlite::Result<_>>()?),
+        Some(parent) => Ok(cx
+            .db
+            .prepare_cached(
+                "WITH RECURSIVE up(id) AS ( \
+                     SELECT ?3 \
+                     UNION \
+                     SELECT t.parent FROM tasks t JOIN up ON t.id = up.id \
+                     WHERE t.parent IS NOT NULL \
+                 ) \
+                 SELECT id FROM tasks \
+                 WHERE owner = ?1 AND status = 'doing' AND id IS NOT ?2 \
+                   AND NOT EXISTS (SELECT 1 FROM up WHERE up.id = tasks.id) \
+                 ORDER BY id",
+            )?
+            .query_map(
+                params![agent.as_str(), except.map(TaskId::as_str), parent.as_str()],
+                |r| r.get(0),
+            )?
+            .collect::<rusqlite::Result<_>>()?),
+    }
 }
 
 /// How to park the task in doing by what it waits on (the coordinator prompt's rule).
@@ -1798,8 +1825,13 @@ fn park_hint(task: &str) -> String {
     )
 }
 
-fn check_doing_limit(cx: &Ctx<'_>, agent: &AgentId, task: &TaskId) -> Result<()> {
-    let doing = doing_tasks(cx, agent, Some(task))?;
+fn check_doing_limit(
+    cx: &Ctx<'_>,
+    agent: &AgentId,
+    task: &TaskId,
+    parent: Option<&TaskId>,
+) -> Result<()> {
+    let doing = doing_tasks(cx, agent, Some(task), parent)?;
     if doing.len() >= cx.s.max_doing_per_agent as usize {
         return Err(refused(
             format!("you already have {} in doing", doing.join(", ")),
@@ -2199,7 +2231,7 @@ pub(crate) fn claim(
         if !override_limit && let Some((cause, next)) = board_paused_hold(&board) {
             return Err(refused(cause, next));
         }
-        check_doing_limit(cx, agent, id)?;
+        check_doing_limit(cx, agent, id, task.parent.as_ref())?;
         if !override_limit
             && let Some((cause, next)) = board_limit_hold(
                 cx,
@@ -2360,7 +2392,7 @@ pub(crate) fn claim(
     if !override_limit && let Some((cause, next)) = board_paused_hold(&board) {
         return Err(refused(cause, next));
     }
-    check_doing_limit(cx, agent, id)?;
+    check_doing_limit(cx, agent, id, task.parent.as_ref())?;
     if !override_limit
         && let Some((cause, next)) = board_limit_hold(
             cx,
@@ -2624,7 +2656,7 @@ pub(crate) fn take(cx: &mut Ctx<'_>, id: &TaskId, agent: &AgentId, by_user: bool
             return Err(refused(cause, next));
         }
         // A stale owner's review task whose work is finished needs no take, and no room.
-        check_doing_limit(cx, agent, id).map_err(|e| match e {
+        check_doing_limit(cx, agent, id, task.parent.as_ref()).map_err(|e| match e {
             Error::Api(mut e) if task.status == TaskStatus::Review && task.owner_stale => {
                 e.next = Some(format!(
                     "{}; or, if its work is finished, close it without taking it: {}",
@@ -2797,7 +2829,7 @@ pub(crate) fn approved_take(
     if let Some((cause, next)) = board_paused_hold(&board) {
         return Err(refused(cause, next));
     }
-    check_doing_limit(cx, agent, id)?;
+    check_doing_limit(cx, agent, id, task.parent.as_ref())?;
     if task.status != TaskStatus::Doing
         && let Some((cause, next)) = board_limit_hold(
             cx,
@@ -2942,7 +2974,7 @@ pub(crate) fn approved_accept(
         if let Some((cause, next)) = board_paused_hold(&board) {
             return Err(refused(cause, next));
         }
-        check_doing_limit(cx, agent, id)?;
+        check_doing_limit(cx, agent, id, task.parent.as_ref())?;
         if let Some((cause, next)) = board_limit_hold(
             cx,
             &board,
@@ -3767,11 +3799,12 @@ fn check_owner_doing_limit(
     owner: &AgentId,
     caller: Option<&AgentId>,
     task: &TaskId,
+    parent: Option<&TaskId>,
 ) -> Result<()> {
     if Some(owner) == caller {
-        return check_doing_limit(cx, owner, task);
+        return check_doing_limit(cx, owner, task, parent);
     }
-    let doing = doing_tasks(cx, owner, Some(task))?;
+    let doing = doing_tasks(cx, owner, Some(task), parent)?;
     if doing.len() >= cx.s.max_doing_per_agent as usize {
         return Err(refused(
             format!("{owner} already has {} in doing", doing.join(", ")),
@@ -4378,7 +4411,7 @@ fn update_inner(
         {
             return Err(refused(cause, next));
         }
-        check_owner_doing_limit(cx, worker, actor_agent, id)?;
+        check_owner_doing_limit(cx, worker, actor_agent, id, task.parent.as_ref())?;
         if let Some(ref board) = board
             && let Some((cause, next)) =
                 board_limit_hold(cx, board, worker, Some(id), task.parent.as_ref(), expedited)?
