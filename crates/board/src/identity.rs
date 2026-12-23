@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use anyhow::{Context, Result};
-use board_proto::{AgentId, Runtime, normalize_repo};
+use board_proto::{AgentId, Runtime, local_repo_key, normalize_remote_repo};
 
 /// Environment variable T3 Code sets in its threads.
 pub const T3_THREAD_ENV: &str = "T3CODE_THREAD_ID";
@@ -244,11 +244,88 @@ fn parse_ps(text: &str) -> std::collections::HashMap<u32, ProcessEntry> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RepoInfo {
     pub cwd: PathBuf,
-    /// Repo key of `origin`, when the cwd is in a git repo with one.
+    /// Normalized repo key: `origin`'s remote key when present, else `local://<name>`
+    /// derived from the git repository's common directory name.
     pub key: Option<String>,
     /// Top level of the working tree.
     pub root: Option<PathBuf>,
     pub branch: Option<String>,
+}
+
+/// Parses the two lines of `git rev-parse --show-toplevel --git-common-dir`.
+pub(crate) fn parse_rev_parse(out: &str) -> (Option<PathBuf>, Option<PathBuf>) {
+    let mut lines = out.lines();
+    let root = lines.next().filter(|s| !s.is_empty()).map(PathBuf::from);
+    let common = lines.next().filter(|s| !s.is_empty()).map(PathBuf::from);
+    (root, common)
+}
+
+fn resolve_lexical(base: &Path, path: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    };
+    let mut out = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Derives a `local://<name>` key for a git checkout without an `origin` remote.
+///
+/// Uses the parent folder of the repository's `.git` common directory (or the common
+/// directory's own name stripped of `.git` for bare-backed worktrees and submodules), so
+/// linked worktrees resolve to the same local repo key as the main checkout. Falls back
+/// to `root`'s folder name when `common_dir` is unavailable.
+pub(crate) fn derive_local_repo_key(
+    cwd: &Path,
+    root: &Path,
+    common_dir: Option<&Path>,
+) -> Option<String> {
+    let common_name = common_dir.and_then(|common| {
+        let resolved = if common.is_absolute() {
+            resolve_lexical(cwd, common)
+        } else {
+            cwd.join(common)
+                .canonicalize()
+                .unwrap_or_else(|_| resolve_lexical(cwd, common))
+        };
+        if resolved.file_name().is_some_and(|n| n == ".git") {
+            resolved
+                .parent()
+                .and_then(|p| p.file_name())
+                .map(std::ffi::OsStr::to_os_string)
+        } else {
+            resolved.file_name().map(std::ffi::OsStr::to_os_string)
+        }
+    });
+    let name = common_name.or_else(|| root.file_name().map(std::ffi::OsStr::to_os_string))?;
+    local_repo_key(name.to_str()?)
+}
+
+/// Derives the repo key for a git checkout: if `origin` is present, normalizes it strictly
+/// as a remote URL (preserving existing keys and never returning a local key); if there is
+/// no `origin` remote, derives `local://<name>` via [`derive_local_repo_key`].
+pub(crate) fn derive_repo_key(
+    cwd: &Path,
+    root: &Path,
+    common_dir: Option<&Path>,
+    origin: Option<&str>,
+) -> Option<String> {
+    match origin.filter(|u| !u.trim().is_empty()) {
+        Some(url) => normalize_remote_repo(url),
+        None => derive_local_repo_key(cwd, root, common_dir),
+    }
 }
 
 impl RepoInfo {
@@ -274,20 +351,23 @@ impl RepoInfo {
                 .success()
                 .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
         };
-        let root = spawn(&["rev-parse", "--show-toplevel"]);
+        let rev_parse = spawn(&["rev-parse", "--show-toplevel", "--git-common-dir"]);
         // `symbolic-ref` also names the branch of a repo without commits; detached HEAD
         // has none.
         let branch = spawn(&["symbolic-ref", "--short", "-q", "HEAD"]);
         let origin = spawn(&["remote", "get-url", "origin"]);
-        let root = read(root)
-            .map(|out| PathBuf::from(out.trim_end_matches('\n')))
-            .filter(|root| !root.as_os_str().is_empty());
+        let (root, common_dir) = read(rev_parse)
+            .map(|out| parse_rev_parse(&out))
+            .unwrap_or((None, None));
         let branch = read(branch);
         let origin = read(origin);
         let in_repo = root.is_some();
+        let key = root
+            .as_deref()
+            .and_then(|r| derive_repo_key(cwd, r, common_dir.as_deref(), origin.as_deref()));
         Self {
             cwd: cwd.to_path_buf(),
-            key: origin.filter(|_| in_repo).and_then(|u| normalize_repo(&u)),
+            key,
             branch: branch
                 .filter(|_| in_repo)
                 .map(|out| out.trim().to_owned())
@@ -680,5 +760,87 @@ mod tests {
         let none = RepoInfo::detect(outside.path());
         assert_eq!(none.key, None);
         assert_eq!(none.root, None);
+    }
+
+    #[test]
+    fn originless_repo_and_worktree_derive_local_key_while_origin_keeps_remote_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let main_repo = dir.path().join("Masters");
+        std::fs::create_dir(&main_repo).unwrap();
+        let run = |at: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(at)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&main_repo, &["init", "-q", "-b", "main"]);
+        run(&main_repo, &["config", "user.email", "test@example.com"]);
+        run(&main_repo, &["config", "user.name", "Test"]);
+        std::fs::create_dir(main_repo.join("notes")).unwrap();
+        std::fs::write(main_repo.join("notes/a.md"), "hi\n").unwrap();
+        run(&main_repo, &["add", "."]);
+        run(&main_repo, &["commit", "-q", "-m", "init"]);
+
+        // Root and subdirectory of an origin-less checkout both resolve to `local://masters`.
+        let root_info = RepoInfo::detect(&main_repo);
+        assert_eq!(root_info.key.as_deref(), Some("local://masters"));
+        let sub_info = RepoInfo::detect(&main_repo.join("notes"));
+        assert_eq!(sub_info.key.as_deref(), Some("local://masters"));
+
+        // A linked worktree in a differently named directory resolves to the main repo's local key.
+        let wt_dir = dir.path().join("task-masters-42-wt");
+        run(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "task/masters-42",
+                wt_dir.to_str().unwrap(),
+            ],
+        );
+        let wt_info = RepoInfo::detect(&wt_dir);
+        assert_eq!(wt_info.key.as_deref(), Some("local://masters"));
+        assert_eq!(wt_info.branch.as_deref(), Some("task/masters-42"));
+
+        // Adding an origin switches the checkout to its remote key (even for scp `local:masters`).
+        run(&main_repo, &["remote", "add", "origin", "local:masters"]);
+        assert_eq!(
+            RepoInfo::detect(&main_repo).key.as_deref(),
+            Some("local/masters")
+        );
+        run(
+            &main_repo,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "git@github.com:syz51/masters.git",
+            ],
+        );
+        assert_eq!(
+            RepoInfo::detect(&main_repo).key.as_deref(),
+            Some("github.com/syz51/masters")
+        );
+        assert_eq!(
+            RepoInfo::detect(&wt_dir).key.as_deref(),
+            Some("github.com/syz51/masters")
+        );
+
+        // An origin-less repo whose folder name contains whitespace yields no local key.
+        let spaced = dir.path().join("My Course Work");
+        std::fs::create_dir(&spaced).unwrap();
+        run(&spaced, &["init", "-q", "-b", "main"]);
+        let spaced_info = RepoInfo::detect(&spaced);
+        assert!(spaced_info.root.is_some());
+        assert_eq!(spaced_info.key, None);
     }
 }

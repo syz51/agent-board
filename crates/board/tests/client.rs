@@ -3,10 +3,14 @@
 
 mod common;
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use board::client::{Client, SnapshotQuery};
-use board_proto::{SnapshotFormat, SnapshotKind, TaskId};
+use board::config::{Config, Home};
+use board::identity::RepoInfo;
+use board::ops::{self, Ctx, Evidence, TaskChanges};
+use board_proto::{SnapshotFormat, SnapshotKind, TaskDetail, TaskId, TaskStatus};
 use common::*;
 
 /// Two repeats without waiting, so the tests never sleep.
@@ -21,6 +25,31 @@ fn client(stub: &Stub) -> Client {
     )
     .unwrap()
     .with_read_retries(NO_PAUSE)
+}
+
+fn ctx(stub: &Stub) -> Ctx {
+    Ctx {
+        home: Home::at(PathBuf::from("/nonexistent")),
+        config: Config::default(),
+        device: DEVICE.parse().unwrap(),
+        client: client(stub),
+        repo: RepoInfo::default(),
+        known: None,
+    }
+}
+
+fn task_detail_fixture(id: &str, title: &str) -> TaskDetail {
+    TaskDetail {
+        task: task_fixture(id, title),
+        notes: vec![],
+        evidence: vec![],
+        blocks: vec![],
+        children: vec![],
+        child_tasks: vec![],
+        asks: vec![],
+        history: vec![],
+        handles: Default::default(),
+    }
 }
 
 fn snapshot_query() -> SnapshotQuery {
@@ -54,11 +83,137 @@ async fn a_read_that_keeps_failing_says_the_server_may_be_restarting() {
     let text = format!("{err:#}");
     assert!(
         text.contains(
-            "the board server may be restarting (it answered 503 Service Unavailable 3 times)"
-        ) && text.contains("safe to repeat"),
+            "the board server may be restarting (it answered 503 Service Unavailable 3 times): \
+             no change was sent, so it is safe to repeat in a few seconds"
+        ),
         "{text}"
     );
+    assert!(!text.contains("this call only reads"), "{text}");
     assert_eq!(stub.requests_to("GET /v1/boards").len(), 3);
+}
+
+#[tokio::test]
+async fn mutating_ops_pre_write_read_failure_says_no_change_was_sent() {
+    let stub = Stub::start();
+    let id: TaskId = "factory-1".parse().unwrap();
+
+    // task_update pre-write version GET hits 502.
+    stub.on_status("GET /v1/tasks/factory-1", 502, "<html>Bad Gateway</html>");
+    let err = ops::task_update(
+        &ctx(&stub),
+        &id,
+        TaskChanges {
+            status: Some(TaskStatus::Review),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    let text = format!("{err:#}");
+    assert!(
+        text.contains(
+            "the board server may be restarting (it answered 502 Bad Gateway 3 times): \
+             no change was sent, so it is safe to repeat in a few seconds"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("this call only reads"), "{text}");
+    assert_eq!(stub.requests_to("GET /v1/tasks/factory-1").len(), 3);
+    assert_eq!(stub.requests_to("PATCH /v1/tasks/factory-1").len(), 0);
+
+    // task_done pre-write version GET hits 503.
+    stub.clear();
+    stub.on_status(
+        "GET /v1/tasks/factory-1",
+        503,
+        "<html>Service Unavailable</html>",
+    );
+    let err = ops::task_done(
+        &ctx(&stub),
+        &id,
+        Evidence {
+            checks: vec![("cargo test".into(), 0)],
+            ..Default::default()
+        },
+        None,
+        false,
+    )
+    .await
+    .unwrap_err();
+    let text = format!("{err:#}");
+    assert!(
+        text.contains(
+            "the board server may be restarting (it answered 503 Service Unavailable 3 times): \
+             no change was sent, so it is safe to repeat in a few seconds"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("this call only reads"), "{text}");
+    assert_eq!(stub.requests_to("GET /v1/tasks/factory-1").len(), 3);
+    assert_eq!(stub.requests_to("POST /v1/tasks/factory-1/done").len(), 0);
+
+    // handoff_set pre-write version GET hits 504.
+    stub.clear();
+    stub.on_status(
+        "GET /v1/agents/t3%3Areader/handoff",
+        504,
+        "<html>Gateway Timeout</html>",
+    );
+    let err = ops::handoff_set(&ctx(&stub), "now".into(), "next".into(), "none".into())
+        .await
+        .unwrap_err();
+    let text = format!("{err:#}");
+    assert!(
+        text.contains(
+            "the board server may be restarting (it answered 504 Gateway Timeout 3 times): \
+             no change was sent, so it is safe to repeat in a few seconds"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("this call only reads"), "{text}");
+    assert_eq!(
+        stub.requests_to("GET /v1/agents/t3%3Areader/handoff").len(),
+        3
+    );
+    assert_eq!(
+        stub.requests_to("PUT /v1/agents/t3%3Areader/handoff").len(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn task_update_patch_failure_is_not_retried_and_keeps_check_guidance() {
+    let stub = Stub::start();
+    let id: TaskId = "factory-1".parse().unwrap();
+    stub.on(
+        "GET /v1/tasks/factory-1",
+        task_detail_fixture("factory-1", "Test task"),
+    )
+    .on_status("PATCH /v1/tasks/factory-1", 502, "<html>Bad Gateway</html>");
+
+    let err = ops::task_update(
+        &ctx(&stub),
+        &id,
+        TaskChanges {
+            status: Some(TaskStatus::Review),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+
+    let text = format!("{err:#}");
+    assert!(
+        text.contains(
+            "the board server may be restarting (it answered 502 Bad Gateway): \
+             check with a read whether this change took effect before you repeat it"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("no change was sent"), "{text}");
+    assert!(!text.contains("safe to repeat"), "{text}");
+    assert_eq!(stub.requests_to("GET /v1/tasks/factory-1").len(), 1);
+    assert_eq!(stub.requests_to("PATCH /v1/tasks/factory-1").len(), 1);
 }
 
 #[tokio::test]

@@ -36,6 +36,28 @@ fn default_role() -> AgentRole {
     AgentRole::Worker
 }
 
+/// Durable stop metadata attached to [`AgentStateUpdate::stop`] when a hook halt or
+/// daemon pause-interrupt stops a turn (`agent-board-619`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentStopRecord {
+    /// Human-readable reason the turn stopped (e.g. `factory paused`).
+    pub cause: String,
+    /// Whether the hook closing step ran before the turn ended (`true` after a hook halt
+    /// closing step; `false` when interrupted mid-turn without a closing step).
+    #[serde(default)]
+    pub closing_step_ran: bool,
+    /// Stop timestamp supplied by the caller; defaults to the server clock when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<Timestamp>,
+    /// Optional thread web link (`https://…`); defaults to the agent's registered
+    /// `native_ids["t3_link"]` when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_link: Option<String>,
+    /// Boards whose pause caused this stop, so `board resume` wakes each stopped thread.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boards: Vec<BoardSlug>,
+}
+
 /// `POST /v1/agents/{id}/state`: heartbeat and lifecycle.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentStateUpdate {
@@ -53,6 +75,12 @@ pub struct AgentStateUpdate {
     /// predate it ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_usage: Option<TokenUsage>,
+    /// Optional stop record (`agent-board-619`) sent when a pause halt or daemon interrupt
+    /// stops a turn. The server adds a durable stop note to each task the agent currently
+    /// owns in `doing` with the stop time, cause, thread link, and whether the closing step
+    /// ran. Servers that predate it ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop: Option<AgentStopRecord>,
 }
 
 /// `POST /v1/boards`.

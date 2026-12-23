@@ -1269,7 +1269,17 @@ pub fn board_list(boards: &[Board]) -> String {
     if boards.is_empty() {
         return "no boards".into();
     }
-    boards.iter().map(board_line).collect::<Vec<_>>().join("\n")
+    boards
+        .iter()
+        .map(|board| {
+            let mut line = board_line(board);
+            if !board.repos.is_empty() {
+                let _ = write!(line, " · repos {}", board.repos.join(", "));
+            }
+            line
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn timed_reserve_suffix(reserve: &UsageReserve) -> String {

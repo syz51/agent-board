@@ -409,7 +409,7 @@ pub enum Command {
         /// Filter to leases naming this task.
         #[arg(long)]
         task: Option<TaskId>,
-        /// Filter to leases in this repository (URL or key such as github.com/owner/name).
+        /// Filter to leases in this repository (URL or key such as github.com/owner/name or local://<name>).
         #[arg(long)]
         repo: Option<String>,
     },
@@ -485,7 +485,7 @@ pub enum Command {
     /// List boards.
     Boards {
         /// Only the boards that cover this repository: its URL, or its key such as
-        /// github.com/owner/name.
+        /// github.com/owner/name or local://<name>.
         #[arg(long)]
         repo: Option<String>,
     },
@@ -1336,7 +1336,7 @@ pub enum BoardCommand {
         title: String,
         #[arg(long, default_value = "", help = at_most("What the board is for", limits().body_chars))]
         goal: String,
-        /// A repo key such as github.com/owner/repo; repeat for more.
+        /// A repo key such as github.com/owner/repo or local://<name>; repeat for more.
         #[arg(long = "repo")]
         repos: Vec<String>,
         #[arg(long)]

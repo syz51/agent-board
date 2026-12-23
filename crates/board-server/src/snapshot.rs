@@ -2072,6 +2072,21 @@ fn unrun_review(cx: &Ctx<'_>, task: &TaskId, agent: &Agent) -> Result<Option<Str
     if !nobody_runs(&board) || is_stood_down(cx, &task.board, agent.id.as_str())? {
         return Ok(None);
     }
+    let has_managed_review_or_merge: bool = cx
+        .db
+        .prepare_cached(
+            "SELECT EXISTS( \
+                 SELECT 1 FROM runs \
+                 WHERE origin = 'managed' \
+                   AND task_id = ?1 \
+                   AND kind IN ('review', 'merge') \
+                   AND state IN ('queued', 'leased', 'starting', 'running', 'waiting_external') \
+             )",
+        )?
+        .query_row([task.id.as_str()], |r| r.get(0))?;
+    if has_managed_review_or_merge {
+        return Ok(None);
+    }
     let ended = owner_session_ended(cx, owner)?;
     if !task.owner_stale && !ended && !owner_left(cx, owner)? {
         return Ok(None);
