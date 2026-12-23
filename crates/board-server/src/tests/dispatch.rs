@@ -9272,6 +9272,253 @@ async fn soft_concurrency_throttle_caps_workers_at_80_percent_records_hold_and_r
 }
 
 #[tokio::test]
+async fn expedited_worker_admitted_on_idle_board_during_soft_throttle_and_capped_at_one() {
+    let t = T::new();
+    let tok = create_device(&t, "mac-exp-throttle").await;
+    let repos = [
+        "github.com/acme/alpha",
+        "github.com/acme/beta",
+        "github.com/acme/gamma",
+        "github.com/acme/delta",
+    ];
+    let (hs, hv) = send_as(
+        &t,
+        &tok,
+        "PUT",
+        "/v1/devices/mac-exp-throttle/heartbeat",
+        None,
+        Some(json!({
+            "os": "macos",
+            "arch": "aarch64",
+            "capacity": { "cpu_cores": 8, "mem_gb": 16, "weight_units": 8 },
+            "free_units": 8,
+            "runners": ["acp", "t3", "deterministic"],
+            "repos": repos,
+        })),
+    )
+    .await;
+    assert_eq!(hs, 200, "{hv}");
+
+    // Active autopilot boards sharing `antigravity/default`, each with `parallel_tasks = 2`.
+    for (slug, repo) in [("alpha", repos[0]), ("beta", repos[1]), ("gamma", repos[2])] {
+        t.board(slug, &[repo]).await;
+        let (s, v) = t
+            .as_user(
+                "PATCH",
+                &format!("/v1/boards/{slug}"),
+                Some(json!({ "autopilot": true, "parallel_tasks": 2, "usage_stop_at": 99 })),
+            )
+            .await;
+        assert!(s.is_success(), "{v}");
+    }
+    t.register("t3:seed", Some(repos[0]), None).await;
+
+    // Seed one normal worker on `alpha` that will occupy the fleet's 1 soft-throttled slot.
+    let a1 = t.task("t3:seed", "alpha", "Alpha in-flight worker").await;
+
+    // Configure antigravity/default weekly reserve = 5.0%, reset 5 days ahead:
+    // anchor = 20.0%, line = 35.0%, soft_throttle_line = 32.0% (80% of daily share).
+    t.ok(
+        "PUT",
+        "/v1/usage/antigravity/default/reserve",
+        Some("t3:seed"),
+        Some(json!({ "reserve": 5.0 })),
+    )
+    .await;
+    let reset_at =
+        (super::start() + TimeDelta::days(5)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let report = |pct: f64, now_offset_min: i64| {
+        let read_at = (super::start() + TimeDelta::minutes(now_offset_min))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        json!({
+            "seven_day": { "percent": pct, "resets_at": reset_at },
+            "read_at": read_at,
+        })
+    };
+    t.ok(
+        "PUT",
+        "/v1/usage/antigravity/default",
+        None,
+        Some(report(20.0, 0)),
+    )
+    .await;
+    t.advance(TimeDelta::minutes(5));
+    // 32.2% is in [32.0%, 35.0%): soft-throttled, below daily line and hard reserve line.
+    t.ok(
+        "PUT",
+        "/v1/usage/antigravity/default",
+        None,
+        Some(report(32.2, 5)),
+    )
+    .await;
+
+    let claim_req = |max_claims: u32| {
+        json!({
+            "device": "mac-exp-throttle",
+            "free_units": 8,
+            "runners": ["acp", "t3", "deterministic"],
+            "repos": repos,
+            "supported_kinds": ["worker"],
+            "quota_bucket": { "provider": "antigravity", "account": "default" },
+            "max_claims": max_claims,
+        })
+    };
+
+    // 1. Claim `a1` on `alpha`, establishing 1 autopilot worker in flight across the fleet.
+    let (s, r_alpha) = claim_as(&t, &tok, claim_req(1)).await;
+    assert_eq!(s, 200, "{r_alpha}");
+    let claimed_alpha = r_alpha["claimed"].as_array().unwrap();
+    assert_eq!(claimed_alpha.len(), 1, "{r_alpha}");
+    assert_eq!(claimed_alpha[0]["task_id"], a1);
+
+    // 2. Seed two expedited tasks on idle autopilot board `beta` (`parallel_tasks = 2`) and
+    //    one normal P1 task on idle autopilot board `gamma`.
+    let b_exp_1 = t
+        .task_with(
+            "t3:seed",
+            json!({
+                "board": "beta",
+                "title": "Beta expedited 1",
+                "priority": "p2",
+                "auto": true
+            }),
+        )
+        .await;
+    let b_exp_2 = t
+        .task_with(
+            "t3:seed",
+            json!({
+                "board": "beta",
+                "title": "Beta expedited 2",
+                "priority": "p3",
+                "auto": true
+            }),
+        )
+        .await;
+    for id in [&b_exp_1, &b_exp_2] {
+        let ver = t.get_task(id).await["version"].as_i64().unwrap();
+        assert_eq!(
+            t.as_user(
+                "PATCH",
+                &format!("/v1/tasks/{id}"),
+                Some(json!({ "version": ver, "expedited": true })),
+            )
+            .await
+            .0
+            .as_u16(),
+            200
+        );
+    }
+    let _g_norm = t
+        .task_with(
+            "t3:seed",
+            json!({
+                "board": "gamma",
+                "title": "Gamma normal P1",
+                "priority": "p1",
+                "auto": true
+            }),
+        )
+        .await;
+
+    // 3. During soft-throttled usage with `alpha` holding 1 in-flight worker, requesting
+    //    `max_claims = 3` MUST admit `b_exp_1` on idle board `beta`, keep `b_exp_2` capped
+    //    at `board.parallel_tasks.min(1) == 1`, and keep `gamma`'s normal worker held by the
+    //    fleet-wide soft throttle.
+    let (s, r_beta) = claim_as(&t, &tok, claim_req(3)).await;
+    assert_eq!(s, 200, "{r_beta}");
+    let claimed_beta = r_beta["claimed"].as_array().unwrap();
+    assert_eq!(
+        claimed_beta.len(),
+        1,
+        "must admit exactly 1 expedited worker on idle board beta during soft throttle: {r_beta}"
+    );
+    assert_eq!(claimed_beta[0]["task_id"], b_exp_1);
+
+    // 4. Follow-up claim while `alpha` and `beta` each have 1 worker in flight:
+    //    - `b_exp_2` on `beta` is held by `parallel_tasks` (1/1), NOT admitted as a 2nd worker.
+    //    - `_g_norm` on `gamma` is held by `quota` (`daily pace soft throttle`).
+    let (s, r_follow) = claim_as(&t, &tok, claim_req(2)).await;
+    assert_eq!(s, 200, "{r_follow}");
+    assert_eq!(
+        r_follow["claimed"].as_array().unwrap().len(),
+        0,
+        "2nd expedited worker on beta and normal worker on gamma must both wait: {r_follow}"
+    );
+    let holds = r_follow["holds_summary"].as_array().unwrap();
+    let parallel_hold = holds
+        .iter()
+        .find(|h| h["reason"] == "parallel_tasks")
+        .unwrap_or_else(|| panic!("expected parallel_tasks hold for b_exp_2: {r_follow}"));
+    assert!(
+        parallel_hold["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("beta") && d.contains("1/1")),
+        "2nd expedited worker on beta must be capped at 1/1: {r_follow}"
+    );
+    let quota_hold = holds
+        .iter()
+        .find(|h| h["reason"] == "quota")
+        .unwrap_or_else(|| panic!("expected soft-throttle quota hold for gamma: {r_follow}"));
+    assert!(
+        quota_hold["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("gamma") && d.contains("daily pace soft throttle")),
+        "normal worker on gamma must still be held by daily pace soft throttle: {r_follow}"
+    );
+
+    // 5. Hard gate (`usage_stop_at`) still holds an expedited worker on an idle autopilot board
+    //    during soft-throttled usage (`32.2% >= 30%`).
+    t.board("delta", &[repos[3]]).await;
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/delta",
+            Some(json!({ "autopilot": true, "parallel_tasks": 2, "usage_stop_at": 30 })),
+        )
+        .await;
+    assert!(s.is_success(), "{v}");
+    let d_exp = t
+        .task_with(
+            "t3:seed",
+            json!({
+                "board": "delta",
+                "title": "Delta expedited over usage_stop_at",
+                "priority": "p1",
+                "auto": true
+            }),
+        )
+        .await;
+    let d_ver = t.get_task(&d_exp).await["version"].as_i64().unwrap();
+    assert_eq!(
+        t.as_user(
+            "PATCH",
+            &format!("/v1/tasks/{d_exp}"),
+            Some(json!({ "version": d_ver, "expedited": true })),
+        )
+        .await
+        .0
+        .as_u16(),
+        200
+    );
+    let (s, r_delta) = claim_as(&t, &tok, claim_req(2)).await;
+    assert_eq!(s, 200, "{r_delta}");
+    assert_eq!(
+        r_delta["claimed"].as_array().unwrap().len(),
+        0,
+        "usage_stop_at hard gate must still hold expedited worker on delta: {r_delta}"
+    );
+    let delta_quota_persisted = t.count(
+        "SELECT COUNT(*) FROM scheduler_holds \
+         WHERE board = 'delta' AND reason = 'quota' AND detail LIKE '%over usage_stop_at%'",
+    );
+    assert!(
+        delta_quota_persisted >= 1,
+        "usage_stop_at hold for expedited delta worker must be persisted: {r_delta}"
+    );
+}
+
+#[tokio::test]
 async fn expedited_bypasses_soft_daily_pace_runs_singleton_triage_fast_lanes_verdict_and_outranks_p1()
  {
     let t = T::with(|cfg| {

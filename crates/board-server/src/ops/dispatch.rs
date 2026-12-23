@@ -1672,6 +1672,7 @@ impl<'a> YieldedScopes<'a> {
                 && soft_throttled
                 && !cand.zero_llm
                 && !board.reserve_exempt
+                && !is_expedite_soft_bypass(cand, board)
             {
                 return true;
             }
@@ -6534,6 +6535,15 @@ fn llm_spawn_fail_backoff(
     Ok(None)
 }
 
+fn is_expedite_soft_bypass(cand: &Candidate, board: &Board) -> bool {
+    cand.expedited
+        && board.autopilot
+        && matches!(
+            cand.kind,
+            RunKind::Triage | RunKind::Verdict | RunKind::Worker | RunKind::Review
+        )
+}
+
 /// Stage 2 — Kueue-style global admission gate.
 fn admit_candidate(
     cx: &Ctx<'_>,
@@ -6546,12 +6556,7 @@ fn admit_candidate(
 {
     // LLM quota & pace gate (zero-LLM deterministic runs are exempt).
     let mut pace_limit = board.parallel_tasks;
-    let expedite_soft_bypass = cand.expedited
-        && board.autopilot
-        && matches!(
-            cand.kind,
-            RunKind::Triage | RunKind::Verdict | RunKind::Worker | RunKind::Review
-        );
+    let expedite_soft_bypass = is_expedite_soft_bypass(cand, board);
     if !cand.zero_llm
         && let Some(ref usage) = state.usage
     {
@@ -6611,36 +6616,42 @@ fn admit_candidate(
         // Soft concurrency throttle once daily burn reaches 80% of today's share (or within
         // `PACE_NEAR_POINTS` of today's line): cap active workers to 1 across boards sharing
         // this quota bucket and record a Trail Rule `quota` hold so in-flight bursts do not
-        // overshoot the daily cap. Boards with `reserve_exempt` bypass weekly pace throttling.
+        // overshoot the daily cap. Boards with `reserve_exempt` bypass weekly pace throttling,
+        // and `expedite_soft_bypass` workers bypass the fleet-wide hold while capping their
+        // own board to `board.parallel_tasks.min(1)` (matching over-line expedite admission).
         if !cand.zero_llm
             && !board.reserve_exempt
             && let Some(ref usage) = state.usage
             && usage.soft_throttled(cx.now)
         {
-            let fleet_in_flight = state.total_in_flight_autopilot_workers();
-            if fleet_in_flight >= 1 {
-                let (week_pct, anchor, line, projected, throttle_at) =
-                    match (usage.seven_day, usage.pace_at(cx.now)) {
-                        (Some(w), Some(p)) => (
-                            w.percent,
-                            p.anchor,
-                            p.line,
-                            p.projected,
-                            p.soft_throttle_line(),
+            if expedite_soft_bypass {
+                pace_limit = pace_limit.min(board.parallel_tasks.min(1));
+            } else {
+                let fleet_in_flight = state.total_in_flight_autopilot_workers();
+                if fleet_in_flight >= 1 {
+                    let (week_pct, anchor, line, projected, throttle_at) =
+                        match (usage.seven_day, usage.pace_at(cx.now)) {
+                            (Some(w), Some(p)) => (
+                                w.percent,
+                                p.anchor,
+                                p.line,
+                                p.projected,
+                                p.soft_throttle_line(),
+                            ),
+                            _ => (0.0, 0.0, 0.0, 0.0, 0.0),
+                        };
+                    return Err((
+                        DispatchHoldReason::Quota,
+                        format!(
+                            "board {} held by daily pace soft throttle (worker cap 1): \
+                             fleet_in_flight={fleet_in_flight}, board_in_flight={in_flight}, \
+                             week={week_pct:.1}%, projected={projected:.1}%, \
+                             anchor={anchor:.1}%, line={line:.1}%, throttle_at={throttle_at:.1}%",
+                            board.slug,
                         ),
-                        _ => (0.0, 0.0, 0.0, 0.0, 0.0),
-                    };
-                return Err((
-                    DispatchHoldReason::Quota,
-                    format!(
-                        "board {} held by daily pace soft throttle (worker cap 1): \
-                         fleet_in_flight={fleet_in_flight}, board_in_flight={in_flight}, \
-                         week={week_pct:.1}%, projected={projected:.1}%, \
-                         anchor={anchor:.1}%, line={line:.1}%, throttle_at={throttle_at:.1}%",
-                        board.slug,
-                    ),
-                    None,
-                ));
+                        None,
+                    ));
+                }
             }
         }
         let cap = board.parallel_tasks.min(pace_limit) as usize;
