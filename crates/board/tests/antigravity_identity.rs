@@ -1045,6 +1045,14 @@ fn nested_agy_ignores_inherited_t3_and_runtime_session_envs_for_hook_and_mcp_han
 }} | "{board_bin}" mcp > "{pre_mcp_out}" 2>/dev/null
 printf '{{"conversationId":"nested-conv-1","workspacePath":"{cwd}"}}' \
   | "{board_bin}" hook session-start --runtime antigravity >/dev/null 2>&1
+printf '{{"conversationId":"nested-conv-1","workspacePath":"{cwd}","toolCall":{{"id":"tc-nested-sub","name":"invoke_subagent","args":{{}}}}}}' \
+  | "{board_bin}" hook post-tool-use --runtime antigravity >/dev/null 2>&1
+printf '{{"conversationId":"nested-sub-1","workspacePath":"{cwd}"}}' \
+  | "{board_bin}" hook session-start --runtime antigravity >/dev/null 2>&1
+printf '{{"conversationId":"nested-sub-1","workspacePath":"{cwd}","toolCall":{{"id":"tc-nested-sub-1","name":"read_file","args":{{"Path":"README.md"}}}}}}' \
+  | "{board_bin}" hook post-tool-use --runtime antigravity >/dev/null 2>&1
+printf '{{"conversationId":"nested-sub-1","workspacePath":"{cwd}"}}' \
+  | "{board_bin}" hook session-end --runtime antigravity >/dev/null 2>&1
 {{
   printf '%s\n' '{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2024-11-05","capabilities":{{}},"clientInfo":{{"name":"nested-agy","version":"1"}}}}}}'
   printf '%s\n' '{{"jsonrpc":"2.0","method":"notifications/initialized"}}'
@@ -1098,5 +1106,21 @@ true
         joins[0].agent.as_deref(),
         Some(nested_id),
         "nested agy must use its verified PID handoff id, not inherited parent env vars"
+    );
+    assert!(
+        !stub
+            .requests_to("POST /v1/agents")
+            .iter()
+            .any(|req| req.body["id"] == "antigravity:nested-sub-1"),
+        "implicit subagent SessionEnd in nested agy must not register a zombie peer"
+    );
+    assert_eq!(
+        board::state::load_session(
+            &board::config::Home::at(home_path),
+            board_proto::Runtime::Antigravity,
+            "nested-sub-1",
+        ),
+        None,
+        "subagent SessionEnd must clean up its session cache file"
     );
 }

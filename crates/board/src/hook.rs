@@ -976,6 +976,22 @@ async fn handle(
     // `[Message] ... sender=`), recorded `launched/` entries, or a differing `conversationId`
     // against the parent's `local.antigravity_session_id`.
     let mut subagent = detect_subagent_from_input_and_env(runtime, input, env, session);
+    // Check cached standalone implicit subagent classification BEFORE `nested_session`
+    // (which removes the session cache file on `SessionEnd`), so `PostToolUse`, `Stop`,
+    // mid-turn `UserPromptSubmit`, and `SessionEnd` stay suppressed without re-scanning
+    // `ps` or registering a zombie peer.
+    if subagent.is_none()
+        && runtime == Runtime::Antigravity
+        && let Some(sess) = session
+        && state::load_session(&home, runtime, sess).is_some_and(|s| s.antigravity_subagent)
+    {
+        if event == HookEvent::SessionEnd
+            && let Err(err) = state::remove_session(&home, runtime, sess)
+        {
+            tracing::warn!("forgetting subagent session {sess}: {err:#}");
+        }
+        subagent = Some(sess.to_owned());
+    }
     let transcript_kind = if runtime == Runtime::Antigravity && subagent.is_none() {
         antigravity_transcript_path(input, env, session)
             .map(|path| classify_antigravity_transcript(&path))
@@ -1102,7 +1118,6 @@ async fn handle(
         let is_fresh_session_start =
             event == HookEvent::SessionStart && input["source"] != "compact";
         let inferred_subagent = state::load_launched(&home, &agent, sess).is_some()
-            || state::load_session(&home, runtime, sess).is_some_and(|s| s.antigravity_subagent)
             || (differs_from_parent
                 && transcript_kind != AntigravityTranscriptKind::Primary
                 && (!is_fresh_session_start || recent_turn || recent_launch));
