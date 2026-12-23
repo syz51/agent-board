@@ -3986,6 +3986,243 @@ fn verdict_accept_note_matching_handles_case_boundaries_and_utf8() {
 }
 
 #[tokio::test]
+async fn task_update_stripping_proposal_prefix_on_unaccepted_proposal_requires_user_or_accept() {
+    let t = T::new();
+    t.register(A, None, None).await;
+    t.register(B, None, None).await;
+    t.board("factory", &[]).await;
+
+    let open_prop = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Proposal: guard prefix stripping",
+                "body": "Proposal: keep the proposal gate intact"
+            }),
+        )
+        .await;
+
+    // Non-user callers (both proposer A and another agent B) cannot remove the `Proposal:`
+    // prefix from an unaccepted proposal without accepting it.
+    for (caller, bad_body) in [
+        (A, "Keep the proposal gate intact"),
+        (A, ""),
+        (A, "   "),
+        (A, "proposal: lowercase bypass"),
+        (A, "Proposal (accepted): fake accept"),
+        (B, "Keep the proposal gate intact"),
+    ] {
+        let (s, v) = t
+            .patch(caller, &open_prop, json!({ "body": bad_body }))
+            .await;
+        assert_eq!(
+            (s.as_u16(), v["code"].as_str()),
+            (403, Some("forbidden")),
+            "caller={caller} body={bad_body:?} -> {v}"
+        );
+        let next = v["next"].as_str().unwrap();
+        assert!(next.contains("Proposal:"), "{v}");
+        assert!(next.contains("verdict: accept"), "{v}");
+        assert!(next.contains("board approved accept"), "{v}");
+        let unchanged = t.get_task(&open_prop).await;
+        assert_eq!(
+            unchanged["body"],
+            json!("Proposal: keep the proposal gate intact")
+        );
+        assert_eq!(unchanged["proposal"], json!(true));
+    }
+
+    // Editing `body` while keeping the `Proposal:` prefix (including leading whitespace)
+    // remains allowed for non-user callers, and the task stays an unaccepted proposal.
+    for (caller, kept_body) in [
+        (A, "Proposal: refined scope and evidence"),
+        (B, "  Proposal: reviewer-clarified wording"),
+    ] {
+        let (s, v) = t
+            .patch(caller, &open_prop, json!({ "body": kept_body }))
+            .await;
+        assert!(s.is_success(), "caller={caller} body={kept_body:?} -> {v}");
+        assert_eq!(v["body"], json!(kept_body));
+        assert_eq!(v["proposal"], json!(true));
+        assert_eq!(v["auto"], json!(false));
+    }
+
+    // Stripping `Proposal:` alongside `auto: true` is still guarded by check_proposal_auto_accept:
+    // refused without a non-proposer verdict note, refused for the proposer, and allowed once
+    // a non-proposer records `verdict: accept`.
+    let (s, v) = t
+        .patch(
+            B,
+            &open_prop,
+            json!({ "auto": true, "body": "Accepted without verdict" }),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{v}"
+    );
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{open_prop}/notes"),
+        Some(B),
+        Some(json!({ "agent": B, "kind": "decision", "text": "verdict: accept, size S" })),
+    )
+    .await;
+    let (s, v) = t
+        .patch(
+            A,
+            &open_prop,
+            json!({ "auto": true, "body": "Proposer self-accept strip" }),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (403, Some("forbidden")),
+        "{v}"
+    );
+    let (s, v) = t
+        .patch(
+            B,
+            &open_prop,
+            json!({ "auto": true, "body": "Accepted scope without prefix" }),
+        )
+        .await;
+    assert!(s.is_success(), "{v}");
+    assert_eq!(v["auto"], json!(true));
+    assert_eq!(v["proposal"], json!(false));
+    assert_eq!(v["body"], json!("Accepted scope without prefix"));
+
+    // Already-accepted proposals (`auto=true`, body still starting with `Proposal:`) may
+    // have their `Proposal:` prefix removed by a non-user caller.
+    let accepted_prop = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Proposal: already accepted",
+                "body": "Proposal: ready after accept"
+            }),
+        )
+        .await;
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{accepted_prop}/notes"),
+        Some(B),
+        Some(json!({ "agent": B, "kind": "decision", "text": "verdict: accept" })),
+    )
+    .await;
+    let (s, v) = t.patch(B, &accepted_prop, json!({ "auto": true })).await;
+    assert!(s.is_success(), "{v}");
+    let (s, v) = t
+        .patch(A, &accepted_prop, json!({ "body": "Ready after accept" }))
+        .await;
+    assert!(s.is_success(), "{v}");
+    assert_eq!(v["body"], json!("Ready after accept"));
+
+    // Blocked unaccepted proposals are also protected against non-user prefix stripping,
+    // including combined `status: doing` + stripped `body`.
+    let blocked_prop = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Proposal: blocked prefix guard",
+                "body": "Proposal: waiting while blocked"
+            }),
+        )
+        .await;
+    let (s, v) = t
+        .patch(
+            A,
+            &blocked_prop,
+            json!({ "status": "blocked", "blocked_reason": "waiting on context" }),
+        )
+        .await;
+    assert!(s.is_success(), "{v}");
+    for payload in [
+        json!({ "body": "Stripped while blocked" }),
+        json!({ "status": "doing", "body": "Stripped and started" }),
+    ] {
+        let (s, v) = t.patch(A, &blocked_prop, payload.clone()).await;
+        assert_eq!(
+            (s.as_u16(), v["code"].as_str()),
+            (403, Some("forbidden")),
+            "blocked proposal {payload} must be refused: {v}"
+        );
+    }
+    let (s, v) = t
+        .patch(
+            A,
+            &blocked_prop,
+            json!({ "body": "Proposal: updated while blocked" }),
+        )
+        .await;
+    assert!(s.is_success(), "{v}");
+
+    // User (`by_user`) may strip `Proposal:` from both open and blocked unaccepted proposals.
+    for make_blocked in [false, true] {
+        let user_prop = t
+            .task_with(
+                A,
+                json!({
+                    "board": "factory",
+                    "title": "Proposal: user strips prefix",
+                    "body": "Proposal: user turns this into a plain task"
+                }),
+            )
+            .await;
+        if make_blocked {
+            let (s, v) = t
+                .patch(
+                    A,
+                    &user_prop,
+                    json!({ "status": "blocked", "blocked_reason": "paused" }),
+                )
+                .await;
+            assert!(s.is_success(), "{v}");
+        }
+        let version = t.get_task(&user_prop).await["version"].clone();
+        let (s, v) = t
+            .as_user(
+                "PATCH",
+                &format!("/v1/tasks/{user_prop}"),
+                Some(json!({ "version": version, "body": "Plain task edited by user" })),
+            )
+            .await;
+        assert!(s.is_success(), "by_user (blocked={make_blocked}): {v}");
+        assert_eq!(v["body"], json!("Plain task edited by user"));
+        assert_eq!(v["proposal"], json!(false));
+        assert_eq!(v["ready"], json!(!make_blocked));
+    }
+
+    // Feedback items whose body starts with `Proposal:` are not unaccepted proposals and
+    // remain editable without `Proposal:`.
+    let fb = t
+        .ok(
+            "POST",
+            "/v1/feedback",
+            Some(A),
+            Some(json!({
+                "about": "board",
+                "text": "Proposal: reporter text that happens to start with Proposal:"
+            })),
+        )
+        .await;
+    let fb_id = fb["task"]["id"].as_str().unwrap().to_owned();
+    let (s, fb_patched) = t
+        .patch(
+            A,
+            &fb_id,
+            json!({ "auto": false, "body": "Clarified reporter text" }),
+        )
+        .await;
+    assert!(s.is_success(), "{fb_patched}");
+    assert_eq!(fb_patched["body"], json!("Clarified reporter text"));
+}
+
+#[tokio::test]
 async fn the_task_list_narrows_to_a_parents_children_with_their_statuses() {
     let t = setup().await;
     t.set_parallel_tasks("factory", 2).await;
