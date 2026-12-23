@@ -6,19 +6,20 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use board_proto::{
     AGENT_HEADER, AddNote, AdminUpdateDevice, Agent, AgentId, AgentStateUpdate, AnswerAsk,
-    ApiError, ApprovedAskAnswer, ApprovedBoardChange, ApprovedProposalAccept, ApprovedTaskTake,
-    ApprovedUsageReserve, Ask, Board, BoardSlug, CancelRunRequest, CancelRunResponse,
-    ClaimCoordinator, ClaimTask, ClientError, CreateAsk, CreateBoard, CreateFeedback, CreateLeases,
-    CreateRun, CreateTask, CreatedAsk, DEVICE_RPC_TIMEOUT_SECS_DEFAULT, DeviceEntry,
-    DeviceHeartbeat, DeviceName, DeviceRpcCall, DeviceRpcReply, DeviceRpcRequest,
-    DeviceRpcResponse, DispatchClaimRequest, DispatchClaimResponse, DoneTask, ErrorCode, ErrorLog,
-    EventType, EventsPage, FeedbackResult, Handoff, JoinBoard, Judge, Lease, LeaseResult, MarkSeen,
-    Note, PushRunEvents, PutHandoff, PutSchedulerPolicy, PutUsageBucket, PutUsageBucketReserve,
-    RegisterAgent, RegisterJudge, ReportUsage, ResolveFeedback, Run, RunEventRecord, RunFilter,
-    RunId, SchedulerPolicy, SchedulerPolicyResponse, SchedulerStats, SeenCursor, Snapshot,
-    SnapshotFormat, SnapshotKind, Stats, SteerRunRequest, SteerRunResponse, StickyWake, Task,
-    TaskAction, TaskDetail, TaskId, TaskStatus, Timestamp, TouchResult, Touches, UpdateBoard,
-    UpdateRun, UpdateTask, Updates, Usage, UsageBucket, UsageReserve,
+    ApiError, ApprovedAskAnswer, ApprovedBoardChange, ApprovedProposalAccept, ApprovedTaskExpedite,
+    ApprovedTaskTake, ApprovedUsageReserve, Ask, Board, BoardSlug, CancelRunRequest,
+    CancelRunResponse, ClaimCoordinator, ClaimTask, ClientError, CreateAsk, CreateBoard,
+    CreateFeedback, CreateLeases, CreateRun, CreateTask, CreatedAsk,
+    DEVICE_RPC_TIMEOUT_SECS_DEFAULT, DeviceEntry, DeviceHeartbeat, DeviceName, DeviceRpcCall,
+    DeviceRpcReply, DeviceRpcRequest, DeviceRpcResponse, DispatchClaimRequest,
+    DispatchClaimResponse, DoneTask, ErrorCode, ErrorLog, EventType, EventsPage, FeedbackResult,
+    Handoff, JoinBoard, Judge, Lease, LeaseResult, MarkSeen, Note, PushRunEvents, PutHandoff,
+    PutSchedulerPolicy, PutUsageBucket, PutUsageBucketReserve, RegisterAgent, RegisterJudge,
+    ReportUsage, ResolveFeedback, Run, RunEventRecord, RunFilter, RunId, SchedulerPolicy,
+    SchedulerPolicyResponse, SchedulerStats, SeenCursor, Snapshot, SnapshotFormat, SnapshotKind,
+    Stats, SteerRunRequest, SteerRunResponse, StickyWake, Task, TaskAction, TaskDetail, TaskId,
+    TaskStatus, Timestamp, TouchResult, Touches, UpdateBoard, UpdateRun, UpdateTask, Updates,
+    Usage, UsageBucket, UsageReserve,
 };
 use reqwest::{Method, RequestBuilder, StatusCode};
 use serde::Serialize;
@@ -1062,6 +1063,21 @@ impl Client {
         self.with_body(
             Method::POST,
             &format!("/v1/tasks/{id}/approved-accept"),
+            body,
+        )
+        .await
+    }
+
+    /// Sets or clears `expedited` on a task as the user approved in their own words; takes an
+    /// approver or user token.
+    pub async fn approved_expedite_task(
+        &self,
+        id: &TaskId,
+        body: &ApprovedTaskExpedite,
+    ) -> Result<Task> {
+        self.with_body(
+            Method::POST,
+            &format!("/v1/tasks/{id}/approved-expedite"),
             body,
         )
         .await

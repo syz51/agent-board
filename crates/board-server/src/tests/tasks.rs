@@ -8278,6 +8278,219 @@ async fn expedited_is_user_only_audited_and_auto_cleared_on_close() {
 }
 
 #[tokio::test]
+async fn approved_expedite_toggles_expedited_with_audit_trail_and_guards() {
+    let t = setup().await;
+    let id = t.task(A, "factory", "Urgent task").await;
+    let path = format!("/v1/tasks/{id}/approved-expedite");
+    let user_bearer = format!("Bearer {}", t.user_token);
+
+    // 1. Direct PATCH 403 hint names both `--expedite` and `board approved expedite`.
+    let ver = t.get_task(&id).await["version"].as_i64().unwrap();
+    let (s, v) = t
+        .call(
+            "PATCH",
+            &format!("/v1/tasks/{id}"),
+            Some(A),
+            Some(json!({ "agent": A, "version": ver, "expedited": true })),
+        )
+        .await;
+    assert_eq!((s.as_u16(), v["code"].as_str()), (403, Some("forbidden")));
+    let hint = v["next"].as_str().unwrap_or("");
+    assert!(
+        hint.contains(&format!("board approved expedite {id}")),
+        "403 hint must guide to board approved expedite: {v}"
+    );
+    assert!(
+        hint.contains("--clear"),
+        "403 hint must mention --clear: {v}"
+    );
+
+    // 2. Non-user device token is refused with 403 forbidden naming `board approved expedite`.
+    let (s, v) = t
+        .call(
+            "POST",
+            &path,
+            Some(A),
+            Some(json!({ "said": "Expedite those.", "expedited": true })),
+        )
+        .await;
+    assert_eq!((s.as_u16(), v["code"].as_str()), (403, Some("forbidden")));
+    assert!(
+        v["next"]
+            .as_str()
+            .unwrap_or("")
+            .contains("board approved expedite"),
+        "{v}"
+    );
+    assert_eq!(t.get_task(&id).await["expedited"], false);
+
+    // 3. Missing/unknown agent and invalid/unknown fields are rejected.
+    let (s, v) = t
+        .as_user(
+            "POST",
+            &path,
+            Some(json!({ "said": "Expedite those.", "expedited": true })),
+        )
+        .await;
+    assert_eq!((s.as_u16(), v["code"].as_str()), (400, Some("invalid")));
+    let (s, v) = t
+        .send(
+            "POST",
+            &path,
+            &[
+                ("authorization", user_bearer.as_str()),
+                ("x-board-agent", "t3:ghost"),
+            ],
+            Some(json!({ "said": "Expedite those.", "expedited": true })),
+        )
+        .await;
+    assert_eq!((s.as_u16(), v["code"].as_str()), (404, Some("not_found")));
+    let too_long = "x".repeat(board_proto::APPROVAL_SAID_CHARS_MAX + 1);
+    for bad in [
+        json!({ "said": "   ", "expedited": true }),
+        json!({ "said": too_long, "expedited": true }),
+        json!({ "said": "Expedite those." }),
+        json!({ "said": "Expedite those.", "expedited": true, "extra": 1 }),
+    ] {
+        let (s, v) = t
+            .send(
+                "POST",
+                &path,
+                &[
+                    ("authorization", user_bearer.as_str()),
+                    ("x-board-agent", A),
+                ],
+                Some(bad),
+            )
+            .await;
+        assert_eq!(
+            (s.as_u16(), v["code"].as_str()),
+            (400, Some("invalid")),
+            "{v}"
+        );
+    }
+
+    // 4. User token sets `expedited: true` and writes an audited `task_updated` event.
+    let (s, updated) = t
+        .send(
+            "POST",
+            &path,
+            &[
+                ("authorization", user_bearer.as_str()),
+                ("x-board-agent", A),
+            ],
+            Some(json!({ "said": "Expedite those.", "expedited": true })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{updated}");
+    assert_eq!(updated["expedited"], true);
+    let ver_after_set = updated["version"].as_i64().unwrap();
+    assert_eq!(ver_after_set, ver + 1);
+
+    let detail = t.ok("GET", &format!("/v1/tasks/{id}"), None, None).await;
+    let set_ev = detail["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|e| e["type"] == "task_updated" && e["payload"]["said"] == "Expedite those.")
+        .expect("audited task_updated event for expedite");
+    assert_eq!(set_ev["actor"], A);
+    assert_eq!(set_ev["payload"]["approved"], "said");
+    assert_eq!(set_ev["payload"]["device"], "phone");
+    assert_eq!(set_ev["payload"]["fields"], json!(["expedited"]));
+    assert_eq!(set_ev["payload"]["expedited"], true);
+    assert_eq!(set_ev["payload"]["expedited_from"], false);
+
+    // 5. Idempotent re-expedite preserves version and still records the audit trail.
+    let (s, same) = t
+        .send(
+            "POST",
+            &path,
+            &[
+                ("authorization", user_bearer.as_str()),
+                ("x-board-agent", A),
+            ],
+            Some(json!({ "said": "Keep it expedited.", "expedited": true })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{same}");
+    assert_eq!(same["expedited"], true);
+    assert_eq!(same["version"].as_i64().unwrap(), ver_after_set);
+    let detail = t.ok("GET", &format!("/v1/tasks/{id}"), None, None).await;
+    let same_ev = detail["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|e| e["type"] == "task_updated" && e["payload"]["said"] == "Keep it expedited.")
+        .expect("audited event on idempotent expedite");
+    assert_eq!(same_ev["payload"]["fields"], json!([]));
+    assert_eq!(same_ev["payload"]["expedited"], true);
+    assert_eq!(same_ev["payload"]["expedited_from"], true);
+
+    // 6. Scoped `--approver` token clears `expedited: false` and records `device` and transition.
+    let approver = t
+        .as_user(
+            "POST",
+            "/v1/admin/devices",
+            Some(json!({ "name": "mac-approver", "approver": true })),
+        )
+        .await;
+    assert_eq!(approver.0.as_u16(), 200, "{}", approver.1);
+    let approver_bearer = format!("Bearer {}", approver.1["token"].as_str().unwrap());
+    let (s, cleared) = t
+        .send(
+            "POST",
+            &path,
+            &[
+                ("authorization", approver_bearer.as_str()),
+                ("x-board-agent", A),
+            ],
+            Some(json!({ "said": "No longer urgent.", "expedited": false })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{cleared}");
+    assert_eq!(cleared["expedited"], false);
+    assert_eq!(cleared["version"].as_i64().unwrap(), ver_after_set + 1);
+    let detail = t.ok("GET", &format!("/v1/tasks/{id}"), None, None).await;
+    let clear_ev = detail["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|e| e["type"] == "task_updated" && e["payload"]["said"] == "No longer urgent.")
+        .expect("audited task_updated event for clear");
+    assert_eq!(clear_ev["actor"], A);
+    assert_eq!(clear_ev["payload"]["approved"], "said");
+    assert_eq!(clear_ev["payload"]["device"], "mac-approver");
+    assert_eq!(clear_ev["payload"]["fields"], json!(["expedited"]));
+    assert_eq!(clear_ev["payload"]["expedited"], false);
+    assert_eq!(clear_ev["payload"]["expedited_from"], true);
+
+    // 7. Closed tasks (`done` and `dropped`) refuse `expedited: true` with 400 invalid.
+    assert!(t.claim(A, &id).await.0.is_success());
+    assert!(t.done(A, &id, check(0)).await.0.is_success());
+    let (s, v) = t
+        .send(
+            "POST",
+            &path,
+            &[
+                ("authorization", approver_bearer.as_str()),
+                ("x-board-agent", A),
+            ],
+            Some(json!({ "said": "Expedite done task.", "expedited": true })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid")),
+        "{v}"
+    );
+    assert_eq!(t.get_task(&id).await["expedited"], false);
+}
+
+#[tokio::test]
 async fn interactive_agent_recovers_ended_and_idle_owners_while_protecting_active_peers_and_blocking_managed_workers()
  {
     let t = setup_with(|c| c.defaults.max_doing_per_agent = 8).await;

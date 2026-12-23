@@ -484,6 +484,7 @@ pub const CLIENT_ERROR_ROUTES: &[&str] = &[
     "POST /v1/tasks/{id}/take",
     "POST /v1/tasks/{id}/approved-take",
     "POST /v1/tasks/{id}/approved-accept",
+    "POST /v1/tasks/{id}/approved-expedite",
     "POST /v1/tasks/{id}/done",
     "POST /v1/tasks/{id}/notes",
     "GET /v1/leases",
@@ -1244,6 +1245,20 @@ pub struct ApprovedProposalAccept {
     /// Atomically claim the promoted proposal into `doing` for the calling agent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub claim: bool,
+}
+
+/// `POST /v1/tasks/{id}/approved-expedite` (approver or user only): sets or clears
+/// `expedited` on a task when the user explicitly approved it in their own words. Refuses
+/// closed tasks when setting `expedited = true`. The event records the calling agent, device,
+/// `said`, and expedited transition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovedTaskExpedite {
+    /// The user's words approving setting or clearing `expedited`, quoted; at most
+    /// [`crate::APPROVAL_SAID_CHARS_MAX`] characters.
+    pub said: String,
+    /// Whether to expedite (`true`) or clear expedited (`false`) on the task.
+    pub expedited: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

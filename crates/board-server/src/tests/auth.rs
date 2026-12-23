@@ -1050,7 +1050,7 @@ async fn only_user_can_create_approver_token_and_approver_is_scoped_to_approved_
         "{v}"
     );
 
-    // 4. Approver token is refused with 403 forbidden on EVERY `/v1` route except the 6
+    // 4. Approver token is refused with 403 forbidden on EVERY `/v1` route except the 7
     //    approved-change routes (verified exhaustively against `CLIENT_ERROR_ROUTES` +
     //    `POST /v1/errors`, which `contract::client_error_routes_matches_v1_router_bidirectionally`
     //    keeps in 1:1 parity with `api::router`).
@@ -1061,6 +1061,7 @@ async fn only_user_can_create_approver_token_and_approver_is_scoped_to_approved_
         "POST /v1/asks/{id}/approved",
         "POST /v1/tasks/{id}/approved-take",
         "POST /v1/tasks/{id}/approved-accept",
+        "POST /v1/tasks/{id}/approved-expedite",
     ];
     let mut checked = 0usize;
     for &route in board_proto::CLIENT_ERROR_ROUTES
@@ -1120,7 +1121,7 @@ async fn only_user_can_create_approver_token_and_approver_is_scoped_to_approved_
         "expected to check every non-approved /v1 route, got {checked}"
     );
 
-    // 5. Approver token succeeds on ALL 6 approved-change routes for agent `A` (registered on
+    // 5. Approver token succeeds on ALL 7 approved-change routes for agent `A` (registered on
     //    `mac`, distinct from `mac-approver`) and records actor, approver device, and words.
     let approver_headers = [
         ("authorization", approver_bearer.as_str()),
@@ -1241,6 +1242,18 @@ async fn only_user_can_create_approver_token_and_approver_is_scoped_to_approved_
     assert_eq!(taken["status"], "doing");
     assert_eq!(taken["owner"], A);
 
+    // 5g. POST /v1/tasks/{id}/approved-expedite
+    let (s, expedited) = t
+        .send(
+            "POST",
+            &format!("/v1/tasks/{prop_id}/approved-expedite"),
+            &approver_headers,
+            Some(json!({ "said": "expedite that task", "expedited": true })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{expedited}");
+    assert_eq!(expedited["expedited"], true);
+
     // Verify durable audit events record the agent, the approver device, and the quoted words.
     let events = t
         .ok("GET", "/v1/events?since=0&limit=200", None, None)
@@ -1257,6 +1270,15 @@ async fn only_user_can_create_approver_token_and_approver_is_scoped_to_approved_
     assert_eq!(board_ev["actor"], A);
     assert_eq!(board_ev["payload"]["approved"], "said");
     assert_eq!(board_ev["payload"]["device"], "mac-approver");
+    let exp_ev = events
+        .iter()
+        .find(|e| e["type"] == "task_updated" && e["payload"]["said"] == "expedite that task")
+        .expect("approved expedite task_updated event");
+    assert_eq!(exp_ev["actor"], A);
+    assert_eq!(exp_ev["payload"]["approved"], "said");
+    assert_eq!(exp_ev["payload"]["device"], "mac-approver");
+    assert_eq!(exp_ev["payload"]["expedited"], true);
+    assert_eq!(exp_ev["payload"]["expedited_from"], false);
 
     // 6. Approver token cannot impersonate another device's `dispatch:<other>` agent.
     let (s, v) = t

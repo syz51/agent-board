@@ -880,3 +880,30 @@ fn task_dropped_words_is_strictly_additive() {
         dropped_task
     );
 }
+
+#[test]
+fn approved_task_expedite_wire_contract() {
+    let req = ApprovedTaskExpedite {
+        said: "Expedite those.".to_owned(),
+        expedited: true,
+    };
+    let encoded = serde_json::to_value(&req).unwrap();
+    assert_eq!(
+        encoded,
+        json!({ "said": "Expedite those.", "expedited": true })
+    );
+    assert_eq!(
+        serde_json::from_value::<ApprovedTaskExpedite>(encoded).unwrap(),
+        req
+    );
+    // `expedited` is required and unknown fields are rejected.
+    assert!(serde_json::from_value::<ApprovedTaskExpedite>(json!({ "said": "go" })).is_err());
+    assert!(
+        serde_json::from_value::<ApprovedTaskExpedite>(json!({
+            "said": "go",
+            "expedited": false,
+            "extra": 1
+        }))
+        .is_err()
+    );
+}
