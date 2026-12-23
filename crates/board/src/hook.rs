@@ -437,6 +437,10 @@ struct Hook<'a> {
     /// conversation (`USER_INPUT` transcript) is taking over from a different recorded
     /// `antigravity_session_id` (e.g. after a mid-turn crash whose `SessionStart` was skipped).
     primary_takeover: bool,
+    /// Whether this non-`SessionStart` Antigravity hook needs `register_again` to confirm
+    /// the active primary `conversationId` on the server (including retries after an offline,
+    /// halted, or failed takeover).
+    reregister_antigravity_session: bool,
     /// At `Stop`, the turn's last assistant message extracted locally before the server's
     /// share of the budget is measured.
     stop_said: Option<String>,
@@ -1192,9 +1196,28 @@ async fn handle(
                 .as_deref()
                 .is_some_and(|prev| prev != sess)
         });
-    // A later hook that registers the thread's title (or a primary session takeover whose
-    // SessionStart was skipped) registers where the agent runs too.
-    let reregister = event != HookEvent::SessionStart && (t3.is_some() || primary_takeover);
+    let reregister_antigravity_session = runtime == Runtime::Antigravity
+        && subagent.is_none()
+        && matches!(
+            event,
+            HookEvent::UserPromptSubmit
+                | HookEvent::Stop
+                | HookEvent::PostToolUse
+                | HookEvent::PostToolUseFailure
+        )
+        && (!post
+            || heartbeat_due(last_beat, now)
+            || !edited.is_empty()
+            || shell_start.is_some()
+            || !sync_targets.is_empty())
+        && (primary_takeover
+            || session.is_some_and(|sess| {
+                local.registered_antigravity_session_id.as_deref() != Some(sess)
+            }));
+    // A later hook that registers the thread's title (or an unconfirmed Antigravity
+    // primary session) registers where the agent runs too.
+    let reregister =
+        event != HookEvent::SessionStart && (t3.is_some() || reregister_antigravity_session);
     let cwd = input_cwd(input);
     // `git status` needs the directory only, not the repo's root, so a shell call's scan
     // starts here and runs while the repo is detected.
@@ -1278,6 +1301,7 @@ async fn handle(
         delegated,
         mid_turn,
         primary_takeover,
+        reregister_antigravity_session,
         stop_said,
         stop_closing: None,
         device: device.clone(),
@@ -4041,8 +4065,9 @@ impl Hook<'_> {
             }
         } else {
             session
-        };
-        if let Some(session) = register_session {
+        }
+        .map(str::to_owned);
+        if let Some(session) = register_session.as_deref() {
             let key = match self.runtime {
                 Runtime::Claude => "claude_session",
                 Runtime::Codex => "codex_session",
@@ -4092,6 +4117,11 @@ impl Hook<'_> {
             .await?;
         self.registered = true;
         self.local.registered = true;
+        if self.runtime == Runtime::Antigravity
+            && let Some(session) = register_session
+        {
+            self.local.registered_antigravity_session_id = Some(session);
+        }
         if self.event != HookEvent::SessionEnd
             && self.subagent.is_none()
             && let Some(session) = session
@@ -4576,7 +4606,7 @@ impl Hook<'_> {
         if self.registered
             || self.subagent.is_some()
             || self.repo.is_none()
-            || (self.t3.is_none() && !self.primary_takeover)
+            || (self.t3.is_none() && !self.reregister_antigravity_session)
         {
             return;
         }
