@@ -18533,17 +18533,15 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn antigravity_cli_polls_on_cadence_and_dedupes_fresh_server_readings() {
-        use std::os::unix::fs::PermissionsExt;
-
         let srv = UsageStubServer::start().await;
         let dir = tempfile::tempdir().unwrap();
         let home = Home::at(dir.path().join("home"));
         let now: Timestamp = "2026-11-26T07:40:00Z".parse().unwrap();
         let counter_file = dir.path().join("calls.txt");
         let fake_bin = dir.path().join("antigravity");
-        std::fs::write(
+        crate::test_script::write_script(
             &fake_bin,
-            format!(
+            &format!(
                 r#"#!/bin/sh
 set -eu
 printf 'call\n' >> '{}'
@@ -18551,11 +18549,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
 "#,
                 counter_file.display()
             ),
-        )
-        .unwrap();
-        let mut perms = std::fs::metadata(&fake_bin).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&fake_bin, perms).unwrap();
+        );
 
         srv.responses.lock().unwrap().insert(
             ("PUT".to_owned(), "/v1/usage/antigravity/default".to_owned()),
@@ -18650,17 +18644,13 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
         // 4. A CLI failure sets a USAGE_POLL_EVERY backoff so the next reconcile does not hammer it.
         let fail_counter = dir.path().join("fail-calls.txt");
         let failing_bin = dir.path().join("antigravity-fail");
-        std::fs::write(
+        crate::test_script::write_script(
             &failing_bin,
-            format!(
+            &format!(
                 "#!/bin/sh\nprintf 'call\\n' >> '{}'\necho 'transient error' >&2\nexit 1\n",
                 fail_counter.display()
             ),
-        )
-        .unwrap();
-        let mut perms = std::fs::metadata(&failing_bin).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&failing_bin, perms).unwrap();
+        );
         daemon.usage_source = UsageSource::Antigravity {
             cli_bin: Some(failing_bin),
             snapshots: Vec::new(),
@@ -19516,17 +19506,15 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
     #[test]
     fn macos_self_restart_script_reloads_plist_with_bootout_and_bootstrap_and_falls_back_to_kickstart()
      {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = tempfile::tempdir().unwrap();
         let bin_dir = dir.path().join("bin");
         std::fs::create_dir_all(&bin_dir).unwrap();
         let log_path = dir.path().join("launchctl.log");
         let loaded_path = dir.path().join("loaded");
         let stub = bin_dir.join("launchctl");
-        std::fs::write(
+        crate::test_script::write_script(
             &stub,
-            format!(
+            &format!(
                 "#!/bin/sh\n\
                  echo \"$*\" >> '{}'\n\
                  case \"$1\" in\n\
@@ -19539,9 +19527,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                 loaded_path.display(),
                 loaded_path.display(),
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let path_env = format!(
             "{}:{}",
@@ -21923,8 +21909,6 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
     #[cfg(unix)]
     #[tokio::test]
     async fn antigravity_usage_cli_timeouts_and_auth_failures_back_off_exponentially() {
-        use std::os::unix::fs::PermissionsExt;
-
         let srv = UsageStubServer::start().await;
         let dir = tempfile::tempdir().unwrap();
         let home = Home::at(dir.path().join("home"));
@@ -21948,17 +21932,13 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
 
         let hang_counter = dir.path().join("hang-calls.txt");
         let hang_bin = dir.path().join("antigravity-hang");
-        std::fs::write(
+        crate::test_script::write_script(
             &hang_bin,
-            format!(
+            &format!(
                 "#!/bin/sh\nprintf 'call\\n' >> '{}'\nsleep 30\n",
                 hang_counter.display()
             ),
-        )
-        .unwrap();
-        let mut perms = std::fs::metadata(&hang_bin).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&hang_bin, perms).unwrap();
+        );
 
         let ag_cfg = Config {
             thread_model: Some(crate::config::ThreadModel {
@@ -22027,17 +22007,13 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
         //    (even with a long timeout) and backs off exponentially instead of burning 20s.
         let oauth_counter = dir.path().join("oauth-calls.txt");
         let oauth_bin = dir.path().join("antigravity-oauth");
-        std::fs::write(
+        crate::test_script::write_script(
             &oauth_bin,
-            format!(
+            &format!(
                 "#!/bin/sh\nprintf 'call\\n' >> '{}'\necho 'consumerOAuth: starting OAuth flow' >&2\nsleep 30\n",
                 oauth_counter.display()
             ),
-        )
-        .unwrap();
-        let mut perms = std::fs::metadata(&oauth_bin).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&oauth_bin, perms).unwrap();
+        );
 
         daemon.usage_source = UsageSource::Antigravity {
             cli_bin: Some(oauth_bin),
@@ -22078,14 +22054,10 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
 
         // 5. Once auth recovers and a healthy reading returns, failure counter resets to 0.
         let ok_bin = dir.path().join("antigravity-ok");
-        std::fs::write(
+        crate::test_script::write_script(
             &ok_bin,
             "#!/bin/sh\nprintf '%s\\n' '{\"status\":\"SUCCESS\",\"command\":{\"name\":\"usage\",\"data\":{\"groups\":[{\"buckets\":[{\"id\":\"gemini-5h\",\"remaining_fraction\":0.85,\"reset_time\":\"2026-11-27T16:00:00Z\"},{\"id\":\"gemini-weekly\",\"remaining_fraction\":0.92,\"reset_time\":\"2026-12-04T07:00:00Z\"}]}]}}}'\n",
-        )
-        .unwrap();
-        let mut perms = std::fs::metadata(&ok_bin).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&ok_bin, perms).unwrap();
+        );
         daemon.usage_source = UsageSource::Antigravity {
             cli_bin: Some(ok_bin),
             snapshots: Vec::new(),
@@ -24090,8 +24062,6 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
     #[cfg(unix)]
     #[tokio::test]
     async fn daemon_stop_preempts_live_acp_child_process_and_preserves_mid_turn_tokens() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let srv = UsageStubServer::start().await;
         let dir = tempfile::tempdir().unwrap();
         let home = Home::at(dir.path().join("home"));
@@ -24122,8 +24092,7 @@ done
 "#,
             ready = ready_file.display(),
         );
-        std::fs::write(&script_path, script).unwrap();
-        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_script::write_script(&script_path, &script);
 
         srv.responses.lock().unwrap().insert(
             ("PATCH".to_owned(), format!("/v1/runs/{run_id}")),
@@ -24276,8 +24245,6 @@ done
     #[cfg(unix)]
     #[tokio::test]
     async fn daemon_stop_terminates_live_acp_child_when_stop_budget_is_zero() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let srv = UsageStubServer::start().await;
         let dir = tempfile::tempdir().unwrap();
         let home = Home::at(dir.path().join("home"));
@@ -24308,8 +24275,7 @@ done
 "#,
             ready = ready_file.display(),
         );
-        std::fs::write(&script_path, script).unwrap();
-        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_script::write_script(&script_path, &script);
 
         let mut daemon = srv
             .make_daemon(
