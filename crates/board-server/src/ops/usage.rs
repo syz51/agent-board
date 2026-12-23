@@ -25,6 +25,9 @@ const SAMPLE_RETENTION_DAYS: i64 = 7;
 const RATE_FROM_MINUTES: (i64, i64) = (30, 10);
 /// A pace day; days run back from the weekly reset in these steps.
 const DAY: TimeDelta = TimeDelta::hours(24);
+/// Shifts in `resets_at` (and the derived pace `day_start`) up to this width are treated as
+/// endpoint jitter within the same weekly window and pace day rather than a new day or window.
+const RESET_JITTER_TOLERANCE: TimeDelta = TimeDelta::minutes(15);
 
 /// A reading dated further ahead than this is refused: the device's clock is wrong.
 const CLOCK_SKEW_MINUTES: i64 = 5;
@@ -290,10 +293,18 @@ fn record_weekly(
     at: Timestamp,
     week: UsageWindow,
 ) -> Result<()> {
+    let reset_ms = week.resets_at.map(|t| t.timestamp_millis());
     cx.db.execute(
-        "INSERT OR REPLACE INTO usage_bucket_samples (provider, account, at, seven_day_pct) \
-         VALUES (?1, ?2, ?3, ?4)",
-        params![provider, account, at.timestamp_millis(), week.percent],
+        "INSERT OR REPLACE INTO usage_bucket_samples \
+             (provider, account, at, seven_day_pct, seven_day_resets_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            provider,
+            account,
+            at.timestamp_millis(),
+            week.percent,
+            reset_ms
+        ],
     )?;
     // Prune samples older than the 7-day retention horizon.
     let retain_from = (at - TimeDelta::days(SAMPLE_RETENTION_DAYS)).timestamp_millis();
@@ -318,10 +329,62 @@ fn record_weekly(
     )?;
     if let Some(reset) = week.resets_at {
         let (start, _) = pace_day(at, reset);
+        let reset_ms = reset.timestamp_millis();
+        let start_ms = start.timestamp_millis();
+        let tol_ms = RESET_JITTER_TOLERANCE.num_milliseconds();
+        // Reuse the first anchor recorded for this (window, pace day) within the jitter
+        // tolerance so minute-boundary rounding jitter or transient replica flaps across
+        // windows never overwrite an existing day's anchor with mid-day usage.
+        let existing: Option<(i64, f64)> = cx
+            .db
+            .prepare_cached(
+                "SELECT day_start, anchor_pct FROM usage_bucket_anchors \
+                 WHERE provider = ?1 AND account = ?2 \
+                   AND resets_at BETWEEN ?3 AND ?4 \
+                   AND day_start BETWEEN ?5 AND ?6 \
+                 ORDER BY updated_at ASC, day_start ASC \
+                 LIMIT 1",
+            )?
+            .query_row(
+                params![
+                    provider,
+                    account,
+                    reset_ms.saturating_sub(tol_ms),
+                    reset_ms.saturating_add(tol_ms),
+                    start_ms.saturating_sub(tol_ms),
+                    start_ms.saturating_add(tol_ms),
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (anchor_day_start, anchor_pct) = match existing {
+            Some(found) => found,
+            None => {
+                cx.db.execute(
+                    "INSERT OR IGNORE INTO usage_bucket_anchors \
+                         (provider, account, resets_at, day_start, anchor_pct, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        provider,
+                        account,
+                        reset_ms,
+                        start_ms,
+                        week.percent,
+                        at.timestamp_millis(),
+                    ],
+                )?;
+                (start_ms, week.percent)
+            }
+        };
         cx.db.execute(
             "UPDATE usage_buckets SET anchor_day_start = ?3, anchor_pct = ?4 \
-             WHERE provider = ?1 AND account = ?2 AND anchor_day_start IS NOT ?3",
-            params![provider, account, start.timestamp_millis(), week.percent],
+             WHERE provider = ?1 AND account = ?2",
+            params![provider, account, anchor_day_start, anchor_pct],
+        )?;
+        cx.db.execute(
+            "DELETE FROM usage_bucket_anchors \
+             WHERE provider = ?1 AND account = ?2 AND day_start < ?3 AND updated_at < ?3",
+            params![provider, account, retain_from],
         )?;
     }
     // Server time, as the hooks compare it with when a turn began.
@@ -424,24 +487,32 @@ fn compute_pace(cx: &Ctx<'_>, row: &StoredBucket) -> Result<Option<UsagePace>> {
         return Ok(None);
     };
     let (start, days) = pace_day(at, reset);
-    // A day with no anchor yet takes this reading as its first.
-    let anchor = match (row.anchor_day_start, row.anchor_pct) {
-        (Some(s), Some(a)) if s == start.timestamp_millis() => a,
-        _ => week.percent,
+    let tol_ms = RESET_JITTER_TOLERANCE.num_milliseconds();
+    // A day with no anchor yet takes this reading as its first; small shifts within the jitter
+    // tolerance stay pinned to the stored anchor and day_start.
+    let (day_start, anchor) = match (row.anchor_day_start, row.anchor_pct) {
+        (Some(s), Some(a)) if s.abs_diff(start.timestamp_millis()) <= tol_ms as u64 => (ts(s), a),
+        _ => (start, week.percent),
     };
     let line = anchor + (100.0 - reserve - anchor) / f64::from(days);
     let (from, to) = RATE_FROM_MINUTES;
+    let reset_ms = reset.timestamp_millis();
     let earlier: Option<(i64, f64)> = cx
         .db
         .query_row(
             "SELECT at, seven_day_pct FROM usage_bucket_samples \
-             WHERE provider = ?1 AND account = ?2 AND at BETWEEN ?3 AND ?4 \
+             WHERE provider = ?1 AND account = ?2 \
+               AND at BETWEEN ?3 AND ?4 \
+               AND seven_day_resets_at IS NOT NULL \
+               AND seven_day_resets_at BETWEEN ?5 AND ?6 \
              ORDER BY at LIMIT 1",
             params![
                 row.provider,
                 row.account,
                 (at - TimeDelta::minutes(from)).timestamp_millis(),
-                (at - TimeDelta::minutes(to)).timestamp_millis()
+                (at - TimeDelta::minutes(to)).timestamp_millis(),
+                reset_ms.saturating_sub(tol_ms),
+                reset_ms.saturating_add(tol_ms),
             ],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -453,7 +524,7 @@ fn compute_pace(cx: &Ctx<'_>, row: &StoredBucket) -> Result<Option<UsagePace>> {
     let ahead = TimeDelta::minutes(PACE_PROJECT_MINUTES).num_milliseconds() as f64;
     Ok(Some(UsagePace {
         reserve,
-        day_start: start,
+        day_start,
         anchor,
         line,
         projected: week.percent + rate * ahead,

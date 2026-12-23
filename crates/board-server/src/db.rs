@@ -70,6 +70,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0052_device_approver.sql"),
     include_str!("../migrations/0053_claim_refusals_detail.sql"),
     include_str!("../migrations/0054_task_wait_for_device.sql"),
+    include_str!("../migrations/0055_usage_pace_stability.sql"),
 ];
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1642,6 +1643,66 @@ mod tests {
         assert_eq!(
             rows,
             [("mac".to_owned(), 0, 0), ("phone".to_owned(), 1, 0),]
+        );
+    }
+
+    #[test]
+    fn migration_0055_adds_sample_resets_at_and_backfills_usage_bucket_anchors() {
+        let conn = migrated_to(54);
+        conn.execute_batch(
+            "INSERT INTO usage_buckets ( \
+                 provider, account, seven_day_pct, seven_day_resets_at, read_at, \
+                 reserve_pct, anchor_day_start, anchor_pct \
+             ) VALUES \
+             ('antigravity', 'default', 74.43, 1_796_068_982_000, 1_795_676_400_000, \
+              5.0, 1_795_636_980_000, 61.34), \
+             ('openai', 'default', 10.0, NULL, 1_795_676_400_000, 5.0, NULL, NULL); \
+             INSERT INTO usage_bucket_samples (provider, account, at, seven_day_pct) \
+             VALUES ('antigravity', 'default', 1_795_676_400_000, 74.43);",
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+
+        let sample_reset: Option<i64> = conn
+            .query_row(
+                "SELECT seven_day_resets_at FROM usage_bucket_samples \
+                 WHERE provider = 'antigravity' AND account = 'default'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sample_reset, None);
+
+        let anchors: Vec<(String, String, i64, i64, f64, i64)> = conn
+            .prepare(
+                "SELECT provider, account, resets_at, day_start, anchor_pct, updated_at \
+                 FROM usage_bucket_anchors ORDER BY provider, account",
+            )
+            .unwrap()
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            anchors,
+            [(
+                "antigravity".to_owned(),
+                "default".to_owned(),
+                1_796_068_982_000,
+                1_795_636_980_000,
+                61.34,
+                1_795_676_400_000,
+            )]
         );
     }
 }
