@@ -8277,6 +8277,7 @@ impl<T: T3 + 'static> Daemon<T> {
         const LOCAL_T3_IDLE_GRACE: TimeDelta = TimeDelta::seconds(5);
         const LOCAL_T3_SYNC_LIMIT: usize = 32;
         const LOCAL_T3_SYNC_BUDGET: Duration = Duration::from_secs(10);
+        const LOCAL_T3_TOKEN_READ_TIMEOUT: Duration = Duration::from_secs(2);
         let sync_deadline =
             (tokio::time::Instant::now() + LOCAL_T3_SYNC_BUDGET).min(reconcile_deadline);
         if tokio::time::Instant::now() >= sync_deadline {
@@ -8464,11 +8465,46 @@ impl<T: T3 + 'static> Daemon<T> {
             let Some((target_state, reason)) = desired else {
                 continue;
             };
-            let token_usage = self
-                .t3_state_db_path
-                .as_deref()
-                .and_then(|db| crate::runner::read_t3_thread_token_usage(db, thread_id))
-                .map(board_proto::TokenUsage::from);
+            let token_usage = if let Some(db_path) = self.t3_state_db_path.clone() {
+                let token_timeout = LOCAL_T3_TOKEN_READ_TIMEOUT
+                    .min(sync_deadline.saturating_duration_since(tokio::time::Instant::now()));
+                if token_timeout.is_zero() {
+                    None
+                } else {
+                    let home = self.ctx.home.clone();
+                    let agent_id = agent.id.clone();
+                    let tid = thread_id.to_owned();
+                    let task = tokio::task::spawn_blocking(move || {
+                        let session_since = state::load_agent(&home, &agent_id).session_started_at;
+                        crate::runner::read_t3_thread_token_usage_window(
+                            &db_path,
+                            &tid,
+                            session_since,
+                            Some(now),
+                        )
+                    });
+                    match tokio::time::timeout(token_timeout, task).await {
+                        Ok(Ok(usage)) => usage.map(board_proto::TokenUsage::from),
+                        Ok(Err(err)) => {
+                            tracing::debug!(
+                                "local T3 token read task failed for {}: {err:#}",
+                                agent.id
+                            );
+                            None
+                        }
+                        Err(_) => {
+                            tracing::debug!(
+                                "timed out reading local T3 tokens for {} after {}ms",
+                                agent.id,
+                                token_timeout.as_millis()
+                            );
+                            None
+                        }
+                    }
+                }
+            } else {
+                None
+            };
             let update = board_proto::AgentStateUpdate {
                 state: target_state,
                 paused_until: None,
