@@ -4883,7 +4883,9 @@ fn check_claimable_for_done(cx: &Ctx<'_>, task: &Task, agent: &AgentId) -> Resul
         ));
     }
     if matches!(task.status, TaskStatus::Review | TaskStatus::Blocked) {
-        if let Some(reason) = &task.blocked_reason {
+        if let Some(reason) = &task.blocked_reason
+            && reason_set_by(cx, id)?.as_deref() != Some(agent.as_str())
+        {
             return Err(bad_transition(
                 format!("{id} is blocked for \"{reason}\", so claiming does not resume it"),
                 format!(
