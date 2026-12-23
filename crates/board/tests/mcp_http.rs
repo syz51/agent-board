@@ -8,6 +8,8 @@
 //! - Streamable HTTP MCP handshake, tool annotations, peer-text framing, and live calls
 //!   against a real in-process `board_server`.
 
+mod common;
+
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
@@ -1203,8 +1205,6 @@ async fn streamable_http_mcp_fleet_tools_end_to_end() {
 #[cfg(unix)]
 #[tokio::test]
 async fn t3_thread_bridge_end_to_end_with_auto_device_and_fallback() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let h = TestHarness::start().await;
     let (_cid, token, _refresh) = h.complete_dcr_oauth("state-t3-bridge").await;
 
@@ -1253,8 +1253,7 @@ esac
 "#,
         sent_log.display()
     );
-    std::fs::write(&t3_runner1, script1).unwrap();
-    std::fs::set_permissions(&t3_runner1, std::fs::Permissions::from_mode(0o755)).unwrap();
+    common::script::write_script(&t3_runner1, &script1);
 
     // Fake `t3` binary for `mac-backup`: owns `thr-pro-only` so fallback routing is exercised.
     let t3_runner2 = temp.path().join("t3-runner2");
@@ -1285,8 +1284,7 @@ case "$cmd" in
     ;;
 esac
 "#;
-    std::fs::write(&t3_runner2, script2).unwrap();
-    std::fs::set_permissions(&t3_runner2, std::fs::Permissions::from_mode(0o755)).unwrap();
+    common::script::write_script(&t3_runner2, script2);
 
     // Heartbeat both devices as online with `device-rpc-v1`; `mac-runner` advertises the repo
     // and higher free units so auto-device selection prefers it first.
