@@ -1842,6 +1842,7 @@ pub async fn leases(
 pub async fn lease_paths(
     ctx: &Ctx,
     globs: Vec<String>,
+    board: Option<BoardSlug>,
     task: Option<TaskId>,
     dir: Option<std::path::PathBuf>,
     ttl_secs: Option<u32>,
@@ -1851,7 +1852,7 @@ pub async fn lease_paths(
     if !force && !has_dir {
         check_subcommand_like_glob(&globs, ctx.repo.root.as_deref())?;
     }
-    let target = resolve_lease_target(ctx, task.as_ref(), dir).await?;
+    let target = resolve_lease_target(ctx, board.as_ref(), task.as_ref(), dir).await?;
     if !force && has_dir {
         check_subcommand_like_glob(&globs, target.checkout_root.as_deref())?;
     }
@@ -1885,7 +1886,7 @@ pub async fn release_leases(
         .any(|t| matches!(t, LeaseReleaseTarget::Glob(_)));
     let explicit_repo = if needs_lookup {
         if let Some(dir) = dir {
-            Some(resolve_lease_target(ctx, None, Some(dir)).await?.repo)
+            Some(resolve_lease_target(ctx, None, None, Some(dir)).await?.repo)
         } else {
             None
         }
@@ -1982,13 +1983,26 @@ struct LeaseTarget {
 
 /// Resolves the repo key (and checkout root when local) to lease in: an explicit `dir`'s git
 /// repo key (origin remote or `local://<name>`), else the current checkout's repo key, else
-/// (when `dir` was omitted and `task` was given) `task.repo` or the task's board's sole repo.
+/// (when `dir` was omitted) `task.repo` or the task's/explicit board's sole repo. When `board`
+/// is given, validates that `task` (if any) belongs to `board` and that any local checkout repo
+/// is covered by `board`.
 async fn resolve_lease_target(
     ctx: &Ctx,
+    board: Option<&BoardSlug>,
     task: Option<&TaskId>,
     dir: Option<std::path::PathBuf>,
 ) -> Result<LeaseTarget> {
-    if let Some(dir) = dir {
+    if let (Some(board_slug), Some(task_id)) = (board, task) {
+        let task_board = task_id.board();
+        if task_board != *board_slug {
+            bail!(
+                "task {task_id} belongs to board {task_board}, not --board {board_slug}: pass a \
+                 task on {board_slug}, drop --board, or pass --board {task_board}"
+            );
+        }
+    }
+
+    let local_target = if let Some(dir) = dir {
         if dir.as_os_str().is_empty() {
             bail!(
                 "dir is empty: pass a directory inside a git checkout, or omit dir to use the \
@@ -2039,17 +2053,71 @@ async fn resolve_lease_target(
                 dir.display()
             )
         })?;
-        return Ok(LeaseTarget {
-            repo,
-            checkout_root: Some(root),
-        });
+        Some((
+            LeaseTarget {
+                repo,
+                checkout_root: Some(root),
+            },
+            Some(dir),
+        ))
+    } else {
+        ctx.repo.key.clone().map(|key| {
+            (
+                LeaseTarget {
+                    repo: key,
+                    checkout_root: ctx.repo.root.clone(),
+                },
+                None,
+            )
+        })
+    };
+
+    if let Some((target, explicit_dir)) = local_target {
+        if let Some(board_slug) = board {
+            let b = ctx.client.board(board_slug).await?;
+            if !b.repos.iter().any(|r| r == &target.repo) {
+                match (explicit_dir, b.repos.as_slice()) {
+                    (Some(dir), []) => bail!(
+                        "directory {} is in repo {}, and board {} lists no repos: drop --board \
+                         to lease in {}",
+                        dir.display(),
+                        target.repo,
+                        b.slug,
+                        target.repo
+                    ),
+                    (Some(dir), repos) => bail!(
+                        "directory {} is in repo {}, which is not in board {} (covers: {}): pass \
+                         --dir for one of {}'s repos, or drop --board to lease in {}",
+                        dir.display(),
+                        target.repo,
+                        b.slug,
+                        repos.join(", "),
+                        b.slug,
+                        target.repo
+                    ),
+                    (None, []) => bail!(
+                        "current checkout repo {} does not match board {}, which lists no repos: \
+                         drop --board to lease in {}",
+                        target.repo,
+                        b.slug,
+                        target.repo
+                    ),
+                    (None, repos) => bail!(
+                        "current checkout repo {} is not in board {} (covers: {}): pass --dir \
+                         naming a checkout of {}, run from that checkout, or drop --board to \
+                         lease in {}",
+                        target.repo,
+                        b.slug,
+                        repos.join(", "),
+                        b.slug,
+                        target.repo
+                    ),
+                }
+            }
+        }
+        return Ok(target);
     }
-    if let Some(key) = ctx.repo.key.clone() {
-        return Ok(LeaseTarget {
-            repo: key,
-            checkout_root: ctx.repo.root.clone(),
-        });
-    }
+
     if let Some(task_id) = task {
         let slug = task_id.board();
         let (task_res, board_res) = tokio::join!(ctx.client.task(task_id), ctx.client.board(&slug));
@@ -2060,28 +2128,38 @@ async fn resolve_lease_target(
             });
         }
         let board = board_res?;
-        return match board.repos.as_slice() {
-            [only] => Ok(LeaseTarget {
-                repo: only.clone(),
-                checkout_root: None,
-            }),
-            [] => bail!(
-                "not in a git repo with a valid repo key, and board {} lists no repo: pass dir \
-                 (CLI: --dir) naming a git checkout",
-                board.slug
-            ),
-            many => bail!(
-                "not in a git repo with a valid repo key, and board {} covers several repos ({}): \
-                 pass dir (CLI: --dir) naming the checkout directory",
-                board.slug,
-                many.join(", ")
-            ),
-        };
+        return single_repo_from_board(&board);
     }
+
+    if let Some(board_slug) = board {
+        let board = ctx.client.board(board_slug).await?;
+        return single_repo_from_board(&board);
+    }
+
     bail!(
         "not in a git repo with a valid repo key: run from the repo, pass dir (CLI: --dir) \
-         naming the checkout directory, or pass task to use its board repo"
+         naming the checkout directory, or pass task (or CLI: --board) to use its board repo"
     )
+}
+
+fn single_repo_from_board(board: &Board) -> Result<LeaseTarget> {
+    match board.repos.as_slice() {
+        [only] => Ok(LeaseTarget {
+            repo: only.clone(),
+            checkout_root: None,
+        }),
+        [] => bail!(
+            "not in a git repo with a valid repo key, and board {} lists no repo: pass dir \
+             (CLI: --dir) naming a git checkout",
+            board.slug
+        ),
+        many => bail!(
+            "not in a git repo with a valid repo key, and board {} covers several repos ({}): \
+             pass dir (CLI: --dir) naming the checkout directory",
+            board.slug,
+            many.join(", ")
+        ),
+    }
 }
 
 /// Looks up the status of each overlapping lease's task and its holder's short handle. Best
