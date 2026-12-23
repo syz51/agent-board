@@ -60,20 +60,14 @@ fn install_claude_merges_into_existing_settings_without_losing_keys() {
         "guard.sh"
     );
     let pre = v["hooks"]["PreToolUse"].as_array().unwrap();
-    assert_eq!(pre.len(), 3, "the user's hook is kept: {pre:?}");
-    assert_eq!(pre[1]["matcher"], "Bash");
-    // The launch check of paused boards and the device limit, with time for T3 to list the threads.
+    assert_eq!(pre.len(), 2, "the user's hook is kept: {pre:?}");
+    // Single wildcard matcher covering closing-step refusals, shell marks, and launch/pause checks.
+    assert_eq!(pre[1]["matcher"], "*");
+    assert_eq!(pre[1]["hooks"][0]["timeout"], 10);
     assert_eq!(
-        pre[2]["matcher"],
-        "Agent|mcp__.*__(delegate_task|t3_thread_launch|create_threads)"
+        pre[1]["hooks"][0]["command"],
+        "/opt/bin/board hook pre-tool-use --runtime claude"
     );
-    assert_eq!(pre[2]["hooks"][0]["timeout"], 10);
-    for entry in &pre[1..] {
-        assert_eq!(
-            entry["hooks"][0]["command"],
-            "/opt/bin/board hook pre-tool-use --runtime claude"
-        );
-    }
     let stop = v["hooks"]["Stop"].as_array().unwrap();
     assert_eq!(stop.len(), 2);
     assert_eq!(stop[0]["hooks"][0]["command"], "afplay done.aiff");
@@ -157,7 +151,8 @@ fn install_codex_writes_hooks_and_prints_the_mcp_snippet() {
         "Codex has no StopFailure"
     );
     assert_eq!(v["hooks"]["SessionEnd"][0]["hooks"][0]["timeout"], 3);
-    assert_eq!(v["hooks"]["PreToolUse"][0]["matcher"], "Bash");
+    assert_eq!(v["hooks"]["PreToolUse"][0]["matcher"], "*");
+    assert_eq!(v["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"], 5);
     assert_eq!(
         v["hooks"]["SessionStart"][0]["matcher"],
         "startup|resume|clear|compact|fork"
@@ -384,8 +379,8 @@ fn install_claude_keeps_file_modes_and_links() {
 }
 
 /// A settings file as a dotfiles repository keeps it: every board hook runs through a wrapper
-/// script. `launch` adds the entry for the launch matcher.
-fn wrapper_settings(launch: bool) -> Value {
+/// script. `wildcard_pre_tool` adds the wildcard `PreToolUse` entry.
+fn wrapper_settings(wildcard_pre_tool: bool) -> Value {
     let wrapper = |event: &str| {
         json!([{
             "type": "command",
@@ -393,15 +388,10 @@ fn wrapper_settings(launch: bool) -> Value {
             "timeout": 5
         }])
     };
-    let mut pre_tool_use = vec![
-        json!({"matcher": "^Bash$", "hooks": [{"type": "command", "command": "guard.sh"}]}),
-        json!({"matcher": "Bash", "hooks": wrapper("pre-tool-use")}),
-    ];
-    if launch {
-        pre_tool_use.push(json!({
-            "matcher": "Agent|mcp__.*__(delegate_task|t3_thread_launch|create_threads)",
-            "hooks": wrapper("pre-tool-use")
-        }));
+    let mut pre_tool_use =
+        vec![json!({"matcher": "^Bash$", "hooks": [{"type": "command", "command": "guard.sh"}]})];
+    if wildcard_pre_tool {
+        pre_tool_use.push(json!({"matcher": "*", "hooks": wrapper("pre-tool-use")}));
     }
     json!({
         "model": "opus",
@@ -439,14 +429,14 @@ fn install_claude_adds_no_second_entry_beside_wrapper_hooks() {
     let out = board(&home, dir.path(), &[], &args, "");
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(
-        stdout(&out).contains("kept 10 of 10 that the file already runs through a wrapper"),
+        stdout(&out).contains("kept 9 of 9 that the file already runs through a wrapper"),
         "{}",
         stdout(&out)
     );
     let after: Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
     assert_eq!(after, wrapper_settings(true), "no entry added or removed");
 
-    // A file that lacks one matcher gets that entry only, and a direct entry that repeats a
+    // A file that lacks one hook gets that entry only, and a direct entry that repeats a
     // wrapper (written by an older `board install`) is removed.
     let mut stale = wrapper_settings(false);
     stale["hooks"]["Stop"].as_array_mut().unwrap().push(json!({
@@ -455,14 +445,14 @@ fn install_claude_adds_no_second_entry_beside_wrapper_hooks() {
     std::fs::write(&settings, stale.to_string()).unwrap();
     let out = board(&home, dir.path(), &[], &args, "");
     assert!(out.status.success(), "{}", stderr(&out));
-    assert!(stdout(&out).contains("kept 9 of 10"), "{}", stdout(&out));
+    assert!(stdout(&out).contains("kept 8 of 9"), "{}", stdout(&out));
     let after: Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
     let mut expected = wrapper_settings(false);
     expected["hooks"]["PreToolUse"]
         .as_array_mut()
         .unwrap()
         .push(json!({
-            "matcher": "Agent|mcp__.*__(delegate_task|t3_thread_launch|create_threads)",
+            "matcher": "*",
             "hooks": [{
                 "type": "command",
                 "command": "/opt/bin/board hook pre-tool-use --runtime claude",
@@ -470,6 +460,53 @@ fn install_claude_adds_no_second_entry_beside_wrapper_hooks() {
             }]
         }));
     assert_eq!(after, expected);
+
+    // A file with legacy narrow PreToolUse wrappers gets the wildcard direct entry and warns
+    // that the narrower wrappers now overlap it.
+    let mut legacy_wrapped = wrapper_settings(false);
+    legacy_wrapped["hooks"]["PreToolUse"]
+        .as_array_mut()
+        .unwrap()
+        .extend([
+            json!({
+                "matcher": "Bash",
+                "hooks": [{
+                    "type": "command",
+                    "command": "/bin/sh \"$HOME/.claude/hooks/board-hook.sh\" pre-tool-use claude",
+                    "timeout": 5
+                }]
+            }),
+            json!({
+                "matcher": "mcp__.*__(delegate_task|t3_thread_launch|create_threads)",
+                "hooks": [{
+                    "type": "command",
+                    "command": "/bin/sh \"$HOME/.claude/hooks/board-hook.sh\" pre-tool-use claude",
+                    "timeout": 10
+                }]
+            }),
+        ]);
+    std::fs::write(&settings, legacy_wrapped.to_string()).unwrap();
+    let check_out = board(
+        &home,
+        dir.path(),
+        &[],
+        &["install", "claude", "--check", settings.to_str().unwrap()],
+        "",
+    );
+    assert!(!check_out.status.success());
+    assert_eq!(
+        stdout(&check_out).lines().collect::<Vec<_>>(),
+        ["missing: PreToolUse (matcher `*`)"]
+    );
+    let out = board(&home, dir.path(), &[], &args, "");
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains(
+            "runs more than once: PreToolUse (matcher `*`) (1 direct, 2 through a wrapper)"
+        ),
+        "{}",
+        stdout(&out)
+    );
 }
 
 #[test]
@@ -490,16 +527,16 @@ fn install_check_reports_missing_and_doubled_hooks_without_writing() {
     // No file: every hook is missing, and none is created.
     let out = check("claude");
     assert!(!out.status.success());
-    assert_eq!(stdout(&out).matches("missing: ").count(), 10);
+    assert_eq!(stdout(&out).matches("missing: ").count(), 9);
     assert!(!settings.exists());
 
     // Wrapper hooks for every event and matcher: nothing to report.
     std::fs::write(&settings, wrapper_settings(true).to_string()).unwrap();
     let out = check("claude");
     assert!(out.status.success(), "{}", stderr(&out));
-    assert!(stdout(&out).contains("holds each of the 10 board hooks once"));
+    assert!(stdout(&out).contains("holds each of the 9 board hooks once"));
 
-    // One matcher missing, and one event with a direct entry beside its wrapper.
+    // One hook missing, and one event with a direct entry beside its wrapper.
     let mut text = wrapper_settings(false);
     text["hooks"]["SessionStart"].as_array_mut().unwrap().push(json!({
         "matcher": "startup|resume|clear|compact",
@@ -514,12 +551,12 @@ fn install_check_reports_missing_and_doubled_hooks_without_writing() {
         listed.lines().collect::<Vec<_>>(),
         [
             "runs more than once: SessionStart (matcher `startup|resume|clear|compact`) (1 direct, 1 through a wrapper)",
-            "missing: PreToolUse (matcher `Agent|mcp__.*__(delegate_task|t3_thread_launch|create_threads)`)",
+            "missing: PreToolUse (matcher `*`)",
         ]
     );
     let err = stderr(&out);
     assert!(
-        err.contains("lacks or repeats 2 of the 10 board hooks"),
+        err.contains("lacks or repeats 2 of the 9 board hooks"),
         "{err}"
     );
     assert!(err.contains("board install claude --write"), "{err}");
@@ -534,9 +571,11 @@ fn install_check_reports_missing_and_doubled_hooks_without_writing() {
     let out = check("claude");
     assert!(!out.status.success());
     assert!(stderr(&out).contains("hooks.Stop in"), "{}", stderr(&out));
-    std::fs::write(&settings, &text).unwrap();
 
-    // Codex has its own hooks: six, none for the launch matcher or StopFailure.
+    // Codex has its own hooks: six, accepting the wildcard PreToolUse wrapper and checking
+    // its SessionStart matcher.
+    let codex_text = wrapper_settings(true).to_string();
+    std::fs::write(&settings, &codex_text).unwrap();
     let out = check("codex");
     assert!(!out.status.success());
     assert_eq!(
@@ -563,5 +602,272 @@ fn install_check_reports_missing_and_doubled_hooks_without_writing() {
         "",
     );
     assert!(!out.status.success());
-    assert_eq!(std::fs::read_to_string(&settings).unwrap(), text);
+    assert_eq!(std::fs::read_to_string(&settings).unwrap(), codex_text);
+}
+
+#[test]
+fn install_upgrades_legacy_pre_tool_use_matchers_without_duplicates() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("board-home");
+    let claude_settings = dir.path().join("claude-settings.json");
+    let claude_json = dir.path().join("claude.json");
+    let codex_hooks = dir.path().join("codex-hooks.json");
+
+    let direct = |event: &str, runtime: &str, timeout: u32| {
+        json!([{
+            "type": "command",
+            "command": format!("/old/board hook {event} --runtime {runtime}"),
+            "timeout": timeout
+        }])
+    };
+
+    // Existing Claude settings written before PreToolUse widened to `*`: separate `Bash` and
+    // T3 launch matchers plus a user hook.
+    std::fs::write(
+        &claude_settings,
+        json!({
+            "hooks": {
+                "SessionStart": [{"matcher": "startup|resume|clear|compact", "hooks": direct("session-start", "claude", 5)}],
+                "UserPromptSubmit": [{"hooks": direct("user-prompt-submit", "claude", 5)}],
+                "PreToolUse": [
+                    {"matcher": "Bash", "hooks": [{"type": "command", "command": "guard.sh"}]},
+                    {"matcher": "Bash", "hooks": direct("pre-tool-use", "claude", 5)},
+                    {"matcher": "Agent|mcp__.*__(delegate_task|t3_thread_launch|create_threads)", "hooks": direct("pre-tool-use", "claude", 10)}
+                ],
+                "PostToolUse": [{"matcher": "*", "hooks": direct("post-tool-use", "claude", 5)}],
+                "PostToolUseFailure": [{"matcher": "Bash", "hooks": direct("post-tool-use-failure", "claude", 5)}],
+                "Stop": [{"hooks": direct("stop", "claude", 5)}],
+                "StopFailure": [{"matcher": "rate_limit", "hooks": direct("stop-failure", "claude", 5)}],
+                "SessionEnd": [{"hooks": direct("session-end", "claude", 5)}],
+                "PreCompact": [{"matcher": "manual|auto", "hooks": direct("pre-compact", "claude", 5)}]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Before upgrading, --check reports the missing wildcard matcher (not a false duplicate).
+    let out = board(
+        &home,
+        dir.path(),
+        &[],
+        &[
+            "install",
+            "claude",
+            "--check",
+            claude_settings.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert!(!out.status.success());
+    assert_eq!(
+        stdout(&out).lines().collect::<Vec<_>>(),
+        ["missing: PreToolUse (matcher `*`)"]
+    );
+
+    // Upgrading replaces both narrow direct entries with one wildcard entry (timeout 10s).
+    let out = board(
+        &home,
+        dir.path(),
+        &[],
+        &[
+            "install",
+            "claude",
+            "--bin",
+            "/opt/bin/board",
+            "--write",
+            claude_settings.to_str().unwrap(),
+            "--mcp-config",
+            claude_json.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = board(
+        &home,
+        dir.path(),
+        &[],
+        &[
+            "install",
+            "claude",
+            "--check",
+            claude_settings.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}\n{}", stdout(&out), stderr(&out));
+    assert!(stdout(&out).contains("holds each of the 9 board hooks once"));
+    let v: Value =
+        serde_json::from_str(&std::fs::read_to_string(&claude_settings).unwrap()).unwrap();
+    let pre = v["hooks"]["PreToolUse"].as_array().unwrap();
+    assert_eq!(pre.len(), 2, "{pre:?}");
+    assert_eq!(pre[0]["hooks"][0]["command"], "guard.sh");
+    assert_eq!(pre[1]["matcher"], "*");
+    assert_eq!(pre[1]["hooks"][0]["timeout"], 10);
+
+    // Existing Codex settings written with only `Bash` PreToolUse upgrade cleanly too.
+    std::fs::write(
+        &codex_hooks,
+        json!({
+            "hooks": {
+                "SessionStart": [{"matcher": "startup|resume|clear|compact|fork", "hooks": direct("session-start", "codex", 5)}],
+                "UserPromptSubmit": [{"hooks": direct("user-prompt-submit", "codex", 5)}],
+                "PreToolUse": [{"matcher": "Bash", "hooks": direct("pre-tool-use", "codex", 5)}],
+                "PostToolUse": [{"hooks": direct("post-tool-use", "codex", 5)}],
+                "Stop": [{"hooks": direct("stop", "codex", 5)}],
+                "SessionEnd": [{"hooks": direct("session-end", "codex", 3)}]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let out = board(
+        &home,
+        dir.path(),
+        &[],
+        &["install", "codex", "--check", codex_hooks.to_str().unwrap()],
+        "",
+    );
+    assert!(!out.status.success());
+    assert_eq!(
+        stdout(&out).lines().collect::<Vec<_>>(),
+        ["missing: PreToolUse (matcher `*`)"]
+    );
+    let out = board(
+        &home,
+        dir.path(),
+        &[],
+        &[
+            "install",
+            "codex",
+            "--bin",
+            "/opt/bin/board",
+            "--write",
+            codex_hooks.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = board(
+        &home,
+        dir.path(),
+        &[],
+        &["install", "codex", "--check", codex_hooks.to_str().unwrap()],
+        "",
+    );
+    assert!(out.status.success(), "{}\n{}", stdout(&out), stderr(&out));
+    assert!(stdout(&out).contains("holds each of the 6 board hooks once"));
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&codex_hooks).unwrap()).unwrap();
+    assert_eq!(v["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
+    assert_eq!(v["hooks"]["PreToolUse"][0]["matcher"], "*");
+    assert_eq!(v["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"], 5);
+
+    // Wrapper settings with omitted matcher satisfy wildcard `*`, while a leftover narrow
+    // wrapper or stale direct entry beside `*` is caught as running more than once.
+    let mut no_matcher = wrapper_settings(true);
+    no_matcher["hooks"]["PreToolUse"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("matcher");
+    std::fs::write(&claude_settings, no_matcher.to_string()).unwrap();
+    let out = board(
+        &home,
+        dir.path(),
+        &[],
+        &[
+            "install",
+            "claude",
+            "--check",
+            claude_settings.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}\n{}", stdout(&out), stderr(&out));
+
+    let mut duplicate_narrow = wrapper_settings(true);
+    duplicate_narrow["hooks"]["PreToolUse"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "matcher": "Bash",
+            "hooks": [{
+                "type": "command",
+                "command": "/bin/sh \"$HOME/.claude/hooks/board-hook.sh\" pre-tool-use claude",
+                "timeout": 5
+            }]
+        }));
+    std::fs::write(&claude_settings, duplicate_narrow.to_string()).unwrap();
+    let out = board(
+        &home,
+        dir.path(),
+        &[],
+        &[
+            "install",
+            "claude",
+            "--check",
+            claude_settings.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert!(!out.status.success());
+    assert_eq!(
+        stdout(&out).lines().collect::<Vec<_>>(),
+        ["runs more than once: PreToolUse (matcher `*`) (0 direct, 2 through a wrapper)"]
+    );
+
+    // A stale narrow direct entry beside a wildcard wrapper is caught by --check and cleaned
+    // up by --write without adding a second direct entry.
+    let mut stale_direct = wrapper_settings(true);
+    stale_direct["hooks"]["PreToolUse"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"matcher": "Bash", "hooks": direct("pre-tool-use", "claude", 5)}));
+    std::fs::write(&claude_settings, stale_direct.to_string()).unwrap();
+    let out = board(
+        &home,
+        dir.path(),
+        &[],
+        &[
+            "install",
+            "claude",
+            "--check",
+            claude_settings.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert!(!out.status.success());
+    assert_eq!(
+        stdout(&out).lines().collect::<Vec<_>>(),
+        ["runs more than once: PreToolUse (matcher `*`) (1 direct, 1 through a wrapper)"]
+    );
+    let out = board(
+        &home,
+        dir.path(),
+        &[],
+        &[
+            "install",
+            "claude",
+            "--bin",
+            "/opt/bin/board",
+            "--write",
+            claude_settings.to_str().unwrap(),
+            "--mcp-config",
+            claude_json.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = board(
+        &home,
+        dir.path(),
+        &[],
+        &[
+            "install",
+            "claude",
+            "--check",
+            claude_settings.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}\n{}", stdout(&out), stderr(&out));
 }
