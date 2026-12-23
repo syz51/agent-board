@@ -2,8 +2,9 @@
 # macOS, publish checksummed archives to a GitHub Release, and push a multi-arch image made
 # from the same Linux binaries to ghcr.io, all with build provenance.
 #
-# A pull request that changes this workflow or the Dockerfile runs it as a dry run: every
-# build, nothing published.
+# A pull request that changes this workflow runs all four binary builds and the image build
+# as a dry run (nothing published). A pull request that changes only the Dockerfile builds
+# only the Linux musl binaries and the image dry run, skipping macOS runners.
 name: Release
 
 on:
@@ -31,10 +32,43 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+    outputs:
+      targets: ${{ steps.targets.outputs.matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # Pull requests check out the merge commit (HEAD^1 = base, HEAD^2 = PR head);
+          # depth 2 fetches both parents so the diff below checks only this PR's changes.
+          fetch-depth: 2
+      - id: targets
+        name: Select binary targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Tags and PRs touching this workflow build all four release targets.
+          # PRs where this workflow is unchanged (e.g. Dockerfile-only PRs) build only
+          # the Linux musl binaries consumed by the image job, avoiding macos-15 waits.
+          include_macos=true
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && "$GITHUB_REF_TYPE" != tag ]] \
+            && git rev-parse --verify -q HEAD^2 >/dev/null \
+            && git diff --quiet HEAD^1 HEAD -- .github/workflows/release.yml; then
+            include_macos=false
+          fi
+          targets=(
+            '{"target":"x86_64-unknown-linux-musl","os":"ubuntu-24.04"}'
+            '{"target":"aarch64-unknown-linux-musl","os":"ubuntu-24.04-arm"}'
+          )
+          if [[ "$include_macos" == true ]]; then
+            # x86_64-apple-darwin is cross-compiled on Apple silicon; its smoke test runs under Rosetta.
+            targets+=(
+              '{"target":"aarch64-apple-darwin","os":"macos-15"}'
+              '{"target":"x86_64-apple-darwin","os":"macos-15"}'
+            )
+          fi
+          matrix="$(printf '%s\n' "${targets[@]}" | jq -cs '{include: .}')"
+          echo "Selected binary matrix (include_macos=$include_macos): $matrix"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version-file: web/package.json
@@ -57,17 +91,7 @@ jobs:
       contents: read
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-musl
-            os: ubuntu-24.04
-          - target: aarch64-unknown-linux-musl
-            os: ubuntu-24.04-arm
-          - target: aarch64-apple-darwin
-            os: macos-15
-          # Cross-compiled on Apple silicon; the smoke test runs under Rosetta.
-          - target: x86_64-apple-darwin
-            os: macos-15
+      matrix: ${{ fromJson(needs.web-build.outputs.targets) }}
     env:
       TARGET: ${{ matrix.target }}
     steps:
