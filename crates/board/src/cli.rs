@@ -2052,7 +2052,10 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Command::Login { server, device } => return login(&home, server, device),
         Command::Install(cmd) => return crate::install::run(cmd),
         Command::Mcp => return crate::mcp::serve(home, cli.agent, cli.register).await,
-        Command::Watch { once } => return crate::daemon::run(home, once).await,
+        Command::Watch { once } => {
+            crate::rlimit::ensure_nofile_soft_limit_for_watch();
+            return crate::daemon::run(home, once).await;
+        }
         Command::ReportHost {
             config,
             host,
