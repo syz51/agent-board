@@ -148,12 +148,13 @@ pub struct Config {
     /// `[thread_model]`, then the project's defaults.
     #[serde(default, skip_serializing_if = "JudgeModels::is_empty")]
     pub judge_models: JudgeModels,
-    /// Whether `board watch` adapts `RunKind::Review` reasoning effort by diff/size/phase
-    /// (defaults to `true` when omitted): keeps `[judge_models.review]` (`thought_level = "high"`)
-    /// for substantive code PRs (`s`/`m`/`l`, unknown-size code PRs, and security-sensitive
-    /// diffs), and uses `[judge_models.review_light]` or downgrades `thought_level` / `effort`
+    /// Whether `board watch` adapts judge reasoning effort by risk/kind/diff (defaults to
+    /// `true` when omitted): keeps `[judge_models.review]` (`thought_level = "high"`) for
+    /// substantive code PRs (`s`/`m`/`l`, unknown-size code PRs, and security-sensitive
+    /// diffs), uses `[judge_models.review_light]` or downgrades `thought_level` / `effort`
     /// to `"medium"` for non-security `xs` PRs, docs/prompt-only diffs, and `after-merge`
-    /// verification reviews. Set `false` to always use `[judge_models.review]` unchanged.
+    /// verification reviews, and routes unconfigured routine `triage` and `curate` judges to
+    /// `"low"`. Set `false` to disable automatic tiering and keep configured models unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adaptive_review_effort: Option<bool>,
     /// Optional headless ACP runner configuration (`[acp_runner]`) for invoking an official,
@@ -730,14 +731,17 @@ fn downgrade_reasoning_options(
         "low" => is_above_low_reasoning_value(val),
         _ => is_high_reasoning_value(val),
     };
-    let mut saw_reasoning_key = false;
+    let target_has_reasoning =
+        target.contains_key("thought_level") || target.contains_key("effort");
+    let mut saw_reasoning_key = target_has_reasoning;
     for key in ["thought_level", "effort"] {
         if let Some(val) = target.get(key) {
-            saw_reasoning_key = true;
             if should_downgrade(val) {
                 target.insert(key.to_owned(), floor.to_owned());
             }
-        } else if let Some(val) = fallback_options.and_then(|opts| opts.get(key)) {
+        } else if !target_has_reasoning
+            && let Some(val) = fallback_options.and_then(|opts| opts.get(key))
+        {
             saw_reasoning_key = true;
             if should_downgrade(val) {
                 target.insert(key.to_owned(), floor.to_owned());
@@ -1928,6 +1932,31 @@ options = { thought_level = "high" }
                 .map(String::as_str),
             Some("high")
         );
+
+        // When [judge_model] specifies `effort = "low"`, runner-level `thought_level = "high"`
+        // must NOT be copied alongside it.
+        let alias_cfg: Config = toml::from_str(
+            r#"
+[acp_runner]
+bin = "/bin/sh"
+model = "gemini-4-neon"
+options = { thought_level = "high" }
+
+[judge_model]
+provider = "antigravity"
+model = "gemini-4-neon"
+options = { effort = "low" }
+"#,
+        )
+        .unwrap();
+        let alias_review = alias_cfg
+            .model_for_review(ReviewEffort::Medium, "acp")
+            .unwrap();
+        assert_eq!(
+            alias_review.options.get("effort").map(String::as_str),
+            Some("low")
+        );
+        assert_eq!(alias_review.options.get("thought_level"), None);
     }
 
     #[test]

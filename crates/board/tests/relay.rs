@@ -1107,28 +1107,41 @@ async fn the_relay_absorbs_transient_502_on_snapshot_without_tripping_breaker() 
 async fn the_relay_absorbs_transient_early_eof_without_tripping_breaker() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    // Local TCP proxy that drops the first accepted connection immediately (simulating a
-    // transient EOF/reset on a pooled or newly accepted socket) and forwards the retry to
-    // the real stub server.
+    // Local TCP proxy that passes `/healthz` warm-up requests straight through and drops
+    // ONLY the first `/v1/snapshot` request before forwarding, deterministically exercising
+    // the relay's transient EOF retry without racing `keep_warm`.
     let e = env();
     let target: std::net::SocketAddr = e.stub.url.strip_prefix("http://").unwrap().parse().unwrap();
     let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
-    let attempts = std::sync::Arc::new(AtomicUsize::new(0));
-    let attempts_bg = std::sync::Arc::clone(&attempts);
+    let snapshot_attempts = std::sync::Arc::new(AtomicUsize::new(0));
+    let snapshot_bg = std::sync::Arc::clone(&snapshot_attempts);
     let proxy_task = tokio::spawn(async move {
         loop {
             let Ok((mut inbound, _)) = proxy.accept().await else {
                 break;
             };
-            let n = attempts_bg.fetch_add(1, Ordering::SeqCst);
+            let snapshot_bg = std::sync::Arc::clone(&snapshot_bg);
             tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let Ok(n) = inbound.read(&mut buf).await else {
+                    return;
+                };
                 if n == 0 {
+                    return;
+                }
+                let head = String::from_utf8_lossy(&buf[..n]);
+                if head.starts_with("GET /v1/snapshot")
+                    && snapshot_bg.fetch_add(1, Ordering::SeqCst) == 0
+                {
                     // Close immediately before sending any response (simulates transient EOF/reset).
                     drop(inbound);
                     return;
                 }
                 if let Ok(mut outbound) = tokio::net::TcpStream::connect(target).await {
+                    if outbound.write_all(&buf[..n]).await.is_err() {
+                        return;
+                    }
                     let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
                 }
             });
@@ -1144,8 +1157,6 @@ async fn the_relay_absorbs_transient_early_eof_without_tripping_breaker() {
     let relay = relay::start(&e.home(), &proxy_url, DAEMON_TOKEN.to_owned()).unwrap();
     wait_for_relay(relay.path(), &proxy_url).await;
 
-    // Reset the counter right before the hook request so initial warm-up doesn't consume n == 0.
-    attempts.store(0, Ordering::SeqCst);
     let http = http(relay.path());
     let resp = http
         .get(url("/v1/snapshot?kind=alerts"))
@@ -1154,58 +1165,45 @@ async fn the_relay_absorbs_transient_early_eof_without_tripping_breaker() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 200);
-    assert!(
-        attempts.load(Ordering::SeqCst) >= 2,
-        "relay should retry after transient EOF on first connection"
+    assert_eq!(
+        snapshot_attempts.load(Ordering::SeqCst),
+        2,
+        "relay should retry GET /v1/snapshot once after transient EOF"
     );
     proxy_task.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_relay_absorbs_transient_connect_refused_without_tripping_breaker() {
-    // Exercise a genuine `reqwest::Error::is_connect()` failure on attempt 1 (port unbound ->
-    // ECONNREFUSED), followed by the server binding during the 50ms `RETRY_BACKOFF` window so
-    // attempt 2 succeeds transparently.
+async fn the_relay_does_not_retry_blackholed_connect_timeout() {
+    // A listener that accepts TCP but never answers TLS causes `UPSTREAM_CONNECT` (500ms) to
+    // time out (`is_connect() && is_timeout()`). The relay must return `unreachable` after
+    // ONE connect budget without retrying, so hooks with a 500ms-900ms server share still
+    // classify it as `unreachable` rather than `slow`.
     let e = env();
-    let target: std::net::SocketAddr = e.stub.url.strip_prefix("http://").unwrap().parse().unwrap();
-    let probe_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = probe_listener.local_addr().unwrap();
-    drop(probe_listener);
-    let proxy_url = format!("http://{addr}");
-
+    let blackhole = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let blackhole_url = format!("https://{}", blackhole.local_addr().unwrap());
     let config = std::fs::read_to_string(e.home.join("config.toml")).unwrap();
     std::fs::write(
         e.home.join("config.toml"),
-        config.replace(&e.stub.url, &proxy_url),
+        config.replace(&e.stub.url, &blackhole_url),
     )
     .unwrap();
-    let relay = relay::start(&e.home(), &proxy_url, DAEMON_TOKEN.to_owned()).unwrap();
-    wait_for_relay(relay.path(), &proxy_url).await;
-    // Allow initial warm-up probes (which fail immediately with ECONNREFUSED) to finish.
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    let relay = relay::start(&e.home(), &blackhole_url, DAEMON_TOKEN.to_owned()).unwrap();
+    wait_for_relay(relay.path(), &blackhole_url).await;
 
-    // Start forwarding on `addr` 15ms after sending the request (attempt 1 fails fast with
-    // ECONNREFUSED, relay sleeps 50ms, attempt 2 connects and succeeds).
-    let proxy_task = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(15)).await;
-        let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
-        while let Ok((mut inbound, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                if let Ok(mut outbound) = tokio::net::TcpStream::connect(target).await {
-                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
-                }
-            });
-        }
-    });
-
-    let http = http(relay.path());
-    let resp = http
+    let started = std::time::Instant::now();
+    let resp = http(relay.path())
         .get(url("/v1/snapshot?kind=alerts"))
         .header("x-board-agent", AGENT)
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 200);
-    assert_eq!(e.breaker(), None);
-    proxy_task.abort();
+    let elapsed = started.elapsed();
+    assert_eq!(resp.status(), 502);
+    assert_eq!(resp.headers()[relay::RELAY_HEADER], "unreachable");
+    assert!(
+        elapsed < Duration::from_millis(900),
+        "blackholed connect timeout must not double-wait via retry; took {elapsed:?}"
+    );
+    drop(blackhole);
 }

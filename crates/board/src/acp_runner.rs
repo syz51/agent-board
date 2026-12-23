@@ -1090,12 +1090,7 @@ impl AcpRunner {
             params.insert("model".to_owned(), json!(model));
         }
 
-        let mut options = self.inner.config.options.clone();
-        if let Some(tm) = spec_model {
-            for (k, v) in &tm.options {
-                options.insert(k.clone(), v.clone());
-            }
-        }
+        let options = merge_acp_options(&self.inner.config.options, spec_model);
         if !options.is_empty() {
             params.insert("options".to_owned(), json!(options));
         }
@@ -1145,7 +1140,7 @@ impl AcpRunner {
             next_rpc_id,
             handshake_events,
         )
-        .await;
+        .await?;
         Ok(session_id)
     }
 
@@ -1201,12 +1196,7 @@ impl AcpRunner {
         let model = spec_model
             .map(|m| m.model.as_str())
             .or(self.inner.config.model.as_deref());
-        let mut options = self.inner.config.options.clone();
-        if let Some(tm) = spec_model {
-            for (k, v) in &tm.options {
-                options.insert(k.clone(), v.clone());
-            }
-        }
+        let options = merge_acp_options(&self.inner.config.options, spec_model);
         self.rpc_apply_session_config(
             proc,
             run_id,
@@ -1217,7 +1207,7 @@ impl AcpRunner {
             next_rpc_id,
             handshake_events,
         )
-        .await;
+        .await?;
         Ok(())
     }
 
@@ -1229,6 +1219,10 @@ impl AcpRunner {
     /// `session/new` and start every session at their default (`gemini-4-neon-high`); sending
     /// `session/set_config_option` (or `session/set_model`) ensures tiered judge models and
     /// thinking levels actually take effect before the first `session/prompt`.
+    ///
+    /// Agent JSON-RPC rejections (e.g. an unsupported option) are logged as warnings without
+    /// aborting the session; fatal transport I/O errors and handshake timeouts propagate so
+    /// the caller tears down a dead or desynchronized child process.
     #[allow(clippy::too_many_arguments)]
     async fn rpc_apply_session_config(
         &self,
@@ -1240,7 +1234,7 @@ impl AcpRunner {
         requested_options: &BTreeMap<String, String>,
         next_rpc_id: &mut u64,
         handshake_events: &mut Vec<PendingRunEvent>,
-    ) {
+    ) -> Result<()> {
         let mut config_options: Vec<Value> = session_result
             .get("configOptions")
             .and_then(Value::as_array)
@@ -1248,7 +1242,7 @@ impl AcpRunner {
             .unwrap_or_default();
         let models = session_result.get("models");
         if config_options.is_empty() && models.is_none() {
-            return;
+            return Ok(());
         }
         let mut current_model_id = models
             .and_then(|m| m.get("currentModelId"))
@@ -1269,7 +1263,7 @@ impl AcpRunner {
                     next_rpc_id,
                     handshake_events,
                 )
-                .await
+                .await?
             {
                 Ok(result) => {
                     if let Some(updated) = result.get("configOptions").and_then(Value::as_array) {
@@ -1279,9 +1273,9 @@ impl AcpRunner {
                         current_model_id = Some(model_id);
                     }
                 }
-                Err(err) => {
+                Err(rpc_err) => {
                     tracing::warn!(
-                        "ACP run {run_id}: applying session model {model:?} failed: {err:#}"
+                        "ACP run {run_id}: agent rejected session model {model:?}: {rpc_err}"
                     );
                 }
             }
@@ -1308,7 +1302,7 @@ impl AcpRunner {
                     next_rpc_id,
                     handshake_events,
                 )
-                .await
+                .await?
             {
                 Ok(result) => {
                     if let Some(updated) = result.get("configOptions").and_then(Value::as_array) {
@@ -1318,13 +1312,14 @@ impl AcpRunner {
                         current_model_id = Some(model_id);
                     }
                 }
-                Err(err) => {
+                Err(rpc_err) => {
                     tracing::warn!(
-                        "ACP run {run_id}: applying session option {key}={value:?} failed: {err:#}"
+                        "ACP run {run_id}: agent rejected session option {key}={value:?}: {rpc_err}"
                     );
                 }
             }
         }
+        Ok(())
     }
 
     async fn send_session_config_call(
@@ -1335,7 +1330,7 @@ impl AcpRunner {
         call: &SessionConfigCall,
         next_rpc_id: &mut u64,
         handshake_events: &mut Vec<PendingRunEvent>,
-    ) -> Result<Value> {
+    ) -> Result<std::result::Result<Value, String>> {
         let rpc_id = *next_rpc_id;
         *next_rpc_id += 1;
         let (method, params) = match call {
@@ -1385,7 +1380,9 @@ impl AcpRunner {
         )
         .await
         .with_context(|| format!("ACP {method} failed"))?;
-        Ok(extract_rpc_result(&resp, method)?.clone())
+        Ok(extract_rpc_result(&resp, method)
+            .cloned()
+            .map_err(|err| format!("{err:#}")))
     }
 
     fn persist_spawn_in_db(
@@ -3196,17 +3193,39 @@ fn models_contains(models: Option<&Value>, model_id: &str) -> bool {
         })
 }
 
+/// Merges `[acp_runner].options` with per-run `spec_model.options`, dropping an inherited
+/// runner-default reasoning alias (`thought_level` vs `effort`) when `spec_model` overrides
+/// the other alias so alphabetical iteration cannot overwrite the per-run override.
+fn merge_acp_options(
+    runner_defaults: &BTreeMap<String, String>,
+    spec_model: Option<&ThreadModel>,
+) -> BTreeMap<String, String> {
+    let mut options = runner_defaults.clone();
+    if let Some(tm) = spec_model {
+        let spec_sets_effort = tm.options.contains_key("effort");
+        let spec_sets_thought = tm.options.contains_key("thought_level");
+        if spec_sets_effort && !spec_sets_thought {
+            options.remove("thought_level");
+        } else if spec_sets_thought && !spec_sets_effort {
+            options.remove("effort");
+        }
+        for (k, v) in &tm.options {
+            options.insert(k.clone(), v.clone());
+        }
+    }
+    options
+}
+
 fn resolve_model_call(
     config_options: &[Value],
     models: Option<&Value>,
     current_model_id: Option<&str>,
     requested_model: &str,
 ) -> Option<SessionConfigCall> {
-    if let Some(opt) = find_matching_config_option(config_options, "model") {
-        let opt_id = opt.get("id").and_then(Value::as_str)?;
-        if !select_option_supports_value(opt, requested_model) {
-            return None;
-        }
+    if let Some(opt) = find_matching_config_option(config_options, "model")
+        && let Some(opt_id) = opt.get("id").and_then(Value::as_str)
+        && select_option_supports_value(opt, requested_model)
+    {
         if opt.get("currentValue").and_then(Value::as_str) == Some(requested_model) {
             return None;
         }
@@ -3231,11 +3250,10 @@ fn resolve_option_call(
     key: &str,
     value: &str,
 ) -> Option<SessionConfigCall> {
-    if let Some(opt) = find_matching_config_option(config_options, key) {
-        let opt_id = opt.get("id").and_then(Value::as_str)?;
-        if !select_option_supports_value(opt, value) {
-            return None;
-        }
+    if let Some(opt) = find_matching_config_option(config_options, key)
+        && let Some(opt_id) = opt.get("id").and_then(Value::as_str)
+        && select_option_supports_value(opt, value)
+    {
         if opt.get("currentValue").and_then(Value::as_str) == Some(value) {
             return None;
         }
@@ -5453,6 +5471,36 @@ done
             ),
             None
         );
+
+        // Combined model-effort id (not listed in configOptions.model) falls through to
+        // session/set_model when advertised in models.availableModels.
+        assert_eq!(
+            resolve_model_call(
+                &agy_config,
+                Some(&agy_models),
+                Some("gemini-4-neon-high"),
+                "gemini-4-neon-low"
+            ),
+            Some(SessionConfigCall::SetModel {
+                model_id: "gemini-4-neon-low".to_owned(),
+            })
+        );
+
+        // Merging runner defaults with a per-run alias drops the conflicting runner default
+        // alias so alphabetical iteration cannot overwrite the per-run override.
+        let runner_defaults = BTreeMap::from([
+            ("thought_level".to_owned(), "high".to_owned()),
+            ("verbosity".to_owned(), "low".to_owned()),
+        ]);
+        let per_run = ThreadModel {
+            provider: "antigravity".to_owned(),
+            model: "gemini-4-neon".to_owned(),
+            options: BTreeMap::from([("effort".to_owned(), "low".to_owned())]),
+        };
+        let merged = merge_acp_options(&runner_defaults, Some(&per_run));
+        assert_eq!(merged.get("effort").map(String::as_str), Some("low"));
+        assert_eq!(merged.get("thought_level"), None);
+        assert_eq!(merged.get("verbosity").map(String::as_str), Some("low"));
 
         // When configOptions is empty, models.availableModels supports combined model-effort
         // ids via session/set_model.

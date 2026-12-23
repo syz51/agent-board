@@ -71,12 +71,10 @@ const SOCKET: &str = "hook.sock";
 /// Largest request body the relay forwards: a batch of touches is well under it.
 const BODY_MAX: usize = 1 << 20;
 /// Time for opening a connection to the server, TLS included; past it the server counts as
-/// unreachable, as for a hook calling it directly. Chosen so two connect attempts plus
-/// [`RETRY_BACKOFF`] (`950ms`) still complete inside a hook's server share when a server is
-/// genuinely blackholed.
-const UPSTREAM_CONNECT: Duration = Duration::from_millis(450);
-/// Short bounded backoff before retrying a transient upstream connect error or retryable
-/// reverse-proxy `502`/`503` (and `504` on non-cursor GETs).
+/// unreachable, as for a hook calling it directly.
+const UPSTREAM_CONNECT: Duration = Duration::from_millis(500);
+/// Short bounded backoff before retrying a fast transient upstream connect error or
+/// retryable reverse-proxy `502`/`503` (and `504` on non-cursor GETs).
 const RETRY_BACKOFF: Duration = Duration::from_millis(50);
 /// Bounds one forwarded request. Longer than any hook's budget, so the hook gives up first
 /// and judges the server slow, but short enough that a connection that died silently (a
@@ -1058,12 +1056,14 @@ async fn relay(State(up): State<Arc<Upstream>>, req: Request) -> Response {
         }
         forward(out)
     };
-    // Retry once on transient upstream failures so a single Tailscale/DERP TLS EOF, brief
-    // connect stall, stale kept-alive socket, or reverse-proxy restart blip does not trip
+    // Retry once on transient upstream failures so a single Tailscale/DERP TLS EOF, fast
+    // connect reset, stale kept-alive socket, or reverse-proxy restart blip does not trip
     // the device-wide 60s offline breaker and inject PreInvocation warnings:
     // - Stale kept-alive connection closed on reuse (`!is_timeout && !is_connect`): immediate.
-    // - Connect error (`is_connect()`, safe for all methods because no HTTP request bytes
-    //   were sent): bounded `RETRY_BACKOFF` then one retry on a fresh connection.
+    // - Fast connect error (`is_connect() && !is_timeout()`, safe for all methods because no
+    //   HTTP request bytes were sent): bounded `RETRY_BACKOFF` then one retry on a fresh
+    //   connection. Connect timeouts (`is_connect() && is_timeout()`) are NOT retried so a
+    //   blackholed server still fails within 500ms (`SERVER_SHARE_FAIR`) as `unreachable`.
     // - Transient reverse-proxy 502/503 (and 504 on non-cursor GETs) on idempotent GETs:
     //   bounded `RETRY_BACKOFF` then one retry.
     let answer = match send().await {
@@ -1071,7 +1071,7 @@ async fn relay(State(up): State<Arc<Upstream>>, req: Request) -> Response {
             tracing::debug!("hook relay: retrying immediately after {err}");
             send().await
         }
-        Err(err) if err.is_connect() => {
+        Err(err) if err.is_connect() && !err.is_timeout() => {
             tracing::debug!(
                 "hook relay: retrying after transient connect error ({RETRY_BACKOFF:?}): {err}"
             );

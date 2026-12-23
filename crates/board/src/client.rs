@@ -2121,4 +2121,64 @@ mod tests {
         let any: anyhow::Error = err.into();
         assert_eq!(error_code(&any), Some(ErrorCode::ClaimRefused));
     }
+
+    #[tokio::test]
+    async fn connect_retries_repeat_fast_connect_errors_for_posts_and_skip_timeouts() {
+        static RETRIES: &[Duration] = &[Duration::from_millis(30), Duration::from_millis(30)];
+
+        // 1. Fast connect error (ECONNREFUSED) classifies as `is_fast_connect_error` and
+        //    retries even on a `POST` (`Retry::Never`), because no HTTP bytes were sent.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_url = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        let agent: AgentId = "antigravity:test-retry".parse().unwrap();
+        let client = Client::new(&closed_url, "tok".into(), Some(agent.clone()), None)
+            .unwrap()
+            .with_connect_retries(RETRIES);
+        let update = AgentStateUpdate {
+            state: board_proto::AgentState::Running,
+            paused_until: None,
+            said: None,
+            token_usage: None,
+            stop: None,
+        };
+        let started = std::time::Instant::now();
+        let err = client.set_state(&agent, &update).await.unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            is_fast_connect_error(&err),
+            "ECONNREFUSED must classify as fast connect error: {err:#}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(55),
+            "POST connect retry must wait through both 30ms backoffs; elapsed={elapsed:?}"
+        );
+
+        // 2. Connect timeout (blackholed TLS listener) is NOT a fast connect error and must
+        //    NOT sleep through `connect_retries` (avoiding doubling connect wait past budget).
+        let blackhole = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let blackhole_url = format!("https://{}", blackhole.local_addr().unwrap());
+        static LONG_RETRY: &[Duration] = &[Duration::from_millis(400)];
+        let timeout_client = Client::with_connect_limit(
+            &blackhole_url,
+            "tok".into(),
+            Some(agent.clone()),
+            Duration::from_secs(2),
+            || Some(Duration::from_millis(100)),
+        )
+        .unwrap()
+        .with_connect_retries(LONG_RETRY);
+        let started = std::time::Instant::now();
+        let err = timeout_client.set_state(&agent, &update).await.unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            !is_fast_connect_error(&err),
+            "connect timeout must NOT classify as fast connect error: {err:#}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "connect timeout must not sleep through LONG_RETRY; elapsed={elapsed:?}"
+        );
+        drop(blackhole);
+    }
 }
