@@ -3762,3 +3762,128 @@ async fn health_overview_deploy_train_extracts_merge_commit_and_legacy_commit_fa
         legacy_sha
     );
 }
+
+#[tokio::test]
+async fn health_overview_token_analytics_guards_non_string_outcome_model() {
+    let t = T::new();
+    t.board("app", &[REPO]).await;
+    t.register("t3:worker", Some(REPO), Some("main")).await;
+
+    let now_ms = t.clock.now().timestamp_millis();
+    let cases = [
+        ("run-tok-int", r#"{"model":42}"#, "acp"),
+        ("run-tok-float", r#"{"model":3.5}"#, "acp"),
+        ("run-tok-bool", r#"{"model":true}"#, "acp"),
+        ("run-tok-obj", r#"{"model":{"name":"nested"}}"#, "acp"),
+        ("run-tok-arr", r#"{"model":["nested"]}"#, "acp"),
+        ("run-tok-null", r#"{"model":null}"#, "acp"),
+        ("run-tok-empty", r#"{"model":""}"#, "acp"),
+        ("run-tok-root-arr", r#"[1,2,3]"#, "acp"),
+        ("run-tok-invalid", "not-json", "acp"),
+        ("run-tok-valid", r#"{"model":"gemini-4-neon"}"#, "acp"),
+    ];
+
+    for (idx, (run_id, outcome_json, runner)) in cases.iter().enumerate() {
+        let ts = now_ms - (idx as i64) * 1_000;
+        let escaped = outcome_json.replace('\'', "''");
+        t.exec(&format!(
+            "INSERT INTO runs (id, board, kind, origin, device, runner, agent_id, state, cost_units, \
+                 outcome_json, created_at, started_at, ended_at, updated_at) \
+             VALUES ('{run_id}', 'app', 'worker', 'managed', 'mac', '{runner}', 't3:worker', \
+                     'succeeded', 1, '{escaped}', {ts}, {ts}, {ts}, {ts}); \
+             INSERT INTO run_outcomes (run_id, board, device, kind, terminal_state, tokens_in, \
+                 cached_tokens, tokens_out, reasoning_tokens, recorded_at) \
+             VALUES ('{run_id}', 'app', 'mac', 'worker', 'succeeded', 1000, 500, 100, 0, {ts});"
+        ));
+    }
+
+    let overview = t.ok("GET", "/v1/health/overview?days=7", None, None).await;
+    assert_eq!(overview["tokens"]["runs_with_tokens"], cases.len() as u64);
+    let by_model = overview["tokens"]["by_model"].as_array().unwrap();
+    assert_eq!(by_model.len(), 2, "by_model: {by_model:?}");
+    // Sorted by billable_in DESC: 9 fallback runs ("acp") before 1 valid string run.
+    assert_eq!(by_model[0]["key"], "acp");
+    assert_eq!(by_model[0]["runs"], 9);
+    assert_eq!(by_model[1]["key"], "gemini-4-neon");
+    assert_eq!(by_model[1]["runs"], 1);
+}
+
+#[tokio::test]
+async fn health_overview_deploy_train_guards_non_string_commit_outcomes() {
+    let t = T::new();
+    t.board("app", &[REPO]).await;
+
+    let now_ms = t.clock.now().timestamp_millis();
+    let legacy_sha = "1111222233334444555566667777888899990000";
+    let valid_sha = "aaaa1111bbbb2222cccc3333dddd4444eeee5555";
+
+    // Keep an active deploy conflict lock so the board appears in `factory.deploy_trains`.
+    t.exec(&format!(
+        "INSERT INTO runs (id, board, kind, origin, device, runner, title, state, \
+             created_at, started_at, updated_at) \
+         VALUES ('run-deploy-active', 'app', 'merge', 'managed', 'mac', 'deterministic', \
+                 'after-merge-deploy active', 'running', {now_ms}, {now_ms}, {now_ms}); \
+         INSERT INTO conflict_locks (key, run_id, max_holders, acquired_at) \
+         VALUES ('repo:{REPO}:deploy', 'run-deploy-active', 1, {now_ms});"
+    ));
+
+    let cases: [(&str, String, Option<&str>); 8] = [
+        (
+            "run-deploy-num-merge",
+            r#"{"status":"merged_and_done","merge_commit":12345}"#.to_owned(),
+            None,
+        ),
+        (
+            "run-deploy-float-fallback",
+            format!(
+                r#"{{"status":"merged_and_done","merge_commit":12.5,"commit":"{legacy_sha}"}}"#
+            ),
+            Some(legacy_sha),
+        ),
+        (
+            "run-deploy-bool-both",
+            r#"{"status":"merged_and_done","merge_commit":true,"commit":false}"#.to_owned(),
+            None,
+        ),
+        (
+            "run-deploy-obj-fallback",
+            format!(
+                r#"{{"status":"merged_and_done","merge_commit":{{"sha":"nested"}},"commit":"{legacy_sha}"}}"#
+            ),
+            Some(legacy_sha),
+        ),
+        (
+            "run-deploy-nonscalar-both",
+            r#"{"status":"merged_and_done","merge_commit":["nested"],"commit":{"sha":"nested"}}"#
+                .to_owned(),
+            None,
+        ),
+        (
+            "run-deploy-num-commit",
+            r#"{"status":"merged_and_done","commit":999}"#.to_owned(),
+            None,
+        ),
+        ("run-deploy-invalid-json", "not-json".to_owned(), None),
+        (
+            "run-deploy-valid-string",
+            format!(r#"{{"status":"merged_and_done","merge_commit":"{valid_sha}"}}"#),
+            Some(valid_sha),
+        ),
+    ];
+
+    for (idx, (run_id, outcome_json, expected_sha)) in cases.iter().enumerate() {
+        let ts = now_ms - 100_000 + (idx as i64) * 5_000;
+        let escaped = outcome_json.replace('\'', "''");
+        t.exec(&format!(
+            "INSERT INTO runs (id, board, kind, origin, device, runner, title, state, \
+                 outcome_json, created_at, started_at, ended_at, updated_at) \
+             VALUES ('{run_id}', 'app', 'merge', 'managed', 'mac', 'deterministic', \
+                     'after-merge-deploy {run_id}', 'succeeded', '{escaped}', \
+                     {ts}, {ts}, {ts}, {ts});"
+        ));
+
+        let overview = t.ok("GET", "/v1/health/overview?days=7", None, None).await;
+        let actual = overview["factory"]["deploy_trains"][0]["last_deploy_sha"].as_str();
+        assert_eq!(actual, *expected_sha, "case {run_id}");
+    }
+}
