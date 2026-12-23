@@ -2208,28 +2208,8 @@ impl ServerHandler for FleetMcp {
     }
 }
 
-fn device_status_label(d: &DeviceEntry) -> String {
-    match d.status_source {
-        DeviceStatusSource::TokenOnly => "token-only".to_owned(),
-        DeviceStatusSource::Telemetry => {
-            if d.sleepable && d.status != DeviceStatus::Online {
-                "asleep".to_owned()
-            } else {
-                format!("{} (telemetry)", render::enum_str(&d.status))
-            }
-        }
-        DeviceStatusSource::Heartbeat | DeviceStatusSource::Unknown => {
-            if d.sleepable && d.status != DeviceStatus::Online {
-                "asleep".to_owned()
-            } else {
-                render::enum_str(&d.status)
-            }
-        }
-    }
-}
-
 fn render_device_line(d: &DeviceEntry) -> String {
-    let status_label = device_status_label(d);
+    let status_label = render::device_status_label(d);
     let mut line = format!(
         "{} · {} · {}",
         d.name,
@@ -2288,7 +2268,7 @@ fn render_devices_compact(devices: &[DeviceEntry]) -> String {
     devices
         .iter()
         .map(|d| {
-            let mut line = format!("{} {}", d.name, device_status_label(d));
+            let mut line = format!("{} {}", d.name, render::device_status_label(d));
             if d.role != DeviceRole::Runner {
                 let _ = write!(line, " {}", render::enum_str(&d.role));
             }
