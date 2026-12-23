@@ -8929,6 +8929,300 @@ async fn daemon_with_non_t3_runner_creates_and_cleans_up_review_judge_worktree()
 }
 
 #[tokio::test]
+async fn failed_acp_judge_spawn_rolls_back_server_judge_and_local_state() {
+    use board::local_db::LocalRunState;
+    use board::runner::FakeRunner;
+    use board_proto::{
+        CreateBoard, CreateTask, RegisterAgent, RegisterJudge, UpdateBoard, UpdateTask,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("server.db");
+    let db = board_server::Db::open(&db_path).unwrap();
+    let mac_token = board_server::create_device(&db_path, &DEVICE.parse().unwrap(), false).unwrap();
+    let air_token = board_server::create_device(&db_path, &"air".parse().unwrap(), false).unwrap();
+    let user_token =
+        board_server::create_device(&db_path, &"admin".parse().unwrap(), true).unwrap();
+    let cfg = board_server::ServerConfig::new(&db_path);
+    let clock = Arc::new(board_server::ManualClock::new(at()));
+    let state = board_server::AppState::new(db, &cfg, clock);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, board_server::app(state)).await;
+    });
+    let server_url = format!("http://{addr}");
+
+    let user = Client::new(&server_url, user_token, None, None).unwrap();
+    let mac_worker = Client::new(
+        &server_url,
+        mac_token.clone(),
+        Some(WORKER.parse().unwrap()),
+        None,
+    )
+    .unwrap();
+    let air_dispatch = Client::new(
+        &server_url,
+        air_token,
+        Some("dispatch:air".parse().unwrap()),
+        None,
+    )
+    .unwrap();
+
+    // Off-autopilot board with `verdict_judges: true` and two home devices: `mac` and `air`.
+    let slug: board_proto::BoardSlug = "factory".parse().unwrap();
+    user.create_board(&CreateBoard {
+        slug: slug.clone(),
+        title: "Factory".into(),
+        goal: "Ship cleanly".into(),
+        repos: vec![REPO.into()],
+        autopilot: false,
+        home_devices: vec![DEVICE.parse().unwrap(), "air".parse().unwrap()],
+        temporary: false,
+    })
+    .await
+    .unwrap();
+    user.update_board(
+        &slug,
+        &UpdateBoard {
+            verdict_judges: Some(true),
+            ..UpdateBoard::default()
+        },
+    )
+    .await
+    .unwrap();
+    mac_worker
+        .register(&RegisterAgent {
+            id: WORKER.parse().unwrap(),
+            runtime: Runtime::Claude,
+            device: DEVICE.parse().unwrap(),
+            role: board_proto::AgentRole::Worker,
+            title: None,
+            repo: Some(REPO.into()),
+            branch: None,
+            cwd: None,
+            native_ids: BTreeMap::new(),
+            forked_from: None,
+        })
+        .await
+        .unwrap();
+    air_dispatch
+        .register(&RegisterAgent {
+            id: "dispatch:air".parse().unwrap(),
+            runtime: Runtime::Claude,
+            device: "air".parse().unwrap(),
+            role: board_proto::AgentRole::Worker,
+            title: None,
+            repo: None,
+            branch: None,
+            cwd: None,
+            native_ids: BTreeMap::new(),
+            forked_from: None,
+        })
+        .await
+        .unwrap();
+    // Create a pending proposal so `mac`'s legacy `start_judge` tries to launch an ACP
+    // verdict judge for it.
+    let create_prop: CreateTask = serde_json::from_value(json!({
+        "board": slug,
+        "agent": WORKER,
+        "title": "Proposal: test rollback",
+        "body": "Proposal: test rollback body",
+        "repo": REPO,
+        "auto": false,
+    }))
+    .unwrap();
+    let prop = mac_worker.create_task(&create_prop).await.unwrap();
+
+    // Set up a git repo for `mac` so `start_judge` runs end-to-end with an ACP runner
+    // whose spawn fails after pre-registration.
+    let origin = dir.path().join("origin");
+    std::fs::create_dir(&origin).unwrap();
+    git(&origin, &["init", "--quiet", "--initial-branch=main"]);
+    git(
+        &origin,
+        &["commit", "--quiet", "--allow-empty", "-m", "init"],
+    );
+    git(dir.path(), &["clone", "--quiet", "origin", "repo"]);
+    let repo = dir.path().join("repo");
+
+    let home = Home::at(dir.path().join("home"));
+    let fake = FakeRunner::new("acp")
+        .with_home(home.clone())
+        .with_clock(Arc::new(at));
+    fake.set_fail_spawn(Some("acp handshake failed"));
+
+    let mut config = Config::default();
+    config.projects.insert(REPO.to_owned(), repo);
+    let client = Client::new(&server_url, mac_token, None, None).unwrap();
+    let ctx = Ctx {
+        home,
+        config,
+        device: DEVICE.parse().unwrap(),
+        repo: RepoInfo::default(),
+        known: None,
+        client,
+    };
+    let t3 = FakeT3::default();
+    let mut daemon = Daemon::new(ctx, t3.clone())
+        .with_gh(t3.gh.clone())
+        .with_dispatch_mode(board::config::DispatchMode::Legacy)
+        .with_runner(fake.clone());
+
+    daemon.reconcile(at()).await.unwrap();
+
+    // `FakeRunner::spawn` bails before recording a successful spawn, while `start_judge`
+    // wrote the `local_runs` record and pre-registered the ACP judge on the server before
+    // calling `spawn()`.
+    assert!(fake.spawns().is_empty());
+    // Server must have NO live judge left behind (the pre-registered judge was ended).
+    let live_judges = user.judges(&slug).await.unwrap();
+    assert!(
+        live_judges.is_empty(),
+        "failed ACP judge spawn must end pre-registered server judge, got: {live_judges:?}"
+    );
+    // Confirm the server actually saw both pre-registration and rollback events.
+    let judge_events: Vec<serde_json::Value> = {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT payload FROM events WHERE board = 'factory' AND type = 'board_updated' \
+                 ORDER BY seq",
+            )
+            .unwrap();
+        stmt.query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .filter_map(|row| serde_json::from_str::<serde_json::Value>(&row.unwrap()).ok())
+            .filter(|v| v.get("judge").is_some())
+            .collect()
+    };
+    assert_eq!(
+        judge_events.len(),
+        2,
+        "expected register + rollback board_updated judge events, got: {judge_events:?}"
+    );
+    assert_eq!(judge_events[0]["ended"], serde_json::Value::Null);
+    assert_eq!(judge_events[1]["ended"], json!(true));
+    assert_eq!(judge_events[0]["judge"], judge_events[1]["judge"]);
+
+    // Local daemon state must have no pending judge, no active local_runs row, a Failed
+    // local_runs record, no leaked resource_ledger entry, and no leftover worktree.
+    assert!(
+        daemon.state.judges.is_empty(),
+        "failed ACP judge spawn must remove judge from state.judges: {:?}",
+        daemon.state.judges
+    );
+    let local_runs = daemon.db().list_local_runs().unwrap();
+    assert_eq!(local_runs.len(), 1, "{local_runs:?}");
+    assert_eq!(local_runs[0].state, LocalRunState::Failed);
+    assert!(
+        local_runs.iter().all(|r| !matches!(
+            r.state,
+            LocalRunState::Intent | LocalRunState::Starting | LocalRunState::Running
+        )),
+        "no active local_runs row may remain: {local_runs:?}"
+    );
+    assert!(
+        daemon.db().list_resources().unwrap().is_empty(),
+        "resource_ledger must be synced with no leaked judge entry: {:?}",
+        daemon.db().list_resources().unwrap()
+    );
+    assert!(daemon.worktrees().records().unwrap().is_empty());
+
+    // Another home device (`air`) must NOT be wedged by `OTHER_DEVICE`: it can register
+    // a verdict judge right away.
+    let air_judge: board_proto::AgentId = "antigravity:air-verdict-1".parse().unwrap();
+    let registered = air_dispatch
+        .register_judge(
+            &slug,
+            &RegisterJudge {
+                agent: air_judge.clone(),
+                kind: board_proto::JudgeKind::Verdict,
+                tasks: vec![prop.id.clone()],
+            },
+        )
+        .await
+        .expect("other home device must not be blocked by rolled-back judge");
+    assert_eq!(registered.agent, air_judge);
+    air_dispatch.end_judge(&slug, &air_judge).await.unwrap();
+    assert!(user.judges(&slug).await.unwrap().is_empty());
+
+    // Now test review judge with daemon-managed worktree + recovery once spawn succeeds:
+    // accept proposal on autopilot board, park in review, fail once, then succeed.
+    user.update_board(
+        &slug,
+        &UpdateBoard {
+            autopilot: Some(true),
+            ..UpdateBoard::default()
+        },
+    )
+    .await
+    .unwrap();
+    let accept_update: UpdateTask = serde_json::from_value(json!({
+        "version": prop.version,
+        "auto": true,
+    }))
+    .unwrap();
+    user.update_task(&prop.id, &accept_update).await.unwrap();
+    let claimed = mac_worker
+        .claim_task(&prop.id, false, None, false)
+        .await
+        .unwrap();
+    let park_update: UpdateTask = serde_json::from_value(json!({
+        "agent": WORKER,
+        "version": claimed.version,
+        "status": "review",
+    }))
+    .unwrap();
+    mac_worker
+        .add_note(
+            &prop.id,
+            &board_proto::AddNote {
+                agent: WORKER.parse().unwrap(),
+                kind: board_proto::NoteKind::Note,
+                text: "Done.\npr: none".into(),
+            },
+        )
+        .await
+        .unwrap();
+    mac_worker
+        .update_task(&prop.id, &park_update)
+        .await
+        .unwrap();
+
+    // Fail the review judge spawn: worktree + pre-registered judge + local state all roll back.
+    daemon
+        .reconcile(at() + chrono::Duration::seconds(10))
+        .await
+        .unwrap();
+    assert!(fake.spawns().is_empty());
+    assert!(user.judges(&slug).await.unwrap().is_empty());
+    assert!(daemon.state.judges.is_empty());
+    assert!(daemon.worktrees().records().unwrap().is_empty());
+    let runs_after_review_fail = daemon.db().list_local_runs().unwrap();
+    assert_eq!(runs_after_review_fail.len(), 2);
+    assert!(
+        runs_after_review_fail
+            .iter()
+            .all(|r| r.state == LocalRunState::Failed),
+        "{runs_after_review_fail:?}"
+    );
+    assert!(daemon.db().list_resources().unwrap().is_empty());
+
+    // Once spawn recovers, the next reconcile spawns and registers a live judge cleanly.
+    fake.set_fail_spawn(None);
+    daemon
+        .reconcile(at() + chrono::Duration::seconds(20))
+        .await
+        .unwrap();
+    assert_eq!(fake.spawns().len(), 1);
+    assert_eq!(user.judges(&slug).await.unwrap().len(), 1);
+    assert_eq!(daemon.state.judges.len(), 1);
+
+    server_handle.abort();
+}
+
+#[tokio::test]
 async fn non_t3_runner_wakes_its_own_agents_verifies_unsure_wakes_and_ignores_t3_agents() {
     use board::runner::{FakeRunner, RunnerState, RunnerStatus};
 

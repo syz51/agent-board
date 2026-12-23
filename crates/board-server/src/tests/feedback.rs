@@ -1857,6 +1857,7 @@ async fn every_route_a_client_may_name_is_routed() {
         let path = template
             .replace("{id}", "x")
             .replace("{slug}", "x")
+            .replace("{agent}", "x")
             .replace("{name}", "x")
             .replace("{provider}", "x")
             .replace("{account}", "x")
