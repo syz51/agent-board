@@ -10,10 +10,10 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use board_proto::{
-    ASK_OPTION_CHARS_MAX, AgentId, AskKind, BoardSlug, CreateFeedback, EVIDENCE_ITEMS_MAX,
-    EVIDENCE_VALUE_CHARS_MAX, FEEDBACK_ABOUT_MAX, FeedbackActivity, NoteKind, PATH_CHARS_MAX,
-    Priority, RESOLUTION_REASON_CHARS_MAX, ResolutionKind, ResolveFeedback, SUMMARY_CHARS_MAX,
-    SnapshotFormat, SnapshotKind, TaskId, TaskStatus,
+    ASK_OPTION_CHARS_MAX, AgentId, AgentSource, AskKind, BoardSlug, CreateFeedback,
+    EVIDENCE_ITEMS_MAX, EVIDENCE_VALUE_CHARS_MAX, FEEDBACK_ABOUT_MAX, FeedbackActivity, NoteKind,
+    PATH_CHARS_MAX, Priority, RESOLUTION_REASON_CHARS_MAX, ResolutionKind, ResolveFeedback,
+    SUMMARY_CHARS_MAX, SnapshotFormat, SnapshotKind, TaskId, TaskStatus,
 };
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ClientJsonRpcMessage, ClientRequest,
@@ -926,29 +926,39 @@ pub fn tools() -> Vec<Tool> {
 /// Runs the MCP server on stdin and stdout until the client disconnects.
 /// `register` lets an unknown `--agent` given at start-up register; `agent=` never does.
 pub async fn serve(home: Home, explicit_agent: Option<String>, register: bool) -> Result<()> {
-    // Decided once: whether this server's session runs inside another agent session.
-    let (default_agent, own, unknown_default) = tokio::task::spawn_blocking(move || {
-        let mut default = agent_from_env(explicit_agent.as_deref()).map_err(|e| format!("{e:#}"));
-        let proven = crate::identity::proven_identity();
-        let Some(_) = &explicit_agent else {
-            return (default, proven, None);
-        };
-        // In a T3 thread, `--agent` may name only the thread's own agent.
-        if let (Ok(Some(named)), Some(_)) = (&default, &proven)
-            && let Err(err) = crate::identity::refuse_borrowed(proven.as_ref(), named, "--agent")
-        {
-            default = Err(format!("{err:#}"));
-        }
-        // An identity given at start-up is this server's, refused when unknown unless it is
-        // the one the thread proves or `--register` was given.
-        let own = default.clone().ok().flatten();
-        let unknown = (!register && proven.is_none()).then_some(ops::NamedAgent::McpStart);
-        (default, own, unknown)
-    })
-    .await?;
+    // Decided once: whether this server's session runs inside another agent session, and
+    // any ancestor Antigravity runtime PID for dynamic standalone hook handoff.
+    let (default_agent, own, unknown_default, antigravity_pid) =
+        tokio::task::spawn_blocking(move || {
+            let mut default =
+                agent_from_env(explicit_agent.as_deref()).map_err(|e| format!("{e:#}"));
+            let proven = crate::identity::proven_identity();
+            let Some(_) = &explicit_agent else {
+                let antigravity_pid = if matches!(default, Ok(None)) {
+                    crate::identity::ancestor_antigravity_pid_here()
+                } else {
+                    None
+                };
+                return (default, proven, None, antigravity_pid);
+            };
+            // In a T3 thread, `--agent` may name only the thread's own agent.
+            if let (Ok(Some(named)), Some(_)) = (&default, &proven)
+                && let Err(err) =
+                    crate::identity::refuse_borrowed(proven.as_ref(), named, "--agent")
+            {
+                default = Err(format!("{err:#}"));
+            }
+            // An identity given at start-up is this server's, refused when unknown unless it is
+            // the one the thread proves or `--register` was given.
+            let own = default.clone().ok().flatten();
+            let unknown = (!register && proven.is_none()).then_some(ops::NamedAgent::McpStart);
+            (default, own, unknown, None)
+        })
+        .await?;
     let server = BoardMcp {
         home,
         default_agent,
+        antigravity_pid,
         unknown_default,
         own,
         ctx: Mutex::new(None),
@@ -1051,6 +1061,11 @@ struct BoardMcp {
     /// The agent this server acts as unless a tool call names one, resolved at start-up;
     /// an error is reported on each call that needs it.
     default_agent: std::result::Result<Option<AgentId>, String>,
+    /// Ancestor `agy`/`antigravity` PID captured at start-up when `default_agent` is
+    /// `Ok(None)`, used to read `$BOARD_HOME/state/antigravity-pids/<pid>.json` on tool
+    /// calls so standalone Antigravity sessions resolve their `antigravity:<id>` even
+    /// though `agy` spawns `board mcp` before any conversation exists.
+    antigravity_pid: Option<u32>,
     /// Set when the default agent was named by hand at start-up (`--agent` without
     /// `--register`), so an unknown one is refused, not registered.
     unknown_default: Option<ops::NamedAgent>,
@@ -1063,13 +1078,24 @@ struct BoardMcp {
 }
 
 impl BoardMcp {
-    async fn ctx(&self, agent: Option<&str>) -> Result<Ctx> {
+    fn resolved_default_agent(&self) -> Result<Option<AgentId>> {
+        match &self.default_agent {
+            Ok(Some(id)) => Ok(Some(id.clone())),
+            Err(err) => Err(anyhow::Error::msg(err.clone())),
+            Ok(None) => Ok(self
+                .antigravity_pid
+                .and_then(|pid| crate::state::load_antigravity_pid_agent(&self.home, pid))
+                .filter(|rec| rec.agent.source() == AgentSource::Antigravity)
+                .map(|rec| rec.agent)),
+        }
+    }
+
+    async fn ctx(&self, agent: Option<AgentId>) -> Result<Ctx> {
         let mut cached = self.ctx.lock().await;
         if cached.is_none() {
-            let default = self.default_agent.clone().map_err(anyhow::Error::msg)?;
             let mut ctx = Ctx::load(
                 self.home.clone(),
-                default,
+                None,
                 Some(crate::client::REQUEST_TIMEOUT),
             )?;
             // A read the proxy fails while the server restarts is sent again, not left to
@@ -1081,7 +1107,7 @@ impl BoardMcp {
         }
         let base = cached.as_ref().expect("set above");
         Ok(match agent {
-            Some(agent) => base.as_agent(Some(agent.parse::<AgentId>().context("agent")?)),
+            Some(agent) => base.as_agent(Some(agent)),
             None => base.clone(),
         })
     }
@@ -1098,18 +1124,24 @@ impl BoardMcp {
                  again with a string, or leave agent out to act as yourself."
             ),
         };
-        if let Some(named) = &agent {
-            let named: AgentId = named.parse().context("agent")?;
-            crate::identity::refuse_borrowed(self.own.as_ref(), &named, "agent=")?;
-        }
-        let ctx = self.ctx(agent.as_deref()).await?;
+        let named_agent = match &agent {
+            Some(named) => {
+                let parsed: AgentId = named.parse().context("agent")?;
+                crate::identity::refuse_borrowed(self.own.as_ref(), &parsed, "agent=")?;
+                Some(parsed)
+            }
+            None => None,
+        };
+        let effective_default = self.resolved_default_agent()?;
+        let acting_agent = named_agent.clone().or_else(|| effective_default.clone());
+        let ctx = self.ctx(acting_agent).await?;
         if let Some(acting) = ctx.client.agent()
             && !self.registered.lock().await.contains(acting)
         {
             // An agent named by hand that the server does not know is refused, not
             // registered; agent= naming the default agent is the default.
-            let unknown = match &agent {
-                Some(_) if self.default_agent.as_ref().ok() != Some(&Some(acting.clone())) => {
+            let unknown = match &named_agent {
+                Some(named) if effective_default.as_ref() != Some(named) => {
                     Some(ops::NamedAgent::McpArg)
                 }
                 _ => self.unknown_default,

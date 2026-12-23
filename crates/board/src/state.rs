@@ -834,6 +834,54 @@ pub fn prune_launched_threads(home: &Home, age: std::time::Duration) -> Result<(
     prune_dir(&home.state_dir().join("launched-threads"), age)
 }
 
+/// Active standalone Antigravity agent id recorded for an ancestor `agy` / `antigravity`
+/// process id (`$BOARD_HOME/state/antigravity-pids/<pid>.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AntigravityPidAgent {
+    pub agent: AgentId,
+    pub at: Timestamp,
+}
+
+fn antigravity_pid_path(home: &Home, pid: u32) -> PathBuf {
+    home.state_dir()
+        .join("antigravity-pids")
+        .join(format!("{pid}.json"))
+}
+
+/// Records the active standalone Antigravity agent id for an ancestor `agy`/`antigravity`
+/// process id.
+pub fn save_antigravity_pid_agent(
+    home: &Home,
+    pid: u32,
+    record: &AntigravityPidAgent,
+) -> Result<()> {
+    write_json(&antigravity_pid_path(home, pid), record)
+}
+
+/// Loads the recorded standalone Antigravity agent id for `pid`, if present and readable.
+pub fn load_antigravity_pid_agent(home: &Home, pid: u32) -> Option<AntigravityPidAgent> {
+    read_json(&antigravity_pid_path(home, pid))
+}
+
+/// Removes the PID mapping for `pid` when it still names `agent`; a missing file or a
+/// mapping already updated for a newer conversation is left alone.
+pub fn remove_antigravity_pid_agent_if_matches(
+    home: &Home,
+    pid: u32,
+    agent: &AgentId,
+) -> Result<()> {
+    let path = antigravity_pid_path(home, pid);
+    if read_json::<AntigravityPidAgent>(&path).is_some_and(|rec| &rec.agent == agent) {
+        remove_if_exists(&path)?;
+    }
+    Ok(())
+}
+
+/// Removes ancestor Antigravity PID mappings not written for `age`.
+pub fn prune_antigravity_pids(home: &Home, age: std::time::Duration) -> Result<()> {
+    prune_dir(&home.state_dir().join("antigravity-pids"), age)
+}
+
 /// The file stems of agent ids begin with their source and an encoded `:` ([`file_stem`]);
 /// the named state files (the daemon's, the hooks' breaker) never do.
 const AGENT_STEMS: [&str; 5] = [
@@ -1051,6 +1099,50 @@ mod tests {
         prune_launched_threads(&home, std::time::Duration::ZERO).unwrap();
         assert_eq!(load_launched_thread(&home, child), None);
         assert_eq!(load_launched_thread(&home, &long_child), None);
+    }
+
+    #[test]
+    fn antigravity_pid_agents_save_load_conditional_remove_and_prune() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().to_path_buf());
+        let at: Timestamp = "2030-01-01T10:00:00Z".parse().unwrap();
+        let a1: AgentId = "antigravity:conv-1".parse().unwrap();
+        let a2: AgentId = "antigravity:conv-2".parse().unwrap();
+        let rec1 = AntigravityPidAgent {
+            agent: a1.clone(),
+            at,
+        };
+        let rec2 = AntigravityPidAgent {
+            agent: a2.clone(),
+            at,
+        };
+
+        assert_eq!(load_antigravity_pid_agent(&home, 4242), None);
+        save_antigravity_pid_agent(&home, 4242, &rec1).unwrap();
+        assert_eq!(load_antigravity_pid_agent(&home, 4242), Some(rec1));
+
+        // Removing with a different agent id leaves a newer conversation's mapping intact.
+        save_antigravity_pid_agent(&home, 4242, &rec2).unwrap();
+        remove_antigravity_pid_agent_if_matches(&home, 4242, &a1).unwrap();
+        assert_eq!(load_antigravity_pid_agent(&home, 4242), Some(rec2.clone()));
+
+        // Removing with the matching agent id deletes it.
+        remove_antigravity_pid_agent_if_matches(&home, 4242, &a2).unwrap();
+        assert_eq!(load_antigravity_pid_agent(&home, 4242), None);
+
+        // Pruning drops stale entries and keeps fresh ones.
+        save_antigravity_pid_agent(&home, 1001, &rec2).unwrap();
+        save_antigravity_pid_agent(&home, 1002, &rec2).unwrap();
+        let old = antigravity_pid_path(&home, 1001);
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(120))
+            .unwrap();
+        prune_antigravity_pids(&home, std::time::Duration::from_secs(60)).unwrap();
+        assert_eq!(load_antigravity_pid_agent(&home, 1001), None);
+        assert_eq!(load_antigravity_pid_agent(&home, 1002), Some(rec2));
     }
 
     #[test]

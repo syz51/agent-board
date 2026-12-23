@@ -106,10 +106,40 @@ impl ProcessTable for std::collections::HashMap<u32, ProcessEntry> {
     }
 }
 
+/// Antigravity CLI/runtime executables (`agy` or `antigravity`).
+fn is_antigravity_runtime(name: &str) -> bool {
+    let base = name.rsplit('/').next().unwrap_or(name);
+    matches!(base, "agy" | "antigravity")
+}
+
 /// Agent runtimes whose sessions may run inside one another.
 fn is_runtime(name: &str) -> bool {
     let base = name.rsplit('/').next().unwrap_or(name);
-    matches!(base, "claude" | "codex" | "antigravity")
+    matches!(base, "claude" | "codex") || is_antigravity_runtime(base)
+}
+
+/// Nearest ancestor `agy` / `antigravity` process id for `pid` before any other agent
+/// runtime, or `None` when `pid` is not running directly under Antigravity.
+pub fn ancestor_antigravity_pid(table: &impl ProcessTable, pid: u32) -> Option<u32> {
+    let mut current = pid;
+    let mut seen = Vec::new();
+    while !seen.contains(&current) {
+        seen.push(current);
+        let entry = table.entry(current)?;
+        if current != pid {
+            if is_antigravity_runtime(&entry.name) {
+                return Some(current);
+            }
+            if is_runtime(&entry.name) {
+                return None;
+            }
+        }
+        if entry.ppid == 0 {
+            return None;
+        }
+        current = entry.ppid;
+    }
+    None
 }
 
 /// Is `pid` part of a session nested in another agent session? Walks up from `pid`'s
@@ -171,6 +201,18 @@ pub fn nested_here() -> bool {
         Err(err) => {
             tracing::debug!("reading the process table: {err:#}");
             false
+        }
+    }
+}
+
+/// [`ancestor_antigravity_pid`] for this process, from one read of the process table. A
+/// table that cannot be read yields `None`.
+pub fn ancestor_antigravity_pid_here() -> Option<u32> {
+    match SystemProcesses::read() {
+        Ok(table) => ancestor_antigravity_pid(&table, std::process::id()),
+        Err(err) => {
+            tracing::debug!("reading the process table: {err:#}");
+            None
         }
     }
 }
@@ -692,6 +734,70 @@ mod tests {
         // Names that merely contain a runtime's name do not count.
         let lookalike = table(&[(6, 7, "board"), (7, 8, "claude"), (8, 1, "claude-helper")]);
         assert!(!is_nested(&lookalike, 6));
+        let agy_lookalike = table(&[(6, 7, "board"), (7, 8, "agy"), (8, 1, "agy-run")]);
+        assert!(!is_nested(&agy_lookalike, 6));
+
+        // Standalone `agy` under T3 is not nested, while `agy` inside `agy` or `claude`
+        // (and `claude`/`codex` inside `agy`) is nested.
+        let agy_thread = table(&[
+            (1, 0, "/sbin/launchd"),
+            (10, 1, T3),
+            (20, 10, "/Users/me/.local/bin/agy"),
+            (30, 20, "/bin/sh"),
+            (40, 30, "/Users/me/.cargo/bin/board"),
+        ]);
+        assert!(!is_nested(&agy_thread, 40));
+        assert!(!is_nested(&agy_thread, 30));
+
+        let mut agy_nested = agy_thread.clone();
+        agy_nested.extend(table(&[
+            (50, 20, "/bin/zsh"),
+            (60, 50, "/Users/me/.local/bin/agy"),
+            (70, 60, "/Users/me/.cargo/bin/board"),
+            (80, 50, "claude"),
+            (90, 80, "board"),
+        ]));
+        assert!(is_nested(&agy_nested, 70));
+        assert!(is_nested(&agy_nested, 90));
+    }
+
+    #[test]
+    fn ancestor_antigravity_pid_finds_nearest_agy_before_other_runtimes() {
+        let tree = table(&[
+            (1, 0, "/sbin/launchd"),
+            (10, 1, "/Users/me/.local/bin/agy"),
+            (20, 10, "/Users/me/.cargo/bin/board"),
+            (21, 10, "/bin/sh"),
+            (22, 21, "/Users/me/.cargo/bin/board"),
+            (30, 10, "/bin/zsh"),
+            (31, 30, "agy"),
+            (32, 31, "board"),
+            (40, 30, "claude"),
+            (41, 40, "board"),
+            (50, 1, "/usr/local/bin/antigravity"),
+            (51, 50, "board"),
+            (60, 1, "/bin/zsh"),
+            (61, 60, "board"),
+        ]);
+        // Direct child (`board mcp`) and shell-wrapped hook under `agy` both find PID 10.
+        assert_eq!(ancestor_antigravity_pid(&tree, 20), Some(10));
+        assert_eq!(ancestor_antigravity_pid(&tree, 22), Some(10));
+        // Nested `agy` resolves to the inner `agy` (PID 31), not the outer one (PID 10).
+        assert_eq!(ancestor_antigravity_pid(&tree, 32), Some(31));
+        // Nested `claude` inside `agy` stops at `claude` and never claims outer `agy`.
+        assert_eq!(ancestor_antigravity_pid(&tree, 41), None);
+        // Legacy `antigravity` binary name also resolves.
+        assert_eq!(ancestor_antigravity_pid(&tree, 51), Some(50));
+        // Outside Antigravity yields None, and the process's own name never counts.
+        assert_eq!(ancestor_antigravity_pid(&tree, 61), None);
+        assert_eq!(ancestor_antigravity_pid(&tree, 10), None);
+        // Cycles and missing parents terminate cleanly with None.
+        let cycle = table(&[(6, 7, "board"), (7, 8, "zsh"), (8, 7, "sh")]);
+        assert_eq!(ancestor_antigravity_pid(&cycle, 6), None);
+        assert_eq!(
+            ancestor_antigravity_pid(&table(&[(6, 99, "board")]), 6),
+            None
+        );
     }
 
     #[test]
