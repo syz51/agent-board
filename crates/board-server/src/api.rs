@@ -102,6 +102,7 @@ pub(crate) fn router(state: AppState) -> Router {
             "/boards/{slug}/judges",
             get(list_judges).post(register_judge),
         )
+        .route("/boards/{slug}/judges/{agent}", delete(end_judge))
         .route("/stats", get(show_stats))
         .route("/stats/scheduler", get(show_scheduler_stats))
         .route(
@@ -551,6 +552,24 @@ async fn list_judges(
 ) -> Result<Json<Vec<Judge>>> {
     let slug: BoardSlug = parse_path(&slug)?;
     Ok(Json(state.read(move |cx| judges::list(cx, &slug)).await?))
+}
+
+/// Ends a judge registration on `slug`; only the board's coordinator, the agent that
+/// registered the judge, or the user may. Idempotent when already ended or absent.
+async fn end_judge(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path((slug, agent)): Path<(String, String)>,
+) -> Result<StatusCode> {
+    let slug: BoardSlug = parse_path(&slug)?;
+    let agent: AgentId = parse_path(&agent)?;
+    let caller_agent = caller.agent.clone();
+    let is_user = caller.is_user();
+    let actor = caller.actor();
+    state
+        .write(move |cx| judges::end(cx, caller_agent.as_ref(), is_user, &actor, &slug, &agent))
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn release_coordinator(

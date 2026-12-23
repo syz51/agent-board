@@ -1074,6 +1074,7 @@ async fn only_user_can_create_approver_token_and_approver_is_scoped_to_approved_
         let (method, template) = route.split_once(' ').expect("METHOD PATH");
         let path = template
             .replace("{slug}", "factory")
+            .replace("{agent}", A)
             .replace("{provider}", "anthropic")
             .replace("{account}", "default")
             .replace("{name}", "mac")

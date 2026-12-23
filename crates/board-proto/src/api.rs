@@ -443,6 +443,7 @@ pub const CLIENT_ERROR_ROUTES: &[&str] = &[
     "DELETE /v1/boards/{slug}/coordinator",
     "GET /v1/boards/{slug}/judges",
     "POST /v1/boards/{slug}/judges",
+    "DELETE /v1/boards/{slug}/judges/{agent}",
     "GET /v1/stats",
     "GET /v1/stats/scheduler",
     "GET /v1/scheduler/policy",

@@ -1381,6 +1381,14 @@ impl Client {
         self.get(&format!("/v1/boards/{slug}/judges")).await
     }
 
+    /// Ends a judge registration on the board; only the board's coordinator, the agent that
+    /// registered the judge, or the user may. Idempotent when already ended or absent.
+    pub async fn end_judge(&self, slug: &BoardSlug, agent: &AgentId) -> Result<()> {
+        let path = format!("/v1/boards/{slug}/judges/{}", enc(agent.as_str()));
+        self.send(self.request(Method::DELETE, &path), Retry::Never)
+            .await
+    }
+
     // Tasks
 
     pub async fn tasks(&self, q: &TaskQuery) -> Result<Vec<Task>> {

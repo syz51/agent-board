@@ -3243,6 +3243,28 @@ impl<T: T3 + 'static> Daemon<T> {
                 if let Some(wt_id) = run.worktree_id.as_deref() {
                     self.cleanup_worktree(wt_id, now).await;
                 }
+                // T3 spawns can time out after the server already created the thread, so
+                // T3 keeps the pending `JudgeRun` in `state.judges` for `settle_judge_starts`
+                // (`find_judge_thread`) to reconcile on the next tick. Non-T3 runners (such
+                // as ACP) tear down locally on spawn failure and never have a T3 thread to
+                // discover, so roll back local state and any pre-registered server judge now.
+                if self.runner.kind() != "t3" {
+                    self.state.judges.retain(|r| !r.same(&run));
+                    let _ =
+                        self.db
+                            .update_local_run_state(&run_id, LocalRunState::Failed, None, now);
+                    self.sync_resource_ledger(now);
+                    let _ = self.save_at(now);
+                    if let Some(agent_id) = &preassigned_agent_id
+                        && let Err(end_err) = client.end_judge(&run.board, agent_id).await
+                    {
+                        tracing::warn!(
+                            "ending pre-registered {} judge {agent_id} on {} after spawn failure: {end_err:#}",
+                            run.kind_name(),
+                            run.board
+                        );
+                    }
+                }
                 return Err(err);
             }
         };

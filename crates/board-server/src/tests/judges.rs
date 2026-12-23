@@ -656,3 +656,120 @@ async fn disabling_verdict_judges_refuses_leaseless_registration_and_ends_rights
     assert_eq!(s, 200, "{v}");
     assert!(may_hand_over(&t, JUDGE, &factory_task).await);
 }
+
+#[tokio::test]
+async fn ending_a_judge_registration_revokes_rights_unblocks_other_devices_and_is_idempotent() {
+    const AIR: &str = "dispatch:air";
+    const UNSPAWNED_ACP: &str = "antigravity:judge-verdict-other-20261126-120000";
+    let t = dispatched().await;
+    let air_token = t
+        .state
+        .create_device(&"air".parse().unwrap(), false)
+        .unwrap();
+    let air_bearer = format!("Bearer {air_token}");
+    let as_air = [
+        ("authorization", air_bearer.as_str()),
+        ("x-board-agent", AIR),
+    ];
+    let (s, v) = t
+        .send(
+            "POST",
+            "/v1/agents",
+            &as_air,
+            Some(json!({ "id": AIR, "runtime": "claude", "device": "air" })),
+        )
+        .await;
+    assert_eq!(s, 200, "{v}");
+
+    // Off-autopilot board with two home devices: pre-register an unspawned ACP judge
+    // (no row in `agents`). `GET /judges` reports it running=true and blocks `air`.
+    let id = parked(&t, "other").await;
+    update_board(&t, "other", json!({ "home_devices": ["air", "mac"] })).await;
+    let by_mac = json!({ "agent": UNSPAWNED_ACP, "kind": "verdict", "tasks": [id] });
+    let by_air = json!({ "agent": WORKER, "kind": "verdict", "tasks": [id] });
+    let (s, v) = register_judge_on(&t, "other", DISPATCH, by_mac).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["running"], true);
+    let listed = t.ok("GET", "/v1/boards/other/judges", None, None).await;
+    assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(listed[0]["agent"], UNSPAWNED_ACP);
+    assert_eq!(listed[0]["running"], true);
+    let (s, v) = t
+        .send(
+            "POST",
+            "/v1/boards/other/judges",
+            &as_air,
+            Some(by_air.clone()),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (409, Some("claim_refused")),
+        "{v}"
+    );
+
+    let end_path = format!(
+        "/v1/boards/other/judges/{}",
+        UNSPAWNED_ACP.replace(':', "%3A")
+    );
+    // Neither an unrelated worker nor another home device may end `dispatch:mac`'s judge.
+    let (s, v) = t.call("DELETE", &end_path, Some(WORKER), None).await;
+    assert_eq!((s.as_u16(), v["code"].as_str()), (403, Some("forbidden")));
+    let (s, v) = t.send("DELETE", &end_path, &as_air, None).await;
+    assert_eq!((s.as_u16(), v["code"].as_str()), (403, Some("forbidden")));
+
+    // The registrant (`dispatch:mac`) ends it: 204, BoardUpdated event emitted, judge no
+    // longer listed, and `air` can immediately register a verdict judge.
+    let seq_before = t.count("SELECT MAX(seq) FROM events");
+    let (s, _) = t.call("DELETE", &end_path, Some(DISPATCH), None).await;
+    assert_eq!(s.as_u16(), 204);
+    assert_eq!(
+        t.ok("GET", "/v1/boards/other/judges", None, None).await,
+        json!([])
+    );
+    assert_eq!(
+        t.count("SELECT MAX(seq) FROM events"),
+        seq_before + 1,
+        "ending a live judge must emit a BoardUpdated event"
+    );
+
+    // Idempotent: ending an already-ended judge returns 204 without emitting another event.
+    let (s, _) = t.call("DELETE", &end_path, Some(DISPATCH), None).await;
+    assert_eq!(s.as_u16(), 204);
+    assert_eq!(t.count("SELECT MAX(seq) FROM events"), seq_before + 1);
+
+    // Another home device is unblocked immediately (no JUDGE_HOURS_MAX wedge).
+    let (s, v) = t
+        .send("POST", "/v1/boards/other/judges", &as_air, Some(by_air))
+        .await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["registered_by"], AIR);
+
+    // On an autopilot board, coordinator and user may end a judge and revoke its rights.
+    let factory_task = parked(&t, "factory").await;
+    let (s, v) = register_judge(
+        &t,
+        DISPATCH,
+        json!({ "agent": JUDGE, "kind": "review", "tasks": [factory_task] }),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    assert!(may_hand_over(&t, JUDGE, &factory_task).await);
+    let factory_end = format!("/v1/boards/factory/judges/{}", JUDGE.replace(':', "%3A"));
+    let (s, _) = t.call("DELETE", &factory_end, Some(DISPATCH), None).await;
+    assert_eq!(s.as_u16(), 204);
+    assert!(!may_hand_over(&t, JUDGE, &factory_task).await);
+    assert!(judges(&t).await.is_empty());
+
+    // User may also end a judge directly.
+    let (s, v) = register_judge(
+        &t,
+        DISPATCH,
+        json!({ "agent": JUDGE, "kind": "review", "tasks": [factory_task] }),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    let (s, _) = t.as_user("DELETE", &factory_end, None).await;
+    assert_eq!(s, 204);
+    assert!(judges(&t).await.is_empty());
+}

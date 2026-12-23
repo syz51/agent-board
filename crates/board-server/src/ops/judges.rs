@@ -9,7 +9,7 @@ use board_proto::{
     AgentId, AgentState, Board, BoardSlug, BoardStatus, EventType, JUDGE_HOURS_MAX,
     JUDGE_TASKS_MAX, Judge, JudgeKind, RegisterJudge,
 };
-use rusqlite::{Row, named_params, params};
+use rusqlite::{OptionalExtension, Row, named_params, params};
 
 use crate::db::{Ctx, enum_str, parse_enum, parse_id, parse_json, ts};
 use crate::error::{Result, forbidden, invalid, refused};
@@ -286,6 +286,76 @@ pub(crate) fn end_agent(cx: &mut Ctx<'_>, agent: &AgentId) -> Result<()> {
     cx.db.execute(
         "UPDATE judges SET ended_at = ?2 WHERE agent = ?1 AND ended_at IS NULL",
         params![agent.as_str(), cx.now_ms()],
+    )?;
+    Ok(())
+}
+
+/// Ends a judge registration of `req_agent` on `board`, revoking its coordinator rights
+/// immediately (for example when a daemon pre-registers an ACP judge before spawn and the
+/// spawn fails before the agent ever registers itself).
+///
+/// Only the board's coordinator, the agent that registered the judge, or the user may end
+/// an active registration; an authorized caller (including a home device dispatch agent
+/// allowed to register verdict judges on the board) gets an idempotent `Ok(())` when the
+/// registration is already ended or absent.
+pub(crate) fn end(
+    cx: &mut Ctx<'_>,
+    caller: Option<&AgentId>,
+    is_user: bool,
+    actor: &str,
+    board: &BoardSlug,
+    req_agent: &AgentId,
+) -> Result<()> {
+    let found = get_board_uncounted(cx, board)?;
+    let agent = agent_by_id_or_handle(cx, req_agent)?;
+    let existing: Option<(AgentId, JudgeKind)> = cx
+        .db
+        .query_row(
+            "SELECT registered_by, kind FROM judges \
+             WHERE board = ?1 AND agent = ?2 AND ended_at IS NULL",
+            params![board.as_str(), agent.as_str()],
+            |r| {
+                Ok((
+                    parse_id::<AgentId>(&r.get::<_, String>(0)?)?,
+                    parse_enum::<JudgeKind>(&r.get::<_, String>(1)?)?,
+                ))
+            },
+        )
+        .optional()?;
+    let allowed = is_user
+        || caller.is_some_and(|c| {
+            found.coordinator.as_ref() == Some(c)
+                || match existing.as_ref() {
+                    Some((registered_by, _)) => registered_by == c,
+                    None => registers_without_lease(&found, c, JudgeKind::Verdict),
+                }
+        });
+    if !allowed {
+        return Err(forbidden(
+            format!(
+                "{actor} does not hold the coordinator lease of {board} and did not register judge {agent}"
+            ),
+            "only the board's coordinator, the agent that registered the judge, or the user may end a judge registration",
+        ));
+    }
+    let Some((_, kind)) = existing else {
+        return Ok(());
+    };
+    cx.db.execute(
+        "UPDATE judges SET ended_at = ?3 WHERE board = ?1 AND agent = ?2 AND ended_at IS NULL",
+        params![board.as_str(), agent.as_str(), cx.now_ms()],
+    )?;
+    cx.emit(
+        Some(board),
+        actor,
+        EventType::BoardUpdated,
+        None,
+        serde_json::json!({
+            "fields": ["judges"],
+            "judge": agent,
+            "kind": kind,
+            "ended": true,
+        }),
     )?;
     Ok(())
 }
