@@ -810,6 +810,11 @@ pub fn launchd_plist(bin: &Path, home: &Home) -> String {
   <integer>30</integer>
   <key>ProcessType</key>
   <string>Interactive</string>
+  <key>SoftResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>{nofile}</integer>
+  </dict>
   <key>StandardOutPath</key>
   <string>{log}</string>
   <key>StandardErrorPath</key>
@@ -820,6 +825,7 @@ pub fn launchd_plist(bin: &Path, home: &Home) -> String {
         bin = xml(&bin.display().to_string()),
         home = xml(&home.root().display().to_string()),
         path = xml(&service_path_env()),
+        nofile = crate::rlimit::NOFILE_SOFT_TARGET,
         log = xml(&log.display().to_string()),
     )
 }
@@ -827,10 +833,11 @@ pub fn launchd_plist(bin: &Path, home: &Home) -> String {
 pub fn systemd_unit(bin: &Path, home: &Home) -> String {
     let quote = |s: String| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
     format!(
-        "[Unit]\nDescription=agent-board device daemon (board watch)\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nExecStart={bin} watch\nEnvironment={home}\nEnvironment={path}\nRestart=always\nRestartSec=30\n\n[Install]\nWantedBy=default.target\n",
+        "[Unit]\nDescription=agent-board device daemon (board watch)\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nExecStart={bin} watch\nEnvironment={home}\nEnvironment={path}\nLimitNOFILE={nofile}\nRestart=always\nRestartSec=30\n\n[Install]\nWantedBy=default.target\n",
         bin = quote(bin.display().to_string()),
         home = quote(format!("BOARD_HOME={}", home.root().display())),
         path = quote(format!("PATH={}", service_path_env())),
+        nofile = crate::rlimit::NOFILE_SOFT_TARGET,
     )
 }
 
@@ -1005,9 +1012,13 @@ mod tests {
         assert!(plist.contains("<string>/opt/board</string>\n    <string>watch</string>"));
         assert!(plist.contains("/data/board &amp; co"));
         assert!(plist.contains("<key>ProcessType</key>\n  <string>Interactive</string>"));
+        assert!(plist.contains(
+            "<key>SoftResourceLimits</key>\n  <dict>\n    <key>NumberOfFiles</key>\n    <integer>8192</integer>\n  </dict>"
+        ));
         let unit = systemd_unit(Path::new("/opt/my board"), &home);
         assert!(unit.contains("ExecStart=\"/opt/my board\" watch"));
         assert!(unit.contains("Environment=\"BOARD_HOME=/data/board & co\""));
+        assert!(unit.contains("LimitNOFILE=8192"));
     }
 
     #[test]

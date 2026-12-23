@@ -929,6 +929,7 @@ impl AcpRunner {
         run_id: &str,
         board_agent: Option<&str>,
     ) -> Result<SpawnedProcess> {
+        crate::rlimit::ensure_nofile_soft_limit_for_watch();
         let bin = self.resolve_bin()?;
         let use_systemd = cfg!(target_os = "linux") && self.inner.config.cgroup.enabled;
         let launch = build_launch_command(
