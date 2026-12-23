@@ -90,6 +90,12 @@ pub struct AgentLocal {
     /// distinguish mid-turn `invoke_subagent` conversations sharing the parent's `T3CODE_THREAD_ID`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub antigravity_session_id: Option<String>,
+    /// Primary Antigravity `conversationId` last confirmed on the server via `POST /v1/agents`
+    /// (`native_ids.antigravity_session`), tracked separately from `antigravity_session_id` so
+    /// an offline, halted, or failed takeover keeps retrying registration without breaking
+    /// mid-turn or subagent heuristics during the turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registered_antigravity_session_id: Option<String>,
     /// When the primary Antigravity session last finished an `invoke_subagent` tool call,
     /// so a delayed subagent `SessionStart` arriving shortly after `Stop` (when `turn_seen_at`
     /// is already cleared and `PostToolUse` omitted `tool_response`) is still treated as a

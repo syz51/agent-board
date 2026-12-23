@@ -9221,6 +9221,310 @@ fn antigravity_primary_takeover_on_pre_invocation_clears_stale_turn_state_and_up
 }
 
 #[test]
+fn antigravity_primary_takeover_retries_registration_after_offline_and_failed_register() {
+    let e = env();
+    let parent_thread = "parent-thread-takeover-offline";
+    let parent_t3 = format!("t3:{parent_thread}");
+    let parent_state_path = format!("POST /v1/agents/{}/state", enc(&parent_t3));
+    e.stub.on(
+        "POST /v1/agents",
+        agent_fixture(&parent_t3, DEVICE, AgentState::Running),
+    );
+    e.stub.on(
+        &parent_state_path,
+        agent_fixture(&parent_t3, DEVICE, AgentState::Running),
+    );
+    e.stub.on(
+        "GET /v1/snapshot",
+        snapshot_fixture(SnapshotKind::Full, &started(), 950),
+    );
+    let t3_env = [("T3CODE_THREAD_ID", parent_thread)];
+
+    // 1. Primary conv-1 registers on the server and starts a turn.
+    let _ = e.hook_env(
+        "session-start",
+        "antigravity",
+        json!({
+            "conversationId": "conv-offline-1",
+            "workingDirectory": e.repo,
+            "hookEventName": "SessionStart",
+        }),
+        &t3_env,
+    );
+    e.stub.on(
+        "GET /v1/snapshot",
+        snapshot_fixture(SnapshotKind::Delta, "", 950),
+    );
+    let _ = e.hook_env(
+        "user-prompt-submit",
+        "antigravity",
+        json!({
+            "conversationId": "conv-offline-1",
+            "workingDirectory": e.repo,
+            "initialNumSteps": 1,
+            "hookEventName": "PreInvocation",
+        }),
+        &t3_env,
+    );
+
+    // 2. Open the offline breaker, then restarted primary conv-2 takes over on PreInvocation.
+    let breaker_path = e.home.join("state/offline.json");
+    std::fs::write(
+        &breaker_path,
+        json!({"until": "2099-01-01T00:00:00Z", "slow": false, "strikes": 3}).to_string(),
+    )
+    .unwrap();
+    let primary2_transcript = e._dir.path().join("conv-offline-2-transcript.jsonl");
+    std::fs::write(
+        &primary2_transcript,
+        format!(
+            "{}\n",
+            json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "content": "<USER_REQUEST>takeover while offline</USER_REQUEST>"
+            })
+        ),
+    )
+    .unwrap();
+    e.stub.clear();
+    let _ = e.hook_env(
+        "user-prompt-submit",
+        "antigravity",
+        json!({
+            "conversationId": "conv-offline-2",
+            "transcriptPath": primary2_transcript,
+            "workingDirectory": e.repo,
+            "initialNumSteps": 1,
+            "invocationNum": 1,
+            "hookEventName": "PreInvocation",
+        }),
+        &t3_env,
+    );
+    assert!(
+        e.stub.requests().is_empty(),
+        "breaker open must prevent server requests during offline takeover"
+    );
+
+    // 3. During the active turn (before re-registration succeeds), a subagent with a different
+    //    conversationId must still be suppressed rather than treated as primary.
+    let _ = std::fs::remove_file(&breaker_path);
+    let (sub_reply, _) = e.hook_env(
+        "session-start",
+        "antigravity",
+        json!({
+            "conversationId": "conv-subagent-99",
+            "workingDirectory": e.repo,
+            "hookEventName": "SessionStart",
+        }),
+        &t3_env,
+    );
+    assert_eq!(sub_reply, Some(json!({})));
+    assert!(
+        e.stub.requests().is_empty(),
+        "subagent SessionStart during unconfirmed takeover turn must not hit server: {:?}",
+        e.stub.requests()
+    );
+
+    // 4. Mid-turn PreInvocation of conv-2 (with invocationNum=1 and its USER_INPUT transcript)
+    //    must keep mid-turn semantics (flushing queued pending_context instead of re-triggering
+    //    primary_takeover and clearing it), and if POST /v1/agents fails (500) it stays pending.
+    let agent_path = e.home.join("state").join(format!(
+        "{}.json",
+        board::state::file_stem(&parent_t3.parse().unwrap())
+    ));
+    let mut local: Value = serde_json::from_slice(&std::fs::read(&agent_path).unwrap()).unwrap();
+    local["pending_context"] = json!(["mid-turn overlap warning"]);
+    std::fs::write(&agent_path, serde_json::to_vec(&local).unwrap()).unwrap();
+
+    e.stub
+        .once_error("POST /v1/agents", 500, "internal", "try again");
+    let (mid_reply, _) = e.hook_env(
+        "user-prompt-submit",
+        "antigravity",
+        json!({
+            "conversationId": "conv-offline-2",
+            "transcriptPath": primary2_transcript,
+            "workingDirectory": e.repo,
+            "initialNumSteps": 3,
+            "invocationNum": 1,
+            "hookEventName": "PreInvocation",
+        }),
+        &t3_env,
+    );
+    let mid_msg = agy_system_message(&mid_reply);
+    assert!(
+        mid_msg.contains("mid-turn overlap warning"),
+        "mid-turn PreInvocation must preserve mid_turn and flush pending_context: {mid_msg}"
+    );
+    assert_eq!(
+        e.stub.requests_to("POST /v1/agents").len(),
+        1,
+        "mid-turn PreInvocation must retry POST /v1/agents after offline takeover"
+    );
+
+    // 5. Because the previous POST /v1/agents returned 500, the next non-halted PreInvocation
+    //    (even without transcriptPath) retries POST /v1/agents and confirms conv-offline-2.
+    e.stub.clear();
+    let _ = e.hook_env(
+        "user-prompt-submit",
+        "antigravity",
+        json!({
+            "conversationId": "conv-offline-2",
+            "workingDirectory": e.repo,
+            "initialNumSteps": 4,
+            "invocationNum": 2,
+            "hookEventName": "PreInvocation",
+        }),
+        &t3_env,
+    );
+    assert_eq!(
+        e.first_registered()["native_ids"]["antigravity_session"],
+        "conv-offline-2",
+        "retry after failed registration must update server native_ids.antigravity_session"
+    );
+
+    // 6. Once confirmed on the server, subsequent hooks do not send redundant registrations.
+    e.stub.clear();
+    let _ = e.hook_env(
+        "stop",
+        "antigravity",
+        json!({
+            "conversationId": "conv-offline-2",
+            "workingDirectory": e.repo,
+            "hookEventName": "Stop",
+        }),
+        &t3_env,
+    );
+    assert!(
+        e.stub.requests_to("POST /v1/agents").is_empty(),
+        "Stop after server-confirmed takeover must not re-register: {:?}",
+        e.stub.requests_to("POST /v1/agents")
+    );
+    assert_eq!(e.stub.requests_to(&parent_state_path).len(), 1);
+}
+
+#[test]
+fn antigravity_primary_takeover_retries_registration_after_halted_notification() {
+    let e = env();
+    let parent_thread = "parent-thread-takeover-halted";
+    let parent_t3 = format!("t3:{parent_thread}");
+    let parent_state_path = format!("POST /v1/agents/{}/state", enc(&parent_t3));
+    e.stub.on(
+        "POST /v1/agents",
+        agent_fixture(&parent_t3, DEVICE, AgentState::Running),
+    );
+    e.stub.on(
+        &parent_state_path,
+        agent_fixture(&parent_t3, DEVICE, AgentState::Running),
+    );
+    e.stub.on(
+        "GET /v1/snapshot",
+        snapshot_fixture(SnapshotKind::Full, &started(), 960),
+    );
+    let t3_env = [("T3CODE_THREAD_ID", parent_thread)];
+
+    // 1. Primary conv-1 registers on the server.
+    let _ = e.hook_env(
+        "session-start",
+        "antigravity",
+        json!({
+            "conversationId": "conv-halted-1",
+            "workingDirectory": e.repo,
+            "hookEventName": "SessionStart",
+        }),
+        &t3_env,
+    );
+
+    // 2. Board is paused; restarted primary conv-2 takes over on a T3 notification prompt
+    //    and halts before register_again() can run.
+    let mut held = snapshot_fixture(SnapshotKind::Delta, "", 961);
+    held.text = "<board>\nhold: factory paused -> stop\n</board>".into();
+    held.held_by = vec!["factory".parse().unwrap()];
+    e.stub.on("GET /v1/snapshot", held);
+
+    let primary2_transcript = e._dir.path().join("conv-halted-2-transcript.jsonl");
+    std::fs::write(
+        &primary2_transcript,
+        format!(
+            "{}\n",
+            json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "content": "<USER_REQUEST>Delegated task node:delegated-task:7 (Check) [completed]:\ndone</USER_REQUEST>"
+            })
+        ),
+    )
+    .unwrap();
+    e.stub.clear();
+    let (halt_reply, _) = e.hook_env(
+        "user-prompt-submit",
+        "antigravity",
+        json!({
+            "conversationId": "conv-halted-2",
+            "transcriptPath": primary2_transcript,
+            "workingDirectory": e.repo,
+            "initialNumSteps": 1,
+            "lastUserInput": "Delegated task node:delegated-task:7 (Check) [completed]:\ndone",
+            "hookEventName": "PreInvocation",
+        }),
+        &t3_env,
+    );
+    let halt = halt_reply.expect("held notification takeover should halt");
+    assert_eq!(halt["terminationBehavior"], "terminate", "{halt}");
+    assert!(
+        e.stub.requests_to("POST /v1/agents").is_empty(),
+        "halted primary takeover must not register while halted"
+    );
+
+    // 3. Next non-halted user prompt on conv-2 (without needing transcriptPath) retries
+    //    POST /v1/agents and updates native_ids.antigravity_session on the server.
+    e.stub.clear();
+    let (prompt_reply, _) = e.hook_env(
+        "user-prompt-submit",
+        "antigravity",
+        json!({
+            "conversationId": "conv-halted-2",
+            "workingDirectory": e.repo,
+            "initialNumSteps": 1,
+            "lastUserInput": "continue work anyway",
+            "hookEventName": "PreInvocation",
+        }),
+        &t3_env,
+    );
+    assert!(
+        prompt_reply
+            .as_ref()
+            .is_some_and(|r| r.get("terminationBehavior").is_none()),
+        "user prompt after halted takeover must not halt: {prompt_reply:?}"
+    );
+    assert_eq!(
+        e.first_registered()["native_ids"]["antigravity_session"],
+        "conv-halted-2",
+        "next non-halted prompt must retry POST /v1/agents and update antigravity_session"
+    );
+
+    // 4. Subsequent Stop does not re-register again.
+    e.stub.clear();
+    let _ = e.hook_env(
+        "stop",
+        "antigravity",
+        json!({
+            "conversationId": "conv-halted-2",
+            "workingDirectory": e.repo,
+            "hookEventName": "Stop",
+        }),
+        &t3_env,
+    );
+    assert!(
+        e.stub.requests_to("POST /v1/agents").is_empty(),
+        "Stop after confirmed retry must not send duplicate POST /v1/agents"
+    );
+}
+
+#[test]
 fn antigravity_long_turn_mid_turn_activity_and_pre_tool_use_catch_fast_subagent_start() {
     let e = env();
     let parent_thread = "parent-thread-longturn";
