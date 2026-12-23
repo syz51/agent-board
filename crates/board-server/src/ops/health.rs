@@ -26,7 +26,9 @@ use sha2::{Digest, Sha256};
 
 use crate::db::{Ctx, enum_str, parse_enum, parse_id, parse_json, ts};
 use crate::error::{Result, invalid, not_found};
+use crate::ops::boards::{effective_goal_review_every_secs, goal_review_disabled};
 use crate::ops::devices::{check_token, list_entries as list_device_entries};
+use crate::ops::dispatch::latest_board_goal_review_times;
 use crate::ops::feedback::file_signal;
 use crate::ops::runs::{
     after_merge_ready_at, has_after_merge_checks, standing_review_pass_for_task,
@@ -2269,29 +2271,31 @@ fn build_goal_cooldowns(
 ) -> Result<Vec<GoalCooldownStatus>> {
     let mut out = Vec::new();
     for b in active_boards {
-        if !b.autopilot && b.goal_review_every_secs.is_none() {
+        if goal_review_disabled(b, cx.s.default_goal_review_every_secs)
+            || (!b.autopilot && b.goal_review_every_secs.is_none())
+        {
             continue;
         }
-        let last_goal_ms: Option<i64> = cx
-            .db
-            .prepare_cached(
-                "SELECT MAX(COALESCE(started_at, created_at)) FROM runs \
-                 WHERE board = ?1 AND kind = 'goal'",
-            )?
-            .query_row([b.slug.as_str()], |r| r.get(0))?;
-        let (next_eligible_at, cooldown_remaining_secs) =
-            match (last_goal_ms, b.goal_review_every_secs) {
-                (Some(last), Some(every)) if every > 0 => {
-                    let next_ms = last.saturating_add((every as i64).saturating_mul(1_000));
-                    let rem_secs = ((next_ms - now_ms).max(0) / 1_000) as u64;
-                    (Some(ts(next_ms)), Some(rem_secs))
-                }
-                _ => (None, None),
-            };
+        let every_secs = effective_goal_review_every_secs(
+            b,
+            &cx.s.feedback_board,
+            cx.s.default_goal_review_every_secs,
+        );
+        let (_last_succeeded_started_ms, last_goal_ms) =
+            latest_board_goal_review_times(cx, &b.slug)?;
+        let (next_eligible_at, cooldown_remaining_secs) = match (last_goal_ms, every_secs) {
+            (Some(last), Some(every)) => {
+                let interval_ms = i64::try_from(every.saturating_mul(1_000)).unwrap_or(i64::MAX);
+                let next_ms = last.saturating_add(interval_ms);
+                let rem_secs = (next_ms.saturating_sub(now_ms).max(0) as u64).div_ceil(1_000);
+                (Some(ts(next_ms)), Some(rem_secs))
+            }
+            _ => (None, None),
+        };
         out.push(GoalCooldownStatus {
             board: b.slug.clone(),
             autopilot: b.autopilot,
-            every_secs: b.goal_review_every_secs,
+            every_secs,
             last_goal_at: last_goal_ms.map(ts),
             next_eligible_at,
             cooldown_remaining_secs,

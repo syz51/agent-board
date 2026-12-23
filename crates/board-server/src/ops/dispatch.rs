@@ -5231,7 +5231,7 @@ pub(crate) const GOAL_REVIEW_NOTE_TIME_SQL: &str = "\
 ///   (`COALESCE(ended_at, started_at, created_at)`), legacy `board_updated` goal events, and
 ///   `goal review:` decision notes on the board, while leaving unstarted pre-run failures or
 ///   cancellations (`started_at IS NULL`, 0 LLM tokens) to fast `spawn_backoff` / sibling hosts.
-fn latest_board_goal_review_times(
+pub(crate) fn latest_board_goal_review_times(
     cx: &Ctx<'_>,
     board: &BoardSlug,
 ) -> Result<(Option<i64>, Option<i64>)> {
