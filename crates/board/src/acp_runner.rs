@@ -4601,7 +4601,6 @@ done
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     async fn cancel_during_send_respawn_preserves_local_runs_cancelled_state() {
-        use std::os::unix::fs::PermissionsExt as _;
         use std::sync::atomic::{AtomicBool, Ordering};
 
         // Match `DEFAULT_HANDSHAKE_TIMEOUT` so loaded CI runners running the full workspace
@@ -4647,8 +4646,7 @@ done
             spawns = spawn_count_file.display(),
             flag = load_replied_flag.display(),
         );
-        std::fs::write(&script_path, script).unwrap();
-        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_script::write_script(&script_path, &script);
 
         let (hit_tx, hit_rx) = oneshot::channel::<()>();
         let hit_tx = Arc::new(Mutex::new(Some(hit_tx)));
