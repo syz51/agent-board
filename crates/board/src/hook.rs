@@ -2856,6 +2856,10 @@ impl ConnectClock {
     }
 }
 
+/// Bounded retry backoff for direct hook calls on fast transient connect errors or
+/// retryable reverse-proxy `502`/`503` responses (preserving `/v1/snapshot` cursor safety).
+const HOOK_TRANSIENT_RETRIES: &[Duration] = &[Duration::from_millis(50)];
+
 /// A client that calls the server directly. The connect's deadline never races the
 /// request's: set as each connect starts ([`ConnectClock::limit`]), it falls well before
 /// it, or, with too little time to judge, there is none, so one that hangs reads as slow.
@@ -2868,7 +2872,11 @@ fn direct_client(
     connects: &std::sync::Arc<ConnectClock>,
 ) -> Result<Client> {
     let connects = connects.clone();
-    Client::with_connect_limit(server, token, agent, BUDGET, move || connects.limit())
+    Ok(
+        Client::with_connect_limit(server, token, agent, BUDGET, move || connects.limit())?
+            .with_connect_retries(HOOK_TRANSIENT_RETRIES)
+            .with_read_retries(HOOK_TRANSIENT_RETRIES),
+    )
 }
 
 /// The deadline of a direct connection that starts `left` before the server's deadline: at

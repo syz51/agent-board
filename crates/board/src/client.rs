@@ -392,6 +392,16 @@ pub fn is_unreachable(err: &anyhow::Error) -> bool {
     })
 }
 
+/// Whether `err` is a fast connection failure (`is_connect() && !is_timeout()`, e.g. TLS
+/// handshake EOF or transient reset) where no HTTP request bytes reached the server.
+fn is_fast_connect_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|e| e.is_connect() && !e.is_timeout())
+    })
+}
+
 /// Query filters for `GET /v1/leases`.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct LeaseQuery {
@@ -674,6 +684,10 @@ pub struct Client {
     timeout: Option<Duration>,
     /// The pauses before repeating a read the proxy failed; empty sends each read once.
     read_retries: &'static [Duration],
+    /// The pauses before repeating a request whose connection failed fast before any HTTP
+    /// bytes were sent (`is_connect() && !is_timeout()`, safe for reads and writes); empty
+    /// tries once.
+    connect_retries: &'static [Duration],
 }
 
 impl fmt::Debug for Client {
@@ -719,6 +733,7 @@ impl Client {
             agent,
             timeout,
             read_retries: &[],
+            connect_retries: &[],
         })
     }
 
@@ -796,6 +811,16 @@ impl Client {
         }
     }
 
+    /// The same client repeating any request whose connection failed fast before HTTP bytes
+    /// were sent (`is_connect() && !is_timeout()`) after each of `delays` in turn; safe for
+    /// both reads and writes. Empty tries once.
+    pub fn with_connect_retries(self, delays: &'static [Duration]) -> Self {
+        Self {
+            connect_retries: delays,
+            ..self
+        }
+    }
+
     /// The relay's own status (a relayed client only).
     pub async fn relay_status(&self) -> Result<crate::relay::Status> {
         self.get(crate::relay::STATUS_PATH).await
@@ -812,26 +837,46 @@ impl Client {
         req
     }
 
-    /// Sends `req`, again after each pause in `read_retries` while `retry` covers the answer.
+    /// Sends `req`, repeating on transient fast connect errors (`connect_retries`, safe for
+    /// all methods) and on proxy read errors (`read_retries` while `retry` covers the status).
     async fn send<T: DeserializeOwned>(&self, req: RequestBuilder, retry: Retry) -> Result<T> {
-        let mut delays = if retry == Retry::Never {
+        let mut read_delays = if retry == Retry::Never {
             &[]
         } else {
             self.read_retries
         };
+        let mut connect_delays = self.connect_retries;
         let mut tries = 1;
         let (status, bytes) = loop {
-            if let Some((delay, rest)) = delays.split_first()
+            if (!read_delays.is_empty() || !connect_delays.is_empty())
                 && let Some(copy) = req.try_clone()
             {
-                let answer = self.send_once(copy).await?;
-                if !retry.covers(answer.0) {
-                    break answer;
+                match self.send_once(copy).await {
+                    Ok(answer) => {
+                        if retry.covers(answer.0)
+                            && let Some((delay, rest)) = read_delays.split_first()
+                        {
+                            tracing::debug!("server answered {}; repeating in {delay:?}", answer.0);
+                            tokio::time::sleep(*delay).await;
+                            read_delays = rest;
+                            tries += 1;
+                            continue;
+                        }
+                        break answer;
+                    }
+                    Err(err) => {
+                        if is_fast_connect_error(&err)
+                            && let Some((delay, rest)) = connect_delays.split_first()
+                        {
+                            tracing::debug!("connect failed ({err:#}); repeating in {delay:?}");
+                            tokio::time::sleep(*delay).await;
+                            connect_delays = rest;
+                            tries += 1;
+                            continue;
+                        }
+                        return Err(err);
+                    }
                 }
-                tracing::debug!("server answered {}; repeating in {delay:?}", answer.0);
-                tokio::time::sleep(*delay).await;
-                delays = rest;
-                tries += 1;
             } else {
                 break self.send_once(req).await?;
             }
