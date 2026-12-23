@@ -119,15 +119,20 @@ fn is_antigravity_runtime(name: &str) -> bool {
 }
 
 /// Nearest ancestor PID of `pid` running an Antigravity executable (`agy` or
-/// `antigravity`), or `None` if no ancestor matches.
+/// `antigravity`) before any other agent runtime, or `None` if no ancestor matches.
 pub fn ancestor_antigravity_pid(table: &impl ProcessTable, pid: u32) -> Option<u32> {
     let mut current = pid;
     let mut seen = Vec::new();
     while !seen.contains(&current) {
         seen.push(current);
         let entry = table.entry(current)?;
-        if current != pid && is_antigravity_runtime(&entry.name) {
-            return Some(current);
+        if current != pid {
+            if is_antigravity_runtime(&entry.name) {
+                return Some(current);
+            }
+            if is_runtime(&entry.name) {
+                return None;
+            }
         }
         if entry.ppid == 0 {
             return None;
@@ -756,10 +761,14 @@ mod tests {
             // Nested `agy` inside outer `agy`: inner child sees inner PID.
             (50, 20, "antigravity"),
             (60, 50, "board"),
+            // Nested `claude` inside outer `agy`: stops at `claude` and returns None.
+            (70, 20, "claude"),
+            (80, 70, "board"),
         ]);
         assert_eq!(ancestor_antigravity_pid(&tree, 30), Some(10));
         assert_eq!(ancestor_antigravity_pid(&tree, 40), Some(10));
         assert_eq!(ancestor_antigravity_pid(&tree, 60), Some(50));
+        assert_eq!(ancestor_antigravity_pid(&tree, 80), None);
         // The process itself does not count as its own ancestor.
         assert_eq!(ancestor_antigravity_pid(&tree, 10), None);
         // Non-antigravity parents and cycles return None.
