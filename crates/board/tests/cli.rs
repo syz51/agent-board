@@ -169,6 +169,68 @@ fn ls_shows_the_text_a_search_found_and_says_when_no_task_holds_every_word() {
 }
 
 #[test]
+fn ls_reports_dropped_words_in_text_json_and_help() {
+    let e = env();
+    let mut found = task_fixture("factory-12", "Rotate the key");
+    found.dropped_words = vec!["iota".into(), "kappa".into()];
+    e.stub.on("GET /v1/tasks", [found.clone()]);
+
+    let query = "alpha beta gamma delta epsilon zeta eta theta iota kappa";
+    let out = e.run(&["ls", "--board", "factory", "--search", query]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("searched the first 8 words; dropped: iota, kappa"),
+        "{}",
+        stdout(&out)
+    );
+
+    // JSON output carries `dropped_words` directly and via `--fields`.
+    let out = e.run(&["ls", "--board", "factory", "--search", query, "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let listed: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(listed[0]["dropped_words"], json!(["iota", "kappa"]));
+
+    let out = e.run(&[
+        "ls",
+        "--board",
+        "factory",
+        "--search",
+        query,
+        "--json",
+        "--fields",
+        "id,dropped_words",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let picked: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(
+        picked[0],
+        json!({
+            "id": "factory-12",
+            "dropped_words": ["iota", "kappa"],
+        })
+    );
+
+    // Even when 0 tasks match, CLI text still reports the dropped words.
+    e.stub.on("GET /v1/tasks", Vec::<board_proto::Task>::new());
+    let out = e.run(&["ls", "--board", "factory", "--search", query]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("searched the first 8 words; dropped: iota, kappa"),
+        "{}",
+        stdout(&out)
+    );
+
+    // `board ls --help` documents the first-8-words truncation and 200-character cap.
+    let help = e.run(&["ls", "--help"]);
+    assert!(help.status.success(), "{}", stderr(&help));
+    let help_text = stdout(&help);
+    assert!(
+        help_text.contains("first 8 words") && help_text.contains("200"),
+        "{help_text}"
+    );
+}
+
+#[test]
 fn ls_sends_filters_and_prints_concise_lines_or_json() {
     let e = env();
     let mut task = task_fixture("factory-12", "Inject <board> delta");

@@ -1269,6 +1269,72 @@ fn task_list_sends_a_search_and_says_when_the_limit_cut_the_list() {
     }
 }
 
+#[test]
+fn task_list_reports_dropped_words_and_documents_first_8_words_in_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start();
+    stub.on(
+        &format!("GET /v1/agents/{}", enc("t3:thread-1")),
+        agent_fixture("t3:thread-1", DEVICE, board_proto::AgentState::Running),
+    );
+    let home = home_for(dir.path(), &stub.url);
+    let cwd = dir.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    let mut found = task_fixture("factory-12", "Rotate the key");
+    found.body = "details from peer".into();
+    found.dropped_words = vec!["iota".into(), "kappa".into()];
+    stub.on("GET /v1/tasks", [found]);
+
+    let mut mcp = Mcp::start(&home, &cwd);
+    mcp.request(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}),
+    );
+    mcp.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    // Tool schema states the first-8-words truncation behavior and 200-char cap.
+    let list = mcp.request(2, "tools/list", json!({}));
+    let task_list = list["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "task_list")
+        .unwrap();
+    let q_prop = &task_list["inputSchema"]["properties"]["q"];
+    let q_desc = q_prop["description"].as_str().unwrap();
+    assert!(
+        q_desc.contains("first 8 words") && q_desc.contains("dropped"),
+        "{q_desc}"
+    );
+    assert_eq!(q_prop["maxLength"], board_proto::TASKS_Q_CHARS_MAX);
+
+    let query = "alpha beta gamma delta epsilon zeta eta theta iota kappa";
+    let res = mcp.call(
+        3,
+        "task_list",
+        json!({"board": "factory", "q": query, "detailed": true}),
+    );
+    assert_ne!(res["isError"], true, "{res}");
+    let out = text(&res);
+    let notice = out
+        .find("searched the first 8 words; dropped: iota, kappa")
+        .expect(out);
+    if let Some(peers) = out.find("written by other agents") {
+        assert!(notice < peers, "{out}");
+    }
+
+    // Empty result still reports dropped words to the MCP caller.
+    stub.on("GET /v1/tasks", Vec::<board_proto::Task>::new());
+    let empty = mcp.call(4, "task_list", json!({"board": "factory", "q": query}));
+    assert_ne!(empty["isError"], true, "{empty}");
+    assert!(
+        text(&empty).contains("searched the first 8 words; dropped: iota, kappa"),
+        "{empty}"
+    );
+}
+
 /// A plain `task_list` is this repo's open work; a filter that names its own scope, or an
 /// explicit argument, gives the wider list back.
 #[test]

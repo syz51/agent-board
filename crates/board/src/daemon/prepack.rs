@@ -2056,6 +2056,7 @@ mod tests {
             owner_handle: None,
             snippet: None,
             any_word: false,
+            dropped_words: Vec::new(),
             repo: None,
             weight: None,
             resource_units: None,

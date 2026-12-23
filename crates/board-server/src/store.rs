@@ -119,6 +119,7 @@ fn task_row(r: &Row<'_>) -> rusqlite::Result<Task> {
         owner_handle: r.get(17)?,
         snippet: None,
         any_word: false,
+        dropped_words: Vec::new(),
         repo: r.get(19)?,
         weight: r
             .get::<_, Option<String>>(20)?
