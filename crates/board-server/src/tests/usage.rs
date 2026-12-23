@@ -570,6 +570,7 @@ async fn the_reserve_paces_each_day_and_the_hard_line_holds_working_agents() {
 async fn the_usage_holds_and_stops_only_claude_agents() {
     let t = T::new();
     t.board("factory", &[REPO]).await;
+    t.set_parallel_tasks("factory", 3).await;
     let others = ["opencode:ses_1", "codex:c1"];
     t.register(ME, Some(REPO), None).await;
     t.register_as(others[0], "opencode", Some(REPO), None).await;
@@ -1390,7 +1391,7 @@ async fn per_runtime_snapshots_isolate_antigravity_and_fresh_boundary_crossing_l
         .as_user(
             "PATCH",
             "/v1/boards/factory",
-            Some(json!({ "usage_stop_at": 99 })),
+            Some(json!({ "usage_stop_at": 99, "parallel_tasks": 2 })),
         )
         .await;
     assert!(s.is_success(), "{v}");

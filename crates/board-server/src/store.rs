@@ -159,6 +159,7 @@ fn task_row(r: &Row<'_>) -> rusqlite::Result<Task> {
             .get::<_, Option<String>>(32)?
             .map(|d| parse_id(&d))
             .transpose()?,
+        claim_held: None,
     })
 }
 

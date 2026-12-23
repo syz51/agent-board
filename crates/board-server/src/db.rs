@@ -68,7 +68,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0050_telegram_schedule_alerts.sql"),
     include_str!("../migrations/0051_telegram_t3_holds.sql"),
     include_str!("../migrations/0052_device_approver.sql"),
-    include_str!("../migrations/0053_task_wait_for_device.sql"),
+    include_str!("../migrations/0053_claim_refusals_detail.sql"),
+    include_str!("../migrations/0054_task_wait_for_device.sql"),
 ];
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);

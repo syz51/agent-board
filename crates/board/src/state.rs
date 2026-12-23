@@ -34,6 +34,12 @@ pub struct AgentLocal {
     /// The last snapshot said a paused board holds the agent (`Snapshot::held_by`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub held: bool,
+    /// Board slugs holding the agent on the latest snapshot (excluding coordinator
+    /// stand-downs, i.e. `paused_boards(snap)`). Matched against live paused boards by
+    /// `hook/launch.rs` so usage or stand-down holds on active boards never trigger a
+    /// refusal for an unrelated paused board.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held_by: Vec<BoardSlug>,
     /// When the latest board that holds the agent was paused (`Snapshot::held_since`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_since: Option<Timestamp>,

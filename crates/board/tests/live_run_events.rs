@@ -2372,7 +2372,10 @@ async fn cancelled_acp_managed_run_keeps_ended_state_while_doing_task_gets_stop_
         })
         .await
         .unwrap();
-    agent_client.claim_task(&task, false, None).await.unwrap();
+    agent_client
+        .claim_task(&task, false, None, false)
+        .await
+        .unwrap();
 
     srv.clock.advance(TimeDelta::seconds(30));
     let pause_at = srv.now();

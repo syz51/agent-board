@@ -2072,6 +2072,7 @@ mod tests {
             effective_priority: None,
             expedited: false,
             wait_for_device: None,
+            claim_held: None,
         }
     }
 

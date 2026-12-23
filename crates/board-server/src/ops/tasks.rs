@@ -724,6 +724,7 @@ fn resolve_create_rank(
     req: &CreateTask,
     origin: TaskOrigin,
     proposal: bool,
+    effective_claim: bool,
 ) -> Result<Option<u32>> {
     if let Some(ref anchor) = req.before {
         return Ok(Some(resolve_relative_rank(
@@ -748,7 +749,7 @@ fn resolve_create_rank(
         )?));
     }
     let place_top = req.rank_top
-        || (req.rank.is_none() && origin == TaskOrigin::User && !proposal && !req.claim);
+        || (req.rank.is_none() && origin == TaskOrigin::User && !proposal && !effective_claim);
     if place_top {
         shift_ranks_from(cx, &req.board, req.priority, 1, None, req.agent.as_str())?;
         return Ok(Some(1));
@@ -813,9 +814,12 @@ pub(crate) fn create(cx: &mut Ctx<'_>, req: CreateTask, by_user: bool) -> Result
         ));
     }
     let blockers = check_blockers(cx, None, &req.blockers)?;
-    if req.claim {
-        check_claimable_new(cx, &req, &blockers)?;
-    }
+    let claim_held = if req.claim {
+        check_claimable_new(cx, &board, &req, &blockers, expedited)?
+    } else {
+        None
+    };
+    let effective_claim = req.claim && claim_held.is_none();
     let origin = req.origin.unwrap_or_else(|| {
         if by_user || req.agent.as_str() == "user" {
             TaskOrigin::User
@@ -825,7 +829,7 @@ pub(crate) fn create(cx: &mut Ctx<'_>, req: CreateTask, by_user: bool) -> Result
     });
     // Validate & apply any relative/top rank shifts BEFORE allocating next_number so a bad
     // anchor never consumes a task number.
-    let rank = resolve_create_rank(cx, &req, origin, proposal)?;
+    let rank = resolve_create_rank(cx, &req, origin, proposal, effective_claim)?;
     let number: i64 = cx.db.query_row(
         "UPDATE boards SET next_number = next_number + 1 WHERE slug = ?1 RETURNING next_number - 1",
         [req.board.as_str()],
@@ -838,7 +842,8 @@ pub(crate) fn create(cx: &mut Ctx<'_>, req: CreateTask, by_user: bool) -> Result
         .map(|at| at.timestamp_millis())
         .filter(|&at| at > now);
     // A claimed task starts in doing, owned by its creator: no other agent sees it ready.
-    let (status, owner, doing_since) = if req.claim {
+    // When the claim was held (paused or full board), the task is stored as open instead.
+    let (status, owner, doing_since) = if effective_claim {
         (TaskStatus::Doing, Some(req.agent.as_str()), Some(now))
     } else {
         (TaskStatus::Open, None, None)
@@ -921,8 +926,12 @@ pub(crate) fn create(cx: &mut Ctx<'_>, req: CreateTask, by_user: bool) -> Result
     if let Some(sz) = req.size {
         payload["size"] = serde_json::json!(sz);
     }
-    if req.claim {
+    if effective_claim {
         payload["claimed"] = true.into();
+    }
+    if let Some(ref cause) = claim_held {
+        payload["claim_requested"] = true.into();
+        payload["claim_held"] = cause.as_str().into();
     }
     if expedited {
         payload["expedited"] = true.into();
@@ -937,7 +946,7 @@ pub(crate) fn create(cx: &mut Ctx<'_>, req: CreateTask, by_user: bool) -> Result
         Some(&id),
         payload,
     )?;
-    if req.claim {
+    if effective_claim {
         // As a claim of an open task records it, so history and clients that follow
         // claims see who works on it.
         cx.emit(
@@ -948,14 +957,25 @@ pub(crate) fn create(cx: &mut Ctx<'_>, req: CreateTask, by_user: bool) -> Result
             serde_json::json!({ "previous_owner": null }),
         )?;
         crate::ops::runs::sync_agent_doing_task(cx, &req.agent)?;
+    } else if let Some(ref cause) = claim_held {
+        record_refusal(cx, &id, req.agent.as_str(), cause, "held")?;
     }
-    get_task(cx, &id)
+    let mut task = get_task(cx, &id)?;
+    task.claim_held = claim_held;
+    Ok(task)
 }
 
-/// A task created with `claim` starts as a claim would leave it, so it must pass what a
-/// claim checks: no blocker left to finish, no `not_before` ahead, and room in the
-/// creator's `doing` limit. Checked before anything is written.
-fn check_claimable_new(cx: &Ctx<'_>, req: &CreateTask, blockers: &[TaskId]) -> Result<()> {
+/// A task created with `claim` starts as a claim would leave it, so it must pass structural
+/// preconditions (blockers done, no future `not_before`) before anything is written. When the
+/// board is paused or at `min(parallel_tasks, pace_limit)`, returns `Ok(Some(cause))` so the
+/// caller stores the task as `open` and records a held claim instead of refusing the whole call.
+fn check_claimable_new(
+    cx: &Ctx<'_>,
+    board: &Board,
+    req: &CreateTask,
+    blockers: &[TaskId],
+    expedited: bool,
+) -> Result<Option<String>> {
     let waiting = holding_blockers(cx, req.parent.as_ref(), blockers, &req.agent)?;
     if !waiting.is_empty() {
         return Err(bad_transition(
@@ -986,6 +1006,9 @@ fn check_claimable_new(cx: &Ctx<'_>, req: &CreateTask, blockers: &[TaskId]) -> R
             "add it without claim so it parks until the device heartbeats online, or omit wait_for_device",
         ));
     }
+    if let Some((cause, _)) = board_paused_hold(board) {
+        return Ok(Some(cause));
+    }
     let doing = doing_tasks(cx, &req.agent, None)?;
     if doing.len() >= cx.s.max_doing_per_agent as usize {
         return Err(refused(
@@ -1001,7 +1024,12 @@ fn check_claimable_new(cx: &Ctx<'_>, req: &CreateTask, blockers: &[TaskId]) -> R
             ),
         ));
     }
-    Ok(())
+    if let Some((cause, _)) =
+        board_limit_hold(cx, board, &req.agent, None, req.parent.as_ref(), expedited)?
+    {
+        return Ok(Some(cause));
+    }
+    Ok(None)
 }
 
 /// Duration (30 days) after which an unranked, untouched `p3` `agent`-origin open task
@@ -1761,6 +1789,164 @@ fn check_doing_limit(cx: &Ctx<'_>, agent: &AgentId, task: &TaskId) -> Result<()>
     Ok(())
 }
 
+/// If `board` is paused, returns `(cause, next)` explaining why no new task may enter `doing`.
+fn board_paused_hold(board: &Board) -> Option<(String, String)> {
+    if board.status != BoardStatus::Paused {
+        return None;
+    }
+    let since = board
+        .paused_at
+        .map(|at| format!(" since {}", at.format("%Y-%m-%d %H:%MZ")))
+        .unwrap_or_default();
+    let cause = format!(
+        "board {} is paused{since}, so no task may enter doing",
+        board.slug
+    );
+    let next = format!(
+        "resume {} (`board resume {}`) before starting work; notes, findings, task_add, \
+         feedback, asks, handoffs, and task_done of tasks already in doing are still accepted",
+        board.slug, board.slug
+    );
+    Some((cause, next))
+}
+
+/// Checks the board's `min(parallel_tasks, pace_limit)` leaf-doing gate for a task entering
+/// `doing` on `board`. A task with a child task in `doing` holds no slot, so delegating a
+/// child task under an in-progress parent keeps 1 leaf slot rather than 2, and resuming a
+/// parent whose child is already in `doing` adds 0 leaf slots.
+fn board_limit_hold(
+    cx: &Ctx<'_>,
+    board: &Board,
+    agent: &AgentId,
+    task_id: Option<&TaskId>,
+    parent: Option<&TaskId>,
+    expedited: bool,
+) -> Result<Option<(String, String)>> {
+    let parallel = board.parallel_tasks;
+    let (pace_limit, pace_detail) = if board.reserve_exempt {
+        (parallel, None)
+    } else {
+        let runtime: Option<board_proto::Runtime> = cx
+            .db
+            .query_row(
+                "SELECT runtime FROM agents WHERE id = ?1",
+                [agent.as_str()],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|s| serde_json::from_value(serde_json::Value::String(s)).ok());
+        let usage = match runtime {
+            Some(rt) => crate::ops::usage::latest_for_runtime(cx, rt)?,
+            None => crate::ops::usage::latest(cx)?,
+        };
+        match usage {
+            Some(usage) => {
+                let raw = usage.pace_limit(parallel, cx.now);
+                let eff = if raw == 0 && expedited && !usage.hard_line_reached(cx.now) {
+                    parallel.min(1)
+                } else {
+                    raw
+                };
+                let detail = if eff < parallel {
+                    match (usage.seven_day, usage.pace_at(cx.now)) {
+                        (Some(w), Some(p)) if usage.hard_line_reached(cx.now) => Some(format!(
+                            "weekly hard reserve reached (week {:.1}% >= {:.1}%)",
+                            w.percent,
+                            p.hard_line()
+                        )),
+                        (Some(w), Some(p)) => Some(format!(
+                            "weekly pace limit {eff} of parallel_tasks={parallel} \
+                             (week {:.1}%, projected {:.1}%, line {:.1}%)",
+                            w.percent, p.projected, p.line
+                        )),
+                        _ => Some(format!(
+                            "weekly pace limit {eff} of parallel_tasks={parallel}"
+                        )),
+                    }
+                } else {
+                    None
+                };
+                (eff, detail)
+            }
+            None => (parallel, None),
+        }
+    };
+    let limit = parallel.min(pace_limit) as usize;
+    if limit == 0 {
+        let why = pace_detail
+            .unwrap_or_else(|| format!("weekly pace limit 0 of parallel_tasks={parallel}"));
+        return Ok(Some((
+            format!("board {} is held by {why}", board.slug),
+            "wait for the next pace day or weekly reset, or have the user adjust the reserve \
+             or claim with a user token (--override-limit)"
+                .to_owned(),
+        )));
+    }
+    // A task that already has a child task in `doing` holds no slot of its own.
+    if let Some(tid) = task_id {
+        let has_doing_child: bool = cx.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE parent = ?1 AND status = 'doing')",
+            [tid.as_str()],
+            |r| r.get(0),
+        )?;
+        if has_doing_child {
+            return Ok(None);
+        }
+    }
+    // Leaf tasks currently in `doing` on this board that will still be leaf tasks once this
+    // task enters `doing` (its direct parent, if in `doing`, will gain a child in `doing` and
+    // therefore hold no slot).
+    let holders: Vec<String> = cx
+        .db
+        .prepare_cached(
+            "SELECT t.id FROM tasks t \
+             WHERE t.board = ?1 \
+               AND t.status = 'doing' \
+               AND t.id IS NOT ?2 \
+               AND (?3 IS NULL OR t.id != ?3) \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM tasks c \
+                   WHERE c.parent = t.id AND c.status = 'doing' \
+               ) \
+             ORDER BY t.number, t.id",
+        )?
+        .query_map(
+            params![
+                board.slug.as_str(),
+                task_id.map(TaskId::as_str),
+                parent.map(TaskId::as_str),
+            ],
+            |r| r.get(0),
+        )?
+        .collect::<rusqlite::Result<_>>()?;
+    if holders.len() >= limit {
+        let list = holders.join(", ");
+        let verb = if holders.len() == 1 {
+            "holds the slot"
+        } else {
+            "hold the slots"
+        };
+        let cause = match pace_detail {
+            Some(detail) => format!(
+                "board {} is at its pace limit ({}/{limit}; {detail}): {list} {verb}",
+                board.slug,
+                holders.len()
+            ),
+            None => format!(
+                "board {} is at its parallel_tasks limit ({}/{limit}): {list} {verb}",
+                board.slug,
+                holders.len()
+            ),
+        };
+        let next = format!(
+            "wait for {list} to finish or park (review/blocked), ask the user to raise \
+             parallel_tasks, or have the user claim with a user token (--override-limit)"
+        );
+        return Ok(Some((cause, next)));
+    }
+    Ok(None)
+}
+
 /// Blockers of `task` that are not done, with their statuses.
 fn open_blockers(cx: &Ctx<'_>, task: &TaskId) -> Result<Vec<(String, String)>> {
     Ok(cx
@@ -1890,7 +2076,16 @@ pub(crate) fn claim(
     agent: &AgentId,
     accept: bool,
     verdict: Option<&str>,
+    override_limit: bool,
+    by_user: bool,
 ) -> Result<Task> {
+    if override_limit && !by_user {
+        return Err(forbidden(
+            "only a user token may set override_limit",
+            "omit override_limit, wait for a free slot on the board, or have the user claim with \
+             a user token (--override-limit)",
+        ));
+    }
     if !accept && verdict.is_some() {
         return Err(invalid(
             "verdict requires accept=true",
@@ -1902,6 +2097,7 @@ pub(crate) fn claim(
     }
     touch_agent(cx, agent)?;
     let task = get_task(cx, id)?;
+    let board = get_board_uncounted(cx, &task.board)?;
     if accept {
         if !task.proposal {
             if task.status.is_closed() {
@@ -1976,7 +2172,22 @@ pub(crate) fn claim(
         check_blockers_done(cx, &task, agent)?;
         check_not_before(cx, &task)?;
         check_wait_for_device(&task)?;
+        if !override_limit && let Some((cause, next)) = board_paused_hold(&board) {
+            return Err(refused(cause, next));
+        }
         check_doing_limit(cx, agent, id)?;
+        if !override_limit
+            && let Some((cause, next)) = board_limit_hold(
+                cx,
+                &board,
+                agent,
+                Some(id),
+                task.parent.as_ref(),
+                task.expedited,
+            )?
+        {
+            return Err(refused(cause, next));
+        }
         let now = cx.now_ms();
         let previous = task.owner.clone();
         let updated = cx.db.execute(
@@ -2012,16 +2223,20 @@ pub(crate) fn claim(
                 "verdict_note": note.id,
             }),
         )?;
+        let mut claim_payload = serde_json::json!({
+            "previous_owner": previous,
+            "accepted": true,
+            "verdict_note": note.id,
+        });
+        if override_limit {
+            claim_payload["override_limit"] = true.into();
+        }
         cx.emit(
             Some(&task.board),
             agent.as_str(),
             EventType::TaskClaimed,
             Some(id),
-            serde_json::json!({
-                "previous_owner": previous,
-                "accepted": true,
-                "verdict_note": note.id,
-            }),
+            claim_payload,
         )?;
         crate::ops::runs::sync_agent_doing_task(cx, agent)?;
         if let Some(prev) = previous.as_ref().filter(|o| *o != agent) {
@@ -2091,7 +2306,7 @@ pub(crate) fn claim(
     if matches!(task.status, TaskStatus::Review | TaskStatus::Blocked)
         && (owned_by_me || task.owner.is_none())
     {
-        return resume(cx, &task, agent);
+        return resume(cx, &task, agent, override_limit);
     }
     // Left: a closed task, or one in progress whose owner is stale.
     if task.status.is_closed() {
@@ -2118,7 +2333,22 @@ pub(crate) fn claim(
     check_blockers_done(cx, &task, agent)?;
     check_not_before(cx, &task)?;
     check_wait_for_device(&task)?;
+    if !override_limit && let Some((cause, next)) = board_paused_hold(&board) {
+        return Err(refused(cause, next));
+    }
     check_doing_limit(cx, agent, id)?;
+    if !override_limit
+        && let Some((cause, next)) = board_limit_hold(
+            cx,
+            &board,
+            agent,
+            Some(id),
+            task.parent.as_ref(),
+            task.expedited,
+        )?
+    {
+        return Err(refused(cause, next));
+    }
     let now = cx.now_ms();
     let previous = task.owner.clone();
     let updated = cx.db.execute(
@@ -2133,12 +2363,16 @@ pub(crate) fn claim(
         ));
     }
     join_board(cx, &task.board, agent)?;
+    let mut claim_payload = serde_json::json!({ "previous_owner": previous });
+    if override_limit {
+        claim_payload["override_limit"] = true.into();
+    }
     cx.emit(
         Some(&task.board),
         agent.as_str(),
         EventType::TaskClaimed,
         Some(id),
-        serde_json::json!({ "previous_owner": previous }),
+        claim_payload,
     )?;
     crate::ops::runs::sync_agent_doing_task(cx, agent)?;
     get_task(cx, id)
@@ -2187,7 +2421,7 @@ fn withdraw_hint(ask: i64) -> String {
 /// `blocked_reason` that someone else set, which may name such a wait. A `blocked_reason`
 /// the caller itself set (on its own task or on nobody's task) is its own to judge, so
 /// its claim clears it, as `status: doing` does.
-fn resume(cx: &mut Ctx<'_>, task: &Task, agent: &AgentId) -> Result<Task> {
+fn resume(cx: &mut Ctx<'_>, task: &Task, agent: &AgentId, override_limit: bool) -> Result<Task> {
     let id = &task.id;
     let owned = task.owner.as_ref() == Some(agent);
     // Stored only on blocked tasks and only when not blank.
@@ -2231,7 +2465,7 @@ fn resume(cx: &mut Ctx<'_>, task: &Task, agent: &AgentId) -> Result<Task> {
     }
     check_not_before(cx, task)?;
     check_wait_for_device(task)?;
-    update(
+    update_inner(
         cx,
         id,
         Some(agent),
@@ -2266,27 +2500,52 @@ fn resume(cx: &mut Ctx<'_>, task: &Task, agent: &AgentId) -> Result<Task> {
             wait_for_device: None,
         },
         false,
+        override_limit,
     )
 }
 
-/// Records a refused claim for the stats (the refused transaction itself rolled back).
-pub(crate) fn record_refusal(cx: &mut Ctx<'_>, id: &TaskId, agent: &AgentId) -> Result<()> {
+/// Records a refused or held claim in `claim_refusals` (Trail Rule: time, cause, agent, task,
+/// and kind `'refused'`, `'take_refused'`, or `'held'`). For refused claims the claim
+/// transaction itself rolled back, so the API handler calls this in its own write transaction.
+pub(crate) fn record_refusal(
+    cx: &mut Ctx<'_>,
+    id: &TaskId,
+    agent: &str,
+    cause: &str,
+    kind: &str,
+) -> Result<()> {
     cx.db.execute(
-        "INSERT INTO claim_refusals (task, agent, at) VALUES (?1, ?2, ?3)",
-        params![id.as_str(), agent.as_str(), cx.now_ms()],
+        "INSERT INTO claim_refusals (task, agent, at, cause, kind) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![id.as_str(), agent, cx.now_ms(), cause, kind],
     )?;
     Ok(())
+}
+
+/// Resolves the agent label for a `PATCH /v1/tasks/{id}` refusal when a user session sends
+/// no `X-Board-Agent` header and no `owner`: prefers the task's current owner, else `"user"`.
+pub(crate) fn task_owner_or_user(cx: &Ctx<'_>, id: &TaskId) -> String {
+    cx.db
+        .query_row(
+            "SELECT owner FROM tasks WHERE id = ?1",
+            [id.as_str()],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .flatten()
+        .unwrap_or_else(|| "user".to_owned())
 }
 
 /// Takes a task whose owner is stale, whose owner the caller stands in for
 /// ([`acts_for_owner`]), or whose owner qualifies for interactive recovery. When nobody owns
 /// the task, delegates to [`claim`] so every claim/resume guard applies and `task_claimed`
 /// (or `task_updated` on resume) is emitted rather than `task_taken`.
-pub(crate) fn take(cx: &mut Ctx<'_>, id: &TaskId, agent: &AgentId) -> Result<Task> {
+pub(crate) fn take(cx: &mut Ctx<'_>, id: &TaskId, agent: &AgentId, by_user: bool) -> Result<Task> {
     touch_agent(cx, agent)?;
     let task = get_task(cx, id)?;
     let Some(owner) = task.owner.clone() else {
-        return claim(cx, id, agent, false, None);
+        return claim(cx, id, agent, false, None, false, by_user);
     };
     if owner == *agent {
         return Ok(task);
@@ -2336,6 +2595,10 @@ pub(crate) fn take(cx: &mut Ctx<'_>, id: &TaskId, agent: &AgentId) -> Result<Tas
         check_wait_for_device(&task)?;
     }
     if status == TaskStatus::Doing {
+        let board = get_board_uncounted(cx, &task.board)?;
+        if let Some((cause, next)) = board_paused_hold(&board) {
+            return Err(refused(cause, next));
+        }
         // A stale owner's review task whose work is finished needs no take, and no room.
         check_doing_limit(cx, agent, id).map_err(|e| match e {
             Error::Api(mut e) if task.status == TaskStatus::Review && task.owner_stale => {
@@ -2348,6 +2611,18 @@ pub(crate) fn take(cx: &mut Ctx<'_>, id: &TaskId, agent: &AgentId) -> Result<Tas
             }
             e => e,
         })?;
+        if task.status != TaskStatus::Doing
+            && let Some((cause, next)) = board_limit_hold(
+                cx,
+                &board,
+                agent,
+                Some(id),
+                task.parent.as_ref(),
+                task.expedited,
+            )?
+        {
+            return Err(refused(cause, next));
+        }
     }
     let now = cx.now_ms();
     cx.db.execute(
@@ -2494,7 +2769,23 @@ pub(crate) fn approved_take(
         ));
     }
     check_not_before(cx, &task)?;
+    let board = get_board_uncounted(cx, &task.board)?;
+    if let Some((cause, next)) = board_paused_hold(&board) {
+        return Err(refused(cause, next));
+    }
     check_doing_limit(cx, agent, id)?;
+    if task.status != TaskStatus::Doing
+        && let Some((cause, next)) = board_limit_hold(
+            cx,
+            &board,
+            agent,
+            Some(id),
+            task.parent.as_ref(),
+            task.expedited,
+        )?
+    {
+        return Err(refused(cause, next));
+    }
     let now = cx.now_ms();
     let previous_owner = task.owner.clone();
     cx.db.execute(
@@ -2623,7 +2914,21 @@ pub(crate) fn approved_accept(
         check_blockers_done(cx, &task, agent)?;
         check_not_before(cx, &task)?;
         check_wait_for_device(&task)?;
+        let board = get_board_uncounted(cx, &task.board)?;
+        if let Some((cause, next)) = board_paused_hold(&board) {
+            return Err(refused(cause, next));
+        }
         check_doing_limit(cx, agent, id)?;
+        if let Some((cause, next)) = board_limit_hold(
+            cx,
+            &board,
+            agent,
+            Some(id),
+            task.parent.as_ref(),
+            task.expedited,
+        )? {
+            return Err(refused(cause, next));
+        }
     }
 
     let priority = req.priority.unwrap_or(task.priority);
@@ -3485,6 +3790,17 @@ pub(crate) fn update(
     req: UpdateTask,
     by_user: bool,
 ) -> Result<Task> {
+    update_inner(cx, id, actor_agent, req, by_user, false)
+}
+
+fn update_inner(
+    cx: &mut Ctx<'_>,
+    id: &TaskId,
+    actor_agent: Option<&AgentId>,
+    req: UpdateTask,
+    by_user: bool,
+    override_limit: bool,
+) -> Result<Task> {
     if let Some(agent) = actor_agent {
         if by_user {
             note_agent_seen(cx, agent)?;
@@ -3933,11 +4249,29 @@ pub(crate) fn update(
         }
     }
     // A task entering doing, or changing hands in doing, counts against its owner's limit.
+    // Entering doing also passes the board's pause and `min(parallel_tasks, pace_limit)` gate.
     if let Some(worker) = owner
         .as_ref()
         .filter(|_| to == TaskStatus::Doing && (from != to || owner != task.owner))
     {
+        let entering_doing = from != TaskStatus::Doing;
+        let board = if entering_doing && !override_limit {
+            Some(get_board_uncounted(cx, &task.board)?)
+        } else {
+            None
+        };
+        if let Some(ref board) = board
+            && let Some((cause, next)) = board_paused_hold(board)
+        {
+            return Err(refused(cause, next));
+        }
         check_owner_doing_limit(cx, worker, actor_agent, id)?;
+        if let Some(ref board) = board
+            && let Some((cause, next)) =
+                board_limit_hold(cx, board, worker, Some(id), task.parent.as_ref(), expedited)?
+        {
+            return Err(refused(cause, next));
+        }
     }
     // Validation let a reason through only with a drop. It is kept even when the task was
     // already dropped and nothing else changes, so a reason sent late is not lost. When called
@@ -4089,6 +4423,9 @@ pub(crate) fn update(
     if to != from {
         payload["from"] = serde_json::json!(from);
         payload["to"] = serde_json::json!(to);
+        if to == TaskStatus::Doing && override_limit {
+            payload["override_limit"] = true.into();
+        }
     }
     if let Some(reason) = &user_drop_reason {
         payload["reason"] = serde_json::json!(reason);

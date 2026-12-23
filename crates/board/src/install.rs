@@ -91,11 +91,11 @@ const CLAUDE_HOOKS: &[HookSpec] = &[
         matcher: Some("Bash"),
         timeout: 5,
     },
-    // Refuses a thread an agent starts through T3 while the device is at its run limit
-    // (`hook/launch.rs`); the timeout covers T3 listing the device's threads.
+    // Refuses a thread or subagent an agent starts while a board is paused or the device is
+    // at its run limit (`hook/launch.rs`); the timeout covers T3 listing the device's threads.
     HookSpec {
         event: HookEvent::PreToolUse,
-        matcher: Some("mcp__.*__(delegate_task|t3_thread_launch|create_threads)"),
+        matcher: Some("Agent|mcp__.*__(delegate_task|t3_thread_launch|create_threads)"),
         timeout: 10,
     },
     HookSpec {

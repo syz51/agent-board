@@ -71,6 +71,7 @@ fn design_server() -> T {
 async fn design_scenario(t: &T) {
     // Registering after the board exists joins it.
     t.board("factory", &[DOTFILES]).await;
+    t.set_parallel_tasks("factory", 4).await;
     t.register(ME, Some(DOTFILES), Some("t3/board-hooks")).await;
     t.register_as(B, "codex", Some(DOTFILES), Some("main"))
         .await;
@@ -377,6 +378,7 @@ async fn answered_ask_on_blocked_task_alerts_answer_task_show_and_resume_call() 
     t.register("t3:alpha", Some(REPO), None).await;
     t.register("t3:beta", Some(REPO), None).await;
     t.board("factory", &[REPO]).await;
+    t.set_parallel_tasks("factory", 2).await;
 
     // 1. Blocked task owned by the asker: answering leaves it blocked, carries the answer,
     //    points to task_show <id>, and names task_update <id> status=doing.
@@ -655,6 +657,7 @@ async fn answered_ask_on_blocked_task_alerts_answer_task_show_and_resume_call() 
 async fn tasks_filed_under_mine_alert_me() {
     let t = T::new();
     t.board("factory", &[REPO]).await;
+    t.set_parallel_tasks("factory", 2).await;
     for agent in ["t3:coord", "t3:child", "t3:other"] {
         t.register(agent, Some(REPO), None).await;
     }
@@ -956,6 +959,7 @@ fn log_events(t: &T, n: u32, actor: &str, kind: &str, task: &str, payload: &str)
 /// (blocker, mine).
 async fn blocked_on_peer(t: &T) -> (String, String) {
     t.board("factory", &[REPO]).await;
+    t.set_parallel_tasks("factory", 2).await;
     t.register(ME, Some(REPO), None).await;
     t.register(B, Some(REPO), None).await;
     let blocker = t.task(B, "factory", "Blocker").await;
@@ -2329,6 +2333,7 @@ async fn autopilot_board(t: &T, coordinator: &str) {
         Some(json!({ "slug": "auto", "title": "Auto", "autopilot": true, "repos": [REPO] })),
     )
     .await;
+    t.set_parallel_tasks("auto", 4).await;
     renew_lease(t, coordinator).await;
 }
 
@@ -2417,6 +2422,7 @@ async fn an_owner_or_delegate_waiting_for_a_usage_limit_reset_is_not_away() {
     let (owner, child) = ("t3:alpha", "t3:child");
     t.register(owner, Some(REPO), None).await;
     t.board("factory", &[REPO]).await;
+    t.set_parallel_tasks("factory", 2).await;
     let id = t.task(owner, "factory", "Limited").await;
     assert!(t.claim(owner, &id).await.0.is_success());
 

@@ -851,7 +851,13 @@ async fn handle(
             return Ok(reply);
         }
         if launch::is_launch(input) {
-            return launch::check(&home, runtime, explicit_agent, input).await;
+            let reply = launch::check(&home, runtime, explicit_agent, input).await?;
+            if reply != Reply::Nothing {
+                return Ok(reply);
+            }
+            if !(runtime == Runtime::Antigravity && input["tool_name"] == "invoke_subagent") {
+                return Ok(Reply::Nothing);
+            }
         }
         if hooks_disabled {
             return Ok(Reply::Nothing);
@@ -2387,7 +2393,7 @@ fn paused_boards(snap: &Snapshot) -> Vec<board_proto::BoardSlug> {
 
 /// Path to T3 Code's `statev2.sqlite`: explicit `[schedules].t3_state_db`, else
 /// `$T3CODE_HOME/userdata/statev2.sqlite`, else `~/.t3/userdata/statev2.sqlite`.
-fn t3_state_db_path(config: &Config) -> Option<PathBuf> {
+pub(super) fn t3_state_db_path(config: &Config) -> Option<PathBuf> {
     if let Some(path) = config
         .schedules
         .as_ref()
@@ -2859,7 +2865,7 @@ async fn nested_session(
 
 /// The directory a hook's tool call runs in: the payload's non-empty `cwd`, else this
 /// process's working directory.
-fn input_cwd(input: &Value) -> PathBuf {
+pub(super) fn input_cwd(input: &Value) -> PathBuf {
     input["cwd"]
         .as_str()
         .map(str::trim)
@@ -3825,6 +3831,7 @@ impl Hook<'_> {
     /// next heartbeat. The subagent gets the lines it can use ([`subagent_alerts`]).
     fn keep(&mut self, snap: Snapshot) -> Result<String> {
         self.local.held = !snap.held_by.is_empty();
+        self.local.held_by = paused_boards(&snap);
         self.local.held_since = snap.held_since;
         if self.subagent.is_some() {
             self.local.subagent_seq = Some(snap.seq);
@@ -4148,6 +4155,7 @@ impl Hook<'_> {
             // `hold_told`, or advancing `seq` past undelivered alerts.
             let snap = self.fetch(kind).await?;
             self.local.held = !snap.held_by.is_empty();
+            self.local.held_by = paused_boards(&snap);
             self.local.held_since = snap.held_since;
             if self.local.halted() {
                 let cause = hold_cause(&snap);
@@ -4219,6 +4227,7 @@ impl Hook<'_> {
                         self.local.turn_started = None;
                         self.local.end_turn_hold();
                         self.local.held = true;
+                        self.local.held_by = paused_boards(&snap);
                         self.local.held_since = snap.held_since;
                         return Ok(Reply::Halt(format!(
                             "{} (recorded in {})",

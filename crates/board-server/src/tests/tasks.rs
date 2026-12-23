@@ -17,6 +17,10 @@ async fn setup_with(configure: impl FnOnce(&mut crate::ServerConfig)) -> T {
     t.register(A, Some(REPO), Some("main")).await;
     t.register(B, Some(REPO), Some("main")).await;
     t.board("factory", &[REPO]).await;
+    let max_doing = t.state.settings().max_doing_per_agent;
+    if max_doing > 1 {
+        t.set_parallel_tasks("factory", max_doing).await;
+    }
     t
 }
 
@@ -68,6 +72,7 @@ async fn every_status_change_follows_the_table() {
     let t = T::with(|c| c.defaults.max_doing_per_agent = 100);
     t.register(A, Some(REPO), Some("main")).await;
     t.board("factory", &[REPO]).await;
+    t.set_parallel_tasks("factory", 100).await;
     use TaskStatus::*;
     let all = [Open, Doing, Blocked, Review, Done, Dropped];
     let expected_allowed = [
@@ -1603,6 +1608,7 @@ async fn done_take(t: &T, agent: &str, task: &str, evidence: Value) -> (u16, Val
 #[tokio::test]
 async fn done_with_take_closes_a_stale_owners_review_task_outside_the_doing_limit() {
     let t = setup_with(|c| c.defaults.max_doing_per_agent = 1).await;
+    t.set_parallel_tasks("factory", 2).await;
     let reviewed = task_in(&t, TaskStatus::Review).await;
     let parked = task_in(&t, TaskStatus::Blocked).await;
     let closed = task_in(&t, TaskStatus::Done).await;
@@ -3122,6 +3128,7 @@ async fn patch_as(t: &T, agent: &str, user: bool, task: &str, mut body: Value) -
 #[tokio::test]
 async fn an_owner_hands_a_task_to_the_agent_that_finishes_it() {
     let t = setup().await;
+    t.set_parallel_tasks("factory", 2).await;
     let id = task_in(&t, TaskStatus::Doing).await;
 
     let (s, v) = patch_as(&t, A, false, &id, json!({ "owner": B })).await;
@@ -3981,6 +3988,7 @@ fn verdict_accept_note_matching_handles_case_boundaries_and_utf8() {
 #[tokio::test]
 async fn the_task_list_narrows_to_a_parents_children_with_their_statuses() {
     let t = setup().await;
+    t.set_parallel_tasks("factory", 2).await;
     t.board("other", &[]).await;
     let parent = t.task(A, "factory", "Umbrella").await;
     let child = |title: &'static str, priority: &'static str| json!({ "board": "factory", "title": title, "parent": parent, "priority": priority });
@@ -4477,6 +4485,7 @@ async fn delegation(t: &T) {
 #[tokio::test]
 async fn the_creator_or_a_delegating_parent_takes_an_ended_childs_task_at_once() {
     let t = setup().await;
+    t.set_parallel_tasks("factory", 4).await;
     delegation(&t).await;
     let ids = [
         childs_task(&t).await,
@@ -4546,6 +4555,7 @@ async fn the_creator_or_a_delegating_parent_takes_an_ended_childs_task_at_once()
 #[tokio::test]
 async fn a_delegating_parent_closes_moves_or_hands_back_an_ended_childs_task() {
     let t = setup().await;
+    t.set_parallel_tasks("factory", 4).await;
     delegation(&t).await;
     // The parent works on its own task meanwhile, so taking a task into doing hits its
     // doing limit; closing, moving and handing over do not need the take.
@@ -4712,6 +4722,7 @@ async fn the_creator_releases_hands_over_or_closes_an_ended_owners_task() {
 #[tokio::test]
 async fn nobody_stands_in_while_the_owner_may_come_back() {
     let t = setup().await;
+    t.set_parallel_tasks("factory", 4).await;
     delegation(&t).await;
     let grandchild = "t3:thread:delegated-task:c1-g1";
     let [delegating, limited] = [childs_task(&t).await, childs_task(&t).await];
@@ -4763,6 +4774,7 @@ async fn idle_session(t: &T, agent: &str) {
 #[tokio::test]
 async fn a_delegating_parent_acts_for_an_idle_childs_task() {
     let t = setup().await;
+    t.set_parallel_tasks("factory", 4).await;
     delegation(&t).await;
     // The parent works on its own task meanwhile, so taking into doing hits its doing limit;
     // closing, moving, releasing and handing over still work without a take.
@@ -4931,6 +4943,7 @@ async fn a_delegating_parent_acts_for_an_idle_childs_task() {
 #[tokio::test]
 async fn idle_stand_in_refuses_creator_unrelated_paused_and_delegating_child() {
     let t = setup().await;
+    t.set_parallel_tasks("factory", 4).await;
     delegation(&t).await;
     let id = childs_task(&t).await;
 
@@ -8637,6 +8650,7 @@ async fn take_unowned_parked_closed_and_proposal_tasks_follow_claim_guards() {
 #[tokio::test]
 async fn done_claims_and_closes_unowned_task_without_doing_limit() {
     let t = setup_with(|c| c.defaults.max_doing_per_agent = 1).await;
+    t.set_parallel_tasks("factory", 2).await;
     t.register(B, Some(REPO), None).await;
 
     // 1. Open, ready, unowned task: done claims and closes it in one transaction,
@@ -9084,6 +9098,7 @@ async fn done_refuses_unclaimable_unowned_tasks_and_keeps_403_for_other_owners()
 #[tokio::test]
 async fn list_tasks_filters_by_comma_separated_statuses_with_accurate_pagination() {
     let t = setup().await;
+    t.set_parallel_tasks("factory", 2).await;
     let open_p1 = t
         .task_with(
             A,
@@ -9303,6 +9318,7 @@ async fn claim_with_accept_atomically_accepts_for_non_proposer_and_refuses_propo
     t.register(B, None, None).await;
     t.register(c, None, None).await;
     t.board("factory", &[]).await;
+    t.set_parallel_tasks("factory", 2).await;
 
     let prop = t
         .task_with(
@@ -9818,4 +9834,783 @@ async fn task_body_starting_like_proposal_without_prefix_is_refused() {
         )
         .await;
     assert_eq!(s.as_u16(), 200, "{fb_patched}");
+}
+
+#[tokio::test]
+async fn parallel_tasks_and_pace_limit_refuse_claims_and_record_trail() {
+    let t = setup().await;
+    let c = "t3:gamma";
+    t.register(c, Some(REPO), Some("main")).await;
+
+    // Default parallel_tasks=1: A claims t1, B's claim of t2 is refused naming t1.
+    let t1 = t.task(A, "factory", "First leaf").await;
+    let t2 = t.task(B, "factory", "Second leaf").await;
+    assert!(t.claim(A, &t1).await.0.is_success());
+
+    let (s, v) = t.claim(B, &t2).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (409, Some("claim_refused")),
+        "{v}"
+    );
+    let msg = v["message"].as_str().unwrap();
+    assert!(msg.contains(&t1), "refusal must name slot holder {t1}: {v}");
+    assert!(msg.contains("1/1"), "refusal must carry numbers: {v}");
+
+    // Trail Rule: claim_refusals records time, cause, agent, task, and kind='refused'.
+    let rows: Vec<(String, String, i64, String, String)> = t
+        .state
+        .db()
+        .read(t.state.now(), t.state.settings(), |cx| {
+            let mut stmt = cx
+                .db
+                .prepare("SELECT task, agent, at, cause, kind FROM claim_refusals ORDER BY id")?;
+            let out = stmt
+                .query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(out)
+        })
+        .unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].0, t2);
+    assert_eq!(rows[0].1, B);
+    assert_eq!(rows[0].2, t.state.now().timestamp_millis());
+    assert!(rows[0].3.contains(&t1), "{:?}", rows[0]);
+    assert_eq!(rows[0].4, "refused");
+
+    // Moving a blocked task to doing via PATCH is also gated and recorded.
+    let parked = t.task(B, "factory", "Blocked task").await;
+    assert!(
+        t.patch(
+            B,
+            &parked,
+            json!({ "status": "blocked", "blocked_reason": "waiting" })
+        )
+        .await
+        .0
+        .is_success()
+    );
+    let (s, v) = t.patch(B, &parked, json!({ "status": "doing" })).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (409, Some("claim_refused")),
+        "{v}"
+    );
+    assert!(v["message"].as_str().unwrap().contains(&t1), "{v}");
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM claim_refusals WHERE kind = 'refused'"),
+        2
+    );
+
+    // Weekly pace limit: raise parallel_tasks to 2, set a reserve + weekly usage past the
+    // day's soft throttle line so pace_limit becomes 1 -> B's claim of t2 is refused.
+    t.set_parallel_tasks("factory", 2).await;
+    let (s, v) = t
+        .as_user("PUT", "/v1/usage/reserve", Some(json!({ "reserve": 10.0 })))
+        .await;
+    assert!(s.is_success(), "{v}");
+    let reset = super::iso(t.state.now() + TimeDelta::days(2));
+    // Anchor at 0.0% => daily line = 45.0%, soft throttle at 36.0%.
+    t.ok(
+        "PUT",
+        "/v1/usage",
+        None,
+        Some(json!({
+            "read_at": super::iso(t.state.now()),
+            "seven_day": { "percent": 0.0, "resets_at": reset },
+        })),
+    )
+    .await;
+    t.advance(TimeDelta::hours(2));
+    // 40.0% >= 36.0% (soft throttle) and < 45.0% (line) with 0 burn rate: pace_limit = 1 of 2.
+    t.ok(
+        "PUT",
+        "/v1/usage",
+        None,
+        Some(json!({
+            "read_at": super::iso(t.state.now()),
+            "seven_day": { "percent": 40.0, "resets_at": reset },
+        })),
+    )
+    .await;
+    let (s, v) = t.claim(B, &t2).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (409, Some("claim_refused")),
+        "{v}"
+    );
+    assert!(v["message"].as_str().unwrap().contains(&t1), "{v}");
+    assert!(v["message"].as_str().unwrap().contains("pace limit"), "{v}");
+
+    // At 50.0% >= 45.0% (daily line): pace_limit = 0, so even finishing t1 leaves 0 slots.
+    assert!(t.done(A, &t1, check(0)).await.0.is_success());
+    t.advance(TimeDelta::minutes(5));
+    t.ok(
+        "PUT",
+        "/v1/usage",
+        None,
+        Some(json!({
+            "read_at": super::iso(t.state.now()),
+            "seven_day": { "percent": 50.0, "resets_at": reset },
+        })),
+    )
+    .await;
+    let (s, v) = t.claim(B, &t2).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (409, Some("claim_refused")),
+        "{v}"
+    );
+    assert!(
+        v["message"].as_str().unwrap().contains("pace limit 0"),
+        "{v}"
+    );
+}
+
+#[tokio::test]
+async fn task_with_child_in_doing_holds_no_slot() {
+    let t = setup().await;
+    let c = "t3:gamma";
+    let d = "t3:delta";
+    t.register(c, Some(REPO), Some("main")).await;
+    t.register(d, Some(REPO), Some("main")).await;
+
+    // parallel_tasks=1: A claims parent P.
+    let parent = t.task(A, "factory", "Parent").await;
+    assert!(t.claim(A, &parent).await.0.is_success());
+
+    // B claims child C under P: P gains a child in doing and holds no slot, so C takes the 1 slot.
+    let child1 = t
+        .task_with(
+            A,
+            json!({ "board": "factory", "title": "Child 1", "parent": parent }),
+        )
+        .await;
+    let (s, v) = t.claim(B, &child1).await;
+    assert!(
+        s.is_success(),
+        "claiming child of doing parent must pass: {v}"
+    );
+
+    // Now P and C1 are both in doing (1 leaf slot: C1). Claiming sibling C2 or unrelated X
+    // is refused, naming C1 (and NOT P).
+    let child2 = t
+        .task_with(
+            A,
+            json!({ "board": "factory", "title": "Child 2", "parent": parent }),
+        )
+        .await;
+    let unrelated = t.task(A, "factory", "Unrelated").await;
+    for candidate in [&child2, &unrelated] {
+        let (s, v) = t.claim(c, candidate).await;
+        assert_eq!(
+            (s.as_u16(), v["code"].as_str()),
+            (409, Some("claim_refused")),
+            "{candidate}: {v}"
+        );
+        let msg = v["message"].as_str().unwrap();
+        assert!(msg.contains(&child1), "must name leaf holder {child1}: {v}");
+        assert!(
+            !msg.contains(&parent),
+            "parent with doing child holds no slot and must not be named: {v}"
+        );
+    }
+
+    // Parking P and resuming P while C1 is still in doing succeeds (P holds 0 slots).
+    assert!(
+        t.patch(
+            A,
+            &parent,
+            json!({ "status": "blocked", "blocked_reason": "waiting on child" })
+        )
+        .await
+        .0
+        .is_success()
+    );
+    let (s, v) = t.claim(A, &parent).await;
+    assert!(
+        s.is_success(),
+        "resuming parent with child in doing adds 0 leaf slots: {v}"
+    );
+
+    // Raising parallel_tasks to 2 lets unrelated X claim the 2nd leaf slot, while Y is refused
+    // naming C1 and X (not P).
+    t.set_parallel_tasks("factory", 2).await;
+    assert!(t.claim(c, &unrelated).await.0.is_success());
+    let third = t.task(d, "factory", "Third leaf").await;
+    let (s, v) = t.claim(d, &third).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (409, Some("claim_refused")),
+        "{v}"
+    );
+    let msg = v["message"].as_str().unwrap();
+    assert!(msg.contains(&child1) && msg.contains(&unrelated), "{v}");
+    assert!(!msg.contains(&parent), "{v}");
+}
+
+#[tokio::test]
+async fn paused_board_refuses_claims_but_accepts_new_information_and_done() {
+    let t = setup().await;
+    t.board("board-feedback", &[]).await;
+    let doing_task = t.task(A, "factory", "Already running").await;
+    let open_task = t.task(B, "factory", "Waiting work").await;
+    assert!(t.claim(A, &doing_task).await.0.is_success());
+
+    // Pause the board.
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/factory",
+            Some(json!({ "status": "paused" })),
+        )
+        .await;
+    assert!(s.is_success(), "{v}");
+
+    // Claiming an open task on a paused board is refused and recorded in claim_refusals.
+    let (s, v) = t.claim(B, &open_task).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (409, Some("claim_refused")),
+        "{v}"
+    );
+    assert!(v["message"].as_str().unwrap().contains("paused"), "{v}");
+    let refusal: (String, String, i64, String, String) = t
+        .state
+        .db()
+        .read(t.state.now(), t.state.settings(), |cx| {
+            Ok(cx.db.query_row(
+                "SELECT task, agent, at, cause, kind FROM claim_refusals ORDER BY id DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(refusal.0, open_task);
+    assert_eq!(refusal.1, B);
+    assert_eq!(refusal.2, t.state.now().timestamp_millis());
+    assert!(refusal.3.contains("paused"), "{refusal:?}");
+    assert_eq!(refusal.4, "refused");
+
+    // New information and closing already-doing work always succeed on a paused board:
+    // 1. task_add (without claim)
+    let added = t
+        .ok(
+            "POST",
+            "/v1/tasks",
+            Some(B),
+            Some(json!({ "agent": B, "board": "factory", "title": "New finding task" })),
+        )
+        .await;
+    assert_eq!(added["status"], "open");
+    // 2. task_note (note, finding, decision)
+    for kind in ["note", "finding", "decision"] {
+        t.ok(
+            "POST",
+            &format!("/v1/tasks/{doing_task}/notes"),
+            Some(A),
+            Some(json!({ "agent": A, "kind": kind, "text": format!("Paused {kind}") })),
+        )
+        .await;
+    }
+    // 3. feedback
+    t.ok(
+        "POST",
+        "/v1/feedback",
+        Some(A),
+        Some(json!({ "about": "board", "text": "Paused feedback report" })),
+    )
+    .await;
+    // 4. ask_user
+    t.ok(
+        "POST",
+        "/v1/asks",
+        Some(A),
+        Some(json!({
+            "board": "factory",
+            "task": doing_task,
+            "agent": A,
+            "kind": "decision",
+            "question": "Proceed after pause?",
+            "options": ["Yes", "No"],
+        })),
+    )
+    .await;
+    // 5. handoff_set
+    t.ok(
+        "PUT",
+        &format!("/v1/agents/{A}/handoff"),
+        Some(A),
+        Some(json!({ "now": "paused mid-turn", "next": "finish checks", "blockers": "" })),
+    )
+    .await;
+    // 6. task_done of a task already in doing
+    let (s, done) = t.done(A, &doing_task, check(0)).await;
+    assert!(s.is_success(), "{done}");
+    assert_eq!(done["status"], "done");
+}
+
+#[tokio::test]
+async fn task_add_claim_true_holds_claim_and_stores_open_on_full_and_paused_boards() {
+    let t = setup().await;
+    let first = t.task(A, "factory", "Slot holder").await;
+    assert!(t.claim(A, &first).await.0.is_success());
+
+    // 1. Full board (parallel_tasks=1): B's task_add claim=true succeeds, stores open, reports
+    //    claim_held, and leaves a Trail Rule record.
+    let held_full = t
+        .ok(
+            "POST",
+            "/v1/tasks",
+            Some(B),
+            Some(json!({
+                "agent": B,
+                "board": "factory",
+                "title": "Queued while full",
+                "claim": true,
+            })),
+        )
+        .await;
+    let full_id = held_full["id"].as_str().unwrap().to_owned();
+    assert_eq!(held_full["status"], "open", "{held_full}");
+    assert_eq!(held_full["owner"], Value::Null, "{held_full}");
+    assert_eq!(held_full["ready"], true, "{held_full}");
+    let full_reason = held_full["claim_held"]
+        .as_str()
+        .expect("claim_held must report why the claim was held");
+    assert!(full_reason.contains(&first), "{held_full}");
+    assert!(full_reason.contains("parallel_tasks"), "{held_full}");
+
+    let events = events_of(&t, &full_id).await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].0, "task_created");
+    assert_eq!(events[0].1["claim_requested"], true);
+    assert_eq!(events[0].1["claim_held"], full_reason);
+    assert!(events[0].1.get("claimed").is_none());
+
+    // 2. Paused board: task_add claim=true succeeds even for an agent already in doing, stores
+    //    open, reports claim_held, and records the held claim.
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/factory",
+            Some(json!({ "status": "paused" })),
+        )
+        .await;
+    assert!(s.is_success(), "{v}");
+    let held_paused = t
+        .ok(
+            "POST",
+            "/v1/tasks",
+            Some(A),
+            Some(json!({
+                "agent": A,
+                "board": "factory",
+                "title": "Queued while paused",
+                "claim": true,
+            })),
+        )
+        .await;
+    let paused_id = held_paused["id"].as_str().unwrap().to_owned();
+    assert_eq!(held_paused["status"], "open", "{held_paused}");
+    assert_eq!(held_paused["owner"], Value::Null, "{held_paused}");
+    let paused_reason = held_paused["claim_held"]
+        .as_str()
+        .expect("claim_held must report pause");
+    assert!(paused_reason.contains("paused"), "{held_paused}");
+
+    // Trail Rule: both held claims recorded in claim_refusals with time, cause, agent, task.
+    let held_rows: Vec<(String, String, i64, String, String)> = t
+        .state
+        .db()
+        .read(t.state.now(), t.state.settings(), |cx| {
+            let mut stmt = cx.db.prepare(
+                "SELECT task, agent, at, cause, kind FROM claim_refusals \
+                 WHERE kind = 'held' ORDER BY id",
+            )?;
+            let out = stmt
+                .query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(out)
+        })
+        .unwrap();
+    assert_eq!(held_rows.len(), 2, "{held_rows:?}");
+    assert_eq!(
+        (&held_rows[0].0, &held_rows[0].1, &held_rows[0].4),
+        (&full_id, &B.to_owned(), &"held".to_owned())
+    );
+    assert!(held_rows[0].3.contains(&first), "{:?}", held_rows[0]);
+    assert_eq!(
+        (&held_rows[1].0, &held_rows[1].1, &held_rows[1].4),
+        (&paused_id, &A.to_owned(), &"held".to_owned())
+    );
+    assert!(held_rows[1].3.contains("paused"), "{:?}", held_rows[1]);
+
+    // Held claims are not counted as refused claims in stats.
+    let stats = t.ok("GET", "/v1/stats?days=1", None, None).await;
+    assert_eq!(stats["claims_refused"], 0, "{stats}");
+}
+
+#[tokio::test]
+async fn user_token_override_limit_passes_one_claim_and_agent_token_cannot_set_it() {
+    let t = setup().await;
+    let c = "t3:gamma";
+    t.register(c, Some(REPO), Some("main")).await;
+
+    let t1 = t.task(A, "factory", "First").await;
+    let t2 = t.task(B, "factory", "Second").await;
+    let t3 = t.task(c, "factory", "Third").await;
+
+    // An agent token can never set override_limit, even when a slot is free.
+    let (code, err, v) = t
+        .fail(
+            "POST",
+            &format!("/v1/tasks/{t1}/claim"),
+            Some(A),
+            Some(json!({ "agent": A, "override_limit": true })),
+        )
+        .await;
+    assert_eq!((code, err.as_str()), (403, "forbidden"), "{v}");
+
+    // Fill the 1 slot with t1.
+    assert!(t.claim(A, &t1).await.0.is_success());
+
+    // Ordinary claim of t2 is refused.
+    let (s, v) = t.claim(B, &t2).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (409, Some("claim_refused")),
+        "{v}"
+    );
+
+    // User token with override_limit=true lets B's one claim of t2 pass over parallel_tasks=1.
+    let bearer = format!("Bearer {}", t.user_token);
+    let (s, claimed) = t
+        .send(
+            "POST",
+            &format!("/v1/tasks/{t2}/claim"),
+            &[("authorization", bearer.as_str()), ("x-board-agent", B)],
+            Some(json!({ "agent": B, "override_limit": true })),
+        )
+        .await;
+    assert!(s.is_success(), "{claimed}");
+    assert_eq!(claimed["status"], "doing");
+    assert_eq!(claimed["owner"], B);
+    let events = events_of(&t, &t2).await;
+    let claim_ev = events
+        .iter()
+        .find(|(ty, _)| ty == "task_claimed")
+        .expect("task_claimed event");
+    assert_eq!(claim_ev.1["override_limit"], true);
+
+    // Override applies to one claim only: C's claim of t3 without override is refused naming t1, t2.
+    let (s, v) = t.claim(c, &t3).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (409, Some("claim_refused")),
+        "{v}"
+    );
+    let msg = v["message"].as_str().unwrap();
+    assert!(msg.contains(&t1) && msg.contains(&t2), "{v}");
+}
+
+#[tokio::test]
+async fn approved_take_and_approved_accept_enforce_pause_and_limit_and_record_refusals() {
+    let t = setup().await;
+    // Create a scoped --approver device token (not a full --user token) to cover both paths.
+    let created = t
+        .as_user(
+            "POST",
+            "/v1/admin/devices",
+            Some(json!({ "name": "mac-approver", "approver": true })),
+        )
+        .await;
+    assert!(created.0.is_success(), "{:?}", created);
+    let approver_bearer = format!("Bearer {}", created.1["token"].as_str().unwrap());
+    let approver_b = [
+        ("authorization", approver_bearer.as_str()),
+        ("x-board-agent", B),
+    ];
+
+    let holder = t.task(A, "factory", "Holds the 1 slot").await;
+    let open_task = t.task(A, "factory", "Second task for approved-take").await;
+    let proposal = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Proposal: test approved-accept gate",
+                "body": "Proposal: verify pause and limit gate on approved-accept",
+                "priority": "p2",
+            }),
+        )
+        .await;
+    let proposal_no_claim = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Proposal: accept without claim while paused",
+                "body": "Proposal: stays open when accepted without claim on paused board",
+                "priority": "p2",
+            }),
+        )
+        .await;
+
+    // 1. Full board (parallel_tasks=1, holder in doing):
+    assert!(t.claim(A, &holder).await.0.is_success());
+
+    // approved-take on a non-doing task is refused with 409 claim_refused naming holder.
+    let (s, v) = t
+        .send(
+            "POST",
+            &format!("/v1/tasks/{open_task}/approved-take"),
+            &approver_b,
+            Some(json!({ "said": "take it" })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (409, Some("claim_refused")),
+        "{v}"
+    );
+    assert!(v["message"].as_str().unwrap().contains(&holder), "{v}");
+
+    // approved-accept with claim=true is refused with 409 claim_refused naming holder and
+    // leaves the proposal unaccepted (auto=false, status=open).
+    let (s, v) = t
+        .send(
+            "POST",
+            &format!("/v1/tasks/{proposal}/approved-accept"),
+            &approver_b,
+            Some(json!({ "said": "accept and claim it", "claim": true })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (409, Some("claim_refused")),
+        "{v}"
+    );
+    assert!(v["message"].as_str().unwrap().contains(&holder), "{v}");
+    let unchanged = t.get_task(&proposal).await;
+    assert_eq!(unchanged["status"], "open");
+    assert_eq!(unchanged["auto"], false);
+
+    // 2. Paused board: both approved-take (even on a task already in doing) and
+    //    approved-accept(claim=true) are refused with 409 claim_refused naming paused.
+    //    approved-accept(claim=false) still succeeds (keeps new decisions without starting work).
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/factory",
+            Some(json!({ "status": "paused" })),
+        )
+        .await;
+    assert!(s.is_success(), "{v}");
+
+    // Mark A idle so active-owner check would not mask the paused-board refusal.
+    t.ok(
+        "POST",
+        &format!("/v1/agents/{A}/state"),
+        Some(A),
+        Some(json!({ "state": "idle" })),
+    )
+    .await;
+
+    let (s, v) = t
+        .send(
+            "POST",
+            &format!("/v1/tasks/{holder}/approved-take"),
+            &approver_b,
+            Some(json!({ "said": "take holder while paused" })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (409, Some("claim_refused")),
+        "{v}"
+    );
+    assert!(v["message"].as_str().unwrap().contains("paused"), "{v}");
+
+    let (s, v) = t
+        .send(
+            "POST",
+            &format!("/v1/tasks/{proposal}/approved-accept"),
+            &approver_b,
+            Some(json!({ "said": "accept and claim while paused", "claim": true })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (409, Some("claim_refused")),
+        "{v}"
+    );
+    assert!(v["message"].as_str().unwrap().contains("paused"), "{v}");
+
+    let (s, accepted) = t
+        .send(
+            "POST",
+            &format!("/v1/tasks/{proposal_no_claim}/approved-accept"),
+            &approver_b,
+            Some(json!({ "said": "accept without claiming", "claim": false })),
+        )
+        .await;
+    assert!(s.is_success(), "{accepted}");
+    assert_eq!(accepted["status"], "open");
+    assert_eq!(accepted["auto"], true);
+
+    // Trail Rule: all 4 refusals (2 take_refused, 2 refused) are recorded in claim_refusals.
+    let rows: Vec<(String, String, i64, String, String)> = t
+        .state
+        .db()
+        .read(t.state.now(), t.state.settings(), |cx| {
+            let mut stmt = cx
+                .db
+                .prepare("SELECT task, agent, at, cause, kind FROM claim_refusals ORDER BY id")?;
+            let out = stmt
+                .query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(out)
+        })
+        .unwrap();
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    assert_eq!(
+        (&rows[0].0, &rows[0].1, &rows[0].4),
+        (&open_task, &B.to_owned(), &"take_refused".to_owned())
+    );
+    assert!(rows[0].3.contains(&holder), "{:?}", rows[0]);
+    assert_eq!(
+        (&rows[1].0, &rows[1].1, &rows[1].4),
+        (&proposal, &B.to_owned(), &"refused".to_owned())
+    );
+    assert!(rows[1].3.contains(&holder), "{:?}", rows[1]);
+    assert_eq!(
+        (&rows[2].0, &rows[2].1, &rows[2].4),
+        (&holder, &B.to_owned(), &"take_refused".to_owned())
+    );
+    assert!(rows[2].3.contains("paused"), "{:?}", rows[2]);
+    assert_eq!(
+        (&rows[3].0, &rows[3].1, &rows[3].4),
+        (&proposal, &B.to_owned(), &"refused".to_owned())
+    );
+    assert!(rows[3].3.contains("paused"), "{:?}", rows[3]);
+
+    // 3. After resuming the full board, approved-take on `holder` (already in `doing` with A
+    //    idle) transfers the existing slot rather than consuming a new one, matching `take`.
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/factory",
+            Some(json!({ "status": "active" })),
+        )
+        .await;
+    assert!(s.is_success(), "{v}");
+    let (s, taken) = t
+        .send(
+            "POST",
+            &format!("/v1/tasks/{holder}/approved-take"),
+            &approver_b,
+            Some(json!({ "said": "take over the doing task now" })),
+        )
+        .await;
+    assert!(s.is_success(), "{taken}");
+    assert_eq!(taken["status"], "doing");
+    assert_eq!(taken["owner"], B);
+}
+
+#[tokio::test]
+async fn user_session_patch_to_doing_records_claim_refusal_trail() {
+    let t = setup().await;
+    let first = t.task(A, "factory", "Holds slot").await;
+    let parked = t.task(B, "factory", "Parked in review").await;
+
+    // Move `parked` to doing -> review while a slot is available.
+    assert!(t.claim(B, &parked).await.0.is_success());
+    let ver = t.get_task(&parked).await["version"].as_i64().unwrap();
+    t.ok(
+        "PATCH",
+        &format!("/v1/tasks/{parked}"),
+        Some(B),
+        Some(json!({ "agent": B, "version": ver, "status": "review" })),
+    )
+    .await;
+
+    // Now A takes the 1 slot on factory.
+    assert!(t.claim(A, &first).await.0.is_success());
+
+    // User session (no X-Board-Agent header -> resolve_task_actor returns None) tries to
+    // move `parked` to doing via PATCH with `owner: B` on the full board.
+    let ver = t.get_task(&parked).await["version"].as_i64().unwrap();
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            &format!("/v1/tasks/{parked}"),
+            Some(json!({ "version": ver, "status": "doing", "owner": B })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (409, Some("claim_refused")),
+        "{v}"
+    );
+
+    // Pause the board and retry via user session: also refused and recorded.
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/factory",
+            Some(json!({ "status": "paused" })),
+        )
+        .await;
+    assert!(s.is_success(), "{v}");
+
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            &format!("/v1/tasks/{parked}"),
+            Some(json!({ "version": ver, "status": "doing", "owner": B })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (409, Some("claim_refused")),
+        "{v}"
+    );
+
+    let rows: Vec<(String, String, i64, String, String)> = t
+        .state
+        .db()
+        .read(t.state.now(), t.state.settings(), |cx| {
+            let mut stmt = cx
+                .db
+                .prepare("SELECT task, agent, at, cause, kind FROM claim_refusals ORDER BY id")?;
+            let out = stmt
+                .query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(out)
+        })
+        .unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(
+        (&rows[0].0, &rows[0].1, &rows[0].4),
+        (&parked, &B.to_owned(), &"refused".to_owned())
+    );
+    assert!(rows[0].2 > 0 && rows[0].3.contains(&first), "{:?}", rows[0]);
+    assert_eq!(
+        (&rows[1].0, &rows[1].1, &rows[1].4),
+        (&parked, &B.to_owned(), &"refused".to_owned())
+    );
+    assert!(
+        rows[1].2 > 0 && rows[1].3.contains("paused"),
+        "{:?}",
+        rows[1]
+    );
 }

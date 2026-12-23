@@ -298,6 +298,25 @@ impl T {
         .await
     }
 
+    /// Sets `parallel_tasks` on `slug` (via user PATCH when within `1..=PARALLEL_TASKS_MAX`,
+    /// or direct SQL for matrix tests that configure a higher test-only doing limit).
+    pub async fn set_parallel_tasks(&self, slug: &str, n: u32) {
+        if n <= board_proto::PARALLEL_TASKS_MAX {
+            let (s, v) = self
+                .as_user(
+                    "PATCH",
+                    &format!("/v1/boards/{slug}"),
+                    Some(json!({ "parallel_tasks": n })),
+                )
+                .await;
+            assert!(s.is_success(), "{v}");
+        } else {
+            self.exec(&format!(
+                "UPDATE boards SET parallel_tasks = {n} WHERE slug = '{slug}'"
+            ));
+        }
+    }
+
     /// Creates a task and returns its id.
     pub async fn task(&self, agent: &str, board: &str, title: &str) -> String {
         self.task_with(agent, json!({ "board": board, "title": title }))

@@ -1541,6 +1541,11 @@ pub struct Task {
     /// when unset or from older servers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_for_device: Option<DeviceName>,
+    /// Set on `POST /v1/tasks` when `claim=true` was requested on a paused or full board:
+    /// the task was stored as `open` and this explains why the claim was held. Absent on
+    /// all other responses and from servers that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_held: Option<String>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -2131,6 +2136,14 @@ mod tests {
         // An older server sends no `expedited`; it defaults to false and round-trips as bool.
         assert!(!read.expedited);
         assert_eq!(serde_json::to_value(&read).unwrap()["expedited"], false);
+        // An older server sends no `claim_held`; it defaults to None and is omitted when None.
+        assert_eq!(read.claim_held, None);
+        assert!(
+            serde_json::to_value(&read)
+                .unwrap()
+                .get("claim_held")
+                .is_none()
+        );
     }
 
     #[test]
