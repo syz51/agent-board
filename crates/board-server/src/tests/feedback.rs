@@ -3523,3 +3523,232 @@ async fn reresolving_a_done_declined_item_succeeds_in_one_call_and_never_opens()
     assert_eq!((code, err.as_str()), (400, "invalid_transition"), "{v}");
     assert!(v["message"].as_str().unwrap().contains("is dropped"), "{v}");
 }
+
+#[tokio::test]
+async fn board_limit_and_pause_claim_refused_gates_skip_api_errors_and_keep_claim_refusals() {
+    let t = setup().await;
+    t.board("factory", &[]).await;
+    t.set_parallel_tasks("factory", 1).await;
+
+    let t1 = t.task(A, "factory", "Slot holder").await;
+    let t2 = t.task(A, "factory", "Second task").await;
+    assert!(t.claim(A, &t1).await.0.is_success());
+
+    // 1. parallel_tasks limit refusal records claim_refusals but no api_errors / feedback.
+    let (s, v) = t.claim(B, &t2).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (409, Some("claim_refused")),
+        "{v}"
+    );
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap()
+            .contains("parallel_tasks limit"),
+        "{v}"
+    );
+    assert_eq!(t.count("SELECT COUNT(*) FROM api_errors"), 0);
+    assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 0);
+    assert_eq!(t.count("SELECT COUNT(*) FROM claim_refusals"), 1);
+
+    // 2. Pace limit (pace_limit = 1 of 2 and pace_limit = 0) records no api_errors.
+    t.set_parallel_tasks("factory", 2).await;
+    let (s, v) = t
+        .as_user("PUT", "/v1/usage/reserve", Some(json!({ "reserve": 10.0 })))
+        .await;
+    assert!(s.is_success(), "{v}");
+    let reset = super::iso(t.state.now() + TimeDelta::days(2));
+    t.ok(
+        "PUT",
+        "/v1/usage",
+        None,
+        Some(json!({
+            "read_at": super::iso(t.state.now()),
+            "seven_day": { "percent": 0.0, "resets_at": reset },
+        })),
+    )
+    .await;
+    t.advance(TimeDelta::hours(2));
+    t.ok(
+        "PUT",
+        "/v1/usage",
+        None,
+        Some(json!({
+            "read_at": super::iso(t.state.now()),
+            "seven_day": { "percent": 40.0, "resets_at": reset },
+        })),
+    )
+    .await;
+    let (s, v) = t.claim(B, &t2).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (409, Some("claim_refused")),
+        "{v}"
+    );
+    assert!(v["message"].as_str().unwrap().contains("pace limit"), "{v}");
+    assert_eq!(t.count("SELECT COUNT(*) FROM api_errors"), 0);
+
+    // Pace limit 0 ("board factory is held by ...").
+    assert!(t.done(A, &t1, check(0)).await.0.is_success());
+    t.advance(TimeDelta::minutes(5));
+    t.ok(
+        "PUT",
+        "/v1/usage",
+        None,
+        Some(json!({
+            "read_at": super::iso(t.state.now()),
+            "seven_day": { "percent": 50.0, "resets_at": reset },
+        })),
+    )
+    .await;
+    let (s, v) = t.claim(B, &t2).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (409, Some("claim_refused")),
+        "{v}"
+    );
+    assert!(v["message"].as_str().unwrap().contains("is held by"), "{v}");
+    assert_eq!(t.count("SELECT COUNT(*) FROM api_errors"), 0);
+
+    // 3. Paused board refusal records no api_errors.
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/factory",
+            Some(json!({ "status": "paused" })),
+        )
+        .await;
+    assert!(s.is_success(), "{v}");
+    let (s, v) = t.claim(B, &t2).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (409, Some("claim_refused")),
+        "{v}"
+    );
+    assert!(v["message"].as_str().unwrap().contains("is paused"), "{v}");
+    assert_eq!(t.count("SELECT COUNT(*) FROM api_errors"), 0);
+    assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 0);
+    assert!(
+        t.count("SELECT COUNT(*) FROM claim_refusals") >= 4,
+        "claim_refusals must still record every board gate refusal"
+    );
+
+    // 4. Per-agent doing limit ("you already have ... in doing") STILL inserts api_errors.
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/factory",
+            Some(json!({ "status": "active", "reserve_exempt": true })),
+        )
+        .await;
+    assert!(s.is_success(), "{v}");
+    let t3 = t.task(A, "factory", "Third task").await;
+    assert!(t.claim(B, &t2).await.0.is_success());
+    let (s, v) = t.claim(B, &t3).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (409, Some("claim_refused")),
+        "{v}"
+    );
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("you already have"),
+        "{v}"
+    );
+    assert_eq!(t.count("SELECT COUNT(*) FROM api_errors"), 1);
+}
+
+#[tokio::test]
+async fn closed_task_claim_refusals_skip_api_errors_while_other_claim_transitions_record() {
+    let t = setup().await;
+    t.board("factory", &[]).await;
+    t.set_parallel_tasks("factory", 4).await;
+
+    // 1. Claiming a done task still returns invalid_transition + reopen hint, with 0 api_errors.
+    let done_task = t.task(A, "factory", "Done task").await;
+    assert!(t.claim(A, &done_task).await.0.is_success());
+    assert!(t.done(A, &done_task, check(0)).await.0.is_success());
+    let (s, v) = t.claim(B, &done_task).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{v}"
+    );
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap()
+            .ends_with("; closed tasks cannot be claimed"),
+        "{v}"
+    );
+    assert!(v["next"].as_str().unwrap().contains("status=open"), "{v}");
+    assert_eq!(t.count("SELECT COUNT(*) FROM api_errors"), 0);
+    assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 0);
+
+    // 2. Claiming a dropped task also inserts 0 api_errors.
+    let dropped_task = t.task(A, "factory", "Dropped task").await;
+    assert!(
+        t.patch(A, &dropped_task, json!({ "status": "dropped" }))
+            .await
+            .0
+            .is_success()
+    );
+    let (s, v) = t.claim(B, &dropped_task).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{v}"
+    );
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap()
+            .ends_with("; closed tasks cannot be claimed"),
+        "{v}"
+    );
+    assert_eq!(t.count("SELECT COUNT(*) FROM api_errors"), 0);
+    assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 0);
+
+    // 3. Other invalid_transition claim errors (unaccepted proposal, blocked with another's reason)
+    //    still insert api_errors rows.
+    let proposal = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Proposal: test",
+                "body": "Proposal: test",
+                "auto": false,
+            }),
+        )
+        .await;
+    let (s, v) = t.claim(B, &proposal).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{v}"
+    );
+    assert_eq!(t.count("SELECT COUNT(*) FROM api_errors"), 1);
+
+    let blocked = t.task(A, "factory", "Blocked task").await;
+    assert!(
+        t.patch(
+            A,
+            &blocked,
+            json!({ "status": "blocked", "blocked_reason": "waiting on external check" })
+        )
+        .await
+        .0
+        .is_success()
+    );
+    let (s, v) = t.claim(B, &blocked).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{v}"
+    );
+    assert_eq!(t.count("SELECT COUNT(*) FROM api_errors"), 2);
+}

@@ -2120,14 +2120,54 @@ const EXPECTED_ERRORS: &[(ErrorCode, &str, &str)] = &[
     ),
 ];
 
+/// Routes where `board_paused_hold` and `board_limit_hold` may return `ClaimRefused`.
+const BOARD_GATE_ROUTES: &[&str] = &[
+    "POST /v1/tasks/{id}/claim",
+    "POST /v1/tasks/{id}/take",
+    "POST /v1/tasks/{id}/approved-take",
+    "POST /v1/tasks/{id}/approved-accept",
+    "PATCH /v1/tasks/{id}",
+];
+
+/// Whether a `ClaimRefused` error on `route` came from `board_paused_hold` or `board_limit_hold`
+/// (`ops/tasks.rs`). Those gates are already recorded in `claim_refusals`, so letting them fall
+/// through to `api_errors` would emit noisy per-board feedback signals.
+fn is_board_gate_refusal(route: &str, message: &str) -> bool {
+    if !BOARD_GATE_ROUTES.contains(&route) {
+        return false;
+    }
+    let Some(rest) = message.strip_prefix("board ") else {
+        return false;
+    };
+    let Some((_slug, tail)) = rest.split_once(' ') else {
+        return false;
+    };
+    tail.starts_with("is paused")
+        || tail.starts_with("is held by ")
+        || tail.starts_with("is at its pace limit ")
+        || tail.starts_with("is at its parallel_tasks limit ")
+}
+
+/// Whether an `InvalidTransition` error on `POST /v1/tasks/{id}/claim` is the intentional
+/// closed-task refusal (`"{id} is {done|dropped}; closed tasks cannot be claimed"`), which
+/// already returns an actionable reopen hint.
+fn is_closed_task_claim_refusal(code: ErrorCode, route: &str, message: &str) -> bool {
+    code == ErrorCode::InvalidTransition
+        && route == "POST /v1/tasks/{id}/claim"
+        && message.ends_with("; closed tasks cannot be claimed")
+}
+
 /// Whether an error answered to `route` (method and route template) is an expected answer,
-/// not friction: a version conflict or one of [`EXPECTED_ERRORS`]. Such errors are never
-/// recorded, so callers may skip them before doing any work to record them.
+/// not friction: a version conflict, one of [`EXPECTED_ERRORS`], a board limit/pause gate
+/// refusal, or a closed-task claim refusal. Such errors are never recorded, so callers may
+/// skip them before doing any work to record them.
 pub(crate) fn is_expected(code: ErrorCode, route: &str, message: &str) -> bool {
     code == ErrorCode::VersionConflict
         || EXPECTED_ERRORS
             .iter()
             .any(|(c, r, start)| *c == code && *r == route && message.starts_with(start))
+        || (code == ErrorCode::ClaimRefused && is_board_gate_refusal(route, message))
+        || is_closed_task_claim_refusal(code, route, message)
 }
 
 /// Cleans and bounds a target task id from a request path before storing it in
@@ -2635,6 +2675,60 @@ mod tests {
                 "POST /v1/boards/{slug}/coordinator",
                 "held by another device",
                 true,
+            ),
+            (
+                ErrorCode::ClaimRefused,
+                claim,
+                "board agent-desktop is at its parallel_tasks limit (1/1): agent-desktop-65 holds the slot",
+                true,
+            ),
+            (
+                ErrorCode::ClaimRefused,
+                claim,
+                "board agent-desktop is at its pace limit (1/1; weekly pace limit 1 of parallel_tasks=2): agent-desktop-65 holds the slot",
+                true,
+            ),
+            (
+                ErrorCode::ClaimRefused,
+                "POST /v1/tasks/{id}/take",
+                "board agent-desktop is held by weekly pace limit 0 of parallel_tasks=1",
+                true,
+            ),
+            (
+                ErrorCode::ClaimRefused,
+                "PATCH /v1/tasks/{id}",
+                "board agent-desktop is paused since 2026-12-23 03:00Z, so no task may enter doing",
+                true,
+            ),
+            (
+                ErrorCode::ClaimRefused,
+                "GET /v1/tasks/{id}",
+                "board agent-desktop is paused",
+                false,
+            ),
+            (
+                ErrorCode::InvalidTransition,
+                claim,
+                "agent-desktop-72 is done; closed tasks cannot be claimed",
+                true,
+            ),
+            (
+                ErrorCode::InvalidTransition,
+                claim,
+                "agent-desktop-72 is dropped; closed tasks cannot be claimed",
+                true,
+            ),
+            (
+                ErrorCode::InvalidTransition,
+                claim,
+                "agent-desktop-72 is a pending proposal",
+                false,
+            ),
+            (
+                ErrorCode::InvalidTransition,
+                "PATCH /v1/tasks/{id}",
+                "agent-desktop-72 is done; closed tasks cannot be claimed",
+                false,
             ),
         ];
         for (code, route, message, expected) in cases {
