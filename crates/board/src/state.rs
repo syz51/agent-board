@@ -19,6 +19,16 @@ pub struct AgentLocal {
     pub seq: Option<i64>,
     /// Last heartbeat and alert check from `PostToolUse`.
     pub last_heartbeat: Option<Timestamp>,
+    /// Last successful `UserPromptSubmit` / `PreInvocation` delta snapshot fetch on
+    /// Antigravity, used together with `last_heartbeat` to throttle redundant mid-turn
+    /// `PreInvocation` RPCs within `HEARTBEAT_EVERY`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_delta_at: Option<Timestamp>,
+    /// Set when `Stop` transitions the agent to `Idle` and cleared only after a `Running`
+    /// state update or registration succeeds on the server, so mid-turn `PreInvocation`
+    /// throttling never leaves a resumed turn stuck `Idle` on the server.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped_idle: bool,
     /// When the current turn started (`UserPromptSubmit`).
     pub turn_started: Option<Timestamp>,
     /// When the current interactive session started (`SessionStart`), used to bound
@@ -375,17 +385,38 @@ pub fn save_cached_snapshot(home: &Home, agent: &AgentId, snapshot: &Snapshot) -
     write_json(&cache_path(home, agent), snapshot)
 }
 
+/// Cached provenance of an Antigravity conversation once its first non-`SYSTEM_SDK`
+/// transcript entry has been classified (`USER_INPUT` vs inter-agent `SYSTEM_MESSAGE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AntigravityTranscriptProvenance {
+    /// Started by a `USER_INPUT` step (primary conversation).
+    Primary,
+    /// Started by an inter-agent `SYSTEM` `SYSTEM_MESSAGE` (`[Message] ... sender=<id>`).
+    Subagent,
+}
+
 /// What the hooks decided once per runtime session.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionLocal {
     /// The session runs inside another agent session, so it does not take the T3 thread
     /// id it inherited (`identity::is_nested`).
     pub nested: bool,
+    /// True when this session cache file was created before `nested_session()` ran (e.g.
+    /// to cache Antigravity subagent provenance), so a later `nested_session()` call still
+    /// runs `nested_here()` instead of trusting the default `nested: false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nested_unknown: bool,
     /// Marked when a standalone Antigravity conversation was classified as an implicit
     /// subagent via the parent's `antigravity-pids/<pid>.json` record so subsequent
     /// `PostToolUse`/`Stop`/`SessionEnd`/mid-turn hooks stay silent without re-scanning `ps`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub antigravity_subagent: bool,
+    /// Cached Antigravity transcript provenance (`Primary` vs `Subagent`) once step 0 has
+    /// been classified, so subsequent `PostToolUse`, `PreInvocation`, and `Stop` hooks do
+    /// not re-open/re-read `transcript.jsonl`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antigravity_transcript: Option<AntigravityTranscriptProvenance>,
     /// The T3 thread that delegated this session's thread, once T3 or local launch state named it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub t3_parent: Option<String>,
@@ -1360,7 +1391,9 @@ mod tests {
         assert_eq!(load_session(&home, Runtime::Claude, "s/1"), None);
         let nested = SessionLocal {
             nested: true,
+            nested_unknown: false,
             antigravity_subagent: false,
+            antigravity_transcript: Some(AntigravityTranscriptProvenance::Primary),
             t3_parent: Some("parent-1".into()),
             t3_parent_thread: None,
             t3_thread: Some("thread-1".into()),
