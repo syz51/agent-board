@@ -16,11 +16,11 @@ Authoritative configuration templates, scripts, and CLI options live in `deploy/
 ## 2. Device onboarding & externally managed settings
 
 - Provision a device token on the server (`board admin device <name> [--user | --approver]`), log in on the device (`board login --server https://board-host.your-tailnet.ts.net --device <name>`), and install runtime hooks + daemon (`board install claude --write`, `board install codex --write`, `board install launchd --write` or `systemd --write`).
-- **User home for `board approved` (`~/.agent-board-user` / `BOARD_USER_HOME`):** on agent workstations, the user home read by `board approved` should hold a scoped `--approver` token (accepted only on the `*/approved*` routes) rather than a full `--user` token, so local agents cannot point `BOARD_HOME` at that home to run untraced user commands. Existing `--user` tokens continue to work for backward compatibility, and removing a full `--user` token from a device stays the owner's choice. To replace a full `--user` token in the user home with an `--approver` token:
+- **User home for `board approved` (`~/.local/share/agent-board-user` / `BOARD_USER_HOME`):** on agent workstations, the user home read by `board approved` should hold a scoped `--approver` token (accepted only on the `*/approved*` routes) rather than a full `--user` token, so local agents cannot point `BOARD_HOME` at that home to run untraced user commands. Existing `--user` tokens continue to work for backward compatibility, and removing a full `--user` token from a device stays the owner's choice. To replace a full `--user` token in the user home with an `--approver` token:
   1. Provision a scoped approver device token as the user — either on the server host (`board admin device <device>-approver --approver`) or via `POST /v1/admin/devices` with `{"name": "<device>-approver", "approver": true}` using a `--user` token or Tailscale browser session.
   2. Replace the login in the device's user home (pipe the printed token on stdin):
      ```sh
-     BOARD_HOME=~/.agent-board-user board login --server https://board-host.your-tailnet.ts.net --device <device>-approver
+     BOARD_HOME=~/.local/share/agent-board-user board login --server https://board-host.your-tailnet.ts.net --device <device>-approver
      ```
   3. Once verified (`board approved ...`), revoke the old `--user` device token via `DELETE /v1/admin/devices/<old-user-device>` if nothing else on that device requires full user privileges.
 - Note: `board install claude --write` merges `mcpServers.board` directly into `~/.claude.json`; when dotfiles manage your agent settings, run `--check` instead of `--write` and mirror the required entries in dotfiles.
