@@ -413,7 +413,7 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "task_update",
         description: ToolDescription::Static(
-            "Change a task: status, title (aim for ~60, at most 300 characters), body (aim for ~3000, at most 32000 characters), acceptance, priority, blockers (full list), blocked_reason, auto, not_before, owner. Done uses task_done. Before a release (status open), note the steps done and file what is not in the task: a follow-up task a check requires, found work, the user's part.",
+            "Change a task: status, title (aim for ~60, at most 300 characters), body (aim for ~3000, at most 32000 characters), acceptance, priority, blockers (full list), blocked_reason, auto, not_before, owner. Done uses task_done; open to doing/review uses task_claim first. Before a release (status open), note the steps done and file what is not in the task: a follow-up task a check requires, found work, the user's part.",
         ),
         params: || {
             vec![
@@ -1875,7 +1875,7 @@ mod tests {
             // task_update also says what to file before a release to open.
             let cap = match tool.name.as_ref() {
                 "task_claim" => 800,
-                "task_update" => 380,
+                "task_update" => 420,
                 _ => 300,
             };
             assert!(description.chars().count() < cap, "{}", tool.name);
@@ -1905,10 +1905,15 @@ mod tests {
             assert!(claim.contains(fact), "{fact}");
         }
         let update = tools.iter().find(|t| t.name == "task_update").unwrap();
-        assert!(update.description.as_deref().unwrap().contains(
+        let update_desc = update.description.as_deref().unwrap();
+        assert!(update_desc.contains(
             "Before a release (status open), note the steps done and file what is not in \
              the task: a follow-up task a check requires, found work, the user's part."
         ));
+        assert!(
+            update_desc.contains("task_claim") && update_desc.contains("review"),
+            "task_update description must mention task_claim for open->doing/review: {update_desc}"
+        );
         let done = tools.iter().find(|t| t.name == "task_done").unwrap();
         assert!(
             done.description

@@ -3989,6 +3989,9 @@ fn update_inner(
                 TaskStatus::Doing if from == TaskStatus::Open => {
                     format!("claim it with task_claim {id}")
                 }
+                TaskStatus::Review if from == TaskStatus::Open => {
+                    format!("claim it with task_claim {id} first, then move it to review")
+                }
                 TaskStatus::Done => format!("mark it done with {}", done_hint(id)),
                 _ => format!(
                     "from {} it can move to: {}",

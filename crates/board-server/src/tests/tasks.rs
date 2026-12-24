@@ -120,7 +120,7 @@ async fn every_status_change_follows_the_table() {
                 assert_eq!(status.as_u16(), 400, "{from:?} -> {to:?}: {value}");
                 assert_eq!(value["code"], "invalid_transition");
                 let next = value["next"].as_str().unwrap();
-                if (from, to) == (Open, Doing) {
+                if matches!((from, to), (Open, Doing) | (Open, Review)) {
                     assert!(next.contains("task_claim"), "{next}");
                 }
                 if to == Done {
@@ -134,7 +134,7 @@ async fn every_status_change_follows_the_table() {
                             && next.contains("--artifact"),
                         "{next}"
                     );
-                } else if from != Open || to != Doing {
+                } else if !matches!((from, to), (Open, Doing) | (Open, Review)) {
                     // The hint lists exactly the moves the table allows.
                     let targets: Vec<&str> = all
                         .iter()
@@ -11662,5 +11662,22 @@ async fn doing_limit_excludes_non_direct_grandparent_in_doing() {
         (s.as_u16(), v["code"].as_str()),
         (409, Some("claim_refused")),
         "{v}"
+    );
+}
+
+#[tokio::test]
+async fn patch_open_to_review_hints_task_claim_first() {
+    let t = setup().await;
+    let id = t.task(A, "factory", "Open task").await;
+    let (s, v) = t.patch(A, &id, json!({ "status": "review" })).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{v}"
+    );
+    let next = v["next"].as_str().unwrap();
+    assert!(
+        next.contains(&format!("task_claim {id}")) && next.contains("review"),
+        "expected task_claim hint for open -> review, got: {next}"
     );
 }

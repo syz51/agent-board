@@ -4180,3 +4180,197 @@ async fn health_overview_goal_cooldowns_matches_dispatch_run_states_and_legacy_r
         0
     );
 }
+
+#[tokio::test]
+async fn sleepable_heartbeating_host_flips_asleep_on_stale_heartbeat_during_health_ttl_tail() {
+    let t = T::with(|c| {
+        c.defaults.health_feedback_enabled = true;
+        c.defaults.schedule_overdue_feedback = true;
+        c.defaults.device_stale_secs = 90;
+    });
+
+    // Register a sleepable Mac (`air`) that sends both heartbeats (90s stale) and health reports (300s TTL).
+    let (st, v) = t
+        .as_user("POST", "/v1/admin/devices", Some(json!({ "name": "air" })))
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    let (st, v) = t
+        .as_user(
+            "PATCH",
+            "/v1/admin/devices/air",
+            Some(json!({ "sleepable": true })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+
+    let t0 = t.clock.now();
+    // Health + schedules reported at t0 (ttl=300s -> expires at t0+300s).
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/air/health",
+            Some(json!({ "collector": "host", "ttl_secs": 300, "sleepable": true })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/air/schedules",
+            Some(json!({
+                "source": "launchd",
+                "jobs": [{
+                    "id": "com.syz51.disk-space-alert",
+                    "name": "disk-space-alert",
+                    "category": "monitoring",
+                    "enabled": true,
+                    "schedule_human": "Every 10m",
+                    "schedule_raw": "StartInterval=600",
+                    "expected_interval_secs": 600,
+                    "state": "ok",
+                    "last_run_at": iso(t0 - TimeDelta::seconds(542)),
+                    "next_run_at": iso(t0 + TimeDelta::seconds(58)),
+                    "last_exit_code": 0,
+                    "run_count": 1276
+                }]
+            })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+
+    // Heartbeat at t0+3s, then host goes to sleep before next_run_at (t0+58s).
+    t.advance(TimeDelta::seconds(3));
+    let (st, v) = t
+        .as_user(
+            "PUT",
+            "/v1/devices/air/heartbeat",
+            Some(json!({ "os": "macos", "arch": "arm64" })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+
+    // Advance 208s -> now = t0+211s (3s past next_run_at + 150s grace = t0+208s).
+    // Heartbeat is 208s old (> 90s device_stale_secs), while 300s health snapshot still has 89s left.
+    t.advance(TimeDelta::seconds(208));
+
+    let scheds = t
+        .ok("GET", "/v1/schedules?q=disk-space-alert", None, None)
+        .await;
+    let job = &scheds["jobs"][0];
+    assert_eq!(job["host_stale"], true, "{job:?}");
+    assert_eq!(job["host_asleep"], true, "{job:?}");
+    assert_eq!(job["state"], "ok", "{job:?}");
+
+    let overview = t.ok("GET", "/v1/health/overview?days=1", None, None).await;
+    let host = overview["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["host"] == "air")
+        .expect("air host summary");
+    assert_eq!(host["status"], "stale", "{host:?}");
+    assert_eq!(host["asleep"], true, "{host:?}");
+
+    let sweep = t.sweep_health_feedback();
+    assert!(
+        sweep.filed.is_empty(),
+        "must not file overdue while asleep: {sweep:?}"
+    );
+    assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 0);
+}
+
+#[tokio::test]
+async fn sweep_health_feedback_requires_host_contact_after_overdue_threshold() {
+    let t = T::with(|c| {
+        c.defaults.health_feedback_enabled = true;
+        c.defaults.schedule_overdue_feedback = true;
+        c.defaults.device_stale_secs = 90;
+    });
+
+    let (st, v) = t
+        .as_user("POST", "/v1/admin/devices", Some(json!({ "name": "air" })))
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    let (st, v) = t
+        .as_user(
+            "PATCH",
+            "/v1/admin/devices/air",
+            Some(json!({ "sleepable": true })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+
+    let t0 = t.clock.now();
+    // 300s interval -> grace = max(300/4, 120) = 120s. next_run_at = t0+10s -> overdue after t0+130s.
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/air/health",
+            Some(json!({ "collector": "host", "ttl_secs": 300, "sleepable": true })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    let (st, v) = t
+        .as_user(
+            "POST",
+            "/v1/hosts/air/schedules",
+            Some(json!({
+                "source": "launchd",
+                "jobs": [{
+                    "id": "com.mtgakb.log-archiver",
+                    "name": "log-archiver",
+                    "category": "maintenance",
+                    "enabled": true,
+                    "schedule_human": "Every 5m",
+                    "schedule_raw": "StartInterval=300",
+                    "expected_interval_secs": 300,
+                    "state": "ok",
+                    "last_run_at": iso(t0 - TimeDelta::seconds(290)),
+                    "next_run_at": iso(t0 + TimeDelta::seconds(10)),
+                    "last_exit_code": 0,
+                    "run_count": 2569
+                }]
+            })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+
+    // Last heartbeat at t0+60s (before overdue threshold t0+130s).
+    t.advance(TimeDelta::seconds(60));
+    let (st, v) = t
+        .as_user(
+            "PUT",
+            "/v1/devices/air/heartbeat",
+            Some(json!({ "os": "macos", "arch": "arm64" })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+
+    // Advance 80s -> now = t0+140s (10s past overdue threshold t0+130s, but heartbeat is only 80s
+    // old <= 90s stale and snapshot is 140s old <= 300s TTL). No contact has happened since t0+60s.
+    t.advance(TimeDelta::seconds(80));
+    let s1 = t.sweep_health_feedback();
+    assert!(
+        s1.filed.is_empty(),
+        "must not file overdue when latest host contact predates next_run_at + grace: {s1:?}"
+    );
+    assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 0);
+
+    // Once the host actually makes contact past next_run_at + grace (heartbeat at t0+140s),
+    // the job is confirmed overdue on a live reporting host and DOES file.
+    let (st, v) = t
+        .as_user(
+            "PUT",
+            "/v1/devices/air/heartbeat",
+            Some(json!({ "os": "macos", "arch": "arm64" })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {v}");
+    let s2 = t.sweep_health_feedback();
+    assert_eq!(
+        s2.filed.len(),
+        1,
+        "online host reporting past overdue must file: {s2:?}"
+    );
+    assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 1);
+}
