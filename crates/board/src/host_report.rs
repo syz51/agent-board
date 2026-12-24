@@ -897,7 +897,7 @@ pub fn parse_macos_vm_stat_used_gib(raw: &str) -> Option<f64> {
         .saturating_add(wired)
         .saturating_add(compressed)
         .saturating_mul(page_size);
-    (used_bytes > 0).then(|| used_bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    (used_bytes > 0).then_some(used_bytes as f64 / (1024.0 * 1024.0 * 1024.0))
 }
 
 async fn collect_tailscale_status(timeout: Duration) -> Option<HostNetworkStatus> {

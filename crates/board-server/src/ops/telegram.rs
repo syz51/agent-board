@@ -151,21 +151,6 @@ pub(crate) fn redeem(cx: &mut Ctx<'_>, code: &str, chat_id: i64) -> Result<bool>
     Ok(true)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn codes_use_the_alphabet() {
-        for _ in 0..50 {
-            let code = new_code();
-            assert_eq!(code.len(), CODE_LEN);
-            assert!(code.bytes().all(|b| ALPHABET.contains(&b)), "{code}");
-        }
-        assert_ne!(new_code(), new_code());
-    }
-}
-
 /// A task in doing or review that has gone quiet, as the stuck alert reports it.
 #[derive(Debug)]
 pub(crate) struct Stuck {
@@ -670,4 +655,19 @@ pub(crate) fn record_t3_holds(
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codes_use_the_alphabet() {
+        for _ in 0..50 {
+            let code = new_code();
+            assert_eq!(code.len(), CODE_LEN);
+            assert!(code.bytes().all(|b| ALPHABET.contains(&b)), "{code}");
+        }
+        assert_ne!(new_code(), new_code());
+    }
 }
