@@ -189,7 +189,11 @@ const TOOLS: &[ToolSpec] = &[
         params: || {
             vec![
                 ("board", board_arg("Board slug."), false),
-                ("detailed", b("Include all 7d ended agents."), false),
+                (
+                    "detailed",
+                    b("Include stale idle and all 7d ended agents."),
+                    false,
+                ),
             ]
         },
     },
@@ -1207,7 +1211,7 @@ impl BoardMcp {
             }
             "board_status" => {
                 let a: BoardArgs = parse(name, args)?;
-                ops::status(&ctx, a.board, a.detailed).await?
+                ops::status(&ctx, a.board, a.detailed, chrono::Utc::now()).await?
             }
             "task_list" => {
                 let a: ListArgs = parse(name, args)?;

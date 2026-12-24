@@ -263,7 +263,7 @@ pub enum Command {
     Status {
         #[arg(long)]
         board: Option<BoardSlug>,
-        /// Every ended agent of the last 7 days instead of the ones seen last.
+        /// Every agent of the last 7 days, including stale idle and older ended ones.
         #[arg(long)]
         detailed: bool,
     },
@@ -2153,7 +2153,9 @@ async fn dispatch(cli: Cli) -> Result<()> {
             };
             ops::admin_update_device(&ctx()?, &name, &req).await?
         }
-        Command::Status { board, detailed } => ops::status(&ctx()?, board, detailed).await?,
+        Command::Status { board, detailed } => {
+            ops::status(&ctx()?, board, detailed, chrono::Utc::now()).await?
+        }
         Command::Ls(a) => {
             let query = TaskQuery {
                 board: a.board,

@@ -48,6 +48,7 @@ fn form_body(pairs: &[(&str, &str)]) -> String {
 struct TestHarness {
     gateway_url: String,
     now: Arc<Mutex<Timestamp>>,
+    board_clock: Arc<ManualClock>,
     board_url: String,
     user_token: String,
     runner_token: String,
@@ -88,7 +89,7 @@ impl TestHarness {
         ))
         .unwrap();
         let board_clock = Arc::new(ManualClock::new(Utc::now()));
-        let state = AppState::new(db, &board_cfg, board_clock);
+        let state = AppState::new(db, &board_cfg, board_clock.clone());
         let board_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let board_addr = board_listener.local_addr().unwrap();
         let board_url = format!("http://{board_addr}");
@@ -134,6 +135,7 @@ impl TestHarness {
         Self {
             gateway_url,
             now,
+            board_clock,
             board_url,
             user_token,
             runner_token,
@@ -1679,6 +1681,175 @@ async fn board_status_mcp_http_shows_goal_and_bounds_200_ended_agents() {
             && detailed_txt.lines().count() > 200
             && !detailed_txt.contains("left out"),
         "detailed mcp-http board_status must list all 200 agents and the goal"
+    );
+}
+
+#[tokio::test]
+async fn board_status_mcp_http_hides_stale_idle_agents_unless_detailed() {
+    let h = TestHarness::start().await;
+    let (_cid, token, _refresh) = h.complete_dcr_oauth("state-status-stale-idle").await;
+
+    let board_client =
+        board::client::Client::new(&h.board_url, h.user_token.clone(), None, None).unwrap();
+    let slug: BoardSlug = "demo".parse().unwrap();
+    board_client
+        .create_board(&CreateBoard {
+            slug: slug.clone(),
+            title: "Demo Board".to_owned(),
+            goal: "Keep fleet status compact and clear.".to_owned(),
+            repos: vec!["github.com/example/demo".to_owned()],
+            autopilot: true,
+            home_devices: vec!["mac-runner".parse().unwrap()],
+            temporary: false,
+        })
+        .await
+        .unwrap();
+
+    let real_now = Utc::now();
+    // Register stale agents 2 days in the past on the server clock.
+    h.board_clock.set(real_now - TimeDelta::days(2));
+
+    let register_idle = |id: &str| {
+        let board_client = board_client.clone();
+        let slug = slug.clone();
+        let agent_id: AgentId = id.parse().unwrap();
+        async move {
+            let c = board_client.with_agent(Some(agent_id.clone()));
+            c.register(&RegisterAgent {
+                id: agent_id.clone(),
+                role: AgentRole::Worker,
+                runtime: Runtime::Antigravity,
+                device: "mac-runner".parse().unwrap(),
+                repo: None,
+                branch: None,
+                cwd: None,
+                title: None,
+                forked_from: None,
+                native_ids: Default::default(),
+            })
+            .await
+            .unwrap();
+            c.join(&slug).await.unwrap();
+            c.set_state(
+                &agent_id,
+                &board_proto::AgentStateUpdate {
+                    state: board_proto::AgentState::Idle,
+                    paused_until: None,
+                    said: None,
+                    token_usage: None,
+                    stop: None,
+                },
+            )
+            .await
+            .unwrap();
+            c
+        }
+    };
+
+    // 1 stale idle agent owning a doing task.
+    let doing_owner = register_idle("t3:idle-doing").await;
+    doing_owner
+        .create_task(&board_proto::CreateTask {
+            board: slug.clone(),
+            agent: "t3:idle-doing".parse().unwrap(),
+            title: "Active work".to_owned(),
+            body: String::new(),
+            acceptance: String::new(),
+            priority: board_proto::Priority::P2,
+            parent: None,
+            blockers: Vec::new(),
+            auto: Some(true),
+            not_before: None,
+            claim: true,
+            repo: None,
+            weight: None,
+            resource_units: None,
+            requires: Vec::new(),
+            tolerations: Vec::new(),
+            conflict_keys: Vec::new(),
+            affinity: None,
+            preferred_runner: None,
+            rank: None,
+            rank_top: false,
+            before: None,
+            after: None,
+            origin: None,
+            size: None,
+            expedited: None,
+            wait_for_device: None,
+        })
+        .await
+        .unwrap();
+    doing_owner
+        .set_state(
+            &"t3:idle-doing".parse().unwrap(),
+            &board_proto::AgentStateUpdate {
+                state: board_proto::AgentState::Idle,
+                paused_until: None,
+                said: None,
+                token_usage: None,
+                stop: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // 15 stale idle agents with no active tasks.
+    for idx in 0..15 {
+        register_idle(&format!("t3:stale-{idx:02}")).await;
+    }
+
+    // Restore server clock to now and add 1 recent idle agent.
+    h.board_clock.set(real_now);
+    register_idle("t3:idle-recent").await;
+
+    let plain = h
+        .mcp_call(
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "board_status", "arguments": {"board": "demo"}}
+            }),
+        )
+        .await;
+    assert!(
+        !plain["result"]["isError"].as_bool().unwrap_or(false),
+        "{plain}"
+    );
+    let plain_txt = plain["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        plain_txt.contains("t3:idle-doing")
+            && plain_txt.contains("t3:idle-recent")
+            && !plain_txt.contains("t3:stale-00")
+            && plain_txt.contains(
+                "left out 15 stale idle agents (seen >2h ago, no doing/blocked tasks): detailed lists every one"
+            ),
+        "{plain_txt}"
+    );
+
+    let detailed = h
+        .mcp_call(
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "board_status", "arguments": {"board": "demo", "detailed": true}}
+            }),
+        )
+        .await;
+    assert!(
+        !detailed["result"]["isError"].as_bool().unwrap_or(false),
+        "{detailed}"
+    );
+    let detailed_txt = detailed["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        detailed_txt.contains("t3:stale-00")
+            && detailed_txt.contains("t3:stale-14")
+            && !detailed_txt.contains("left out"),
+        "{detailed_txt}"
     );
 }
 

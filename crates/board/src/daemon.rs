@@ -23499,7 +23499,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
         assert!(warn.message.contains(repo) && warn.message.contains(&config_path));
 
         // `board status --board guwen` surfaces that warning.
-        let status_out = crate::ops::status(&daemon.ctx, Some(guwen.clone()), false)
+        let status_out = crate::ops::status(&daemon.ctx, Some(guwen.clone()), false, t0)
             .await
             .unwrap();
         assert!(
@@ -23532,9 +23532,10 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
             !warnings_after.boards.contains_key(&guwen),
             "warning must clear once project path is configured: {warnings_after:?}"
         );
-        let status_after = crate::ops::status(&daemon.ctx, Some(guwen), false)
-            .await
-            .unwrap();
+        let status_after =
+            crate::ops::status(&daemon.ctx, Some(guwen), false, t0 + TimeDelta::minutes(2))
+                .await
+                .unwrap();
         assert!(
             !status_after.text.contains("dispatcher warning"),
             "{}",

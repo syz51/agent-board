@@ -522,9 +522,13 @@ pub async fn snapshot(
     Ok(Output::new(text, &snap))
 }
 
-/// Agents `board status` lists unless `detailed`: every live one, then the ended ones seen
-/// last, up to this many together.
+/// Agents `board status` lists unless `detailed`: every active or recently-seen one (plus
+/// stale idle agents owning `doing`/`blocked` tasks), then the ended ones seen last, up to
+/// this many together.
 pub const STATUS_AGENTS: usize = 20;
+/// Idle agents unseen for longer than this without a `doing`/`blocked` task (and not the
+/// board's coordinator) are summarized instead of listed in default `board status`.
+pub const STATUS_IDLE_STALE_AFTER: chrono::TimeDelta = chrono::TimeDelta::hours(2);
 /// Asks `board asks` lists when the call names no limit and the asks are not the open ones:
 /// the newest.
 pub const ASKS_LIMIT_DEFAULT: usize = 50;
@@ -620,21 +624,132 @@ fn status_dispatcher_warning(
     None
 }
 
-/// Drops ended agents beyond [`STATUS_AGENTS`] (oldest `last_seen` first) when `!detailed`,
-/// returning how many ended agents were left out. Live (non-ended) agents always stay
-/// because they may own active work.
-pub(crate) fn bound_status_agents(agents: &mut Vec<board_proto::Agent>, detailed: bool) -> usize {
-    if detailed {
-        return 0;
+/// Counts of agents hidden by default `board status` when `!detailed`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct StatusAgentsLeftOut {
+    pub stale_idle: usize,
+    pub ended: usize,
+}
+
+impl StatusAgentsLeftOut {
+    pub(crate) fn total(self) -> usize {
+        self.stale_idle + self.ended
     }
+
+    pub(crate) fn is_empty(self) -> bool {
+        self.total() == 0
+    }
+}
+
+fn is_stale_idle_candidate(
+    agent: &board_proto::Agent,
+    coordinator: Option<&AgentId>,
+    stale_cutoff: Timestamp,
+) -> bool {
+    agent.state == AgentState::Idle
+        && coordinator != Some(&agent.id)
+        && agent.last_seen < stale_cutoff
+}
+
+async fn load_task_owners_for_status(
+    client: &Client,
+    board: &BoardSlug,
+    status: TaskStatus,
+) -> Result<BTreeSet<AgentId>> {
+    let mut owners = BTreeSet::new();
+    let mut after: Option<TaskId> = None;
+    loop {
+        // Query one status at a time so older servers without comma-separated `status` still work.
+        let tasks = client
+            .tasks(&TaskQuery {
+                board: Some(board.clone()),
+                status: Some(status),
+                after: after.clone(),
+                limit: Some(TASKS_LIMIT_MAX),
+                ..TaskQuery::default()
+            })
+            .await?;
+        let page_len = tasks.len();
+        let last_id = tasks.last().map(|t| t.id.clone());
+        for task in tasks {
+            if let Some(owner) = task.owner {
+                owners.insert(owner);
+            }
+        }
+        if page_len < TASKS_LIMIT_MAX as usize || last_id.is_none() || last_id == after {
+            break;
+        }
+        after = last_id;
+    }
+    Ok(owners)
+}
+
+/// Loads owners of `doing`/`blocked` tasks on `board` when default `board status` has at
+/// least one stale idle agent that might own active work. Skips the request when `detailed`,
+/// when the board has no `doing`/`blocked` tasks, or when no agent is a stale idle candidate.
+pub(crate) async fn load_status_active_task_owners(
+    client: &Client,
+    board: &Board,
+    agents: &[board_proto::Agent],
+    detailed: bool,
+    now: Timestamp,
+) -> Result<BTreeSet<AgentId>> {
+    if detailed || (board.counts.doing == 0 && board.counts.blocked == 0) {
+        return Ok(BTreeSet::new());
+    }
+    let stale_cutoff = now - STATUS_IDLE_STALE_AFTER;
+    if !agents
+        .iter()
+        .any(|a| is_stale_idle_candidate(a, board.coordinator.as_ref(), stale_cutoff))
+    {
+        return Ok(BTreeSet::new());
+    }
+    match (board.counts.doing > 0, board.counts.blocked > 0) {
+        (true, true) => {
+            let (mut doing, blocked) = tokio::try_join!(
+                load_task_owners_for_status(client, &board.slug, TaskStatus::Doing),
+                load_task_owners_for_status(client, &board.slug, TaskStatus::Blocked),
+            )?;
+            doing.extend(blocked);
+            Ok(doing)
+        }
+        (true, false) => load_task_owners_for_status(client, &board.slug, TaskStatus::Doing).await,
+        (false, true) => {
+            load_task_owners_for_status(client, &board.slug, TaskStatus::Blocked).await
+        }
+        (false, false) => Ok(BTreeSet::new()),
+    }
+}
+
+/// Drops stale idle agents (unseen for more than [`STATUS_IDLE_STALE_AFTER`], not the board
+/// coordinator, and owning no `doing`/`blocked` task) and ended agents beyond
+/// [`STATUS_AGENTS`] (oldest `last_seen` first) when `!detailed`, returning how many of each
+/// were left out.
+pub(crate) fn bound_status_agents(
+    agents: &mut Vec<board_proto::Agent>,
+    detailed: bool,
+    now: Timestamp,
+    coordinator: Option<&AgentId>,
+    active_task_owners: &BTreeSet<AgentId>,
+) -> StatusAgentsLeftOut {
+    if detailed {
+        return StatusAgentsLeftOut::default();
+    }
+    let stale_cutoff = now - STATUS_IDLE_STALE_AFTER;
+    let before_idle = agents.len();
+    agents.retain(|a| {
+        !is_stale_idle_candidate(a, coordinator, stale_cutoff) || active_task_owners.contains(&a.id)
+    });
+    let stale_idle = before_idle - agents.len();
+
     let mut ended: Vec<Timestamp> = agents
         .iter()
         .filter(|a| a.state == AgentState::Ended)
         .map(|a| a.last_seen)
         .collect();
     let keep = STATUS_AGENTS.saturating_sub(agents.len() - ended.len());
-    let more = ended.len().saturating_sub(keep);
-    if more > 0 {
+    let ended_left_out = ended.len().saturating_sub(keep);
+    if ended_left_out > 0 {
         ended.sort_unstable_by(|a, b| b.cmp(a));
         // The server's order (by handle) stays; ties at the cut go by that order, while
         // ended agents strictly newer than the cut always stay regardless of handle order.
@@ -660,18 +775,44 @@ pub(crate) fn bound_status_agents(agents: &mut Vec<board_proto::Agent>, detailed
             }
         });
     }
-    more
+    StatusAgentsLeftOut {
+        stale_idle,
+        ended: ended_left_out,
+    }
 }
 
-pub(crate) fn status_agents_left_out_line(more: usize) -> String {
-    format!("left out {more} ended agents, seen before the ones listed: detailed lists every one")
+pub(crate) fn status_agents_left_out_line(left_out: StatusAgentsLeftOut) -> String {
+    let stale_hours = STATUS_IDLE_STALE_AFTER.num_hours();
+    let plural = |n: usize| if n == 1 { "agent" } else { "agents" };
+    match (left_out.stale_idle, left_out.ended) {
+        (0, ended) => {
+            format!(
+                "left out {ended} ended agents, seen before the ones listed: detailed lists every one"
+            )
+        }
+        (stale, 0) => format!(
+            "left out {stale} stale idle {} (seen >{stale_hours}h ago, no doing/blocked tasks): detailed lists every one",
+            plural(stale)
+        ),
+        (stale, ended) => format!(
+            "left out {stale} stale idle {} (seen >{stale_hours}h ago, no doing/blocked tasks) and {ended} older ended {}: detailed lists every one",
+            plural(stale),
+            plural(ended)
+        ),
+    }
 }
 
-/// Without `detailed`, leaves out the ended agents past [`STATUS_AGENTS`] agents, the ones
-/// seen longest ago, and says how many: a board keeps every agent of the last 7 days, most
-/// of them ended child threads. An agent that is not ended may own work, so it always shows.
+/// Without `detailed`, hides stale idle agents (unseen for more than
+/// [`STATUS_IDLE_STALE_AFTER`] without a `doing`/`blocked` task) and ended agents past
+/// [`STATUS_AGENTS`], and says how many were left out. Active (`running`/`paused`),
+/// recently-seen idle, coordinator, and active-task-owning agents always show.
 /// The board goal is always shown when non-empty.
-pub async fn status(ctx: &Ctx, board: Option<BoardSlug>, detailed: bool) -> Result<Output> {
+pub async fn status(
+    ctx: &Ctx,
+    board: Option<BoardSlug>,
+    detailed: bool,
+    now: Timestamp,
+) -> Result<Output> {
     let mut lines = Vec::new();
     let me = match ctx.client.agent() {
         Some(agent) => format!("you: {agent}"),
@@ -692,12 +833,26 @@ pub async fn status(ctx: &Ctx, board: Option<BoardSlug>, detailed: bool) -> Resu
         Some(slug) => {
             let b = ctx.client.board(&slug).await?;
             let mut agents = ctx.client.agents(Some(&slug)).await?;
-            let more = bound_status_agents(&mut agents, detailed);
+            let active_task_owners =
+                load_status_active_task_owners(&ctx.client, &b, &agents, detailed, now).await?;
+            let left_out = bound_status_agents(
+                &mut agents,
+                detailed,
+                now,
+                b.coordinator.as_ref(),
+                &active_task_owners,
+            );
             lines.push(render::board_detail(&b, &agents));
             let mut json = json!({"board": b, "agents": agents});
-            if more > 0 {
-                lines.push(status_agents_left_out_line(more));
-                json["agents_left_out"] = json!(more);
+            if !left_out.is_empty() {
+                lines.push(status_agents_left_out_line(left_out));
+                json["agents_left_out"] = json!(left_out.total());
+                if left_out.stale_idle > 0 {
+                    json["stale_idle_agents_left_out"] = json!(left_out.stale_idle);
+                }
+                if left_out.ended > 0 {
+                    json["ended_agents_left_out"] = json!(left_out.ended);
+                }
             }
             if let Some(warning) = status_dispatcher_warning(ctx, &b, &warnings) {
                 lines.push(warning.format_line(None));
@@ -4313,8 +4468,14 @@ mod tests {
             .chain((30..32).map(|i| make(i, AgentState::Running, older)))
             .collect();
 
-        let left_out = bound_status_agents(&mut agents, false);
-        assert_eq!(left_out, 12);
+        let left_out = bound_status_agents(&mut agents, false, base, None, &BTreeSet::new());
+        assert_eq!(
+            left_out,
+            StatusAgentsLeftOut {
+                stale_idle: 0,
+                ended: 12,
+            }
+        );
         assert_eq!(agents.len(), STATUS_AGENTS);
         for i in 25..32 {
             let h = format!("t3:a{i:03}");
@@ -4323,6 +4484,212 @@ mod tests {
                 "expected {h} to be kept"
             );
         }
+    }
+
+    #[test]
+    fn bound_status_agents_hides_stale_idle_without_active_tasks_and_keeps_active_ones() {
+        let now: Timestamp = "2026-12-24T12:00:00Z".parse().unwrap();
+        let make = |id: &str, state: AgentState, last_seen: Timestamp| board_proto::Agent {
+            id: id.parse().unwrap(),
+            handle: id.to_owned(),
+            role: board_proto::AgentRole::Worker,
+            runtime: board_proto::Runtime::Antigravity,
+            device: "mac".parse().unwrap(),
+            repo: None,
+            branch: None,
+            cwd: None,
+            title: None,
+            forked_from: None,
+            native_ids: Default::default(),
+            boards: vec!["factory".parse().unwrap()],
+            state,
+            paused_until: None,
+            last_seen,
+            created_at: now - chrono::TimeDelta::days(5),
+        };
+
+        let coordinator_id: AgentId = "t3:coord".parse().unwrap();
+        let doing_owner_id: AgentId = "t3:doing-owner".parse().unwrap();
+        let blocked_owner_id: AgentId = "t3:blocked-owner".parse().unwrap();
+        let active_owners: BTreeSet<AgentId> = [doing_owner_id.clone(), blocked_owner_id.clone()]
+            .into_iter()
+            .collect();
+
+        let original = vec![
+            // Always kept: running and paused even if unseen for days.
+            make(
+                "t3:run-old",
+                AgentState::Running,
+                now - chrono::TimeDelta::days(3),
+            ),
+            make(
+                "t3:pause-old",
+                AgentState::Paused,
+                now - chrono::TimeDelta::days(3),
+            ),
+            // Kept: board coordinator even when idle and stale.
+            make(
+                "t3:coord",
+                AgentState::Idle,
+                now - chrono::TimeDelta::days(2),
+            ),
+            // Kept: idle seen at exact 2h boundary and 30m ago.
+            make(
+                "t3:idle-boundary",
+                AgentState::Idle,
+                now - STATUS_IDLE_STALE_AFTER,
+            ),
+            make(
+                "t3:idle-recent",
+                AgentState::Idle,
+                now - chrono::TimeDelta::minutes(30),
+            ),
+            // Kept: stale idle owning doing/blocked tasks.
+            make(
+                "t3:doing-owner",
+                AgentState::Idle,
+                now - chrono::TimeDelta::days(4),
+            ),
+            make(
+                "t3:blocked-owner",
+                AgentState::Idle,
+                now - chrono::TimeDelta::days(2),
+            ),
+            // Hidden: stale idle without doing/blocked tasks (just past 2h and multi-day).
+            make(
+                "t3:idle-just-stale",
+                AgentState::Idle,
+                now - STATUS_IDLE_STALE_AFTER - chrono::TimeDelta::seconds(1),
+            ),
+            make(
+                "t3:idle-1d",
+                AgentState::Idle,
+                now - chrono::TimeDelta::days(1),
+            ),
+            make(
+                "t3:idle-6d",
+                AgentState::Idle,
+                now - chrono::TimeDelta::days(6),
+            ),
+        ];
+
+        let mut agents = original.clone();
+        let left_out = bound_status_agents(
+            &mut agents,
+            false,
+            now,
+            Some(&coordinator_id),
+            &active_owners,
+        );
+        assert_eq!(
+            left_out,
+            StatusAgentsLeftOut {
+                stale_idle: 3,
+                ended: 0,
+            }
+        );
+        let kept: Vec<&str> = agents.iter().map(|a| a.handle.as_str()).collect();
+        assert_eq!(
+            kept,
+            vec![
+                "t3:run-old",
+                "t3:pause-old",
+                "t3:coord",
+                "t3:idle-boundary",
+                "t3:idle-recent",
+                "t3:doing-owner",
+                "t3:blocked-owner",
+            ]
+        );
+        assert_eq!(
+            status_agents_left_out_line(left_out),
+            "left out 3 stale idle agents (seen >2h ago, no doing/blocked tasks): detailed lists every one"
+        );
+        assert_eq!(
+            status_agents_left_out_line(StatusAgentsLeftOut {
+                stale_idle: 1,
+                ended: 0,
+            }),
+            "left out 1 stale idle agent (seen >2h ago, no doing/blocked tasks): detailed lists every one"
+        );
+        assert_eq!(
+            status_agents_left_out_line(StatusAgentsLeftOut {
+                stale_idle: 2,
+                ended: 5,
+            }),
+            "left out 2 stale idle agents (seen >2h ago, no doing/blocked tasks) and 5 older ended agents: detailed lists every one"
+        );
+
+        // Detailed keeps every stale idle agent.
+        let mut detailed_agents = original;
+        let detailed_left_out = bound_status_agents(
+            &mut detailed_agents,
+            true,
+            now,
+            Some(&coordinator_id),
+            &active_owners,
+        );
+        assert_eq!(detailed_left_out, StatusAgentsLeftOut::default());
+        assert_eq!(detailed_agents.len(), 10);
+    }
+
+    #[test]
+    fn bound_status_agents_drops_stale_idle_before_capping_ended_agents() {
+        let now: Timestamp = "2026-12-24T12:00:00Z".parse().unwrap();
+        let make = |id: &str, state: AgentState, last_seen: Timestamp| board_proto::Agent {
+            id: id.parse().unwrap(),
+            handle: id.to_owned(),
+            role: board_proto::AgentRole::Worker,
+            runtime: board_proto::Runtime::Antigravity,
+            device: "mac".parse().unwrap(),
+            repo: None,
+            branch: None,
+            cwd: None,
+            title: None,
+            forked_from: None,
+            native_ids: Default::default(),
+            boards: vec!["factory".parse().unwrap()],
+            state,
+            paused_until: None,
+            last_seen,
+            created_at: now - chrono::TimeDelta::days(5),
+        };
+
+        // 2 running + 25 stale idle (must be dropped first) + 25 ended:
+        // stale idle agents must NOT consume the STATUS_AGENTS (20) ended slots,
+        // so 2 running + 18 newest ended stay, leaving out 25 stale idle + 7 older ended.
+        let mut agents: Vec<_> = (0..2)
+            .map(|i| make(&format!("t3:run-{i}"), AgentState::Running, now))
+            .chain((0..25).map(|i| {
+                make(
+                    &format!("t3:stale-{i:02}"),
+                    AgentState::Idle,
+                    now - chrono::TimeDelta::days(2),
+                )
+            }))
+            .chain((0..25).map(|i| {
+                make(
+                    &format!("t3:ended-{i:02}"),
+                    AgentState::Ended,
+                    now - chrono::TimeDelta::minutes(i),
+                )
+            }))
+            .collect();
+
+        let left_out = bound_status_agents(&mut agents, false, now, None, &BTreeSet::new());
+        assert_eq!(
+            left_out,
+            StatusAgentsLeftOut {
+                stale_idle: 25,
+                ended: 7,
+            }
+        );
+        assert_eq!(agents.len(), STATUS_AGENTS);
+        assert!(agents.iter().any(|a| a.handle == "t3:run-0"));
+        assert!(agents.iter().any(|a| a.handle == "t3:ended-00"));
+        assert!(agents.iter().any(|a| a.handle == "t3:ended-17"));
+        assert!(!agents.iter().any(|a| a.handle == "t3:ended-18"));
+        assert!(!agents.iter().any(|a| a.handle.starts_with("t3:stale-")));
     }
 
     #[test]

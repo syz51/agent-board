@@ -143,7 +143,7 @@ const TOOLS: &[ToolSpec] = &[
                 ("board", s("Board slug.", SLUG_MAX), true),
                 (
                     "detailed",
-                    b("Include all ended agents seen in the last 7 days."),
+                    b("Include stale idle and all ended agents seen in the last 7 days."),
                     false,
                 ),
             ]
@@ -1174,11 +1174,25 @@ impl FleetMcp {
                     self.user_client.board(&a.board),
                     self.user_client.agents(Some(&a.board))
                 )?;
-                let more = crate::ops::bound_status_agents(&mut agents, a.detailed);
+                let active_task_owners = crate::ops::load_status_active_task_owners(
+                    &self.user_client,
+                    &board,
+                    &agents,
+                    a.detailed,
+                    now,
+                )
+                .await?;
+                let left_out = crate::ops::bound_status_agents(
+                    &mut agents,
+                    a.detailed,
+                    now,
+                    board.coordinator.as_ref(),
+                    &active_task_owners,
+                );
                 let mut text = render::board_detail(&board, &agents);
-                if more > 0 {
+                if !left_out.is_empty() {
                     text.push('\n');
-                    text.push_str(&crate::ops::status_agents_left_out_line(more));
+                    text.push_str(&crate::ops::status_agents_left_out_line(left_out));
                 }
                 Ok(text)
             }
