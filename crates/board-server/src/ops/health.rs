@@ -1578,9 +1578,16 @@ fn load_sleepable_hosts(cx: &Ctx<'_>) -> Result<HashSet<DeviceName>> {
 }
 
 pub(crate) fn load_all_schedules(cx: &Ctx<'_>) -> Result<Vec<ScheduledJobSnapshot>> {
+    let freshness = load_host_freshness(cx)?;
+    load_all_schedules_with_freshness(cx, &freshness)
+}
+
+fn load_all_schedules_with_freshness(
+    cx: &Ctx<'_>,
+    freshness: &HashMap<DeviceName, HostFreshness>,
+) -> Result<Vec<ScheduledJobSnapshot>> {
     let now_ms = cx.now_ms();
     let device_stale_ms = cx.s.device_stale_ms();
-    let freshness = load_host_freshness(cx)?;
     let sleepable_hosts = load_sleepable_hosts(cx)?;
     let rows: Vec<ScheduledJobSnapshot> = cx
         .db
@@ -3262,7 +3269,7 @@ pub(crate) fn sweep_health_feedback(cx: &mut Ctx<'_>) -> Result<HealthFeedbackSw
         .collect::<rusqlite::Result<_>>()?;
 
     let freshness = load_host_freshness(cx)?;
-    let schedules = load_all_schedules(cx)?;
+    let schedules = load_all_schedules_with_freshness(cx, &freshness)?;
     let mut host_schedule_reported: HashMap<DeviceName, i64> = HashMap::new();
     for job in &schedules {
         let rep = job.reported_at.timestamp_millis();
