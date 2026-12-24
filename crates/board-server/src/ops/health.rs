@@ -971,6 +971,7 @@ pub(crate) fn upsert_host_schedules(
         .collect::<rusqlite::Result<_>>()?;
 
     let host_freshness = load_host_freshness(cx)?;
+    let device_stale_ms = cx.s.device_stale_ms();
     let sleepable_hosts = load_sleepable_hosts(cx)?;
     let mut incoming_keys: BTreeSet<String> = BTreeSet::new();
     let mut history_recorded: u32 = 0;
@@ -1179,7 +1180,7 @@ pub(crate) fn upsert_host_schedules(
         };
 
         let host_stale = match host_freshness.get(host) {
-            Some((_, exp)) => now_ms > *exp,
+            Some(f) => f.is_stale(now_ms, device_stale_ms, reported_ms),
             None => now_ms > reported_ms.saturating_add(600_000),
         };
         let host_asleep = host_stale && sleepable_hosts.contains(host);
@@ -1487,8 +1488,48 @@ pub(crate) struct ScheduleFilter {
     pub q: Option<String>,
 }
 
-fn load_host_freshness(cx: &Ctx<'_>) -> Result<HashMap<DeviceName, (i64, i64)>> {
-    let mut map: HashMap<DeviceName, (i64, i64)> = HashMap::new();
+#[derive(Debug, Default)]
+struct HostFreshness {
+    /// Newest `reported_at` across `host_health_snapshots` for this host, if any.
+    health_reported_at: Option<i64>,
+    /// Newest `reported_at + ttl_secs * 1000` across `host_health_snapshots`, if any.
+    health_expiry: Option<i64>,
+    /// Latest `devices.heartbeat_at` for this non-revoked device, if any.
+    heartbeat_at: Option<i64>,
+}
+
+impl HostFreshness {
+    /// Returns true if the host's telemetry snapshot has expired (or fallback 10m window
+    /// elapsed when no health snapshot exists) OR if a heartbeating device's heartbeat is
+    /// already past `device_stale_ms`. Telemetry-only hosts (`heartbeat_at: None`) use
+    /// health/schedule freshness alone.
+    fn is_stale(&self, now_ms: i64, device_stale_ms: i64, fallback_reported_ms: i64) -> bool {
+        let snapshot_stale = match self.health_expiry {
+            Some(exp) => now_ms > exp,
+            None => now_ms > fallback_reported_ms.saturating_add(600_000),
+        };
+        let heartbeat_stale = self
+            .heartbeat_at
+            .is_some_and(|hb| now_ms.saturating_sub(hb) > device_stale_ms);
+        snapshot_stale || heartbeat_stale
+    }
+
+    /// Latest timestamp at which the host made any contact (schedule report, health snapshot,
+    /// or device heartbeat).
+    fn latest_contact_ms(&self, schedule_reported_ms: i64) -> i64 {
+        let mut latest = schedule_reported_ms;
+        if let Some(h) = self.health_reported_at {
+            latest = latest.max(h);
+        }
+        if let Some(hb) = self.heartbeat_at {
+            latest = latest.max(hb);
+        }
+        latest
+    }
+}
+
+fn load_host_freshness(cx: &Ctx<'_>) -> Result<HashMap<DeviceName, HostFreshness>> {
+    let mut map: HashMap<DeviceName, HostFreshness> = HashMap::new();
     let rows: Vec<(String, i64, i64)> = cx
         .db
         .prepare_cached("SELECT host, reported_at, ttl_secs FROM host_health_snapshots")?
@@ -1497,16 +1538,28 @@ fn load_host_freshness(cx: &Ctx<'_>) -> Result<HashMap<DeviceName, (i64, i64)>> 
     for (host, reported_at, ttl_secs) in rows {
         let host: DeviceName = parse_id(&host)?;
         let expiry = reported_at.saturating_add(ttl_secs.saturating_mul(1_000));
-        map.entry(host)
-            .and_modify(|(rep, exp)| {
-                if reported_at > *rep {
-                    *rep = reported_at;
-                }
-                if expiry > *exp {
-                    *exp = expiry;
-                }
-            })
-            .or_insert((reported_at, expiry));
+        let entry = map.entry(host).or_default();
+        if entry
+            .health_reported_at
+            .is_none_or(|prev| reported_at > prev)
+        {
+            entry.health_reported_at = Some(reported_at);
+        }
+        if entry.health_expiry.is_none_or(|prev| expiry > prev) {
+            entry.health_expiry = Some(expiry);
+        }
+    }
+    let hb_rows: Vec<(String, i64)> = cx
+        .db
+        .prepare_cached(
+            "SELECT name, heartbeat_at FROM devices \
+             WHERE revoked_at IS NULL AND heartbeat_at IS NOT NULL",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (name, heartbeat_at) in hb_rows {
+        let host: DeviceName = parse_id(&name)?;
+        map.entry(host).or_default().heartbeat_at = Some(heartbeat_at);
     }
     Ok(map)
 }
@@ -1526,6 +1579,7 @@ fn load_sleepable_hosts(cx: &Ctx<'_>) -> Result<HashSet<DeviceName>> {
 
 pub(crate) fn load_all_schedules(cx: &Ctx<'_>) -> Result<Vec<ScheduledJobSnapshot>> {
     let now_ms = cx.now_ms();
+    let device_stale_ms = cx.s.device_stale_ms();
     let freshness = load_host_freshness(cx)?;
     let sleepable_hosts = load_sleepable_hosts(cx)?;
     let rows: Vec<ScheduledJobSnapshot> = cx
@@ -1549,7 +1603,7 @@ pub(crate) fn load_all_schedules(cx: &Ctx<'_>) -> Result<Vec<ScheduledJobSnapsho
             let reported_ms: i64 = r.get(19)?;
             let updated_ms: i64 = r.get(20)?;
             let host_stale = match freshness.get(&host) {
-                Some((_, exp)) => now_ms > *exp,
+                Some(f) => f.is_stale(now_ms, device_stale_ms, reported_ms),
                 None => now_ms > reported_ms.saturating_add(600_000),
             };
             let host_asleep = host_stale && sleepable_hosts.contains(&host);
@@ -2692,9 +2746,13 @@ fn build_host_aggregates(
             arch = dev.and_then(|d| d.arch.clone());
         }
 
-        let status = if any_fresh {
+        // A heartbeating device whose heartbeat has gone stale (> device_stale_secs) is
+        // already Stale even if its longer-lived health snapshot TTL has not yet expired.
+        let heartbeat_stale =
+            dev.is_some_and(|d| d.heartbeat_at.is_some() && d.status != DeviceStatus::Online);
+        let status = if any_fresh && !heartbeat_stale {
             DeviceStatus::Online
-        } else if any_within_offline_grace {
+        } else if any_fresh || any_within_offline_grace {
             DeviceStatus::Stale
         } else if newest_reported_ms.is_some() {
             DeviceStatus::Offline
@@ -3184,33 +3242,61 @@ pub(crate) fn sweep_health_feedback(cx: &mut Ctx<'_>) -> Result<HealthFeedbackSw
     let now_ms = cx.now_ms();
 
     // 1. Scheduled jobs (overdue while online/reporting + unfiled failure streaks).
-    let tracked: HashMap<String, (u32, u32, Option<i64>)> = cx
+    let tracked: HashMap<String, (ScheduleState, u32, u32, Option<i64>)> = cx
         .db
         .prepare_cached(
-            "SELECT job_key, consecutive_failures, failure_filed_streak, overdue_filed_at \
+            "SELECT job_key, state, consecutive_failures, failure_filed_streak, overdue_filed_at \
              FROM scheduled_jobs",
         )?
         .query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 (
-                    r.get::<_, i64>(1)?.max(0) as u32,
+                    parse_enum(&r.get::<_, String>(1)?)?,
                     r.get::<_, i64>(2)?.max(0) as u32,
-                    r.get::<_, Option<i64>>(3)?,
+                    r.get::<_, i64>(3)?.max(0) as u32,
+                    r.get::<_, Option<i64>>(4)?,
                 ),
             ))
         })?
         .collect::<rusqlite::Result<_>>()?;
 
+    let freshness = load_host_freshness(cx)?;
     let schedules = load_all_schedules(cx)?;
+    let mut host_schedule_reported: HashMap<DeviceName, i64> = HashMap::new();
+    for job in &schedules {
+        let rep = job.reported_at.timestamp_millis();
+        host_schedule_reported
+            .entry(job.host.clone())
+            .and_modify(|prev| *prev = (*prev).max(rep))
+            .or_insert(rep);
+    }
+
     for job in schedules {
         if !job.enabled || job.category == ScheduleCategory::Os {
             continue;
         }
-        let (consecutive_failures, failure_filed_streak, overdue_filed_at) =
-            tracked.get(&job.job_key).copied().unwrap_or((0, 0, None));
+        let (stored_state, consecutive_failures, failure_filed_streak, overdue_filed_at) = tracked
+            .get(&job.job_key)
+            .copied()
+            .unwrap_or((job.state, 0, 0, None));
         let last_run_ms = job.last_run_at.map(|t| t.timestamp_millis());
         let next_run_ms = job.next_run_at.map(|t| t.timestamp_millis());
+        let sched_rep_ms = host_schedule_reported
+            .get(&job.host)
+            .copied()
+            .unwrap_or_else(|| job.reported_at.timestamp_millis());
+        let latest_contact_ms = freshness
+            .get(&job.host)
+            .map_or(sched_rep_ms, |f| f.latest_contact_ms(sched_rep_ms));
+        let overdue_confirmed_by_contact = effective_schedule_state(
+            stored_state,
+            job.enabled,
+            last_run_ms,
+            next_run_ms,
+            job.expected_interval_secs,
+            latest_contact_ms,
+        ) == ScheduleState::Overdue;
 
         if job.state == ScheduleState::Failing
             && consecutive_failures >= cx.s.schedule_failure_threshold
@@ -3247,6 +3333,7 @@ pub(crate) fn sweep_health_feedback(cx: &mut Ctx<'_>) -> Result<HealthFeedbackSw
             && job.state == ScheduleState::Overdue
             && !job.host_stale
             && !job.host_asleep
+            && overdue_confirmed_by_contact
         {
             let in_cooldown = overdue_filed_at
                 .is_some_and(|at| now_ms.saturating_sub(at) < HEALTH_FEEDBACK_REPEAT_COOLDOWN_MS);
