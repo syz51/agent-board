@@ -214,10 +214,11 @@ fn tools_are_listed_and_called_with_framed_peer_text() {
     for tool in tools {
         // task_claim also states the doing limit, the resume path, the pending-proposal
         // accept route (DESIGN.md) and who may take a task.
-        // task_update also says what to file before a release to open.
+        // task_update also states the open->doing/review task_claim rule and what to file
+        // before a release to open.
         let cap = match tool["name"].as_str() {
             Some("task_claim") => 800,
-            Some("task_update") => 380,
+            Some("task_update") => 420,
             _ => 300,
         };
         assert!(tool["description"].as_str().unwrap().chars().count() < cap);
