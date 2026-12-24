@@ -4550,6 +4550,9 @@ fn update_inner(
     if to != from && (to.is_closed() || to == TaskStatus::Open) {
         crate::ops::leases::release_for_task(cx, id, &task.board, actor)?;
     }
+    if to != from && to.is_closed() {
+        crate::ops::asks::withdraw_for_closed_task(cx, id, actor, to)?;
+    }
     if from == TaskStatus::Review && to != TaskStatus::Review {
         crate::ops::runs::cancel_waiting_merge_runs_for_task(
             cx,
@@ -5181,6 +5184,7 @@ pub(crate) fn done(cx: &mut Ctx<'_>, id: &TaskId, req: DoneTask) -> Result<Task>
         params![id.as_str(), now],
     )?;
     crate::ops::leases::release_for_task(cx, id, &task.board, req.agent.as_str())?;
+    crate::ops::asks::withdraw_for_closed_task(cx, id, req.agent.as_str(), TaskStatus::Done)?;
     let doing_since: Option<i64> = cx.db.query_row(
         "SELECT doing_since FROM tasks WHERE id = ?1",
         [id.as_str()],
