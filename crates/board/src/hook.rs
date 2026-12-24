@@ -433,6 +433,10 @@ struct Hook<'a> {
     /// At `UserPromptSubmit` on Antigravity (`PreInvocation`), whether this invocation is a
     /// mid-turn model call rather than a fresh user prompt.
     mid_turn: bool,
+    /// When `mid_turn` is true and a recent delta or heartbeat already succeeded in this
+    /// active turn, skip redundant `fetch(Delta)` and `set_state(Running)` calls (used when
+    /// the hook still goes online solely for `register_again`).
+    mid_turn_fetch_skipped: bool,
     /// At `UserPromptSubmit` on Antigravity (`PreInvocation`), whether a new primary
     /// conversation (`USER_INPUT` transcript) is taking over from a different recorded
     /// `antigravity_session_id` (e.g. after a mid-turn crash whose `SessionStart` was skipped).
@@ -709,6 +713,117 @@ fn classify_antigravity_transcript(path: &Path) -> AntigravityTranscriptKind {
     AntigravityTranscriptKind::Unknown
 }
 
+/// Result of resolving an Antigravity session's transcript provenance from `SessionLocal`
+/// cache or by inspecting `transcript.jsonl`.
+struct ResolvedAntigravityTranscript {
+    kind: AntigravityTranscriptKind,
+    /// True when provenance was already present in `SessionLocal` (no transcript read occurred).
+    cached: bool,
+    /// True when the session was previously marked as a standalone implicit subagent
+    /// (`SessionLocal.antigravity_subagent`) or classified as a transcript `Subagent`.
+    is_subagent: bool,
+}
+
+/// Resolves Antigravity transcript provenance using `SessionLocal` first so subsequent
+/// `PostToolUse`, `PreInvocation`, and `Stop` hooks avoid re-opening `transcript.jsonl`.
+///
+/// `Subagent` classifications are cached immediately (or removed on `SessionEnd`).
+/// `Primary` classifications are persisted by [`finalize_antigravity_transcript_cache`]
+/// after `nested_session()` runs so creating `SessionLocal` never bypasses `nested_here()`.
+fn resolve_antigravity_transcript(
+    home: Option<&Home>,
+    event: HookEvent,
+    input: &Value,
+    env: impl Fn(&str) -> Option<String>,
+    session: Option<&str>,
+) -> ResolvedAntigravityTranscript {
+    let cached_session = home
+        .zip(session)
+        .and_then(|(h, sess)| state::load_session(h, Runtime::Antigravity, sess));
+    if let Some(ref s) = cached_session {
+        if s.antigravity_subagent
+            || s.antigravity_transcript == Some(state::AntigravityTranscriptProvenance::Subagent)
+        {
+            if event == HookEvent::SessionEnd
+                && let Some((h, sess)) = home.zip(session)
+                && let Err(err) = state::remove_session(h, Runtime::Antigravity, sess)
+            {
+                tracing::warn!("forgetting subagent session {sess}: {err:#}");
+            }
+            return ResolvedAntigravityTranscript {
+                kind: if s.antigravity_transcript
+                    == Some(state::AntigravityTranscriptProvenance::Subagent)
+                {
+                    AntigravityTranscriptKind::Subagent
+                } else {
+                    AntigravityTranscriptKind::Unknown
+                },
+                cached: true,
+                is_subagent: true,
+            };
+        }
+        if s.antigravity_transcript == Some(state::AntigravityTranscriptProvenance::Primary) {
+            return ResolvedAntigravityTranscript {
+                kind: AntigravityTranscriptKind::Primary,
+                cached: true,
+                is_subagent: false,
+            };
+        }
+    }
+    let kind = antigravity_transcript_path(input, env, session)
+        .map(|path| classify_antigravity_transcript(&path))
+        .unwrap_or(AntigravityTranscriptKind::Unknown);
+    let is_subagent = kind == AntigravityTranscriptKind::Subagent;
+    if is_subagent && let Some((h, sess)) = home.zip(session) {
+        if event == HookEvent::SessionEnd {
+            if let Err(err) = state::remove_session(h, Runtime::Antigravity, sess) {
+                tracing::warn!("forgetting subagent session {sess}: {err:#}");
+            }
+        } else {
+            let mut s = cached_session.unwrap_or_else(|| SessionLocal {
+                nested_unknown: true,
+                ..Default::default()
+            });
+            s.antigravity_transcript = Some(state::AntigravityTranscriptProvenance::Subagent);
+            if let Err(err) = state::save_session(h, Runtime::Antigravity, sess, &s) {
+                tracing::debug!("caching antigravity subagent transcript provenance: {err:#}");
+            }
+        }
+    }
+    ResolvedAntigravityTranscript {
+        kind,
+        cached: false,
+        is_subagent,
+    }
+}
+
+/// Persists a freshly classified `Primary` Antigravity transcript provenance in
+/// `SessionLocal` after `nested_session()` has had its chance to record `nested`, and
+/// cleans up standalone Antigravity session files on `SessionEnd`.
+fn finalize_antigravity_transcript_cache(
+    home: &Home,
+    event: HookEvent,
+    session: Option<&str>,
+    resolved: &ResolvedAntigravityTranscript,
+) {
+    let Some(sess) = session else {
+        return;
+    };
+    if event == HookEvent::SessionEnd {
+        if let Err(err) = state::remove_session(home, Runtime::Antigravity, sess) {
+            tracing::warn!("forgetting session {sess}: {err:#}");
+        }
+        return;
+    }
+    if resolved.kind == AntigravityTranscriptKind::Primary && !resolved.cached {
+        let mut s = state::load_session(home, Runtime::Antigravity, sess).unwrap_or_default();
+        s.antigravity_transcript = Some(state::AntigravityTranscriptProvenance::Primary);
+        if let Err(err) = state::save_session(home, Runtime::Antigravity, sess, &s) {
+            tracing::debug!("caching antigravity primary transcript provenance: {err:#}");
+        }
+    }
+}
+
 /// Detects whether a hook invocation belongs to a subagent (Claude Code's `agent_id`,
 /// Antigravity payload markers, or Antigravity environment variables).
 fn detect_subagent_from_input_and_env(
@@ -811,18 +926,26 @@ async fn handle(
             ) || (runtime == Runtime::Antigravity && event == HookEvent::SessionStart))
         {
             let session = input["session_id"].as_str().filter(|s| !s.is_empty());
-            let is_subagent = detect_subagent_from_input_and_env(runtime, input, env, session)
-                .is_some()
-                || (runtime == Runtime::Antigravity
-                    && antigravity_transcript_path(input, env, session)
-                        .map(|path| classify_antigravity_transcript(&path))
-                        == Some(AntigravityTranscriptKind::Subagent));
+            let home = Home::from_env().ok();
+            let mut is_subagent =
+                detect_subagent_from_input_and_env(runtime, input, env, session).is_some();
+            let transcript_resolved = (!is_subagent && runtime == Runtime::Antigravity)
+                .then(|| resolve_antigravity_transcript(home.as_ref(), event, input, env, session));
+            if transcript_resolved
+                .as_ref()
+                .is_some_and(|resolved| resolved.is_subagent)
+            {
+                is_subagent = true;
+            }
             if !is_subagent
-                && let Ok(home) = Home::from_env()
+                && let Some(home) = home
                 && !nested_session(&home, event, runtime, session, explicit_agent)
                     .await
                     .unwrap_or(true)
             {
+                if let Some(ref resolved) = transcript_resolved {
+                    finalize_antigravity_transcript_cache(&home, event, session, resolved);
+                }
                 let now = Utc::now();
                 let managed_agent = format!("t3:{parent}").parse::<AgentId>().ok();
                 if runtime == Runtime::Antigravity
@@ -885,7 +1008,16 @@ async fn handle(
             && Config::load(&home)?.require_login().is_ok()
         {
             let session = input["session_id"].as_str().filter(|s| !s.is_empty());
-            if detect_subagent_from_input_and_env(runtime, input, env, session).is_none() {
+            let cached_subagent = session.is_some_and(|sess| {
+                state::load_session(&home, runtime, sess).is_some_and(|s| {
+                    s.antigravity_subagent
+                        || s.antigravity_transcript
+                            == Some(state::AntigravityTranscriptProvenance::Subagent)
+                })
+            });
+            if !cached_subagent
+                && detect_subagent_from_input_and_env(runtime, input, env, session).is_none()
+            {
                 let nested = nested_session(
                     &home,
                     HookEvent::PreToolUse,
@@ -963,6 +1095,11 @@ async fn handle(
         if let Err(err) = state::prune_antigravity_pids(&home, AGENT_FILE_AGE) {
             tracing::debug!("pruning antigravity pid records: {err:#}");
         }
+        // Cached per-session decisions (nested flag, T3 facts, Antigravity transcript
+        // provenance) older than a week, including standalone Antigravity sessions.
+        if let Err(err) = state::prune_sessions(&home, SESSION_CACHE_AGE) {
+            tracing::debug!("pruning cached sessions: {err:#}");
+        }
     }
     let config = Config::load(&home)?;
     let Ok((server, device)) = config.require_login() else {
@@ -976,30 +1113,16 @@ async fn handle(
     // `[Message] ... sender=`), recorded `launched/` entries, or a differing `conversationId`
     // against the parent's `local.antigravity_session_id`.
     let mut subagent = detect_subagent_from_input_and_env(runtime, input, env, session);
-    // Check cached standalone implicit subagent classification BEFORE `nested_session`
-    // (which removes the session cache file on `SessionEnd`), so `PostToolUse`, `Stop`,
-    // mid-turn `UserPromptSubmit`, and `SessionEnd` stay suppressed without re-scanning
-    // `ps` or registering a zombie peer.
-    if subagent.is_none()
-        && runtime == Runtime::Antigravity
-        && let Some(sess) = session
-        && state::load_session(&home, runtime, sess).is_some_and(|s| s.antigravity_subagent)
-    {
-        if event == HookEvent::SessionEnd
-            && let Err(err) = state::remove_session(&home, runtime, sess)
-        {
-            tracing::warn!("forgetting subagent session {sess}: {err:#}");
-        }
-        subagent = Some(sess.to_owned());
-    }
-    let transcript_kind = if runtime == Runtime::Antigravity && subagent.is_none() {
-        antigravity_transcript_path(input, env, session)
-            .map(|path| classify_antigravity_transcript(&path))
-            .unwrap_or(AntigravityTranscriptKind::Unknown)
-    } else {
-        AntigravityTranscriptKind::Unknown
-    };
-    if subagent.is_none() && transcript_kind == AntigravityTranscriptKind::Subagent {
+    // Check cached standalone implicit subagent & transcript provenance BEFORE
+    // `nested_session` (which removes the session cache file on `SessionEnd`), so
+    // `PostToolUse`, `Stop`, mid-turn `UserPromptSubmit`, and `SessionEnd` stay silent
+    // without re-scanning `ps` or re-reading `transcript.jsonl`.
+    let transcript_resolved = (runtime == Runtime::Antigravity && subagent.is_none())
+        .then(|| resolve_antigravity_transcript(Some(&home), event, input, env, session));
+    let transcript_kind = transcript_resolved
+        .as_ref()
+        .map_or(AntigravityTranscriptKind::Unknown, |r| r.kind);
+    if subagent.is_none() && transcript_resolved.as_ref().is_some_and(|r| r.is_subagent) {
         subagent = Some(session.unwrap_or("antigravity-subagent").to_owned());
     }
     if runtime == Runtime::Antigravity && subagent.is_some() {
@@ -1028,6 +1151,9 @@ async fn handle(
     // send, so it asks for the relay or the token only once it knows it has.
     let early = !post || !edited.is_empty() || !raw_sync_targets.is_empty();
     let nested = nested_session(&home, event, runtime, session, explicit_agent).await?;
+    if let Some(ref resolved) = transcript_resolved {
+        finalize_antigravity_transcript_cache(&home, event, session, resolved);
+    }
     let Some(agent) = resolve_agent(explicit_agent, env, session.map(|s| (runtime, s)), nested)?
     else {
         return Ok(Reply::Nothing);
@@ -1190,7 +1316,10 @@ async fn handle(
             if standalone_subagent {
                 if let Some(sess) = session {
                     let mut sess_local =
-                        state::load_session(&home, runtime, sess).unwrap_or_default();
+                        state::load_session(&home, runtime, sess).unwrap_or_else(|| SessionLocal {
+                            nested_unknown: true,
+                            ..Default::default()
+                        });
                     sess_local.antigravity_subagent = true;
                     if let Err(err) = state::save_session(&home, runtime, sess, &sess_local) {
                         tracing::debug!("saving standalone subagent session flag: {err:#}");
@@ -1254,6 +1383,23 @@ async fn handle(
         // Mid-turn hooks stay quiet while the server is skipped: no scan, token or call.
         return Ok(Reply::Nothing);
     }
+    let primary_takeover = event == HookEvent::UserPromptSubmit
+        && runtime == Runtime::Antigravity
+        && subagent.is_none()
+        && transcript_kind == AntigravityTranscriptKind::Primary
+        && session.is_some_and(|sess| {
+            local
+                .antigravity_session_id
+                .as_deref()
+                .is_some_and(|prev| prev != sess)
+        });
+    let mid_turn = event == HookEvent::UserPromptSubmit
+        && !primary_takeover
+        && is_antigravity_mid_turn(runtime, input, &local);
+    // Mid-turn Antigravity PreInvocation often resolves purely locally (queued context,
+    // pending halt, closing step delivery, or throttled within cooldown), so defer relay
+    // and Keychain setup until we know a server RPC is actually needed.
+    let early = early && !mid_turn;
     // The device daemon's relay holds the device token, so a hook using it needs none. A
     // session given its own token in `BOARD_TOKEN` keeps it, and so calls directly.
     // Started here (after managed/subagent/breaker early exits) so it still overlaps with
@@ -1293,16 +1439,6 @@ async fn handle(
         _ => None,
     };
     steps.mark("t3");
-    let primary_takeover = event == HookEvent::UserPromptSubmit
-        && runtime == Runtime::Antigravity
-        && subagent.is_none()
-        && transcript_kind == AntigravityTranscriptKind::Primary
-        && session.is_some_and(|sess| {
-            local
-                .antigravity_session_id
-                .as_deref()
-                .is_some_and(|prev| prev != sess)
-        });
     let reregister_antigravity_session = runtime == Runtime::Antigravity
         && subagent.is_none()
         && matches!(
@@ -1366,6 +1502,72 @@ async fn handle(
         // Nothing to send: no server call and no Keychain lookup.
         return Ok(Reply::Nothing);
     }
+    let mut scheduled_checked = None;
+    let prev_turn_active = local.turn_active_at.is_some();
+    let mut mid_turn_fetch_skipped = false;
+    if mid_turn {
+        if let Some(step) = local.closing_step.clone() {
+            if !is_stand_down_halt_reason(&step.halt_reason)
+                && check_scheduled_thread(
+                    &mut local,
+                    &mut scheduled_checked,
+                    &agent,
+                    t3_state_db.as_deref(),
+                )
+            {
+                local.closing_step = None;
+            } else if !step.prompt_delivered && !reregister {
+                if let Some(cs) = local.closing_step.as_mut() {
+                    cs.prompt_delivered = true;
+                }
+                local.pending_context.clear();
+                local.turn_active_at = Some(now);
+                state::save_agent(&home, &agent, &local)?;
+                return Ok(Reply::Context(closing_step_hold_message(&step.cause)));
+            }
+        }
+        if local.closing_step.is_none()
+            && let Some(reason) = local.pending_halt.clone()
+        {
+            if !is_stand_down_halt_reason(&reason)
+                && check_scheduled_thread(
+                    &mut local,
+                    &mut scheduled_checked,
+                    &agent,
+                    t3_state_db.as_deref(),
+                )
+            {
+                local.pending_halt = None;
+            } else {
+                local.pending_halt = None;
+                local.pending_context.clear();
+                local.turn_active_at = Some(now);
+                state::save_agent(&home, &agent, &local)?;
+                return Ok(Reply::Halt(reason));
+            }
+        }
+        if local.closing_step.is_none() && local.pending_halt.is_none() {
+            let recent_sync = !heartbeat_due(local.last_heartbeat, now)
+                || !heartbeat_due(local.last_delta_at, now);
+            let turn_anchored = local.turn_seen_at.is_some() || local.last_turn_seen_at.is_some();
+            mid_turn_fetch_skipped = local.registered
+                && !local.offline_notified
+                && !local.stopped_idle
+                && turn_anchored
+                && prev_turn_active
+                && recent_sync;
+            if mid_turn_fetch_skipped && !reregister {
+                local.turn_active_at = Some(now);
+                let pending = local.take_pending_context();
+                state::save_agent(&home, &agent, &local)?;
+                return Ok(if pending.is_empty() {
+                    Reply::Nothing
+                } else {
+                    Reply::Context(pending.join("\n"))
+                });
+            }
+        }
+    }
     if !early && let Some(socket) = &socket {
         relay = crate::relay::connect(socket, server).await;
     }
@@ -1396,9 +1598,6 @@ async fn handle(
     let delegated = event == HookEvent::SessionStart
         && own_thread
         && t3_thread_id().is_some_and(|id| delegated_thread(&id));
-    let mid_turn = event == HookEvent::UserPromptSubmit
-        && !primary_takeover
-        && is_antigravity_mid_turn(runtime, input, &local);
     let mut hook = Hook {
         relayed,
         event,
@@ -1407,6 +1606,7 @@ async fn handle(
         own_thread,
         delegated,
         mid_turn,
+        mid_turn_fetch_skipped,
         primary_takeover,
         reregister_antigravity_session,
         stop_said,
@@ -1427,7 +1627,7 @@ async fn handle(
         // Set with the server's share, below.
         deadline: tokio::time::Instant::now(),
         t3_state_db,
-        scheduled_checked: None,
+        scheduled_checked,
     };
     // Turn boundaries hold whether or not the server answers.
     match event {
@@ -1482,6 +1682,8 @@ async fn handle(
                     .closing_step
                     .take()
                     .filter(|cs| !cs.stop_recorded);
+                hook.local.stopped_idle = true;
+                hook.local.last_delta_at = None;
             }
             if hook.runtime == Runtime::Antigravity {
                 hook.local.stop_turn_hold();
@@ -2644,6 +2846,32 @@ fn strip_pause_hold_lines(text: &str) -> String {
     }
 }
 
+/// Checks whether `agent` belongs to a T3 scheduled task thread, memoizing the SQLite
+/// lookup for the current hook invocation and caching positive results in `local`.
+fn check_scheduled_thread(
+    local: &mut AgentLocal,
+    scheduled_checked: &mut Option<bool>,
+    agent: &AgentId,
+    t3_state_db: Option<&Path>,
+) -> bool {
+    if local.scheduled_thread {
+        return true;
+    }
+    if let Some(checked) = *scheduled_checked {
+        return checked;
+    }
+    let thread_id =
+        t3_thread_id().or_else(|| agent.as_str().strip_prefix("t3:").map(str::to_owned));
+    let found = thread_id
+        .zip(t3_state_db)
+        .is_some_and(|(tid, db)| crate::runner::is_t3_scheduled_thread(db, &tid));
+    *scheduled_checked = Some(found);
+    if found {
+        local.scheduled_thread = true;
+    }
+    found
+}
+
 /// Strips board-pause and usage-reserve holds from `snap` for T3 scheduled-task threads
 /// (daily sync and recurring scheduled jobs). Coordinator stand-downs remain intact.
 fn exempt_scheduled_hold(snap: &mut Snapshot) {
@@ -3041,6 +3269,7 @@ async fn nested_session(
     if event != HookEvent::SessionStart
         && let Some(session) = session
         && let Some(cached) = state::load_session(home, runtime, session)
+        && !cached.nested_unknown
     {
         // The agent is marked ended whether or not its files go.
         if event == HookEvent::SessionEnd
@@ -3050,21 +3279,12 @@ async fn nested_session(
         }
         return Ok(cached.nested);
     }
-    let prune = (event == HookEvent::SessionStart).then(|| home.clone());
-    let nested = tokio::task::spawn_blocking(move || {
-        // Before this session's file is written, so it is never the one removed.
-        if let Some(home) = prune
-            && let Err(err) = state::prune_sessions(&home, SESSION_CACHE_AGE)
-        {
-            tracing::debug!("pruning cached sessions: {err:#}");
-        }
-        nested_here()
-    })
-    .await?;
+    let nested = tokio::task::spawn_blocking(nested_here).await?;
     // Nothing to remember at the end of a session.
     if let Some(session) = session.filter(|_| event != HookEvent::SessionEnd) {
         let mut local = state::load_session(home, runtime, session).unwrap_or_default();
         local.nested = nested;
+        local.nested_unknown = false;
         state::save_session(home, runtime, session, &local)?;
     }
     Ok(nested)
@@ -3614,6 +3834,29 @@ impl Hook<'_> {
                 self.session_start().await
             }
             HookEvent::UserPromptSubmit => {
+                if self.mid_turn && self.mid_turn_fetch_skipped {
+                    // Recent delta/heartbeat already succeeded in this active turn; this hook
+                    // went online solely to re-register. Propagate registration errors so a
+                    // failed or timed-out reregister never resets the circuit breaker, and
+                    // drain queued context only after online work succeeds.
+                    if !self.registered
+                        && self.subagent.is_none()
+                        && self.repo.is_some()
+                        && (self.t3.is_some() || self.reregister_antigravity_session)
+                        && let Err(err) = self.register().await
+                    {
+                        if crate::client::error_code(&err) == Some(board_proto::ErrorCode::Invalid)
+                            && matches!(self.t3.as_ref().map(|t| t.from), Some(Source::Read(_)))
+                            && let Some(session) = self.input["session_id"].as_str()
+                            && let Err(rm_err) =
+                                state::remove_thread_read(&self.home, self.runtime, session)
+                        {
+                            tracing::debug!("dropping the refused thread read: {rm_err:#}");
+                        }
+                        return Err(err);
+                    }
+                    return Ok(self.prompt_context(String::new()));
+                }
                 let reply = self.user_prompt_submit().await?;
                 // Registering marks the agent running, which a halted turn is not.
                 if !matches!(reply, Reply::Halt(_)) {
@@ -3792,10 +4035,11 @@ impl Hook<'_> {
     }
 
     async fn set_state_update(&mut self, update: AgentStateUpdate) -> Result<()> {
+        let state = update.state;
         if !self.local.registered {
             self.register_once().await?;
         }
-        match self.client.set_state(&self.agent, &update).await {
+        let res = match self.client.set_state(&self.agent, &update).await {
             Ok(_) => Ok(()),
             Err(err) if is_not_found(&err) => {
                 self.local.registered = false;
@@ -3813,7 +4057,15 @@ impl Hook<'_> {
                 }
             }
             Err(err) => Err(err),
+        };
+        if res.is_ok() {
+            match state {
+                AgentState::Running => self.local.stopped_idle = false,
+                AgentState::Idle => self.local.stopped_idle = true,
+                _ => {}
+            }
         }
+        res
     }
 
     async fn set_state(
@@ -3934,22 +4186,12 @@ impl Hook<'_> {
     }
 
     fn is_scheduled_thread(&mut self) -> bool {
-        if self.local.scheduled_thread {
-            return true;
-        }
-        if let Some(checked) = self.scheduled_checked {
-            return checked;
-        }
-        let thread_id =
-            t3_thread_id().or_else(|| self.agent.as_str().strip_prefix("t3:").map(str::to_owned));
-        let found = thread_id
-            .zip(self.t3_state_db.as_deref())
-            .is_some_and(|(tid, db)| crate::runner::is_t3_scheduled_thread(db, &tid));
-        self.scheduled_checked = Some(found);
-        if found {
-            self.local.scheduled_thread = true;
-        }
-        found
+        check_scheduled_thread(
+            &mut self.local,
+            &mut self.scheduled_checked,
+            &self.agent,
+            self.t3_state_db.as_deref(),
+        )
     }
 
     fn apply_scheduled_hold_exemption(&mut self, mut snap: Snapshot) -> Snapshot {
@@ -4019,6 +4261,7 @@ impl Hook<'_> {
             Err(err) => return Err(err),
         };
         if beat_nf.is_none() && snap_nf.is_none() {
+            self.local.stopped_idle = false;
             let snap = snap_ok.expect("checked above");
             return Ok(self.apply_scheduled_hold_exemption(snap));
         }
@@ -4049,6 +4292,7 @@ impl Hook<'_> {
             }
             return Err(err);
         }
+        self.local.stopped_idle = false;
         let snap = match snap {
             Ok(s) => s,
             Err(err) => {
@@ -4244,6 +4488,7 @@ impl Hook<'_> {
             .await?;
         self.registered = true;
         self.local.registered = true;
+        self.local.stopped_idle = false;
         if self.runtime == Runtime::Antigravity
             && let Some(session) = register_session
         {
@@ -4401,6 +4646,7 @@ impl Hook<'_> {
             self.local.held_by = paused_boards(&snap);
             self.local.held_since = snap.held_since;
             if self.local.halted() {
+                self.local.last_delta_at = Some(self.now);
                 let cause = hold_cause(&snap);
                 let reason = halt_reason(&snap);
                 let boards = paused_boards_for_stop(&snap);
@@ -4424,6 +4670,7 @@ impl Hook<'_> {
             }
             self.set_state(AgentState::Running, None).await?;
             let mut text = self.keep(snap)?;
+            self.local.last_delta_at = Some(self.now);
             if self.runtime == Runtime::Antigravity && is_counts_only_delta(&text) {
                 text.clear();
             }
@@ -4493,6 +4740,9 @@ impl Hook<'_> {
         };
         self.local.turn_seen_at = Some(snap.at);
         let mut text = self.keep(snap)?;
+        if self.runtime == Runtime::Antigravity {
+            self.local.last_delta_at = Some(self.now);
+        }
         if self.runtime == Runtime::Antigravity && is_counts_only_delta(&text) {
             text.clear();
         }
@@ -5559,7 +5809,16 @@ async fn pre_tool_halt_or_closing_step(
     let session = input["session_id"].as_str().filter(|s| !s.is_empty());
     let env = |name: &str| std::env::var(name).ok();
     let subagent = detect_subagent_from_input_and_env(runtime, input, env, session);
-    if runtime == Runtime::Antigravity && subagent.is_some() {
+    if runtime == Runtime::Antigravity
+        && (subagent.is_some()
+            || session.is_some_and(|sess| {
+                state::load_session(home, runtime, sess).is_some_and(|s| {
+                    s.antigravity_subagent
+                        || s.antigravity_transcript
+                            == Some(state::AntigravityTranscriptProvenance::Subagent)
+                })
+            }))
+    {
         return Ok(None);
     }
     let nested = nested_session(

@@ -1124,3 +1124,221 @@ true
         "subagent SessionEnd must clean up its session cache file"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn standalone_antigravity_caches_transcript_provenance_without_rereading_transcript() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start();
+    let primary_sess = "conv-standalone-primary-cache";
+    let primary_agent = format!("antigravity:{primary_sess}");
+    let primary_state_path = format!("POST /v1/agents/{}/state", enc(&primary_agent));
+    let sub_sess = "conv-standalone-sub-cache";
+    let sub_agent = format!("antigravity:{sub_sess}");
+
+    stub.on(
+        "POST /v1/agents",
+        agent_fixture(&primary_agent, DEVICE, board_proto::AgentState::Running),
+    );
+    stub.on(
+        &primary_state_path,
+        agent_fixture(&primary_agent, DEVICE, board_proto::AgentState::Running),
+    );
+    stub.on(
+        "GET /v1/snapshot",
+        json!({"kind": "delta", "seq": 1, "at": at(), "text": ""}),
+    );
+
+    let home_path = home_for(dir.path(), &stub.url);
+    let home = board::config::Home::at(home_path.clone());
+    let cwd = dir.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    let primary_line = json!({
+        "step_index": 0,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "content": "<USER_REQUEST>standalone work</USER_REQUEST>"
+    })
+    .to_string();
+    let subagent_line = json!({
+        "step_index": 0,
+        "source": "SYSTEM",
+        "type": "SYSTEM_MESSAGE",
+        "content": "[Message] timestamp=2030-01-01T10:00:00Z sender=parent-conv content=helper"
+    })
+    .to_string();
+
+    let primary_transcript = dir.path().join("standalone-primary.jsonl");
+    let sub_transcript = dir.path().join("standalone-sub.jsonl");
+    std::fs::write(&primary_transcript, format!("{primary_line}\n")).unwrap();
+    std::fs::write(&sub_transcript, format!("{subagent_line}\n")).unwrap();
+
+    let mut agy = MockAgyHarness::spawn(dir.path(), &home_path, &cwd, &[]);
+
+    // 1. Standalone primary classifies USER_INPUT once and caches Primary in SessionLocal.
+    agy.hook(
+        "user-prompt-submit",
+        json!({
+            "conversationId": primary_sess,
+            "transcriptPath": primary_transcript,
+            "workspacePath": cwd,
+            "initialNumSteps": 1,
+            "hookEventName": "PreInvocation",
+        }),
+    );
+    assert_eq!(
+        board::state::load_session(&home, board_proto::Runtime::Antigravity, primary_sess)
+            .and_then(|s| s.antigravity_transcript),
+        Some(board::state::AntigravityTranscriptProvenance::Primary)
+    );
+    assert_eq!(
+        board::state::load_antigravity_pid_agent(&home, agy.pid)
+            .map(|rec| rec.agent.as_str().to_owned()),
+        Some(primary_agent.clone())
+    );
+
+    // Overwrite primary transcript with a Subagent envelope: Stop must still use cached Primary
+    // and report Idle to the server without re-reading transcript.jsonl.
+    std::fs::write(&primary_transcript, format!("{subagent_line}\n")).unwrap();
+    stub.clear();
+    agy.hook(
+        "stop",
+        json!({
+            "conversationId": primary_sess,
+            "transcriptPath": primary_transcript,
+            "workspacePath": cwd,
+            "hookEventName": "Stop",
+        }),
+    );
+    assert_eq!(
+        stub.requests_to(&primary_state_path).len(),
+        1,
+        "standalone primary Stop must use cached Primary provenance"
+    );
+
+    // 2. Standalone subagent classifies SYSTEM_MESSAGE once and caches Subagent in SessionLocal.
+    //    Also verify standalone SessionStart prunes stale session cache files (>7d old) even
+    //    when `env_identity_applies` is false.
+    let stale_sess = "conv-standalone-stale-orphan";
+    board::state::save_session(
+        &home,
+        board_proto::Runtime::Antigravity,
+        stale_sess,
+        &board::state::SessionLocal {
+            antigravity_transcript: Some(board::state::AntigravityTranscriptProvenance::Primary),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let stale_path = home
+        .state_dir()
+        .join("sessions")
+        .join(format!("antigravity-{stale_sess}.json"));
+    let stale_file = std::fs::File::options()
+        .write(true)
+        .open(&stale_path)
+        .unwrap();
+    stale_file
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_577_836_800))
+        .unwrap();
+
+    stub.clear();
+    agy.hook(
+        "session-start",
+        json!({
+            "conversationId": sub_sess,
+            "transcriptPath": sub_transcript,
+            "workspacePath": cwd,
+            "hookEventName": "SessionStart",
+        }),
+    );
+    assert_eq!(
+        board::state::load_session(&home, board_proto::Runtime::Antigravity, stale_sess),
+        None,
+        "standalone Antigravity SessionStart must prune stale session cache files"
+    );
+    assert_eq!(
+        board::state::load_session(&home, board_proto::Runtime::Antigravity, sub_sess)
+            .and_then(|s| s.antigravity_transcript),
+        Some(board::state::AntigravityTranscriptProvenance::Subagent)
+    );
+
+    // Overwrite subagent transcript with USER_INPUT: subsequent hooks must stay suppressed,
+    // keep the parent's PID mapping intact, and never register a zombie peer.
+    std::fs::write(&sub_transcript, format!("{primary_line}\n")).unwrap();
+    agy.hook(
+        "post-tool-use",
+        json!({
+            "conversationId": sub_sess,
+            "transcriptPath": sub_transcript,
+            "workspacePath": cwd,
+            "toolCall": {"id": "tc-sub-cache", "name": "read_file", "args": {"Path": "README.md"}},
+        }),
+    );
+    agy.hook(
+        "user-prompt-submit",
+        json!({
+            "conversationId": sub_sess,
+            "transcriptPath": sub_transcript,
+            "workspacePath": cwd,
+            "initialNumSteps": 2,
+            "hookEventName": "PreInvocation",
+        }),
+    );
+    agy.hook(
+        "stop",
+        json!({
+            "conversationId": sub_sess,
+            "transcriptPath": sub_transcript,
+            "workspacePath": cwd,
+            "hookEventName": "Stop",
+        }),
+    );
+    agy.hook(
+        "session-end",
+        json!({
+            "conversationId": sub_sess,
+            "transcriptPath": sub_transcript,
+            "workspacePath": cwd,
+            "hookEventName": "SessionEnd",
+        }),
+    );
+    assert!(
+        !stub
+            .requests_to("POST /v1/agents")
+            .iter()
+            .any(|req| req.body["id"] == sub_agent),
+        "cached standalone subagent must not register a zombie peer"
+    );
+    assert_eq!(
+        board::state::load_antigravity_pid_agent(&home, agy.pid)
+            .map(|rec| rec.agent.as_str().to_owned()),
+        Some(primary_agent),
+        "cached standalone subagent must not hijack parent PID mapping"
+    );
+    assert_eq!(
+        board::state::load_session(&home, board_proto::Runtime::Antigravity, sub_sess),
+        None,
+        "subagent SessionEnd must remove its cached session file"
+    );
+
+    // 3. Standalone primary SessionEnd removes both PID mapping and session cache file.
+    agy.hook(
+        "session-end",
+        json!({
+            "conversationId": primary_sess,
+            "workspacePath": cwd,
+            "hookEventName": "SessionEnd",
+        }),
+    );
+    assert_eq!(
+        board::state::load_session(&home, board_proto::Runtime::Antigravity, primary_sess),
+        None,
+        "standalone primary SessionEnd must clean up its cached session file"
+    );
+    assert_eq!(
+        board::state::load_antigravity_pid_agent(&home, agy.pid),
+        None
+    );
+}

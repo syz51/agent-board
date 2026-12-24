@@ -6383,7 +6383,9 @@ fn agy_heartbeat_due_again(e: &Env) {
         board::state::file_stem(&AGY_AGENT.parse().unwrap())
     ));
     let mut local: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    local.as_object_mut().unwrap().remove("last_heartbeat");
+    let map = local.as_object_mut().unwrap();
+    map.remove("last_heartbeat");
+    map.remove("last_delta_at");
     std::fs::write(&path, local.to_string()).unwrap();
 }
 
@@ -6543,9 +6545,10 @@ fn antigravity_mid_turn_pre_invocation_halts_newly_paused_board() {
         ),
     );
 
-    // Board pauses before the next 60s PostToolUse heartbeat: mid-turn PreInvocation catches
-    // it directly, opens the closing step on invocation 1, and terminates on invocation 2
-    // without overwriting turn_seen_at.
+    // Board pauses before the next 60s PostToolUse heartbeat: once the PreInvocation
+    // cooldown elapses, mid-turn PreInvocation catches it directly, opens the closing step
+    // on invocation 1, and terminates on invocation 2 without overwriting turn_seen_at.
+    agy_heartbeat_due_again(&e);
     serve_hold_at(&e, "2030-01-01T10:00:20Z", Some("2030-01-01T10:00:10Z"));
     let (reply, _) = e.hook(
         "user-prompt-submit",
@@ -6618,6 +6621,7 @@ fn antigravity_mid_turn_claim_on_already_paused_board_does_not_halt_notification
     // initialNumSteps, and the same lastUserInput notification prompt. Because this is
     // mid-turn and held_since < turn_seen_at, the hook must NOT treat it as a fresh
     // notification turn or halt it.
+    agy_heartbeat_due_again(&e);
     serve_hold_at(&e, "2030-01-01T10:00:30Z", Some("2029-12-01T00:00:00Z"));
     let (reply, _) = e.hook(
         "user-prompt-submit",
@@ -6693,6 +6697,7 @@ fn antigravity_mid_turn_anchors_turn_seen_at_after_offline_invocation_zero() {
 
     // Claiming work mid-turn on a board that was ALREADY paused before 10:00:10Z must not
     // falsely halt via !hold_told now that turn_seen_at is anchored.
+    agy_heartbeat_due_again(&e);
     serve_hold_at(&e, "2030-01-01T10:00:20Z", Some("2029-12-01T00:00:00Z"));
     let (reply, _) = e.hook(
         "user-prompt-submit",
@@ -6712,7 +6717,8 @@ fn antigravity_mid_turn_anchors_turn_seen_at_after_offline_invocation_zero() {
     );
 
     // A genuine new pause AFTER the anchored turn_seen_at (10:00:10Z) opens the closing step
-    // and then halts on the following mid-turn invocation.
+    // and then halts on the following mid-turn invocation once cooldown elapses.
+    agy_heartbeat_due_again(&e);
     serve_hold_at(&e, "2030-01-01T10:00:40Z", Some("2030-01-01T10:00:30Z"));
     let (reply, _) = e.hook(
         "user-prompt-submit",
@@ -7286,6 +7292,7 @@ fn antigravity_post_tool_use_queues_context_and_flushes_once_on_pre_invocation()
         ),
     );
     assert_eq!(reply, Some(json!({})));
+    agy_heartbeat_due_again(&e);
     e.stub.on(
         "GET /v1/snapshot",
         snapshot_fixture(
@@ -10591,6 +10598,7 @@ fn antigravity_closing_step_allows_board_writes_refuses_others_and_records_stop(
             json!({"initialNumSteps": 2, "lastUserInput": "work"}),
         ),
     );
+    agy_heartbeat_due_again(&e);
     serve_hold_at(&e, "2030-01-01T10:02:00Z", Some("2030-01-01T10:01:00Z"));
     let (reply, _) = e.hook(
         "user-prompt-submit",
@@ -10722,6 +10730,7 @@ fn antigravity_closing_step_offline_halt_preserves_stop_record_for_stop_retry() 
             json!({"initialNumSteps": 2, "lastUserInput": "work"}),
         ),
     );
+    agy_heartbeat_due_again(&e);
     serve_hold_at(&e, "2030-01-01T10:02:00Z", Some("2030-01-01T10:01:00Z"));
     let (reply, _) = e.hook(
         "user-prompt-submit",
@@ -10947,5 +10956,644 @@ fn antigravity_pre_invocation_absorbs_transient_502_without_unreachable_notice()
         e.stub.requests_to("GET /v1/snapshot").len(),
         2,
         "direct hook client must retry GET /v1/snapshot once on transient 502"
+    );
+}
+
+#[test]
+fn antigravity_mid_turn_pre_invocation_throttles_rpcs_and_delivers_local_state_immediately() {
+    let e = env();
+    e.stub.on(
+        "POST /v1/agents",
+        agent_fixture(AGY_AGENT, DEVICE, AgentState::Running),
+    );
+    e.stub.on(
+        &agy_state_path(),
+        agent_fixture(AGY_AGENT, DEVICE, AgentState::Running),
+    );
+    let home = board::config::Home::at(e.home.clone());
+    let agent_id: board_proto::AgentId = AGY_AGENT.parse().unwrap();
+
+    // 1. Fresh turn (invocationNum omitted / 0) hits server, anchors turn_seen_at, and
+    //    records last_delta_at.
+    serve_hold_at(&e, "2030-01-01T10:00:00Z", None);
+    let (reply, _) = e.hook(
+        "user-prompt-submit",
+        "antigravity",
+        agy_base(
+            &e,
+            "PreInvocation",
+            json!({"initialNumSteps": 2, "lastUserInput": "work"}),
+        ),
+    );
+    assert_eq!(reply, Some(json!({})));
+    assert!(
+        board::state::load_agent(&home, &agent_id)
+            .last_delta_at
+            .is_some(),
+        "fresh Antigravity PreInvocation must record last_delta_at"
+    );
+
+    // 2. Repeated mid-turn PreInvocation calls within HEARTBEAT_EVERY make ZERO server RPCs
+    //    (skipping fetch(Delta) and set_state(Running)), while still refreshing turn_active_at.
+    let mut local = board::state::load_agent(&home, &agent_id);
+    let aged_active = chrono::Utc::now() - chrono::TimeDelta::minutes(20);
+    local.turn_active_at = Some(aged_active);
+    board::state::save_agent(&home, &agent_id, &local).unwrap();
+
+    e.stub.clear();
+    for inv in 1..=2 {
+        let (reply, _) = e.hook(
+            "user-prompt-submit",
+            "antigravity",
+            agy_base(
+                &e,
+                "PreInvocation",
+                json!({"initialNumSteps": 2 + inv * 3, "invocationNum": inv, "lastUserInput": "work"}),
+            ),
+        );
+        assert_eq!(reply, Some(json!({})));
+    }
+    assert!(
+        e.stub.requests().is_empty(),
+        "throttled mid-turn PreInvocation must send zero server RPCs: {:?}",
+        e.stub.requests()
+    );
+    assert!(
+        board::state::load_agent(&home, &agent_id)
+            .turn_active_at
+            .is_some_and(|t| t > aged_active),
+        "throttled mid-turn PreInvocation must still refresh turn_active_at"
+    );
+
+    // 3. Immediate local delivery of pending_context during cooldown: 0 server RPCs, drained once.
+    let mut local = board::state::load_agent(&home, &agent_id);
+    local.queue_context("! peer edited src/lib.rs".into());
+    board::state::save_agent(&home, &agent_id, &local).unwrap();
+
+    e.stub.clear();
+    let (reply, _) = e.hook(
+        "user-prompt-submit",
+        "antigravity",
+        agy_base(
+            &e,
+            "PreInvocation",
+            json!({"initialNumSteps": 10, "invocationNum": 3, "lastUserInput": "work"}),
+        ),
+    );
+    assert_eq!(agy_system_message(&reply), "! peer edited src/lib.rs");
+    assert!(
+        e.stub.requests().is_empty(),
+        "pending_context delivery during cooldown must stay local (0 server RPCs): {:?}",
+        e.stub.requests()
+    );
+    let (reply, _) = e.hook(
+        "user-prompt-submit",
+        "antigravity",
+        agy_base(
+            &e,
+            "PreInvocation",
+            json!({"initialNumSteps": 12, "invocationNum": 4, "lastUserInput": "work"}),
+        ),
+    );
+    assert_eq!(reply, Some(json!({})), "pending_context delivered once");
+    assert!(e.stub.requests().is_empty());
+
+    // 4. Immediate local delivery of closing_step (prompt_delivered=false) during cooldown:
+    //    0 server RPCs.
+    let mut local = board::state::load_agent(&home, &agent_id);
+    local.closing_step = Some(board::state::ClosingStep {
+        cause: "factory paused".into(),
+        halt_reason: "board: factory paused, so this turn stopped.".into(),
+        held_since: Some("2030-01-01T10:00:30Z".parse().unwrap()),
+        boards: vec!["factory".parse().unwrap()],
+        prompt_delivered: false,
+        used: false,
+        stop_recorded: false,
+    });
+    board::state::save_agent(&home, &agent_id, &local).unwrap();
+
+    e.stub.clear();
+    let (reply, _) = e.hook(
+        "user-prompt-submit",
+        "antigravity",
+        agy_base(
+            &e,
+            "PreInvocation",
+            json!({"initialNumSteps": 14, "invocationNum": 5, "lastUserInput": "work"}),
+        ),
+    );
+    assert!(
+        agy_system_message(&reply).contains("closing step"),
+        "{reply:?}"
+    );
+    assert!(
+        e.stub.requests().is_empty(),
+        "closing_step delivery during cooldown must stay local (0 server RPCs): {:?}",
+        e.stub.requests()
+    );
+
+    // 5. Immediate local delivery of pending_halt during cooldown: 0 server RPCs.
+    let mut local = board::state::load_agent(&home, &agent_id);
+    local.closing_step = None;
+    local.pending_halt = Some("board: factory paused, so this turn stopped.".into());
+    board::state::save_agent(&home, &agent_id, &local).unwrap();
+
+    e.stub.clear();
+    let (reply, _) = e.hook(
+        "user-prompt-submit",
+        "antigravity",
+        agy_base(
+            &e,
+            "PreInvocation",
+            json!({"initialNumSteps": 16, "invocationNum": 6, "lastUserInput": "work"}),
+        ),
+    );
+    assert_eq!(
+        reply
+            .as_ref()
+            .and_then(|v| v["terminationBehavior"].as_str()),
+        Some("terminate"),
+        "{reply:?}"
+    );
+    assert!(
+        e.stub.requests().is_empty(),
+        "pending_halt delivery during cooldown must stay local (0 server RPCs): {:?}",
+        e.stub.requests()
+    );
+
+    // 6. A recent PostToolUse heartbeat satisfies cooldown even when last_delta_at is expired.
+    let mut local = board::state::load_agent(&home, &agent_id);
+    local.last_delta_at = Some(chrono::Utc::now() - chrono::TimeDelta::minutes(5));
+    local.last_heartbeat = Some(chrono::Utc::now());
+    board::state::save_agent(&home, &agent_id, &local).unwrap();
+
+    e.stub.clear();
+    let (reply, _) = e.hook(
+        "user-prompt-submit",
+        "antigravity",
+        agy_base(
+            &e,
+            "PreInvocation",
+            json!({"initialNumSteps": 18, "invocationNum": 7, "lastUserInput": "work"}),
+        ),
+    );
+    assert_eq!(reply, Some(json!({})));
+    assert!(
+        e.stub.requests().is_empty(),
+        "recent PostToolUse heartbeat must satisfy mid-turn PreInvocation cooldown: {:?}",
+        e.stub.requests()
+    );
+
+    // 7. Pending reregister during cooldown sends POST /v1/agents while still skipping
+    //    redundant GET /v1/snapshot and POST /v1/agents/{id}/state.
+    let mut local = board::state::load_agent(&home, &agent_id);
+    local.registered_antigravity_session_id = Some("other-session".into());
+    board::state::save_agent(&home, &agent_id, &local).unwrap();
+
+    e.stub.clear();
+    let (reply, _) = e.hook(
+        "user-prompt-submit",
+        "antigravity",
+        agy_base(
+            &e,
+            "PreInvocation",
+            json!({"initialNumSteps": 20, "invocationNum": 8, "lastUserInput": "work"}),
+        ),
+    );
+    assert_eq!(reply, Some(json!({})));
+    assert_eq!(e.stub.requests_to("POST /v1/agents").len(), 1);
+    assert!(
+        e.stub.requests_to("GET /v1/snapshot").is_empty(),
+        "reregister-only mid-turn PreInvocation must skip redundant GET /v1/snapshot"
+    );
+    assert!(
+        e.stub.requests_to(&agy_state_path()).is_empty(),
+        "reregister-only mid-turn PreInvocation must skip redundant set_state(Running)"
+    );
+
+    // 7b. A failing reregister-only mid-turn PreInvocation must NOT reset circuit breaker
+    //     strikes (propagating the registration failure to breaker accounting).
+    let mut local = board::state::load_agent(&home, &agent_id);
+    local.registered_antigravity_session_id = Some("other-session-2".into());
+    board::state::save_agent(&home, &agent_id, &local).unwrap();
+    let pre_breaker = json!({"until": "2020-01-01T00:00:00Z", "slow": true, "strikes": 2});
+    std::fs::write(e.home.join("state/offline.json"), pre_breaker.to_string()).unwrap();
+    e.stub.clear();
+    e.stub.on_status("POST /v1/agents", 502, "bad gateway");
+    let _ = e.hook(
+        "user-prompt-submit",
+        "antigravity",
+        agy_base(
+            &e,
+            "PreInvocation",
+            json!({"initialNumSteps": 21, "invocationNum": 8, "lastUserInput": "work"}),
+        ),
+    );
+    let post_breaker = breaker(&e);
+    assert!(
+        post_breaker["until"].is_string() && post_breaker["slow"].as_bool() != Some(true),
+        "failed reregister-only PreInvocation must open/advance breaker instead of resetting it: {post_breaker}"
+    );
+    let _ = std::fs::remove_file(e.home.join("state/offline.json"));
+    e.stub.on(
+        "POST /v1/agents",
+        agent_fixture(AGY_AGENT, DEVICE, AgentState::Running),
+    );
+    let mut local = board::state::load_agent(&home, &agent_id);
+    local.registered_antigravity_session_id = Some(AGY_SESSION.into());
+    local.offline_notified = false;
+    board::state::save_agent(&home, &agent_id, &local).unwrap();
+
+    // 8. Resuming mid-turn after Antigravity pre-wait Stop (which marks the server Idle and
+    //    sets stopped_idle=true) is NOT throttled even if a non-heartbeat PostToolUse ran or
+    //    the first resumed PreInvocation failed on set_state(Running).
+    e.stub
+        .on("POST /v1/touches", TouchResult { overlaps: vec![] });
+    let (reply, _) = e.hook("stop", "antigravity", agy_base(&e, "Stop", json!({})));
+    assert_eq!(reply, Some(json!({"decision": "allow"})));
+    // Non-heartbeat PostToolUse (edit_file sends touches, refreshing turn_active_at without
+    // transitioning server state back to Running).
+    let (reply, _) = e.hook(
+        "post-tool-use",
+        "antigravity",
+        agy_base(
+            &e,
+            "PostToolUse",
+            json!({
+                "toolCall": {
+                    "id": "call-post-stop-edit",
+                    "name": "edit_file",
+                    "args": {"Path": e.repo.join("src/lib.rs")}
+                }
+            }),
+        ),
+    );
+    assert_eq!(reply, Some(json!({})));
+    assert!(
+        board::state::load_agent(&home, &agent_id).stopped_idle,
+        "non-heartbeat PostToolUse touches must not clear stopped_idle"
+    );
+
+    // First resumed mid-turn PreInvocation fetches an alert, then fails on set_state(Running):
+    // must NOT stamp last_delta_at or clear stopped_idle, so the next invocation retries.
+    e.stub.clear();
+    e.stub.on(
+        "GET /v1/snapshot",
+        snapshot_fixture(
+            SnapshotKind::Delta,
+            "<board>\ncounts: open 1\nalerts:\n  ! resumed-alert\n</board>",
+            970,
+        ),
+    );
+    e.stub
+        .once_error(&agy_state_path(), 503, "internal", "transient state fail");
+    let _ = e.hook(
+        "user-prompt-submit",
+        "antigravity",
+        agy_base(
+            &e,
+            "PreInvocation",
+            json!({"initialNumSteps": 22, "invocationNum": 9, "lastUserInput": "work"}),
+        ),
+    );
+    let after_fail = board::state::load_agent(&home, &agent_id);
+    assert!(
+        after_fail.stopped_idle && after_fail.last_delta_at.is_none(),
+        "failed set_state(Running) must not stamp last_delta_at or clear stopped_idle: {after_fail:?}"
+    );
+
+    // Following mid-turn PreInvocation retries immediately, delivers the alert, marks Running,
+    // and clears stopped_idle.
+    e.stub.clear();
+    let (reply, _) = e.hook(
+        "user-prompt-submit",
+        "antigravity",
+        agy_base(
+            &e,
+            "PreInvocation",
+            json!({"initialNumSteps": 23, "invocationNum": 10, "lastUserInput": "work"}),
+        ),
+    );
+    assert!(
+        agy_system_message(&reply).contains("! resumed-alert"),
+        "retry after failed set_state(Running) must deliver undelivered alert: {reply:?}"
+    );
+    assert_eq!(
+        e.stub.requests_to(&agy_state_path()).last().unwrap().body["state"],
+        "running",
+        "resuming mid-turn after pre-wait Stop must mark agent running again"
+    );
+    assert!(!board::state::load_agent(&home, &agent_id).stopped_idle);
+
+    // 9. Post-cooldown hold detection: once both last_delta_at and last_heartbeat expire past
+    //    HEARTBEAT_EVERY, mid-turn PreInvocation fetches Delta, detects the newly paused board,
+    //    opens closing_step, and terminates on the next invocation.
+    let mut local = board::state::load_agent(&home, &agent_id);
+    let stale = chrono::Utc::now() - chrono::TimeDelta::seconds(65);
+    local.last_delta_at = Some(stale);
+    local.last_heartbeat = Some(stale);
+    board::state::save_agent(&home, &agent_id, &local).unwrap();
+
+    e.stub.clear();
+    serve_hold_at(&e, "2030-01-01T10:02:00Z", Some("2030-01-01T10:01:00Z"));
+    let (reply, _) = e.hook(
+        "user-prompt-submit",
+        "antigravity",
+        agy_base(
+            &e,
+            "PreInvocation",
+            json!({"initialNumSteps": 24, "invocationNum": 10, "lastUserInput": "work"}),
+        ),
+    );
+    assert!(
+        agy_system_message(&reply).contains("closing step"),
+        "post-cooldown mid-turn PreInvocation must detect new hold: {reply:?}"
+    );
+    assert_eq!(e.stub.requests_to("GET /v1/snapshot").len(), 1);
+    let (reply, _) = e.hook(
+        "user-prompt-submit",
+        "antigravity",
+        agy_base(
+            &e,
+            "PreInvocation",
+            json!({"initialNumSteps": 26, "invocationNum": 11, "lastUserInput": "work"}),
+        ),
+    );
+    assert_eq!(
+        reply
+            .as_ref()
+            .and_then(|v| v["terminationBehavior"].as_str()),
+        Some("terminate"),
+        "following invocation must terminate after post-cooldown closing step: {reply:?}"
+    );
+}
+
+#[test]
+fn antigravity_transcript_provenance_caches_primary_and_subagent_in_session_local() {
+    let e = env();
+    let parent_thread = "thread-transcript-cache";
+    let parent_t3 = format!("t3:{parent_thread}");
+    let parent_state_path = format!("POST /v1/agents/{}/state", enc(&parent_t3));
+    e.stub.on(
+        "POST /v1/agents",
+        agent_fixture(&parent_t3, DEVICE, AgentState::Running),
+    );
+    e.stub.on(
+        &parent_state_path,
+        agent_fixture(&parent_t3, DEVICE, AgentState::Running),
+    );
+    e.stub.on(
+        "GET /v1/snapshot",
+        snapshot_fixture(SnapshotKind::Delta, "", 960),
+    );
+    let home = board::config::Home::at(e.home.clone());
+    let t3_env = [("T3CODE_THREAD_ID", parent_thread)];
+
+    let primary_line = json!({
+        "step_index": 0,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "content": "<USER_REQUEST>primary work</USER_REQUEST>"
+    })
+    .to_string();
+    let subagent_line = json!({
+        "step_index": 0,
+        "source": "SYSTEM",
+        "type": "SYSTEM_MESSAGE",
+        "content": "[Message] timestamp=2030-01-01T10:00:00Z sender=parent-conv content=research"
+    })
+    .to_string();
+
+    // 1. Primary session: first hook reads transcript.jsonl and caches Primary in SessionLocal.
+    let primary_sess = "conv-cache-primary";
+    let primary_transcript = e._dir.path().join("primary-cache.jsonl");
+    std::fs::write(&primary_transcript, format!("{primary_line}\n")).unwrap();
+
+    let _ = e.hook_env(
+        "user-prompt-submit",
+        "antigravity",
+        json!({
+            "conversationId": primary_sess,
+            "transcriptPath": primary_transcript,
+            "workingDirectory": e.repo,
+            "initialNumSteps": 1,
+            "hookEventName": "PreInvocation",
+        }),
+        &t3_env,
+    );
+    let cached_primary =
+        board::state::load_session(&home, board_proto::Runtime::Antigravity, primary_sess)
+            .expect("primary session cache must be saved");
+    assert_eq!(
+        cached_primary.antigravity_transcript,
+        Some(board::state::AntigravityTranscriptProvenance::Primary)
+    );
+
+    // Overwrite transcript.jsonl with a Subagent envelope: if any subsequent hook re-read the
+    // transcript, it would misclassify this primary session as a Subagent and suppress it.
+    std::fs::write(&primary_transcript, format!("{subagent_line}\n")).unwrap();
+
+    // PostToolUse, PreInvocation (post-cooldown), and Stop must all honor cached Primary.
+    let agent_path = e.home.join("state").join(format!(
+        "{}.json",
+        board::state::file_stem(&parent_t3.parse().unwrap())
+    ));
+    let mut local: Value = serde_json::from_slice(&std::fs::read(&agent_path).unwrap()).unwrap();
+    local.as_object_mut().unwrap().remove("last_heartbeat");
+    local.as_object_mut().unwrap().remove("last_delta_at");
+    std::fs::write(&agent_path, local.to_string()).unwrap();
+
+    e.stub.clear();
+    let _ = e.hook_env(
+        "post-tool-use",
+        "antigravity",
+        json!({
+            "conversationId": primary_sess,
+            "transcriptPath": primary_transcript,
+            "workingDirectory": e.repo,
+            "toolCall": {"id": "tc-p1", "name": "read_file", "args": {"Path": "/x"}},
+        }),
+        &t3_env,
+    );
+    assert!(
+        !e.stub.requests().is_empty(),
+        "PostToolUse must use cached Primary provenance without re-reading transcript.jsonl"
+    );
+
+    let mut local: Value = serde_json::from_slice(&std::fs::read(&agent_path).unwrap()).unwrap();
+    local.as_object_mut().unwrap().remove("last_heartbeat");
+    local.as_object_mut().unwrap().remove("last_delta_at");
+    std::fs::write(&agent_path, local.to_string()).unwrap();
+    e.stub.clear();
+    let _ = e.hook_env(
+        "user-prompt-submit",
+        "antigravity",
+        json!({
+            "conversationId": primary_sess,
+            "transcriptPath": primary_transcript,
+            "workingDirectory": e.repo,
+            "initialNumSteps": 5,
+            "invocationNum": 1,
+            "hookEventName": "PreInvocation",
+        }),
+        &t3_env,
+    );
+    assert!(
+        !e.stub.requests().is_empty(),
+        "PreInvocation must use cached Primary provenance without re-reading transcript.jsonl"
+    );
+
+    e.stub.clear();
+    let _ = e.hook_env(
+        "stop",
+        "antigravity",
+        json!({
+            "conversationId": primary_sess,
+            "transcriptPath": primary_transcript,
+            "workingDirectory": e.repo,
+            "hookEventName": "Stop",
+        }),
+        &t3_env,
+    );
+    assert_eq!(
+        e.stub.requests_to(&parent_state_path).len(),
+        1,
+        "Stop must use cached Primary provenance without re-reading transcript.jsonl"
+    );
+
+    // 2. Subagent session: first hook reads transcript.jsonl and caches Subagent in SessionLocal.
+    let sub_sess = "conv-cache-subagent";
+    let sub_transcript = e._dir.path().join("subagent-cache.jsonl");
+    std::fs::write(&sub_transcript, format!("{subagent_line}\n")).unwrap();
+
+    e.stub.clear();
+    let (reply, _) = e.hook_env(
+        "session-start",
+        "antigravity",
+        json!({
+            "conversationId": sub_sess,
+            "transcriptPath": sub_transcript,
+            "workingDirectory": e.repo,
+            "hookEventName": "SessionStart",
+        }),
+        &t3_env,
+    );
+    assert_eq!(reply, Some(json!({})));
+    assert!(e.stub.requests().is_empty());
+    let cached_sub = board::state::load_session(&home, board_proto::Runtime::Antigravity, sub_sess)
+        .expect("subagent session cache must be saved");
+    assert_eq!(
+        cached_sub.antigravity_transcript,
+        Some(board::state::AntigravityTranscriptProvenance::Subagent)
+    );
+    assert!(
+        cached_sub.nested_unknown,
+        "Subagent cache created before nested_session() must keep nested_unknown=true"
+    );
+
+    // Even if the parent thread has an active pending_halt, PreToolUse for the cached Subagent
+    // must be allowed (never misidentified via default nested=false and denied by parent halt).
+    let parent_agent_id: board_proto::AgentId = parent_t3.parse().unwrap();
+    let mut parent_local = board::state::load_agent(&home, &parent_agent_id);
+    parent_local.pending_halt = Some("board: factory paused".into());
+    board::state::save_agent(&home, &parent_agent_id, &parent_local).unwrap();
+    let (pre_reply, _) = e.hook_env(
+        "pre-tool-use",
+        "antigravity",
+        json!({
+            "conversationId": sub_sess,
+            "workingDirectory": e.repo,
+            "toolCall": {"id": "tc-sub-pre", "name": "run_command", "args": {"CommandLine": "ls"}},
+        }),
+        &t3_env,
+    );
+    assert_eq!(
+        pre_reply,
+        Some(json!({"decision": "allow"})),
+        "cached Subagent PreToolUse must not be denied by parent pending_halt"
+    );
+    parent_local.pending_halt = None;
+    board::state::save_agent(&home, &parent_agent_id, &parent_local).unwrap();
+
+    // Overwrite transcript.jsonl with USER_INPUT: if subsequent hooks re-read the file, they
+    // would wrongly trigger primary_takeover / hit the server.
+    std::fs::write(&sub_transcript, format!("{primary_line}\n")).unwrap();
+
+    for (cmd, expected, payload) in [
+        (
+            "post-tool-use",
+            json!({}),
+            json!({
+                "conversationId": sub_sess,
+                "transcriptPath": sub_transcript,
+                "workingDirectory": e.repo,
+                "toolCall": {"id": "tc-s1", "name": "read_file", "args": {"Path": "/x"}},
+            }),
+        ),
+        (
+            "user-prompt-submit",
+            json!({}),
+            json!({
+                "conversationId": sub_sess,
+                "transcriptPath": sub_transcript,
+                "workingDirectory": e.repo,
+                "initialNumSteps": 2,
+                "hookEventName": "PreInvocation",
+            }),
+        ),
+        (
+            "stop",
+            json!({"decision": "allow"}),
+            json!({
+                "conversationId": sub_sess,
+                "transcriptPath": sub_transcript,
+                "workingDirectory": e.repo,
+                "hookEventName": "Stop",
+            }),
+        ),
+        (
+            "session-end",
+            json!({}),
+            json!({
+                "conversationId": sub_sess,
+                "transcriptPath": sub_transcript,
+                "workingDirectory": e.repo,
+                "hookEventName": "SessionEnd",
+            }),
+        ),
+    ] {
+        let (reply, _) = e.hook_env(cmd, "antigravity", payload, &t3_env);
+        assert_eq!(
+            reply,
+            Some(expected),
+            "subagent {cmd} must stay suppressed via cached provenance"
+        );
+    }
+    assert!(
+        e.stub.requests().is_empty(),
+        "cached Subagent hooks must never hit the server even if transcript changes: {:?}",
+        e.stub.requests()
+    );
+    assert_eq!(
+        board::state::load_session(&home, board_proto::Runtime::Antigravity, sub_sess),
+        None,
+        "subagent SessionEnd must remove its cached session file"
+    );
+
+    // Primary SessionEnd also removes its session cache file.
+    let _ = e.hook_env(
+        "session-end",
+        "antigravity",
+        json!({
+            "conversationId": primary_sess,
+            "workingDirectory": e.repo,
+            "hookEventName": "SessionEnd",
+        }),
+        &t3_env,
+    );
+    assert_eq!(
+        board::state::load_session(&home, board_proto::Runtime::Antigravity, primary_sess),
+        None,
+        "primary SessionEnd must remove its cached session file"
     );
 }
