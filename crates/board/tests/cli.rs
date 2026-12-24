@@ -3472,11 +3472,11 @@ fn status_and_asks_list_a_bounded_number_by_default() {
     let agents: Vec<board_proto::Agent> = (0..25)
         .map(|i| {
             // The higher the number, the longer ago it was seen. The two seen longest ago
-            // are not ended: one may own a task, so both stay.
+            // are running: active agents always stay while ended ones are bounded.
             let state = if i < 23 {
                 board_proto::AgentState::Ended
             } else {
-                board_proto::AgentState::Idle
+                board_proto::AgentState::Running
             };
             let mut agent = agent_fixture(&format!("t3:a{i:02}"), "air", state);
             agent.last_seen = at() - chrono::TimeDelta::minutes(i);
@@ -6885,7 +6885,7 @@ fn status_shows_goal_with_bounded_agents_and_prompts_drop_detailed() {
             let state = if i < 198 {
                 board_proto::AgentState::Ended
             } else {
-                board_proto::AgentState::Idle
+                board_proto::AgentState::Running
             };
             let mut agent = agent_fixture(&format!("t3:a{i:03}"), "mac", state);
             agent.last_seen = at() - chrono::TimeDelta::minutes(i);
@@ -6929,7 +6929,150 @@ fn status_shows_goal_with_bounded_agents_and_prompts_drop_detailed() {
             && !detailed.contains("left out"),
         "{detailed}"
     );
+}
 
+#[test]
+fn status_hides_stale_idle_agents_without_active_tasks_unless_detailed() {
+    let e = env();
+    let now = chrono::Utc::now();
+    let mut board = board_fixture("factory", &["github.com/o/r"]);
+    board.counts.doing = 1;
+    board.counts.blocked = 1;
+    e.stub.on("GET /v1/boards/factory", &board);
+
+    let mut doing_task = task_fixture("factory-10", "Active task");
+    doing_task.status = board_proto::TaskStatus::Doing;
+    doing_task.owner = Some("t3:idle-doing".parse().unwrap());
+    let mut blocked_task = task_fixture("factory-11", "Blocked task");
+    blocked_task.status = board_proto::TaskStatus::Blocked;
+    blocked_task.owner = Some("t3:idle-blocked".parse().unwrap());
+    e.stub.on("GET /v1/tasks", vec![doing_task, blocked_task]);
+
+    let mut agents = vec![
+        {
+            let mut a = agent_fixture("t3:live-run", "air", board_proto::AgentState::Running);
+            a.last_seen = now - chrono::TimeDelta::hours(15);
+            a
+        },
+        {
+            let mut a = agent_fixture("t3:idle-recent", "air", board_proto::AgentState::Idle);
+            a.last_seen = now - chrono::TimeDelta::minutes(30);
+            a
+        },
+        {
+            let mut a = agent_fixture("t3:idle-doing", "air", board_proto::AgentState::Idle);
+            a.last_seen = now - chrono::TimeDelta::days(2);
+            a
+        },
+        {
+            let mut a = agent_fixture("t3:idle-blocked", "air", board_proto::AgentState::Idle);
+            a.last_seen = now - chrono::TimeDelta::days(3);
+            a
+        },
+    ];
+    for i in 0..40 {
+        let mut a = agent_fixture(
+            &format!("t3:stale-{i:02}"),
+            "air",
+            board_proto::AgentState::Idle,
+        );
+        a.last_seen = now - chrono::TimeDelta::days(1 + (i % 5));
+        agents.push(a);
+    }
+    e.stub.on("GET /v1/agents", &agents);
+
+    let text = stdout(&e.run(&["status", "--board", "factory"]));
+    assert!(
+        text.contains("t3:live-run")
+            && text.contains("t3:idle-recent")
+            && text.contains("t3:idle-doing")
+            && text.contains("t3:idle-blocked")
+            && !text.contains("t3:stale-00")
+            && !text.contains("t3:stale-39"),
+        "{text}"
+    );
+    assert!(
+        text.ends_with(
+            "left out 40 stale idle agents (seen >2h ago, no doing/blocked tasks): detailed lists every one\n"
+        ),
+        "{text}"
+    );
+    let task_queries: Vec<String> = e
+        .stub
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "GET" && r.path == "/v1/tasks")
+        .map(|r| r.query)
+        .collect();
+    assert!(
+        task_queries
+            .iter()
+            .any(|q| q.contains("board=factory") && q.contains("status=doing"))
+            && task_queries
+                .iter()
+                .any(|q| q.contains("board=factory") && q.contains("status=blocked")),
+        "status with stale idle agents and active tasks must query doing and blocked separately for compatibility: {task_queries:?}"
+    );
+
+    let json: Value =
+        serde_json::from_str(&stdout(&e.run(&["status", "--board", "factory", "--json"]))).unwrap();
+    assert_eq!(json["agents"].as_array().unwrap().len(), 4);
+    assert_eq!(json["agents_left_out"], 40);
+    assert_eq!(json["stale_idle_agents_left_out"], 40);
+    assert!(json.get("ended_agents_left_out").is_none());
+
+    let detailed = stdout(&e.run(&["status", "--board", "factory", "--detailed"]));
+    assert!(
+        detailed.contains("t3:stale-00")
+            && detailed.contains("t3:stale-39")
+            && !detailed.contains("left out"),
+        "{detailed}"
+    );
+    let detailed_json: Value = serde_json::from_str(&stdout(&e.run(&[
+        "status",
+        "--board",
+        "factory",
+        "--detailed",
+        "--json",
+    ])))
+    .unwrap();
+    assert_eq!(detailed_json["agents"].as_array().unwrap().len(), 44);
+    assert!(detailed_json.get("agents_left_out").is_none());
+    assert!(detailed_json.get("stale_idle_agents_left_out").is_none());
+
+    // Combined case: stale idle agents + excess ended agents both present.
+    let mut combined_agents = agents.clone();
+    for i in 0..25 {
+        let mut a = agent_fixture(
+            &format!("t3:ended-{i:02}"),
+            "air",
+            board_proto::AgentState::Ended,
+        );
+        a.last_seen = now - chrono::TimeDelta::minutes(i);
+        combined_agents.push(a);
+    }
+    e.stub.on("GET /v1/agents", &combined_agents);
+    let combined_text = stdout(&e.run(&["status", "--board", "factory"]));
+    assert!(
+        combined_text.contains("t3:ended-00")
+            && combined_text.contains("t3:ended-15")
+            && !combined_text.contains("t3:ended-16")
+            && !combined_text.contains("t3:stale-00")
+            && combined_text.ends_with(
+                "left out 40 stale idle agents (seen >2h ago, no doing/blocked tasks) and 9 older ended agents: detailed lists every one\n"
+            ),
+        "{combined_text}"
+    );
+    let combined_json: Value =
+        serde_json::from_str(&stdout(&e.run(&["status", "--board", "factory", "--json"]))).unwrap();
+    assert_eq!(combined_json["agents"].as_array().unwrap().len(), 20);
+    assert_eq!(combined_json["agents_left_out"], 49);
+    assert_eq!(combined_json["stale_idle_agents_left_out"], 40);
+    assert_eq!(combined_json["ended_agents_left_out"], 9);
+}
+
+#[test]
+fn status_prompts_drop_detailed_pointer() {
     for (name, prompt) in [
         ("goal", board::brief::GOAL_PROMPT),
         ("verdict", board::brief::VERDICT_PROMPT),
