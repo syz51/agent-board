@@ -13,7 +13,7 @@
 //!   launch past the device's run limit with `permissionDecision: deny` (`hook/launch.rs`).
 //! - StopFailure and SessionEnd: output is ignored.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -529,68 +529,235 @@ fn suppressed_when_managed(event: HookEvent) -> bool {
     )
 }
 
+/// Maximum age of a cached `$BOARD_HOME/state/daemon.db` managed-runs snapshot before
+/// re-verifying against SQLite even when `(daemon.db, daemon.db-wal, daemon.db-shm)`
+/// fingerprints match.
+const MANAGED_RUNS_CACHE_TTL: chrono::TimeDelta = chrono::TimeDelta::seconds(60);
+/// Size in bytes of one SQLite `WalIndexHdr` struct at the start of `*-shm` (two copies
+/// occupy offsets `0..48` and `48..96`).
+const WAL_INDEX_HDR_LEN: usize = 48;
+/// Byte offset of `isInit` within SQLite's `WalIndexHdr`.
+const WAL_INDEX_HDR_IS_INIT_OFFSET: usize = 12;
+
+fn sqlite_sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+/// Reads and validates the committed SQLite `WalIndexHdr` from `daemon.db-shm` (bytes
+/// `0..96`: two matching 48-byte copies with `isInit != 0`). Captures `iChange`, `mxFrame`,
+/// `aFrameCksum`, and `aSalt` without opening `daemon.db`, preventing stale cache hits across
+/// `F_FULLFSYNC` pre-commit windows and in-place WAL reuse on coarse-mtime filesystems.
+fn read_wal_index_header(shm_path: &Path) -> Option<String> {
+    let mut file = std::fs::File::open(shm_path).ok()?;
+    let mut buf = [0u8; WAL_INDEX_HDR_LEN * 2];
+    file.read_exact(&mut buf).ok()?;
+    let (hdr1, hdr2) = buf.split_at(WAL_INDEX_HDR_LEN);
+    if hdr1 != hdr2 || hdr1[WAL_INDEX_HDR_IS_INIT_OFFSET] == 0 {
+        return None;
+    }
+    let mut hex = String::with_capacity(WAL_INDEX_HDR_LEN * 2);
+    for byte in hdr1 {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Some(hex)
+}
+
+enum DaemonDbProbe {
+    /// `daemon.db` does not exist or is not a regular file.
+    Missing,
+    /// `daemon.db` and its WAL sidecars have a stable committed fingerprint.
+    Stamped(state::DaemonDbStamp),
+    /// Stat metadata is unavailable, `-shm` is missing/mid-commit for a non-empty WAL, or a
+    /// rollback journal is present; query SQLite directly.
+    Bypass,
+}
+
+fn probe_daemon_db(db_path: &Path) -> DaemonDbProbe {
+    let db_meta = match std::fs::metadata(db_path) {
+        Ok(meta) if meta.is_file() => meta,
+        Ok(_) => return DaemonDbProbe::Missing,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return DaemonDbProbe::Missing,
+        Err(_) => return DaemonDbProbe::Bypass,
+    };
+    let Some(db) = state::FileStatStamp::from_metadata(&db_meta) else {
+        return DaemonDbProbe::Bypass;
+    };
+    // If a rollback journal file exists (non-WAL mode or active recovery), bypass cache.
+    match std::fs::metadata(sqlite_sidecar_path(db_path, "-journal")) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return DaemonDbProbe::Bypass,
+    }
+    let wal = match std::fs::metadata(sqlite_sidecar_path(db_path, "-wal")) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        // A 0-byte `-wal` file holds zero WAL frames (a read-only open of a WAL-mode DB can
+        // create an empty `-wal` sidecar); normalize it to `None` so read-only opens do not
+        // invalidate or block caching while any WAL write (>= 1 frame) changes `None -> Some`.
+        Ok(meta) if meta.len() == 0 => None,
+        Ok(meta) => {
+            let Some(stamp) = state::FileStatStamp::from_metadata(&meta) else {
+                return DaemonDbProbe::Bypass;
+            };
+            Some(stamp)
+        }
+        Err(_) => return DaemonDbProbe::Bypass,
+    };
+    let shm_hdr = if wal.is_some() {
+        let Some(hdr) = read_wal_index_header(&sqlite_sidecar_path(db_path, "-shm")) else {
+            return DaemonDbProbe::Bypass;
+        };
+        Some(hdr)
+    } else {
+        None
+    };
+    DaemonDbProbe::Stamped(state::DaemonDbStamp { db, wal, shm_hdr })
+}
+
+#[derive(Debug, Default)]
+struct DbManagedSnapshot {
+    local_run_sessions: BTreeSet<String>,
+    managed_ledger_agents: BTreeSet<String>,
+    /// True only when both `local_runs` and `resource_ledger` queries succeeded cleanly,
+    /// so partial/transient SQLite errors (e.g. `SQLITE_BUSY`) are never cached.
+    complete: bool,
+}
+
+impl DbManagedSnapshot {
+    fn is_managed(&self, agent: &AgentId) -> bool {
+        let full = agent.as_str();
+        let native = agent.native();
+        self.local_run_sessions.contains(full)
+            || self.local_run_sessions.contains(native)
+            || self.managed_ledger_agents.contains(full)
+    }
+}
+
+fn query_managed_runs_db(path: &Path) -> Option<DbManagedSnapshot> {
+    let conn = rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let _ = conn.busy_timeout(Duration::from_millis(100));
+    let _ = conn.execute_batch("PRAGMA query_only = ON; BEGIN DEFERRED;");
+
+    let mut snap = DbManagedSnapshot::default();
+    let mut local_runs_ok = false;
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT session_id, meta_json FROM local_runs \
+         WHERE state IN ('intent', 'starting', 'running')",
+    ) && let Ok(rows) = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, Option<String>>(0)?,
+            r.get::<_, Option<String>>(1)?,
+        ))
+    }) {
+        let mut all_rows_ok = true;
+        for row in rows {
+            match row {
+                Ok((session_id, meta_json)) => {
+                    if let Some(sid) = session_id.filter(|s| !s.is_empty()) {
+                        snap.local_run_sessions.insert(sid);
+                    }
+                    if let Some(raw) = meta_json
+                        && let Ok(v) = serde_json::from_str::<Value>(&raw)
+                        && let Some(arr) = v.get("previous_session_ids").and_then(Value::as_array)
+                    {
+                        for alias in arr
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            snap.local_run_sessions.insert(alias.to_owned());
+                        }
+                    }
+                }
+                Err(_) => {
+                    all_rows_ok = false;
+                }
+            }
+        }
+        local_runs_ok = all_rows_ok;
+    }
+
+    let mut ledger_ok = false;
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT agent_id FROM resource_ledger \
+         WHERE origin = 'managed' AND agent_id IS NOT NULL",
+    ) && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
+    {
+        let mut all_rows_ok = true;
+        for row in rows {
+            match row {
+                Ok(agent_id) if !agent_id.is_empty() => {
+                    snap.managed_ledger_agents.insert(agent_id);
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    all_rows_ok = false;
+                }
+            }
+        }
+        ledger_ok = all_rows_ok;
+    }
+
+    snap.complete = local_runs_ok && ledger_ok;
+    Some(snap)
+}
+
 /// Best-effort, strictly read-only check of `$BOARD_HOME/state/daemon.db` to detect a
 /// daemon-managed T3/ACP run (active `local_runs` row — including `meta_json.previous_session_ids`
 /// aliases after resume — or managed `resource_ledger` entry) without creating or locking the db.
-fn is_managed_local_run(home: &Home, agent: &AgentId) -> bool {
+///
+/// Caches the active managed-run snapshot in `$BOARD_HOME/cache/managed-runs.json` keyed by
+/// `(daemon.db, daemon.db-wal)` stat metadata plus [`MANAGED_RUNS_CACHE_TTL`] so repeated
+/// hook calls skip opening SQLite while the database is unchanged.
+fn is_managed_local_run(home: &Home, agent: &AgentId, now: Timestamp) -> bool {
+    is_managed_local_run_inner(home, agent, now, &mut || {})
+}
+
+fn is_managed_local_run_inner(
+    home: &Home,
+    agent: &AgentId,
+    now: Timestamp,
+    on_db_open: &mut dyn FnMut(),
+) -> bool {
     let path = LocalDb::path_for(home);
-    if !path.is_file() {
-        return false;
-    }
-    let Ok(conn) = rusqlite::Connection::open_with_flags(
-        &path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) else {
+    let stamp_before = match probe_daemon_db(&path) {
+        DaemonDbProbe::Missing => return false,
+        DaemonDbProbe::Stamped(stamp) => {
+            if let Some(cached) = state::load_managed_runs_cache(home)
+                && cached.is_fresh(&stamp, now, MANAGED_RUNS_CACHE_TTL)
+            {
+                return cached.is_managed(agent);
+            }
+            Some(stamp)
+        }
+        DaemonDbProbe::Bypass => None,
+    };
+
+    on_db_open();
+    let Some(snap) = query_managed_runs_db(&path) else {
         return false;
     };
-    let _ = conn.busy_timeout(Duration::from_millis(100));
-    let _ = conn.execute_batch("PRAGMA query_only = ON;");
-    let full = agent.as_str();
-    let native = agent.native();
-    let in_local_runs = conn
-        .query_row(
-            "SELECT 1 FROM local_runs \
-             WHERE state IN ('intent', 'starting', 'running') \
-               AND (session_id = ?1 OR session_id = ?2) \
-             LIMIT 1",
-            rusqlite::params![full, native],
-            |r| r.get::<_, i64>(0),
-        )
-        .is_ok();
-    if in_local_runs {
-        return true;
-    }
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT meta_json FROM local_runs \
-         WHERE state IN ('intent', 'starting', 'running') AND meta_json IS NOT NULL",
-    ) && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
+    let managed = snap.is_managed(agent);
+    if snap.complete
+        && let Some(before) = stamp_before
+        && matches!(probe_daemon_db(&path), DaemonDbProbe::Stamped(after) if after == before)
     {
-        for raw in rows.flatten() {
-            let matched = serde_json::from_str::<Value>(&raw)
-                .ok()
-                .and_then(|v| {
-                    v.get("previous_session_ids")
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(Value::as_str)
-                                .any(|s| s == full || s == native)
-                        })
-                })
-                .unwrap_or(false);
-            if matched {
-                return true;
-            }
+        let cache = state::ManagedRunsCache {
+            stamp: before,
+            checked_at: now,
+            local_run_sessions: snap.local_run_sessions,
+            managed_ledger_agents: snap.managed_ledger_agents,
+        };
+        if let Err(err) = state::save_managed_runs_cache(home, &cache) {
+            tracing::debug!("saving managed-runs cache: {err:#}");
         }
     }
-    conn.query_row(
-        "SELECT 1 FROM resource_ledger \
-         WHERE origin = 'managed' AND agent_id = ?1 \
-         LIMIT 1",
-        rusqlite::params![full],
-        |r| r.get::<_, i64>(0),
-    )
-    .is_ok()
+    managed
 }
 
 /// How recently a parent Antigravity turn must have started for a differing `conversationId`
@@ -995,7 +1162,7 @@ async fn handle(
             let session = input["session_id"].as_str().filter(|s| !s.is_empty());
             if let Ok(Some(agent)) =
                 resolve_agent(explicit_agent, env, session.map(|s| (runtime, s)), false)
-                && is_managed_local_run(&home, &agent)
+                && is_managed_local_run(&home, &agent, Utc::now())
             {
                 return Ok(Reply::Nothing);
             }
@@ -1173,7 +1340,7 @@ async fn handle(
     // touching the relay socket or spawning a Keychain lookup.
     if suppressed_when_managed(event)
         && !hooks_explicitly_enabled_by_env(env)
-        && is_managed_local_run(&home, &agent)
+        && is_managed_local_run(&home, &agent, Utc::now())
     {
         if subagent.is_none()
             && own_thread
@@ -1205,9 +1372,14 @@ async fn handle(
             let now = Utc::now();
             let breaker: Breaker = state::load_named(&home, BREAKER);
             if breaker.open_at(now).is_none() {
-                let resolved =
-                    resolve_target_t3_syncs(&home, &config, t3_state_db.as_deref(), &sync_targets)
-                        .await;
+                let resolved = resolve_target_t3_syncs(
+                    &home,
+                    &config,
+                    t3_state_db.as_deref(),
+                    &sync_targets,
+                    now,
+                )
+                .await;
                 if !resolved.is_empty()
                     && let Ok(Some(client)) = connect_hook_client(&home, server, &agent, None).await
                 {
@@ -1486,7 +1658,7 @@ async fn handle(
         None
     };
     let target_syncs = if !sync_targets.is_empty() && subagent.is_none() {
-        resolve_target_t3_syncs(&home, &config, t3_state_db.as_deref(), &sync_targets).await
+        resolve_target_t3_syncs(&home, &config, t3_state_db.as_deref(), &sync_targets, now).await
     } else {
         Vec::new()
     };
@@ -2036,6 +2208,7 @@ async fn resolve_target_t3_syncs(
     config: &Config,
     t3_state_db: Option<&Path>,
     targets: &[ThreadSyncTarget],
+    now: Timestamp,
 ) -> Vec<ResolvedTargetSync> {
     use crate::runner::T3DbThreadLookup;
     use crate::t3::T3 as _;
@@ -2052,7 +2225,7 @@ async fn resolve_target_t3_syncs(
         let Ok(agent_id) = format!("t3:{}", target.thread_id).parse::<AgentId>() else {
             continue;
         };
-        if is_managed_local_run(home, &agent_id) {
+        if is_managed_local_run(home, &agent_id, now) {
             continue;
         }
         let mut desired: Option<AgentState> = None;
@@ -6872,8 +7045,482 @@ mod tests {
 
         let old_agent: AgentId = "antigravity:conv-old-alias".parse().unwrap();
         let other_agent: AgentId = "antigravity:unrelated".parse().unwrap();
-        assert!(is_managed_local_run(&home, &old_agent));
-        assert!(!is_managed_local_run(&home, &other_agent));
+        assert!(is_managed_local_run(&home, &old_agent, now));
+        assert!(!is_managed_local_run(&home, &other_agent, now));
+    }
+
+    #[test]
+    fn is_managed_local_run_caches_hits_and_invalidates_on_wal_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().to_path_buf());
+        let db = LocalDb::open_for_home(&home).unwrap();
+        let now: Timestamp = "2030-01-01T10:00:00Z".parse().unwrap();
+
+        let primary: AgentId = "antigravity:conv-wal-1".parse().unwrap();
+        let alias: AgentId = "antigravity:conv-wal-alias".parse().unwrap();
+        let ledger_agent: AgentId = "t3:managed-ledger-1".parse().unwrap();
+        let wrong_prefix_ledger: AgentId = "claude:managed-ledger-1".parse().unwrap();
+        let other: AgentId = "antigravity:unrelated".parse().unwrap();
+
+        let mut opens = 0usize;
+        assert!(!is_managed_local_run_inner(
+            &home,
+            &primary,
+            now,
+            &mut || {
+                opens += 1;
+            }
+        ));
+        assert_eq!(opens, 1, "first check opens daemon.db once");
+        assert!(
+            state::load_managed_runs_cache(&home).is_some(),
+            "first check persists managed-runs cache"
+        );
+
+        // Repeated checks for the same and other non-managed agents hit the cache without
+        // re-opening daemon.db.
+        assert!(!is_managed_local_run_inner(
+            &home,
+            &primary,
+            now + chrono::TimeDelta::seconds(5),
+            &mut || opens += 1
+        ));
+        assert!(!is_managed_local_run_inner(
+            &home,
+            &other,
+            now + chrono::TimeDelta::seconds(10),
+            &mut || opens += 1
+        ));
+        assert_eq!(opens, 1, "repeated checks must hit cache without db open");
+
+        // Write an active local_runs row in WAL mode (keeping `db` open so writes stay in
+        // daemon.db-wal without checkpointing daemon.db).
+        db.upsert_local_run(&crate::local_db::LocalRunRecord {
+            run_id: "run-wal-1".into(),
+            task_id: None,
+            board: "factory".parse().unwrap(),
+            kind: "worker".into(),
+            runner: "acp".into(),
+            session_id: Some("conv-wal-1".into()),
+            worktree_path: None,
+            branch: None,
+            cost_units: 1,
+            pid: None,
+            process_identity: None,
+            state: crate::local_db::LocalRunState::Running,
+            lease_expires_at: None,
+            created_at: now,
+            updated_at: now,
+            meta_json: None,
+        })
+        .unwrap();
+        assert!(
+            sqlite_sidecar_path(&LocalDb::path_for(&home), "-wal").is_file(),
+            "WAL sidecar must exist while LocalDb is open"
+        );
+        assert!(is_managed_local_run_inner(
+            &home,
+            &primary,
+            now + chrono::TimeDelta::seconds(11),
+            &mut || opens += 1
+        ));
+        assert_eq!(opens, 2, "WAL local_runs write must invalidate cache");
+        assert!(!is_managed_local_run_inner(
+            &home,
+            &other,
+            now + chrono::TimeDelta::seconds(12),
+            &mut || opens += 1
+        ));
+        assert_eq!(opens, 2, "refreshed cache serves other agent without open");
+
+        // Record a previous_session_ids alias in WAL mode -> immediate invalidation.
+        db.record_local_run_session_alias("run-wal-1", "conv-wal-alias", now)
+            .unwrap();
+        assert!(is_managed_local_run_inner(
+            &home,
+            &alias,
+            now + chrono::TimeDelta::seconds(13),
+            &mut || opens += 1
+        ));
+        assert_eq!(opens, 3, "WAL alias update must invalidate cache");
+
+        // Write a managed resource_ledger row in WAL mode -> immediate invalidation.
+        db.upsert_resource(&crate::local_db::ResourceEntry {
+            entry_id: "managed:t3:managed-ledger-1".into(),
+            origin: crate::local_db::ResourceOrigin::Managed,
+            agent_id: Some("t3:managed-ledger-1".into()),
+            run_id: Some("run-wal-1".into()),
+            cost_units: 2,
+            updated_at: now,
+        })
+        .unwrap();
+        assert!(is_managed_local_run_inner(
+            &home,
+            &ledger_agent,
+            now + chrono::TimeDelta::seconds(14),
+            &mut || opens += 1
+        ));
+        assert_eq!(opens, 4, "WAL resource_ledger write must invalidate cache");
+        assert!(!is_managed_local_run_inner(
+            &home,
+            &wrong_prefix_ledger,
+            now + chrono::TimeDelta::seconds(14),
+            &mut || opens += 1
+        ));
+        assert_eq!(opens, 4);
+
+        // Mark local_runs row finished in WAL mode -> primary & alias become non-managed again.
+        db.update_local_run_state(
+            "run-wal-1",
+            crate::local_db::LocalRunState::Finished,
+            None,
+            now,
+        )
+        .unwrap();
+        assert!(!is_managed_local_run_inner(
+            &home,
+            &primary,
+            now + chrono::TimeDelta::seconds(15),
+            &mut || opens += 1
+        ));
+        assert!(!is_managed_local_run_inner(
+            &home,
+            &alias,
+            now + chrono::TimeDelta::seconds(15),
+            &mut || opens += 1
+        ));
+        assert!(is_managed_local_run_inner(
+            &home,
+            &ledger_agent,
+            now + chrono::TimeDelta::seconds(15),
+            &mut || opens += 1
+        ));
+        assert_eq!(opens, 5, "WAL state transition must invalidate cache once");
+
+        // Closing LocalDb checkpoints and removes -wal -> stamp changes and re-caches cleanly.
+        drop(db);
+        assert!(is_managed_local_run_inner(
+            &home,
+            &ledger_agent,
+            now + chrono::TimeDelta::seconds(16),
+            &mut || opens += 1
+        ));
+        assert_eq!(opens, 6, "checkpoint/WAL removal invalidates cache");
+        assert!(!is_managed_local_run_inner(
+            &home,
+            &other,
+            now + chrono::TimeDelta::seconds(17),
+            &mut || opens += 1
+        ));
+        assert_eq!(opens, 6, "post-checkpoint check hits cache");
+
+        // TTL expiry and backward clock jump force a re-check.
+        assert!(!is_managed_local_run_inner(
+            &home,
+            &other,
+            now + chrono::TimeDelta::seconds(16) + MANAGED_RUNS_CACHE_TTL,
+            &mut || opens += 1
+        ));
+        assert_eq!(opens, 7, "TTL expiry must re-open daemon.db");
+        assert!(!is_managed_local_run_inner(&home, &other, now, &mut || {
+            opens += 1
+        }));
+        assert_eq!(opens, 8, "backward clock jump must re-open daemon.db");
+    }
+
+    #[test]
+    fn is_managed_local_run_does_not_cache_corrupt_db_or_rollback_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().to_path_buf());
+        let now: Timestamp = "2030-01-01T10:00:00Z".parse().unwrap();
+        let agent: AgentId = "antigravity:conv-1".parse().unwrap();
+
+        // Corrupt daemon.db must return false and must NOT write a negative cache entry.
+        let db_path = LocalDb::path_for(&home);
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        std::fs::write(&db_path, b"not a valid sqlite database").unwrap();
+        assert!(!is_managed_local_run(&home, &agent, now));
+        assert_eq!(
+            state::load_managed_runs_cache(&home),
+            None,
+            "corrupt daemon.db must not poison cache"
+        );
+
+        // Replace with a real daemon.db, add a -journal sidecar -> cache is bypassed.
+        std::fs::remove_file(&db_path).unwrap();
+        let db = LocalDb::open_for_home(&home).unwrap();
+        drop(db);
+        let journal = sqlite_sidecar_path(&db_path, "-journal");
+        std::fs::write(&journal, b"journal").unwrap();
+        let mut opens = 0usize;
+        assert!(!is_managed_local_run_inner(&home, &agent, now, &mut || {
+            opens += 1;
+        }));
+        assert_eq!(opens, 1);
+        assert_eq!(
+            state::load_managed_runs_cache(&home),
+            None,
+            "rollback journal presence must bypass caching"
+        );
+        std::fs::remove_file(&journal).unwrap();
+    }
+
+    #[test]
+    fn is_managed_local_run_invalidates_on_wal_reuse_with_identical_stat_via_shm_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().to_path_buf());
+        let db = LocalDb::open_for_home(&home).unwrap();
+        let now: Timestamp = "2030-01-01T10:00:00Z".parse().unwrap();
+        let target: AgentId = "antigravity:conv-wal-reuse".parse().unwrap();
+
+        // Populate several rows so daemon.db-wal reaches a multi-page high-water size.
+        for i in 0..8 {
+            db.upsert_local_run(&crate::local_db::LocalRunRecord {
+                run_id: format!("run-pad-{i}"),
+                task_id: None,
+                board: "factory".parse().unwrap(),
+                kind: "worker".into(),
+                runner: "acp".into(),
+                session_id: Some(format!("conv-pad-{i}")),
+                worktree_path: None,
+                branch: None,
+                cost_units: 1,
+                pid: None,
+                process_identity: None,
+                state: crate::local_db::LocalRunState::Finished,
+                lease_expires_at: None,
+                created_at: now,
+                updated_at: now,
+                meta_json: Some(json!({"pad": "x".repeat(2048)}).to_string()),
+            })
+            .unwrap();
+        }
+
+        let db_path = LocalDb::path_for(&home);
+        let wal_path = sqlite_sidecar_path(&db_path, "-wal");
+        let shm_path = sqlite_sidecar_path(&db_path, "-shm");
+        assert!(wal_path.is_file() && shm_path.is_file());
+
+        // First PASSIVE checkpoint grows daemon.db to its steady-state size while leaving
+        // daemon.db-wal at its high-water length.
+        {
+            let ckpt_conn = rusqlite::Connection::open(&db_path).unwrap();
+            let _: (i64, i64, i64) = ckpt_conn
+                .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .unwrap();
+        }
+        // Write one baseline non-managed row into the reused WAL, then warm the cache.
+        db.update_local_run_state(
+            "run-pad-0",
+            crate::local_db::LocalRunState::Finished,
+            None,
+            now,
+        )
+        .unwrap();
+
+        // Warm cache while `target` is not managed.
+        let mut opens = 0usize;
+        assert!(!is_managed_local_run_inner(
+            &home,
+            &target,
+            now,
+            &mut || {
+                opens += 1;
+            }
+        ));
+        assert_eq!(opens, 1);
+        let cache_before = state::load_managed_runs_cache(&home).unwrap();
+        assert!(cache_before.stamp.shm_hdr.is_some());
+
+        // Record original (len, mtime) of daemon.db and daemon.db-wal.
+        let orig_db_meta = std::fs::metadata(&db_path).unwrap();
+        let orig_db_len = orig_db_meta.len();
+        let orig_db_mtime = orig_db_meta.modified().unwrap();
+        let orig_wal_meta = std::fs::metadata(&wal_path).unwrap();
+        let orig_wal_len = orig_wal_meta.len();
+        let orig_wal_mtime = orig_wal_meta.modified().unwrap();
+
+        // Second PASSIVE checkpoint leaves daemon.db-wal at its high-water size without
+        // truncating; the next commit overwrites frame 1 at offset 0 of daemon.db-wal with
+        // identical len for both daemon.db and daemon.db-wal.
+        {
+            let ckpt_conn = rusqlite::Connection::open(&db_path).unwrap();
+            let _: (i64, i64, i64) = ckpt_conn
+                .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .unwrap();
+        }
+        db.upsert_local_run(&crate::local_db::LocalRunRecord {
+            run_id: "run-reuse-target".into(),
+            task_id: None,
+            board: "factory".parse().unwrap(),
+            kind: "worker".into(),
+            runner: "acp".into(),
+            session_id: Some("conv-wal-reuse".into()),
+            worktree_path: None,
+            branch: None,
+            cost_units: 1,
+            pid: None,
+            process_identity: None,
+            state: crate::local_db::LocalRunState::Running,
+            lease_expires_at: None,
+            created_at: now,
+            updated_at: now,
+            meta_json: None,
+        })
+        .unwrap();
+
+        // Confirm both daemon.db and daemon.db-wal kept identical sizes, and restore both
+        // mtimes to simulate a coarse kernel mtime tick where (db, wal) stat is unchanged.
+        assert_eq!(std::fs::metadata(&db_path).unwrap().len(), orig_db_len);
+        assert_eq!(
+            std::fs::metadata(&wal_path).unwrap().len(),
+            orig_wal_len,
+            "PASSIVE checkpoint + small commit must reuse WAL without growing len"
+        );
+        std::fs::File::options()
+            .write(true)
+            .open(&db_path)
+            .unwrap()
+            .set_modified(orig_db_mtime)
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&wal_path)
+            .unwrap()
+            .set_modified(orig_wal_mtime)
+            .unwrap();
+
+        // Even with identical (db, wal) stat metadata, the updated committed WalIndexHdr in
+        // daemon.db-shm must invalidate the cache immediately and detect the managed run.
+        assert!(is_managed_local_run_inner(
+            &home,
+            &target,
+            now + chrono::TimeDelta::seconds(1),
+            &mut || opens += 1
+        ));
+        assert_eq!(
+            opens, 2,
+            "WalIndexHdr change in daemon.db-shm must invalidate cache even when (db, wal) stat matches"
+        );
+        let cache_after = state::load_managed_runs_cache(&home).unwrap();
+        assert_eq!(cache_after.stamp.db, cache_before.stamp.db);
+        assert_eq!(cache_after.stamp.wal, cache_before.stamp.wal);
+        assert_ne!(cache_after.stamp.shm_hdr, cache_before.stamp.shm_hdr);
+
+        // Verify read_wal_index_header rejects torn (hdr1 != hdr2), uninitialized (isInit == 0),
+        // and truncated files.
+        let fake_shm = dir.path().join("fake.db-shm");
+        std::fs::write(&fake_shm, vec![0u8; 32]).unwrap();
+        assert_eq!(read_wal_index_header(&fake_shm), None);
+
+        let mut uninit = [0u8; WAL_INDEX_HDR_LEN * 2];
+        uninit[0] = 1;
+        uninit[WAL_INDEX_HDR_LEN] = 1;
+        std::fs::write(&fake_shm, uninit).unwrap();
+        assert_eq!(read_wal_index_header(&fake_shm), None);
+
+        let mut torn = [0u8; WAL_INDEX_HDR_LEN * 2];
+        torn[WAL_INDEX_HDR_IS_INIT_OFFSET] = 1;
+        torn[WAL_INDEX_HDR_LEN + WAL_INDEX_HDR_IS_INIT_OFFSET] = 1;
+        torn[16] = 1; // mxFrame mismatch between hdr1 and hdr2
+        torn[WAL_INDEX_HDR_LEN + 16] = 2;
+        std::fs::write(&fake_shm, torn).unwrap();
+        assert_eq!(read_wal_index_header(&fake_shm), None);
+    }
+
+    #[tokio::test]
+    async fn resolve_target_t3_syncs_respects_wal_invalidated_managed_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().to_path_buf());
+        let db = LocalDb::open_for_home(&home).unwrap();
+        let now: Timestamp = "2030-01-01T10:00:00Z".parse().unwrap();
+
+        // Minimal T3 statev2.sqlite with two non-busy threads: target-a and target-b.
+        let t3_db_path = dir.path().join("statev2.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&t3_db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE orchestration_v2_projection_threads (
+                     thread_id TEXT PRIMARY KEY,
+                     default_provider TEXT NOT NULL,
+                     provider_instance_id TEXT,
+                     archived_at TEXT,
+                     deleted_at TEXT,
+                     payload_json TEXT NOT NULL
+                 );
+                 CREATE TABLE orchestration_v2_projection_runs (
+                     run_id TEXT PRIMARY KEY,
+                     thread_id TEXT NOT NULL,
+                     status TEXT NOT NULL
+                 );
+                 INSERT INTO orchestration_v2_projection_threads VALUES
+                     ('target-a', 'antigravity', 'antigravity', NULL, NULL, '{}'),
+                     ('target-b', 'antigravity', 'antigravity', NULL, NULL, '{}');
+                 INSERT INTO orchestration_v2_projection_runs VALUES
+                     ('r-a', 'target-a', 'completed'),
+                     ('r-b', 'target-b', 'completed');",
+            )
+            .unwrap();
+        }
+        let mut config = Config::default();
+        config.schedules = Some(crate::config::SchedulesConfig {
+            t3_state_db: Some(t3_db_path.clone()),
+            ..Default::default()
+        });
+
+        let targets = vec![
+            ThreadSyncTarget {
+                thread_id: "target-a".into(),
+                action: ThreadSyncAction::Settle,
+            },
+            ThreadSyncTarget {
+                thread_id: "target-b".into(),
+                action: ThreadSyncAction::Settle,
+            },
+        ];
+
+        // Initially neither target is managed -> both resolve to Idle and cache warms.
+        let first = resolve_target_t3_syncs(&home, &config, Some(&t3_db_path), &targets, now).await;
+        assert_eq!(first.len(), 2);
+        assert!(state::load_managed_runs_cache(&home).is_some());
+
+        // Mark target-a managed in WAL mode while `db` remains open -> target-a is skipped,
+        // target-b still resolves.
+        db.upsert_local_run(&crate::local_db::LocalRunRecord {
+            run_id: "run-target-a".into(),
+            task_id: None,
+            board: "factory".parse().unwrap(),
+            kind: "worker".into(),
+            runner: "t3".into(),
+            session_id: Some("target-a".into()),
+            worktree_path: None,
+            branch: None,
+            cost_units: 2,
+            pid: None,
+            process_identity: None,
+            state: crate::local_db::LocalRunState::Running,
+            lease_expires_at: None,
+            created_at: now,
+            updated_at: now,
+            meta_json: None,
+        })
+        .unwrap();
+
+        let second = resolve_target_t3_syncs(
+            &home,
+            &config,
+            Some(&t3_db_path),
+            &targets,
+            now + chrono::TimeDelta::seconds(2),
+        )
+        .await;
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].agent_id.as_str(), "t3:target-b");
+        assert_eq!(second[0].state, AgentState::Idle);
     }
 
     #[test]

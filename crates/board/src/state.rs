@@ -1,6 +1,6 @@
 //! Small JSON files in `$BOARD_HOME/state` and `$BOARD_HOME/cache`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -383,6 +383,114 @@ pub fn load_cached_snapshot(home: &Home, agent: &AgentId) -> Option<Snapshot> {
 
 pub fn save_cached_snapshot(home: &Home, agent: &AgentId, snapshot: &Snapshot) -> Result<()> {
     write_json(&cache_path(home, agent), snapshot)
+}
+
+fn system_time_parts(time: std::time::SystemTime) -> (i64, u32) {
+    match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => (
+            i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+            d.subsec_nanos(),
+        ),
+        Err(err) => {
+            let d = err.duration();
+            let secs = i64::try_from(d.as_secs()).unwrap_or(i64::MAX);
+            if d.subsec_nanos() == 0 {
+                (-secs, 0)
+            } else {
+                (-secs - 1, 1_000_000_000 - d.subsec_nanos())
+            }
+        }
+    }
+}
+
+/// Stat fingerprint of one SQLite database file (`daemon.db` or `daemon.db-wal`), used to
+/// detect writes, checkpoints, truncations, and replacements without opening the database.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileStatStamp {
+    pub len: u64,
+    pub modified_secs: i64,
+    pub modified_nanos: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ino: Option<u64>,
+}
+
+impl FileStatStamp {
+    /// Builds a stat fingerprint from filesystem metadata; returns `None` if `mtime` is
+    /// unavailable on this platform.
+    pub fn from_metadata(meta: &std::fs::Metadata) -> Option<Self> {
+        let modified = meta.modified().ok()?;
+        let (modified_secs, modified_nanos) = system_time_parts(modified);
+        #[cfg(unix)]
+        let ino = {
+            use std::os::unix::fs::MetadataExt as _;
+            Some(meta.ino())
+        };
+        #[cfg(not(unix))]
+        let ino = None;
+        Some(Self {
+            len: meta.len(),
+            modified_secs,
+            modified_nanos,
+            ino,
+        })
+    }
+}
+
+/// WAL-aware fingerprint of `$BOARD_HOME/state/daemon.db`, its `-wal` sidecar, and the
+/// committed SQLite `WalIndexHdr` from `-shm` when `-wal` is non-empty.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonDbStamp {
+    pub db: FileStatStamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal: Option<FileStatStamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shm_hdr: Option<String>,
+}
+
+/// Cached snapshot of active managed identifiers from `$BOARD_HOME/state/daemon.db`
+/// (`local_runs` active `session_id` + `previous_session_ids` aliases, and managed
+/// `resource_ledger.agent_id`), keyed by [`DaemonDbStamp`] and a bounded TTL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedRunsCache {
+    pub stamp: DaemonDbStamp,
+    pub checked_at: Timestamp,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub local_run_sessions: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub managed_ledger_agents: BTreeSet<String>,
+}
+
+impl ManagedRunsCache {
+    /// True when this cached snapshot still matches `stamp` and has not exceeded `ttl`
+    /// (also returning `false` on backward clock jumps).
+    pub fn is_fresh(&self, stamp: &DaemonDbStamp, now: Timestamp, ttl: TimeDelta) -> bool {
+        self.stamp == *stamp && now >= self.checked_at && now - self.checked_at < ttl
+    }
+
+    /// True when `agent` matches an active managed `local_runs` session/alias or a managed
+    /// `resource_ledger` entry in this snapshot.
+    pub fn is_managed(&self, agent: &AgentId) -> bool {
+        let full = agent.as_str();
+        let native = agent.native();
+        self.local_run_sessions.contains(full)
+            || self.local_run_sessions.contains(native)
+            || self.managed_ledger_agents.contains(full)
+    }
+}
+
+fn managed_runs_cache_path(home: &Home) -> PathBuf {
+    home.cache_dir().join("managed-runs.json")
+}
+
+/// Loads the cached snapshot of active managed runs from `$BOARD_HOME/cache/managed-runs.json`.
+pub fn load_managed_runs_cache(home: &Home) -> Option<ManagedRunsCache> {
+    read_json(&managed_runs_cache_path(home))
+}
+
+/// Saves the cached snapshot of active managed runs atomically to
+/// `$BOARD_HOME/cache/managed-runs.json`.
+pub fn save_managed_runs_cache(home: &Home, cache: &ManagedRunsCache) -> Result<()> {
+    write_json(&managed_runs_cache_path(home), cache)
 }
 
 /// Cached provenance of an Antigravity conversation once its first non-`SYSTEM_SDK`
@@ -1306,6 +1414,63 @@ mod tests {
                 .all(|c| c.is_ascii_alphanumeric() || b"-._".contains(&c))
         );
         assert_ne!(stem, file_stem(&b));
+    }
+
+    #[test]
+    fn managed_runs_cache_round_trips_and_enforces_stamp_and_ttl() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().to_path_buf());
+        let t0: Timestamp = "2030-01-01T10:00:00Z".parse().unwrap();
+        let stamp = DaemonDbStamp {
+            db: FileStatStamp {
+                len: 4096,
+                modified_secs: 1_900_000_000,
+                modified_nanos: 123,
+                ino: Some(42),
+            },
+            wal: Some(FileStatStamp {
+                len: 8192,
+                modified_secs: 1_900_000_001,
+                modified_nanos: 456,
+                ino: Some(43),
+            }),
+            shm_hdr: Some("01".repeat(48)),
+        };
+        let cache = ManagedRunsCache {
+            stamp: stamp.clone(),
+            checked_at: t0,
+            local_run_sessions: ["conv-1".into(), "t3:run-2".into()].into_iter().collect(),
+            managed_ledger_agents: ["t3:ledger-1".into()].into_iter().collect(),
+        };
+
+        assert_eq!(load_managed_runs_cache(&home), None);
+        save_managed_runs_cache(&home, &cache).unwrap();
+        let loaded = load_managed_runs_cache(&home).unwrap();
+        assert_eq!(loaded, cache);
+
+        let ttl = TimeDelta::seconds(60);
+        assert!(loaded.is_fresh(&stamp, t0, ttl));
+        assert!(loaded.is_fresh(&stamp, t0 + TimeDelta::seconds(59), ttl));
+        assert!(!loaded.is_fresh(&stamp, t0 + TimeDelta::seconds(60), ttl));
+        assert!(
+            !loaded.is_fresh(&stamp, t0 - TimeDelta::seconds(1), ttl),
+            "backward clock jump invalidates cache"
+        );
+        let mut changed_wal = stamp.clone();
+        changed_wal.wal.as_mut().unwrap().len += 4096;
+        assert!(!loaded.is_fresh(&changed_wal, t0, ttl));
+        let mut changed_shm = stamp.clone();
+        changed_shm.shm_hdr = Some("02".repeat(48));
+        assert!(!loaded.is_fresh(&changed_shm, t0, ttl));
+
+        assert!(loaded.is_managed(&"antigravity:conv-1".parse().unwrap()));
+        assert!(loaded.is_managed(&"t3:run-2".parse().unwrap()));
+        assert!(loaded.is_managed(&"t3:ledger-1".parse().unwrap()));
+        assert!(
+            !loaded.is_managed(&"claude:ledger-1".parse().unwrap()),
+            "resource_ledger matches full agent_id only"
+        );
+        assert!(!loaded.is_managed(&"antigravity:unrelated".parse().unwrap()));
     }
 
     #[test]

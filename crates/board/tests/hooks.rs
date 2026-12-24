@@ -11597,3 +11597,287 @@ fn antigravity_transcript_provenance_caches_primary_and_subagent_in_session_loca
         "primary SessionEnd must remove its cached session file"
     );
 }
+
+#[test]
+fn managed_check_cache_skips_daemon_db_reopen_and_invalidates_on_wal_writes() {
+    let e = env();
+    let home = board::config::Home::at(e.home.clone());
+    let claude_alias_agent = "claude:sess-alias-1";
+    let claude_ledger_agent = "claude:sess-ledger-1";
+    e.stub.on(
+        "POST /v1/agents",
+        agent_fixture(AGY_AGENT, DEVICE, AgentState::Running),
+    );
+    e.stub.on(
+        &agy_state_path(),
+        agent_fixture(AGY_AGENT, DEVICE, AgentState::Running),
+    );
+    e.stub.on(
+        &format!("POST /v1/agents/{}/state", enc(claude_alias_agent)),
+        agent_fixture(claude_alias_agent, DEVICE, AgentState::Running),
+    );
+    e.stub.on(
+        &format!("POST /v1/agents/{}/state", enc(claude_ledger_agent)),
+        agent_fixture(claude_ledger_agent, DEVICE, AgentState::Running),
+    );
+    e.stub.on(
+        "GET /v1/snapshot",
+        snapshot_fixture(SnapshotKind::Full, &started(), 991),
+    );
+
+    // Keep LocalDb open in WAL mode across the invalidation checks so writes land in
+    // `daemon.db-wal` without checkpointing `daemon.db`.
+    let db = board::local_db::LocalDb::open_for_home(&home).unwrap();
+    let now = chrono::Utc::now();
+
+    // 1. First PreToolUse for a non-managed interactive session warms the cache and saves
+    //    the shell ToolStart mark.
+    let (reply, _) = e.hook(
+        "pre-tool-use",
+        "antigravity",
+        agy_base(
+            &e,
+            "PreToolUse",
+            json!({
+                "toolCall": {
+                    "id": "tc-warm-1",
+                    "name": "run_command",
+                    "args": {"CommandLine": "echo hi"}
+                }
+            }),
+        ),
+    );
+    assert_eq!(reply, Some(json!({"decision": "allow"})));
+    assert!(
+        board::state::take_tool_start(&home, board_proto::Runtime::Antigravity, "tc-warm-1")
+            .unwrap()
+            .is_some(),
+        "non-managed shell PreToolUse must record ToolStart"
+    );
+    let mut cached = board::state::load_managed_runs_cache(&home)
+        .expect("first PreToolUse must populate managed-runs cache");
+    assert!(cached.local_run_sessions.is_empty());
+    assert!(cached.managed_ledger_agents.is_empty());
+
+    // Backdate `checked_at` by 10s (still within the 60s TTL) so any unexpected DB re-query
+    // and cache rewrite would overwrite `checked_at`.
+    let sentinel_checked_at = cached.checked_at - chrono::TimeDelta::seconds(10);
+    cached.checked_at = sentinel_checked_at;
+    board::state::save_managed_runs_cache(&home, &cached).unwrap();
+
+    // Repeated PreToolUse and suppressed_when_managed (SessionStart, PostToolUse) hooks hit
+    // the cache without re-querying or rewriting the cache file.
+    let (reply, _) = e.hook(
+        "pre-tool-use",
+        "antigravity",
+        agy_base(
+            &e,
+            "PreToolUse",
+            json!({
+                "toolCall": {
+                    "id": "tc-hit-2",
+                    "name": "run_command",
+                    "args": {"CommandLine": "echo hit"}
+                }
+            }),
+        ),
+    );
+    assert_eq!(reply, Some(json!({"decision": "allow"})));
+    assert!(
+        board::state::take_tool_start(&home, board_proto::Runtime::Antigravity, "tc-hit-2")
+            .unwrap()
+            .is_some()
+    );
+    let (reply, _) = e.hook(
+        "session-start",
+        "antigravity",
+        agy_base(&e, "SessionStart", json!({})),
+    );
+    assert!(agy_system_message(&reply).contains("<board"));
+    let (reply, _) = e.hook(
+        "post-tool-use",
+        "antigravity",
+        agy_base(
+            &e,
+            "PostToolUse",
+            json!({
+                "toolCall": {"id": "tc-read-1", "name": "read_file", "args": {"Path": "/x"}}
+            }),
+        ),
+    );
+    assert_eq!(reply, Some(json!({})));
+    assert_eq!(
+        board::state::load_managed_runs_cache(&home)
+            .unwrap()
+            .checked_at,
+        sentinel_checked_at,
+        "repeated non-managed hooks must hit cache without re-opening daemon.db"
+    );
+
+    // 2. Writing an active local_runs row in WAL mode invalidates the cache immediately and
+    //    suppresses both PreToolUse and SessionStart.
+    let reqs_before = e.stub.requests().len();
+    db.upsert_local_run(&board::local_db::LocalRunRecord {
+        run_id: "run-wal-hook-1".into(),
+        task_id: Some("factory-991".parse().unwrap()),
+        board: "factory".parse().unwrap(),
+        kind: "worker".into(),
+        runner: "acp".into(),
+        session_id: Some("conv-agy-1".into()),
+        worktree_path: Some(e.repo.clone()),
+        branch: Some("task/factory-991".into()),
+        cost_units: 2,
+        pid: None,
+        process_identity: None,
+        state: board::local_db::LocalRunState::Running,
+        lease_expires_at: None,
+        created_at: now,
+        updated_at: now,
+        meta_json: None,
+    })
+    .unwrap();
+    let wal_path = {
+        let mut os = board::local_db::LocalDb::path_for(&home).into_os_string();
+        os.push("-wal");
+        std::path::PathBuf::from(os)
+    };
+    assert!(
+        wal_path.is_file(),
+        "LocalDb write must be in WAL mode with daemon.db-wal present"
+    );
+
+    let (reply, _) = e.hook(
+        "pre-tool-use",
+        "antigravity",
+        agy_base(
+            &e,
+            "PreToolUse",
+            json!({
+                "toolCall": {
+                    "id": "tc-managed-suppressed",
+                    "name": "run_command",
+                    "args": {"CommandLine": "echo managed"}
+                }
+            }),
+        ),
+    );
+    assert_eq!(reply, Some(json!({"decision": "allow"})));
+    assert_eq!(
+        board::state::take_tool_start(
+            &home,
+            board_proto::Runtime::Antigravity,
+            "tc-managed-suppressed"
+        )
+        .unwrap(),
+        None,
+        "WAL local_runs write must invalidate cache and suppress PreToolUse ToolStart"
+    );
+    let (reply, _) = e.hook(
+        "session-start",
+        "antigravity",
+        agy_base(&e, "SessionStart", json!({})),
+    );
+    assert_eq!(reply, Some(json!({})));
+    assert_eq!(
+        e.stub.requests().len(),
+        reqs_before,
+        "WAL local_runs write must suppress SessionStart with zero HTTP traffic"
+    );
+
+    // 3. First confirm `claude:sess-alias-1` is not yet managed (hits server), then add a
+    //    `previous_session_ids` alias in WAL mode and verify immediate invalidation.
+    let claude_alias_payload = json!({
+        "session_id": "sess-alias-1",
+        "cwd": e.repo,
+        "hook_event_name": "SessionStart",
+    });
+    let (reply, _) = e.hook("session-start", "claude", claude_alias_payload.clone());
+    let alias_ctx = reply
+        .as_ref()
+        .and_then(|v| v["hookSpecificOutput"]["additionalContext"].as_str())
+        .unwrap_or_default();
+    assert!(
+        alias_ctx.contains("<board"),
+        "unmanaged claude alias session must receive board snapshot before WAL write: {reply:?}"
+    );
+    let reqs_after_alias_unmanaged = e.stub.requests().len();
+    assert!(reqs_after_alias_unmanaged > reqs_before);
+
+    db.record_local_run_session_alias("run-wal-hook-1", "sess-alias-1", now)
+        .unwrap();
+    let (reply, _) = e.hook("session-start", "claude", claude_alias_payload);
+    assert_eq!(reply, None);
+    assert_eq!(
+        e.stub.requests().len(),
+        reqs_after_alias_unmanaged,
+        "WAL previous_session_ids alias must invalidate cache and suppress SessionStart"
+    );
+
+    // 4. First confirm `claude:sess-ledger-1` is not yet managed (hits server), then insert a
+    //    managed `resource_ledger` row in WAL mode and verify immediate invalidation.
+    let claude_ledger_payload = json!({
+        "session_id": "sess-ledger-1",
+        "cwd": e.repo,
+        "hook_event_name": "SessionStart",
+    });
+    let (reply, _) = e.hook("session-start", "claude", claude_ledger_payload.clone());
+    let ctx = reply
+        .as_ref()
+        .and_then(|v| v["hookSpecificOutput"]["additionalContext"].as_str())
+        .unwrap_or_default();
+    assert!(
+        ctx.contains("<board"),
+        "unmanaged claude session must receive board snapshot: {reply:?}"
+    );
+    let reqs_after_ledger_unmanaged = e.stub.requests().len();
+    assert!(reqs_after_ledger_unmanaged > reqs_after_alias_unmanaged);
+
+    db.upsert_resource(&board::local_db::ResourceEntry {
+        entry_id: "managed:claude:sess-ledger-1".into(),
+        origin: board::local_db::ResourceOrigin::Managed,
+        agent_id: Some(claude_ledger_agent.into()),
+        run_id: Some("run-wal-hook-1".into()),
+        cost_units: 2,
+        updated_at: now,
+    })
+    .unwrap();
+    let (reply, _) = e.hook("session-start", "claude", claude_ledger_payload.clone());
+    assert_eq!(reply, None);
+    assert_eq!(
+        e.stub.requests().len(),
+        reqs_after_ledger_unmanaged,
+        "WAL managed resource_ledger write must invalidate cache and suppress SessionStart"
+    );
+
+    // 5. Prove directly that a cached subprocess hook never opens `daemon.db`: close `db`,
+    //    warm the post-checkpoint cache, then corrupt `daemon.db` bytes in place while
+    //    preserving exact file length, inode, and mtime. If the hook opened SQLite it would
+    //    fail and fall through to the server; instead it stays suppressed via cache hit.
+    drop(db);
+    let (reply, _) = e.hook("session-start", "claude", claude_ledger_payload.clone());
+    assert_eq!(reply, None);
+    assert_eq!(e.stub.requests().len(), reqs_after_ledger_unmanaged);
+
+    let db_path = board::local_db::LocalDb::path_for(&home);
+    let orig_meta = std::fs::metadata(&db_path).unwrap();
+    let orig_mtime = orig_meta.modified().unwrap();
+    let orig_len = usize::try_from(orig_meta.len()).unwrap();
+    {
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&db_path)
+            .unwrap();
+        f.write_all(&vec![0u8; orig_len]).unwrap();
+        f.sync_all().unwrap();
+        f.set_modified(orig_mtime).unwrap();
+    }
+
+    let (reply, _) = e.hook("session-start", "claude", claude_ledger_payload);
+    assert_eq!(reply, None);
+    assert_eq!(
+        e.stub.requests().len(),
+        reqs_after_ledger_unmanaged,
+        "subprocess hook must answer from cache without opening daemon.db"
+    );
+}
