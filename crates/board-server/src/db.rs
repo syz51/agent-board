@@ -71,6 +71,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0053_claim_refusals_detail.sql"),
     include_str!("../migrations/0054_task_wait_for_device.sql"),
     include_str!("../migrations/0055_usage_pace_stability.sql"),
+    include_str!("../migrations/0056_withdraw_asks_on_closed_tasks.sql"),
 ];
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1703,6 +1704,112 @@ mod tests {
                 61.34,
                 1_795_676_400_000,
             )]
+        );
+    }
+
+    #[test]
+    fn migration_0056_withdraws_open_asks_on_closed_tasks_with_audit_events() {
+        let conn = migrated_to(55);
+        conn.execute_batch(
+            "INSERT INTO boards (slug, title, goal, status, repos, autopilot, home_devices, \
+             created_at, updated_at) VALUES \
+             ('vps', 'VPS', '', 'active', '[]', 0, '[]', 100, 100), \
+             ('investment', 'Investment', '', 'active', '[]', 0, '[]', 100, 100); \
+             INSERT INTO tasks (id, board, number, title, body, acceptance, status, priority, \
+             auto, created_by, version, created_at, updated_at) VALUES \
+             ('vps-1', 'vps', 1, 'Dropped task', '', '', 'dropped', 'p2', 0, 't3:a', 1, 100, 200), \
+             ('vps-2', 'vps', 2, 'Blocked task', '', '', 'blocked', 'p2', 0, 't3:a', 1, 100, 200), \
+             ('investment-1', 'investment', 1, 'Done task', '', '', 'done', 'p2', 0, 't3:a', 1, 100, 200); \
+             INSERT INTO asks (id, board, task, agent, kind, question, options, status, created_at) VALUES \
+             (1, 'vps', 'vps-1', 't3:a', 'decision', 'Orphan on dropped', '[]', 'open', 100), \
+             (2, 'investment', 'investment-1', 't3:a', 'decision', 'Orphan on done', '[]', 'open', 100), \
+             (3, 'investment', 'investment-1', 't3:a', 'decision', 'Answered on done', '[]', 'answered', 100), \
+             (4, 'vps', 'vps-1', 't3:a', 'decision', 'Already withdrawn', '[]', 'withdrawn', 100), \
+             (5, 'vps', 'vps-2', 't3:a', 'decision', 'Still open on blocked', '[]', 'open', 100), \
+             (6, 'vps', NULL, 't3:a', 'decision', 'Board-level open ask', '[]', 'open', 100);",
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+
+        let statuses: Vec<(i64, String)> = conn
+            .prepare("SELECT id, status FROM asks ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            statuses,
+            [
+                (1, "withdrawn".to_owned()),
+                (2, "withdrawn".to_owned()),
+                (3, "answered".to_owned()),
+                (4, "withdrawn".to_owned()),
+                (5, "open".to_owned()),
+                (6, "open".to_owned()),
+            ]
+        );
+
+        let events: Vec<(String, String, String, Option<String>, String)> = conn
+            .prepare(
+                "SELECT board, actor, type, task, payload FROM events \
+                 WHERE type = 'ask_withdrawn' ORDER BY seq",
+            )
+            .unwrap()
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(events.len(), 2, "{events:?}");
+
+        assert_eq!(
+            (
+                events[0].0.as_str(),
+                events[0].1.as_str(),
+                events[0].2.as_str(),
+                events[0].3.as_deref()
+            ),
+            ("vps", "server", "ask_withdrawn", Some("vps-1"))
+        );
+        let p0: serde_json::Value = serde_json::from_str(&events[0].4).unwrap();
+        assert_eq!(
+            p0,
+            serde_json::json!({
+                "id": 1,
+                "auto": true,
+                "cause": "task_dropped_backfill",
+                "task_status": "dropped",
+                "reason": "backfill: task vps-1 is already dropped",
+            })
+        );
+
+        assert_eq!(
+            (
+                events[1].0.as_str(),
+                events[1].1.as_str(),
+                events[1].2.as_str(),
+                events[1].3.as_deref()
+            ),
+            (
+                "investment",
+                "server",
+                "ask_withdrawn",
+                Some("investment-1")
+            )
+        );
+        let p1: serde_json::Value = serde_json::from_str(&events[1].4).unwrap();
+        assert_eq!(
+            p1,
+            serde_json::json!({
+                "id": 2,
+                "auto": true,
+                "cause": "task_done_backfill",
+                "task_status": "done",
+                "reason": "backfill: task investment-1 is already done",
+            })
         );
     }
 }

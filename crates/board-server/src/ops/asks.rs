@@ -1,11 +1,11 @@
 use board_proto::{
     AgentId, AnswerAsk, ApprovedAskAnswer, Ask, AskStatus, BoardSlug, CreateAsk, CreatedAsk,
-    DeviceName, EventType,
+    DeviceName, EventType, TaskId, TaskStatus,
 };
 use rusqlite::params;
 
 use crate::config::Settings;
-use crate::db::{Ctx, enum_str};
+use crate::db::{Ctx, enum_str, parse_id};
 use crate::error::{Result, bad_transition, forbidden, invalid};
 use crate::ops::boards::{self, Approval};
 use crate::ops::touch_agent;
@@ -338,6 +338,57 @@ pub(crate) fn withdraw(cx: &mut Ctx<'_>, id: i64, agent: &AgentId) -> Result<Ask
         serde_json::json!({ "id": id }),
     )?;
     get_ask(cx, id)
+}
+
+/// Automatically withdraws any `open` asks attached to `task` when `task` transitions to a
+/// closed status (`done` or `dropped`). Runs inside the caller's transaction so the task
+/// transition, ask status updates, and `EventType::AskWithdrawn` audit events commit
+/// atomically and notify SSE / Telegram listeners.
+pub(crate) fn withdraw_for_closed_task(
+    cx: &mut Ctx<'_>,
+    task: &TaskId,
+    actor: &str,
+    status: TaskStatus,
+) -> Result<()> {
+    debug_assert!(status.is_closed());
+    let open: Vec<(i64, BoardSlug)> = cx
+        .db
+        .prepare_cached(
+            "SELECT id, board FROM asks WHERE task = ?1 AND status = 'open' ORDER BY id",
+        )?
+        .query_map([task.as_str()], |r| {
+            Ok((r.get(0)?, parse_id(&r.get::<_, String>(1)?)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    if open.is_empty() {
+        return Ok(());
+    }
+    cx.db.execute(
+        "UPDATE asks SET status = 'withdrawn' WHERE task = ?1 AND status = 'open'",
+        [task.as_str()],
+    )?;
+    let (cause, status_name) = match status {
+        TaskStatus::Done => ("task_done", "done"),
+        TaskStatus::Dropped => ("task_dropped", "dropped"),
+        other => unreachable!("withdraw_for_closed_task called with non-closed status {other:?}"),
+    };
+    let reason = format!("task {task} transitioned to {status_name}");
+    for (id, board) in open {
+        cx.emit(
+            Some(&board),
+            actor,
+            EventType::AskWithdrawn,
+            Some(task),
+            serde_json::json!({
+                "id": id,
+                "auto": true,
+                "cause": cause,
+                "task_status": status_name,
+                "reason": reason,
+            }),
+        )?;
+    }
+    Ok(())
 }
 
 /// Claims sending ask `id` to `chat`: true unless it was already sent, or is being sent,

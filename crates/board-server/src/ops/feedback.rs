@@ -1917,6 +1917,7 @@ pub(crate) fn resolve(
         )?;
     } else {
         crate::ops::leases::release_for_task(cx, id, &task.board, &by)?;
+        crate::ops::asks::withdraw_for_closed_task(cx, id, &by, TaskStatus::Done)?;
         if let Some(ref resolver) = agent {
             crate::ops::runs::sync_agent_doing_task(cx, resolver)?;
         }

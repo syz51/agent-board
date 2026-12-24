@@ -817,3 +817,369 @@ async fn approved_ask_answer_records_agent_and_words_and_applies_change() {
     assert_eq!(bu["payload"]["approved"], "said", "{bu}");
     assert_eq!(bu["payload"]["ask"], sid, "{bu}");
 }
+
+async fn ask_on_task(t: &T, agent: &str, task: &str, question: &str) -> i64 {
+    t.ok(
+        "POST",
+        "/v1/asks",
+        Some(agent),
+        Some(json!({
+            "agent": agent,
+            "board": "factory",
+            "task": task,
+            "kind": "decision",
+            "question": question,
+            "options": ["yes", "no"],
+        })),
+    )
+    .await["id"]
+        .as_i64()
+        .unwrap()
+}
+
+async fn ask_withdrawn_events(t: &T) -> Vec<serde_json::Value> {
+    t.ok("GET", "/v1/events?since=0&limit=1000", None, None)
+        .await["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["type"] == "ask_withdrawn")
+        .cloned()
+        .collect()
+}
+
+#[tokio::test]
+async fn completing_doing_or_review_task_auto_withdraws_open_asks_while_blocked_guard_holds() {
+    const B: &str = "t3:beta";
+    let t = T::new();
+    t.register(A, None, None).await;
+    t.register(B, None, None).await;
+    t.board("factory", &[]).await;
+    t.set_parallel_tasks("factory", 4).await;
+
+    // 1. doing -> done auto-withdraws open asks (even asked by another agent) and leaves
+    //    already-answered asks untouched.
+    let doing_task = t.task(A, "factory", "Doing task with asks").await;
+    let (s, v) = t.claim(A, &doing_task).await;
+    assert!(s.is_success(), "{v}");
+    let open_by_a = ask_on_task(&t, A, &doing_task, "Open by owner?").await;
+    let open_by_b = ask_on_task(&t, B, &doing_task, "Open by peer?").await;
+    let answered_id = ask_on_task(&t, A, &doing_task, "Already answered?").await;
+    let (s, v) = t
+        .as_user(
+            "POST",
+            &format!("/v1/asks/{answered_id}/answer"),
+            Some(json!({ "answer": "yes" })),
+        )
+        .await;
+    assert!(s.is_success(), "{v}");
+    let board_ask = ask(&t, "Unrelated board ask?").await;
+
+    let version = t.get_task(&doing_task).await["version"].as_i64().unwrap();
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{doing_task}/done"),
+        Some(A),
+        Some(json!({
+            "agent": A,
+            "version": version,
+            "evidence": [{ "kind": "check", "value": "cargo test", "exit_code": 0 }],
+        })),
+    )
+    .await;
+
+    assert_eq!(
+        t.ok("GET", &format!("/v1/asks/{open_by_a}"), None, None)
+            .await["status"],
+        "withdrawn"
+    );
+    assert_eq!(
+        t.ok("GET", &format!("/v1/asks/{open_by_b}"), None, None)
+            .await["status"],
+        "withdrawn"
+    );
+    assert_eq!(
+        t.ok("GET", &format!("/v1/asks/{answered_id}"), None, None)
+            .await["status"],
+        "answered"
+    );
+    assert_eq!(
+        t.ok("GET", &format!("/v1/asks/{board_ask}"), None, None)
+            .await["status"],
+        "open"
+    );
+    let withdrawn = ask_withdrawn_events(&t).await;
+    assert_eq!(withdrawn.len(), 2, "{withdrawn:?}");
+    for (ev, expected_id) in withdrawn.iter().zip([open_by_a, open_by_b]) {
+        assert_eq!(ev["actor"], A, "{ev}");
+        assert_eq!(ev["board"], "factory", "{ev}");
+        assert_eq!(ev["task"], doing_task, "{ev}");
+        assert_eq!(ev["payload"]["id"], expected_id, "{ev}");
+        assert_eq!(ev["payload"]["auto"], true, "{ev}");
+        assert_eq!(ev["payload"]["cause"], "task_done", "{ev}");
+        assert_eq!(ev["payload"]["task_status"], "done", "{ev}");
+        assert!(
+            ev["payload"]["reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains(&doing_task),
+            "{ev}"
+        );
+    }
+
+    // 2. review -> done auto-withdraws open asks too.
+    let review_task = t.task(A, "factory", "Review task with ask").await;
+    let (s, v) = t.claim(A, &review_task).await;
+    assert!(s.is_success(), "{v}");
+    let (s, v) = t
+        .patch(A, &review_task, json!({ "status": "review" }))
+        .await;
+    assert!(s.is_success(), "{v}");
+    let review_ask = ask_on_task(&t, B, &review_task, "Still needed in review?").await;
+
+    let version = t.get_task(&review_task).await["version"].as_i64().unwrap();
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{review_task}/done"),
+        Some(A),
+        Some(json!({
+            "agent": A,
+            "version": version,
+            "evidence": [{ "kind": "pr", "value": "https://example.test/pr/1" }],
+        })),
+    )
+    .await;
+
+    assert_eq!(
+        t.ok("GET", &format!("/v1/asks/{review_ask}"), None, None)
+            .await["status"],
+        "withdrawn"
+    );
+    let withdrawn = ask_withdrawn_events(&t).await;
+    assert_eq!(withdrawn.len(), 3, "{withdrawn:?}");
+    assert_eq!(withdrawn[2]["task"], review_task);
+    assert_eq!(withdrawn[2]["payload"]["id"], review_ask);
+    assert_eq!(withdrawn[2]["payload"]["cause"], "task_done");
+
+    // 3. blocked -> done guard is preserved when an open ask holds the blocked task.
+    let blocked_task = t.task(A, "factory", "Blocked task waiting on ask").await;
+    let (s, v) = t.claim(A, &blocked_task).await;
+    assert!(s.is_success(), "{v}");
+    let blocked_ask = ask_on_task(&t, A, &blocked_task, "Need approval?").await;
+    let (s, v) = t
+        .patch(
+            A,
+            &blocked_task,
+            json!({ "status": "blocked", "blocked_reason": "waiting on user" }),
+        )
+        .await;
+    assert!(s.is_success(), "{v}");
+
+    let version = t.get_task(&blocked_task).await["version"].as_i64().unwrap();
+    let (status, code, body) = t
+        .fail(
+            "POST",
+            &format!("/v1/tasks/{blocked_task}/done"),
+            Some(A),
+            Some(json!({
+                "agent": A,
+                "version": version,
+                "evidence": [{ "kind": "check", "value": "cargo test", "exit_code": 0 }],
+            })),
+        )
+        .await;
+    assert_eq!(
+        (status, code.as_str()),
+        (400, "invalid_transition"),
+        "{body}"
+    );
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&format!("waits on ask #{blocked_ask}")),
+        "{body}"
+    );
+    assert_eq!(t.get_task(&blocked_task).await["status"], "blocked");
+    assert_eq!(
+        t.ok("GET", &format!("/v1/asks/{blocked_ask}"), None, None)
+            .await["status"],
+        "open"
+    );
+    assert_eq!(ask_withdrawn_events(&t).await.len(), 3);
+}
+
+#[tokio::test]
+async fn dropping_a_task_auto_withdraws_its_open_asks() {
+    const B: &str = "t3:beta";
+    let t = T::new();
+    t.register(A, None, None).await;
+    t.register(B, None, None).await;
+    t.board("factory", &[]).await;
+    t.set_parallel_tasks("factory", 4).await;
+
+    // 1. Blocked task dropped by its owner withdraws open asks (including peer asks),
+    //    keeps already-answered asks answered, and leaves other tasks' asks open.
+    let blocked = t.task(A, "factory", "Blocked task to drop").await;
+    let (s, v) = t.claim(A, &blocked).await;
+    assert!(s.is_success(), "{v}");
+    let blocked_ask_1 = ask_on_task(&t, A, &blocked, "Proceed with A?").await;
+    let blocked_ask_2 = ask_on_task(&t, B, &blocked, "Proceed with B?").await;
+    let answered_on_blocked = ask_on_task(&t, A, &blocked, "Already settled?").await;
+    let (s, v) = t
+        .as_user(
+            "POST",
+            &format!("/v1/asks/{answered_on_blocked}/answer"),
+            Some(json!({ "answer": "yes" })),
+        )
+        .await;
+    assert!(s.is_success(), "{v}");
+    let (s, v) = t
+        .patch(
+            A,
+            &blocked,
+            json!({ "status": "blocked", "blocked_reason": "waiting on decision" }),
+        )
+        .await;
+    assert!(s.is_success(), "{v}");
+
+    let sibling = t.task(A, "factory", "Active sibling").await;
+    let sibling_ask = ask_on_task(&t, A, &sibling, "Sibling still open?").await;
+    assert_eq!(
+        t.ok("GET", "/v1/boards/factory", None, None).await["open_asks"],
+        3
+    );
+
+    let (s, v) = t
+        .patch(
+            A,
+            &blocked,
+            json!({ "status": "dropped", "reason": "superseded" }),
+        )
+        .await;
+    assert!(s.is_success(), "{v}");
+
+    assert_eq!(
+        t.ok("GET", &format!("/v1/asks/{blocked_ask_1}"), None, None)
+            .await["status"],
+        "withdrawn"
+    );
+    assert_eq!(
+        t.ok("GET", &format!("/v1/asks/{blocked_ask_2}"), None, None)
+            .await["status"],
+        "withdrawn"
+    );
+    assert_eq!(
+        t.ok(
+            "GET",
+            &format!("/v1/asks/{answered_on_blocked}"),
+            None,
+            None
+        )
+        .await["status"],
+        "answered"
+    );
+    assert_eq!(
+        t.ok("GET", &format!("/v1/asks/{sibling_ask}"), None, None)
+            .await["status"],
+        "open"
+    );
+    assert_eq!(
+        t.ok("GET", "/v1/boards/factory", None, None).await["open_asks"],
+        1
+    );
+
+    // 2. Open task dropped directly by user records actor = "user" and withdraws its open ask.
+    let version = t.get_task(&sibling).await["version"].as_i64().unwrap();
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            &format!("/v1/tasks/{sibling}"),
+            Some(json!({ "version": version, "status": "dropped", "reason": "no longer needed" })),
+        )
+        .await;
+    assert!(s.is_success(), "{v}");
+    assert_eq!(
+        t.ok("GET", &format!("/v1/asks/{sibling_ask}"), None, None)
+            .await["status"],
+        "withdrawn"
+    );
+    assert_eq!(
+        t.ok("GET", "/v1/boards/factory", None, None).await["open_asks"],
+        0
+    );
+
+    let withdrawn = ask_withdrawn_events(&t).await;
+    assert_eq!(withdrawn.len(), 3, "{withdrawn:?}");
+    assert_eq!(withdrawn[0]["actor"], A);
+    assert_eq!(withdrawn[0]["task"], blocked);
+    assert_eq!(withdrawn[0]["payload"]["id"], blocked_ask_1);
+    assert_eq!(withdrawn[0]["payload"]["auto"], true);
+    assert_eq!(withdrawn[0]["payload"]["cause"], "task_dropped");
+    assert_eq!(withdrawn[0]["payload"]["task_status"], "dropped");
+
+    assert_eq!(withdrawn[1]["actor"], A);
+    assert_eq!(withdrawn[1]["payload"]["id"], blocked_ask_2);
+    assert_eq!(withdrawn[1]["payload"]["cause"], "task_dropped");
+
+    assert_eq!(withdrawn[2]["actor"], "user");
+    assert_eq!(withdrawn[2]["task"], sibling);
+    assert_eq!(withdrawn[2]["payload"]["id"], sibling_ask);
+    assert_eq!(withdrawn[2]["payload"]["auto"], true);
+    assert_eq!(withdrawn[2]["payload"]["cause"], "task_dropped");
+    assert_eq!(withdrawn[2]["payload"]["task_status"], "dropped");
+}
+
+#[tokio::test]
+async fn resolving_a_feedback_task_auto_withdraws_its_open_asks() {
+    let t = T::new();
+    t.register(A, None, None).await;
+    t.board("board-feedback", &[]).await;
+    let fb = t
+        .ok(
+            "POST",
+            "/v1/feedback",
+            Some(A),
+            Some(json!({ "about": "board", "text": "Spurious warning on retry" })),
+        )
+        .await;
+    let fb_id = fb["task"]["id"].as_str().unwrap().to_owned();
+    let ask_id = t
+        .ok(
+            "POST",
+            "/v1/asks",
+            Some(A),
+            Some(json!({
+                "agent": A,
+                "board": "board-feedback",
+                "task": fb_id,
+                "kind": "decision",
+                "question": "Decline this report?",
+                "options": ["yes", "no"],
+            })),
+        )
+        .await["id"]
+        .as_i64()
+        .unwrap();
+
+    let (s, v) = t
+        .as_user(
+            "POST",
+            &format!("/v1/feedback/{fb_id}/resolve"),
+            Some(json!({ "kind": "declined", "reason": "expected behavior" })),
+        )
+        .await;
+    assert!(s.is_success(), "{v}");
+    assert_eq!(
+        t.ok("GET", &format!("/v1/asks/{ask_id}"), None, None).await["status"],
+        "withdrawn"
+    );
+    let withdrawn = ask_withdrawn_events(&t).await;
+    assert_eq!(withdrawn.len(), 1, "{withdrawn:?}");
+    assert_eq!(withdrawn[0]["actor"], "user");
+    assert_eq!(withdrawn[0]["task"], fb_id);
+    assert_eq!(withdrawn[0]["payload"]["id"], ask_id);
+    assert_eq!(withdrawn[0]["payload"]["auto"], true);
+    assert_eq!(withdrawn[0]["payload"]["cause"], "task_done");
+    assert_eq!(withdrawn[0]["payload"]["task_status"], "done");
+}
