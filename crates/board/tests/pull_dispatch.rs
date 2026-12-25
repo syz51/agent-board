@@ -558,6 +558,7 @@ fn open_pr(url: &str, head_oid: &str, merge_state: MergeState, checks: Checks) -
         review_decision: ReviewDecision::None,
         checks,
         passed_checks: Vec::new(),
+        billing_refused_checks: Vec::new(),
     }
 }
 
@@ -2902,6 +2903,7 @@ async fn pull_dispatch_prepacks_worker_review_verdict_and_goal_with_static_prefi
         review_decision: ReviewDecision::None,
         checks: Checks::Passed,
         passed_checks: vec!["rust".to_owned(), "web".to_owned()],
+        billing_refused_checks: Vec::new(),
     });
 
     let mut mac_pro = spawn_device_node(&server, "mac-pro", 12, 2, Some(shared_gh.clone()));

@@ -2575,6 +2575,7 @@ impl DeterministicRunner {
                         pass,
                         &url,
                         &pr,
+                        Some(&project),
                         &BTreeSet::new(),
                     )
                     .await?
@@ -3417,6 +3418,7 @@ mod tests {
                         review_decision: crate::gh::ReviewDecision::Approved,
                         checks: Checks::Passed,
                         passed_checks: vec!["rust".to_owned()],
+                        billing_refused_checks: Vec::new(),
                     })
                 })
             }
@@ -4703,6 +4705,7 @@ mod tests {
                         review_decision: crate::gh::ReviewDecision::Approved,
                         checks: Checks::Passed,
                         passed_checks: vec!["rust".into()],
+                        billing_refused_checks: Vec::new(),
                     })
                 })
             }
@@ -6261,6 +6264,7 @@ mod tests {
                         review_decision: crate::gh::ReviewDecision::Approved,
                         checks: Checks::Pending,
                         passed_checks: Vec::new(),
+                        billing_refused_checks: Vec::new(),
                     })
                 })
             }

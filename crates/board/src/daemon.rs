@@ -3543,9 +3543,7 @@ impl<T: T3 + 'static> Daemon<T> {
         self.refresh_usage(now).await;
 
         if self.is_pull_mode()
-            && self
-                .reconcile_pull(&boards, now, reconcile_deadline)
-                .await?
+            && Box::pin(self.reconcile_pull(&boards, now, reconcile_deadline)).await?
         {
             return Ok(());
         }
@@ -3621,7 +3619,7 @@ impl<T: T3 + 'static> Daemon<T> {
                 }
                 continue;
             }
-            if let Err(err) = self.dispatch(board, now).await {
+            if let Err(err) = Box::pin(self.dispatch(board, now)).await {
                 tracing::warn!("dispatcher of {}: {err:#}", board.slug);
             }
         }
@@ -5876,6 +5874,27 @@ impl<T: T3 + 'static> Daemon<T> {
                             return Ok((ClaimedExecution::default(), true));
                         }
                     };
+                    // Deterministic $0 patch-id review carryover: when the task already has a
+                    // prior authorized `review: pass` on head H1 for this PR, and the PR head
+                    // advanced cleanly to H2 solely via base-branch merges with identical
+                    // non-empty `git patch-id --stable` and passing CI on H2, carry forward
+                    // `review: pass` (preserving any `after merge:` lines) without spawning
+                    // another Review LLM.
+                    if tasks.len() == 1
+                        && claimed.task_id.as_ref() == Some(&detail.task.id)
+                        && Box::pin(self.try_patch_id_review_carryover(
+                            claimed,
+                            detail,
+                            &review_runs,
+                            &board.repos,
+                            pr_view.as_deref(),
+                            &project,
+                            now,
+                        ))
+                        .await?
+                    {
+                        return Ok((ClaimedExecution::default(), false));
+                    }
                     if runner_kind == "t3"
                         && wt.is_some()
                         && let Some(cache_note) = self
@@ -6726,6 +6745,119 @@ impl<T: T3 + 'static> Daemon<T> {
         let _ = self.db.remove_resource(&format!("run:{run_id}"));
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn try_patch_id_review_carryover(
+        &mut self,
+        claimed: &ClaimedRun,
+        detail: &board_proto::TaskDetail,
+        review_runs: &[board_proto::Run],
+        board_repos: &[String],
+        pr: Option<&crate::gh::PullRequest>,
+        project: &Path,
+        now: Timestamp,
+    ) -> Result<bool> {
+        let run_id = &claimed.run.id;
+        let dispatch_agent = self.dispatch_agent();
+        let evidence = match judges::evaluate_patch_id_review_carryover(
+            detail,
+            review_runs,
+            board_repos,
+            pr,
+            project,
+            &dispatch_agent,
+        )
+        .await
+        {
+            judges::PatchIdCarryoverDecision::CarryForward(ev) => ev,
+            judges::PatchIdCarryoverDecision::Skip(why) => {
+                tracing::debug!(
+                    "{}: patch-id review carryover skipped ({why})",
+                    detail.task.id
+                );
+                return Ok(false);
+            }
+        };
+        let dispatch_agent = self.ensure_dispatch_registered().await?;
+        self.client()
+            .update_run(
+                run_id,
+                &UpdateRun {
+                    state: Some(RunState::Running),
+                    agent_id: Some(Some(dispatch_agent.clone())),
+                    lease_ttl_secs: Some(RUN_LEASE_TTL_SECS_DEFAULT),
+                    ..UpdateRun::default()
+                },
+            )
+            .await
+            .with_context(|| {
+                format!(
+                    "marking review run {run_id} running with {dispatch_agent} for patch-id review carryover"
+                )
+            })?;
+        let agent_client = self.client().with_agent(Some(dispatch_agent.clone()));
+        let recorded = match judges::record_patch_id_review_carryover(
+            &dispatch_agent,
+            &agent_client,
+            detail,
+            &evidence,
+            Some(run_id),
+        )
+        .await
+        {
+            Ok(recorded) => recorded,
+            Err(err) => {
+                let reason = clip_run_reason(&format!(
+                    "patch-id review carryover failed writing decision note: {err:#}"
+                ));
+                self.cancel_pre_review_run(
+                    claimed,
+                    &reason,
+                    Some(serde_json::json!({
+                        "status": "patch_id_carryover_note_write_failed",
+                        "skipped_llm": true,
+                    })),
+                    now,
+                )
+                .await;
+                return Err(err);
+            }
+        };
+        let short_old: String = evidence.old_head.chars().take(12).collect();
+        let short_new: String = evidence.new_head.chars().take(12).collect();
+        let outcome = serde_json::json!({
+            "status": if recorded {
+                "patch_id_review_carryover"
+            } else {
+                "noop"
+            },
+            "pr_url": evidence.pr_url,
+            "prior_pass_note_id": evidence.prior_pass_note_id,
+            "old_head": evidence.old_head,
+            "head_oid": evidence.new_head,
+            "patch_id": evidence.patch_id,
+            "merge_commits": evidence.merge_commits,
+            "preserved_after_merge": evidence.after_merge,
+            "passed_checks": evidence.passed_checks,
+            "skipped_llm": true,
+        });
+        if recorded {
+            let reason = clip_run_reason(&format!(
+                "carried forward review: pass #{} at $0 via identical patch-id {} ({short_old} -> {short_new}, {} clean base merge(s))",
+                evidence.prior_pass_note_id, evidence.patch_id, evidence.merge_commits,
+            ));
+            self.finish_pre_review_run(claimed, RunState::Succeeded, &reason, Some(outcome), now)
+                .await;
+        } else {
+            let reason = clip_run_reason(&format!(
+                "patch-id review carryover skipped: {} was no longer in review",
+                detail.task.id
+            ));
+            self.cancel_pre_review_run(claimed, &reason, Some(outcome), now)
+                .await;
+        }
+        Ok(true)
+    }
+
     async fn prepare_claimed_review_worktree(
         &self,
         board: &Board,
@@ -6767,12 +6899,29 @@ impl<T: T3 + 'static> Daemon<T> {
                     });
                 }
                 if let crate::gh::Checks::Failed(ref failed_checks) = pr.checks {
-                    let failed_checks = failed_checks.clone();
-                    return Ok(ReviewPrep::FailedChecks {
-                        url,
-                        pr: Box::new(pr),
-                        failed_checks,
-                    });
+                    if pr.only_billing_refused_failures() {
+                        let cap = self.ctx.config.review_ci_wait();
+                        let anchor = judges::review_ci_wait_anchor(detail, cap);
+                        if judges::within_ci_wait(anchor, now, cap) {
+                            return Ok(ReviewPrep::WaitForCi {
+                                url,
+                                pr: Box::new(pr),
+                                wait_until: anchor + cap,
+                            });
+                        }
+                        tracing::info!(
+                            "{task}: billing-refused CI wait cap ({}s from {}) expired for {url}; proceeding without spurious CI bounce",
+                            cap.num_seconds(),
+                            anchor.to_rfc3339()
+                        );
+                    } else {
+                        let failed_checks = failed_checks.clone();
+                        return Ok(ReviewPrep::FailedChecks {
+                            url,
+                            pr: Box::new(pr),
+                            failed_checks,
+                        });
+                    }
                 }
                 if pr.merge_state == crate::gh::MergeState::Behind {
                     match self.gh.update_branch(project, &url).await {
@@ -21747,6 +21896,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                         review_decision: crate::gh::ReviewDecision::Approved,
                         checks: crate::gh::Checks::Passed,
                         passed_checks: vec!["rust".to_owned()],
+                        billing_refused_checks: Vec::new(),
                     })
                 })
             }
@@ -23620,6 +23770,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                         review_decision: crate::gh::ReviewDecision::None,
                         checks: crate::gh::Checks::Passed,
                         passed_checks: vec!["rust".to_owned()],
+                        billing_refused_checks: Vec::new(),
                     },
                 );
                 let _ = task_id;
@@ -24146,6 +24297,735 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
             .as_deref(),
             Some("medium"),
             "after-merge verification review must downgrade to medium"
+        );
+
+        state.shutdown();
+        server_handle.abort();
+    }
+
+    /// End-to-end pull-dispatch test for deterministic `git patch-id` review carryover:
+    /// 1. A non-Tier-0 (`Size::M`) code PR previously passed at `H1` (with an `after merge:`
+    ///    line), then voided and re-parked after a clean `origin/main` merge to `H2` with
+    ///    identical `git patch-id --stable` and passing CI -> carries forward `review: pass`
+    ///    at $0 LLM spawns, preserves `after merge:`, is accepted as `standing_review_pass` by
+    ///    `board-server`, and advances straight to `RunKind::Merge`.
+    /// 2. A second previously-passed PR whose `H2` includes a new non-merge code edit ->
+    ///    does NOT carry forward and spawns a normal LLM Review judge.
+    #[tokio::test]
+    async fn pull_dispatch_patch_id_review_carryover_advances_clean_rebase_and_falls_back_on_edits()
+    {
+        use board_proto::{
+            AgentRole, CreateBoard, CreateRun, CreateTask, Priority, RegisterAgent, RunOrigin,
+            Runtime, TaskSize, UpdateTask,
+        };
+        use board_server::{AppState, Db, ManualClock, ServerConfig};
+        use tokio::net::TcpListener;
+
+        struct MapGh(Arc<std::sync::Mutex<BTreeMap<String, crate::gh::PullRequest>>>);
+        impl crate::gh::Gh for MapGh {
+            fn view<'a>(
+                &'a self,
+                _project: &'a Path,
+                pr: &'a str,
+            ) -> BoxFuture<'a, Result<crate::gh::PullRequest>> {
+                let found = self.0.lock().unwrap().get(pr).cloned();
+                let pr = pr.to_owned();
+                Box::pin(async move { found.ok_or_else(|| anyhow::anyhow!("unknown PR {pr}")) })
+            }
+            fn ready<'a>(&'a self, _project: &'a Path, pr: &'a str) -> BoxFuture<'a, Result<()>> {
+                if let Some(entry) = self.0.lock().unwrap().get_mut(pr) {
+                    entry.draft = false;
+                }
+                Box::pin(async { Ok(()) })
+            }
+            fn update_branch<'a>(
+                &'a self,
+                _project: &'a Path,
+                _pr: &'a str,
+            ) -> BoxFuture<'a, Result<crate::gh::Updated>> {
+                Box::pin(async { Ok(crate::gh::Updated::Done) })
+            }
+            fn merge<'a>(
+                &'a self,
+                _project: &'a Path,
+                pr: &'a str,
+                _head: &'a str,
+            ) -> BoxFuture<'a, Result<()>> {
+                if let Some(entry) = self.0.lock().unwrap().get_mut(pr) {
+                    entry.state = PrState::Merged;
+                    entry.merge_commit =
+                        Some("8888888888888888888888888888888888888888".to_owned());
+                }
+                Box::pin(async { Ok(()) })
+            }
+            fn commit_check_status<'a>(
+                &'a self,
+                _project: &'a Path,
+                _pr_url: Option<&'a str>,
+                _sha: &'a str,
+                _check_name: &'a str,
+            ) -> BoxFuture<'a, Result<crate::gh::Checks>> {
+                Box::pin(async { Ok(crate::gh::Checks::Passed) })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("server.db");
+        let db = Db::open(&db_path).unwrap();
+        let t0: Timestamp = "2026-12-25T14:00:00Z".parse().unwrap();
+        let clock = Arc::new(ManualClock::new(t0));
+        let state = AppState::new(db, &ServerConfig::new(db_path), clock);
+        let dev: DeviceName = "mac-carryover".parse().unwrap();
+        let token = state.create_device(&dev, true).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let srv_state = state.clone();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, board_server::app(srv_state)).await;
+        });
+
+        let client_as =
+            |agent: Option<AgentId>| Client::new(&base_url, token.clone(), agent, None).unwrap();
+        let worker_id: AgentId = "claude:worker-co".parse().unwrap();
+        let review_id: AgentId = "antigravity:judge-co".parse().unwrap();
+        let dispatch_id: AgentId = format!("dispatch:{dev}").parse().unwrap();
+        let admin_client = client_as(Some(dispatch_id.clone()));
+        let worker_client = client_as(Some(worker_id.clone()));
+        let review_client = client_as(Some(review_id.clone()));
+        let user_client = client_as(None);
+
+        for (c, id, role) in [
+            (&worker_client, &worker_id, AgentRole::Worker),
+            (&review_client, &review_id, AgentRole::Worker),
+            (&admin_client, &dispatch_id, AgentRole::Coordinator),
+        ] {
+            c.register(&RegisterAgent {
+                id: id.clone(),
+                device: dev.clone(),
+                runtime: Runtime::Antigravity,
+                role,
+                repo: Some("github.com/o/r".into()),
+                branch: None,
+                cwd: None,
+                title: None,
+                forked_from: None,
+                native_ids: BTreeMap::new(),
+            })
+            .await
+            .unwrap();
+        }
+        admin_client
+            .create_board(&CreateBoard {
+                slug: "factory".parse().unwrap(),
+                title: "Factory".into(),
+                goal: String::new(),
+                repos: vec!["github.com/o/r".into()],
+                autopilot: true,
+                home_devices: vec![dev.clone()],
+                temporary: false,
+            })
+            .await
+            .unwrap();
+
+        // Set up real local git repo + bare origin.
+        let origin = dir.path().join("origin.git");
+        let repo_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&origin).unwrap();
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        run_git(&origin, &["init", "--bare", "-b", "main"]);
+        run_git(&repo_dir, &["init", "-b", "main"]);
+        run_git(
+            &repo_dir,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        std::fs::create_dir_all(repo_dir.join("src")).unwrap();
+        let orig_engine = (1..=25)
+            .map(|i| format!("pub fn step_{i}() -> usize {{ {i} }}\n"))
+            .collect::<String>();
+        std::fs::write(repo_dir.join("src/engine.rs"), &orig_engine).unwrap();
+        std::fs::write(
+            repo_dir.join("src/util.rs"),
+            "pub fn util() -> usize { 1 }\n",
+        )
+        .unwrap();
+        run_git(&repo_dir, &["add", "."]);
+        run_git(&repo_dir, &["commit", "-m", "init"]);
+        run_git(&repo_dir, &["push", "-u", "origin", "main"]);
+
+        // Configure daemon with adaptive_review_effort = false to prove patch-id carryover
+        // works unconditionally on all task sizes regardless of Tier 0 settings.
+        let mut daemon_cfg = Config {
+            server: Some(base_url.clone()),
+            device: Some(dev.clone()),
+            dispatch_mode: DispatchMode::Pull,
+            adaptive_review_effort: Some(false),
+            ..Config::default()
+        };
+        daemon_cfg
+            .projects
+            .insert("github.com/o/r".into(), repo_dir.clone());
+        let pr_map: Arc<std::sync::Mutex<BTreeMap<String, crate::gh::PullRequest>>> =
+            Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+        let fake_runner = crate::runner::FakeRunner::new("acp");
+        let ctx = Ctx {
+            home: Home::at(dir.path().join("home")),
+            config: daemon_cfg,
+            client: client_as(None),
+            device: dev.clone(),
+            repo: crate::identity::RepoInfo::default(),
+            known: None,
+        };
+        let mut daemon = Daemon::new(ctx, T3Cli::locate(None))
+            .with_runner(fake_runner.clone())
+            .with_gh(MapGh(Arc::clone(&pr_map)));
+        daemon.send_heartbeat(t0).await.unwrap();
+
+        let park_worker_idle = || {
+            let worker_client = worker_client.clone();
+            let worker_id = worker_id.clone();
+            async move {
+                worker_client
+                    .set_state(
+                        &worker_id,
+                        &board_proto::AgentStateUpdate {
+                            state: AgentState::Idle,
+                            paused_until: None,
+                            said: None,
+                            token_usage: None,
+                            stop: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+
+        // Helper: create a Size::M task, pass it at H1 via registered Review run, void/reopen,
+        // update PR to H2, and park in review.
+        let setup_prior_pass_then_reopen =
+            |title: &str, pr_num: u32, h1: &str, after_merge: Option<&str>| {
+                let worker_client = worker_client.clone();
+                let admin_client = admin_client.clone();
+                let review_client = review_client.clone();
+                let worker_id = worker_id.clone();
+                let review_id = review_id.clone();
+                let dispatch_id = dispatch_id.clone();
+                let dev = dev.clone();
+                let title = title.to_owned();
+                let h1 = h1.to_owned();
+                let after_merge = after_merge.map(str::to_owned);
+                async move {
+                    let pr_url = format!("https://github.com/o/r/pull/{pr_num}");
+                    let created = worker_client
+                        .create_task(&CreateTask {
+                            agent: worker_id.clone(),
+                            board: "factory".parse().unwrap(),
+                            title,
+                            body: String::new(),
+                            acceptance: String::new(),
+                            priority: Priority::P2,
+                            parent: None,
+                            blockers: vec![],
+                            auto: Some(true),
+                            claim: true,
+                            not_before: None,
+                            rank: None,
+                            rank_top: false,
+                            repo: Some("github.com/o/r".into()),
+                            weight: None,
+                            resource_units: None,
+                            requires: vec![],
+                            tolerations: vec![],
+                            conflict_keys: vec![],
+                            affinity: None,
+                            preferred_runner: None,
+                            origin: None,
+                            size: Some(TaskSize::M),
+                            before: None,
+                            after: None,
+                            expedited: None,
+                            wait_for_device: None,
+                            proposal: None,
+                        })
+                        .await
+                        .unwrap();
+                    worker_client
+                        .update_task(
+                            &created.id,
+                            &UpdateTask {
+                                agent: Some(worker_id.clone().into()),
+                                version: created.version,
+                                status: Some(TaskStatus::Review),
+                                reason: None,
+                                title: None,
+                                body: None,
+                                acceptance: None,
+                                priority: None,
+                                blockers: None,
+                                blocked_reason: None,
+                                auto: None,
+                                not_before: None,
+                                rank: None,
+                                owner: None,
+                                repo: None,
+                                weight: None,
+                                resource_units: None,
+                                requires: None,
+                                tolerations: None,
+                                conflict_keys: None,
+                                affinity: None,
+                                preferred_runner: None,
+                                size: None,
+                                cooled: None,
+                                before: None,
+                                after: None,
+                                expedited: None,
+                                wait_for_device: None,
+                                proposal: None,
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    let prev_run = admin_client
+                        .create_run(&CreateRun {
+                            task_id: Some(created.id.clone()),
+                            board: Some("factory".parse().unwrap()),
+                            kind: RunKind::Review,
+                            origin: RunOrigin::Managed,
+                            device: dev,
+                            runner: "acp".into(),
+                            agent_id: Some(review_id.clone()),
+                            state: Some(RunState::Running),
+                            lease_ttl_secs: Some(300),
+                            lease_expires_at: None,
+                            worktree_branch: None,
+                            cwd: None,
+                            title: Some("review".into()),
+                            attach_hint: None,
+                            cost_units: 2,
+                            policy_version: None,
+                            conflict_keys: vec![],
+                        })
+                        .await
+                        .unwrap();
+                    let mut pass_text = format!(
+                        "decision: review: pass. Thorough review on H1.\npr: {pr_url}\nheadRefOid: {h1}\ncheck: cargo test --workspace => 0"
+                    );
+                    if let Some(am) = after_merge {
+                        pass_text.push_str(&format!("\nafter merge: {am}"));
+                    }
+                    review_client
+                        .add_note(
+                            &created.id,
+                            &AddNote {
+                                agent: review_id,
+                                kind: NoteKind::Decision,
+                                text: pass_text,
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    admin_client
+                        .update_run(
+                            &prev_run.id,
+                            &UpdateRun {
+                                state: Some(RunState::Succeeded),
+                                ..UpdateRun::default()
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    // Simulate dispatcher voiding pass and worker re-parking after branch update.
+                    admin_client
+                        .add_note(
+                            &created.id,
+                            &AddNote {
+                                agent: dispatch_id,
+                                kind: NoteKind::Decision,
+                                text: "decision: review: void. Reopened for branch update.".into(),
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    admin_client
+                        .task_action(&created.id, "release")
+                        .await
+                        .unwrap();
+                    worker_client
+                        .task_action(&created.id, "claim")
+                        .await
+                        .unwrap();
+                    worker_client
+                        .add_note(
+                            &created.id,
+                            &AddNote {
+                                agent: worker_id.clone(),
+                                kind: NoteKind::Note,
+                                text: format!("pr: {pr_url}"),
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    let d_cur = worker_client.task(&created.id).await.unwrap();
+                    worker_client
+                        .update_task(
+                            &created.id,
+                            &UpdateTask {
+                                agent: Some(worker_id.into()),
+                                version: d_cur.task.version,
+                                status: Some(TaskStatus::Review),
+                                reason: None,
+                                title: None,
+                                body: None,
+                                acceptance: None,
+                                priority: None,
+                                blockers: None,
+                                blocked_reason: None,
+                                auto: None,
+                                not_before: None,
+                                rank: None,
+                                owner: None,
+                                repo: None,
+                                weight: None,
+                                resource_units: None,
+                                requires: None,
+                                tolerations: None,
+                                conflict_keys: None,
+                                affinity: None,
+                                preferred_runner: None,
+                                size: None,
+                                cooled: None,
+                                before: None,
+                                after: None,
+                                expedited: None,
+                                wait_for_device: None,
+                                proposal: None,
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    (created.id, pr_url)
+                }
+            };
+
+        // --- Case 1a: Clean origin/main merge (no after-merge checks) -> $0 carryover + Merge + Done!
+        run_git(&repo_dir, &["checkout", "-b", "task/carry-done", "main"]);
+        std::fs::write(
+            repo_dir.join("src/engine.rs"),
+            orig_engine.replace(
+                "pub fn step_22() -> usize { 22 }",
+                "pub fn step_22() -> usize { 220 }",
+            ),
+        )
+        .unwrap();
+        run_git(&repo_dir, &["add", "src/engine.rs"]);
+        run_git(&repo_dir, &["commit", "-m", "feat: update step_22"]);
+        let h1_done = run_git(&repo_dir, &["rev-parse", "HEAD"]);
+        run_git(&repo_dir, &["push", "-u", "origin", "task/carry-done"]);
+
+        // --- Case 1b: Clean origin/main merge WITH `after merge:` line -> $0 pre-merge carryover,
+        //     preserves `after merge:`, merges PR, and hands off only to after-merge verification.
+        run_git(&repo_dir, &["checkout", "-b", "task/carry-clean", "main"]);
+        std::fs::write(
+            repo_dir.join("src/engine.rs"),
+            orig_engine.replace(
+                "pub fn step_20() -> usize { 20 }",
+                "pub fn step_20() -> usize { 200 }",
+            ),
+        )
+        .unwrap();
+        run_git(&repo_dir, &["add", "src/engine.rs"]);
+        run_git(&repo_dir, &["commit", "-m", "feat: update step_20"]);
+        let h1_clean = run_git(&repo_dir, &["rev-parse", "HEAD"]);
+        run_git(&repo_dir, &["push", "-u", "origin", "task/carry-clean"]);
+
+        // Advance origin/main cleanly (line shift + unrelated file).
+        run_git(&repo_dir, &["checkout", "main"]);
+        std::fs::write(
+            repo_dir.join("src/util.rs"),
+            "pub fn util() -> usize { 99 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo_dir.join("src/engine.rs"),
+            format!("// header 1\n// header 2\n{orig_engine}"),
+        )
+        .unwrap();
+        run_git(&repo_dir, &["add", "."]);
+        run_git(
+            &repo_dir,
+            &["commit", "-m", "main: shift lines and update util"],
+        );
+        run_git(&repo_dir, &["push", "origin", "main"]);
+
+        // Clean merge of origin/main into both PR branches -> H2.
+        run_git(&repo_dir, &["checkout", "task/carry-done"]);
+        run_git(&repo_dir, &["merge", "--no-edit", "origin/main"]);
+        let h2_done = run_git(&repo_dir, &["rev-parse", "HEAD"]);
+        run_git(&repo_dir, &["push", "origin", "task/carry-done"]);
+
+        run_git(&repo_dir, &["checkout", "task/carry-clean"]);
+        run_git(&repo_dir, &["merge", "--no-edit", "origin/main"]);
+        let h2_clean = run_git(&repo_dir, &["rev-parse", "HEAD"]);
+        run_git(&repo_dir, &["push", "origin", "task/carry-clean"]);
+        run_git(&repo_dir, &["checkout", "main"]);
+
+        let (t_done, pr_done) =
+            setup_prior_pass_then_reopen("Refactor engine step 22", 200, &h1_done, None).await;
+        pr_map.lock().unwrap().insert(
+            pr_done.clone(),
+            crate::gh::PullRequest {
+                url: pr_done.clone(),
+                state: PrState::Open,
+                draft: false,
+                base_ref: "main".to_owned(),
+                head_ref: "task/carry-done".to_owned(),
+                head_oid: h2_done.clone(),
+                cross_repository: false,
+                merge_commit: None,
+                merge_state: crate::gh::MergeState::Clean,
+                draft_mergeable: false,
+                review_decision: crate::gh::ReviewDecision::None,
+                checks: crate::gh::Checks::Passed,
+                passed_checks: vec!["rust".to_owned()],
+                billing_refused_checks: Vec::new(),
+            },
+        );
+        park_worker_idle().await;
+
+        let spawns_before_done = fake_runner.spawns().len();
+        daemon.reconcile(t0 + TimeDelta::seconds(5)).await.unwrap();
+        assert_eq!(
+            fake_runner.spawns().len(),
+            spawns_before_done,
+            "clean rebase without after-merge checks must carry forward, merge, and finish Done at 0 LLM spawns"
+        );
+        let d_done = user_client.task(&t_done).await.unwrap();
+        assert_eq!(
+            d_done.task.status,
+            TaskStatus::Done,
+            "clean rebase carryover must advance straight through Merge to Done"
+        );
+        let done_pass = d_done
+            .notes
+            .iter()
+            .find(|n| {
+                n.kind == NoteKind::Decision && n.text.contains(judges::PATCH_ID_CARRYOVER_MARKER)
+            })
+            .expect("Trail Rule patch-id carryover note must be recorded");
+        assert!(done_pass.text.contains(&h1_done), "{}", done_pass.text);
+        assert!(done_pass.text.contains(&h2_done), "{}", done_pass.text);
+        assert!(done_pass.text.contains("patch_id: "), "{}", done_pass.text);
+
+        let (t_clean, pr_clean) = setup_prior_pass_then_reopen(
+            "Refactor engine step 20",
+            201,
+            &h1_clean,
+            Some("verify metrics on prod"),
+        )
+        .await;
+        pr_map.lock().unwrap().insert(
+            pr_clean.clone(),
+            crate::gh::PullRequest {
+                url: pr_clean.clone(),
+                state: PrState::Open,
+                draft: false,
+                base_ref: "main".to_owned(),
+                head_ref: "task/carry-clean".to_owned(),
+                head_oid: h2_clean.clone(),
+                cross_repository: false,
+                merge_commit: None,
+                merge_state: crate::gh::MergeState::Clean,
+                draft_mergeable: false,
+                review_decision: crate::gh::ReviewDecision::None,
+                checks: crate::gh::Checks::Passed,
+                passed_checks: vec!["rust".to_owned()],
+                billing_refused_checks: Vec::new(),
+            },
+        );
+        park_worker_idle().await;
+
+        let spawns_before = fake_runner.spawns().len();
+        daemon.reconcile(t0 + TimeDelta::seconds(10)).await.unwrap();
+        let after_spawns = fake_runner.spawns();
+        assert_eq!(
+            after_spawns.len(),
+            spawns_before + 1,
+            "clean rebase with after-merge check must skip pre-merge LLM and spawn only after-merge judge"
+        );
+        assert!(
+            after_spawns[spawns_before]
+                .spec
+                .title
+                .starts_with("after-merge "),
+            "the single spawned judge must be the after-merge judge, got {:?}",
+            after_spawns[spawns_before].spec.title
+        );
+        let standing = state
+            .standing_review_pass(&t_clean)
+            .await
+            .unwrap()
+            .expect("board-server must accept carried-forward review: pass");
+        assert!(
+            standing.text.contains(judges::PATCH_ID_CARRYOVER_MARKER),
+            "{}",
+            standing.text
+        );
+        assert!(standing.text.contains(&h1_clean), "{}", standing.text);
+        assert!(standing.text.contains(&h2_clean), "{}", standing.text);
+        assert!(standing.text.contains("patch_id: "), "{}", standing.text);
+        assert_eq!(
+            judges::after_merge_checks(&standing.text),
+            vec!["verify metrics on prod".to_owned()],
+            "carried-forward review: pass must preserve after merge: lines"
+        );
+        // Because PR was clean & non-draft, the same reconcile tick merged it and recorded
+        // AFTER_MERGE_READY_NOTE!
+        assert_eq!(
+            pr_map.lock().unwrap().get(&pr_clean).unwrap().state,
+            PrState::Merged,
+            "carried-forward pass must advance directly to Merge"
+        );
+        let d_clean = user_client.task(&t_clean).await.unwrap();
+        assert!(
+            judges::has_after_merge_ready_note_after(&d_clean, standing.id),
+            "preserved after merge: lines must trigger AFTER_MERGE_READY_NOTE after merge"
+        );
+        // Cancel the spawned after-merge run and drop t_clean before Case 2.
+        let am_run_id: RunId = after_spawns[spawns_before].spec.run_id.parse().unwrap();
+        user_client
+            .update_run(
+                &am_run_id,
+                &UpdateRun {
+                    state: Some(RunState::Cancelled),
+                    ..UpdateRun::default()
+                },
+            )
+            .await
+            .unwrap();
+        let _ = daemon.db().update_local_run_state(
+            am_run_id.as_str(),
+            LocalRunState::Cancelled,
+            None,
+            t0 + TimeDelta::seconds(11),
+        );
+        let _ = daemon.db().remove_resource(&format!("run:{am_run_id}"));
+        user_client
+            .update_task(
+                &t_clean,
+                &UpdateTask {
+                    agent: None,
+                    version: d_clean.task.version,
+                    status: Some(TaskStatus::Dropped),
+                    reason: Some("done testing case 1".into()),
+                    title: None,
+                    body: None,
+                    acceptance: None,
+                    priority: None,
+                    blockers: None,
+                    blocked_reason: None,
+                    auto: None,
+                    not_before: None,
+                    rank: None,
+                    owner: None,
+                    repo: None,
+                    weight: None,
+                    resource_units: None,
+                    requires: None,
+                    tolerations: None,
+                    conflict_keys: None,
+                    affinity: None,
+                    preferred_runner: None,
+                    size: None,
+                    cooled: None,
+                    before: None,
+                    after: None,
+                    expedited: None,
+                    wait_for_device: None,
+                    proposal: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        // --- Case 2: New non-merge commit on top of H1 -> MUST spawn LLM Review!
+        run_git(&repo_dir, &["checkout", "-b", "task/carry-edited", "main"]);
+        let cur_engine = std::fs::read_to_string(repo_dir.join("src/engine.rs")).unwrap();
+        std::fs::write(
+            repo_dir.join("src/engine.rs"),
+            cur_engine.replace(
+                "pub fn step_15() -> usize { 15 }",
+                "pub fn step_15() -> usize { 150 }",
+            ),
+        )
+        .unwrap();
+        run_git(&repo_dir, &["add", "src/engine.rs"]);
+        run_git(&repo_dir, &["commit", "-m", "feat: update step_15"]);
+        let h1_edit = run_git(&repo_dir, &["rev-parse", "HEAD"]);
+
+        // Add a real new non-merge commit -> H2.
+        std::fs::write(
+            repo_dir.join("src/engine.rs"),
+            cur_engine.replace(
+                "pub fn step_15() -> usize { 15 }",
+                "pub fn step_15() -> usize { 151 }",
+            ),
+        )
+        .unwrap();
+        run_git(&repo_dir, &["add", "src/engine.rs"]);
+        run_git(&repo_dir, &["commit", "-m", "fix: tweak step_15"]);
+        let h2_edit = run_git(&repo_dir, &["rev-parse", "HEAD"]);
+        run_git(&repo_dir, &["push", "-u", "origin", "task/carry-edited"]);
+        run_git(&repo_dir, &["checkout", "main"]);
+
+        let (_t_edit, pr_edit) =
+            setup_prior_pass_then_reopen("Refactor engine step 15", 202, &h1_edit, None).await;
+        pr_map.lock().unwrap().insert(
+            pr_edit.clone(),
+            crate::gh::PullRequest {
+                url: pr_edit.clone(),
+                state: PrState::Open,
+                draft: false,
+                base_ref: "main".to_owned(),
+                head_ref: "task/carry-edited".to_owned(),
+                head_oid: h2_edit,
+                cross_repository: false,
+                merge_commit: None,
+                merge_state: crate::gh::MergeState::Clean,
+                draft_mergeable: false,
+                review_decision: crate::gh::ReviewDecision::None,
+                checks: crate::gh::Checks::Passed,
+                passed_checks: vec!["rust".to_owned()],
+                billing_refused_checks: Vec::new(),
+            },
+        );
+        park_worker_idle().await;
+
+        let spawns_before_edit = fake_runner.spawns().len();
+        daemon.reconcile(t0 + TimeDelta::seconds(20)).await.unwrap();
+        assert_eq!(
+            fake_runner.spawns().len(),
+            spawns_before_edit + 1,
+            "new non-merge commit must NOT carry forward and must spawn an LLM Review judge"
         );
 
         state.shutdown();
@@ -29170,6 +30050,7 @@ done
                 review_decision: crate::gh::ReviewDecision::None,
                 checks: crate::gh::Checks::Passed,
                 passed_checks: Vec::new(),
+                billing_refused_checks: Vec::new(),
             },
         );
         pr_map.lock().unwrap().insert(
@@ -29188,6 +30069,7 @@ done
                 review_decision: crate::gh::ReviewDecision::None,
                 checks: crate::gh::Checks::Passed,
                 passed_checks: Vec::new(),
+                billing_refused_checks: Vec::new(),
             },
         );
 

@@ -37,6 +37,20 @@ pub struct PullRequest {
     /// Check names that explicitly succeeded (`SUCCESS`) on `head_oid`; empty when no
     /// passing checks ran (e.g. empty `statusCheckRollup` or only `SKIPPED`/`NEUTRAL`).
     pub passed_checks: Vec<String>,
+    /// Check names on `head_oid` that GitHub Actions refused to start for recognized
+    /// billing/budget reasons (`parse_billing_skipped_jobs`), populated only when zero
+    /// non-billing checks failed on `head_oid`. Allows callers to defer instead of voiding
+    /// a standing `review: pass` on pure billing/infra refusals.
+    pub billing_refused_checks: Vec<String>,
+}
+
+impl PullRequest {
+    /// Whether `checks` is [`Checks::Failed`] solely because of recognized GitHub Actions
+    /// billing/budget refusals (zero non-billing check failures on `head_oid`).
+    pub fn only_billing_refused_failures(&self) -> bool {
+        matches!(self.checks, Checks::Failed(ref names) if !names.is_empty())
+            && !self.billing_refused_checks.is_empty()
+    }
 }
 
 /// Whether GitHub's review rules are satisfied (`reviewDecision`).
@@ -415,6 +429,7 @@ impl Gh for GhCli {
                         classify_checks(&value["statusCheckRollup"], pr_repo.as_deref(), &skipped);
                     parsed.checks = classified.checks;
                     parsed.passed_checks = classified.passed_checks;
+                    parsed.billing_refused_checks = classified.billing_refused_checks;
                     if matches!(parsed.merge_state, MergeState::Clean | MergeState::Unknown)
                         && self
                             .base_is_ahead_of_head(
@@ -804,6 +819,7 @@ fn parse_pull_request_classified(
             review_decision,
             checks: classified.checks,
             passed_checks: classified.passed_checks,
+            billing_refused_checks: classified.billing_refused_checks,
         },
         classified.all_failed_are_actions_failures,
     ))
@@ -813,6 +829,7 @@ fn parse_pull_request_classified(
 struct ClassifiedChecks {
     checks: Checks,
     passed_checks: Vec<String>,
+    billing_refused_checks: Vec<String>,
     all_failed_are_actions_failures: bool,
 }
 
@@ -1061,7 +1078,9 @@ fn classify_checks(
     }
     let mut failed = Vec::new();
     let mut passed_checks = Vec::new();
+    let mut billing_refused_checks = Vec::new();
     let mut actions_failed = 0usize;
+    let mut has_non_billing_failure = false;
     let mut pending = false;
     for &check in &checks {
         let name = check["name"]
@@ -1077,7 +1096,10 @@ fn classify_checks(
                 }
                 "NEUTRAL" | "SKIPPED" => {}
                 "PENDING" | "EXPECTED" | "" => pending = true,
-                _ => failed.push(name.to_owned()),
+                _ => {
+                    failed.push(name.to_owned());
+                    has_non_billing_failure = true;
+                }
             }
             continue;
         }
@@ -1086,6 +1108,12 @@ fn classify_checks(
             continue;
         }
         if is_skipped(check) {
+            if !billing_refused_checks
+                .iter()
+                .any(|existing| existing == name)
+            {
+                billing_refused_checks.push(name.to_owned());
+            }
             let Some(job_name) = check["name"].as_str().filter(|s| !s.is_empty()) else {
                 failed.push(name.to_owned());
                 continue;
@@ -1127,11 +1155,15 @@ fn classify_checks(
             "PENDING" | "EXPECTED" | "" => pending = true,
             _ => {
                 failed.push(name.to_owned());
+                has_non_billing_failure = true;
                 if outcome == "FAILURE" && actions_job(check, pr_repo).is_some() {
                     actions_failed += 1;
                 }
             }
         }
+    }
+    if has_non_billing_failure {
+        billing_refused_checks.clear();
     }
     let all_failed_are_actions_failures = !failed.is_empty() && failed.len() == actions_failed;
     let checks = if !failed.is_empty() {
@@ -1144,6 +1176,7 @@ fn classify_checks(
     ClassifiedChecks {
         checks,
         passed_checks,
+        billing_refused_checks,
         all_failed_are_actions_failures,
     }
 }
@@ -2333,7 +2366,8 @@ mod tests {
         assert_eq!(tier3.merge_state, MergeState::Clean);
         assert_eq!(tier3.checks, Checks::Passed);
 
-        // Missing fallback for a budget-refused job stays Failed.
+        // Missing fallback for a budget-refused job stays Failed, while marking
+        // `billing_refused_checks` so `advance_pr` defers without voiding `review: pass`.
         let missing = parse_pull_request_with_billing_skipped(
             &view(json!({
                 "mergeStateStatus": "UNSTABLE",
@@ -2347,6 +2381,54 @@ mod tests {
         )
         .unwrap();
         assert_eq!(missing.checks, Checks::Failed(vec!["validate".into()]));
+        assert_eq!(
+            missing.billing_refused_checks,
+            vec!["rust-controllers".to_owned(), "validate".to_owned()]
+        );
+        assert!(missing.only_billing_refused_failures());
+        assert_eq!(
+            circleci.billing_refused_checks,
+            vec!["rust-controllers".to_owned(), "validate".to_owned()]
+        );
+        assert!(!circleci.only_billing_refused_failures());
+    }
+
+    #[test]
+    fn billing_refused_checks_cleared_when_any_real_non_billing_check_fails() {
+        let skipped: BTreeSet<String> = ["101".into()].into_iter().collect();
+
+        // Mix of billing-refused Actions job + real Actions failure (id 999 not in skipped):
+        // must clear `billing_refused_checks` so real CI failures still void after hold cap.
+        let mixed_actions = parse_pull_request_with_billing_skipped(
+            &view(json!({
+                "statusCheckRollup": [
+                    actions_check("Infrastructure checks", "validate", 10, 101, "FAILURE"),
+                    actions_check("Infrastructure checks", "rust-test", 10, 999, "FAILURE"),
+                ],
+            })),
+            &skipped,
+        )
+        .unwrap();
+        assert_eq!(
+            mixed_actions.checks,
+            Checks::Failed(vec!["validate".into(), "rust-test".into()])
+        );
+        assert!(mixed_actions.billing_refused_checks.is_empty());
+        assert!(!mixed_actions.only_billing_refused_failures());
+
+        // Mix of billing-refused Actions job + real CircleCI failure: also clears.
+        let mixed_circleci = parse_pull_request_with_billing_skipped(
+            &view(json!({
+                "statusCheckRollup": [
+                    actions_check("Infrastructure checks", "validate", 10, 101, "FAILURE"),
+                    {"__typename": "StatusContext", "context": "ci/circleci: validate", "state": "FAILURE"},
+                ],
+            })),
+            &skipped,
+        )
+        .unwrap();
+        assert!(mixed_circleci.billing_refused_checks.is_empty());
+        assert!(!mixed_circleci.only_billing_refused_failures());
     }
 
     #[cfg(unix)]
