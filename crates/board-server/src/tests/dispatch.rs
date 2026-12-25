@@ -17677,3 +17677,343 @@ async fn stale_open_pr_escalates_priority_in_pre_merge_review_and_merge() {
         );
     }
 }
+
+#[tokio::test]
+async fn stale_wip_handles_pr_none_review_edits_blocked_to_doing_and_tied_merge_heads() {
+    let t = T::new();
+    let tok = create_device(&t, "mac-wip-edge").await;
+    t.register(WORKER, Some(REPO), None).await;
+    t.register(REVIEWER, Some(REPO), None).await;
+    t.register(DISPATCH_MAC, Some(REPO), None).await;
+    autopilot_board(&t, "wipedge", &[REPO], 4).await;
+
+    // 1. `pr: none` task parked in `review` at t=0h without any PR URL or review run yet.
+    //    A metadata edit at t=49h bumps `task.updated_at`, but `wip_since_ms` must stay anchored
+    //    at the `-> review` transition event so it still promotes P3 -> P1.
+    let pr_none_review = t
+        .task_with(
+            WORKER,
+            json!({ "board": "wipedge", "title": "PR-none review task", "priority": "p3" }),
+        )
+        .await;
+    assert_eq!(t.claim(WORKER, &pr_none_review).await.0, 200);
+    assert_eq!(
+        t.patch(WORKER, &pr_none_review, json!({ "status": "review" }))
+            .await
+            .0,
+        200
+    );
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{pr_none_review}/notes"),
+        Some(WORKER),
+        Some(json!({ "agent": WORKER, "kind": "note", "text": "pr: none" })),
+    )
+    .await;
+
+    // 2. Task started via `blocked -> doing` (`task_updated` with `$.to = 'doing'`, no
+    //    `task_claimed` event or managed worker run), opens a PR at t=0h, then returns to `open`.
+    let blocked_to_doing = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "wipedge",
+                "title": "Blocked-to-doing PR rework",
+                "priority": "p3"
+            }),
+        )
+        .await;
+    let (bs, bv) = t
+        .patch(
+            WORKER,
+            &blocked_to_doing,
+            json!({ "status": "blocked", "blocked_reason": "waiting on env" }),
+        )
+        .await;
+    assert_eq!(bs, 200, "{bv}");
+    let (ds, dv) = t
+        .patch(
+            WORKER,
+            &blocked_to_doing,
+            json!({ "status": "doing", "owner": WORKER }),
+        )
+        .await;
+    assert_eq!(ds, 200, "{dv}");
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{blocked_to_doing}/notes"),
+        Some(WORKER),
+        Some(json!({
+            "agent": WORKER,
+            "kind": "note",
+            "text": "Opened PR https://github.com/example/repo/pull/401"
+        })),
+    )
+    .await;
+    assert_eq!(
+        t.patch(WORKER, &blocked_to_doing, json!({ "status": "open" }))
+            .await
+            .0,
+        200
+    );
+
+    // 3. Old P3 PR that will later tie with a fresh P2 PR on `waiting_merge_active_since_ms`
+    //    in `active_merge_head_by_repo` (verifying `enumerate_candidates` and `commit_claim`'s
+    //    `load_active_merge_heads_by_repo` agree on WIP-age-promoted priority).
+    let old_tied_merge = t
+        .task_with(
+            WORKER,
+            json!({ "board": "wipedge", "title": "Old P3 tied merge head", "priority": "p3" }),
+        )
+        .await;
+    assert_eq!(t.claim(WORKER, &old_tied_merge).await.0, 200);
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{old_tied_merge}/notes"),
+        Some(WORKER),
+        Some(json!({
+            "agent": WORKER,
+            "kind": "note",
+            "text": "pr: https://github.com/example/repo/pull/402"
+        })),
+    )
+    .await;
+    assert_eq!(
+        t.patch(WORKER, &old_tied_merge, json!({ "status": "review" }))
+            .await
+            .0,
+        200
+    );
+
+    // Advance 49h: edit `pr_none_review`'s title (bumps `updated_at` to now), create a fresh
+    // P2 rank 1 review sibling, create a fresh P2 rank 1 worker sibling, and set up two
+    // serializing `waiting_external` `branch_updated` merge runs with identical `first_deferred_at`.
+    t.advance(TimeDelta::hours(49));
+    assert_eq!(
+        t.patch(
+            WORKER,
+            &pr_none_review,
+            json!({ "title": "PR-none review task (edited at 49h)" })
+        )
+        .await
+        .0,
+        200
+    );
+
+    let fresh_p2_review = t
+        .task_with(
+            WORKER,
+            json!({ "board": "wipedge", "title": "Fresh P2 rank 1 review", "priority": "p2", "rank": 1 }),
+        )
+        .await;
+    assert_eq!(t.claim(WORKER, &fresh_p2_review).await.0, 200);
+    assert_eq!(
+        t.patch(WORKER, &fresh_p2_review, json!({ "status": "review" }))
+            .await
+            .0,
+        200
+    );
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{fresh_p2_review}/notes"),
+        Some(WORKER),
+        Some(json!({ "agent": WORKER, "kind": "note", "text": "pr: none" })),
+    )
+    .await;
+
+    let fresh_p2_worker = t
+        .task_with(
+            WORKER,
+            json!({ "board": "wipedge", "title": "Fresh P2 rank 1 worker", "priority": "p2", "rank": 1 }),
+        )
+        .await;
+
+    let fresh_tied_merge = t
+        .task_with(
+            WORKER,
+            json!({ "board": "wipedge", "title": "Fresh P2 tied merge head", "priority": "p2", "rank": 1 }),
+        )
+        .await;
+    assert_eq!(t.claim(WORKER, &fresh_tied_merge).await.0, 200);
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{fresh_tied_merge}/notes"),
+        Some(WORKER),
+        Some(json!({
+            "agent": WORKER,
+            "kind": "note",
+            "text": "pr: https://github.com/example/repo/pull/403"
+        })),
+    )
+    .await;
+    assert_eq!(
+        t.patch(WORKER, &fresh_tied_merge, json!({ "status": "review" }))
+            .await
+            .0,
+        200
+    );
+
+    // Record standing `review: pass` on both merge tasks and park both in `waiting_external`
+    // with `branch_updated: true` and identical `first_deferred_at`, then advance past cooldown.
+    for (tid, pr_url) in [
+        (&old_tied_merge, "https://github.com/example/repo/pull/402"),
+        (
+            &fresh_tied_merge,
+            "https://github.com/example/repo/pull/403",
+        ),
+    ] {
+        let rev = t
+            .ok(
+                "POST",
+                "/v1/runs",
+                Some(DISPATCH_MAC),
+                Some(json!({
+                    "task_id": tid,
+                    "kind": "review",
+                    "device": "mac",
+                    "runner": "acp",
+                    "agent_id": REVIEWER,
+                    "state": "running"
+                })),
+            )
+            .await;
+        t.ok(
+            "POST",
+            &format!("/v1/tasks/{tid}/notes"),
+            Some(REVIEWER),
+            Some(json!({
+                "agent": REVIEWER,
+                "kind": "decision",
+                "text": format!("review: pass. LGTM\npr: {pr_url}")
+            })),
+        )
+        .await;
+        t.ok(
+            "PATCH",
+            &format!("/v1/runs/{}", rev["id"].as_str().unwrap()),
+            Some(DISPATCH_MAC),
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await;
+
+        let merge_run = t
+            .ok(
+                "POST",
+                "/v1/runs",
+                Some(DISPATCH_MAC),
+                Some(json!({
+                    "task_id": tid,
+                    "kind": "merge",
+                    "device": "mac",
+                    "runner": "deterministic",
+                    "agent_id": DISPATCH_MAC,
+                    "state": "running"
+                })),
+            )
+            .await;
+        t.ok(
+            "PATCH",
+            &format!("/v1/runs/{}", merge_run["id"].as_str().unwrap()),
+            Some(DISPATCH_MAC),
+            Some(json!({
+                "state": "waiting_external",
+                "outcome": {
+                    "status": "deferred",
+                    "branch_updated": true,
+                    "first_deferred_at": "2026-11-08T13:00:00Z",
+                    "reason": "checks still pending"
+                }
+            })),
+        )
+        .await;
+    }
+
+    t.ok(
+        "POST",
+        &format!("/v1/agents/{WORKER}/state"),
+        Some(WORKER),
+        Some(json!({ "state": "idle" })),
+    )
+    .await;
+    // Advance past the 60s waiting-merge poll cooldown while staying within the 25m head cap.
+    t.advance(TimeDelta::minutes(5));
+
+    // A. Tied serializing merge heads: `enumerate_candidates` and `commit_claim` both pick
+    //    `old_tied_merge` (49h stale P3 promoted to P1) and claim it cleanly without stalling.
+    let (sm, rm) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-wip-edge",
+            "free_units": 10,
+            "runners": ["deterministic"],
+            "repos": [REPO],
+            "supported_kinds": ["merge"],
+            "max_claims": 2
+        }),
+    )
+    .await;
+    assert_eq!(sm, 200, "{rm}");
+    let merge_claimed = rm["claimed"].as_array().unwrap();
+    assert_eq!(
+        merge_claimed
+            .iter()
+            .map(|c| c["task_id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec![old_tied_merge.as_str()],
+        "tied serializing merge head must commit the 49h-promoted P3 task cleanly without stalling: {rm}"
+    );
+
+    // B. `pr: none` review task edited at 49h still beats fresh P2 rank 1 review.
+    let (sr, rr) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-wip-edge",
+            "free_units": 10,
+            "runners": ["acp"],
+            "repos": [REPO],
+            "supported_kinds": ["review"],
+            "max_claims": 2
+        }),
+    )
+    .await;
+    assert_eq!(sr, 200, "{rr}");
+    assert_eq!(
+        rr["claimed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["task_id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec![pr_none_review.as_str(), fresh_p2_review.as_str()],
+        "metadata edit must not reset pr:none review WIP age: {rr}"
+    );
+
+    // C. `blocked -> doing` task with PR opened 49h ago gets rework + P1 promotion and beats
+    //    fresh P2 rank 1 worker.
+    let (sw, rw) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-wip-edge",
+            "free_units": 10,
+            "runners": ["acp"],
+            "repos": [REPO],
+            "supported_kinds": ["worker"],
+            "max_claims": 2
+        }),
+    )
+    .await;
+    assert_eq!(sw, 200, "{rw}");
+    assert_eq!(
+        rw["claimed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["task_id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec![blocked_to_doing.as_str(), fresh_p2_worker.as_str()],
+        "blocked->doing PR task must receive rework boost and 49h P1 promotion: {rw}"
+    );
+}
