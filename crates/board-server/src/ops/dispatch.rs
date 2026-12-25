@@ -1193,11 +1193,13 @@ pub(crate) fn commit_claim(
             {
                 let entry = state.active_doing_leases.entry(repo.clone()).or_default();
                 for path in &winner.likely_paths {
-                    entry.push(ActiveDoingLease {
-                        glob: path.clone(),
-                        task_id: winner.task_id.clone(),
-                        claimed_this_call: true,
-                    });
+                    if is_scoped_glob_for_scheduling(path) {
+                        entry.push(ActiveDoingLease {
+                            glob: path.clone(),
+                            task_id: winner.task_id.clone(),
+                            claimed_this_call: true,
+                        });
+                    }
                 }
             }
         }
@@ -3347,6 +3349,8 @@ fn strip_markdown_wrappers(mut s: &str) -> &str {
             && !rest.ends_with('/')
         {
             rest
+        } else if trimmed != s {
+            trimmed
         } else {
             return trimmed;
         };
@@ -3398,6 +3402,13 @@ fn is_plausible_path_token(raw: &str) -> Option<String> {
     {
         return None;
     }
+    if clean.contains("**")
+        && clean
+            .split('/')
+            .any(|seg| seg.contains("**") && seg != "**")
+    {
+        return None;
+    }
     if clean.ends_with('/') {
         let dir = clean.trim_end_matches('/');
         if dir.is_empty() {
@@ -3407,13 +3418,6 @@ fn is_plausible_path_token(raw: &str) -> Option<String> {
         return is_scoped_glob_for_scheduling(&glob).then_some(glob);
     }
     if clean.contains(['*', '?']) {
-        if clean.contains("**")
-            && clean
-                .split('/')
-                .any(|seg| seg.contains("**") && seg != "**")
-        {
-            return None;
-        }
         return is_scoped_glob_for_scheduling(clean).then(|| clean.to_owned());
     }
     const EXTS: &[&str] = &[
@@ -7887,6 +7891,8 @@ mod path_token_tests {
             "1.55/day**",
             "infra/ansible/foo**",
             "infra/ansible/a**b.yml",
+            "infra/ansible/a**b/",
+            "infra/ansible/foo**/",
             "infra/test_?.py",
             "infra//ansible/",
             "a/b//c.rs",
@@ -7914,6 +7920,18 @@ mod path_token_tests {
             ),
             ("crates/board/src/daemon.rs**", "crates/board/src/daemon.rs"),
             ("infra/ansible/site.yml?", "infra/ansible/site.yml"),
+            (
+                "`infra/github-runners/image/job-started.sh`.",
+                "infra/github-runners/image/job-started.sh",
+            ),
+            (
+                "`infra/github-runners/image/job-started.sh`?",
+                "infra/github-runners/image/job-started.sh",
+            ),
+            (
+                "(infra/github-runners/image/job-started.sh).",
+                "infra/github-runners/image/job-started.sh",
+            ),
             ("infra/ansible/", "infra/ansible/**"),
             ("crates/board-server/", "crates/board-server/**"),
             ("infra/ansible/*.yml", "infra/ansible/*.yml"),

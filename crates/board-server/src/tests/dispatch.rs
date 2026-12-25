@@ -16962,4 +16962,46 @@ async fn hot_file_reservation_skips_broad_prior_lease_globs() {
         vec![disjoint_infra.as_str()],
         "hot-file reservation must skip repo-wide `infra/**` glob while still holding top_waiter: {r}"
     );
+
+    // Once `peer` finishes, a multi-claim call claiming `top_waiter` (which still carries the
+    // broad `infra/**` prior lease) alongside a second disjoint sibling must NOT propagate
+    // `infra/**` into same-call `active_doing_leases` and falsely hold the sibling!
+    assert_eq!(t.done("t3:peer-active", &peer, check(0)).await.0, 200);
+    let disjoint_infra_2 = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "bres",
+                "title": "Second unrelated infra edit",
+                "body": "Update `infra/vault/config.hcl` and `infra/vault/README.md`",
+                "priority": "p3",
+                "rank": 2
+            }),
+        )
+        .await;
+    let (s2, r2) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-broad-res",
+            "free_units": 8,
+            "runners": ["acp"],
+            "repos": [REPO],
+            "supported_kinds": ["worker"],
+            "max_claims": 2
+        }),
+    )
+    .await;
+    assert_eq!(s2, 200, "{r2}");
+    let claimed_ids_2: Vec<&str> = r2["claimed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["task_id"].as_str().unwrap())
+        .collect();
+    assert!(
+        claimed_ids_2.contains(&top_waiter.as_str())
+            && claimed_ids_2.contains(&disjoint_infra_2.as_str()),
+        "same-call active_doing_leases must skip repo-wide `infra/**` prior lease: {r2}"
+    );
 }
