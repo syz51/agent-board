@@ -185,6 +185,7 @@ interface UpdateVars {
 export interface TaskRowActions {
   busyIds: ReadonlySet<string>;
   allowReorder?: boolean | undefined;
+  onAccept?: ((task: Task) => void) | undefined;
   onPinTop: (task: Task) => void;
   onPriorityChange: (task: Task, priority: Priority) => void;
   onCoolToggle: (task: Task, cooled: boolean) => void;
@@ -284,10 +285,23 @@ export function BoardScreen() {
         const nextCooled =
           patch.cooled === true ? updatedAt : patch.cooled === false ? null : item.cooled_at;
         const nextStatus = patch.status ?? item.status;
+        const nextAuto = patch.auto ?? item.auto;
+        const nextIsProposal = patch.proposal ?? item.is_proposal;
+        const nextProposal =
+          nextStatus === "open" && !nextAuto && item.feedback === null && nextIsProposal;
         const nextExpedited =
           nextStatus === "done" || nextStatus === "dropped"
             ? false
             : (patch.expedited ?? item.expedited);
+        const nextReady =
+          nextStatus === "open" && nextCooled === null && !nextProposal
+            ? item.proposal && !nextProposal
+              ? item.wait_for_device === null &&
+                (item.owner === null || item.owner_stale) &&
+                item.blockers.every((id) => done.has(id)) &&
+                (item.not_before === null || Date.parse(item.not_before) <= now)
+              : item.ready
+            : false;
         return {
           ...item,
           priority: nextPriority,
@@ -295,8 +309,11 @@ export function BoardScreen() {
           rank: nextRank,
           cooled_at: nextCooled,
           status: nextStatus,
+          auto: nextAuto,
+          is_proposal: nextIsProposal,
+          proposal: nextProposal,
           expedited: nextExpedited,
-          ready: nextStatus === "open" && nextCooled === null ? item.ready : false,
+          ready: nextReady,
           updated_at: updatedAt,
         };
       };
@@ -449,6 +466,7 @@ export function BoardScreen() {
 
   const baseActions: TaskRowActions = {
     busyIds,
+    onAccept: (task) => updateMutation.mutate({ task, patch: { auto: true } }),
     onPinTop: handlePinTop,
     onPriorityChange: (task, priority) => updateMutation.mutate({ task, patch: { priority } }),
     onCoolToggle: (task, cooled) => updateMutation.mutate({ task, patch: { cooled } }),
@@ -1304,6 +1322,7 @@ function RowOperatorControls({
   const busy = actions.busyIds.has(task.id);
   const isOpen = task.status === "open";
   const isCooled = task.cooled_at !== null;
+  const canAccept = Boolean(actions.onAccept && isOpen && !isCooled && task.proposal);
   const canReorder = Boolean(actions.allowReorder && actions.onReorder && isOpen && !isCooled);
 
   return (
@@ -1340,6 +1359,21 @@ function RowOperatorControls({
             <Icon name="arrowDown" className="size-3" />
           </Button>
         </div>
+      )}
+
+      {canAccept && (
+        <Button
+          type="button"
+          variant="default"
+          size="xs"
+          disabled={busy}
+          aria-label={`Accept ${task.id}`}
+          title="Accept proposal for autopilot"
+          onClick={() => actions.onAccept?.(task)}
+        >
+          <Icon name="check" className="size-3" />
+          <span>Accept</span>
+        </Button>
       )}
 
       {isOpen && !isCooled && (

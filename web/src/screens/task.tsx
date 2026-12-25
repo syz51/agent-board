@@ -153,8 +153,11 @@ function TaskView({
     onMutate() {
       setActionError(null);
     },
-    onSuccess() {
+    onSuccess(updated) {
       setDropping(false);
+      queryClient.setQueryData<TaskDetail>(queries.task(task.id).queryKey, (prev) =>
+        prev ? { ...prev, task: updated } : prev,
+      );
     },
     onError(error) {
       setActionError(error);
@@ -422,6 +425,31 @@ function TaskView({
           {!isClosed && (
             <div className="grid gap-2.5 border-t pt-4" data-slot="task-actions">
               {actionError && <ErrorNotice error={actionError} compact />}
+              {isOpen && task.proposal && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    type="button"
+                    variant="default"
+                    size="xs"
+                    disabled={busy}
+                    title="Accept proposal for autopilot"
+                    onClick={() => updateMutation.mutate({ auto: true })}
+                  >
+                    <Icon name="check" className="size-3.5" />
+                    Accept
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    disabled={busy}
+                    title="Accept proposal as manual work (stays off autopilot)"
+                    onClick={() => updateMutation.mutate({ proposal: false })}
+                  >
+                    Accept (manual)
+                  </Button>
+                </div>
+              )}
               <div className="flex flex-wrap items-center gap-2">
                 <Button
                   type="button"

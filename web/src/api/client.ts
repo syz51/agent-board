@@ -48,6 +48,7 @@ export interface UpdateTaskPatch {
   status?: s.TaskStatus | undefined;
   reason?: string | undefined;
   auto?: boolean | undefined;
+  proposal?: boolean | undefined;
   expedited?: boolean | undefined;
   wait_for_device?: string | null | undefined;
 }

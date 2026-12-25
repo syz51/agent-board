@@ -565,6 +565,42 @@ export class DevState {
       body.status === "dropped"
         ? body.status
         : task.status;
+    if (typeof body.proposal === "boolean") {
+      if (body.proposal) {
+        if (task.feedback !== null) {
+          throw new DevApiError(
+            400,
+            "invalid",
+            `${task.id} is a feedback item, not a proposal`,
+            `triage feedback item ${task.id} directly instead of setting proposal=true`,
+          );
+        }
+        const wasProposal =
+          task.is_proposal ??
+          (/^proposal:/i.test(task.title.trimStart()) || /^proposal:/i.test(task.body.trimStart()));
+        if (!wasProposal) {
+          if (body.auto === true) {
+            throw new DevApiError(
+              400,
+              "invalid",
+              `cannot mark ${task.id} as a proposal with auto=true`,
+              "omit auto or set auto=false when marking a task as a proposal",
+            );
+          }
+          if (nextStatus !== "open" && nextStatus !== "blocked") {
+            throw new DevApiError(
+              400,
+              "invalid_transition",
+              `only open or blocked tasks can be marked as proposals (${task.id} is ${nextStatus})`,
+              `move ${task.id} to open or blocked first before setting proposal=true`,
+            );
+          }
+          task.auto = false;
+        }
+      }
+      task.is_proposal = body.proposal;
+      fields.push("proposal");
+    }
     if (typeof body.expedited === "boolean") {
       if (body.expedited && (nextStatus === "done" || nextStatus === "dropped")) {
         throw new DevApiError(
