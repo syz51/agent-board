@@ -2607,6 +2607,7 @@ fn record_launched_t3_threads_with_fallback(
             path,
             &steps,
             step_idx.is_none(),
+            false,
         );
         found = ids;
         unresolved = missing;
@@ -2707,6 +2708,7 @@ fn flush_pending_antigravity_launch_steps(
             dropped_other_session = true;
         }
     }
+    let allow_truncated_fallback = matches!(event, HookEvent::Stop | HookEvent::SessionEnd);
     let mut unresolved: Vec<PendingLaunchStep> = if matching_indices.is_empty() {
         Vec::new()
     } else if let Some(path) = antigravity_transcript_path(input, env, Some(sess)) {
@@ -2714,6 +2716,7 @@ fn flush_pending_antigravity_launch_steps(
             &path,
             &matching_indices,
             false,
+            allow_truncated_fallback,
         );
         save_launched_t3_threads(home, parent, &found, now);
         missing
@@ -2798,6 +2801,10 @@ fn read_full_transcript_step_content(transcript_path: &Path, step_idx: u64) -> O
 /// - When `step_indices` is non-empty, resolves each exact `step_index` and returns
 ///   `(found_thread_ids, unresolved_step_indices)` so steps that have not flushed to disk
 ///   yet at `PostToolUse` time can be retried on the next parent hook.
+/// - When `truncated_fields` includes `"content"` and `transcript_full.jsonl` has not
+///   flushed the step yet, leaves the step in `unresolved` unless
+///   `allow_truncated_fallback` is true (on `Stop`/`SessionEnd`), in which case it runs
+///   best-effort extraction on the truncated `content`.
 /// - When `scan_latest_planner` is true (fallback when `PostToolUse` omitted `stepIdx`),
 ///   locates the most recent `PLANNER_RESPONSE` containing a `t3_thread_launch` /
 ///   `create_threads` tool call and extracts `threadId`s only from the matching positional
@@ -2807,6 +2814,7 @@ fn extract_launched_t3_threads_from_antigravity_transcript(
     path: &Path,
     step_indices: &[u64],
     scan_latest_planner: bool,
+    allow_truncated_fallback: bool,
 ) -> (Vec<String>, Vec<u64>) {
     let records = read_jsonl_tail(path, LAUNCH_TRANSCRIPT_TAIL_BYTES);
     let mut out = Vec::new();
@@ -2831,8 +2839,11 @@ fn extract_launched_t3_threads_from_antigravity_transcript(
             .as_array()
             .is_some_and(|arr| arr.iter().any(|f| f.as_str() == Some("content")));
         let content = if truncated {
-            read_full_transcript_step_content(path, target)
-                .unwrap_or_else(|| rec["content"].clone())
+            match read_full_transcript_step_content(path, target) {
+                Some(full) => full,
+                None if allow_truncated_fallback => rec["content"].clone(),
+                None => return false,
+            }
         } else {
             rec["content"].clone()
         };
@@ -7855,6 +7866,7 @@ mod tests {
             &transcript,
             &[87, 89, 90],
             false,
+            false,
         );
         assert_eq!(
             found,
@@ -7869,7 +7881,7 @@ mod tests {
         // Planner fallback (when stepIdx is absent) extracts only launch call offsets (87, 89)
         // and ignores non-launch `t3_thread_interrupt` at step 88.
         let (fallback, missing) =
-            extract_launched_t3_threads_from_antigravity_transcript(&transcript, &[], true);
+            extract_launched_t3_threads_from_antigravity_transcript(&transcript, &[], true, false);
         assert_eq!(
             fallback,
             vec![
@@ -7889,6 +7901,238 @@ mod tests {
                 "Arguments": {"name": "t3_thread_launch", "arguments": {"title": "Nested"}}
             }
         })));
+    }
+
+    #[test]
+    fn antigravity_truncated_launch_step_waits_for_full_flush_and_falls_back_on_stop_or_session_end()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().to_path_buf());
+        let agent: AgentId = "t3:parent-trunc-1".parse().unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 12, 25, 3, 0, 0).unwrap();
+        let no_env = |_: &str| None;
+
+        let transcript = dir.path().join("transcript.jsonl");
+        let full = dir.path().join("transcript_full.jsonl");
+        let write_jsonl = |path: &Path, lines: &[Value]| {
+            std::fs::write(
+                path,
+                lines
+                    .iter()
+                    .map(|l| serde_json::to_string(l).unwrap())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+            .unwrap();
+        };
+
+        // Step 42 is truncated in `transcript.jsonl` and not yet written to `transcript_full.jsonl`.
+        // Steps 51 and 52 are truncated with a parseable prefix object to exercise best-effort
+        // fallback on Stop and SessionEnd when `transcript_full.jsonl` never flushes them.
+        write_jsonl(
+            &transcript,
+            &[
+                json!({
+                    "step_index": 42,
+                    "source": "MODEL",
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "truncated_fields": ["content"],
+                    "content": "Created At: 2026-12-25T03:00:00Z\n{\"threads\":[{\"threadId\":\"mcp:launch:cut"
+                }),
+                json!({
+                    "step_index": 51,
+                    "source": "MODEL",
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "truncated_fields": ["content"],
+                    "content": "Created At: 2026-12-25T03:00:01Z\n{\"threadId\":\"mcp:launch:stop-fallback\"}\n{\"threads\":[{\"threadId\":\"mcp:launch:cut"
+                }),
+                json!({
+                    "step_index": 52,
+                    "source": "MODEL",
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "truncated_fields": ["content"],
+                    "content": "Created At: 2026-12-25T03:00:02Z\n{\"threadId\":\"mcp:launch:session-end-fallback\"}\n{\"threads\":[{\"threadId\":\"mcp:launch:cut"
+                }),
+            ],
+        );
+        // `transcript_full.jsonl` exists but does not contain step 42 yet.
+        write_jsonl(
+            &full,
+            &[json!({
+                "step_index": 1,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "content": "Earlier step"
+            })],
+        );
+
+        // 1. Direct extraction without fallback keeps truncated step 42 unresolved.
+        let (found, unresolved) = extract_launched_t3_threads_from_antigravity_transcript(
+            &transcript,
+            &[42],
+            false,
+            false,
+        );
+        assert!(found.is_empty());
+        assert_eq!(unresolved, vec![42]);
+
+        // 2. PostToolUse queues step 42 in `pending_launch_steps` instead of marking it resolved.
+        let mut local = AgentLocal::default();
+        record_launched_t3_threads_with_fallback(
+            &home,
+            &agent,
+            &mut local,
+            Runtime::Antigravity,
+            "parent-trunc-1",
+            &json!({
+                "transcript_path": transcript,
+                "step_idx": 42,
+                "tool_name": "mcp_t3-code_tool_call",
+                "tool_input": {"name": "create_threads", "arguments": "{}"}
+            }),
+            no_env,
+            Some("conv-trunc"),
+            now,
+        );
+        assert_eq!(
+            local.pending_launch_steps,
+            vec![PendingLaunchStep {
+                session_id: "conv-trunc".into(),
+                step_idx: 42,
+            }]
+        );
+
+        // A retry on UserPromptSubmit before `transcript_full.jsonl` flushes still keeps step 42 queued.
+        flush_pending_antigravity_launch_steps(
+            &home,
+            &agent,
+            &mut local,
+            HookEvent::UserPromptSubmit,
+            "parent-trunc-1",
+            &json!({"transcript_path": transcript}),
+            no_env,
+            Some("conv-trunc"),
+            now,
+        );
+        assert_eq!(
+            local.pending_launch_steps,
+            vec![PendingLaunchStep {
+                session_id: "conv-trunc".into(),
+                step_idx: 42,
+            }]
+        );
+
+        // 3. Once `transcript_full.jsonl` flushes step 42, the next retry resolves all children
+        //    and removes step 42 from `pending_launch_steps`.
+        write_jsonl(
+            &full,
+            &[
+                json!({
+                    "step_index": 1,
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "content": "Earlier step"
+                }),
+                json!({
+                    "step_index": 42,
+                    "source": "MODEL",
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": "{\"threads\":[{\"threadId\":\"mcp:launch:full-a\"},{\"threadId\":\"mcp:launch:full-b\"}]}"
+                }),
+            ],
+        );
+        flush_pending_antigravity_launch_steps(
+            &home,
+            &agent,
+            &mut local,
+            HookEvent::PostToolUse,
+            "parent-trunc-1",
+            &json!({"transcript_path": transcript}),
+            no_env,
+            Some("conv-trunc"),
+            now,
+        );
+        assert_eq!(
+            state::load_launched_thread(&home, "mcp:launch:full-a").map(|r| r.parent),
+            Some("parent-trunc-1".into())
+        );
+        assert_eq!(
+            state::load_launched_thread(&home, "mcp:launch:full-b").map(|r| r.parent),
+            Some("parent-trunc-1".into())
+        );
+        assert!(local.pending_launch_steps.is_empty());
+
+        // 4. Step 51 stays queued on mid-session hooks even though its truncated prefix has a
+        //    parseable threadId, then falls back to best-effort parsing on `Stop`.
+        local.pending_launch_steps = vec![PendingLaunchStep {
+            session_id: "conv-trunc".into(),
+            step_idx: 51,
+        }];
+        flush_pending_antigravity_launch_steps(
+            &home,
+            &agent,
+            &mut local,
+            HookEvent::PostToolUse,
+            "parent-trunc-1",
+            &json!({"transcript_path": transcript}),
+            no_env,
+            Some("conv-trunc"),
+            now,
+        );
+        assert_eq!(
+            local.pending_launch_steps,
+            vec![PendingLaunchStep {
+                session_id: "conv-trunc".into(),
+                step_idx: 51,
+            }]
+        );
+        assert_eq!(
+            state::load_launched_thread(&home, "mcp:launch:stop-fallback"),
+            None
+        );
+
+        flush_pending_antigravity_launch_steps(
+            &home,
+            &agent,
+            &mut local,
+            HookEvent::Stop,
+            "parent-trunc-1",
+            &json!({"transcript_path": transcript}),
+            no_env,
+            Some("conv-trunc"),
+            now,
+        );
+        assert_eq!(
+            state::load_launched_thread(&home, "mcp:launch:stop-fallback").map(|r| r.parent),
+            Some("parent-trunc-1".into())
+        );
+        assert!(local.pending_launch_steps.is_empty());
+
+        // 5. Same best-effort fallback applies on `SessionEnd`.
+        local.pending_launch_steps = vec![PendingLaunchStep {
+            session_id: "conv-trunc".into(),
+            step_idx: 52,
+        }];
+        flush_pending_antigravity_launch_steps(
+            &home,
+            &agent,
+            &mut local,
+            HookEvent::SessionEnd,
+            "parent-trunc-1",
+            &json!({"transcript_path": transcript}),
+            no_env,
+            Some("conv-trunc"),
+            now,
+        );
+        assert_eq!(
+            state::load_launched_thread(&home, "mcp:launch:session-end-fallback").map(|r| r.parent),
+            Some("parent-trunc-1".into())
+        );
+        assert!(local.pending_launch_steps.is_empty());
     }
 
     #[test]
