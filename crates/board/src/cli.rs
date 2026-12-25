@@ -318,7 +318,7 @@ pub enum Command {
         #[arg(long, requires = "verdict")]
         accept: bool,
         /// Verdict reasoning for --accept (stored as a `verdict: accept` decision note).
-        #[arg(long, requires = "accept")]
+        #[arg(long, requires = "accept", allow_hyphen_values = true)]
         verdict: Option<String>,
         /// User-token-only override: allow this one claim to pass over the board's
         /// `parallel_tasks` / pace limit or paused state.
@@ -390,17 +390,17 @@ pub enum Command {
         /// report a clear per-agent handoff error.
         #[arg(value_name = "ARGS", hide = true)]
         args: Vec<String>,
-        #[arg(long, requires = "next", help = at_most(
+        #[arg(long, requires = "next", allow_hyphen_values = true, help = at_most(
             &format!("Where the work stands. Aim for about {HANDOFF_NOW_AIM_CHARS} characters"),
             limits().handoff_now_max(),
         ))]
         now: Option<String>,
-        #[arg(long, requires = "now", help = at_most(
+        #[arg(long, requires = "now", allow_hyphen_values = true, help = at_most(
             &format!("The first concrete action. Aim for about {HANDOFF_FIELD_AIM_CHARS} characters"),
             limits().handoff_field_chars,
         ))]
         next: Option<String>,
-        #[arg(long, default_value = "", help = at_most(
+        #[arg(long, default_value = "", allow_hyphen_values = true, help = at_most(
             &format!("What blocks you, if anything. Aim for about {HANDOFF_FIELD_AIM_CHARS} characters"),
             limits().handoff_field_chars,
         ))]
@@ -477,7 +477,7 @@ pub enum Command {
         task: Option<TaskId>,
         #[arg(long, default_value = "decision", value_parser = enum_arg::<AskKind>())]
         kind: AskKind,
-        #[arg(long = "option", help = at_most(
+        #[arg(long = "option", allow_hyphen_values = true, help = at_most(
             "A suggested answer, recommended first; repeat for more",
             ASK_OPTION_CHARS_MAX,
         ))]
@@ -583,7 +583,7 @@ pub enum Command {
     Cancel {
         /// Run id to cancel.
         id: RunId,
-        #[arg(long, help = at_most("Why the run is being cancelled", RUN_CANCEL_REASON_CHARS_MAX))]
+        #[arg(long, allow_hyphen_values = true, help = at_most("Why the run is being cancelled", RUN_CANCEL_REASON_CHARS_MAX))]
         reason: Option<String>,
     },
     /// Attach to a local run (worktree/T3/tmux/shell) or print SSH and checkout commands for a remote run.
@@ -647,7 +647,7 @@ pub enum Command {
         #[arg(long)]
         route: Option<String>,
         /// Only messages that contain this text, ignoring case.
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         grep: Option<String>,
         /// Most signatures to list, 1 to 1000.
         #[arg(
@@ -702,17 +702,17 @@ pub enum Command {
         /// The same as an earlier item, which takes later reports.
         #[arg(long, group = "resolution", value_name = "TASK")]
         duplicate: Option<TaskId>,
-        #[arg(long, group = "resolution", value_name = "REASON", help = at_most(
+        #[arg(long, group = "resolution", value_name = "REASON", allow_hyphen_values = true, help = at_most(
             "Handed on outside the board: say where",
             RESOLUTION_REASON_CHARS_MAX,
         ))]
         forwarded: Option<String>,
-        #[arg(long, group = "resolution", value_name = "REASON", help = at_most(
+        #[arg(long, group = "resolution", value_name = "REASON", allow_hyphen_values = true, help = at_most(
             "Not acted on: say why",
             RESOLUTION_REASON_CHARS_MAX,
         ))]
         declined: Option<String>,
-        #[arg(long, group = "resolution", value_name = "WHAT CHANGED", help = at_most(
+        #[arg(long, group = "resolution", value_name = "WHAT CHANGED", allow_hyphen_values = true, help = at_most(
             "You fixed the cause yourself: say what changed",
             RESOLUTION_REASON_CHARS_MAX,
         ))]
@@ -1107,7 +1107,7 @@ pub struct LsArgs {
     /// characters), in any letter case, best match first: `--search "usage cap"`. When no
     /// task holds every word, lists those with any.
     /// Use it instead of listing a whole board as JSON to filter it.
-    #[arg(long, visible_alias = "grep")]
+    #[arg(long, visible_alias = "grep", allow_hyphen_values = true)]
     search: Option<String>,
     /// Only tasks changed after this point: an event sequence number (the snapshot's
     /// `seq`), an RFC 3339 time, a date, or a duration back from now (`30m`, `12h`, `2d`).
@@ -1142,12 +1142,12 @@ pub struct AddArgs {
     /// The repository whose board gets the task (its URL or key), in place of --board.
     #[arg(long, conflicts_with = "board")]
     repo: Option<String>,
-    #[arg(long, default_value = "", help = at_most(
+    #[arg(long, default_value = "", allow_hyphen_values = true, help = at_most(
         &format!("Markdown that stands alone. Aim for about {BODY_AIM_CHARS} characters"),
         limits().body_chars,
     ))]
     body: String,
-    #[arg(long = "accept", visible_alias = "acceptance", default_value = "", help = at_most(
+    #[arg(long = "accept", visible_alias = "acceptance", default_value = "", allow_hyphen_values = true, help = at_most(
         "How done is checked: one observable check per line",
         limits().body_chars,
     ))]
@@ -1210,17 +1210,17 @@ pub struct UpdateArgs {
     /// Done goes through `board done`, with evidence.
     #[arg(long, value_parser = enum_arg_hiding::<TaskStatus>(&["done"]))]
     status: Option<TaskStatus>,
-    #[arg(long, help = at_most(
+    #[arg(long, allow_hyphen_values = true, help = at_most(
         &format!("New title. Aim for about {TITLE_AIM_CHARS} characters"),
         limits().title_chars,
     ))]
     title: Option<String>,
-    #[arg(long, help = at_most(
+    #[arg(long, allow_hyphen_values = true, help = at_most(
         &format!("New body. Aim for about {BODY_AIM_CHARS} characters"),
         limits().body_chars,
     ))]
     body: Option<String>,
-    #[arg(long = "accept", visible_alias = "acceptance", help = at_most("New acceptance checks", limits().body_chars))]
+    #[arg(long = "accept", visible_alias = "acceptance", allow_hyphen_values = true, help = at_most("New acceptance checks", limits().body_chars))]
     acceptance: Option<String>,
     /// Task priority (also accepts 1, 2, 3).
     #[arg(long, value_parser = priority_arg())]
@@ -1245,6 +1245,7 @@ pub struct UpdateArgs {
         long,
         visible_alias = "blocked-reason",
         alias = "blocked_reason",
+        allow_hyphen_values = true,
         help = at_most(
             "Why it is blocked, only with --status blocked or on a blocked task (leave it out \
              otherwise), or with --status dropped why it is dropped",
@@ -1344,6 +1345,7 @@ pub struct DoneArgs {
         long,
         visible_alias = "note",
         conflicts_with = "summary_pos",
+        allow_hyphen_values = true,
         help = at_most(
             &format!(
                 "For the user: what changed and what they should know. Aim for about {SUMMARY_AIM_CHARS} characters"
@@ -1388,9 +1390,9 @@ pub enum BoardCommand {
     /// Create a board.
     Create {
         slug: BoardSlug,
-        #[arg(long, help = at_most("The board's title", limits().title_chars))]
+        #[arg(long, allow_hyphen_values = true, help = at_most("The board's title", limits().title_chars))]
         title: String,
-        #[arg(long, default_value = "", help = at_most("What the board is for", limits().body_chars))]
+        #[arg(long, default_value = "", allow_hyphen_values = true, help = at_most("What the board is for", limits().body_chars))]
         goal: String,
         /// A repo key such as github.com/owner/repo or local://<name>; repeat for more.
         #[arg(long = "repo")]
@@ -1410,9 +1412,9 @@ pub enum BoardCommand {
     #[command(visible_alias = "set")]
     Update {
         slug: BoardSlug,
-        #[arg(long, help = at_most("New title", limits().title_chars))]
+        #[arg(long, allow_hyphen_values = true, help = at_most("New title", limits().title_chars))]
         title: Option<String>,
-        #[arg(long, help = at_most("New goal", limits().body_chars))]
+        #[arg(long, allow_hyphen_values = true, help = at_most("New goal", limits().body_chars))]
         goal: Option<String>,
         #[arg(long, value_parser = enum_arg::<BoardStatus>())]
         status: Option<BoardStatus>,
@@ -1510,7 +1512,7 @@ pub enum ApprovedCommand {
         /// Revert the reserve at the current usage reading's reset time.
         #[arg(long, conflicts_with = "until")]
         until_reset: bool,
-        #[arg(long, help = at_most(
+        #[arg(long, allow_hyphen_values = true, help = at_most(
             "The user's words that approve this change, quoted",
             board_proto::APPROVAL_SAID_CHARS_MAX,
         ))]
@@ -1520,7 +1522,7 @@ pub enum ApprovedCommand {
     Answer {
         id: i64,
         answer: String,
-        #[arg(long, help = at_most(
+        #[arg(long, allow_hyphen_values = true, help = at_most(
             "The user's words that approve this answer, quoted",
             board_proto::APPROVAL_SAID_CHARS_MAX,
         ))]
@@ -1533,7 +1535,7 @@ pub enum ApprovedCommand {
         /// when it does not match the task id's board.
         #[arg(long)]
         board: Option<BoardSlug>,
-        #[arg(long, help = at_most(
+        #[arg(long, allow_hyphen_values = true, help = at_most(
             "The user's words that approve taking this task, quoted",
             board_proto::APPROVAL_SAID_CHARS_MAX,
         ))]
@@ -1555,7 +1557,7 @@ pub enum ApprovedCommand {
         /// Atomically claim the accepted proposal into doing.
         #[arg(long)]
         claim: bool,
-        #[arg(long, help = at_most(
+        #[arg(long, allow_hyphen_values = true, help = at_most(
             "The user's words that approve accepting this proposal, quoted",
             board_proto::APPROVAL_SAID_CHARS_MAX,
         ))]
@@ -1579,7 +1581,7 @@ pub enum ApprovedCommand {
             conflicts_with = "clear",
         )]
         expedite: Option<bool>,
-        #[arg(long, help = at_most(
+        #[arg(long, allow_hyphen_values = true, help = at_most(
             "The user's words that approve setting or clearing expedited, quoted",
             board_proto::APPROVAL_SAID_CHARS_MAX,
         ))]
@@ -1613,7 +1615,7 @@ pub enum ApprovedBoardCommand {
         /// Revert `parallel_tasks` / `usage_stop_at` at the current usage reading's reset time.
         #[arg(long, conflicts_with = "until")]
         until_reset: bool,
-        #[arg(long, help = at_most(
+        #[arg(long, allow_hyphen_values = true, help = at_most(
             "The user's words that approve this change, quoted",
             board_proto::APPROVAL_SAID_CHARS_MAX,
         ))]
@@ -4624,5 +4626,263 @@ mod tests {
         assert!(
             Cli::try_parse_from(["board", "--board", "factory", "show", "factory-12"]).is_err()
         );
+    }
+
+    #[test]
+    fn free_text_options_accept_hyphen_prefixed_values() {
+        // `board add` with Markdown bullets and `--`-prefixed values.
+        let cli = Cli::try_parse_from([
+            "board",
+            "add",
+            "Support Markdown bullets",
+            "--board",
+            "factory",
+            "--body",
+            "- first bullet\n- second bullet",
+            "--accept",
+            "- check 1\n- check 2",
+            "--priority",
+            "p2",
+            "--auto",
+            "false",
+        ])
+        .unwrap();
+        let Command::Add(add) = cli.command else {
+            panic!("expected Add");
+        };
+        assert_eq!(add.title, "Support Markdown bullets");
+        assert_eq!(add.body, "- first bullet\n- second bullet");
+        assert_eq!(add.acceptance, "- check 1\n- check 2");
+        assert_eq!(add.priority, Some(Priority::P2));
+        assert_eq!(add.auto, Some(false));
+
+        // `--acceptance` alias and `--`-prefixed option values.
+        let cli = Cli::try_parse_from([
+            "board",
+            "add",
+            "Flag mention",
+            "--body",
+            "--body starts with double hyphen",
+            "--acceptance",
+            "- single check",
+        ])
+        .unwrap();
+        let Command::Add(add) = cli.command else {
+            panic!("expected Add");
+        };
+        assert_eq!(add.body, "--body starts with double hyphen");
+        assert_eq!(add.acceptance, "- single check");
+
+        // `board update` free-text flags.
+        let cli = Cli::try_parse_from([
+            "board",
+            "update",
+            "factory-12",
+            "--title",
+            "- hyphen title",
+            "--body",
+            "- body bullet",
+            "--accept",
+            "- accept bullet",
+            "--status",
+            "blocked",
+            "--reason",
+            "- waiting on upstream",
+        ])
+        .unwrap();
+        let Command::Update(upd) = cli.command else {
+            panic!("expected Update");
+        };
+        assert_eq!(upd.title.as_deref(), Some("- hyphen title"));
+        assert_eq!(upd.body.as_deref(), Some("- body bullet"));
+        assert_eq!(upd.acceptance.as_deref(), Some("- accept bullet"));
+        assert_eq!(upd.reason.as_deref(), Some("- waiting on upstream"));
+
+        // Other free-text value options across commands.
+        let cli = Cli::try_parse_from([
+            "board",
+            "claim",
+            "factory-12",
+            "--accept",
+            "--verdict",
+            "- accepted with evidence",
+        ])
+        .unwrap();
+        let Command::Claim { verdict, .. } = cli.command else {
+            panic!("expected Claim");
+        };
+        assert_eq!(verdict.as_deref(), Some("- accepted with evidence"));
+
+        let cli = Cli::try_parse_from([
+            "board",
+            "done",
+            "factory-12",
+            "--commit",
+            "abc1234",
+            "--summary",
+            "- fixed parser\n- added tests",
+        ])
+        .unwrap();
+        let Command::Done(done) = cli.command else {
+            panic!("expected Done");
+        };
+        assert_eq!(
+            done.summary.as_deref(),
+            Some("- fixed parser\n- added tests")
+        );
+
+        let cli = Cli::try_parse_from([
+            "board",
+            "handoff",
+            "--now",
+            "- step 1 done",
+            "--next",
+            "- step 2 next",
+            "--blockers",
+            "- waiting on review",
+        ])
+        .unwrap();
+        let Command::Handoff {
+            now,
+            next,
+            blockers,
+            ..
+        } = cli.command
+        else {
+            panic!("expected Handoff");
+        };
+        assert_eq!(now.as_deref(), Some("- step 1 done"));
+        assert_eq!(next.as_deref(), Some("- step 2 next"));
+        assert_eq!(blockers, "- waiting on review");
+
+        let cli = Cli::try_parse_from([
+            "board",
+            "ask",
+            "Pick one?",
+            "--option",
+            "- Option A",
+            "--option",
+            "--option-b",
+        ])
+        .unwrap();
+        let Command::Ask { options, .. } = cli.command else {
+            panic!("expected Ask");
+        };
+        assert_eq!(options, vec!["- Option A", "--option-b"]);
+
+        let cli = Cli::try_parse_from([
+            "board",
+            "cancel",
+            "run-01a2b3",
+            "--reason",
+            "- superseded by newer run",
+        ])
+        .unwrap();
+        let Command::Cancel { reason, .. } = cli.command else {
+            panic!("expected Cancel");
+        };
+        assert_eq!(reason.as_deref(), Some("- superseded by newer run"));
+
+        for (flag, value) in [
+            ("--forwarded", "- moved to upstream"),
+            ("--declined", "- out of scope"),
+            ("--fixed", "- enabled allow_hyphen_values"),
+        ] {
+            let cli =
+                Cli::try_parse_from(["board", "resolve", "board-feedback-1", flag, value]).unwrap();
+            let Command::Resolve {
+                forwarded,
+                declined,
+                fixed,
+                ..
+            } = cli.command
+            else {
+                panic!("expected Resolve");
+            };
+            let actual = forwarded.or(declined).or(fixed);
+            assert_eq!(actual.as_deref(), Some(value));
+        }
+
+        let cli = Cli::try_parse_from(["board", "ls", "--search", "--body"]).unwrap();
+        let Command::Ls(ls) = cli.command else {
+            panic!("expected Ls");
+        };
+        assert_eq!(ls.search.as_deref(), Some("--body"));
+
+        let cli = Cli::try_parse_from(["board", "errors", "--grep", "- "]).unwrap();
+        let Command::Errors { grep, .. } = cli.command else {
+            panic!("expected Errors");
+        };
+        assert_eq!(grep.as_deref(), Some("- "));
+
+        let cli = Cli::try_parse_from([
+            "board", "board", "create", "demo", "--title", "- Demo", "--goal", "- Goal 1",
+        ])
+        .unwrap();
+        let Command::Board(BoardCommand::Create { title, goal, .. }) = cli.command else {
+            panic!("expected Board::Create");
+        };
+        assert_eq!(title, "- Demo");
+        assert_eq!(goal, "- Goal 1");
+
+        let cli = Cli::try_parse_from([
+            "board", "board", "update", "demo", "--title", "- Demo 2", "--goal", "- Goal 2",
+        ])
+        .unwrap();
+        let Command::Board(BoardCommand::Update { title, goal, .. }) = cli.command else {
+            panic!("expected Board::Update");
+        };
+        assert_eq!(title.as_deref(), Some("- Demo 2"));
+        assert_eq!(goal.as_deref(), Some("- Goal 2"));
+
+        for argv in [
+            &["board", "approved", "take", "factory-12", "--said", "- go"][..],
+            &[
+                "board",
+                "approved",
+                "accept",
+                "factory-12",
+                "--said",
+                "- ok",
+            ],
+            &[
+                "board",
+                "approved",
+                "expedite",
+                "factory-12",
+                "--said",
+                "- fast",
+            ],
+            &["board", "approved", "answer", "1", "yes", "--said", "- yes"],
+            &[
+                "board",
+                "approved",
+                "usage",
+                "--reserve",
+                "10",
+                "--said",
+                "- lower",
+            ],
+            &[
+                "board",
+                "approved",
+                "board",
+                "update",
+                "factory",
+                "--parallel-tasks",
+                "2",
+                "--said",
+                "- bump",
+            ],
+        ] {
+            Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+        }
+
+        // Unknown flags remain rejected; `--help` after a hyphen-prefixed option value still works.
+        assert!(Cli::try_parse_from(["board", "add", "--unknown-flag"]).is_err());
+        assert!(Cli::try_parse_from(["board", "update", "factory-12", "--unknown-flag"]).is_err());
+        let help_err =
+            Cli::try_parse_from(["board", "add", "Title", "--body", "- ok", "--help"]).unwrap_err();
+        assert_eq!(help_err.kind(), clap::error::ErrorKind::DisplayHelp);
     }
 }
