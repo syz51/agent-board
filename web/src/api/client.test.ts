@@ -127,10 +127,23 @@ describe("api client parsing", () => {
       ...state.runEvents("run-01a2b3c4", new URLSearchParams())[0]!,
       kind: "future_event_kind",
     };
+    const futureAgent = {
+      ...state.agents(new URLSearchParams())[0]!,
+      id: "pi:future-1",
+      handle: "pi:abcd",
+      runtime: "future_runtime",
+    };
+    const piAgent = {
+      ...state.agents(new URLSearchParams())[0]!,
+      id: "herder:worker-1",
+      handle: "herder:1234",
+      runtime: "herder",
+    };
     const openApi = fakeFetch((url) => {
       if (url.startsWith("/v1/runs/run-01a2b3c4/events")) return json([futureEvent]);
       if (url.startsWith("/v1/runs/")) return json(futureRun);
       if (url === "/v1/devices") return json([futureDevice]);
+      if (url === "/v1/agents") return json([futureAgent, piAgent]);
       return json([], 404);
     }).api;
     expect(await openApi.run("run-01a2b3c4")).toMatchObject({
@@ -144,6 +157,10 @@ describe("api client parsing", () => {
       status: "unknown",
       taints: [{ key: "k", value: null, effect: "unknown" }],
     });
+    expect(await openApi.agents()).toMatchObject([
+      { id: "pi:future-1", runtime: "unknown" },
+      { id: "herder:worker-1", runtime: "herder" },
+    ]);
   });
 
   test("decodes turn endings and rejects bad ones", async () => {

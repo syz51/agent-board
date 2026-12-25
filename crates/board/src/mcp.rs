@@ -948,19 +948,11 @@ pub async fn serve(home: Home, explicit_agent: Option<String>, register: bool) -
         let env = |name: &str| std::env::var(name).ok();
         let table = crate::identity::SystemProcesses::read().ok();
         let me = std::process::id();
-        let nested = table
-            .as_ref()
-            .is_some_and(|t| crate::identity::is_nested(t, me));
+        let nested = crate::identity::is_nested_in_env(table.as_ref(), me, env);
         let mut default =
             crate::identity::resolve_agent(explicit_agent.as_deref(), env, None, nested)
                 .map_err(|e| format!("{e:#}"));
-        let proven = if crate::identity::t3_identity_applies(None, env) && !nested {
-            crate::identity::resolve_agent(None, env, None, false)
-                .ok()
-                .flatten()
-        } else {
-            None
-        };
+        let proven = crate::identity::proven_identity_in(env, nested);
         let Some(_) = &explicit_agent else {
             let need_ag_handoff = matches!(default, Ok(None)) || nested;
             let ag_pid = need_ag_handoff

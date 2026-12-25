@@ -2278,3 +2278,135 @@ async fn managed_worker_starting_and_running_reject_and_auto_cancel_when_task_in
     assert_eq!(running4["state"], json!("running"));
     assert_eq!(running4["agent_id"], json!(WORKER));
 }
+
+#[tokio::test]
+async fn non_resumable_non_t3_managed_runs_settle_agents_to_ended_while_t3_settles_to_idle() {
+    let t = T::new();
+    t.board("factory", &[REPO]).await;
+    t.register(DISPATCH_MAC, Some(REPO), None).await;
+
+    for (agent_id, runtime, runner, expected_state) in [
+        ("pi:worker-1", "pi", "pi", "ended"),
+        ("opencode:worker-2", "opencode", "opencode", "ended"),
+        ("herder:worker-3", "herder", "herder", "ended"),
+        ("acp:worker-4", "acp", "acp", "ended"),
+        ("t3:worker-5", "claude", "t3", "idle"),
+    ] {
+        let reg = t
+            .ok(
+                "POST",
+                "/v1/agents",
+                Some(agent_id),
+                Some(json!({
+                    "id": agent_id,
+                    "runtime": runtime,
+                    "device": "mac",
+                    "repo": REPO,
+                })),
+            )
+            .await;
+        assert_eq!(reg["id"], agent_id);
+        assert_eq!(reg["runtime"], runtime);
+
+        let tid = t
+            .task(agent_id, "factory", &format!("Task for {runner}"))
+            .await;
+        let run = t
+            .ok(
+                "POST",
+                "/v1/runs",
+                Some(DISPATCH_MAC),
+                Some(json!({
+                    "board": "factory",
+                    "task_id": tid,
+                    "kind": "worker",
+                    "origin": "managed",
+                    "device": "mac",
+                    "runner": runner,
+                    "state": "running",
+                    "agent_id": agent_id,
+                })),
+            )
+            .await;
+        let run_id = run["id"].as_str().unwrap();
+
+        t.ok(
+            "PATCH",
+            &format!("/v1/runs/{run_id}"),
+            Some(DISPATCH_MAC),
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await;
+
+        let agent = t
+            .ok("GET", &format!("/v1/agents/{agent_id}"), None, None)
+            .await;
+        assert_eq!(
+            agent["state"], expected_state,
+            "runner={runner} agent={agent_id}: expected terminal agent state {expected_state}, got {agent}"
+        );
+    }
+
+    // Background sweeper also settles stuck `running` non-T3 runners to `ended` and `t3` to `idle`.
+    for (agent_id, runtime, runner, expected_state) in [
+        ("pi:swept-1", "pi", "pi", "ended"),
+        ("t3:swept-2", "claude", "t3", "idle"),
+    ] {
+        t.ok(
+            "POST",
+            "/v1/agents",
+            Some(agent_id),
+            Some(json!({
+                "id": agent_id,
+                "runtime": runtime,
+                "device": "mac",
+                "repo": REPO,
+            })),
+        )
+        .await;
+        let run = t
+            .ok(
+                "POST",
+                "/v1/runs",
+                Some(DISPATCH_MAC),
+                Some(json!({
+                    "board": "factory",
+                    "kind": "goal",
+                    "origin": "managed",
+                    "device": "mac",
+                    "runner": runner,
+                    "state": "running",
+                    "agent_id": agent_id,
+                })),
+            )
+            .await;
+        let run_id = run["id"].as_str().unwrap().to_owned();
+        // Simulate a finished run whose agent row was still stuck in `running`.
+        let agent_id_owned = agent_id.to_owned();
+        t.state
+            .write(move |cx| {
+                let now = cx.now_ms();
+                cx.db.execute(
+                    "UPDATE runs SET state = 'succeeded', ended_at = ?2, updated_at = ?2 WHERE id = ?1",
+                    rusqlite::params![run_id, now],
+                )?;
+                cx.db.execute(
+                    "UPDATE agents SET state = 'running', last_seen = ?2 WHERE id = ?1",
+                    rusqlite::params![agent_id_owned, now - 5_000],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let settled = t
+            .state
+            .write(|cx| crate::ops::runs::sweep_finished_managed_agents(cx))
+            .await
+            .unwrap();
+        assert_eq!(settled, 1, "runner={runner}");
+        let agent = t
+            .ok("GET", &format!("/v1/agents/{agent_id}"), None, None)
+            .await;
+        assert_eq!(agent["state"], expected_state, "swept runner={runner}");
+    }
+}

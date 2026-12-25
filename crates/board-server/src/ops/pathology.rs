@@ -168,9 +168,15 @@ fn device_matches_worker_task(
     }
     let has_runner = if let Some(ref pref) = task.preferred_runner {
         device.runners.iter().any(|r| r == pref)
-            || device.runners.iter().any(|r| r == "acp" || r == "t3")
+            || device
+                .runners
+                .iter()
+                .any(|r| board_proto::is_llm_runner(r, &device.capabilities))
     } else {
-        device.runners.iter().any(|r| r == "acp" || r == "t3")
+        device
+            .runners
+            .iter()
+            .any(|r| board_proto::is_llm_runner(r, &device.capabilities))
     };
     if !has_runner {
         return false;

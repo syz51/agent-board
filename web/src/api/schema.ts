@@ -22,6 +22,15 @@ export const TASK_STATUSES = ["open", "doing", "blocked", "review", "done", "dro
 export const PRIORITIES = ["p1", "p2", "p3"] as const;
 export const BOARD_KINDS = ["project", "inbox"] as const;
 export const DEPLOY_MODES = ["auto", "manual"] as const;
+export const RUNTIMES = [
+  "claude",
+  "codex",
+  "opencode",
+  "antigravity",
+  "acp",
+  "pi",
+  "herder",
+] as const;
 export const TASK_ORIGINS = ["user", "feedback", "agent"] as const;
 export const TASK_SIZES = ["xs", "s", "m", "l"] as const;
 export const DISPATCH_HOLD_REASONS = [
@@ -244,7 +253,7 @@ export const taskDetail = object({
 export const agent = object({
   id: string,
   handle: string,
-  runtime: oneOf("claude", "codex", "opencode", "antigravity"),
+  runtime: oneOfOrUnknown(...RUNTIMES),
   device: string,
   role: oneOf("worker", "coordinator"),
   title: nullable(string),

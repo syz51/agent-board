@@ -1933,8 +1933,9 @@ fn sweep_obsolete_waiting_merge_runs(cx: &mut Ctx<'_>) -> Result<usize> {
 }
 
 /// Target terminal [`AgentState`] when a managed run finishes without a `Stop` hook:
-/// `acp` subprocesses exit and cannot be resumed (`Ended`), whereas non-ACP runners such as
-/// `t3` keep a resumable thread alive (`Idle`) so `review: changes` wakes still resume it
+/// non-resumable runners (such as `acp`, `pi`, `opencode`, `herder`, and standalone CLI
+/// subprocesses) exit and cannot be resumed (`Ended`), whereas resumable runners (such as
+/// `t3`) keep a resumable thread alive (`Idle`) so `review: changes` wakes still resume it
 /// while deterministic merges and `done --take` no longer stall for `owner_left_secs`.
 #[derive(Clone, Copy)]
 enum ManagedTerminalState {
@@ -1944,10 +1945,10 @@ enum ManagedTerminalState {
 
 impl ManagedTerminalState {
     fn for_runner(runner: &str) -> Self {
-        if runner == "acp" {
-            Self::Ended
-        } else {
+        if board_proto::is_resumable_runner(runner, &[]) {
             Self::Idle
+        } else {
+            Self::Ended
         }
     }
 
@@ -2155,7 +2156,8 @@ fn mark_managed_agent_terminal(
 /// Reconciles any `agents` row still marked `running` whose latest started terminal managed
 /// run ended non-orphaned (with no active run, live coordinator lease, live judge
 /// registration, delegated child still at work, or interactive resume after the run ended),
-/// marking `acp` agents `ended` and non-ACP (e.g. `t3`) agents `idle` and releasing leases.
+/// marking non-resumable runner agents (e.g. `acp`, `pi`, `opencode`, `herder`) `ended` and
+/// resumable runner agents (e.g. `t3`) `idle`, and releasing leases.
 pub(crate) fn sweep_finished_managed_agents(cx: &mut Ctx<'_>) -> Result<usize> {
     let now = cx.now_ms();
     let sql = format!(

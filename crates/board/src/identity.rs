@@ -11,23 +11,47 @@ pub const T3_THREAD_ENV: &str = "T3CODE_THREAD_ID";
 /// Environment variable injected by a runner (such as [`crate::acp_runner::AcpRunner`]) so
 /// `board` CLI and `board mcp` resolve the run's pre-assigned board agent identity.
 pub const BOARD_AGENT_ENV: &str = "BOARD_AGENT";
+/// Generic environment variable naming the parent agent (`<source>:<native id>`) when a
+/// session or harness spawns a child session. Any inherited session env var matching this id
+/// is ignored so nested children never impersonate their parent.
+pub const BOARD_PARENT_AGENT_ENV: &str = "BOARD_PARENT_AGENT";
 /// Environment variable Claude Code sets in its sessions.
 pub const CLAUDE_SESSION_ENV: &str = "CLAUDE_CODE_SESSION_ID";
 /// Environment variable the opencode board plugin sets in its sessions.
 pub const OPENCODE_SESSION_ENV: &str = "OPENCODE_SESSION_ID";
 /// Environment variable Antigravity sets in its session shells.
 pub const ANTIGRAVITY_CONVERSATION_ENV: &str = "ANTIGRAVITY_CONVERSATION_ID";
+/// Environment variable an ACP harness sets for its session id (`acp:<id>`).
+pub const ACP_SESSION_ENV: &str = "ACP_SESSION_ID";
+/// Environment variable a Pi harness sets for its session id (`pi:<id>`).
+pub const PI_SESSION_ENV: &str = "PI_SESSION_ID";
+/// Environment variable a Herder harness sets for its session id (`herder:<id>`).
+pub const HERDER_SESSION_ENV: &str = "HERDER_SESSION_ID";
+
+fn parent_agent_raw(env: &impl Fn(&str) -> Option<String>) -> Option<String> {
+    env(BOARD_PARENT_AGENT_ENV)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+/// Reads the generic `BOARD_PARENT_AGENT` lineage env var (`<source>:<native id>`),
+/// returning `None` when absent, blank, or not a valid [`AgentId`].
+pub fn resolve_parent_agent(env: impl Fn(&str) -> Option<String>) -> Option<AgentId> {
+    parent_agent_raw(&env).and_then(|s| s.parse().ok())
+}
 
 /// Resolves the calling agent's id.
 ///
-/// An explicit id wins; then `T3CODE_THREAD_ID` (`t3:<id>`) unless `nested`, then
-/// `BOARD_AGENT` (`<source>:<id>`), `CLAUDE_CODE_SESSION_ID` (`claude:<id>`),
-/// `OPENCODE_SESSION_ID` (`opencode:<id>`), `ANTIGRAVITY_CONVERSATION_ID`
-/// (`antigravity:<id>`), and last the session id from a hook's input (`<runtime>:<id>` by
-/// the hook's runtime). A `nested` session (see [`is_nested`]) inherited the T3 thread id
-/// from the thread it runs inside, so it is identified as it would be outside T3, and the
-/// hook's own session id comes before inherited session env vars (which a child runtime
-/// inherits from its parent).
+/// An explicit id wins; then `T3CODE_THREAD_ID` (`t3:<id>`) unless `nested` (or inherited
+/// from `BOARD_PARENT_AGENT` / a non-T3 `BOARD_PARENT_AGENT`), then `BOARD_AGENT`
+/// (`<source>:<id>`), `CLAUDE_CODE_SESSION_ID` (`claude:<id>`), `OPENCODE_SESSION_ID`
+/// (`opencode:<id>`), `ANTIGRAVITY_CONVERSATION_ID` (`antigravity:<id>`), `ACP_SESSION_ID`
+/// (`acp:<id>`), `PI_SESSION_ID` (`pi:<id>`), `HERDER_SESSION_ID` (`herder:<id>`), and last
+/// the session id from a hook's input (`<runtime>:<id>` by the hook's runtime). Any env
+/// identity equal to `BOARD_PARENT_AGENT` is skipped as inherited from the parent session.
+/// A `nested` session (see [`is_nested`]) inherited the enclosing runtime's env from the
+/// session it runs inside, so the hook's own session id comes before inherited session env
+/// vars.
 pub fn resolve_agent(
     explicit: Option<&str>,
     env: impl Fn(&str) -> Option<String>,
@@ -38,30 +62,56 @@ pub fn resolve_agent(
         return Ok(Some(id.parse().context("--agent")?));
     }
     let non_empty = |name: &str| env(name).filter(|v| !v.trim().is_empty());
+    let parent = parent_agent_raw(&env);
+    let is_parent = |candidate: &str| parent.as_deref() == Some(candidate);
     let env_session = || {
         non_empty(BOARD_AGENT_ENV)
             .map(|s| s.trim().to_owned())
-            .or_else(|| non_empty(CLAUDE_SESSION_ENV).map(|s| format!("claude:{}", s.trim())))
-            .or_else(|| non_empty(OPENCODE_SESSION_ENV).map(|s| format!("opencode:{}", s.trim())))
+            .filter(|c| !is_parent(c))
             .or_else(|| {
-                non_empty(ANTIGRAVITY_CONVERSATION_ENV).map(|s| format!("antigravity:{}", s.trim()))
+                non_empty(CLAUDE_SESSION_ENV)
+                    .map(|s| format!("claude:{}", s.trim()))
+                    .filter(|c| !is_parent(c))
+            })
+            .or_else(|| {
+                non_empty(OPENCODE_SESSION_ENV)
+                    .map(|s| format!("opencode:{}", s.trim()))
+                    .filter(|c| !is_parent(c))
+            })
+            .or_else(|| {
+                non_empty(ANTIGRAVITY_CONVERSATION_ENV)
+                    .map(|s| format!("antigravity:{}", s.trim()))
+                    .filter(|c| !is_parent(c))
+            })
+            .or_else(|| {
+                non_empty(ACP_SESSION_ENV)
+                    .map(|s| format!("acp:{}", s.trim()))
+                    .filter(|c| !is_parent(c))
+            })
+            .or_else(|| {
+                non_empty(PI_SESSION_ENV)
+                    .map(|s| format!("pi:{}", s.trim()))
+                    .filter(|c| !is_parent(c))
+            })
+            .or_else(|| {
+                non_empty(HERDER_SESSION_ENV)
+                    .map(|s| format!("herder:{}", s.trim()))
+                    .filter(|c| !is_parent(c))
             })
     };
     let hook = || {
         hook_session
-            .filter(|(_, s)| !s.is_empty())
-            .map(|(runtime, session)| {
-                let source = match runtime {
-                    Runtime::Claude => "claude",
-                    Runtime::Codex => "codex",
-                    Runtime::Opencode => "opencode",
-                    Runtime::Antigravity => "antigravity",
-                };
-                format!("{source}:{session}")
-            })
+            .filter(|(runtime, s)| !s.is_empty() && *runtime != Runtime::Unknown)
+            .map(|(runtime, session)| format!("{}:{session}", runtime.as_str()))
     };
-    let raw = match non_empty(T3_THREAD_ENV).filter(|_| !nested) {
-        Some(thread) => Some(format!("t3:{}", thread.trim())),
+    let t3 = non_empty(T3_THREAD_ENV)
+        .filter(|_| !nested)
+        .map(|thread| format!("t3:{}", thread.trim()))
+        .filter(|candidate| {
+            !is_parent(candidate) && parent.as_deref().is_none_or(|p| p.starts_with("t3:"))
+        });
+    let raw = match t3 {
+        Some(thread) => Some(thread),
         None if nested => hook().or_else(env_session),
         None => env_session().or_else(hook),
     };
@@ -79,9 +129,30 @@ pub fn t3_identity_applies(explicit: Option<&str>, env: impl Fn(&str) -> Option<
     explicit.is_none() && env(T3_THREAD_ENV).is_some_and(|v| !v.trim().is_empty())
 }
 
+/// True when a harness-assigned identity env var (`T3CODE_THREAD_ID`, `BOARD_AGENT`,
+/// `ACP_SESSION_ID`, `PI_SESSION_ID`, `OPENCODE_SESSION_ID`, or `HERDER_SESSION_ID`) is set
+/// and no explicit `--agent` override is given.
+pub fn harness_identity_applies(
+    explicit: Option<&str>,
+    env: impl Fn(&str) -> Option<String>,
+) -> bool {
+    explicit.is_none()
+        && [
+            T3_THREAD_ENV,
+            BOARD_AGENT_ENV,
+            ACP_SESSION_ENV,
+            PI_SESSION_ENV,
+            OPENCODE_SESSION_ENV,
+            HERDER_SESSION_ENV,
+        ]
+        .into_iter()
+        .any(|name| env(name).is_some_and(|v| !v.trim().is_empty()))
+}
+
 /// True when any runtime session environment variable (`T3CODE_THREAD_ID`, `BOARD_AGENT`,
-/// `CLAUDE_CODE_SESSION_ID`, `OPENCODE_SESSION_ID`, or `ANTIGRAVITY_CONVERSATION_ID`)
-/// would decide the identity unless this process runs nested inside another runtime.
+/// `CLAUDE_CODE_SESSION_ID`, `OPENCODE_SESSION_ID`, `ANTIGRAVITY_CONVERSATION_ID`,
+/// `ACP_SESSION_ID`, `PI_SESSION_ID`, or `HERDER_SESSION_ID`) would decide the identity
+/// unless this process runs nested inside another runtime.
 pub fn env_identity_applies(explicit: Option<&str>, env: impl Fn(&str) -> Option<String>) -> bool {
     explicit.is_none()
         && [
@@ -90,16 +161,19 @@ pub fn env_identity_applies(explicit: Option<&str>, env: impl Fn(&str) -> Option
             CLAUDE_SESSION_ENV,
             OPENCODE_SESSION_ENV,
             ANTIGRAVITY_CONVERSATION_ENV,
+            ACP_SESSION_ENV,
+            PI_SESSION_ENV,
+            HERDER_SESSION_ENV,
         ]
         .into_iter()
         .any(|name| env(name).is_some_and(|v| !v.trim().is_empty()))
 }
 
 /// Resolves the agent from the process environment, checking the process ancestry only
-/// when the T3 thread id would decide the identity.
+/// when a harness identity env var or `BOARD_PARENT_AGENT` could decide the identity.
 pub fn agent_from_env(explicit: Option<&str>) -> Result<Option<AgentId>> {
     let env = |name: &str| std::env::var(name).ok();
-    let nested = t3_identity_applies(explicit, env) && nested_here();
+    let nested = harness_identity_applies(explicit, env) && nested_here();
     resolve_agent(explicit, env, None, nested)
 }
 
@@ -129,9 +203,14 @@ fn is_antigravity_runtime(name: &str) -> bool {
 }
 
 /// Agent runtimes whose sessions may run inside one another.
+///
+/// Outer supervisor harnesses such as T3 Code or `herder` spawn one of these runtimes as
+/// their worker child, so they are intentionally excluded here to avoid false nesting;
+/// self-contained CLI runtimes (`claude`, `codex`, `opencode`, `pi`, `agy`, `antigravity`)
+/// count as one runtime level each.
 fn is_runtime(name: &str) -> bool {
     let base = name.rsplit('/').next().unwrap_or(name);
-    matches!(base, "claude" | "codex") || is_antigravity_runtime(base)
+    matches!(base, "claude" | "codex" | "opencode" | "pi") || is_antigravity_runtime(base)
 }
 
 /// Nearest ancestor `agy` / `antigravity` process id for `pid` before any other agent
@@ -186,15 +265,83 @@ pub fn is_nested(table: &impl ProcessTable, pid: u32) -> bool {
     false
 }
 
-/// The identity this process can prove from its environment: its T3 thread's id, outside a
-/// nested session. A Claude Code or Codex session id may be inherited from a parent session
-/// of another runtime, and an unreadable value proves nothing, so both give `None`.
-pub fn proven_identity() -> Option<AgentId> {
-    let env = |name: &str| std::env::var(name).ok();
-    if !t3_identity_applies(None, env) || nested_here() {
+/// Pure core of [`proven_identity`], given an environment lookup and whether the process
+/// runs nested inside another agent runtime ([`is_nested`]).
+///
+/// Recognizes T3 (`T3CODE_THREAD_ID`), generic runner-assigned (`BOARD_AGENT`), and non-T3
+/// harness session env vars (`ACP_SESSION_ID`, `PI_SESSION_ID`, `OPENCODE_SESSION_ID`,
+/// `HERDER_SESSION_ID`), outside a nested session. Any candidate matching
+/// `BOARD_PARENT_AGENT` (or `T3CODE_THREAD_ID` under a non-T3 `BOARD_PARENT_AGENT`) is
+/// treated as inherited from the parent and skipped. A Claude Code or Antigravity session id
+/// may be inherited from a parent session of another runtime, and an unreadable value proves
+/// nothing, so both give `None`.
+pub fn proven_identity_in(env: impl Fn(&str) -> Option<String>, nested: bool) -> Option<AgentId> {
+    if nested {
         return None;
     }
-    resolve_agent(None, env, None, false).ok().flatten()
+    let non_empty = |name: &str| env(name).filter(|v| !v.trim().is_empty());
+    let parent = parent_agent_raw(&env);
+    let is_parent = |candidate: &str| parent.as_deref() == Some(candidate);
+    let t3 = non_empty(T3_THREAD_ENV)
+        .map(|s| format!("t3:{}", s.trim()))
+        .filter(|candidate| {
+            !is_parent(candidate) && parent.as_deref().is_none_or(|p| p.starts_with("t3:"))
+        });
+    let raw = t3
+        .or_else(|| {
+            non_empty(BOARD_AGENT_ENV)
+                .map(|s| s.trim().to_owned())
+                .filter(|c| !is_parent(c))
+        })
+        .or_else(|| {
+            non_empty(ACP_SESSION_ENV)
+                .map(|s| format!("acp:{}", s.trim()))
+                .filter(|c| !is_parent(c))
+        })
+        .or_else(|| {
+            non_empty(PI_SESSION_ENV)
+                .map(|s| format!("pi:{}", s.trim()))
+                .filter(|c| !is_parent(c))
+        })
+        .or_else(|| {
+            non_empty(OPENCODE_SESSION_ENV)
+                .map(|s| format!("opencode:{}", s.trim()))
+                .filter(|c| !is_parent(c))
+        })
+        .or_else(|| {
+            non_empty(HERDER_SESSION_ENV)
+                .map(|s| format!("herder:{}", s.trim()))
+                .filter(|c| !is_parent(c))
+        })?;
+    raw.parse().ok()
+}
+
+/// True when `pid` runs nested inside another agent session, either by process ancestry
+/// ([`is_nested`]) or because `BOARD_PARENT_AGENT` is set without a distinct child harness
+/// identity of its own.
+pub fn is_nested_in_env(
+    table: Option<&impl ProcessTable>,
+    pid: u32,
+    env: impl Fn(&str) -> Option<String>,
+) -> bool {
+    if table.is_some_and(|t| is_nested(t, pid)) {
+        return true;
+    }
+    parent_agent_raw(&env).is_some() && proven_identity_in(env, false).is_none()
+}
+
+/// The identity this process can prove from its environment: its T3 thread id or non-T3
+/// harness session id (`BOARD_AGENT`, `ACP_SESSION_ID`, `PI_SESSION_ID`,
+/// `OPENCODE_SESSION_ID`, `HERDER_SESSION_ID`), outside a nested session and distinct from
+/// `BOARD_PARENT_AGENT`. A Claude Code or Antigravity session id may be inherited from a
+/// parent session of another runtime, and an unreadable value proves nothing, so both give
+/// `None`.
+pub fn proven_identity() -> Option<AgentId> {
+    let env = |name: &str| std::env::var(name).ok();
+    if !harness_identity_applies(None, env) {
+        return None;
+    }
+    proven_identity_in(env, nested_here())
 }
 
 /// Refuses an explicit agent (`flag`) other than the one this process proves (`own`): an
@@ -209,16 +356,19 @@ pub fn refuse_borrowed(own: Option<&AgentId>, named: &AgentId, flag: &str) -> Re
     }
 }
 
-/// [`is_nested`] for this process, from one read of the process table. A table that
-/// cannot be read counts as not nested.
+/// [`is_nested`] for this process, from one read of the process table, plus
+/// `BOARD_PARENT_AGENT` nesting detection. A table that cannot be read falls back to the
+/// environment check.
 pub fn nested_here() -> bool {
-    match SystemProcesses::read() {
-        Ok(table) => is_nested(&table, std::process::id()),
+    let env = |name: &str| std::env::var(name).ok();
+    let table = match SystemProcesses::read() {
+        Ok(table) => Some(table),
         Err(err) => {
             tracing::debug!("reading the process table: {err:#}");
-            false
+            None
         }
-    }
+    };
+    is_nested_in_env(table.as_ref(), std::process::id(), env)
 }
 
 /// [`ancestor_antigravity_pid`] for this process, from one read of the process table. A
@@ -790,6 +940,186 @@ mod tests {
         ]));
         assert!(is_nested(&agy_nested, 70));
         assert!(is_nested(&agy_nested, 90));
+    }
+
+    #[test]
+    fn is_nested_recognizes_opencode_and_pi_without_flagging_herder_host() {
+        // Standalone `pi` and `opencode` are one runtime level (not nested).
+        let pi_host = table(&[
+            (1, 0, "/sbin/launchd"),
+            (10, 1, "/bin/zsh"),
+            (20, 10, "/usr/local/bin/pi"),
+            (30, 20, "/bin/sh"),
+            (40, 30, "board"),
+        ]);
+        assert!(!is_nested(&pi_host, 40));
+
+        // Nested `claude` inside `pi`, and `pi` inside `claude`.
+        let mut pi_nested = pi_host.clone();
+        pi_nested.extend(table(&[(50, 30, "claude"), (60, 50, "board")]));
+        assert!(is_nested(&pi_nested, 60));
+
+        let oc_in_agy = table(&[
+            (1, 0, "/sbin/launchd"),
+            (10, 1, "/Users/me/.local/bin/agy"),
+            (20, 10, "/bin/zsh"),
+            (30, 20, "/opt/homebrew/bin/opencode"),
+            (40, 30, "board"),
+        ]);
+        assert!(is_nested(&oc_in_agy, 40));
+        assert_eq!(ancestor_antigravity_pid(&oc_in_agy, 40), None);
+
+        // Outer supervisor `herder` hosting one runtime (`claude` or `pi`) is NOT nested;
+        // a second runtime spawned inside that worker IS nested.
+        let herder_worker = table(&[
+            (1, 0, "/sbin/launchd"),
+            (10, 1, "/usr/local/bin/herder"),
+            (20, 10, "claude"),
+            (30, 20, "/bin/sh"),
+            (40, 30, "board"),
+            (50, 30, "pi"),
+            (60, 50, "board"),
+        ]);
+        assert!(!is_nested(&herder_worker, 40));
+        assert!(is_nested(&herder_worker, 60));
+
+        // Lookalike names never match as runtimes.
+        let lookalike = table(&[
+            (1, 0, "/sbin/launchd"),
+            (2, 1, "pi-helper"),
+            (3, 2, "opencode"),
+            (4, 3, "board"),
+        ]);
+        assert!(!is_nested(&lookalike, 4));
+    }
+
+    #[test]
+    fn non_t3_harness_env_vars_and_board_parent_agent_resolve_and_prove_identity() {
+        // Non-T3 harness env vars resolve and prove identity when not nested.
+        for (var, val, expected) in [
+            (ACP_SESSION_ENV, "run-1", "acp:run-1"),
+            (PI_SESSION_ENV, "sess-2", "pi:sess-2"),
+            (OPENCODE_SESSION_ENV, "ses_3", "opencode:ses_3"),
+            (HERDER_SESSION_ENV, "w-4", "herder:w-4"),
+            (BOARD_AGENT_ENV, "pi:assigned-5", "pi:assigned-5"),
+            (T3_THREAD_ENV, "t-6", "t3:t-6"),
+        ] {
+            let pairs = [(var, val)];
+            assert_eq!(
+                agent(None, &pairs, None).as_deref(),
+                Some(expected),
+                "{var}"
+            );
+            assert_eq!(
+                proven_identity_in(env(&pairs), false)
+                    .map(String::from)
+                    .as_deref(),
+                Some(expected),
+                "{var}"
+            );
+            assert_eq!(proven_identity_in(env(&pairs), true), None, "{var}");
+            assert!(harness_identity_applies(None, env(&pairs)), "{var}");
+            assert!(env_identity_applies(None, env(&pairs)), "{var}");
+        }
+
+        // Hook sessions for new runtimes map cleanly; Runtime::Unknown is ignored.
+        assert_eq!(
+            agent(None, &[], Some((Runtime::Acp, "a1"))).as_deref(),
+            Some("acp:a1")
+        );
+        assert_eq!(
+            agent(None, &[], Some((Runtime::Pi, "p1"))).as_deref(),
+            Some("pi:p1")
+        );
+        assert_eq!(
+            agent(None, &[], Some((Runtime::Herder, "h1"))).as_deref(),
+            Some("herder:h1")
+        );
+        assert_eq!(agent(None, &[], Some((Runtime::Unknown, "u1"))), None);
+
+        // Claude / Antigravity session env vars resolve, but do not prove identity on their own.
+        assert_eq!(
+            proven_identity_in(env(&[(CLAUDE_SESSION_ENV, "c1")]), false),
+            None
+        );
+        assert_eq!(
+            proven_identity_in(env(&[(ANTIGRAVITY_CONVERSATION_ENV, "ag1")]), false),
+            None
+        );
+
+        // `BOARD_PARENT_AGENT` parses valid parent ids and ignores blanks/malformed values.
+        assert_eq!(
+            resolve_parent_agent(env(&[(BOARD_PARENT_AGENT_ENV, " pi:parent-1 ")]))
+                .map(String::from)
+                .as_deref(),
+            Some("pi:parent-1")
+        );
+        assert_eq!(
+            resolve_parent_agent(env(&[(BOARD_PARENT_AGENT_ENV, "not-an-id")])),
+            None
+        );
+
+        // Inherited parent env var matching `BOARD_PARENT_AGENT` is skipped in both
+        // `resolve_agent` and `proven_identity_in`, and marks the process nested when no
+        // distinct child harness identity is set.
+        let plain = table(&[(1, 0, "/sbin/launchd"), (5, 1, "/bin/zsh"), (6, 5, "board")]);
+        let inherited_t3 = [
+            (BOARD_PARENT_AGENT_ENV, "t3:parent-1"),
+            (T3_THREAD_ENV, "parent-1"),
+        ];
+        assert_eq!(agent(None, &inherited_t3, None), None);
+        assert_eq!(proven_identity_in(env(&inherited_t3), false), None);
+        assert!(is_nested_in_env(Some(&plain), 6, env(&inherited_t3)));
+        assert_eq!(
+            agent(None, &inherited_t3, Some((Runtime::Pi, "child-1"))).as_deref(),
+            Some("pi:child-1")
+        );
+
+        let inherited_pi = [
+            (BOARD_PARENT_AGENT_ENV, "pi:parent-1"),
+            (PI_SESSION_ENV, "parent-1"),
+        ];
+        assert_eq!(agent(None, &inherited_pi, None), None);
+        assert_eq!(proven_identity_in(env(&inherited_pi), false), None);
+        assert!(is_nested_in_env(Some(&plain), 6, env(&inherited_pi)));
+
+        // Dedicated child session with its own distinct identity under `BOARD_PARENT_AGENT`:
+        // resolves and proves the child's own id, and is NOT treated as nested.
+        let child_t3 = [
+            (BOARD_PARENT_AGENT_ENV, "t3:parent-1"),
+            (T3_THREAD_ENV, "child-2"),
+        ];
+        assert_eq!(agent(None, &child_t3, None).as_deref(), Some("t3:child-2"));
+        assert_eq!(
+            proven_identity_in(env(&child_t3), false)
+                .map(String::from)
+                .as_deref(),
+            Some("t3:child-2")
+        );
+        assert!(!is_nested_in_env(Some(&plain), 6, env(&child_t3)));
+
+        // Non-T3 parent (`pi:parent-1`) suppresses leaked grandparent `T3CODE_THREAD_ID`,
+        // allowing the child's own `BOARD_AGENT` to resolve and prove cleanly.
+        let child_under_pi_with_leaked_t3 = [
+            (BOARD_PARENT_AGENT_ENV, "pi:parent-1"),
+            (T3_THREAD_ENV, "grandparent-t3"),
+            (BOARD_AGENT_ENV, "acp:child-3"),
+        ];
+        assert_eq!(
+            agent(None, &child_under_pi_with_leaked_t3, None).as_deref(),
+            Some("acp:child-3")
+        );
+        assert_eq!(
+            proven_identity_in(env(&child_under_pi_with_leaked_t3), false)
+                .map(String::from)
+                .as_deref(),
+            Some("acp:child-3")
+        );
+        assert!(!is_nested_in_env(
+            Some(&plain),
+            6,
+            env(&child_under_pi_with_leaked_t3)
+        ));
     }
 
     #[test]

@@ -324,6 +324,18 @@ fn all_open_enums_decode_unknown_and_pin_wire_spellings() {
     );
     assert_open_enum(
         &[
+            (Runtime::Claude, "claude"),
+            (Runtime::Codex, "codex"),
+            (Runtime::Opencode, "opencode"),
+            (Runtime::Antigravity, "antigravity"),
+            (Runtime::Acp, "acp"),
+            (Runtime::Pi, "pi"),
+            (Runtime::Herder, "herder"),
+        ],
+        Runtime::Unknown,
+    );
+    assert_open_enum(
+        &[
             (ScheduleState::Ok, "ok"),
             (ScheduleState::Running, "running"),
             (ScheduleState::Failing, "failing"),
@@ -382,12 +394,6 @@ fn all_closed_enums_reject_unknown_and_pin_wire_spellings() {
         (FeedbackSource::Agent, "agent"),
         (FeedbackSource::Capture, "capture"),
         (FeedbackSource::Signal, "signal"),
-    ]);
-    assert_closed_enum(&[
-        (Runtime::Claude, "claude"),
-        (Runtime::Codex, "codex"),
-        (Runtime::Opencode, "opencode"),
-        (Runtime::Antigravity, "antigravity"),
     ]);
     assert_closed_enum(&[
         (AgentState::Running, "running"),
@@ -1020,4 +1026,53 @@ fn typed_proposal_fields_are_strictly_additive() {
         serde_json::to_value(&toggle_update).unwrap()["proposal"],
         false
     );
+}
+
+#[test]
+fn non_t3_harness_agent_and_runtime_v1_round_trip_and_unknown_decode() {
+    let ts = "2026-11-06T12:00:00Z";
+    for (id, runtime_wire, expected_source, expected_runtime) in [
+        ("acp:run-1", "acp", AgentSource::Acp, Runtime::Acp),
+        ("pi:sess-2", "pi", AgentSource::Pi, Runtime::Pi),
+        (
+            "opencode:ses_3",
+            "opencode",
+            AgentSource::Opencode,
+            Runtime::Opencode,
+        ),
+        (
+            "herder:worker-4",
+            "herder",
+            AgentSource::Herder,
+            Runtime::Herder,
+        ),
+        (
+            "pi:future-5",
+            "future_harness_v2",
+            AgentSource::Pi,
+            Runtime::Unknown,
+        ),
+    ] {
+        let agent: Agent = serde_json::from_value(json!({
+            "id": id,
+            "handle": format!("{}:abcd", expected_source.as_str()),
+            "runtime": runtime_wire,
+            "device": "mac",
+            "role": "worker",
+            "title": null,
+            "repo": null,
+            "branch": null,
+            "cwd": null,
+            "native_ids": {},
+            "forked_from": null,
+            "state": "running",
+            "paused_until": null,
+            "boards": [],
+            "last_seen": ts,
+            "created_at": ts
+        }))
+        .expect("Agent with non-T3 harness source/runtime must deserialize");
+        assert_eq!(agent.id.source(), expected_source);
+        assert_eq!(agent.runtime, expected_runtime);
+    }
 }

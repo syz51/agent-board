@@ -852,12 +852,7 @@ fn primary_board(cx: &Ctx<'_>, agent: &Agent) -> Result<Option<BoardSlug>> {
 }
 
 fn runtime_str(runtime: Runtime) -> &'static str {
-    match runtime {
-        Runtime::Claude => "claude",
-        Runtime::Codex => "codex",
-        Runtime::Opencode => "opencode",
-        Runtime::Antigravity => "antigravity",
-    }
+    runtime.as_str()
 }
 
 fn state_str(state: AgentState) -> &'static str {

@@ -807,7 +807,9 @@ fn device_can_run(dev: &SimDevice, item: &SimItem) -> bool {
             {
                 true
             } else {
-                dev.runners.iter().any(|r| r == "acp" || r == "t3")
+                dev.runners
+                    .iter()
+                    .any(|r| board_proto::is_llm_runner(r, &dev.capabilities))
             }
         }
     };

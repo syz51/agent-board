@@ -8806,13 +8806,15 @@ fn filter_candidate(
                 && runners.iter().any(|r| r == pref)
             {
                 pref.clone()
-            } else if let Some(runner) = runners.iter().find(|r| matches!(r.as_str(), "acp" | "t3"))
+            } else if let Some(runner) = runners
+                .iter()
+                .find(|r| board_proto::is_llm_runner(r, capabilities))
             {
                 runner.clone()
             } else {
                 return Err((
                     DispatchHoldReason::Runner,
-                    "LLM run requires runner \"acp\" or \"t3\"".to_owned(),
+                    "LLM run requires an LLM-capable runner".to_owned(),
                 ));
             }
         }
