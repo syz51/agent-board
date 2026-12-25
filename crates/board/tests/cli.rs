@@ -8332,3 +8332,22 @@ fn add_and_update_accept_hyphen_prefixed_free_text_option_values() {
     assert_eq!(sent["acceptance"], "- updated check");
     assert_eq!(sent["blocked_reason"], reason);
 }
+
+#[test]
+fn board_update_deploy_mode_sends_field_and_renders_manual_deploy() {
+    let e = env();
+    let mut updated = board_fixture("factory", &["github.com/syz51/t3code"]);
+    updated.deploy_mode = board_proto::DeployMode::Manual;
+    e.stub.on("PATCH /v1/boards/factory", &updated);
+
+    let out = e.run(&["board", "update", "factory", "--deploy-mode", "manual"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let reqs = e.stub.requests_to("PATCH /v1/boards/factory");
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].body["deploy_mode"], "manual");
+    let text = stdout(&out);
+    assert!(
+        text.contains("manual deploy"),
+        "expected manual deploy marker in board output: {text}"
+    );
+}

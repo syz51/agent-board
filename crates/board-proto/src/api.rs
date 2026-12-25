@@ -6,13 +6,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AgentId, AgentRole, AgentState, Ask, AskKind, AutotuneDecision, AutotuneMode, BoardKind,
-    BoardSlug, BoardStatus, ConflictKeySpec, DeviceCapacity, DeviceName, DeviceRole, DeviceStatus,
-    Dispatch, DispatchHoldSummary, Event, Evidence, EvidenceKind, FeedbackActivity, FeedbackSource,
-    HousekeepingAction, JudgeKind, NoteKind, Priority, QuotaBucketRef, RequestActor,
-    ResolutionKind, ResourceWeight, Run, RunEventKind, RunId, RunKind, RunOrigin, RunState,
-    Runtime, Said, SchedulerPolicy, SchedulerWeights, ScoreBreakdown, Taint, TaintToleration, Task,
-    TaskAffinity, TaskId, TaskOrigin, TaskSize, TaskStatus, Timestamp, TokenUsage, UsageWindow,
-    default_run_cost_units,
+    BoardSlug, BoardStatus, ConflictKeySpec, DeployMode, DeviceCapacity, DeviceName, DeviceRole,
+    DeviceStatus, Dispatch, DispatchHoldSummary, Event, Evidence, EvidenceKind, FeedbackActivity,
+    FeedbackSource, HousekeepingAction, JudgeKind, NoteKind, Priority, QuotaBucketRef,
+    RequestActor, ResolutionKind, ResourceWeight, Run, RunEventKind, RunId, RunKind, RunOrigin,
+    RunState, Runtime, Said, SchedulerPolicy, SchedulerWeights, ScoreBreakdown, Taint,
+    TaintToleration, Task, TaskAffinity, TaskId, TaskOrigin, TaskSize, TaskStatus, Timestamp,
+    TokenUsage, UsageWindow, default_run_cost_units,
 };
 
 /// `POST /v1/agents`: register or refresh the calling agent (idempotent).
@@ -163,6 +163,10 @@ pub struct UpdateBoard {
         deserialize_with = "present"
     )]
     pub curate_every_secs: Option<Option<u64>>,
+    /// Post-merge deploy handling (`auto` or `manual`). Absent leaves it unchanged.
+    /// A server that predates it ignores it, so a client checks the answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deploy_mode: Option<DeployMode>,
 }
 
 /// `PUT /v1/usage`: a device daemon reports the account usage it read. The server keeps

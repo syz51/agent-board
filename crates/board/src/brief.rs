@@ -6,7 +6,7 @@
 //! appends per-task assignment metadata and pre-packed context AT THE TAIL so consecutive
 //! workers and judges share the maximum KV cache prefix.
 
-use board_proto::{BoardSlug, Task, TaskId};
+use board_proto::{BoardSlug, DeployMode, Task, TaskId};
 
 /// The invariant static brief of a worker session, which does one task.
 pub const WORKER_PROMPT: &str = include_str!("../../../prompts/worker.md");
@@ -197,6 +197,28 @@ pub fn append_base_branch_assignment(brief: &mut String, base_branch: Option<&st
         brief.push_str(&format!(
             "- Base branch: `{branch}` (worktree started from `origin/{branch}`; open PRs with `--base {branch}`)\n"
         ));
+    }
+}
+
+/// Appends manual-deploy guidance to a worker brief's `## Assignment` section when the
+/// board's `deploy_mode` is `manual` (no-op for `auto`/`unknown`, preserving KV prefix).
+pub fn append_worker_deploy_mode_assignment(brief: &mut String, deploy_mode: DeployMode) {
+    if deploy_mode == DeployMode::Manual {
+        brief.push_str(
+            "- Deploy mode: manual — skip live build/install/deploy acceptance clauses \
+             (handled in separate batch rollouts); verify via tests, checks, and PR merge.\n",
+        );
+    }
+}
+
+/// Appends manual-deploy guidance to a pre-merge review judge brief's `## Assignment`
+/// section when the board's `deploy_mode` is `manual` (no-op for `auto`/`unknown`).
+pub fn append_review_deploy_mode_assignment(brief: &mut String, deploy_mode: DeployMode) {
+    if deploy_mode == DeployMode::Manual {
+        brief.push_str(
+            "Deploy mode: manual — do not emit `after merge:` lines or fail review for unrun \
+             live deploy/install clauses; verify PR checks so the task closes on merge.\n",
+        );
     }
 }
 
@@ -1182,6 +1204,44 @@ mod tests {
             !without_base.contains("Base branch:"),
             "unexpected base branch line when unset or empty after prefix strip: {without_base}"
         );
+    }
+
+    #[test]
+    fn deploy_mode_manual_appends_guidance_without_breaking_kv_prefix() {
+        let worker_auto = {
+            let mut b = worker_brief(&board(), &task(7), WORKER_CLOSER);
+            append_worker_deploy_mode_assignment(&mut b, DeployMode::Auto);
+            b
+        };
+        let mut worker_manual = worker_brief(&board(), &task(7), WORKER_CLOSER);
+        append_worker_deploy_mode_assignment(&mut worker_manual, DeployMode::Manual);
+        assert!(
+            worker_manual.starts_with(&worker_auto),
+            "manual worker guidance must append at tail to preserve KV cache prefix"
+        );
+        assert!(worker_manual.contains("Deploy mode: manual"));
+        assert!(!worker_auto.contains("Deploy mode: manual"));
+        assert!(worker_auto.chars().count() < WORKER_BRIEF_CHARS_MAX);
+        assert!(worker_manual.chars().count() - worker_auto.chars().count() < 200);
+
+        let review_auto = {
+            let mut b = judge_brief(JudgeKind::Review, &board(), &[task(7)]);
+            append_review_deploy_mode_assignment(&mut b, DeployMode::Auto);
+            b
+        };
+        let mut review_manual = judge_brief(JudgeKind::Review, &board(), &[task(7)]);
+        append_review_deploy_mode_assignment(&mut review_manual, DeployMode::Manual);
+        assert!(
+            review_manual.starts_with(&review_auto),
+            "manual review guidance must append at tail to preserve KV cache prefix"
+        );
+        assert!(
+            review_manual.contains("Deploy mode: manual")
+                && review_manual.contains("do not emit `after merge:` lines")
+        );
+        assert!(!review_auto.contains("Deploy mode: manual"));
+        assert!(review_auto.chars().count() < JUDGE_BRIEF_CHARS_MAX);
+        assert!(review_manual.chars().count() - review_auto.chars().count() < 200);
     }
 
     #[test]

@@ -73,6 +73,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0055_usage_pace_stability.sql"),
     include_str!("../migrations/0056_withdraw_asks_on_closed_tasks.sql"),
     include_str!("../migrations/0057_task_is_proposal.sql"),
+    include_str!("../migrations/0058_board_deploy_mode.sql"),
 ];
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);

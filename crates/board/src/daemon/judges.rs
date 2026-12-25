@@ -545,6 +545,11 @@ pub(crate) const JUDGE_NOTE: &str = "note: the dispatcher started a review judge
 /// (or had `pr: none`) and its `review: pass` note listed `after merge:` checks.
 pub(crate) const AFTER_MERGE_READY_NOTE: &str = "note: merged; waiting for after-merge checks";
 
+/// The start of the Trail Rule note the dispatcher adds when a board with
+/// `deploy_mode = manual` skips `after merge:` checks and closes the task on PR merge.
+pub(crate) const MANUAL_DEPLOY_SKIP_NOTE_PREFIX: &str =
+    "note: board deploy_mode=manual; skipped post-merge checks";
+
 /// The start of the Trail Rule note the dispatcher adds when a shared pull request's merge
 /// is held waiting on one or more other tasks sharing that PR.
 pub(crate) const SHARED_PR_HOLD_NOTE: &str = "note: merge held for shared PR";
@@ -1963,6 +1968,25 @@ impl<T: T3 + 'static> Daemon<T> {
                     }
                 }
                 Reviewed::NeedsAfterMerge(pass) => {
+                    if board.deploy_mode == board_proto::DeployMode::Manual {
+                        let running_reviews = at_work.running_tasks(JudgeKind::Review);
+                        if let Err(err) = self
+                            .close_reviewed(
+                                board,
+                                agent,
+                                &client,
+                                &project,
+                                &detail,
+                                pass,
+                                &running_reviews,
+                                now,
+                            )
+                            .await
+                        {
+                            tracing::warn!("closing {}: {err:#}", task.id);
+                        }
+                        continue;
+                    }
                     if self.judge_waits(&after_merge_retry_key(&task.id), task) {
                         continue;
                     }
@@ -2644,12 +2668,15 @@ impl<T: T3 + 'static> Daemon<T> {
             return Ok(None);
         };
         if !found.ran {
-            let brief = crate::brief::judge_brief_with_worktree(
+            let mut brief = crate::brief::judge_brief_with_worktree(
                 run.run_brief_kind(),
                 &board.slug,
                 &run.tasks,
                 run.worktree_note.as_deref(),
             );
+            if run.run_brief_kind() == crate::brief::JudgeKind::Review {
+                crate::brief::append_review_deploy_mode_assignment(&mut brief, board.deploy_mode);
+            }
             let sent = if self.runner.kind() == "t3" {
                 self.runner
                     .send(&RunHandle::t3(&found.id), &SteerMessage::new(&brief))
@@ -3073,13 +3100,16 @@ impl<T: T3 + 'static> Daemon<T> {
         {
             worktree_note = Some(super::append_worktree_note(worktree_note, &cache_note));
         }
-        let brief = crate::brief::judge_brief_with_options(
+        let mut brief = crate::brief::judge_brief_with_options(
             want_brief_kind,
             &board.slug,
             &want.tasks,
             worktree_note.as_deref(),
             self.runner.kind() == "t3",
         );
+        if want_brief_kind == crate::brief::JudgeKind::Review {
+            crate::brief::append_review_deploy_mode_assignment(&mut brief, board.deploy_mode);
+        }
         let run_label = want
             .tasks
             .first()
@@ -3357,12 +3387,13 @@ impl<T: T3 + 'static> Daemon<T> {
                 return Ok(None);
             }
         }
+        let manual_deploy = board.deploy_mode == board_proto::DeployMode::Manual;
         let left_checks = after_merge_checks(&pass.text);
         let mut merged = None;
         let passed = passed_pr(detail, pass, &board.repos);
         // Reject loop-capped after-merge passes BEFORE calling `advance_pr` so a capped
         // follow-up PR is never merged before being voided and reopened.
-        if !left_checks.is_empty() {
+        if !manual_deploy && !left_checks.is_empty() {
             let planned_pr = match &passed {
                 PassedPr::None => Some(None),
                 PassedPr::Url(url) => Some(Some(url.as_str())),
@@ -3461,38 +3492,59 @@ impl<T: T3 + 'static> Daemon<T> {
             }
         }
         if !left_checks.is_empty() {
-            let current_pr = merged.as_ref().map(|pr| pr.url.as_str());
-            if after_merge_loop_detected(detail, pass.id, current_pr) {
-                let text = clip_note(format!(
-                    "finding: the after-merge review pass still left post-merge checks unrun (`after merge:` lines remained after the merge): {}",
-                    left_checks.join("; ")
-                ));
-                add_note(client, &task.id, agent, NoteKind::Finding, text).await?;
-                reopen_passed_task(
-                    agent,
-                    client,
-                    task,
-                    "its after-merge review pass left post-merge checks unrun",
-                )
-                .await?;
+            if manual_deploy {
+                let already_noted = detail
+                    .notes
+                    .iter()
+                    .any(|n| n.id > pass.id && n.text.starts_with(MANUAL_DEPLOY_SKIP_NOTE_PREFIX));
+                if !already_noted {
+                    let note_text = clip_note(format!(
+                        "{MANUAL_DEPLOY_SKIP_NOTE_PREFIX} (pass #{}): {}; closing task on merge",
+                        pass.id,
+                        left_checks.join("; ")
+                    ));
+                    add_note(client, &task.id, agent, NoteKind::Note, note_text).await?;
+                }
+                tracing::info!(
+                    "{}: board deploy_mode=manual; skipped {} post-merge check(s) and finishing task on merge",
+                    task.id,
+                    left_checks.len()
+                );
+            } else {
+                let current_pr = merged.as_ref().map(|pr| pr.url.as_str());
+                if after_merge_loop_detected(detail, pass.id, current_pr) {
+                    let text = clip_note(format!(
+                        "finding: the after-merge review pass still left post-merge checks unrun (`after merge:` lines remained after the merge): {}",
+                        left_checks.join("; ")
+                    ));
+                    add_note(client, &task.id, agent, NoteKind::Finding, text).await?;
+                    reopen_passed_task(
+                        agent,
+                        client,
+                        task,
+                        "its after-merge review pass left post-merge checks unrun",
+                    )
+                    .await?;
+                    self.state.merges.remove(&task.id);
+                    return Ok(None);
+                }
+                let note_text =
+                    format_after_merge_ready_note(pass.id, merged.as_ref(), &left_checks);
+                add_note(client, &task.id, agent, NoteKind::Note, note_text).await?;
                 self.state.merges.remove(&task.id);
-                return Ok(None);
+                tracing::info!(
+                    "{}: merged (or no PR); starting after-merge review judge for {} left check(s)",
+                    task.id,
+                    left_checks.len()
+                );
+                return Ok(Some(AfterMergeHandoff {
+                    pr: merged.as_ref().map(|pr| pr.url.clone()),
+                    base_ref: merged
+                        .as_ref()
+                        .and_then(|pr| (!pr.base_ref.is_empty()).then(|| pr.base_ref.clone())),
+                    merge_commit: merged.as_ref().and_then(|pr| pr.merge_commit.clone()),
+                }));
             }
-            let note_text = format_after_merge_ready_note(pass.id, merged.as_ref(), &left_checks);
-            add_note(client, &task.id, agent, NoteKind::Note, note_text).await?;
-            self.state.merges.remove(&task.id);
-            tracing::info!(
-                "{}: merged (or no PR); starting after-merge review judge for {} left check(s)",
-                task.id,
-                left_checks.len()
-            );
-            return Ok(Some(AfterMergeHandoff {
-                pr: merged.as_ref().map(|pr| pr.url.clone()),
-                base_ref: merged
-                    .as_ref()
-                    .and_then(|pr| (!pr.base_ref.is_empty()).then(|| pr.base_ref.clone())),
-                merge_commit: merged.as_ref().and_then(|pr| pr.merge_commit.clone()),
-            }));
         }
         let mut evidence = Vec::new();
         if let Some(pr) = &merged {

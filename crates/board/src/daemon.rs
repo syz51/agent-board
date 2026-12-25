@@ -5365,12 +5365,16 @@ impl<T: T3 + 'static> Daemon<T> {
                 });
                 let brief = match task_detail.as_ref() {
                     Some(detail) => {
-                        let base = crate::brief::worker_brief_for_task_with_base(
+                        let mut base = crate::brief::worker_brief_for_task_with_base(
                             &board.slug,
                             &detail.task,
                             crate::brief::WORKER_CLOSER,
                             include_t3_settle,
                             base_branch,
+                        );
+                        crate::brief::append_worker_deploy_mode_assignment(
+                            &mut base,
+                            board.deploy_mode,
                         );
                         let prepacked = prepack::format_worker_context(
                             detail,
@@ -5391,6 +5395,10 @@ impl<T: T3 + 'static> Daemon<T> {
                             },
                         );
                         crate::brief::append_base_branch_assignment(&mut base, base_branch);
+                        crate::brief::append_worker_deploy_mode_assignment(
+                            &mut base,
+                            board.deploy_mode,
+                        );
                         base
                     }
                 };
@@ -5419,6 +5427,11 @@ impl<T: T3 + 'static> Daemon<T> {
                         );
                     }
                 };
+                let server_marked_after_merge = claimed
+                    .run
+                    .title
+                    .as_deref()
+                    .is_some_and(|t| t.starts_with("after-merge "));
                 let after_merge_pass = {
                     let from_standing =
                         match crate::deterministic_runner::standing_review(detail, &review_runs) {
@@ -5437,17 +5450,74 @@ impl<T: T3 + 'static> Daemon<T> {
                     // records without a `JUDGE_NOTE` (still verified by the dispatcher's
                     // own `AFTER_MERGE_READY_NOTE` after that pass).
                     from_standing.or_else(|| {
-                        let server_marked = claimed
-                            .run
-                            .title
-                            .as_deref()
-                            .is_some_and(|t| t.starts_with("after-merge "));
-                        if !server_marked {
+                        if !server_marked_after_merge {
                             return None;
                         }
                         judges::pending_after_merge_pass(detail)
                     })
                 };
+                if board.deploy_mode == board_proto::DeployMode::Manual
+                    && (after_merge_pass.is_some() || server_marked_after_merge)
+                {
+                    let reason = clip_run_reason(&format!(
+                        "cancelled obsolete after-merge review run: board {} deploy_mode is manual",
+                        board.slug
+                    ));
+                    let outcome = serde_json::json!({
+                        "status": "cancelled_manual_deploy",
+                        "board": board.slug,
+                        "skipped_llm": true,
+                    });
+                    match self
+                        .client()
+                        .update_run(
+                            run_id,
+                            &UpdateRun {
+                                state: Some(RunState::Cancelled),
+                                reason: Some(reason.clone()),
+                                outcome: Some(Some(outcome.clone())),
+                                ..UpdateRun::default()
+                            },
+                        )
+                        .await
+                    {
+                        Ok(_) => {
+                            let _ = self.db.update_local_run_state(
+                                run_id.as_str(),
+                                LocalRunState::Cancelled,
+                                None,
+                                now,
+                            );
+                        }
+                        Err(err) if is_terminal_patch_settled(&err) => {
+                            let _ = self.db.update_local_run_state(
+                                run_id.as_str(),
+                                LocalRunState::Cancelled,
+                                None,
+                                now,
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "cancelling manual-deploy after-merge run {run_id} on server: {err:#}; keeping local_runs row active for retry"
+                            );
+                            self.defer_local_run_terminal_sync(
+                                run_id,
+                                &PendingTerminalSync {
+                                    server_state: RunState::Cancelled,
+                                    local_state: LocalRunState::Cancelled,
+                                    reason: Some(reason),
+                                    outcome: Some(outcome),
+                                },
+                                true,
+                                Some(local_run_from_claimed(claimed, LocalRunState::Intent, now)),
+                                now,
+                            );
+                        }
+                    }
+                    let _ = self.db.remove_resource(&format!("run:{run_id}"));
+                    return Ok((ClaimedExecution::default(), false));
+                }
                 let tasks = if claimed.tasks.is_empty() {
                     vec![detail.task.id.clone()]
                 } else {
@@ -5725,12 +5795,16 @@ impl<T: T3 + 'static> Daemon<T> {
                     {
                         worktree_note = Some(append_worktree_note(worktree_note, &cache_note));
                     }
-                    let brief = crate::brief::judge_brief_with_options(
+                    let mut brief = crate::brief::judge_brief_with_options(
                         crate::brief::JudgeKind::Review,
                         &board.slug,
                         &tasks,
                         worktree_note.as_deref(),
                         include_t3_settle,
+                    );
+                    crate::brief::append_review_deploy_mode_assignment(
+                        &mut brief,
+                        board.deploy_mode,
                     );
                     let prepacked = prepack::build_review_context_with_files(
                         detail,
@@ -12928,7 +13002,9 @@ impl<T: T3 + 'static> Daemon<T> {
             return Ok(None);
         };
         if !found.ran {
-            let brief = crate::brief::worker_brief(&board.slug, task, crate::brief::WORKER_CLOSER);
+            let mut brief =
+                crate::brief::worker_brief(&board.slug, task, crate::brief::WORKER_CLOSER);
+            crate::brief::append_worker_deploy_mode_assignment(&mut brief, board.deploy_mode);
             let sent = if self.runner.kind() == "t3" {
                 self.runner
                     .send(&RunHandle::t3(&found.id), &SteerMessage::new(&brief))
@@ -13134,13 +13210,14 @@ impl<T: T3 + 'static> Daemon<T> {
             }
         };
         let title = format!("{} {}", task.id, task.title);
-        let brief = crate::brief::worker_brief_for_task_with_base(
+        let mut brief = crate::brief::worker_brief_for_task_with_base(
             &board.slug,
             task,
             crate::brief::WORKER_CLOSER,
             self.runner.kind() == "t3",
             base_branch.as_deref(),
         );
+        crate::brief::append_worker_deploy_mode_assignment(&mut brief, board.deploy_mode);
         let run_id = format!("worker-{}-{}", task.id, now.format("%Y%m%d-%H%M%S"));
         let cost_units = device::cost_units_for_task(task);
         let intended_branch = worktree.as_ref().map(|w| w.branch.clone());

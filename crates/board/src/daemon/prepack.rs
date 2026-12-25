@@ -2517,6 +2517,7 @@ channel = "board"
             goal_review_every_secs: None,
             kind: board_proto::BoardKind::Project,
             curate_every_secs: None,
+            deploy_mode: board_proto::DeployMode::Auto,
             dispatch: board_proto::Dispatch::Daemon,
             counts: board_proto::StatusCounts {
                 open: 2,
@@ -2720,6 +2721,7 @@ channel = "board"
             goal_review_every_secs: None,
             kind: board_proto::BoardKind::Project,
             curate_every_secs: Some(86_400),
+            deploy_mode: board_proto::DeployMode::Auto,
             dispatch: board_proto::Dispatch::Daemon,
             counts: board_proto::StatusCounts {
                 open: 6,
@@ -2882,6 +2884,7 @@ channel = "board"
             goal_review_every_secs: None,
             kind: board_proto::BoardKind::Project,
             curate_every_secs: Some(86_400),
+            deploy_mode: board_proto::DeployMode::Auto,
             dispatch: board_proto::Dispatch::Daemon,
             counts: board_proto::StatusCounts::default(),
             open_asks: 0,
@@ -3163,6 +3166,7 @@ channel = "board"
             goal_review_every_secs: None,
             kind: board_proto::BoardKind::Project,
             curate_every_secs: Some(86_400),
+            deploy_mode: board_proto::DeployMode::Auto,
             dispatch: board_proto::Dispatch::Daemon,
             counts: board_proto::StatusCounts::default(),
             open_asks: 0,
@@ -3361,6 +3365,7 @@ channel = "board"
             goal_review_every_secs: None,
             kind: board_proto::BoardKind::Project,
             curate_every_secs: None,
+            deploy_mode: board_proto::DeployMode::Auto,
             dispatch: board_proto::Dispatch::Daemon,
             counts: board_proto::StatusCounts {
                 open: 0,

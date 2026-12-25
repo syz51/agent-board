@@ -65,6 +65,10 @@ fn all_open_enums_decode_unknown_and_pin_wire_spellings() {
         BoardKind::Unknown,
     );
     assert_open_enum(
+        &[(DeployMode::Auto, "auto"), (DeployMode::Manual, "manual")],
+        DeployMode::Unknown,
+    );
+    assert_open_enum(
         &[
             (TaskOrigin::User, "user"),
             (TaskOrigin::Feedback, "feedback"),
@@ -465,6 +469,7 @@ fn legacy_minimal_v1_payloads_deserialize_without_new_additive_fields() {
     }))
     .expect("legacy Board JSON must deserialize");
     assert_eq!(board.kind, BoardKind::Project);
+    assert_eq!(board.deploy_mode, DeployMode::Auto);
     assert!(!board.temporary);
     assert!(!board.reserve_exempt);
 
@@ -606,6 +611,7 @@ fn every_public_enum_in_board_proto_is_classified_open_or_closed() {
     let src_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
     let open_enums: BTreeSet<&str> = [
         "BoardKind",
+        "DeployMode",
         "TaskOrigin",
         "TaskSize",
         "DeviceRole",

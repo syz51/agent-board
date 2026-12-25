@@ -500,6 +500,15 @@ export function BoardScreen() {
             Inbox
           </Badge>
         )}
+        {board?.deploy_mode === "manual" && (
+          <Badge
+            variant="secondary"
+            shape="tag"
+            title="Manual deploy mode: PRs merge and tasks close without running post-merge deploy trains"
+          >
+            manual deploy
+          </Badge>
+        )}
         {board?.curate_every_secs !== null &&
           board?.curate_every_secs !== undefined &&
           board.curate_every_secs > 0 && (

@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use board_proto::{
     AgentId, Board, BoardKind, BoardSlug, ClaimedRun, ConflictKeySpec, DISPATCH_MAX_CLAIMS_DEFAULT,
-    DISPATCH_MAX_CLAIMS_LIMIT, DeviceEntry, DeviceName, DeviceRole, DeviceStatus,
+    DISPATCH_MAX_CLAIMS_LIMIT, DeployMode, DeviceEntry, DeviceName, DeviceRole, DeviceStatus,
     DispatchClaimRequest, DispatchClaimResponse, DispatchHoldReason, DispatchHoldSummary,
     EventType, GIT_CLONE_CAPABILITY, GIT_CLONE_ON_DEMAND_FEATURE, HousekeepingAction, JudgeKind,
     LEGACY_USAGE_ACCOUNT, LEGACY_USAGE_PROVIDER, Note, NoteKind, Priority, ResourceWeight, Run,
@@ -368,7 +368,7 @@ struct PreparedReady {
     recent_board_units: HashMap<BoardSlug, u64>,
     total_recent_units: u64,
     read_req_active_managed_units: u32,
-    read_review_tasks: HashMap<TaskId, (BoardSlug, i64, bool)>,
+    read_review_tasks: HashMap<TaskId, (BoardSlug, i64, DeployMode, bool)>,
     read_max_event_seq: i64,
     checked_peers: HashSet<DeviceName>,
 }
@@ -561,7 +561,7 @@ pub(crate) fn prepare_claim(cx: &Ctx<'_>, req: ValidatedClaim) -> Result<Prepare
         "t.status = 'review' AND EXISTS (SELECT 1 FROM boards b WHERE b.slug = t.board AND b.status = 'active')",
         &Vec::new(),
     )?;
-    let mut read_review_tasks: HashMap<TaskId, (BoardSlug, i64, bool)> =
+    let mut read_review_tasks: HashMap<TaskId, (BoardSlug, i64, DeployMode, bool)> =
         HashMap::with_capacity(review_tasks.len());
     let mut verdict_holds: Vec<VerdictHold> = Vec::new();
     let mut triage_holds: Vec<TriageHold> = Vec::new();
@@ -2334,10 +2334,10 @@ fn refresh_review_backlogs_lightweight(
     {
         return Ok((HashMap::new(), HashMap::new()));
     }
-    let rows: Vec<(TaskId, BoardSlug, i64)> = cx
+    let rows: Vec<(TaskId, BoardSlug, i64, DeployMode)> = cx
         .db
         .prepare_cached(
-            "SELECT t.id, t.board, t.updated_at FROM tasks t \
+            "SELECT t.id, t.board, t.updated_at, b.deploy_mode FROM tasks t \
              JOIN boards b ON b.slug = t.board \
              WHERE t.status = 'review' AND b.status = 'active' AND b.autopilot = 1",
         )?
@@ -2346,6 +2346,7 @@ fn refresh_review_backlogs_lightweight(
                 parse_id(&r.get::<_, String>(0)?)?,
                 parse_id(&r.get::<_, String>(1)?)?,
                 r.get(2)?,
+                parse_enum::<DeployMode>(&r.get::<_, String>(3)?)?,
             ))
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -2353,31 +2354,39 @@ fn refresh_review_backlogs_lightweight(
     let events_unchanged = write_max_event_seq == ready.read_max_event_seq;
     let mut review_count_by_board: HashMap<BoardSlug, usize> = HashMap::new();
     let mut deploy_backlog_by_board: HashMap<BoardSlug, usize> = HashMap::new();
-    for (tid, board, updated_at) in rows {
-        let is_post_merge_deploy = match ready.read_review_tasks.get(&tid) {
-            Some((prev_board, prev_updated, prev_is_deploy))
-                if events_unchanged && *prev_board == board && *prev_updated == updated_at =>
-            {
-                *prev_is_deploy
-            }
-            Some((prev_board, prev_updated, prev_is_deploy))
-                if *prev_board == board
-                    && *prev_updated == updated_at
-                    && !cx.exists(
-                        "SELECT 1 FROM events WHERE task = ?1 AND seq > ?2 \
-                         AND type IN ('note_added', 'task_updated')",
-                        params![tid.as_str(), ready.read_max_event_seq],
-                    )? =>
-            {
-                *prev_is_deploy
-            }
-            _ => match crate::ops::runs::standing_review_pass(cx, &tid)? {
-                Some(pass) => {
-                    has_after_merge_checks(&pass.text)
-                        && after_merge_ready_at(cx, &tid, pass.id)?.is_some()
+    for (tid, board, updated_at, deploy_mode) in rows {
+        let is_post_merge_deploy = if deploy_mode == DeployMode::Manual {
+            false
+        } else {
+            match ready.read_review_tasks.get(&tid) {
+                Some((prev_board, prev_updated, prev_deploy_mode, prev_is_deploy))
+                    if events_unchanged
+                        && *prev_board == board
+                        && *prev_updated == updated_at
+                        && *prev_deploy_mode == deploy_mode =>
+                {
+                    *prev_is_deploy
                 }
-                None => false,
-            },
+                Some((prev_board, prev_updated, prev_deploy_mode, prev_is_deploy))
+                    if *prev_board == board
+                        && *prev_updated == updated_at
+                        && *prev_deploy_mode == deploy_mode
+                        && !cx.exists(
+                            "SELECT 1 FROM events WHERE task = ?1 AND seq > ?2 \
+                             AND type IN ('note_added', 'task_updated')",
+                            params![tid.as_str(), ready.read_max_event_seq],
+                        )? =>
+                {
+                    *prev_is_deploy
+                }
+                _ => match crate::ops::runs::standing_review_pass(cx, &tid)? {
+                    Some(pass) => {
+                        has_after_merge_checks(&pass.text)
+                            && after_merge_ready_at(cx, &tid, pass.id)?.is_some()
+                    }
+                    None => false,
+                },
+            }
         };
         if is_post_merge_deploy {
             *deploy_backlog_by_board.entry(board).or_insert(0) += 1;
@@ -2435,6 +2444,9 @@ fn is_candidate_in_memory_fresh(
             }
         }
         RunKind::Review => {
+            if cand.is_after_merge && board.deploy_mode == DeployMode::Manual {
+                return false;
+            }
             for tid in &cand.tasks {
                 if fresh
                     .active_task_kinds
@@ -2456,6 +2468,9 @@ fn is_candidate_in_memory_fresh(
             }
         }
         RunKind::Merge => {
+            if cand.is_after_merge && board.deploy_mode == DeployMode::Manual {
+                return false;
+            }
             for tid in &cand.tasks {
                 if fresh
                     .active_task_kinds
@@ -2697,6 +2712,9 @@ fn revalidate_candidate_db(
             Ok(true)
         }
         RunKind::Review => {
+            if cand.is_after_merge && board.deploy_mode == DeployMode::Manual {
+                return Ok(false);
+            }
             for tid in &cand.tasks {
                 if !cx.exists(
                     "SELECT 1 FROM tasks WHERE id = ?1 AND board = ?2 AND status = 'review' \
@@ -2738,6 +2756,9 @@ fn revalidate_candidate_db(
             Ok(true)
         }
         RunKind::Merge => {
+            if cand.is_after_merge && board.deploy_mode == DeployMode::Manual {
+                return Ok(false);
+            }
             for tid in &cand.tasks {
                 if !cx.exists(
                     "SELECT 1 FROM tasks WHERE id = ?1 AND board = ?2 AND status = 'review' \
@@ -3909,7 +3930,7 @@ fn enumerate_candidates(
     doing_tasks: &[Task],
     review_tasks: &[Task],
     blocked_by_in_progress: &HashSet<TaskId>,
-    read_review_tasks: &mut HashMap<TaskId, (BoardSlug, i64, bool)>,
+    read_review_tasks: &mut HashMap<TaskId, (BoardSlug, i64, DeployMode, bool)>,
     verdict_holds: &mut Vec<VerdictHold>,
     triage_holds: &mut Vec<TriageHold>,
 ) -> Result<Vec<Candidate>> {
@@ -4101,7 +4122,9 @@ fn enumerate_candidates(
             .copied()
             .unwrap_or_else(|| task.updated_at.timestamp_millis());
         if let Some(pass_note) = standing_review_pass_for_task(cx, task)? {
-            let ready_at_ms = if has_after_merge_checks(&pass_note.text) {
+            let ready_at_ms = if board.deploy_mode != DeployMode::Manual
+                && has_after_merge_checks(&pass_note.text)
+            {
                 after_merge_ready_at(cx, &task.id, pass_note.id)?
             } else {
                 None
@@ -4109,7 +4132,12 @@ fn enumerate_candidates(
             if let Some(ready_at_ms) = ready_at_ms {
                 read_review_tasks.insert(
                     task.id.clone(),
-                    (task.board.clone(), task.updated_at.timestamp_millis(), true),
+                    (
+                        task.board.clone(),
+                        task.updated_at.timestamp_millis(),
+                        board.deploy_mode,
+                        true,
+                    ),
                 );
                 // Standard mechanical `deploy/upgrade.sh --yes` after-merge checks run
                 // deterministically inside `DeterministicRunner` at 0 LLM tokens, falling
@@ -4173,6 +4201,7 @@ fn enumerate_candidates(
                     (
                         task.board.clone(),
                         task.updated_at.timestamp_millis(),
+                        board.deploy_mode,
                         false,
                     ),
                 );
@@ -4194,6 +4223,7 @@ fn enumerate_candidates(
                 (
                     task.board.clone(),
                     task.updated_at.timestamp_millis(),
+                    board.deploy_mode,
                     false,
                 ),
             );
@@ -5760,15 +5790,24 @@ pub(crate) fn count_review_and_deploy_backlogs(
     cx: &Ctx<'_>,
     review_tasks: &[Task],
 ) -> Result<(HashMap<BoardSlug, usize>, HashMap<BoardSlug, usize>)> {
+    let manual_deploy_boards: HashSet<BoardSlug> = cx
+        .db
+        .prepare_cached("SELECT slug FROM boards WHERE deploy_mode = 'manual'")?
+        .query_map([], |r| parse_id(&r.get::<_, String>(0)?))?
+        .collect::<rusqlite::Result<_>>()?;
     let mut pre_merge: HashMap<BoardSlug, usize> = HashMap::new();
     let mut post_merge_deploy: HashMap<BoardSlug, usize> = HashMap::new();
     for task in review_tasks {
-        let is_post_merge_deploy = match standing_review_pass_for_task(cx, task)? {
-            Some(pass) => {
-                has_after_merge_checks(&pass.text)
-                    && after_merge_ready_at(cx, &task.id, pass.id)?.is_some()
+        let is_post_merge_deploy = if manual_deploy_boards.contains(&task.board) {
+            false
+        } else {
+            match standing_review_pass_for_task(cx, task)? {
+                Some(pass) => {
+                    has_after_merge_checks(&pass.text)
+                        && after_merge_ready_at(cx, &task.id, pass.id)?.is_some()
+                }
+                None => false,
             }
-            None => false,
         };
         if is_post_merge_deploy {
             *post_merge_deploy.entry(task.board.clone()).or_insert(0) += 1;

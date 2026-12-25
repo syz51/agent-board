@@ -1146,6 +1146,9 @@ pub fn board_line(board: &Board) -> String {
     if board.kind == board_proto::BoardKind::Inbox {
         line.push_str(" · inbox");
     }
+    if board.deploy_mode == board_proto::DeployMode::Manual {
+        line.push_str(" · manual deploy");
+    }
     if let Some(secs) = board.goal_review_every_secs {
         if secs == 0 {
             line.push_str(" · goal review off");

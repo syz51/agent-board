@@ -1712,6 +1712,27 @@ impl DeterministicRunner {
                 )
                 .await;
         }
+        if board.deploy_mode == board_proto::DeployMode::Manual {
+            let mut last_outcome = MergeOutcome::Noop {
+                reason: "empty deploy train".to_owned(),
+            };
+            for tid in task_ids {
+                last_outcome = self
+                    .execute_merge_with_deployer(
+                        board,
+                        tid,
+                        agent,
+                        client,
+                        gh,
+                        deployer,
+                        &resolve_project,
+                        merges,
+                        now,
+                    )
+                    .await?;
+            }
+            return Ok(last_outcome);
+        }
 
         struct TrainMember {
             detail: TaskDetail,
@@ -2444,8 +2465,12 @@ impl DeterministicRunner {
             }
         };
 
+        let manual_deploy = board.deploy_mode == board_proto::DeployMode::Manual;
         let left_checks = after_merge_checks(&pass.text);
-        if !left_checks.is_empty() && has_after_merge_ready_note_after(&detail, pass.id) {
+        if !manual_deploy
+            && !left_checks.is_empty()
+            && has_after_merge_ready_note_after(&detail, pass.id)
+        {
             if is_standard_upgrade_deploy_checks(&left_checks)
                 && !has_det_after_merge_fallback_note_after(&detail, pass.id)
             {
@@ -2480,7 +2505,7 @@ impl DeterministicRunner {
         let passed = passed_pr(&detail, pass, &board.repos);
         // Reject loop-capped after-merge passes BEFORE calling `advance_pr` so a capped
         // follow-up PR is never merged before being voided and reopened.
-        if !left_checks.is_empty() {
+        if !manual_deploy && !left_checks.is_empty() {
             let planned_pr = match &passed {
                 PassedPr::None => Some(None),
                 PassedPr::Url(url) => Some(Some(url.as_str())),
@@ -2584,34 +2609,57 @@ impl DeterministicRunner {
         };
 
         if !left_checks.is_empty() {
-            let current_pr = merged.as_ref().map(|pr| pr.url.as_str());
-            if after_merge_loop_detected(&detail, pass.id, current_pr) {
-                let text = clip_note(format!(
-                    "finding: the after-merge review pass still left post-merge checks unrun (`after merge:` lines remained after the merge): {}",
-                    left_checks.join("; ")
-                ));
-                add_note(client, &task.id, agent, NoteKind::Finding, text).await?;
-                let why = "its after-merge review pass left post-merge checks unrun";
-                reopen_passed_task(agent, client, task, why).await?;
+            if manual_deploy {
+                let already_noted = detail.notes.iter().any(|n| {
+                    n.id > pass.id
+                        && n.text
+                            .starts_with(crate::daemon::judges::MANUAL_DEPLOY_SKIP_NOTE_PREFIX)
+                });
+                if !already_noted {
+                    let note_text = clip_note(format!(
+                        "{} (pass #{}): {}; closing task on merge",
+                        crate::daemon::judges::MANUAL_DEPLOY_SKIP_NOTE_PREFIX,
+                        pass.id,
+                        left_checks.join("; ")
+                    ));
+                    add_note(client, &task.id, agent, NoteKind::Note, note_text).await?;
+                }
+                tracing::info!(
+                    "{}: board deploy_mode=manual; skipped {} post-merge check(s) and finishing task on merge",
+                    task.id,
+                    left_checks.len()
+                );
+            } else {
+                let current_pr = merged.as_ref().map(|pr| pr.url.as_str());
+                if after_merge_loop_detected(&detail, pass.id, current_pr) {
+                    let text = clip_note(format!(
+                        "finding: the after-merge review pass still left post-merge checks unrun (`after merge:` lines remained after the merge): {}",
+                        left_checks.join("; ")
+                    ));
+                    add_note(client, &task.id, agent, NoteKind::Finding, text).await?;
+                    let why = "its after-merge review pass left post-merge checks unrun";
+                    reopen_passed_task(agent, client, task, why).await?;
+                    merges.remove(&task.id);
+                    return Ok(MergeOutcome::Reopened {
+                        reason: why.to_owned(),
+                    });
+                }
+                let note_text =
+                    format_after_merge_ready_note(pass.id, merged.as_ref(), &left_checks);
+                add_note(client, &task.id, agent, NoteKind::Note, note_text).await?;
                 merges.remove(&task.id);
-                return Ok(MergeOutcome::Reopened {
-                    reason: why.to_owned(),
+                let pr_url = merged.as_ref().map(|pr| pr.url.clone());
+                let merge_commit = merged.as_ref().and_then(|pr| pr.merge_commit.clone());
+                tracing::info!(
+                    "{}: merged (or no PR); waiting for after-merge review judge for {} left check(s)",
+                    task.id,
+                    left_checks.len()
+                );
+                return Ok(MergeOutcome::AwaitingAfterMerge {
+                    pr_url,
+                    merge_commit,
                 });
             }
-            let note_text = format_after_merge_ready_note(pass.id, merged.as_ref(), &left_checks);
-            add_note(client, &task.id, agent, NoteKind::Note, note_text).await?;
-            merges.remove(&task.id);
-            let pr_url = merged.as_ref().map(|pr| pr.url.clone());
-            let merge_commit = merged.as_ref().and_then(|pr| pr.merge_commit.clone());
-            tracing::info!(
-                "{}: merged (or no PR); waiting for after-merge review judge for {} left check(s)",
-                task.id,
-                left_checks.len()
-            );
-            return Ok(MergeOutcome::AwaitingAfterMerge {
-                pr_url,
-                merge_commit,
-            });
         }
 
         self.finish_task(agent, client, &detail, pass, merged.as_ref())

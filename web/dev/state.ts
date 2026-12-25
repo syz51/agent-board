@@ -989,6 +989,7 @@ export class DevState {
     return {
       ...board,
       kind: "project",
+      deploy_mode: "auto",
       goal_review_every_secs: null,
       curate_every_secs: 86_400,
       counts: {

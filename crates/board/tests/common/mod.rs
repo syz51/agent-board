@@ -588,6 +588,7 @@ pub fn board_fixture(slug: &str, repos: &[&str]) -> Board {
         goal_review_every_secs: None,
         kind: board_proto::BoardKind::Project,
         curate_every_secs: None,
+        deploy_mode: board_proto::DeployMode::Auto,
         coordinator: None,
         dispatch: Default::default(),
         home_devices: Vec::new(),
