@@ -1777,6 +1777,7 @@ async fn board_status_mcp_http_hides_stale_idle_agents_unless_detailed() {
             size: None,
             expedited: None,
             wait_for_device: None,
+            proposal: None,
         })
         .await
         .unwrap();

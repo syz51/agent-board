@@ -176,7 +176,7 @@ fn tools_are_listed_and_called_with_framed_peer_text() {
     for rule in [
         "mark done only when every acceptance check passes",
         "the task's remaining scope as sub-tasks (task_add, parent: the task)",
-        "work you found outside it as a proposal (auto=false, a body starting \"Proposal:\"",
+        "work you found outside it as a proposal (proposal=true, or title/body starting \"Proposal:\"",
         "the user's part as a task blocked on an ask_user",
         "name what you filed in your reply",
     ] {
@@ -471,7 +471,7 @@ fn tools_are_listed_and_called_with_framed_peer_text() {
     assert_eq!(
         text(&done).trim_end().lines().last(),
         Some(
-            "File now what remains, unless it is on the board: a sub-task for this task's remaining scope, a Proposal: task for work you found outside it, a blocked task with an ask for the user's part. Then go back over this task's tool calls: report with feedback each problem a tool, hook, instruction or setup gave you that you have not reported, also one you worked around, and file a Proposal: task for each step you did by hand that a tool should do. Name each open item's id in your final reply."
+            "File now what remains, unless it is on the board: a sub-task for this task's remaining scope, a proposal (proposal=true or Proposal: prefix) for work you found outside it, a blocked task with an ask for the user's part. Then go back over this task's tool calls: report with feedback each problem a tool, hook, instruction or setup gave you that you have not reported, also one you worked around, and file a proposal (proposal=true) for each step you did by hand that a tool should do. Name each open item's id in your final reply."
         ),
         "{done}"
     );
@@ -594,7 +594,7 @@ fn task_update_reminds_to_file_on_a_release_to_open_of_an_owned_doing_task() {
     assert_eq!(
         text(&updated).trim_end().lines().last(),
         Some(
-            "Released unfinished: what remains of its own steps stays in this task, so note there which steps are done, unless a note says it. File now, unless it is on the board: a follow-up task an acceptance check requires, a Proposal: task for work you found outside it, a blocked task with an ask for the user's part. A feedback report is not such a task. Name each open item's id in your final reply."
+            "Released unfinished: what remains of its own steps stays in this task, so note there which steps are done, unless a note says it. File now, unless it is on the board: a follow-up task an acceptance check requires, a proposal (proposal=true or Proposal: prefix) for work you found outside it, a blocked task with an ask for the user's part. A feedback report is not such a task. Name each open item's id in your final reply."
         ),
         "{updated}"
     );
@@ -2319,6 +2319,46 @@ fn task_claim_describes_pending_proposals_and_task_update_auto_true_sends_auto()
         text(&claim_res).starts_with("claimed factory-20"),
         "{claim_res}"
     );
+
+    // `task_add` and `task_update` forward the typed `proposal` flag cleanly, and
+    // `render::task_line` labels typed proposals even when `body` has no `Proposal:` prefix.
+    let mut typed_prop = task_fixture("factory-21", "Fix drain race");
+    typed_prop.body = "Problem: no Proposal: prefix in body.".into();
+    typed_prop.auto = false;
+    typed_prop.is_proposal = true;
+    typed_prop.proposal = true;
+    typed_prop.ready = false;
+    stub.on("POST /v1/tasks", &typed_prop);
+    let added = mcp.call(
+        8,
+        "task_add",
+        json!({
+            "board": "factory",
+            "title": "Fix drain race",
+            "body": "Problem: no Proposal: prefix in body.",
+            "proposal": true,
+        }),
+    );
+    assert_ne!(added["isError"], true, "{added}");
+    assert!(
+        text(&added).contains("[unaccepted proposal — accept before claiming]"),
+        "{added}"
+    );
+    let add_body = stub.requests_to("POST /v1/tasks").pop().unwrap().body;
+    assert_eq!(add_body["proposal"], json!(true), "{add_body}");
+
+    let toggle = mcp.call(
+        9,
+        "task_update",
+        json!({"id": "factory-20", "proposal": false}),
+    );
+    assert_ne!(toggle["isError"], true, "{toggle}");
+    let patch_body = stub
+        .requests_to("PATCH /v1/tasks/factory-20")
+        .pop()
+        .unwrap()
+        .body;
+    assert_eq!(patch_body["proposal"], json!(false), "{patch_body}");
 }
 
 #[test]

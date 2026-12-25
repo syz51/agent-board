@@ -611,7 +611,7 @@ const TOOLS: &[ToolSpec] = &[
                     "body",
                     s(
                         &format!(
-                            "Standalone markdown description (start with 'Proposal:' for proposals; aim ~{} chars, max {}).",
+                            "Standalone markdown description (pass proposal=true or start title/body with 'Proposal:' for proposals; aim ~{} chars, max {}).",
                             crate::ops::BODY_AIM_CHARS,
                             crate::ops::limits().body_chars
                         ),
@@ -645,6 +645,13 @@ const TOOLS: &[ToolSpec] = &[
                 (
                     "auto",
                     b("Whether autopilot daemons may start it without asking."),
+                    false,
+                ),
+                (
+                    "proposal",
+                    b(
+                        "Mark as a proposal (reviewed before autopilot; forces auto=false). Also inferred from a Proposal: title or body prefix.",
+                    ),
                     false,
                 ),
                 (
@@ -774,6 +781,13 @@ const TOOLS: &[ToolSpec] = &[
                     false,
                 ),
                 ("auto", b("Set or clear autopilot eligibility."), false),
+                (
+                    "proposal",
+                    b(
+                        "Set or clear proposal status (clearing on an unaccepted proposal is user-only).",
+                    ),
+                    false,
+                ),
                 (
                     "blockers",
                     strings("Replace blockers list.", TASK_ID_MAX),
@@ -1379,6 +1393,7 @@ impl FleetMcp {
                     size: None,
                     expedited: None,
                     wait_for_device,
+                    proposal: a.proposal,
                 };
                 let task = self.agent_client.create_task(&body).await?;
                 let mut out = format!("added {}", render::task_line(&task));
@@ -1507,6 +1522,7 @@ impl FleetMcp {
                     after: None,
                     expedited: None,
                     wait_for_device,
+                    proposal: a.proposal,
                 };
                 let updated = self.agent_client.update_task(&a.id, &body).await?;
                 let mut out = format!("updated {}", render::task_line(&updated));
@@ -2759,6 +2775,7 @@ struct TaskAddArgs {
     #[serde(default)]
     blockers: Vec<TaskId>,
     auto: Option<bool>,
+    proposal: Option<bool>,
     not_before: Option<String>,
     wait_for_device: Option<String>,
     weight: Option<ResourceWeight>,
@@ -2787,6 +2804,7 @@ struct TaskUpdateArgs {
     blocked_reason: Option<String>,
     reason: Option<String>,
     auto: Option<bool>,
+    proposal: Option<bool>,
     blockers: Option<Vec<TaskId>>,
     requires: Option<Vec<String>>,
     not_before: Option<String>,

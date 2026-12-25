@@ -40,8 +40,8 @@ lacks board state (start/compaction) or unsure what is next. \
 Claim a task before working on it, keep handoff current, \
 and mark done only when every acceptance check passes, with evidence. Leave nothing only in \
 chat: before task_done or stopping, file the task's remaining scope as \
-sub-tasks (task_add, parent: the task), work you found outside it as a proposal (auto=false, a \
-body starting \"Proposal:\", parent if same board else name source in body; reviewed first), \
+sub-tasks (task_add, parent: the task), work you found outside it as a proposal (proposal=true, \
+or title/body starting \"Proposal:\", parent if same board else name source in body; reviewed first), \
 and the user's part as a task blocked on an ask_user; name what you filed in your reply. Ask \
 the user only for decisions. Board settings only the user may raise use ask_user's change; run \
 `board approved` only after exact approval. If a setup costs a step, report it with feedback, \
@@ -300,7 +300,7 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "task_add",
         description: ToolDescription::Static(
-            "Add a task. Title: imperative, aim for ~60, at most 300 characters. Body: standalone markdown, aim for ~3000, at most 32000 characters. Acceptance: one observable check per line. Pass rank_top=true for user-asked work.",
+            "Add a task: title (aim for ~60, at most 300 characters), body (aim for ~3000, at most 32000 characters). Pass proposal=true for proposals, rank_top=true for user work.",
         ),
         params: || {
             vec![
@@ -366,11 +366,8 @@ const TOOLS: &[ToolSpec] = &[
                 ("rank_top", b("Rank 1 (user work)."), false),
                 ("before", task_arg("Before this task."), false),
                 ("after", task_arg("After this task."), false),
-                (
-                    "auto",
-                    b("Autopilot start? Default: board autopilot. Proposals stay false."),
-                    false,
-                ),
+                ("auto", b("Autopilot start?"), false),
+                ("proposal", b("Proposal? Forces auto=false."), false),
                 (
                     "not_before",
                     s("Not ready before YYYY-MM-DD or RFC 3339.", TIME_MAX),
@@ -424,7 +421,7 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "task_update",
         description: ToolDescription::Static(
-            "Change a task: status, title (aim for ~60, at most 300 characters), body (aim for ~3000, at most 32000 characters), acceptance, priority, blockers (full list), blocked_reason, auto, not_before, owner. Done uses task_done; open to doing/review uses task_claim first. Before a release (status open), note the steps done and file what is not in the task: a follow-up task a check requires, found work, the user's part.",
+            "Change a task: title (aim for ~60, at most 300 characters), body (aim for ~3000, at most 32000 characters), status, auto, proposal, etc. Done uses task_done; open to doing/review uses task_claim first. Before a release (status open), note the steps done and file what is not in the task: a follow-up task a check requires, found work, the user's part.",
         ),
         params: || {
             vec![
@@ -496,11 +493,8 @@ const TOOLS: &[ToolSpec] = &[
                     ),
                     false,
                 ),
-                (
-                    "auto",
-                    b("Autopilot start? False for user-only/proposals."),
-                    false,
-                ),
+                ("auto", b("Autopilot start?"), false),
+                ("proposal", b("Proposal flag (clear: user-only)."), false),
                 (
                     "not_before",
                     s("YYYY-MM-DD or RFC 3339; none clears.", TIME_MAX),
@@ -1297,6 +1291,7 @@ impl BoardMcp {
                     expedited: None,
                     wait_for_device: ops::parse_wait_for_device(a.wait_for_device.as_deref())?
                         .flatten(),
+                    proposal: a.proposal,
                 };
                 ops::task_add(&ctx, new).await?
             }
@@ -1338,6 +1333,7 @@ impl BoardMcp {
                     after: a.after,
                     expedited: None,
                     wait_for_device: ops::parse_wait_for_device(a.wait_for_device.as_deref())?,
+                    proposal: a.proposal,
                 };
                 ops::task_update(&ctx, &a.id, changes).await?
             }
@@ -1632,6 +1628,7 @@ struct AddArgs {
     before: Option<TaskId>,
     after: Option<TaskId>,
     auto: Option<bool>,
+    proposal: Option<bool>,
     not_before: Option<String>,
     wait_for_device: Option<String>,
     #[serde(default)]
@@ -1662,6 +1659,7 @@ struct UpdateArgs {
     requires: Option<Vec<String>>,
     blocked_reason: Option<String>,
     auto: Option<bool>,
+    proposal: Option<bool>,
     /// `null` clears it, as `none` does.
     #[serde(default, deserialize_with = "null_as_none")]
     not_before: Option<String>,

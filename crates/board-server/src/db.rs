@@ -72,6 +72,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0054_task_wait_for_device.sql"),
     include_str!("../migrations/0055_usage_pace_stability.sql"),
     include_str!("../migrations/0056_withdraw_asks_on_closed_tasks.sql"),
+    include_str!("../migrations/0057_task_is_proposal.sql"),
 ];
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -637,10 +638,11 @@ pub(crate) fn live_sql(col: &str) -> String {
     )
 }
 
-/// SQL that is true when task `t` is a pending proposal (`board_proto::is_pending_proposal`).
+/// SQL that is true when task `t` is a pending proposal (`t.status = 'open'`, `t.auto = 0`,
+/// `t.is_proposal = 1`, and not a feedback item).
 pub(crate) fn proposal_sql(t: &str) -> String {
     format!(
-        "({t}.status = 'open' AND {t}.auto = 0 AND is_proposal_body({t}.body) \
+        "({t}.status = 'open' AND {t}.auto = 0 AND {t}.is_proposal = 1 \
          AND NOT EXISTS (SELECT 1 FROM feedback pf WHERE pf.task = {t}.id))"
     )
 }
@@ -1811,5 +1813,105 @@ mod tests {
                 "reason": "backfill: task investment-1 is already done",
             })
         );
+    }
+
+    #[test]
+    fn migration_0057_backfills_is_proposal_from_body_and_title_and_clears_stale_ready_at() {
+        let conn = migrated_to(56);
+        let t = 1_760_000_000_000_i64;
+        conn.execute(
+            "INSERT INTO boards (slug, title, goal, status, repos, autopilot, home_devices, \
+             created_at, updated_at) \
+             VALUES ('app', 'App', '', 'active', '[]', 1, '[]', ?1, ?1)",
+            [t],
+        )
+        .unwrap();
+        let insert_task =
+            |id: &str, num: i64, title: &str, body: &str, auto: i64, ready_at: Option<i64>| {
+                conn.execute(
+                    "INSERT INTO tasks (id, board, number, title, body, acceptance, status, \
+                 priority, auto, created_by, version, created_at, updated_at, ready_at) \
+                 VALUES (?1, 'app', ?2, ?3, ?4, '', 'open', 'p2', ?5, 't3:a', 1, ?6, ?6, ?7)",
+                    rusqlite::params![id, num, title, body, auto, t, ready_at],
+                )
+                .unwrap();
+            };
+        // 1. Classic body-prefixed proposal (auto=0).
+        insert_task(
+            "app-1",
+            1,
+            "Cache builds",
+            "Proposal: cache builds",
+            0,
+            None,
+        );
+        // 2. Stranded title-prefixed proposal (body starts with "Problem:", stale ready_at).
+        insert_task(
+            "app-2",
+            2,
+            "Proposal: fix drain race",
+            "Problem:\nRace on restart.",
+            0,
+            Some(t),
+        );
+        // 3. Lowercase + leading whitespace title prefix.
+        insert_task(
+            "app-3",
+            3,
+            "  proposal: deflake test",
+            "Problem: flaky under load",
+            0,
+            Some(t),
+        );
+        // 4. Already-accepted proposal (auto=1): gets is_proposal=1 provenance, keeps ready_at.
+        insert_task(
+            "app-4",
+            4,
+            "Proposal: already accepted",
+            "Problem: shipped to ready",
+            1,
+            Some(t),
+        );
+        // 5. Feedback item whose body starts with "Proposal:": stays is_proposal=0.
+        insert_task(
+            "app-5",
+            5,
+            "Feedback item",
+            "Proposal: reporter text",
+            1,
+            Some(t),
+        );
+        conn.execute(
+            "INSERT INTO feedback (task, about, source, signature, reports, reporters, last_reported_at) \
+             VALUES ('app-5', 'board', 'agent', 'sig-1', 1, '[]', ?1)",
+            [t],
+        )
+        .unwrap();
+        // 6. Plain human-only task (auto=0, no prefix): stays is_proposal=0 and keeps ready_at.
+        insert_task(
+            "app-6",
+            6,
+            "Register domain",
+            "User action required",
+            0,
+            Some(t),
+        );
+
+        conn.execute_batch(MIGRATIONS[56]).unwrap();
+
+        let row = |id: &str| -> (bool, Option<i64>) {
+            conn.query_row(
+                "SELECT is_proposal, ready_at FROM tasks WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(row("app-1"), (true, None));
+        assert_eq!(row("app-2"), (true, None));
+        assert_eq!(row("app-3"), (true, None));
+        assert_eq!(row("app-4"), (true, Some(t)));
+        assert_eq!(row("app-5"), (false, Some(t)));
+        assert_eq!(row("app-6"), (false, Some(t)));
     }
 }

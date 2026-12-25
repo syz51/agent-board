@@ -615,6 +615,7 @@ pub fn task_fixture(id: &str, title: &str) -> Task {
         owner: None,
         owner_stale: false,
         proposal: false,
+        is_proposal: false,
         blockers: Vec::new(),
         ready: true,
         blockers_closed: false,

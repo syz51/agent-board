@@ -15874,6 +15874,7 @@ pub(crate) async fn reopen_held_task(client: &Client, agent: &AgentId, task: &Ta
                     after: None,
                     expedited: None,
                     wait_for_device: None,
+                    proposal: None,
                 },
             )
             .await?;
@@ -20792,6 +20793,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                         after: None,
                         expedited: None,
                         wait_for_device: None,
+                        proposal: None,
                     })
                     .await
                     .unwrap();
@@ -20827,6 +20829,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                             after: None,
                             expedited: None,
                             wait_for_device: None,
+                            proposal: None,
                         },
                     )
                     .await
@@ -21603,6 +21606,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                 ready: false,
                 blockers_closed: false,
                 proposal: false,
+                is_proposal: false,
                 feedback: None,
                 rank: None,
                 summary: None,
@@ -21984,6 +21988,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                         after: None,
                         expedited: None,
                         wait_for_device: None,
+                        proposal: None,
                     })
                     .await
                     .unwrap();
@@ -22019,6 +22024,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                             after: None,
                             expedited: None,
                             wait_for_device: None,
+                            proposal: None,
                         },
                     )
                     .await
@@ -22149,6 +22155,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                         after: None,
                         expedited: None,
                         wait_for_device: None,
+                        proposal: None,
                     },
                 )
                 .await
@@ -26768,6 +26775,7 @@ done
                         after: None,
                         expedited: None,
                         wait_for_device: None,
+                        proposal: None,
                     })
                     .await
                     .unwrap();
@@ -26803,6 +26811,7 @@ done
                             after: None,
                             expedited: None,
                             wait_for_device: None,
+                            proposal: None,
                         },
                     )
                     .await
@@ -27117,6 +27126,7 @@ done
                     after: None,
                     expedited: None,
                     wait_for_device: None,
+                    proposal: None,
                 },
             )
             .await

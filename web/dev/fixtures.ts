@@ -48,6 +48,7 @@ export type TaskFixture = Omit<
   | "ready"
   | "blockers_closed"
   | "proposal"
+  | "is_proposal"
   | "owner_stale"
   | "child_count"
   | "owner_handle"
@@ -55,7 +56,7 @@ export type TaskFixture = Omit<
   | "any_word"
   | "dropped_words"
   | "expedited"
-> & { expedited?: boolean };
+> & { expedited?: boolean; is_proposal?: boolean };
 
 /** Evidence as stored, with the task it belongs to. */
 export type EvidenceFixture = Evidence & { task: string };

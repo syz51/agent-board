@@ -1239,6 +1239,7 @@ pub struct NewTask {
     pub size: Option<TaskSize>,
     pub expedited: Option<bool>,
     pub wait_for_device: Option<DeviceName>,
+    pub proposal: Option<bool>,
 }
 
 pub async fn task_add(ctx: &Ctx, new: NewTask) -> Result<Output> {
@@ -1278,6 +1279,7 @@ pub async fn task_add(ctx: &Ctx, new: NewTask) -> Result<Output> {
             size: new.size,
             expedited: new.expedited,
             wait_for_device: new.wait_for_device,
+            proposal: new.proposal,
         })
         .await?;
     // A hint, never a refusal: the task exists, so a failed read only loses the hint.
@@ -1625,6 +1627,7 @@ pub struct TaskChanges {
     pub expedited: Option<bool>,
     /// `Some(None)` clears it.
     pub wait_for_device: Option<Option<DeviceName>>,
+    pub proposal: Option<bool>,
 }
 
 /// Reads the task's version, then applies the changes.
@@ -1656,6 +1659,7 @@ pub async fn task_update(ctx: &Ctx, id: &TaskId, changes: TaskChanges) -> Result
     // for a reopen.
     let sets_readiness = changes.status.is_none()
         && (changes.auto.is_some()
+            || changes.proposal.is_some()
             || changes.not_before.is_some()
             || changes.wait_for_device.is_some()
             || changes.rank.is_some()
@@ -1695,6 +1699,7 @@ pub async fn task_update(ctx: &Ctx, id: &TaskId, changes: TaskChanges) -> Result
                 after: changes.after,
                 expedited: changes.expedited,
                 wait_for_device: changes.wait_for_device,
+                proposal: changes.proposal,
             },
         )
         .await?;
@@ -1833,7 +1838,7 @@ pub async fn task_done(
 /// (`mcp::INSTRUCTIONS`). It also asks for the problems the tools and the setup gave: agents
 /// work around these and count them as solved, so they filed them only when the owner asked.
 /// It asks for no reply of its own.
-const DONE_REMINDER: &str = "File now what remains, unless it is on the board: a sub-task for this task's remaining scope, a Proposal: task for work you found outside it, a blocked task with an ask for the user's part. Then go back over this task's tool calls: report with feedback each problem a tool, hook, instruction or setup gave you that you have not reported, also one you worked around, and file a Proposal: task for each step you did by hand that a tool should do. Name each open item's id in your final reply.";
+const DONE_REMINDER: &str = "File now what remains, unless it is on the board: a sub-task for this task's remaining scope, a proposal (proposal=true or Proposal: prefix) for work you found outside it, a blocked task with an ask for the user's part. Then go back over this task's tool calls: report with feedback each problem a tool, hook, instruction or setup gave you that you have not reported, also one you worked around, and file a proposal (proposal=true) for each step you did by hand that a tool should do. Name each open item's id in your final reply.";
 
 /// The last line of a claim's text (`task_claim`, `task_add claim=true`, `board approved
 /// take`): tells the agent at claim time that a handoff is due while the task stays in
@@ -1845,7 +1850,7 @@ const CLAIM_HANDOFF_REMINDER: &str = "Handoff due before the turn ends while thi
 /// of a released task's own steps stays in it, so it asks for a note of the steps done and
 /// for the tasks that are not the task itself. A feedback report is named because agents
 /// took one for filed work.
-const RELEASE_REMINDER: &str = "Released unfinished: what remains of its own steps stays in this task, so note there which steps are done, unless a note says it. File now, unless it is on the board: a follow-up task an acceptance check requires, a Proposal: task for work you found outside it, a blocked task with an ask for the user's part. A feedback report is not such a task. Name each open item's id in your final reply.";
+const RELEASE_REMINDER: &str = "Released unfinished: what remains of its own steps stays in this task, so note there which steps are done, unless a note says it. File now, unless it is on the board: a follow-up task an acceptance check requires, a proposal (proposal=true or Proposal: prefix) for work you found outside it, a blocked task with an ask for the user's part. A feedback report is not such a task. Name each open item's id in your final reply.";
 
 /// Whether the change from `before` to `after` released a task the agent owned in `doing`
 /// back to `open`: its text then carries [`RELEASE_REMINDER`]. Only that move: a task set

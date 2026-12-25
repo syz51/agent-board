@@ -950,16 +950,15 @@ export class DevState {
     const done = (id: string) => status(id) === "done";
     const dropped = (id: string) => status(id) === "dropped";
     const owner = this.data.agents.find((item) => item.id === task.owner);
-    // The dev server stands in for the Rust one, so it mirrors `is_pending_proposal` in
-    // crates/board-proto/src/model.rs; the web view itself only reads `proposal`.
-    const proposal =
-      task.status === "open" &&
-      !task.auto &&
-      task.feedback === null &&
-      task.body.trimStart().startsWith("Proposal:");
+    const is_proposal =
+      task.is_proposal ??
+      (task.feedback === null &&
+        (/^proposal:/i.test(task.title.trimStart()) || /^proposal:/i.test(task.body.trimStart())));
+    const proposal = task.status === "open" && !task.auto && task.feedback === null && is_proposal;
     return {
       ...task,
       expedited: task.expedited ?? false,
+      is_proposal,
       owner_stale: owner !== undefined && this.stale(owner),
       owner_handle: owner?.handle ?? null,
       proposal,

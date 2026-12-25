@@ -138,10 +138,12 @@ export const task = object({
    */
   blockers_closed: withDefault(boolean, false),
   /**
-   * A pending proposal: open, not `auto`, with a body starting `Proposal:`. Agents review it
-   * with a `verdict:` note; it is never ready work.
+   * A pending proposal: open, not `auto`, marked `is_proposal`, and not a feedback item.
+   * Agents review it with a `verdict:` note; it is never ready work.
    */
   proposal: withDefault(boolean, false),
+  /** First-class proposal provenance/gate flag (`tasks.is_proposal`); false from older servers. */
+  is_proposal: withDefault(boolean, false),
   /** Not ready before this time; the server clears it once passed. */
   not_before: nullable(timestamp),
   auto: boolean,
