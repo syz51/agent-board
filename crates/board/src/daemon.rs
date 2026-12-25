@@ -6241,6 +6241,20 @@ impl<T: T3 + 'static> Daemon<T> {
             if let Some(wt_id) = worktree_id.as_deref() {
                 self.cleanup_worktree(wt_id, now).await;
             }
+            if claimed.run.kind == RunKind::Worker
+                && error_code(&err) == Some(ErrorCode::ClaimRefused)
+            {
+                self.settle_server_cancelled_worker_run(
+                    claimed,
+                    local_run,
+                    "leased->starting",
+                    preassigned_agent_id.as_ref(),
+                    None,
+                    &err,
+                    now,
+                );
+                return Ok((ClaimedExecution::default(), git_verified));
+            }
             return Err(err.context("marking claimed run starting"));
         }
 
@@ -6314,20 +6328,38 @@ impl<T: T3 + 'static> Daemon<T> {
                 },
             )
             .await
-            .context("marking claimed run running")
         {
             Ok(updated) => updated,
             Err(err) => {
+                let server_cancelled_worker = claimed.run.kind == RunKind::Worker
+                    && error_code(&err) == Some(ErrorCode::ClaimRefused);
+                let cancel_reason = if server_cancelled_worker {
+                    "server auto-cancelled ineligible worker run"
+                } else {
+                    "marking claimed run running failed"
+                };
                 self.cancel_and_maybe_cleanup_after_spawn(
                     &*runner,
                     &handle,
                     worktree_id.as_deref(),
                     claimed,
-                    "marking claimed run running failed",
+                    cancel_reason,
                     now,
                 )
                 .await;
-                return Err(err);
+                if server_cancelled_worker {
+                    self.settle_server_cancelled_worker_run(
+                        claimed,
+                        local_run,
+                        "starting->running",
+                        Some(&agent_id),
+                        Some(handle.native_id.as_str()),
+                        &err,
+                        now,
+                    );
+                    return Ok((ClaimedExecution::default(), git_verified));
+                }
+                return Err(err.context("marking claimed run running"));
             }
         };
 
@@ -6997,6 +7029,57 @@ impl<T: T3 + 'static> Daemon<T> {
             }
         }
         let _ = self.db.remove_resource(&format!("run:{run_id}"));
+    }
+
+    /// Settles a managed worker run locally as `Cancelled` when the server already
+    /// atomically cancelled it with `409 claim_refused` during `leased->starting` or
+    /// `starting->running` (`agent-board-1019`, `agent-board-1056`), without sending a
+    /// redundant `PATCH state=failed`, recording `llm_spawn_backoffs`, or stopping the pull
+    /// tick.
+    #[allow(clippy::too_many_arguments)]
+    fn settle_server_cancelled_worker_run(
+        &mut self,
+        claimed: &ClaimedRun,
+        local_run: &mut LocalRunRecord,
+        transition: &str,
+        agent: Option<&AgentId>,
+        session_id: Option<&str>,
+        err: &anyhow::Error,
+        now: Timestamp,
+    ) {
+        let run_id = &claimed.run.id;
+        let reason = clip_run_reason(&format!(
+            "server auto-cancelled ineligible worker run {run_id} on {transition}: {err:#}"
+        ));
+        self.record_drop(
+            "worker_server_auto_cancelled",
+            Some(&claimed.board),
+            claimed.task_id.as_ref(),
+            agent,
+            &reason,
+            serde_json::json!({
+                "run_id": run_id,
+                "kind": claimed.run.kind,
+                "runner": claimed.run.runner,
+                "transition": transition,
+                "error": format!("{err:#}"),
+            }),
+            now,
+        );
+        tracing::info!("{}: {reason}", claimed.board);
+        local_run.state = LocalRunState::Cancelled;
+        if let Some(sid) = session_id {
+            local_run.session_id = Some(sid.to_owned());
+        }
+        local_run.updated_at = now;
+        let _ = self.db.update_local_run_state(
+            run_id.as_str(),
+            LocalRunState::Cancelled,
+            session_id,
+            now,
+        );
+        let _ = self.db.remove_resource(&format!("run:{run_id}"));
+        self.state.managed_runs.remove(run_id);
     }
 
     async fn cancel_claimed_run(&mut self, claimed: &ClaimedRun, reason: &str, now: Timestamp) {

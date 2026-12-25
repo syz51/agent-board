@@ -2158,10 +2158,32 @@ fn is_closed_task_claim_refusal(code: ErrorCode, route: &str, message: &str) -> 
         && message.ends_with("; closed tasks cannot be claimed")
 }
 
+/// Whether a `ClaimRefused` error on `PATCH /v1/runs/{id}` came from
+/// `managed_worker_task_ineligible` (`ops/runs.rs`), which atomically cancels an obsolete
+/// managed worker run when its task became ineligible before `starting`/`running` (already
+/// recorded via a Trail Rule `run_cancelled` event).
+fn is_worker_startup_ineligible_refusal(code: ErrorCode, route: &str, message: &str) -> bool {
+    if code != ErrorCode::ClaimRefused || route != "PATCH /v1/runs/{id}" {
+        return false;
+    }
+    let Some(rest) = message.strip_prefix("run ") else {
+        return false;
+    };
+    let Some((run_id, tail)) = rest.split_once(" cannot transition from ") else {
+        return false;
+    };
+    !run_id.is_empty()
+        && !run_id.contains(char::is_whitespace)
+        && (tail.starts_with("leased to starting: task ")
+            || tail.starts_with("leased to running: task ")
+            || tail.starts_with("starting to running: task "))
+}
+
 /// Whether an error answered to `route` (method and route template) is an expected answer,
 /// not friction: a version conflict, one of [`EXPECTED_ERRORS`], a board limit/pause gate
-/// refusal, or a closed-task claim refusal. Such errors are never recorded, so callers may
-/// skip them before doing any work to record them.
+/// refusal, a closed-task claim refusal, or a managed-worker startup auto-cancel refusal.
+/// Such errors are never recorded, so callers may skip them before doing any work to record
+/// them.
 pub(crate) fn is_expected(code: ErrorCode, route: &str, message: &str) -> bool {
     code == ErrorCode::VersionConflict
         || EXPECTED_ERRORS
@@ -2169,6 +2191,7 @@ pub(crate) fn is_expected(code: ErrorCode, route: &str, message: &str) -> bool {
             .any(|(c, r, start)| *c == code && *r == route && message.starts_with(start))
         || (code == ErrorCode::ClaimRefused && is_board_gate_refusal(route, message))
         || is_closed_task_claim_refusal(code, route, message)
+        || is_worker_startup_ineligible_refusal(code, route, message)
 }
 
 /// Cleans and bounds a target task id from a request path before storing it in
@@ -2729,6 +2752,48 @@ mod tests {
                 ErrorCode::InvalidTransition,
                 "PATCH /v1/tasks/{id}",
                 "agent-desktop-72 is done; closed tasks cannot be claimed",
+                false,
+            ),
+            (
+                ErrorCode::ClaimRefused,
+                "PATCH /v1/runs/{id}",
+                "run run-abc123 cannot transition from leased to starting: task factory-1 is doing (owned by t3:peer)",
+                true,
+            ),
+            (
+                ErrorCode::ClaimRefused,
+                "PATCH /v1/runs/{id}",
+                "run run-abc123 cannot transition from starting to running: task factory-1 is review",
+                true,
+            ),
+            (
+                ErrorCode::ClaimRefused,
+                "PATCH /v1/runs/{id}",
+                "run run-abc123 cannot transition from leased to starting: task factory-1 no longer exists",
+                true,
+            ),
+            (
+                ErrorCode::ClaimRefused,
+                "PATCH /v1/runs/{id}",
+                "run run-abc123 cannot transition from leased to running: task factory-1 is open but owned by live agent t3:peer",
+                true,
+            ),
+            (
+                ErrorCode::ClaimRefused,
+                "PATCH /v1/runs/{id}",
+                "run run-abc123 cannot transition from running to finished: task factory-1 is done",
+                false,
+            ),
+            (
+                ErrorCode::ClaimRefused,
+                "POST /v1/runs",
+                "run run-abc123 cannot transition from leased to starting: task factory-1 is doing",
+                false,
+            ),
+            (
+                ErrorCode::InvalidTransition,
+                "PATCH /v1/runs/{id}",
+                "run run-abc123 cannot transition from leased to starting: task factory-1 is doing",
                 false,
             ),
         ];
