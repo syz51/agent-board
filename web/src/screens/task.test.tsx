@@ -216,4 +216,181 @@ describe("a task's page", () => {
     await waitFor(() => screen.getByRole("heading", { level: 1 }));
     expect(screen.queryByRole("button", { name: /expedite/i })).toBeNull();
   });
+
+  test("accepts an open pending proposal for autopilot via PATCH { version, auto: true }", async () => {
+    const localState = new DevState(() => now);
+    const calls: { url: string; method: string | undefined; body: string | undefined }[] = [];
+    const original = globalThis.fetch;
+    const baseDetail = localState.task("web-view-4");
+    expect(baseDetail.task.proposal).toBe(true);
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const body = typeof init?.body === "string" ? init.body : undefined;
+      calls.push({ url, method: init?.method, body });
+      if (url === "/v1/tasks/web-view-4" && init?.method === "PATCH") {
+        return Response.json(localState.updateTask("web-view-4", JSON.parse(body ?? "{}")));
+      }
+      if (url === "/v1/tasks/web-view-4" && (!init?.method || init.method === "GET")) {
+        return Response.json(localState.task("web-view-4"));
+      }
+      return Response.json({ code: "not_found", message: url, next: null }, { status: 404 });
+    }) as typeof fetch;
+
+    try {
+      await renderRoute("/tasks/web-view-4", {
+        seed: (client) => {
+          client.setQueryData(queries.boards().queryKey, localState.boards());
+          client.setQueryData(queries.openAsks().queryKey, []);
+          client.setQueryData(queries.agents().queryKey, localState.agents(none));
+          client.setQueryData(queries.task("web-view-4").queryKey, baseDetail);
+          client.setQueryData(
+            queries.boardTasks("web-view").queryKey,
+            localState.tasks(new URLSearchParams({ board: "web-view" })),
+          );
+        },
+      });
+
+      const acceptButton = await waitFor(() => screen.getByRole("button", { name: "Accept" }));
+      expect(screen.getByRole("button", { name: "Accept (manual)" })).toBeTruthy();
+
+      fireEvent.click(acceptButton);
+
+      await waitFor(() => {
+        expect(calls.some((c) => c.method === "PATCH" && c.url === "/v1/tasks/web-view-4")).toBe(
+          true,
+        );
+      });
+      const patch = calls.find((c) => c.method === "PATCH" && c.url === "/v1/tasks/web-view-4");
+      expect(JSON.parse(patch?.body ?? "{}")).toEqual({
+        agent: "user",
+        version: baseDetail.task.version,
+        auto: true,
+      });
+
+      await waitFor(() => {
+        expect(screen.queryByRole("button", { name: "Accept" })).toBeNull();
+        expect(screen.queryByRole("button", { name: "Accept (manual)" })).toBeNull();
+      });
+      expect(screen.getByText("May start without you")).toBeTruthy();
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+
+  test("accepts an open pending proposal as manual via PATCH { version, proposal: false }", async () => {
+    const localState = new DevState(() => now);
+    const calls: { url: string; method: string | undefined; body: string | undefined }[] = [];
+    const original = globalThis.fetch;
+    const baseDetail = localState.task("web-view-4");
+    expect(baseDetail.task.proposal).toBe(true);
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const body = typeof init?.body === "string" ? init.body : undefined;
+      calls.push({ url, method: init?.method, body });
+      if (url === "/v1/tasks/web-view-4" && init?.method === "PATCH") {
+        return Response.json(localState.updateTask("web-view-4", JSON.parse(body ?? "{}")));
+      }
+      if (url === "/v1/tasks/web-view-4" && (!init?.method || init.method === "GET")) {
+        return Response.json(localState.task("web-view-4"));
+      }
+      return Response.json({ code: "not_found", message: url, next: null }, { status: 404 });
+    }) as typeof fetch;
+
+    try {
+      await renderRoute("/tasks/web-view-4", {
+        seed: (client) => {
+          client.setQueryData(queries.boards().queryKey, localState.boards());
+          client.setQueryData(queries.openAsks().queryKey, []);
+          client.setQueryData(queries.agents().queryKey, localState.agents(none));
+          client.setQueryData(queries.task("web-view-4").queryKey, baseDetail);
+          client.setQueryData(
+            queries.boardTasks("web-view").queryKey,
+            localState.tasks(new URLSearchParams({ board: "web-view" })),
+          );
+        },
+      });
+
+      const manualButton = await waitFor(() =>
+        screen.getByRole("button", { name: "Accept (manual)" }),
+      );
+      fireEvent.click(manualButton);
+
+      await waitFor(() => {
+        expect(calls.some((c) => c.method === "PATCH" && c.url === "/v1/tasks/web-view-4")).toBe(
+          true,
+        );
+      });
+      const patch = calls.find((c) => c.method === "PATCH" && c.url === "/v1/tasks/web-view-4");
+      expect(JSON.parse(patch?.body ?? "{}")).toEqual({
+        agent: "user",
+        version: baseDetail.task.version,
+        proposal: false,
+      });
+
+      await waitFor(() => {
+        expect(screen.queryByRole("button", { name: "Accept" })).toBeNull();
+        expect(screen.queryByRole("button", { name: "Accept (manual)" })).toBeNull();
+      });
+      expect(screen.getByText("Needs you to start")).toBeTruthy();
+      expect(localState.task("web-view-4").task).toMatchObject({
+        auto: false,
+        proposal: false,
+        is_proposal: false,
+        ready: true,
+      });
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+
+  test.each([
+    ["manual non-proposal", "web-view-2"],
+    ["auto open", "factory-15"],
+    ["closed", "factory-9"],
+  ])("hides Accept buttons on %s tasks (%s)", async (_label, id) => {
+    await renderRoute(`/tasks/${id}`, { seed: seed(id) });
+    await waitFor(() => screen.getByRole("heading", { level: 1 }));
+    expect(screen.queryByRole("button", { name: /^Accept/ })).toBeNull();
+  });
+
+  test("DevState.updateTask supports proposal boolean updates and rejects invalid transitions", () => {
+    const localState = new DevState(() => now);
+
+    // Clearing proposal on an open pending proposal keeps auto=false and makes it ready.
+    const proposalTask = localState.task("web-view-4").task;
+    expect(proposalTask.proposal).toBe(true);
+    const manual = localState.updateTask("web-view-4", {
+      version: proposalTask.version,
+      proposal: false,
+    });
+    expect(manual).toMatchObject({ auto: false, proposal: false, is_proposal: false, ready: true });
+
+    // Marking an open auto task as a proposal turns auto off and marks proposal=true.
+    const openAuto = localState.task("factory-15").task;
+    const marked = localState.updateTask("factory-15", {
+      version: openAuto.version,
+      proposal: true,
+    });
+    expect(marked).toMatchObject({ auto: false, proposal: true, is_proposal: true, ready: false });
+
+    // Rejects setting proposal=true with auto=true or on a closed task.
+    const otherOpen = localState.task("factory-16").task;
+    expect(() =>
+      localState.updateTask("factory-16", {
+        version: otherOpen.version,
+        proposal: true,
+        auto: true,
+      }),
+    ).toThrow(/auto=true/);
+
+    const closed = localState.task("factory-9").task;
+    expect(() =>
+      localState.updateTask("factory-9", {
+        version: closed.version,
+        proposal: true,
+      }),
+    ).toThrow(/open or blocked/);
+  });
 });

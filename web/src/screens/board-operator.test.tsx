@@ -269,4 +269,62 @@ describe("Operator 4-tier Board UI", () => {
 
     await waitFor(() => expect(screen.getByText("Icebox is empty")).toBeTruthy());
   });
+
+  test("supports 1-click Accept for open pending proposals on the Proposals tab only", async () => {
+    const { state, calls, seed } = setupServer();
+    const initialVersion = state.task("web-view-4").task.version;
+    await renderRoute("/boards/web-view?tab=proposals", { seed });
+
+    const proposalsRegion = await waitFor(() => screen.getByRole("region", { name: /Proposals/ }));
+    expect(within(proposalsRegion).getByText("Cache rendered markdown per note")).toBeTruthy();
+    expect(within(proposalsRegion).getByText("Answer asks from the web view")).toBeTruthy();
+
+    // Plain manual task (auto=false, proposal=false) has no Accept button.
+    expect(within(proposalsRegion).queryByRole("button", { name: "Accept web-view-2" })).toBeNull();
+
+    // Pending proposal (proposal=true) exposes a 1-click Accept button sending { version, auto: true }.
+    const acceptButton = within(proposalsRegion).getByRole("button", { name: "Accept web-view-4" });
+    fireEvent.click(acceptButton);
+
+    await waitFor(() =>
+      expect(
+        calls.some(
+          (c) =>
+            c.method === "PATCH" &&
+            c.path === "/v1/tasks/web-view-4" &&
+            (c.body as { agent?: string; version?: number; auto?: boolean }).agent === "user" &&
+            (c.body as { version?: number }).version === initialVersion &&
+            (c.body as { auto?: boolean }).auto === true,
+        ),
+      ).toBe(true),
+    );
+
+    // Accepted proposal leaves the Proposals list and appears in Up Next.
+    await waitFor(() =>
+      expect(within(proposalsRegion).queryByText("Cache rendered markdown per note")).toBeNull(),
+    );
+    expect(state.task("web-view-4").task).toMatchObject({
+      auto: true,
+      proposal: false,
+      ready: true,
+    });
+
+    const tablist = screen.getByRole("tablist", { name: "Board tiers" });
+    fireEvent.click(within(tablist).getByRole("tab", { name: /Up Next/ }));
+    const upNextRegion = await waitFor(() => screen.getByRole("region", { name: /Up Next/ }));
+    expect(within(upNextRegion).getByText("Cache rendered markdown per note")).toBeTruthy();
+  });
+
+  test("rolls back an optimistic proposal Accept when PATCH fails", async () => {
+    const { seed } = setupServer({ failPatch: true });
+    await renderRoute("/boards/web-view?tab=proposals", { seed });
+
+    const proposalsRegion = await waitFor(() => screen.getByRole("region", { name: /Proposals/ }));
+    fireEvent.click(within(proposalsRegion).getByRole("button", { name: "Accept web-view-4" }));
+
+    await waitFor(() =>
+      expect(screen.getByText(/Task changed while you were viewing it/)).toBeTruthy(),
+    );
+    expect(within(proposalsRegion).getByText("Cache rendered markdown per note")).toBeTruthy();
+  });
 });
