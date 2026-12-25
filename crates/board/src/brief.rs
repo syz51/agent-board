@@ -1248,6 +1248,46 @@ mod tests {
     }
 
     #[test]
+    fn prompts_enforce_batched_agent_board_deploy_train_and_exclude_per_pr_deploy_tasks() {
+        let worker = flat(&worker_brief(&board(), &task(7), WORKER_CLOSER));
+        assert!(
+            worker.contains("Never file separate per-PR deploy/install sub-tasks or proposals")
+                && worker.contains("deploy/deploy-train.sh")
+                && worker.contains("deploy/upgrade.sh --yes --ci main")
+                && worker.contains("one-off live migration or manual config edit"),
+            "worker brief must exclude routine per-PR deploy tasks: {worker}"
+        );
+
+        let review = flat(&judge_brief(JudgeKind::Review, &board(), &[task(7)]));
+        assert!(
+            review.contains("routine `agent-board` fleet deploys")
+                && review.contains("deploy/deploy-train.sh")
+                && review.contains("no per-PR `Deploy agent-board-*` tasks")
+                && review.contains("live migration, config edit, or explicit live check"),
+            "review brief must exclude routine per-PR deploy tasks: {review}"
+        );
+
+        let after_merge = flat(&judge_brief(JudgeKind::AfterMerge, &board(), &[task(7)]));
+        assert!(
+            after_merge.contains(
+                "Routine `agent-board` fleet deploys run outside per-PR `after-merge` judges"
+            ) && after_merge.contains("deploy/deploy-train.sh")
+                && after_merge
+                    .contains("Do not file separate per-PR `Deploy agent-board-*` follow-up tasks"),
+            "after-merge brief must align with batched deploy train policy: {after_merge}"
+        );
+
+        let goal = flat(&judge_brief(JudgeKind::Goal, &board(), &[task(7)]));
+        assert!(
+            goal.contains(
+                "Never file routine per-PR deploy or CLI-install proposals for `agent-board`"
+            ) && goal.contains("deploy/deploy-train.sh")
+                && goal.contains("one-off live migration or manual config edit"),
+            "goal brief must exclude routine per-PR deploy proposals: {goal}"
+        );
+    }
+
+    #[test]
     fn verdict_brief_requires_command_for_measurements_and_forbids_unverified_checks() {
         let verdict = flat(&judge_brief(JudgeKind::Verdict, &board(), &[task(7)]));
         for rule in [
