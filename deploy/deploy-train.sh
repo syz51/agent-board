@@ -148,11 +148,7 @@ actor=${BOARD_AGENT:-script:deploy-train-${host_name}}
 started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
 tmp_dir=$(mktemp -d)
-# shellcheck disable=SC2329
-cleanup() {
-    rm -rf "$tmp_dir"
-}
-trap cleanup EXIT
+trap 'rm -rf "$tmp_dir"' EXIT
 
 plan_log="$tmp_dir/plan.log"
 apply_log="$tmp_dir/apply.log"
