@@ -1712,6 +1712,27 @@ impl DeterministicRunner {
                 )
                 .await;
         }
+        if board.deploy_mode == board_proto::DeployMode::Manual {
+            let mut last_outcome = MergeOutcome::Noop {
+                reason: "empty deploy train".to_owned(),
+            };
+            for tid in task_ids {
+                last_outcome = self
+                    .execute_merge_with_deployer(
+                        board,
+                        tid,
+                        agent,
+                        client,
+                        gh,
+                        deployer,
+                        &resolve_project,
+                        merges,
+                        now,
+                    )
+                    .await?;
+            }
+            return Ok(last_outcome);
+        }
 
         struct TrainMember {
             detail: TaskDetail,

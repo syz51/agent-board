@@ -1659,6 +1659,7 @@ impl FleetMcp {
                         ops::BODY_AIM_CHARS,
                     )])
                 });
+                let deploy_mode = ops::parse_deploy_mode(a.deploy_mode)?;
                 let body = UpdateBoard {
                     title: None,
                     goal: a.goal,
@@ -1676,9 +1677,19 @@ impl FleetMcp {
                     goal_review_every_secs: None,
                     kind: None,
                     curate_every_secs: None,
-                    deploy_mode: a.deploy_mode,
+                    deploy_mode,
                 };
                 let board = self.user_client.update_board(&a.board, &body).await?;
+                if let Some(wanted) = body.deploy_mode
+                    && board.deploy_mode != wanted
+                {
+                    let flag = render::enum_str(&wanted);
+                    bail!(
+                        "updated board {}, but the server ignored deploy_mode={flag}: it \
+                         predates per-board deploy_mode. Upgrade the server, then retry.",
+                        a.board
+                    );
+                }
                 let mut out = format!("updated {}", render::board_line(&board));
                 if let Some(hint) = nudge {
                     out.push('\n');

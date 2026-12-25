@@ -368,7 +368,7 @@ struct PreparedReady {
     recent_board_units: HashMap<BoardSlug, u64>,
     total_recent_units: u64,
     read_req_active_managed_units: u32,
-    read_review_tasks: HashMap<TaskId, (BoardSlug, i64, bool)>,
+    read_review_tasks: HashMap<TaskId, (BoardSlug, i64, DeployMode, bool)>,
     read_max_event_seq: i64,
     checked_peers: HashSet<DeviceName>,
 }
@@ -561,7 +561,7 @@ pub(crate) fn prepare_claim(cx: &Ctx<'_>, req: ValidatedClaim) -> Result<Prepare
         "t.status = 'review' AND EXISTS (SELECT 1 FROM boards b WHERE b.slug = t.board AND b.status = 'active')",
         &Vec::new(),
     )?;
-    let mut read_review_tasks: HashMap<TaskId, (BoardSlug, i64, bool)> =
+    let mut read_review_tasks: HashMap<TaskId, (BoardSlug, i64, DeployMode, bool)> =
         HashMap::with_capacity(review_tasks.len());
     let mut verdict_holds: Vec<VerdictHold> = Vec::new();
     let mut triage_holds: Vec<TriageHold> = Vec::new();
@@ -2359,14 +2359,18 @@ fn refresh_review_backlogs_lightweight(
             false
         } else {
             match ready.read_review_tasks.get(&tid) {
-                Some((prev_board, prev_updated, prev_is_deploy))
-                    if events_unchanged && *prev_board == board && *prev_updated == updated_at =>
+                Some((prev_board, prev_updated, prev_deploy_mode, prev_is_deploy))
+                    if events_unchanged
+                        && *prev_board == board
+                        && *prev_updated == updated_at
+                        && *prev_deploy_mode == deploy_mode =>
                 {
                     *prev_is_deploy
                 }
-                Some((prev_board, prev_updated, prev_is_deploy))
+                Some((prev_board, prev_updated, prev_deploy_mode, prev_is_deploy))
                     if *prev_board == board
                         && *prev_updated == updated_at
+                        && *prev_deploy_mode == deploy_mode
                         && !cx.exists(
                             "SELECT 1 FROM events WHERE task = ?1 AND seq > ?2 \
                              AND type IN ('note_added', 'task_updated')",
@@ -2440,6 +2444,9 @@ fn is_candidate_in_memory_fresh(
             }
         }
         RunKind::Review => {
+            if cand.is_after_merge && board.deploy_mode == DeployMode::Manual {
+                return false;
+            }
             for tid in &cand.tasks {
                 if fresh
                     .active_task_kinds
@@ -2461,6 +2468,9 @@ fn is_candidate_in_memory_fresh(
             }
         }
         RunKind::Merge => {
+            if cand.is_after_merge && board.deploy_mode == DeployMode::Manual {
+                return false;
+            }
             for tid in &cand.tasks {
                 if fresh
                     .active_task_kinds
@@ -2702,6 +2712,9 @@ fn revalidate_candidate_db(
             Ok(true)
         }
         RunKind::Review => {
+            if cand.is_after_merge && board.deploy_mode == DeployMode::Manual {
+                return Ok(false);
+            }
             for tid in &cand.tasks {
                 if !cx.exists(
                     "SELECT 1 FROM tasks WHERE id = ?1 AND board = ?2 AND status = 'review' \
@@ -2743,6 +2756,9 @@ fn revalidate_candidate_db(
             Ok(true)
         }
         RunKind::Merge => {
+            if cand.is_after_merge && board.deploy_mode == DeployMode::Manual {
+                return Ok(false);
+            }
             for tid in &cand.tasks {
                 if !cx.exists(
                     "SELECT 1 FROM tasks WHERE id = ?1 AND board = ?2 AND status = 'review' \
@@ -3914,7 +3930,7 @@ fn enumerate_candidates(
     doing_tasks: &[Task],
     review_tasks: &[Task],
     blocked_by_in_progress: &HashSet<TaskId>,
-    read_review_tasks: &mut HashMap<TaskId, (BoardSlug, i64, bool)>,
+    read_review_tasks: &mut HashMap<TaskId, (BoardSlug, i64, DeployMode, bool)>,
     verdict_holds: &mut Vec<VerdictHold>,
     triage_holds: &mut Vec<TriageHold>,
 ) -> Result<Vec<Candidate>> {
@@ -4116,7 +4132,12 @@ fn enumerate_candidates(
             if let Some(ready_at_ms) = ready_at_ms {
                 read_review_tasks.insert(
                     task.id.clone(),
-                    (task.board.clone(), task.updated_at.timestamp_millis(), true),
+                    (
+                        task.board.clone(),
+                        task.updated_at.timestamp_millis(),
+                        board.deploy_mode,
+                        true,
+                    ),
                 );
                 // Standard mechanical `deploy/upgrade.sh --yes` after-merge checks run
                 // deterministically inside `DeterministicRunner` at 0 LLM tokens, falling
@@ -4180,6 +4201,7 @@ fn enumerate_candidates(
                     (
                         task.board.clone(),
                         task.updated_at.timestamp_millis(),
+                        board.deploy_mode,
                         false,
                     ),
                 );
@@ -4201,6 +4223,7 @@ fn enumerate_candidates(
                 (
                     task.board.clone(),
                     task.updated_at.timestamp_millis(),
+                    board.deploy_mode,
                     false,
                 ),
             );
