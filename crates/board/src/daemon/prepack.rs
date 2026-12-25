@@ -884,8 +884,8 @@ pub(crate) fn format_worker_context(
     let remaining_for_notes = SOFT_TOTAL_BUDGET
         .saturating_sub(out.chars().count())
         .saturating_sub(children_section.chars().count())
-        .saturating_sub(120);
-    write_notes_preserving_key_kinds(
+        .saturating_sub(140);
+    let notes_truncated = write_notes_preserving_key_kinds(
         &mut out,
         &task.id,
         &detail.notes,
@@ -898,6 +898,13 @@ pub(crate) fn format_worker_context(
         let _ = writeln!(
             out,
             "(body/acceptance truncated; run `board show {} --detailed` if full text is needed)",
+            task.id
+        );
+    } else if !notes_truncated {
+        let _ = writeln!(
+            out,
+            "prepack: complete (full body, acceptance, and all {} note(s) included — do not run `board show {}`)",
+            detail.notes.len(),
             task.id
         );
     }
@@ -1828,9 +1835,9 @@ fn write_notes_preserving_key_kinds(
     handles: &BTreeMap<String, String>,
     max_plain_notes: usize,
     budget: usize,
-) {
+) -> bool {
     if notes.is_empty() {
-        return;
+        return false;
     }
 
     let is_key = |k: NoteKind| matches!(k, NoteKind::Decision | NoteKind::Finding);
@@ -1913,7 +1920,9 @@ fn write_notes_preserving_key_kinds(
             out,
             "(truncated: {omitted} older plain note(s) omitted; run `board show {task_id} --detailed` if needed)"
         );
+        return true;
     }
+    false
 }
 
 fn resolve_handle<'a>(handles: &'a BTreeMap<String, String>, agent: &'a str) -> &'a str {
@@ -2409,6 +2418,34 @@ channel = "board"
         );
         assert!(text.contains("cargo test --workspace passes"), "{text}");
         assert!(text.contains("Must keep halt semantics intact"), "{text}");
+        assert!(
+            text.contains("prepack: complete (full body, acceptance, and all 1 note(s) included — do not run `board show factory-42`)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn worker_context_omits_complete_marker_when_body_or_notes_truncated() {
+        let mut task = make_task("factory-43", "Long task", TaskStatus::Open);
+        task.body = "x".repeat(WORKER_BODY_BUDGET + 50);
+        let text = format_worker_context(&make_detail(task, Vec::new(), Vec::new()), None, None);
+        assert!(!text.contains("prepack: complete"), "{text}");
+        assert!(text.contains("body/acceptance truncated"), "{text}");
+
+        let task2 = make_task("factory-44", "Many notes", TaskStatus::Open);
+        let notes: Vec<Note> = (1..=(MAX_PLAIN_NOTES_REVIEW as i64 + 2))
+            .map(|i| Note {
+                id: i,
+                task: task2.id.clone(),
+                agent: "t3:worker".parse().unwrap(),
+                kind: NoteKind::Note,
+                text: format!("plain note {i}"),
+                at: ts("2026-11-24T10:00:00Z"),
+            })
+            .collect();
+        let text2 = format_worker_context(&make_detail(task2, notes, Vec::new()), None, None);
+        assert!(!text2.contains("prepack: complete"), "{text2}");
+        assert!(text2.contains("older plain note(s) omitted"), "{text2}");
     }
 
     #[test]

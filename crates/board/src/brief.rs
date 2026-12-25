@@ -1181,6 +1181,9 @@ mod tests {
             "update its head branch (`git push origin HEAD:<pr-branch>` after merging its commits and base)",
             "close the superseded PR (`gh pr close <N>`) if opening a replacement",
             "avoid duplicate open PRs",
+            "git diff --check origin/<base>...HEAD",
+            "Open items:",
+            "prepack: complete",
         ] {
             assert!(worker.contains(rule), "missing {rule:?} in {worker}");
         }
