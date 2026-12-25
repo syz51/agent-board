@@ -3379,6 +3379,61 @@ pub(crate) fn record_run_outcome(cx: &Ctx<'_>, run_id: &RunId) -> Result<()> {
     Ok(())
 }
 
+/// Latest timestamp at or before `at_ms` when each board became eligible for managed worker
+/// dispatch via `board_updated` enabling `autopilot` or transitioning `status` to `active`.
+///
+/// Legacy `board_updated` events predating explicit `$.autopilot` values only listed
+/// `"autopilot"` in `$.fields`; treating `$.autopilot IS NULL` as a wake transition keeps
+/// historical activation events accurate for boards that are currently on autopilot.
+pub(crate) fn board_worker_wake_ms_by_board(
+    cx: &Ctx<'_>,
+    at_ms: i64,
+) -> Result<HashMap<BoardSlug, i64>> {
+    let mut out = HashMap::new();
+    let mut stmt = cx.db.prepare_cached(
+        "SELECT board, MAX(at) FROM events \
+         WHERE type = 'board_updated' AND at <= ?1 AND board IS NOT NULL \
+           AND json_type(payload, '$.fields') = 'array' \
+           AND EXISTS ( \
+               SELECT 1 FROM json_each(payload, '$.fields') \
+               WHERE (value = 'autopilot' \
+                      AND (json_extract(payload, '$.autopilot') IS NULL \
+                           OR json_extract(payload, '$.autopilot') = 1)) \
+                  OR (value = 'status' \
+                      AND (json_extract(payload, '$.status') IS NULL \
+                           OR json_extract(payload, '$.status') = 'active')) \
+           ) \
+         GROUP BY board",
+    )?;
+    let mut rows = stmt.query([at_ms])?;
+    while let Some(r) = rows.next()? {
+        let slug: BoardSlug = parse_id(&r.get::<_, String>(0)?)?;
+        let woke: i64 = r.get(1)?;
+        out.insert(slug, woke);
+    }
+    Ok(out)
+}
+
+fn board_worker_wake_ms(cx: &Ctx<'_>, board: &str, at_ms: i64) -> Result<Option<i64>> {
+    Ok(cx
+        .db
+        .prepare_cached(
+            "SELECT MAX(at) FROM events \
+             WHERE type = 'board_updated' AND at <= ?1 AND board = ?2 \
+               AND json_type(payload, '$.fields') = 'array' \
+               AND EXISTS ( \
+                   SELECT 1 FROM json_each(payload, '$.fields') \
+                   WHERE (value = 'autopilot' \
+                          AND (json_extract(payload, '$.autopilot') IS NULL \
+                               OR json_extract(payload, '$.autopilot') = 1)) \
+                      OR (value = 'status' \
+                          AND (json_extract(payload, '$.status') IS NULL \
+                               OR json_extract(payload, '$.status') = 'active')) \
+               )",
+        )?
+        .query_row(params![at_ms, board], |r| r.get(0))?)
+}
+
 /// Computes the latest time `task_id` became ready for `kind` at or before `leased_ms`.
 pub(crate) fn last_ready_ms_for_run(
     cx: &Ctx<'_>,
@@ -3387,12 +3442,44 @@ pub(crate) fn last_ready_ms_for_run(
     leased_ms: i64,
     exclude_run_id: Option<&RunId>,
 ) -> Result<Option<i64>> {
-    let row: Option<(i64, Option<i64>)> = cx
+    last_ready_ms_for_run_inner(cx, task_id, kind, leased_ms, exclude_run_id, None)
+}
+
+/// Like [`last_ready_ms_for_run`] for [`RunKind::Worker`], reusing a precomputed board wake
+/// timestamp from [`board_worker_wake_ms_by_board`] to avoid repeated `board_updated` scans.
+pub(crate) fn last_ready_ms_for_worker_with_board_wake(
+    cx: &Ctx<'_>,
+    task_id: &TaskId,
+    leased_ms: i64,
+    exclude_run_id: Option<&RunId>,
+    board_woke_ms: Option<i64>,
+) -> Result<Option<i64>> {
+    last_ready_ms_for_run_inner(
+        cx,
+        task_id,
+        RunKind::Worker,
+        leased_ms,
+        exclude_run_id,
+        Some(board_woke_ms),
+    )
+}
+
+fn last_ready_ms_for_run_inner(
+    cx: &Ctx<'_>,
+    task_id: &TaskId,
+    kind: RunKind,
+    leased_ms: i64,
+    exclude_run_id: Option<&RunId>,
+    board_woke_override: Option<Option<i64>>,
+) -> Result<Option<i64>> {
+    let row: Option<(String, i64, Option<i64>)> = cx
         .db
-        .prepare_cached("SELECT created_at, not_before FROM tasks WHERE id = ?1")?
-        .query_row([task_id.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
+        .prepare_cached("SELECT board, created_at, not_before FROM tasks WHERE id = ?1")?
+        .query_row([task_id.as_str()], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
         .optional()?;
-    let Some((created_at, not_before)) = row else {
+    let Some((board, created_at, not_before)) = row else {
         return Ok(None);
     };
     let ready = match kind {
@@ -3425,9 +3512,25 @@ pub(crate) fn last_ready_ms_for_run(
                     "SELECT MAX(at) FROM events \
                      WHERE task = ?1 AND at <= ?2 \
                        AND (type = 'task_released' \
-                            OR (type = 'task_updated' AND json_extract(payload, '$.to') = 'open'))",
+                            OR (type = 'task_updated' \
+                                AND (json_extract(payload, '$.to') = 'open' \
+                                     OR (json_type(payload, '$.fields') = 'array' \
+                                         AND EXISTS ( \
+                                             SELECT 1 FROM json_each(payload, '$.fields') \
+                                             WHERE (value = 'auto' \
+                                                    AND (json_extract(payload, '$.auto') IS NULL \
+                                                         OR json_extract(payload, '$.auto') = 1)) \
+                                                OR (value = 'cooled_at' \
+                                                    AND json_extract(payload, '$.cooled_at') IS NULL) \
+                                                OR (value = 'wait_for_device' \
+                                                    AND json_extract(payload, '$.wait_for_device') IS NULL) \
+                                         )))))",
                 )?
                 .query_row(params![task_id.as_str(), leased_ms], |r| r.get(0))?;
+            let board_woke = match board_woke_override {
+                Some(precomputed) => precomputed,
+                None => board_worker_wake_ms(cx, &board, leased_ms)?,
+            };
             let blocker_done: Option<i64> = cx
                 .db
                 .prepare_cached(
@@ -3454,11 +3557,18 @@ pub(crate) fn last_ready_ms_for_run(
                     |r| r.get(0),
                 )?;
             let nb = not_before.filter(|&t| t <= leased_ms);
-            [Some(created_at), reset, blocker_done, prior_ended, nb]
-                .into_iter()
-                .flatten()
-                .max()
-                .unwrap_or(created_at)
+            [
+                Some(created_at),
+                reset,
+                board_woke,
+                blocker_done,
+                prior_ended,
+                nb,
+            ]
+            .into_iter()
+            .flatten()
+            .max()
+            .unwrap_or(created_at)
         }
         _ => created_at,
     };

@@ -561,6 +561,9 @@ fn apply(
     if let Some(status) = req.status.filter(|&s| s != before.status) {
         payload["status"] = serde_json::Value::from(enum_str(&status));
     }
+    if let Some(autopilot) = req.autopilot.filter(|&v| v != before.autopilot) {
+        payload["autopilot"] = serde_json::Value::from(autopilot);
+    }
     if let Some(exempt) = req.reserve_exempt.filter(|&v| v != before.reserve_exempt) {
         payload["reserve_exempt"] = serde_json::Value::from(exempt);
     }

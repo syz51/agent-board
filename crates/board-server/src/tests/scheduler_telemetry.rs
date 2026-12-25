@@ -2824,3 +2824,335 @@ async fn conflict_hot_hold_floor_filters_brief_merge_serialization() {
         "sustained :write contention (60 holds across 10/20 active hours) must trigger conflict_hot"
     );
 }
+
+#[tokio::test]
+async fn starvation_ignores_recent_autopilot_or_resume_activation_and_measures_wait_from_wake() {
+    let t = T::with(|cfg| {
+        cfg.defaults.starvation_after_secs = 3600;
+    });
+    let runner_tok = create_device(&t, "runner-wake").await;
+    let repo_a = "github.com/acme/alpha";
+    let repo_b = "github.com/acme/beta";
+    let repo_c = "github.com/acme/gamma";
+    t.register(WORKER, Some(repo_a), None).await;
+
+    // `alpha` starts with autopilot OFF; `beta` starts active + autopilot ON; `gamma` starts
+    // active + autopilot ON then gets paused.
+    t.ok(
+        "POST",
+        "/v1/boards",
+        Some(WORKER),
+        Some(json!({
+            "slug": "alpha",
+            "title": "alpha",
+            "goal": "goal",
+            "repos": [repo_a],
+            "autopilot": false,
+        })),
+    )
+    .await;
+    autopilot_board(&t, "beta", &[repo_b], 2).await;
+    autopilot_board(&t, "gamma", &[repo_c], 2).await;
+
+    let alpha_task = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "alpha",
+                "title": "Old ready auto task while autopilot off",
+                "auto": true,
+            }),
+        )
+        .await;
+    let beta_task = t.task(WORKER, "beta", "Busy worker task").await;
+    let _gamma_task = t.task(WORKER, "gamma", "Old task on paused board").await;
+
+    // Pause `gamma` right away.
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/gamma",
+            Some(json!({ "status": "paused" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+
+    // Advance 24h so both `alpha` and `gamma` tasks look 24h old before wake-up.
+    t.advance(TimeDelta::hours(24));
+    heartbeat_device(
+        &t,
+        &runner_tok,
+        "runner-wake",
+        &["os:linux", "git:cloneable"],
+        &[repo_a, repo_b, repo_c],
+        8,
+    )
+    .await;
+
+    // `beta` claims a managed worker run, then `alpha` turns autopilot ON and `gamma` resumes.
+    let (s, _) = send_as(
+        &t,
+        &runner_tok,
+        "POST",
+        "/v1/runs",
+        None,
+        Some(json!({
+            "task_id": beta_task,
+            "kind": "worker",
+            "device": "runner-wake",
+            "runner": "acp"
+        })),
+    )
+    .await;
+    assert_eq!(s, 200);
+
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/alpha",
+            Some(json!({ "autopilot": true })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/gamma",
+            Some(json!({ "status": "active" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+
+    // 1. 10 seconds after activation/resume: neither `alpha` nor `gamma` may trigger a false
+    //    wake-up starvation signal (regression for board-feedback-1758 / 1759).
+    t.advance(TimeDelta::seconds(10));
+    let s1 = t.sweep_pathologies();
+    assert!(
+        s1.filed.is_empty(),
+        "recently activated/resumed boards must not fire wake-up starvation: {s1:?}"
+    );
+
+    // 2. Also verify legacy `board_updated` events without explicit `$.autopilot` key suppress
+    //    wake-up starvation (as emitted by pre-upgrade servers).
+    t.exec(
+        "UPDATE events SET payload = '{\"fields\":[\"autopilot\"]}' \
+         WHERE board = 'alpha' AND type = 'board_updated'",
+    );
+    let s1_legacy = t.sweep_pathologies();
+    assert!(
+        s1_legacy.filed.is_empty(),
+        "legacy autopilot board_updated without boolean value must still suppress wake-up starvation: {s1_legacy:?}"
+    );
+
+    // 3. Also verify `ready_to_leased_secs` on `alpha_task` measures wait from autopilot wake
+    //    (15s), not from original 24h creation time.
+    t.advance(TimeDelta::seconds(5));
+    let (s, alpha_run) = send_as(
+        &t,
+        &runner_tok,
+        "POST",
+        "/v1/runs",
+        None,
+        Some(json!({
+            "task_id": alpha_task,
+            "kind": "worker",
+            "device": "runner-wake",
+            "runner": "acp"
+        })),
+    )
+    .await;
+    assert_eq!(s, 200);
+    let alpha_run_id = alpha_run["id"].as_str().unwrap();
+    let (s, v) = send_as(
+        &t,
+        &runner_tok,
+        "PATCH",
+        &format!("/v1/runs/{alpha_run_id}"),
+        None,
+        Some(json!({ "state": "running" })),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    let (s, v) = send_as(
+        &t,
+        &runner_tok,
+        "PATCH",
+        &format!("/v1/runs/{alpha_run_id}"),
+        None,
+        Some(json!({ "state": "succeeded" })),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    let alpha_r2l: i64 = t
+        .state
+        .db()
+        .read(t.state.now(), t.state.settings(), |cx| {
+            Ok(cx.db.query_row(
+                "SELECT ready_to_leased_secs FROM run_outcomes WHERE run_id = ?1",
+                [alpha_run_id],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(
+        alpha_r2l, 15,
+        "ready_to_leased_secs must start at autopilot wake, not 24h off-autopilot creation"
+    );
+
+    // 4. Advance past a full starvation window (1h + 5m) with `gamma` still receiving 0 worker
+    //    runs while `beta` runs again -> `gamma` DOES fire starvation, reporting ~1.1h wait
+    //    (since resume) instead of 25h.
+    t.advance(TimeDelta::hours(1) + TimeDelta::minutes(5));
+    heartbeat_device(
+        &t,
+        &runner_tok,
+        "runner-wake",
+        &["os:linux", "git:cloneable"],
+        &[repo_a, repo_b, repo_c],
+        8,
+    )
+    .await;
+    let (s, _) = send_as(
+        &t,
+        &runner_tok,
+        "POST",
+        "/v1/runs",
+        None,
+        Some(json!({
+            "task_id": beta_task,
+            "kind": "worker",
+            "device": "runner-wake",
+            "runner": "acp"
+        })),
+    )
+    .await;
+    assert_eq!(s, 200);
+    let s2 = t.sweep_pathologies();
+    assert_eq!(
+        t.count(
+            "SELECT COUNT(*) FROM feedback WHERE signature = 'signal:scheduler:starvation:gamma'"
+        ),
+        1,
+        "resumed board that stays starved for a full window must fire starvation: {s2:?}"
+    );
+    let gamma_title: String = t
+        .state
+        .db()
+        .read(t.state.now(), t.state.settings(), |cx| {
+            Ok(cx.db.query_row(
+                "SELECT t.title FROM feedback f JOIN tasks t ON t.id = f.task \
+             WHERE f.signature = 'signal:scheduler:starvation:gamma'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert!(
+        gamma_title.contains("starved for 1.1h"),
+        "expected wait measured from board resume (~1.1h), got: {gamma_title}"
+    );
+}
+
+#[tokio::test]
+async fn starvation_ignores_recent_auto_flip_backpressure_hold_and_long_worker_completion() {
+    let t = T::with(|cfg| {
+        cfg.defaults.starvation_after_secs = 3600;
+    });
+    let runner_tok = create_device(&t, "runner-edge").await;
+    let repo_auto = "github.com/acme/auto-flip";
+    let repo_bp = "github.com/acme/backpressure";
+    let repo_long = "github.com/acme/long-run";
+    let repo_busy = "github.com/acme/busy-edge";
+    t.register(WORKER, Some(repo_auto), None).await;
+
+    autopilot_board(&t, "auto-flip", &[repo_auto], 2).await;
+    autopilot_board(&t, "backpressure", &[repo_bp], 2).await;
+    autopilot_board(&t, "long-run", &[repo_long], 2).await;
+    autopilot_board(&t, "busy-edge", &[repo_busy], 2).await;
+
+    let manual_task = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "auto-flip",
+                "title": "Manual task flipped to auto later",
+                "auto": false,
+            }),
+        )
+        .await;
+    let _bp_task = t
+        .task(WORKER, "backpressure", "Waiting behind review backlog")
+        .await;
+    let long_task = t.task(WORKER, "long-run", "Long running worker task").await;
+    let _long_waiting = t.task(WORKER, "long-run", "Second waiting task").await;
+    let busy_task = t.task(WORKER, "busy-edge", "Busy task").await;
+
+    // Seed a long-running managed worker on `long-run` started at t=0.
+    let start_ms = t.state.now().timestamp_millis();
+    t.exec(&format!(
+        "INSERT INTO runs (id, task_id, board, kind, origin, device, runner, state, cost_units, \
+         created_at, updated_at) VALUES \
+         ('run-long-1', '{long_task}', 'long-run', 'worker', 'managed', 'runner-edge', 'acp', 'running', 2, {start_ms}, {start_ms});"
+    ));
+
+    // Advance 3 hours (past 1h starvation window).
+    t.advance(TimeDelta::hours(3));
+    heartbeat_device(
+        &t,
+        &runner_tok,
+        "runner-edge",
+        &["os:linux", "git:cloneable"],
+        &[repo_auto, repo_bp, repo_long, repo_busy],
+        8,
+    )
+    .await;
+    let now_ms = t.state.now().timestamp_millis();
+
+    // 1. Flip the 3h-old manual task to `auto: true` just now.
+    let ver = t.get_task(&manual_task).await["version"].clone();
+    t.ok(
+        "PATCH",
+        &format!("/v1/tasks/{manual_task}"),
+        Some(WORKER),
+        Some(json!({ "agent": WORKER, "version": ver, "auto": true })),
+    )
+    .await;
+
+    // 2. Record a recent review-backlog backpressure hold on `backpressure` inside the window.
+    t.exec(&format!(
+        "INSERT INTO scheduler_holds (at, board, reason, detail) \
+         VALUES ({now_ms}, 'backpressure', 'capacity', \
+                 'board backpressure paused new workers while 4 tasks wait in review (limit 4)')"
+    ));
+
+    // 3. Complete the 3h-long worker run on `long-run` inside the window.
+    t.exec(&format!(
+        "UPDATE runs SET state = 'succeeded', ended_at = {now_ms}, updated_at = {now_ms} \
+         WHERE id = 'run-long-1'"
+    ));
+
+    // 4. `busy-edge` claims a new worker run.
+    let (s, _) = send_as(
+        &t,
+        &runner_tok,
+        "POST",
+        "/v1/runs",
+        None,
+        Some(json!({
+            "task_id": busy_task,
+            "kind": "worker",
+            "device": "runner-edge",
+            "runner": "acp"
+        })),
+    )
+    .await;
+    assert_eq!(s, 200);
+
+    // None of `auto-flip`, `backpressure`, or `long-run` should fire false starvation.
+    t.advance(TimeDelta::seconds(10));
+    let sweep = t.sweep_pathologies();
+    assert!(
+        sweep.filed.is_empty(),
+        "recent auto flip, backpressure hold, and long worker completion must suppress starvation: {sweep:?}"
+    );
+}
