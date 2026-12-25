@@ -771,3 +771,226 @@ async fn live_concurrent_http_dispatch_claims_enforce_caps_and_locks() {
         2
     );
 }
+
+/// Concurrent mutations to worker scheduling fields (`expedited`, `weight`, `resource_units`,
+/// `preferred_runner`, `affinity`) between `prepare_claim` and `commit_claim` invalidate the
+/// stale candidate inside `revalidate_candidate_db`, while non-scheduling metadata edits that
+/// bump `version` still grant cleanly.
+#[tokio::test]
+async fn worker_revalidation_rejects_concurrent_scheduling_field_edits() {
+    use board_proto::DispatchClaimRequest;
+
+    let make_req = |device: &str| {
+        crate::ops::dispatch::validate_claim(DispatchClaimRequest {
+            device: device.parse().unwrap(),
+            free_units: 8,
+            runners: vec!["acp".to_owned(), "claude".to_owned()],
+            capabilities: Vec::new(),
+            repos: vec![REPO.to_owned()],
+            supported_kinds: vec![board_proto::RunKind::Worker],
+            quota_bucket: None,
+            max_claims: Some(1),
+        })
+        .unwrap()
+    };
+
+    let prepare_and_commit_after_mutation =
+        |label: &'static str, initial_fields: Value, mutation: Value, expect_claimed: bool| async move {
+            let t = T::new();
+            setup_autopilot_board(&t, "app", 2).await;
+            t.register(ME, Some(REPO), Some("main")).await;
+            create_runner_device(&t, "runner-a", 8).await;
+
+            let mut create_body = json!({
+                "agent": ME,
+                "board": "app",
+                "title": format!("Revalidate {label}"),
+                "auto": true,
+            });
+            if let (Some(dst), Some(src)) =
+                (create_body.as_object_mut(), initial_fields.as_object())
+            {
+                for (k, v) in src {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
+            let created = t.ok("POST", "/v1/tasks", Some(ME), Some(create_body)).await;
+            let tid = created["id"].as_str().unwrap().to_owned();
+
+            let db = t.state.db();
+            let prep = db
+                .read(t.state.now(), t.state.settings(), |cx| {
+                    crate::ops::dispatch::prepare_claim(cx, make_req("runner-a"))
+                })
+                .unwrap();
+
+            if let Some(exp) = mutation.get("approved_expedite").and_then(Value::as_bool) {
+                let user_bearer = format!("Bearer {}", t.user_token);
+                let (s, v) = t
+                    .send(
+                        "POST",
+                        &format!("/v1/tasks/{tid}/approved-expedite"),
+                        &[
+                            ("authorization", user_bearer.as_str()),
+                            ("x-board-agent", ME),
+                        ],
+                        Some(json!({ "said": "Please update expedite.", "expedited": exp })),
+                    )
+                    .await;
+                assert_eq!(s, 200, "{label}: approved-expedite failed: {v}");
+            } else {
+                let (s, v) = t.patch(ME, &tid, mutation).await;
+                assert_eq!(s, 200, "{label}: patch failed: {v}");
+            }
+
+            let res = db
+                .write(
+                    || t.state.now(),
+                    t.state.settings(),
+                    |cx| crate::ops::dispatch::commit_claim(cx, "dispatch:runner-a", prep),
+                )
+                .unwrap();
+            if expect_claimed {
+                assert_eq!(
+                    res.claimed.len(),
+                    1,
+                    "{label}: expected grant to succeed: {res:?}"
+                );
+                assert_eq!(
+                    t.count("SELECT COUNT(*) FROM runs WHERE origin = 'managed'"),
+                    1,
+                    "{label}: expected 1 managed run"
+                );
+            } else {
+                assert!(
+                    res.claimed.is_empty(),
+                    "{label}: stale worker candidate must be rejected: {res:?}"
+                );
+                assert_eq!(
+                    t.count("SELECT COUNT(*) FROM runs WHERE origin = 'managed'"),
+                    0,
+                    "{label}: no managed run should be created"
+                );
+            }
+        };
+
+    // 1. `expedited` toggled via `approved-expedite` (false -> true).
+    prepare_and_commit_after_mutation(
+        "expedited_set",
+        json!({}),
+        json!({ "approved_expedite": true }),
+        false,
+    )
+    .await;
+
+    // 2. `expedited` cleared via `approved-expedite` (true -> false).
+    {
+        let t = T::new();
+        setup_autopilot_board(&t, "app", 2).await;
+        t.register(ME, Some(REPO), Some("main")).await;
+        create_runner_device(&t, "runner-a", 8).await;
+        let tid = t.task(ME, "app", "Initially expedited").await;
+        let user_bearer = format!("Bearer {}", t.user_token);
+        let (s, v) = t
+            .send(
+                "POST",
+                &format!("/v1/tasks/{tid}/approved-expedite"),
+                &[
+                    ("authorization", user_bearer.as_str()),
+                    ("x-board-agent", ME),
+                ],
+                Some(json!({ "said": "Expedite this now.", "expedited": true })),
+            )
+            .await;
+        assert_eq!(s, 200, "{v}");
+
+        let db = t.state.db();
+        let prep = db
+            .read(t.state.now(), t.state.settings(), |cx| {
+                crate::ops::dispatch::prepare_claim(cx, make_req("runner-a"))
+            })
+            .unwrap();
+        let (s, v) = t
+            .send(
+                "POST",
+                &format!("/v1/tasks/{tid}/approved-expedite"),
+                &[
+                    ("authorization", user_bearer.as_str()),
+                    ("x-board-agent", ME),
+                ],
+                Some(json!({ "said": "Clear expedite.", "expedited": false })),
+            )
+            .await;
+        assert_eq!(s, 200, "{v}");
+        let res = db
+            .write(
+                || t.state.now(),
+                t.state.settings(),
+                |cx| crate::ops::dispatch::commit_claim(cx, "dispatch:runner-a", prep),
+            )
+            .unwrap();
+        assert!(
+            res.claimed.is_empty(),
+            "clearing expedited mid-race must reject stale candidate: {res:?}"
+        );
+        assert_eq!(
+            t.count("SELECT COUNT(*) FROM runs WHERE origin = 'managed'"),
+            0
+        );
+    }
+
+    // 3. `weight` changed (changes both `weight_tier` and computed `cost_units`).
+    prepare_and_commit_after_mutation(
+        "weight",
+        json!({ "weight": "standard" }),
+        json!({ "weight": "heavy" }),
+        false,
+    )
+    .await;
+
+    // 4. `resource_units` changed directly (changes computed `cost_units`).
+    prepare_and_commit_after_mutation(
+        "resource_units",
+        json!({}),
+        json!({ "resource_units": 3 }),
+        false,
+    )
+    .await;
+
+    // 5. `weight` changed while explicit `resource_units` stays unchanged (changes `weight_tier`
+    //    for `weight=<tier>:PreferNoSchedule` soft taint scoring).
+    prepare_and_commit_after_mutation(
+        "weight_tier_with_fixed_units",
+        json!({ "weight": "standard", "resource_units": 2 }),
+        json!({ "weight": "heavy" }),
+        false,
+    )
+    .await;
+
+    // 6. `preferred_runner` changed.
+    prepare_and_commit_after_mutation(
+        "preferred_runner",
+        json!({ "preferred_runner": "acp" }),
+        json!({ "preferred_runner": "claude" }),
+        false,
+    )
+    .await;
+
+    // 7. `affinity` changed.
+    prepare_and_commit_after_mutation(
+        "affinity",
+        json!({}),
+        json!({ "affinity": { "prefer_device": "runner-b", "prefer_warm_repo": true } }),
+        false,
+    )
+    .await;
+
+    // 8. Negative control: non-scheduling metadata edit (`body`) bumps `version` but still grants.
+    prepare_and_commit_after_mutation(
+        "non_scheduling_body_edit",
+        json!({}),
+        json!({ "body": "Clarified implementation notes." }),
+        true,
+    )
+    .await;
+}
