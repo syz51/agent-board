@@ -169,6 +169,10 @@ const JSON_SHAPES: &[(&str, &str)] = &[
         "stats",
         "{days, tasks_created, tasks_done, ..., boards: [...]} (or SchedulerStats with --scheduler)",
     ),
+    (
+        "holds",
+        "{since, holds: [{id, at, board?, task_id?, device?, reason, detail?, conflict_key?, policy_version?}], total, retention_days}",
+    ),
     ("errors", "{signatures: [...], since, retention_days}"),
     ("snapshot", "{kind, text, seq, at}"),
     ("feedback", "{task, duplicate, reports}"),
@@ -637,6 +641,38 @@ pub enum Command {
         /// Limit scheduler telemetry to one policy_version cohort (requires --scheduler).
         #[arg(long, requires = "scheduler")]
         policy_version: Option<String>,
+    },
+    /// Show recent scheduler holds (GET /v1/scheduler/holds), newest first.
+    Holds {
+        /// Only holds for this board (omit for holds across all boards).
+        #[arg(long)]
+        board: Option<BoardSlug>,
+        /// Only holds for this task.
+        #[arg(long)]
+        task: Option<TaskId>,
+        /// Only holds recorded by this device.
+        #[arg(long)]
+        device: Option<DeviceName>,
+        /// Only holds with this reason (e.g. quota, capacity, conflict_key, requires, load_spread).
+        #[arg(
+            long,
+            value_parser = enum_arg_excluding::<board_proto::DispatchHoldReason>(&["unknown"]),
+        )]
+        reason: Option<board_proto::DispatchHoldReason>,
+        /// Only holds recorded under this scheduler policy version.
+        #[arg(long)]
+        policy_version: Option<String>,
+        /// From when: an RFC 3339 time, a date (YYYY-MM-DD) or a duration back from now
+        /// (30m, 12h, 7d). Default: last 24h.
+        #[arg(long)]
+        since: Option<String>,
+        /// Maximum number of holds to list, 1 to 500.
+        #[arg(
+            long,
+            default_value_t = board_proto::SCHEDULER_HOLDS_LIMIT_DEFAULT,
+            value_parser = clap::value_parser!(u32).range(1..=i64::from(board_proto::SCHEDULER_HOLDS_LIMIT_MAX))
+        )]
+        limit: u32,
     },
     /// API errors the server recorded, one line per signature, most first. Counts errors
     /// under the signal threshold, such as those since a fix deployed.
@@ -2764,6 +2800,28 @@ async fn dispatch(cli: Cli) -> Result<()> {
             } else {
                 ops::stats(&ctx()?, days, chrono::Utc::now()).await?
             }
+        }
+        Command::Holds {
+            board,
+            task,
+            device,
+            reason,
+            policy_version,
+            since,
+            limit,
+        } => {
+            let now = chrono::Utc::now();
+            let since = since.map(|s| ops::parse_since(&s, now)).transpose()?;
+            let q = crate::client::SchedulerHoldsQuery {
+                board,
+                task,
+                device,
+                reason,
+                policy_version,
+                since,
+                limit,
+            };
+            ops::scheduler_holds(&ctx()?, &q, now).await?
         }
         Command::Errors {
             since,

@@ -133,6 +133,15 @@ pub const SCHEDULER_EVALUATIONS_LIMIT_DEFAULT: u32 = 20;
 /// Maximum number of evaluations returned by `GET /v1/scheduler/evaluations`.
 pub const SCHEDULER_EVALUATIONS_LIMIT_MAX: u32 = 200;
 
+/// Default number of holds returned by `GET /v1/scheduler/holds`.
+pub const SCHEDULER_HOLDS_LIMIT_DEFAULT: u32 = 50;
+
+/// Maximum number of holds returned by `GET /v1/scheduler/holds`.
+pub const SCHEDULER_HOLDS_LIMIT_MAX: u32 = 500;
+
+/// Default lookback window in hours for `GET /v1/scheduler/holds` when `since` is omitted.
+pub const SCHEDULER_HOLDS_WINDOW_HOURS_DEFAULT: u32 = 24;
+
 /// Runs `GET /v1/runs` lists when the request names no `limit`.
 pub const RUNS_LIMIT_DEFAULT: u32 = 100;
 

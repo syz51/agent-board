@@ -3156,3 +3156,200 @@ async fn starvation_ignores_recent_auto_flip_backpressure_hold_and_long_worker_c
         "recent auto flip, backpressure hold, and long worker completion must suppress starvation: {sweep:?}"
     );
 }
+
+#[tokio::test]
+async fn scheduler_holds_endpoint_lists_filters_and_validates() {
+    let t = T::new();
+    let repo_vps = "github.com/acme/vps";
+    let repo_alpha = "github.com/acme/alpha";
+    t.register(WORKER, Some(repo_vps), None).await;
+    autopilot_board(&t, "vps", &[repo_vps], 2).await;
+    autopilot_board(&t, "alpha", &[repo_alpha], 2).await;
+
+    let tok_a = create_device(&t, "mac-a").await;
+    let tok_b = create_device(&t, "mac-b").await;
+    heartbeat_device(&t, &tok_a, "mac-a", &[], &[repo_vps], 4).await;
+    heartbeat_device(&t, &tok_b, "mac-b", &[], &[repo_alpha], 4).await;
+
+    // 1. Trigger a real `requires` hold via `POST /v1/dispatch/claim`.
+    let vps_task: String = t
+        .ok(
+            "POST",
+            "/v1/tasks",
+            Some(WORKER),
+            Some(json!({
+                "board": "vps",
+                "title": "Needs docker runner",
+                "body": "requires docker",
+                "acceptance": "ok",
+                "agent": WORKER,
+                "auto": true,
+                "requires": ["docker"]
+            })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (status, body) = send_as(
+        &t,
+        &tok_a,
+        "POST",
+        "/v1/dispatch/claim",
+        None,
+        Some(json!({
+            "device": "mac-a",
+            "free_units": 4,
+            "runners": ["acp"],
+            "capabilities": [],
+            "repos": [repo_vps],
+            "max_claims": 1
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+
+    // 2. Seed additional holds across boards, devices, reasons, policy versions, and ages:
+    //    - one 10 minutes newer on `alpha` with `conflict_key` under `v2-tuned`
+    //    - one 30 hours older (outside default 24h window, inside 35d retention)
+    //    - one 40 days older (outside 35d retention window)
+    let t0 = t.state.now().timestamp_millis();
+    let t_newer = t0 + TimeDelta::minutes(10).num_milliseconds();
+    let t_30h_ago = t0 - TimeDelta::hours(30).num_milliseconds();
+    let t_40d_ago = t0 - TimeDelta::days(40).num_milliseconds();
+
+    t.exec(&format!(
+        "INSERT INTO scheduler_holds (at, board, task_id, device, reason, detail, conflict_key, policy_version) \
+         VALUES \
+         ({t_newer}, 'alpha', 'alpha-1', 'mac-b', 'conflict_key', 'held by active run', 'repo:alpha', 'v2-tuned'), \
+         ({t_30h_ago}, 'vps', '{vps_task}', 'mac-a', 'quota', 'weekly pace limit reached', NULL, 'v1-default'), \
+         ({t_40d_ago}, 'vps', '{vps_task}', 'mac-a', 'capacity', 'old hold past retention', NULL, 'v1-default')"
+    ));
+    t.advance(TimeDelta::minutes(15));
+
+    // 3. Default query (24h window): returns the 2 recent holds, newest first; excludes 30h-ago & 40d-ago.
+    let resp: board_proto::SchedulerHoldsResponse =
+        serde_json::from_value(t.ok("GET", "/v1/scheduler/holds", None, None).await).unwrap();
+    assert_eq!(resp.total, 2);
+    assert_eq!(resp.holds.len(), 2);
+    assert_eq!(resp.retention_days, 35);
+    assert_eq!(
+        resp.holds[0]
+            .board
+            .as_ref()
+            .map(board_proto::BoardSlug::as_str),
+        Some("alpha")
+    );
+    assert_eq!(
+        resp.holds[0].reason,
+        board_proto::DispatchHoldReason::ConflictKey
+    );
+    assert_eq!(resp.holds[0].conflict_key.as_deref(), Some("repo:alpha"));
+    assert_eq!(resp.holds[0].policy_version.as_deref(), Some("v2-tuned"));
+    assert_eq!(
+        resp.holds[1]
+            .board
+            .as_ref()
+            .map(board_proto::BoardSlug::as_str),
+        Some("vps")
+    );
+    assert_eq!(
+        resp.holds[1].task_id.as_ref().map(|id| id.as_str()),
+        Some(vps_task.as_str())
+    );
+    assert_eq!(
+        resp.holds[1].device.as_ref().map(|d| d.as_str()),
+        Some("mac-a")
+    );
+    assert_eq!(
+        resp.holds[1].reason,
+        board_proto::DispatchHoldReason::Requires
+    );
+    assert!(
+        resp.holds[1]
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("docker")
+    );
+
+    // 4. Filter by board, task, device, reason, and policy_version.
+    let by_board: board_proto::SchedulerHoldsResponse = serde_json::from_value(
+        t.ok("GET", "/v1/scheduler/holds?board=vps", None, None)
+            .await,
+    )
+    .unwrap();
+    assert_eq!(by_board.total, 1);
+    assert_eq!(
+        by_board.holds[0].reason,
+        board_proto::DispatchHoldReason::Requires
+    );
+
+    let by_combo: board_proto::SchedulerHoldsResponse = serde_json::from_value(
+        t.ok(
+            "GET",
+            "/v1/scheduler/holds?board=alpha&task=alpha-1&device=mac-b&reason=conflict_key&policy_version=v2-tuned",
+            None,
+            None,
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(by_combo.total, 1);
+    assert_eq!(
+        by_combo.holds[0].conflict_key.as_deref(),
+        Some("repo:alpha")
+    );
+
+    // 5. Explicit `since` reaches back to the 30h-ago row, and clamps at 35d retention so 40d-ago stays excluded.
+    let since_45d =
+        (t.state.now() - TimeDelta::days(45)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let wide: board_proto::SchedulerHoldsResponse = serde_json::from_value(
+        t.ok(
+            "GET",
+            &format!("/v1/scheduler/holds?since={since_45d}&limit=2"),
+            None,
+            None,
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(
+        wide.total, 3,
+        "should include 2 recent + 30h-ago, excluding 40d-ago"
+    );
+    assert_eq!(
+        wide.holds.len(),
+        2,
+        "limit=2 caps returned rows while total reports 3"
+    );
+    assert_eq!(wide.since, t.state.now() - TimeDelta::days(35));
+
+    // 6. Boundary validation rejects out-of-range limit, unknown/bogus reason, and invalid policy_version.
+    for (query, needle) in [
+        ("limit=0", "limit=0"),
+        ("limit=501", "limit=501"),
+        ("reason=unknown", "unknown scheduler hold reason"),
+        ("reason=not_a_real_reason", "unknown scheduler hold reason"),
+        ("policy_version=bad%20ver", "policy_version"),
+    ] {
+        let (code, err_code, v) = t
+            .fail("GET", &format!("/v1/scheduler/holds?{query}"), None, None)
+            .await;
+        assert_eq!(code, 400, "{query}: {v}");
+        assert_eq!(err_code, "invalid", "{query}: {v}");
+        assert!(
+            v["message"].as_str().unwrap_or("").contains(needle),
+            "{query}: {v}"
+        );
+        assert!(
+            !v["next"].as_str().unwrap_or("").is_empty(),
+            "{query}: missing next hint: {v}"
+        );
+    }
+
+    // 7. Unauthenticated request is rejected with 401.
+    let (status, _) = t.send("GET", "/v1/scheduler/holds", &[], None).await;
+    assert_eq!(status, 401);
+}

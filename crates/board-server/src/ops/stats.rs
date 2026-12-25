@@ -2,16 +2,18 @@ use std::collections::{BTreeMap, HashMap};
 
 use board_proto::{
     AgentState, BoardSchedulerStats, BoardSlug, BoardStats, DeviceName, DeviceSchedulerStats,
-    DeviceStatus, EvidenceKind, KindTokenStats, LatencyPercentiles, NewEvidence,
-    PolicyVersionStats, SchedulerStats, Stats, Timestamp,
+    DeviceStatus, DispatchHoldReason, EvidenceKind, KindTokenStats, LatencyPercentiles,
+    NewEvidence, PolicyVersionStats, SCHEDULER_HOLDS_LIMIT_DEFAULT, SCHEDULER_HOLDS_LIMIT_MAX,
+    SCHEDULER_HOLDS_WINDOW_HOURS_DEFAULT, SchedulerHold, SchedulerHoldsResponse, SchedulerStats,
+    Stats, TaskId, Timestamp,
 };
 use rusqlite::types::ValueRef;
 use rusqlite::{OptionalExtension, params};
 use serde::Deserialize;
 
-use crate::db::{Ctx, parse_id, parse_json, ts};
+use crate::db::{Ctx, enum_str, parse_enum, parse_id, parse_json, ts};
 use crate::error::{Result, invalid};
-use crate::ops::devices::list_entries as list_device_entries;
+use crate::ops::devices::{check_token, list_entries as list_device_entries};
 
 /// The longest window stats read, in days. The server keeps the history they read
 /// (events and refused claims) this long; see [`prune_history`].
@@ -28,6 +30,176 @@ pub(crate) const STICKY_WAKES_RETENTION_DAYS: i64 = 7;
 pub(crate) const ENDED_AGENTS_RETENTION_DAYS: i64 = 30;
 
 const DAY_MS: i64 = 86_400_000;
+const HOUR_MS: i64 = 3_600_000;
+
+/// `GET /v1/scheduler/holds` query, validated by [`SchedulerHoldsFilter::new`].
+#[derive(Deserialize)]
+pub(crate) struct SchedulerHoldsQuery {
+    pub board: Option<BoardSlug>,
+    pub task: Option<TaskId>,
+    pub device: Option<DeviceName>,
+    pub reason: Option<DispatchHoldReason>,
+    pub policy_version: Option<String>,
+    pub since: Option<Timestamp>,
+    pub limit: Option<u32>,
+}
+
+/// Validated filters for `GET /v1/scheduler/holds`.
+pub(crate) struct SchedulerHoldsFilter {
+    pub since: i64,
+    pub board: Option<BoardSlug>,
+    pub task: Option<TaskId>,
+    pub device: Option<DeviceName>,
+    pub reason: Option<String>,
+    pub policy_version: Option<String>,
+    pub limit: u32,
+}
+
+impl SchedulerHoldsFilter {
+    /// Validates query parameters at the API boundary. `since` defaults to
+    /// [`SCHEDULER_HOLDS_WINDOW_HOURS_DEFAULT`] hours back from now and never reaches back past
+    /// the server's retention horizon; `limit` defaults to [`SCHEDULER_HOLDS_LIMIT_DEFAULT`].
+    pub(crate) fn new(cx: &Ctx<'_>, q: SchedulerHoldsQuery) -> Result<Self> {
+        let limit = q.limit.unwrap_or(SCHEDULER_HOLDS_LIMIT_DEFAULT);
+        if !(1..=SCHEDULER_HOLDS_LIMIT_MAX).contains(&limit) {
+            return Err(invalid(
+                format!("limit={limit} is out of range"),
+                format!("send limit between 1 and {SCHEDULER_HOLDS_LIMIT_MAX}"),
+            ));
+        }
+        let reason = match q.reason {
+            Some(DispatchHoldReason::Unknown) => {
+                return Err(invalid(
+                    "unknown scheduler hold reason filter",
+                    "send reason as drain, quota, conflict_key, lease_overlap, capacity, taint, \
+                     requires, parallel_tasks, judge_cap, runner, repo, spawn_backoff or \
+                     load_spread",
+                ));
+            }
+            Some(r) => Some(enum_str(&r)),
+            None => None,
+        };
+        let policy_version = q
+            .policy_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| check_token("policy_version", s, 64))
+            .transpose()?;
+        let now = cx.now_ms();
+        let kept = now.saturating_sub(cx.s.error_retention_ms());
+        let since = q.since.map_or_else(
+            || now.saturating_sub(i64::from(SCHEDULER_HOLDS_WINDOW_HOURS_DEFAULT) * HOUR_MS),
+            |at| at.timestamp_millis(),
+        );
+        Ok(Self {
+            since: since.max(kept),
+            board: q.board,
+            task: q.task,
+            device: q.device,
+            reason,
+            policy_version,
+            limit,
+        })
+    }
+}
+
+/// `GET /v1/scheduler/holds`: lists recorded `scheduler_holds` rows matching `filter`,
+/// newest first, plus the total matching count in the window.
+pub(crate) fn scheduler_holds(
+    cx: &Ctx<'_>,
+    filter: &SchedulerHoldsFilter,
+) -> Result<SchedulerHoldsResponse> {
+    let board_str = filter.board.as_ref().map(BoardSlug::as_str);
+    let task_str = filter.task.as_ref().map(TaskId::as_str);
+    let device_str = filter.device.as_ref().map(DeviceName::as_str);
+    let reason_str = filter.reason.as_deref();
+    let policy_str = filter.policy_version.as_deref();
+
+    let total_i64: i64 = cx
+        .db
+        .prepare_cached(
+            "SELECT COUNT(*) FROM scheduler_holds \
+             WHERE at >= ?1 \
+               AND (?2 IS NULL OR board = ?2) \
+               AND (?3 IS NULL OR task_id = ?3) \
+               AND (?4 IS NULL OR device = ?4) \
+               AND (?5 IS NULL OR reason = ?5) \
+               AND (?6 IS NULL OR policy_version = ?6)",
+        )?
+        .query_row(
+            params![
+                filter.since,
+                board_str,
+                task_str,
+                device_str,
+                reason_str,
+                policy_str
+            ],
+            |r| r.get(0),
+        )?;
+    let total = u32::try_from(total_i64.max(0)).unwrap_or(u32::MAX);
+
+    let holds: Vec<SchedulerHold> = cx
+        .db
+        .prepare_cached(
+            "SELECT id, at, board, task_id, device, reason, detail, conflict_key, policy_version \
+             FROM scheduler_holds \
+             WHERE at >= ?1 \
+               AND (?2 IS NULL OR board = ?2) \
+               AND (?3 IS NULL OR task_id = ?3) \
+               AND (?4 IS NULL OR device = ?4) \
+               AND (?5 IS NULL OR reason = ?5) \
+               AND (?6 IS NULL OR policy_version = ?6) \
+             ORDER BY at DESC, id DESC \
+             LIMIT ?7",
+        )?
+        .query_map(
+            params![
+                filter.since,
+                board_str,
+                task_str,
+                device_str,
+                reason_str,
+                policy_str,
+                i64::from(filter.limit),
+            ],
+            |r| {
+                let board: Option<BoardSlug> = r
+                    .get::<_, Option<String>>(2)?
+                    .map(|s| parse_id(&s))
+                    .transpose()?;
+                let task_id: Option<TaskId> = r
+                    .get::<_, Option<String>>(3)?
+                    .map(|s| parse_id(&s))
+                    .transpose()?;
+                let device: Option<DeviceName> = r
+                    .get::<_, Option<String>>(4)?
+                    .map(|s| parse_id(&s))
+                    .transpose()?;
+                let reason: DispatchHoldReason = parse_enum(&r.get::<_, String>(5)?)?;
+                Ok(SchedulerHold {
+                    id: r.get(0)?,
+                    at: ts(r.get(1)?),
+                    board,
+                    task_id,
+                    device,
+                    reason,
+                    detail: r.get(6)?,
+                    conflict_key: r.get(7)?,
+                    policy_version: r.get(8)?,
+                })
+            },
+        )?
+        .collect::<rusqlite::Result<_>>()?;
+
+    Ok(SchedulerHoldsResponse {
+        since: ts(filter.since),
+        holds,
+        total,
+        retention_days: cx.s.error_retention_days,
+    })
+}
 
 /// Counts of stale rows removed in one [`prune_operational_tables`] transaction.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

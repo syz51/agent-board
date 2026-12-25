@@ -450,6 +450,7 @@ pub const CLIENT_ERROR_ROUTES: &[&str] = &[
     "PUT /v1/scheduler/policy",
     "GET /v1/scheduler/evaluations",
     "POST /v1/scheduler/evaluations/run",
+    "GET /v1/scheduler/holds",
     "GET /v1/usage",
     "PUT /v1/usage",
     "GET /v1/usage/reserve",
@@ -1941,6 +1942,39 @@ pub struct SchedulerEvaluationsResponse {
     pub evaluations: Vec<SchedulerEvaluation>,
 }
 
+/// One recorded scheduler hold telemetry row (`GET /v1/scheduler/holds`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchedulerHold {
+    pub id: i64,
+    pub at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board: Option<BoardSlug>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<TaskId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<DeviceName>,
+    pub reason: crate::DispatchHoldReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_version: Option<String>,
+}
+
+/// Answer to `GET /v1/scheduler/holds`: recorded scheduler hold rows since `since`,
+/// newest first, plus the effective query window and retention info.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchedulerHoldsResponse {
+    pub since: Timestamp,
+    #[serde(default)]
+    pub holds: Vec<SchedulerHold>,
+    #[serde(default)]
+    pub total: u32,
+    #[serde(default)]
+    pub retention_days: u32,
+}
+
 fn default_candidate_version() -> String {
     "candidate".to_owned()
 }
@@ -3136,6 +3170,46 @@ mod tests {
             serde_json::from_value(serde_json::to_value(&resp).unwrap()).unwrap();
         assert_eq!(round, resp);
         assert_eq!(round.evaluations[0], eval);
+    }
+
+    #[test]
+    fn scheduler_holds_response_round_trips_and_handles_unknown_reason() {
+        let now = chrono::DateTime::from_timestamp(1_732_450_000, 0).unwrap();
+        let hold = SchedulerHold {
+            id: 42,
+            at: now,
+            board: Some("vps".parse().unwrap()),
+            task_id: Some("vps-7".parse().unwrap()),
+            device: Some("mac-a".parse().unwrap()),
+            reason: crate::DispatchHoldReason::ConflictKey,
+            detail: Some("held by active run".into()),
+            conflict_key: Some("repo:vps".into()),
+            policy_version: Some("v1-default".into()),
+        };
+        let resp = SchedulerHoldsResponse {
+            since: now,
+            holds: vec![hold.clone()],
+            total: 1,
+            retention_days: 35,
+        };
+        let round: SchedulerHoldsResponse =
+            serde_json::from_value(serde_json::to_value(&resp).unwrap()).unwrap();
+        assert_eq!(round, resp);
+        assert_eq!(round.holds[0], hold);
+
+        let forward: SchedulerHoldsResponse = serde_json::from_value(serde_json::json!({
+            "since": "2026-11-24T13:00:00Z",
+            "holds": [{
+                "id": 9,
+                "at": "2026-11-24T13:05:00Z",
+                "reason": "future_hold_reason"
+            }]
+        }))
+        .unwrap();
+        assert_eq!(forward.holds.len(), 1);
+        assert_eq!(forward.holds[0].reason, crate::DispatchHoldReason::Unknown);
+        assert_eq!(forward.total, 0);
+        assert_eq!(forward.retention_days, 0);
     }
 
     #[test]

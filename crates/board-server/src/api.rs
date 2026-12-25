@@ -27,10 +27,11 @@ use board_proto::{
     RUN_EVENTS_LIMIT_MAX, RankTasks, RankedTasks, RegisterAgent, RegisterJudge, ReportUsage,
     ResolveFeedback, Run, RunEventRecord, RunFilter, RunId, Said, ScheduleCategory,
     ScheduleHistoryResponse, ScheduleListResponse, ScheduleSource, ScheduleState,
-    SchedulerEvaluation, SchedulerEvaluationsResponse, SchedulerPolicy, SchedulerPolicyResponse,
-    SchedulerStats, SeenCursor, Snapshot, SnapshotFormat, SnapshotKind, Stats, SteerRunRequest,
-    SteerRunResponse, StickyWake, Task, TaskAction, TaskDetail, TaskId, Timestamp, TouchResult,
-    Touches, UpdateBoard, UpdateRun, UpdateTask, Updates, Usage, UsageBucket, UsageReserve,
+    SchedulerEvaluation, SchedulerEvaluationsResponse, SchedulerHoldsResponse, SchedulerPolicy,
+    SchedulerPolicyResponse, SchedulerStats, SeenCursor, Snapshot, SnapshotFormat, SnapshotKind,
+    Stats, SteerRunRequest, SteerRunResponse, StickyWake, Task, TaskAction, TaskDetail, TaskId,
+    Timestamp, TouchResult, Touches, UpdateBoard, UpdateRun, UpdateTask, Updates, Usage,
+    UsageBucket, UsageReserve,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -111,6 +112,7 @@ pub(crate) fn router(state: AppState) -> Router {
         )
         .route("/scheduler/evaluations", get(list_scheduler_evaluations))
         .route("/scheduler/evaluations/run", post(run_scheduler_evaluation))
+        .route("/scheduler/holds", get(list_scheduler_holds))
         .route("/usage", get(show_usage).put(report_usage))
         .route("/usage/reserve", get(show_reserve).put(set_reserve))
         .route("/usage/approved", post(approved_usage_reserve))
@@ -747,6 +749,21 @@ async fn run_scheduler_evaluation(
     caller.require_user()?;
     let actor = caller.actor();
     Ok(Json(autotune::run_now_async(&state, actor).await?))
+}
+
+async fn list_scheduler_holds(
+    State(state): State<AppState>,
+    _caller: Caller,
+    Q(q): Q<stats::SchedulerHoldsQuery>,
+) -> Result<Json<SchedulerHoldsResponse>> {
+    Ok(Json(
+        state
+            .read(move |cx| {
+                let filter = stats::SchedulerHoldsFilter::new(cx, q)?;
+                stats::scheduler_holds(cx, &filter)
+            })
+            .await?,
+    ))
 }
 
 /// `GET /v1/usage`: the newest account usage a device reported, or `null`.

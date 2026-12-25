@@ -3475,6 +3475,70 @@ pub async fn scheduler_stats(
     Ok(Output::new(render_scheduler_stats(&stats), &stats))
 }
 
+/// Recent `scheduler_holds` rows recorded by pull dispatch (`GET /v1/scheduler/holds`).
+pub async fn scheduler_holds(
+    ctx: &Ctx,
+    q: &crate::client::SchedulerHoldsQuery,
+    now: Timestamp,
+) -> Result<Output> {
+    let resp = ctx.client.scheduler_holds(q).await?;
+    Ok(Output::new(render_scheduler_holds(&resp, now), &resp))
+}
+
+pub fn render_scheduler_holds(
+    resp: &board_proto::SchedulerHoldsResponse,
+    now: Timestamp,
+) -> String {
+    use std::fmt::Write as _;
+    let since = resp.since.format("%Y-%m-%d %H:%MZ");
+    let count_note = if resp.total as usize > resp.holds.len() {
+        format!("showing {} of {}", resp.holds.len(), resp.total)
+    } else if resp.holds.len() == 1 {
+        "1 hold".to_owned()
+    } else {
+        format!("{} holds", resp.holds.len())
+    };
+    let mut out = format!(
+        "scheduler holds since {since} ({count_note}, kept {} days)",
+        resp.retention_days
+    );
+    if resp.holds.is_empty() {
+        out.push_str("\nnone");
+        return out;
+    }
+    for h in &resp.holds {
+        let mut parts: Vec<String> = vec![
+            format!(
+                "{} ({})",
+                h.at.format("%Y-%m-%d %H:%MZ"),
+                render::ago_at(h.at, now)
+            ),
+            render::enum_str(&h.reason),
+        ];
+        if let Some(board) = &h.board {
+            parts.push(board.to_string());
+        }
+        if let Some(task_id) = &h.task_id {
+            parts.push(task_id.to_string());
+        }
+        if let Some(device) = &h.device {
+            parts.push(format!("on {device}"));
+        }
+        if let Some(key) = &h.conflict_key {
+            parts.push(format!("key={key}"));
+        }
+        if let Some(pv) = &h.policy_version {
+            parts.push(format!("policy={pv}"));
+        }
+        let _ = write!(out, "\n{}", parts.join(" · "));
+        if let Some(detail) = h.detail.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let clean = detail.replace(['\r', '\n'], " ");
+            let _ = write!(out, " · {clean}");
+        }
+    }
+    out
+}
+
 fn fmt_opt_secs(v: Option<f64>) -> String {
     match v {
         Some(s) => format!("{s:.1}s"),
