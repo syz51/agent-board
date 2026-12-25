@@ -1959,3 +1959,322 @@ async fn live_managed_worker_run_survives_unbounded_lease_renewals_past_24h() {
     assert_eq!(t.end_unseen(), 1);
     assert_eq!(t.state_of(WORKER), "ended");
 }
+
+#[tokio::test]
+async fn managed_worker_starting_and_running_reject_and_auto_cancel_when_task_ineligible() {
+    let t = T::new();
+    t.board("factory", &[REPO]).await;
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/factory",
+            Some(json!({ "parallel_tasks": 4 })),
+        )
+        .await;
+    assert!(s.is_success(), "{v}");
+    t.register(WORKER, Some(REPO), None).await;
+    t.register(OUTSIDER, Some(REPO), None).await;
+    t.register(DISPATCH_MAC, None, None).await;
+
+    // 1. `leased -> starting` when the task moved out of `open` (blocked) rejects with
+    //    `409 claim_refused`, atomically cancels the run, releases conflict locks, and emits
+    //    a Trail Rule `run_cancelled` event.
+    let task1 = t.task(OUTSIDER, "factory", "Blocked before starting").await;
+    let run1 = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            Some(DISPATCH_MAC),
+            Some(json!({
+                "board": "factory",
+                "task_id": task1,
+                "kind": "worker",
+                "origin": "managed",
+                "device": "mac",
+                "runner": "acp",
+                "state": "leased",
+                "conflict_keys": [{ "key": format!("task:{task1}:write"), "mode": "exclusive" }],
+            })),
+        )
+        .await;
+    let run1_id = run1["id"].as_str().unwrap().to_owned();
+
+    // User blocks `task1` while `run1` is still `leased`.
+    let v_before = t.get_task(&task1).await["version"].as_i64().unwrap();
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            &format!("/v1/tasks/{task1}"),
+            Some(json!({ "version": v_before, "status": "blocked", "blocked_reason": "paused" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+
+    let (code, err, v) = t
+        .fail(
+            "PATCH",
+            &format!("/v1/runs/{run1_id}"),
+            None,
+            Some(json!({
+                "state": "starting",
+                "worktree_branch": format!("task/{task1}"),
+            })),
+        )
+        .await;
+    assert_eq!((code, err.as_str()), (409, "claim_refused"), "{v}");
+    assert!(
+        v["message"].as_str().unwrap().contains(&task1)
+            && v["message"].as_str().unwrap().contains("blocked"),
+        "{v}"
+    );
+    assert!(v["next"].as_str().unwrap().contains("cancelled"), "{v}");
+
+    let run1_after = t
+        .ok("GET", &format!("/v1/runs/{run1_id}"), None, None)
+        .await;
+    assert_eq!(run1_after["state"], json!("cancelled"));
+    assert!(run1_after.get("lease_expires_at").is_none());
+    assert!(run1_after["ended_at"].is_string());
+    assert_eq!(
+        t.count(&format!(
+            "SELECT COUNT(*) FROM conflict_locks WHERE run_id = '{run1_id}'"
+        )),
+        0,
+        "conflict locks must be released when auto-cancelling ineligible worker run"
+    );
+
+    let detail1 = t.ok("GET", &format!("/v1/tasks/{task1}"), None, None).await;
+    let cancelled_ev1 = detail1["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["type"] == "run_cancelled" && e["payload"]["run_id"] == run1_id)
+        .expect("Trail Rule run_cancelled event recorded on task1");
+    assert_eq!(cancelled_ev1["payload"]["from"], json!("leased"));
+    assert_eq!(cancelled_ev1["payload"]["to"], json!("cancelled"));
+    assert_eq!(cancelled_ev1["payload"]["attempted_to"], json!("starting"));
+    assert_eq!(
+        cancelled_ev1["payload"]["cause"],
+        json!("task_ineligible_for_worker")
+    );
+    assert_eq!(cancelled_ev1["payload"]["task_status"], json!("blocked"));
+    assert_eq!(
+        cancelled_ev1["payload"]["worktree_branch"],
+        json!(format!("task/{task1}"))
+    );
+    assert_eq!(
+        cancelled_ev1["payload"]["released_locks"],
+        json!([format!("task:{task1}:write")])
+    );
+
+    // 2. `starting -> running` when another live agent took ownership of the task into `doing`
+    //    rejects with `409 claim_refused`, auto-cancels the run, and records `run_cancelled`.
+    let task2 = t
+        .task(OUTSIDER, "factory", "Owned by peer before running")
+        .await;
+    let run2 = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            Some(DISPATCH_MAC),
+            Some(json!({
+                "board": "factory",
+                "task_id": task2,
+                "kind": "worker",
+                "origin": "managed",
+                "device": "mac",
+                "runner": "t3",
+                "state": "leased",
+            })),
+        )
+        .await;
+    let run2_id = run2["id"].as_str().unwrap().to_owned();
+    t.ok(
+        "PATCH",
+        &format!("/v1/runs/{run2_id}"),
+        None,
+        Some(json!({ "state": "starting" })),
+    )
+    .await;
+
+    // Simulate another live agent taking `task2` into `doing` (e.g. user force-assigned).
+    let v2 = t.get_task(&task2).await["version"].as_i64().unwrap();
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            &format!("/v1/tasks/{task2}"),
+            Some(json!({ "version": v2, "status": "blocked", "blocked_reason": "tmp" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+    let v2 = t.get_task(&task2).await["version"].as_i64().unwrap();
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            &format!("/v1/tasks/{task2}"),
+            Some(json!({ "version": v2, "status": "doing", "owner": OUTSIDER })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+
+    let (code, err, v) = t
+        .fail(
+            "PATCH",
+            &format!("/v1/runs/{run2_id}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": WORKER })),
+        )
+        .await;
+    assert_eq!((code, err.as_str()), (409, "claim_refused"), "{v}");
+    assert!(
+        v["message"].as_str().unwrap().contains("doing")
+            && v["message"].as_str().unwrap().contains(OUTSIDER),
+        "{v}"
+    );
+    let run2_after = t
+        .ok("GET", &format!("/v1/runs/{run2_id}"), None, None)
+        .await;
+    assert_eq!(run2_after["state"], json!("cancelled"));
+    let detail2 = t.ok("GET", &format!("/v1/tasks/{task2}"), None, None).await;
+    let cancelled_ev2 = detail2["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["type"] == "run_cancelled" && e["payload"]["run_id"] == run2_id)
+        .expect("Trail Rule run_cancelled event recorded on task2");
+    assert_eq!(cancelled_ev2["payload"]["from"], json!("starting"));
+    assert_eq!(cancelled_ev2["payload"]["attempted_to"], json!("running"));
+    assert_eq!(cancelled_ev2["payload"]["task_status"], json!("doing"));
+    assert_eq!(cancelled_ev2["payload"]["task_owner"], json!(OUTSIDER));
+
+    // 3. `leased -> starting` on an `open` task owned by a live other agent is rejected and
+    //    auto-cancelled, whereas an `open` task with a stale owner is allowed.
+    let live_owner = "t3:outsider2";
+    t.register(live_owner, Some(REPO), None).await;
+    let task3 = t
+        .task(live_owner, "factory", "Open task with live owner")
+        .await;
+    t.state
+        .db()
+        .write(
+            || t.state.now(),
+            t.state.settings(),
+            |cx| {
+                cx.db.execute(
+                    "UPDATE tasks SET owner = ?2 WHERE id = ?1",
+                    rusqlite::params![task3, live_owner],
+                )?;
+                Ok(())
+            },
+        )
+        .unwrap();
+    let run3_live = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            Some(DISPATCH_MAC),
+            Some(json!({
+                "board": "factory",
+                "task_id": task3,
+                "kind": "worker",
+                "origin": "managed",
+                "device": "mac",
+                "runner": "acp",
+                "state": "leased",
+            })),
+        )
+        .await;
+    let run3_live_id = run3_live["id"].as_str().unwrap().to_owned();
+    let (code, err, v) = t
+        .fail(
+            "PATCH",
+            &format!("/v1/runs/{run3_live_id}"),
+            None,
+            Some(json!({ "state": "starting" })),
+        )
+        .await;
+    assert_eq!((code, err.as_str()), (409, "claim_refused"), "{v}");
+    assert_eq!(
+        t.ok("GET", &format!("/v1/runs/{run3_live_id}"), None, None)
+            .await["state"],
+        json!("cancelled")
+    );
+
+    // Advance past owner_stale_after_secs (24h): now `task3`'s owner is stale, so a fresh
+    // managed worker run transitions `leased -> starting` cleanly.
+    t.advance(TimeDelta::hours(25));
+    let run3_stale = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            Some(DISPATCH_MAC),
+            Some(json!({
+                "board": "factory",
+                "task_id": task3,
+                "kind": "worker",
+                "origin": "managed",
+                "device": "mac",
+                "runner": "acp",
+                "state": "leased",
+            })),
+        )
+        .await;
+    let run3_stale_id = run3_stale["id"].as_str().unwrap().to_owned();
+    let started = t
+        .ok(
+            "PATCH",
+            &format!("/v1/runs/{run3_stale_id}"),
+            None,
+            Some(json!({ "state": "starting" })),
+        )
+        .await;
+    assert_eq!(started["state"], json!("starting"));
+
+    // 4. Fast ACP worker path: if the run's OWN preassigned `agent_id` already claimed the
+    //    task into `doing` before `starting -> running`, the transition succeeds.
+    t.register(WORKER, Some(REPO), None).await;
+    let task4 = t
+        .task(WORKER, "factory", "Fast ACP worker claims early")
+        .await;
+    let run4 = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            Some(DISPATCH_MAC),
+            Some(json!({
+                "board": "factory",
+                "task_id": task4,
+                "kind": "worker",
+                "origin": "managed",
+                "device": "mac",
+                "runner": "acp",
+                "state": "leased",
+            })),
+        )
+        .await;
+    let run4_id = run4["id"].as_str().unwrap().to_owned();
+    t.ok(
+        "PATCH",
+        &format!("/v1/runs/{run4_id}"),
+        None,
+        Some(json!({ "state": "starting", "agent_id": WORKER })),
+    )
+    .await;
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{task4}/claim"),
+        Some(WORKER),
+        Some(json!({ "agent": WORKER })),
+    )
+    .await;
+    let running4 = t
+        .ok(
+            "PATCH",
+            &format!("/v1/runs/{run4_id}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": WORKER })),
+        )
+        .await;
+    assert_eq!(running4["state"], json!("running"));
+    assert_eq!(running4["agent_id"], json!(WORKER));
+}

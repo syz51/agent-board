@@ -13021,3 +13021,314 @@ async fn non_proposer_can_clear_proposal_on_auto_false_after_verdict_accept() {
     assert_eq!(cleared_blocked["status"], json!("blocked"));
     assert_eq!(cleared_blocked["ready"], json!(false));
 }
+
+#[tokio::test]
+async fn claim_refused_while_managed_worker_run_is_active_and_allows_assigned_worker() {
+    let t = T::new();
+    t.board("factory", &[REPO]).await;
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/factory",
+            Some(json!({ "parallel_tasks": 4 })),
+        )
+        .await;
+    assert!(s.is_success(), "{v}");
+    t.register(A, Some(REPO), None).await;
+    t.register(B, Some(REPO), None).await;
+    t.register(C, Some(REPO), None).await;
+    let worker = "t3:managed-worker";
+    t.register(worker, Some(REPO), None).await;
+    let dispatch = "dispatch:mac";
+    t.register(dispatch, None, None).await;
+
+    // 1. Open auto task with an active managed worker run in `leased` (agent_id=None).
+    let task_id = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Race-prone open task",
+                "auto": true,
+            }),
+        )
+        .await;
+    let run = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            Some(dispatch),
+            Some(json!({
+                "board": "factory",
+                "task_id": task_id,
+                "kind": "worker",
+                "origin": "managed",
+                "device": "mac",
+                "runner": "t3",
+                "state": "leased",
+            })),
+        )
+        .await;
+    let run_id = run["id"].as_str().unwrap().to_owned();
+
+    // Interactive agent A cannot claim while managed worker run is `leased`.
+    let (s, v) = t.claim(A, &task_id).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (409, Some("claim_refused")),
+        "{v}"
+    );
+    let msg = v["message"].as_str().unwrap();
+    let next = v["next"].as_str().unwrap();
+    assert!(msg.starts_with("claim refused:"), "{msg}");
+    assert!(
+        msg.contains(&run_id) && msg.contains("mac") && msg.contains("leased"),
+        "{msg}"
+    );
+    assert!(
+        next.contains(&run_id) && next.contains("mac") && next.contains("board run cancel"),
+        "{next}"
+    );
+    assert_eq!(t.get_task(&task_id).await["status"], json!("open"));
+
+    // Expected refusal: recorded in claim_refusals (Trail Rule), zero api_errors noise.
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM api_errors"),
+        0,
+        "claim_refused for active managed worker must be treated as expected error"
+    );
+
+    // 2. Transition `leased -> starting` (still agent_id=None, T3 pre-spawn window).
+    t.ok(
+        "PATCH",
+        &format!("/v1/runs/{run_id}"),
+        None,
+        Some(json!({ "state": "starting" })),
+    )
+    .await;
+    let (s, v) = t.claim(A, &task_id).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (409, Some("claim_refused")),
+        "{v}"
+    );
+    assert!(v["message"].as_str().unwrap().contains("starting"), "{v}");
+
+    // 3. Transition `starting -> running` with assigned worker agent_id.
+    t.ok(
+        "PATCH",
+        &format!("/v1/runs/{run_id}"),
+        None,
+        Some(json!({ "state": "running", "agent_id": worker })),
+    )
+    .await;
+    // Unrelated interactive agent A is STILL refused before `worker` claims.
+    let (s, v) = t.claim(A, &task_id).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (409, Some("claim_refused")),
+        "{v}"
+    );
+    assert!(v["message"].as_str().unwrap().contains(worker), "{v}");
+
+    // The assigned managed worker itself CAN claim the task.
+    let (s, claimed) = t.claim(worker, &task_id).await;
+    assert_eq!(s.as_u16(), 200, "{claimed}");
+    assert_eq!(claimed["status"], json!("doing"));
+    assert_eq!(claimed["owner"], json!(worker));
+
+    // 4. `accept=true` claim path and `approved-accept(claim=true)` also refuse when an
+    //    active managed worker run holds the task, leaving the proposal open and auto=false.
+    let prop_id = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Proposal: Guard accept=true claim race",
+                "body": "Proposal: should not accept while managed worker is active",
+                "auto": false,
+            }),
+        )
+        .await;
+    let prop_run = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            Some(dispatch),
+            Some(json!({
+                "board": "factory",
+                "task_id": prop_id,
+                "kind": "worker",
+                "origin": "managed",
+                "device": "mac",
+                "runner": "acp",
+                "state": "leased",
+            })),
+        )
+        .await;
+    let prop_run_id = prop_run["id"].as_str().unwrap().to_owned();
+
+    let (code, err, v) = t
+        .fail(
+            "POST",
+            &format!("/v1/tasks/{prop_id}/claim"),
+            Some(B),
+            Some(json!({
+                "agent": B,
+                "accept": true,
+                "verdict": "valid proposal"
+            })),
+        )
+        .await;
+    assert_eq!((code, err.as_str()), (409, "claim_refused"), "{v}");
+    assert!(v["message"].as_str().unwrap().contains(&prop_run_id), "{v}");
+    let prop_after = t.get_task(&prop_id).await;
+    assert_eq!(prop_after["status"], json!("open"));
+    assert_eq!(prop_after["auto"], json!(false));
+
+    let created = t
+        .as_user(
+            "POST",
+            "/v1/admin/devices",
+            Some(json!({ "name": "mac-approver-race", "approver": true })),
+        )
+        .await;
+    assert!(created.0.is_success(), "{created:?}");
+    let approver_bearer = format!("Bearer {}", created.1["token"].as_str().unwrap());
+    let approver_b = [
+        ("authorization", approver_bearer.as_str()),
+        ("x-board-agent", B),
+    ];
+    let (s, v) = t
+        .send(
+            "POST",
+            &format!("/v1/tasks/{prop_id}/approved-accept"),
+            &approver_b,
+            Some(json!({
+                "said": "accept and claim it",
+                "claim": true,
+            })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (409, Some("claim_refused")),
+        "{v}"
+    );
+    assert!(v["message"].as_str().unwrap().contains(&prop_run_id), "{v}");
+
+    // 5. Open task with a stale owner and a leased managed worker run also refuses `take`.
+    let stale_task = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Stale-owned open task",
+                "auto": true,
+            }),
+        )
+        .await;
+    t.state
+        .db()
+        .write(
+            || t.state.now(),
+            t.state.settings(),
+            |cx| {
+                cx.db.execute(
+                    "UPDATE tasks SET owner = ?2 WHERE id = ?1",
+                    rusqlite::params![stale_task, C],
+                )?;
+                Ok(())
+            },
+        )
+        .unwrap();
+    // Advance past owner_stale_after_secs (24h).
+    t.advance(TimeDelta::hours(25));
+    // Keep A and B fresh after clock advance.
+    t.register(A, Some(REPO), None).await;
+    t.register(B, Some(REPO), None).await;
+    let stale_run = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            Some(dispatch),
+            Some(json!({
+                "board": "factory",
+                "task_id": stale_task,
+                "kind": "worker",
+                "origin": "managed",
+                "device": "mac",
+                "runner": "acp",
+                "state": "leased",
+            })),
+        )
+        .await;
+    let stale_run_id = stale_run["id"].as_str().unwrap().to_owned();
+    let (code, err, v) = t
+        .fail(
+            "POST",
+            &format!("/v1/tasks/{stale_task}/take"),
+            Some(A),
+            Some(json!({ "agent": A })),
+        )
+        .await;
+    assert_eq!((code, err.as_str()), (409, "claim_refused"), "{v}");
+    assert!(
+        v["message"].as_str().unwrap().contains(&stale_run_id),
+        "{v}"
+    );
+
+    // 6. Once the managed worker run is cancelled, interactive claim succeeds.
+    t.ok(
+        "PATCH",
+        &format!("/v1/runs/{stale_run_id}"),
+        None,
+        Some(json!({ "state": "cancelled", "reason": "yielded" })),
+    )
+    .await;
+    let (s, claimed_after_cancel) = t.claim(A, &stale_task).await;
+    assert_eq!(s.as_u16(), 200, "{claimed_after_cancel}");
+    assert_eq!(claimed_after_cancel["owner"], json!(A));
+
+    // 7. Non-worker managed runs (e.g. review) do not block task claims.
+    let review_task = t.task(A, "factory", "Task with non-worker run").await;
+    t.ok(
+        "POST",
+        "/v1/runs",
+        Some(dispatch),
+        Some(json!({
+            "board": "factory",
+            "task_id": review_task,
+            "kind": "review",
+            "origin": "managed",
+            "device": "mac",
+            "runner": "acp",
+            "state": "leased",
+        })),
+    )
+    .await;
+    let (s, claimed_non_worker) = t.claim(B, &review_task).await;
+    assert_eq!(s.as_u16(), 200, "{claimed_non_worker}");
+
+    // Trail Rule: verify claim_refusals captured all refusals with exact run ids.
+    let refusals: Vec<(String, String, String, String)> = t
+        .state
+        .db()
+        .read(t.state.now(), t.state.settings(), |cx| {
+            let mut stmt = cx
+                .db
+                .prepare("SELECT task, agent, cause, kind FROM claim_refusals ORDER BY id")?;
+            let out = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(out)
+        })
+        .unwrap();
+    assert_eq!(refusals.len(), 6, "{refusals:?}");
+    assert!(refusals[0].2.contains(&run_id) && refusals[0].3 == "refused");
+    assert!(refusals[1].2.contains("starting") && refusals[1].3 == "refused");
+    assert!(refusals[2].2.contains(worker) && refusals[2].3 == "refused");
+    assert!(refusals[3].2.contains(&prop_run_id) && refusals[3].3 == "refused");
+    assert!(refusals[4].2.contains(&prop_run_id) && refusals[4].3 == "refused");
+    assert!(refusals[5].2.contains(&stale_run_id) && refusals[5].3 == "take_refused");
+}
