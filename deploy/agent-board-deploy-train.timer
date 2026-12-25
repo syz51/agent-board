@@ -1,0 +1,10 @@
+[Unit]
+Description=Batch-deploy merged agent-board commits on main every 6 hours
+
+[Timer]
+OnCalendar=00/6:00:00
+RandomizedDelaySec=300
+Persistent=true
+
+[Install]
+WantedBy=timers.target

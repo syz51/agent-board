@@ -1290,17 +1290,13 @@ async fn pull_dispatch_done_or_dropped_task_with_failed_or_cancelled_run_skips_e
     git_ok(&spawn_done.workdir, &["commit", "-m", "completed work"]);
     git_ok(&spawn_done.workdir, &["push", "-u", "origin", &branch_done]);
 
-    let claimed_done = h
-        .user_client()
-        .task_action(&task_done, "claim")
-        .await
-        .unwrap();
+    let cur_done = h.user_client().task(&task_done).await.unwrap().task;
     h.user_client()
         .done(
             &task_done,
             &DoneTask {
                 agent: "t3:admin".parse().unwrap(),
-                version: claimed_done.version,
+                version: cur_done.version,
                 evidence: vec![NewEvidence {
                     kind: EvidenceKind::Check,
                     value: "cargo test".to_owned(),

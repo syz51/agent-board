@@ -2232,6 +2232,7 @@ pub(crate) fn claim(
                 },
             ));
         }
+        check_active_managed_worker_run(cx, id, agent, "claim")?;
         if let Some(ask) = open_ask(cx, id)? {
             return Err(bad_transition(
                 format!("{id} waits on ask #{ask}, so claiming does not accept or start it"),
@@ -2379,6 +2380,7 @@ pub(crate) fn claim(
     if matches!(task.status, TaskStatus::Review | TaskStatus::Blocked)
         && (owned_by_me || task.owner.is_none())
     {
+        check_active_managed_worker_run(cx, id, agent, "claim")?;
         return resume(cx, &task, agent, override_limit);
     }
     // Left: a closed task, or one in progress whose owner is stale.
@@ -2403,6 +2405,7 @@ pub(crate) fn claim(
     if is_unaccepted_proposal(&task) {
         return Err(unaccepted_proposal(id));
     }
+    check_active_managed_worker_run(cx, id, agent, "claim")?;
     check_blockers_done(cx, &task, agent)?;
     check_not_before(cx, &task)?;
     check_wait_for_device(&task)?;
@@ -2659,6 +2662,7 @@ pub(crate) fn take(cx: &mut Ctx<'_>, id: &TaskId, agent: &AgentId, by_user: bool
             },
         ));
     }
+    check_active_managed_worker_run(cx, id, agent, "take")?;
     let status = match task.status {
         TaskStatus::Blocked => TaskStatus::Blocked,
         _ => TaskStatus::Doing,
@@ -2993,6 +2997,7 @@ pub(crate) fn approved_accept(
                 "pick another task from ready (task_list ready=true)".to_owned(),
             ));
         }
+        check_active_managed_worker_run(cx, id, agent, "claim")?;
         if let Some(ask) = open_ask(cx, id)? {
             return Err(bad_transition(
                 format!("{id} still waits on open ask #{ask}"),
@@ -3352,6 +3357,51 @@ fn has_live_managed_run(cx: &Ctx<'_>, task: &Task, owner: &AgentId) -> Result<bo
         params![task.id.as_str(), owner.as_str()],
         |r| r.get(0),
     )?)
+}
+
+/// Refuses claiming or taking `id` when an active managed worker run
+/// (`origin = 'managed'`, `kind = 'worker'`, `state IN ('leased', 'starting', 'running')`)
+/// holds `id` without belonging to `agent` (`agent_id IS NULL OR agent_id != agent`).
+/// Prevents interactive agents from racing a daemon-leased worker during its
+/// `leased`/`starting` window before the spawned worker calls `claim`.
+fn check_active_managed_worker_run(
+    cx: &Ctx<'_>,
+    id: &TaskId,
+    agent: &AgentId,
+    action: &str,
+) -> Result<()> {
+    let active: Option<(String, String, String, Option<String>)> = cx
+        .db
+        .query_row(
+            "SELECT id, state, device, agent_id FROM runs \
+             WHERE origin = 'managed' \
+               AND kind = 'worker' \
+               AND task_id = ?1 \
+               AND state IN ('leased', 'starting', 'running') \
+               AND (agent_id IS NULL OR agent_id != ?2) \
+             ORDER BY updated_at DESC, id DESC LIMIT 1",
+            params![id.as_str(), agent.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    if let Some((run_id, run_state, device, run_agent)) = active {
+        let who = match run_agent.as_deref() {
+            Some(a) => format!(" ({a})"),
+            None => String::new(),
+        };
+        return Err(refused(
+            format!(
+                "{action} refused: managed worker run {run_id}{who} on {device} is already \
+                 {run_state} for {id}"
+            ),
+            format!(
+                "pick another task from ready (task_list ready=true), or wait for {run_id} on \
+                 {device} to finish or cancel it (`board run cancel {run_id}`) before claiming \
+                 {id}"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Whether `agent` is a `dispatch:` agent or is currently executing any active
@@ -4499,6 +4549,9 @@ fn update_inner(
         .filter(|_| to == TaskStatus::Doing && (from != to || owner != task.owner))
     {
         let entering_doing = from != TaskStatus::Doing;
+        if entering_doing && !by_user {
+            check_active_managed_worker_run(cx, id, worker, "claim")?;
+        }
         let board = if entering_doing && !override_limit {
             Some(get_board_uncounted(cx, &task.board)?)
         } else {

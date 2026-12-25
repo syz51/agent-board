@@ -29,7 +29,11 @@ dispatcher starts you when nothing ready is marked `auto` and nothing is in prog
    when unsure). File each as a proposal (`board add --proposal=true --auto false` /
    `task_add` with `proposal=true`, `auto=false`, a body starting `Proposal:` with the
    problem, the evidence, the change and its size S, M or L, and a priority). Verdict judges
-   review them; only accepted ones become `auto`.
+   review them; only accepted ones become `auto`. Never file routine per-PR deploy or
+   CLI-install proposals for `agent-board` (e.g. `Deploy agent-board main ...`) merely
+   because live hosts lag `origin/main`: routine fleet rollouts run in the batched deploy
+   train (`deploy/deploy-train.sh` / `deploy/upgrade.sh --yes --ci main`) unless a merged
+   change explicitly requires a one-off live migration or manual config edit.
 5. Work that needs a decision only the user can make is filed too: a change of goal or
    product direction, spending, anything outside the goal. Ask about it and set it
    `blocked` until the answer.

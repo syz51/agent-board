@@ -1937,6 +1937,10 @@ pub struct Daemon<T: T3 + 'static> {
     /// The threads with a run in progress on this device, read from T3 at most once in a
     /// reconcile, when a board first wants a slot; `None` before that.
     running: Option<device::Running>,
+    /// Last non-owner idle local `t3:` agent checked by [`Self::reconcile_local_t3_agents_budgeted`],
+    /// used to rotate across passes so live interactive idle threads cannot starve older finished
+    /// threads (`agent-board-1023`).
+    local_t3_idle_non_owner_cursor: Option<AgentId>,
 }
 
 impl<T: T3 + 'static> Daemon<T> {
@@ -2063,6 +2067,7 @@ impl<T: T3 + 'static> Daemon<T> {
             reachability: Arc::new(ServerReachability::new()),
             last_pass: None,
             running: None,
+            local_t3_idle_non_owner_cursor: None,
         }
     }
 
@@ -8476,15 +8481,19 @@ impl<T: T3 + 'static> Daemon<T> {
     }
 
     /// Reconciles local `t3:` interactive agents registered on this device against T3's live
-    /// thread status so interrupted, archived, or deleted T3 threads transition to `ended` or
-    /// `idle` promptly instead of waiting `owner_left_secs` (1 hour) for server-side
-    /// `end_unseen`.
+    /// thread status so interrupted, settled, archived, deleted, or worktree-removed T3 threads
+    /// transition to `ended` or `idle` promptly instead of waiting `owner_left_secs` (1 hour)
+    /// for server-side `end_unseen`.
     ///
-    /// Covers both:
+    /// Covers:
     /// - Local `t3:` agents currently marked `running` on the server (excluding active managed
     ///   runs tracked by this daemon).
-    /// - Local `t3:` agents currently marked `idle` that still own an open/active task
-    ///   (`doing`/`review`/`blocked`) and have since been archived or deleted in T3.
+    /// - Local `t3:` agents currently marked `idle` that still own an active task
+    ///   (`doing`/`review`/`blocked`), prioritized ahead of non-owner idle agents.
+    /// - Remaining non-paused, non-managed local `t3:` agents currently marked `idle` without an
+    ///   active task (e.g. finished workers whose tasks are `done`/`dropped` or interactive
+    ///   threads), rotated across passes within `LOCAL_T3_SYNC_LIMIT` and `LOCAL_T3_SYNC_BUDGET`
+    ///   so live interactive threads cannot starve older finished threads.
     pub async fn reconcile_local_t3_agents(&mut self, now: Timestamp) -> usize {
         const LOCAL_T3_SYNC_BUDGET: Duration = Duration::from_secs(10);
         let deadline = tokio::time::Instant::now() + LOCAL_T3_SYNC_BUDGET;
@@ -8570,7 +8579,7 @@ impl<T: T3 + 'static> Daemon<T> {
             .iter()
             .map(|a| (a.id.clone(), a.native_ids.get("t3_parent").cloned(), true))
             .collect();
-        let mut candidates: Vec<Agent> = running_agents
+        let mut candidates: Vec<(Agent, bool)> = running_agents
             .into_iter()
             .filter(|a| {
                 a.device == self.ctx.device
@@ -8578,15 +8587,20 @@ impl<T: T3 + 'static> Daemon<T> {
                     && a.id.source() == AgentSource::T3
                     && !self.is_tracked_managed_agent(&a.id)
             })
+            .map(|a| (a, false))
             .collect();
-        let mut seen_ids: BTreeSet<AgentId> = candidates.iter().map(|a| a.id.clone()).collect();
+        let mut seen_ids: BTreeSet<AgentId> =
+            candidates.iter().map(|(a, _)| a.id.clone()).collect();
 
-        // On full reconcile passes, also check `idle` local T3 agents that still own an active
-        // task (`doing`, `review`, or `blocked`) so archiving or settling an idle thread in T3
-        // marks it `ended` promptly too. Fetch `GET /v1/agents?state=idle` first and filter to
-        // local non-paused, non-managed `t3:` agents before issuing owner-filtered task probes,
-        // so devices without local idle T3 agents issue zero task queries and global 200-task
-        // status listings cannot truncate active owners.
+        // On full reconcile passes, also check `idle` local T3 agents: prioritize those owning
+        // an active task (`doing`, `review`, or `blocked`) first, then fill remaining slots
+        // (rotating across passes by agent id) with non-paused, non-managed local idle `t3:`
+        // agents that own no active task so finished workers and settled/archived/deleted/
+        // worktree-removed interactive threads transition to `ended` promptly without live
+        // interactive threads starving older finished threads. Fetch `GET /v1/agents?state=idle`
+        // first and filter before issuing owner-filtered task probes, so devices without local
+        // idle T3 agents issue zero task queries and global 200-task status listings cannot
+        // truncate active owners.
         if include_idle_owners && candidates.len() < LOCAL_T3_SYNC_LIMIT {
             let idle_remaining =
                 sync_deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -8620,21 +8634,35 @@ impl<T: T3 + 'static> Daemon<T> {
                         local_idle.sort_by(|a, b| {
                             b.last_seen.cmp(&a.last_seen).then_with(|| a.id.cmp(&b.id))
                         });
-                        for info in local_idle {
+                        let mut non_owner_idle: Vec<Agent> = Vec::new();
+                        // Reserve at least half of the remaining sync budget for T3 thread
+                        // checks and state updates so a large idle backlog cannot spend the
+                        // whole budget on owner-task probes and sync zero threads.
+                        let probe_remaining =
+                            sync_deadline.saturating_duration_since(tokio::time::Instant::now());
+                        let probe_deadline = tokio::time::Instant::now() + probe_remaining / 2;
+                        let mut local_idle_iter = local_idle.into_iter();
+                        while let Some(info) = local_idle_iter.next() {
                             if candidates.len() >= LOCAL_T3_SYNC_LIMIT {
-                                break;
-                            }
-                            let remaining = sync_deadline
-                                .saturating_duration_since(tokio::time::Instant::now());
-                            if remaining.is_zero() {
-                                tracing::debug!(
-                                    "local T3 idle-owner probe reached its {}s budget; deferring remaining checks",
-                                    LOCAL_T3_SYNC_BUDGET.as_secs()
-                                );
                                 break;
                             }
                             if !seen_ids.insert(info.id.clone()) {
                                 continue;
+                            }
+                            let remaining = probe_deadline
+                                .saturating_duration_since(tokio::time::Instant::now());
+                            if remaining.is_zero() {
+                                tracing::debug!(
+                                    "local T3 idle-owner probe reached its half-budget ({}s total); deferring remaining probes to rotated idle checks",
+                                    LOCAL_T3_SYNC_BUDGET.as_secs()
+                                );
+                                non_owner_idle.push(info);
+                                for rest in local_idle_iter {
+                                    if seen_ids.insert(rest.id.clone()) {
+                                        non_owner_idle.push(rest);
+                                    }
+                                }
+                                break;
                             }
                             let query = TaskQuery {
                                 owner: Some(info.id.clone()),
@@ -8654,7 +8682,9 @@ impl<T: T3 + 'static> Daemon<T> {
                                                     | TaskStatus::Blocked
                                             )
                                     }) {
-                                        candidates.push(info);
+                                        candidates.push((info, false));
+                                    } else {
+                                        non_owner_idle.push(info);
                                     }
                                 }
                                 Ok(Err(err)) => {
@@ -8662,14 +8692,44 @@ impl<T: T3 + 'static> Daemon<T> {
                                         "checking active tasks for idle local T3 agent {}: {err:#}",
                                         info.id
                                     );
+                                    non_owner_idle.push(info);
                                 }
                                 Err(_) => {
                                     tracing::debug!(
-                                        "local T3 idle-owner probe reached its {}s budget; deferring remaining checks",
+                                        "local T3 idle-owner probe reached its half-budget ({}s total); deferring remaining probes to rotated idle checks",
                                         LOCAL_T3_SYNC_BUDGET.as_secs()
                                     );
+                                    non_owner_idle.push(info);
+                                    for rest in local_idle_iter {
+                                        if seen_ids.insert(rest.id.clone()) {
+                                            non_owner_idle.push(rest);
+                                        }
+                                    }
                                     break;
                                 }
+                            }
+                        }
+                        if candidates.len() < LOCAL_T3_SYNC_LIMIT {
+                            if non_owner_idle.is_empty() {
+                                self.local_t3_idle_non_owner_cursor = None;
+                            } else {
+                                non_owner_idle.sort_by(|a, b| a.id.cmp(&b.id));
+                                let start = self.local_t3_idle_non_owner_cursor.as_ref().map_or(
+                                    0,
+                                    |cursor| {
+                                        let idx =
+                                            non_owner_idle.partition_point(|a| &a.id <= cursor);
+                                        if idx >= non_owner_idle.len() { 0 } else { idx }
+                                    },
+                                );
+                                non_owner_idle.rotate_left(start);
+                                let remaining_slots = LOCAL_T3_SYNC_LIMIT - candidates.len();
+                                candidates.extend(
+                                    non_owner_idle
+                                        .into_iter()
+                                        .take(remaining_slots)
+                                        .map(|agent| (agent, true)),
+                                );
                             }
                         }
                     }
@@ -8687,7 +8747,7 @@ impl<T: T3 + 'static> Daemon<T> {
         }
 
         let mut synced = 0usize;
-        for agent in candidates.into_iter().take(LOCAL_T3_SYNC_LIMIT) {
+        for (agent, is_non_owner_idle) in candidates.into_iter().take(LOCAL_T3_SYNC_LIMIT) {
             let remaining = sync_deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 tracing::debug!(
@@ -8701,7 +8761,12 @@ impl<T: T3 + 'static> Daemon<T> {
             let info = match tokio::time::timeout(check_timeout, self.t3.thread_info(thread_id))
                 .await
             {
-                Ok(Ok(info)) => info,
+                Ok(Ok(info)) => {
+                    if is_non_owner_idle {
+                        self.local_t3_idle_non_owner_cursor = Some(agent.id.clone());
+                    }
+                    info
+                }
                 Ok(Err(err)) => {
                     tracing::debug!(
                         "checking local T3 thread {thread_id}: {err:#}; stopping T3 sync for this pass"

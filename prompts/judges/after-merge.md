@@ -7,7 +7,12 @@ merge.
    and the dispatcher's merged note (PR URL and merge commit) from the pre-packed context
    below (only call `board show` / `task_show --detailed` if omitted).
 2. Deploy or install the merged fix when a left check requires it, using the repository's
-   documented route. When assigned multiple tasks in one deploy train, deploy, build, or
+   documented route. Routine `agent-board` fleet deploys run outside per-PR `after-merge`
+   judges via the batched deploy train (`deploy/deploy-train.sh` /
+   `deploy/upgrade.sh --yes --ci main`); `agent-board` enters `after-merge` only for an
+   explicit one-off live migration, manual config edit, live post-deploy check, or
+   deploy-train failure fallback. Do not file separate per-PR `Deploy agent-board-*`
+   follow-up tasks. When assigned multiple tasks in one deploy train, deploy, build, or
    swap the repository once at the newest merged commit covering all assigned tasks, then
    verify each task's `after merge:` checks against that single deploy and post `review: pass`
    on every covered task. For `agent-board`, run

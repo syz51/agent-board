@@ -5,15 +5,16 @@
 2. Verify every acceptance check; never trust the worker alone. If PR metadata shows
    `checks: passed (<names>)` on exact `headRefOid` (`git rev-parse HEAD`), inspect the
    diff without re-running the entire CI test suite locally—run targeted checks for gaps
-   (or if CI is `none`/pending/failed or `headRefOid` differs). Post-merge checks
-   (deploy/install) are not failures: add `after merge: <check>` each (batched into a
-   deploy train). Never emit `after merge:` for work already delegated to a blocked child
+   (or if CI didn't pass on `headRefOid`). Post-merge deploy/install
+   checks aren't failures: add `after merge: <check>` each (batched in a deploy train).
+   Never emit `after merge:` for work already delegated to a blocked child
    task (deadlocks parent/child—pass to unblock), routine `agent-board` fleet deploys
-   (batched explicitly via `deploy/upgrade.sh --yes --ci main`; tasks close on PR merge
-   unless the task explicitly asks for a live post-deploy check), routine automatic
-   `dotfiles` / `config-sync` pulls (scheduled `git pull --ff-only`; omit unless an
-   install/reload/live check is needed), or disruptive actions requiring
-   quitting/restarting T3 Code while unrelated threads are active (track separately).
+   (batched via `deploy/deploy-train.sh` / `deploy/upgrade.sh --yes --ci main`; no per-PR
+   `Deploy agent-board-*` tasks—close on merge unless a live migration, config edit, or
+   explicit live check is required), routine automatic `dotfiles` / `config-sync` pulls
+   (scheduled `git pull --ff-only`; omit unless install/reload/live check needed), or
+   disruptive actions requiring quitting/restarting T3 Code while unrelated threads are
+   active (track separately).
 3. Each noted finding must be covered, done, or declined with a reason; a missed one fails
    review. Verdict-cut parts need a holding task or drop: file a part with neither yourself
    without failing; contest a mistaken drop with an atomic proposal + proof. A result that
@@ -37,8 +38,8 @@
 
 - Add a `finding` note per failed check (what + output), a `decision` note starting
   `review: fail` naming them, and set task `open`.
-- After two `review: fail` notes, fix it here instead of failing again: push to PR branch
-  (or open a follow-up PR if merged), rerun checks, and post `review: pass` naming your fix.
+- After two `review: fail` notes, fix it here instead of failing again: push/open a
+  follow-up PR, rerun checks, and post `review: pass` naming your fix.
 
 ## Revisits
 
@@ -49,5 +50,5 @@
   (e.g. <=2 errors/week), and measurement cmd if not an API error.
 - Max 1/fix and 3 open/board (`board ls --board <board> --open --search "Revisit:"`); past
   3, append watch (task + deploy time) to the soonest open revisit and note its id.
-- Shipped adjustments get a new revisit naming the prior one; a second consecutive
-  adjustment of one value goes to the user (`ask_user`).
+- Shipped tweaks get a new revisit naming the prior one; a 2nd consecutive tweak of one
+  value goes to the user (`ask_user`).

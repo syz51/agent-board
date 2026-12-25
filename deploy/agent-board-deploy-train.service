@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the deterministic batched agent-board fleet deploy train
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/agent-board/deploy/deploy-train.sh main
+# Exit 0 = clean deploy or already current; exit 3 = reachable hosts upgraded (offline SSH device skipped);
+# exit 75 = transient server upgrade lock contention (will retry on next timer tick).
+SuccessExitStatus=0 3 75
