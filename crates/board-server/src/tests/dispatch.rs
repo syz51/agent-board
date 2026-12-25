@@ -19945,7 +19945,7 @@ async fn non_t3_llm_runners_dispatch_replay_and_pathology_use_capability_classif
     assert_eq!(s, 200, "{v}");
     let summary = t
         .state
-        .write(|cx| crate::ops::pathology::sweep_pathologies(cx))
+        .write(crate::ops::pathology::sweep_pathologies)
         .await
         .unwrap();
     assert!(

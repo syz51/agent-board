@@ -2400,7 +2400,7 @@ async fn non_resumable_non_t3_managed_runs_settle_agents_to_ended_while_t3_settl
             .unwrap();
         let settled = t
             .state
-            .write(|cx| crate::ops::runs::sweep_finished_managed_agents(cx))
+            .write(crate::ops::runs::sweep_finished_managed_agents)
             .await
             .unwrap();
         assert_eq!(settled, 1, "runner={runner}");
