@@ -846,3 +846,241 @@ async fn interactive_runs_record_token_usage_from_stop_session_end_and_end_unsee
     assert_eq!(stats["reasoning_tokens_total"], 430, "{stats}");
     assert_eq!(stats["tokens_by_kind"]["interactive"]["runs"], 2, "{stats}");
 }
+
+#[tokio::test]
+async fn script_agents_operate_without_interactive_runs_or_telemetry() {
+    let t = T::new();
+    t.board("factory", &[REPO]).await;
+
+    const SCRIPT_SYNC: &str = "script:config-sync";
+    const SCRIPT_FRICTION: &str = "script:factory-friction-mac-pro";
+    const SCRIPT_LONG: &str = "script:deterministic-scheduled-script-with-a-very-long-name-123456";
+
+    // 1. Register short and >40-char script agents.
+    let sync_agent = t
+        .ok(
+            "POST",
+            "/v1/agents",
+            Some(SCRIPT_SYNC),
+            Some(json!({
+                "id": SCRIPT_SYNC,
+                "runtime": "claude",
+                "device": "mac",
+                "repo": REPO,
+                "cwd": "/tmp/dotfiles",
+            })),
+        )
+        .await;
+    assert_eq!(sync_agent["handle"], SCRIPT_SYNC);
+
+    let friction_agent = t
+        .ok(
+            "POST",
+            "/v1/agents",
+            Some(SCRIPT_FRICTION),
+            Some(json!({
+                "id": SCRIPT_FRICTION,
+                "runtime": "claude",
+                "device": "mac",
+                "repo": REPO,
+            })),
+        )
+        .await;
+    assert_eq!(friction_agent["handle"], SCRIPT_FRICTION);
+
+    let long_agent = t
+        .ok(
+            "POST",
+            "/v1/agents",
+            Some(SCRIPT_LONG),
+            Some(json!({
+                "id": SCRIPT_LONG,
+                "runtime": "claude",
+                "device": "mac",
+                "repo": REPO,
+            })),
+        )
+        .await;
+    let long_handle = long_agent["handle"].as_str().unwrap();
+    assert!(
+        long_handle.starts_with("script:") && long_handle.len() < SCRIPT_LONG.len(),
+        "long script id should fall back to hashed handle: {long_handle}"
+    );
+
+    // 2. Perform normal script operations: feedback, add, ls, note, claim, done, state updates.
+    let fb = t
+        .ok(
+            "POST",
+            "/v1/feedback",
+            Some(SCRIPT_SYNC),
+            Some(json!({
+                "about": "board",
+                "activity": "operate",
+                "text": "config-sync observed drift",
+            })),
+        )
+        .await;
+    assert_eq!(fb["task"]["created_by"], SCRIPT_SYNC);
+
+    let created = t
+        .ok(
+            "POST",
+            "/v1/tasks",
+            Some(SCRIPT_SYNC),
+            Some(json!({
+                "board": "factory",
+                "agent": SCRIPT_SYNC,
+                "title": "Sync follow-up",
+                "body": "Deterministic check found a missing link.",
+                "auto": false,
+            })),
+        )
+        .await;
+    let task_id = created["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["created_by"], SCRIPT_SYNC);
+
+    let listed = t
+        .ok("GET", "/v1/tasks?board=factory", Some(SCRIPT_SYNC), None)
+        .await;
+    assert!(
+        listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == task_id),
+        "script agent can list tasks: {listed}"
+    );
+
+    let note = t
+        .ok(
+            "POST",
+            &format!("/v1/tasks/{task_id}/notes"),
+            Some(SCRIPT_SYNC),
+            Some(json!({
+                "agent": SCRIPT_SYNC,
+                "kind": "note",
+                "text": "periodic verification note",
+            })),
+        )
+        .await;
+    assert_eq!(note["agent"], SCRIPT_SYNC);
+
+    let claimed = t
+        .ok(
+            "POST",
+            &format!("/v1/tasks/{task_id}/claim"),
+            Some(SCRIPT_SYNC),
+            Some(json!({ "agent": SCRIPT_SYNC })),
+        )
+        .await;
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{task_id}/done"),
+        Some(SCRIPT_SYNC),
+        Some(json!({
+            "agent": SCRIPT_SYNC,
+            "version": claimed["version"],
+            "summary": "Verified by script",
+            "evidence": check(0),
+        })),
+    )
+    .await;
+
+    for state in ["idle", "running", "ended"] {
+        t.ok(
+            "POST",
+            &format!("/v1/agents/{SCRIPT_FRICTION}/state"),
+            Some(SCRIPT_FRICTION),
+            Some(json!({ "state": state, "paused_until": null })),
+        )
+        .await;
+    }
+
+    // 3. Advance past owner_left_secs and sweep end_unseen, then revive SCRIPT_SYNC via touch_agent.
+    t.advance(TimeDelta::hours(2));
+    assert!(t.end_unseen() >= 1);
+
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{task_id}/notes"),
+        Some(SCRIPT_SYNC),
+        Some(json!({
+            "agent": SCRIPT_SYNC,
+            "kind": "note",
+            "text": "revived on next cron tick",
+        })),
+    )
+    .await;
+
+    // 4. Zero interactive runs and zero run_outcomes/telemetry rows across the whole lifecycle.
+    let runs = t.ok("GET", "/v1/runs", None, None).await;
+    assert_eq!(
+        runs.as_array().unwrap().len(),
+        0,
+        "script agents must never upsert interactive runs: {runs}"
+    );
+
+    let stats = t.ok("GET", "/v1/stats/scheduler?days=7", None, None).await;
+    assert_eq!(stats["runs_total"], 0, "{stats}");
+    assert_eq!(stats["runs_with_tokens"], 0, "{stats}");
+    assert!(
+        stats["runs_by_kind"].as_object().unwrap().is_empty(),
+        "no interactive kind should appear in runs_by_kind: {stats}"
+    );
+    assert!(
+        stats.get("tokens_by_kind").is_none(),
+        "no interactive kind should appear in tokens_by_kind: {stats}"
+    );
+
+    // 5. Taskless script agents are excluded from live peer lists in snapshots, while a
+    //    real live peer in the same repo is still shown.
+    t.register(T3_AGENT, Some(REPO), Some("main")).await;
+    t.register(CLAUDE_AGENT, Some(REPO), Some("main")).await;
+    let snap = t
+        .ok(
+            "GET",
+            "/v1/snapshot?board=factory&format=json",
+            Some(T3_AGENT),
+            None,
+        )
+        .await;
+    let snap_text = snap["text"].as_str().unwrap();
+    let json_start = snap_text.find('{').expect("snapshot json object start");
+    let json_end = snap_text.rfind('}').expect("snapshot json object end");
+    let model: Value = serde_json::from_str(&snap_text[json_start..=json_end])
+        .unwrap_or_else(|e| panic!("{e}:\n{snap_text}"));
+    let peers = model["peers"].as_array().unwrap();
+    assert!(
+        !peers
+            .iter()
+            .any(|p| p["handle"].as_str().unwrap_or("").starts_with("script:")),
+        "taskless script agents must not clutter snapshot peers: {peers:?}"
+    );
+    assert!(
+        peers
+            .iter()
+            .any(|p| p["handle"].as_str().unwrap_or("").starts_with("claude:")),
+        "real live peer should still appear in snapshot peers: {peers:?}"
+    );
+
+    // 6. Script agents keep the normal device boundary and never gain dispatch privileges.
+    let (status, code, v) = t
+        .fail(
+            "POST",
+            "/v1/dispatch/claim",
+            Some(SCRIPT_SYNC),
+            Some(json!({
+                "device": "mac",
+                "free_units": 4,
+                "runners": ["acp"],
+                "capabilities": [],
+                "repos": [REPO],
+            })),
+        )
+        .await;
+    assert_eq!(
+        (status, code.as_str()),
+        (403, "forbidden"),
+        "script agent must not gain dispatch:<device> claim privileges: {v}"
+    );
+}

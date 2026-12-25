@@ -34,7 +34,7 @@ One Rust binary, `board`:
 | `board mcp` | Stdio MCP server the agent runtime starts |
 | `board hook <event>` | Hook handler for Claude Code and Codex |
 | `board watch` | Device daemon: starts worker and judge threads, merges reviewed PRs, wakes agents |
-| `board ...` | CLI for you and for scripts |
+| `board ...` | CLI for you and for scripts (non-LLM cron/scripts use `--agent script:<name> --register`) |
 
 The server is meant to run on one host on a private network (Tailscale); every device
 talks to it with its own token.

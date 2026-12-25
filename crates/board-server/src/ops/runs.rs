@@ -2842,9 +2842,9 @@ pub(crate) fn absorb_auto_interactive_runs(
 
 /// Upserts an active `origin = 'interactive'` `Run` for `agent` inside `POST /v1/agents`,
 /// or syncs session metadata onto an existing active `origin = 'managed'` `Run` without
-/// creating a duplicate. Skips `dispatch:<device>` agents.
+/// creating a duplicate. Skips non-LLM agents (`dispatch:<device>`, `script:<name>`).
 pub(crate) fn upsert_for_registered_agent(cx: &mut Ctx<'_>, agent: &Agent) -> Result<()> {
-    if agent.id.source() == AgentSource::Dispatch {
+    if !agent.id.source().tracks_interactive_run() {
         return Ok(());
     }
     let now = cx.now_ms();
@@ -3014,7 +3014,7 @@ pub(crate) fn sync_for_agent_state(
     state: AgentState,
     token_usage: Option<&board_proto::TokenUsage>,
 ) -> Result<()> {
-    if id.source() == AgentSource::Dispatch {
+    if !id.source().tracks_interactive_run() {
         return Ok(());
     }
     if state == AgentState::Ended {
@@ -3106,7 +3106,7 @@ pub(crate) fn end_interactive_for_agent(
     id: &AgentId,
     token_usage: Option<&board_proto::TokenUsage>,
 ) -> Result<()> {
-    if id.source() == AgentSource::Dispatch {
+    if !id.source().tracks_interactive_run() {
         return Ok(());
     }
     let now = cx.now_ms();
@@ -3578,7 +3578,7 @@ fn last_ready_ms_for_run_inner(
 /// Keeps an active `origin = 'interactive'` `Run`'s `task_id` (and `board`) in sync with
 /// `agent`'s current `doing` task whenever tasks are claimed, updated, released, or done.
 pub(crate) fn sync_agent_doing_task(cx: &Ctx<'_>, agent: &AgentId) -> Result<()> {
-    if agent.source() == AgentSource::Dispatch {
+    if !agent.source().tracks_interactive_run() {
         return Ok(());
     }
     let Some(run_id) = active_interactive_run_for_agent(cx, agent)? else {

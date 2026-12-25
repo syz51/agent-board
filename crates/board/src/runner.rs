@@ -111,6 +111,7 @@ fn runner_source_prefix(runner_kind: &str) -> &'static str {
         AgentSource::Opencode => "opencode",
         AgentSource::Antigravity => "antigravity",
         AgentSource::Dispatch => "dispatch",
+        AgentSource::Script => "script",
     }
 }
 

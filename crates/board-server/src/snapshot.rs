@@ -1097,10 +1097,19 @@ fn fill_full(
             }
             let task = peer_task(cx, &peer.id)?;
             // Ephemeral `antigravity:*` subagent handles never fire SessionEnd and pile up
-            // as idle taskless peers; exclude them so real live sessions stay visible.
+            // as idle taskless peers, and non-LLM `script:*` cron jobs are not coding
+            // session peers unless actively holding a non-terminal task; exclude both so
+            // real live sessions stay visible.
             if peer.id.source() == AgentSource::Antigravity
                 && peer.state == AgentState::Idle
                 && task.is_none()
+            {
+                continue;
+            }
+            if peer.id.source() == AgentSource::Script
+                && !task
+                    .as_ref()
+                    .is_some_and(|t| !matches!(t.status, Some("done" | "dropped")))
             {
                 continue;
             }

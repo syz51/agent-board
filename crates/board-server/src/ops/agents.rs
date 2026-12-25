@@ -73,7 +73,9 @@ pub(crate) fn validate_register(req: RegisterAgent) -> Result<Registration> {
 
 /// The handle for a new agent: its source plus the shortest unused hex prefix (at least
 /// four characters) of the SHA-256 of its id. A dispatch agent's handle is its id, which is
-/// short and unique: one per device. Stored, so it never changes.
+/// short and unique: one per device. A script agent keeps `script:<name>` directly when
+/// `<name>` is at most 40 characters and unused, falling back to a hashed `script:<hex>`
+/// handle otherwise. Stored, so it never changes.
 fn new_handle(cx: &Ctx<'_>, id: &AgentId) -> Result<String> {
     let prefix = match id.source() {
         AgentSource::T3 => "t3",
@@ -82,6 +84,14 @@ fn new_handle(cx: &Ctx<'_>, id: &AgentId) -> Result<String> {
         AgentSource::Opencode => "opencode",
         AgentSource::Antigravity => "antigravity",
         AgentSource::Dispatch => return Ok(id.to_string()),
+        AgentSource::Script => {
+            if id.native().len() <= 40
+                && !cx.exists("SELECT 1 FROM agents WHERE handle = ?1", [id.as_str()])?
+            {
+                return Ok(id.to_string());
+            }
+            "script"
+        }
     };
     let digest = hex(&Sha256::digest(id.as_str().as_bytes()));
     for len in 4..=digest.len() {
