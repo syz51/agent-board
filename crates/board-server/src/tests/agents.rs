@@ -1708,6 +1708,59 @@ fn migration_0059_backfills_parent_agent_wakeable_and_telegram_harness_holds() {
             [],
         )
         .unwrap();
+        // Valid 256-char boundary with every allowed native-id character (`A-Za-z0-9._:%-`).
+        let max_valid_parent = format!("A-z_0.9:%-{}", "a".repeat(246));
+        assert_eq!(max_valid_parent.len(), 256);
+        let overlong_parent = "a".repeat(257);
+        for (id, handle, native_ids) in [
+            (
+                "t3:child-max-valid",
+                "t3:ddd1",
+                serde_json::json!({ "t3_parent": max_valid_parent }).to_string(),
+            ),
+            (
+                "t3:child-overlong",
+                "t3:ddd2",
+                serde_json::json!({ "t3_parent": overlong_parent }).to_string(),
+            ),
+            (
+                "t3:child-bad-space",
+                "t3:ddd3",
+                serde_json::json!({ "t3_parent": "bad parent" }).to_string(),
+            ),
+            (
+                "t3:child-bad-slash",
+                "t3:ddd4",
+                serde_json::json!({ "t3_parent": "bad/parent" }).to_string(),
+            ),
+            (
+                "t3:child-bad-unicode",
+                "t3:ddd5",
+                serde_json::json!({ "t3_parent": "parent-é" }).to_string(),
+            ),
+            (
+                "t3:child-bad-glob",
+                "t3:ddd6",
+                serde_json::json!({ "t3_parent": "bad*parent?" }).to_string(),
+            ),
+            (
+                "t3:child-bad-nul",
+                "t3:ddd7",
+                serde_json::json!({ "t3_parent": "good\0bad" }).to_string(),
+            ),
+            (
+                "t3:child-self",
+                "t3:ddd8",
+                serde_json::json!({ "t3_parent": "child-self" }).to_string(),
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO agents (id, handle, runtime, device, role, native_ids, state, last_seen, created_at) \
+                 VALUES (?1, ?2, 'claude', 'mac', 'worker', ?3, 'running', 1000, 1000)",
+                rusqlite::params![id, handle, native_ids],
+            )
+            .unwrap();
+        }
         conn.execute(
             "INSERT INTO telegram_t3_holds (device, project, error, since, last_seen, sent_at) \
              VALUES ('mac', '/work/app', 'not running', 500, 900, 800)",
@@ -1720,12 +1773,38 @@ fn migration_0059_backfills_parent_agent_wakeable_and_telegram_harness_holds() {
     let db = crate::Db::open(&db_path).unwrap();
     let settings = crate::config::Settings::default();
     db.read(super::start(), &settings, |cx| {
+        // Loading all agents must succeed without FromSqlConversionFailure on malformed t3_parent.
+        let all = crate::store::load_agents(cx, "1 = 1", &Vec::new())?;
+        assert_eq!(all.len(), 11);
+
         let child = crate::store::get_agent(cx, &"t3:child-old".parse().unwrap())?;
         assert_eq!(
             child.parent_agent.as_ref().map(|a| a.as_str()),
             Some("t3:parent-old")
         );
         assert_eq!(child.wakeable, Some(true));
+
+        let max_valid = crate::store::get_agent(cx, &"t3:child-max-valid".parse().unwrap())?;
+        assert_eq!(
+            max_valid.parent_agent.as_ref().map(|a| a.as_str()),
+            Some(format!("t3:A-z_0.9:%-{}", "a".repeat(246)).as_str())
+        );
+
+        for rejected in [
+            "t3:child-overlong",
+            "t3:child-bad-space",
+            "t3:child-bad-slash",
+            "t3:child-bad-unicode",
+            "t3:child-bad-glob",
+            "t3:child-bad-nul",
+            "t3:child-self",
+        ] {
+            let agent = crate::store::get_agent(cx, &rejected.parse().unwrap())?;
+            assert_eq!(
+                agent.parent_agent, None,
+                "{rejected} must leave parent_agent NULL"
+            );
+        }
 
         let standalone = crate::store::get_agent(cx, &"claude:standalone".parse().unwrap())?;
         assert_eq!(standalone.parent_agent, None);

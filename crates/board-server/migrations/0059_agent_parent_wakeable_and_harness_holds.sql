@@ -11,6 +11,9 @@ SET parent_agent = 't3:' || trim(CAST(json_extract(native_ids, '$.t3_parent') AS
 WHERE parent_agent IS NULL
   AND typeof(json_extract(native_ids, '$.t3_parent')) = 'text'
   AND trim(CAST(json_extract(native_ids, '$.t3_parent') AS TEXT)) != ''
+  AND length(trim(CAST(json_extract(native_ids, '$.t3_parent') AS TEXT))) <= 256
+  AND instr(trim(CAST(json_extract(native_ids, '$.t3_parent') AS TEXT)), char(0)) = 0
+  AND trim(CAST(json_extract(native_ids, '$.t3_parent') AS TEXT)) NOT GLOB '*[^A-Za-z0-9._:%-]*'
   AND ('t3:' || trim(CAST(json_extract(native_ids, '$.t3_parent') AS TEXT))) != id;
 
 CREATE INDEX agents_parent_agent ON agents (parent_agent);
