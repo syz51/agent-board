@@ -4934,16 +4934,10 @@ fn done_take(
                     "{id} is {}; take on done closes an idle or ended owner's task only in review",
                     status_str(task.status)
                 ),
-                if task.status.is_closed() {
-                    format!(
-                        "it is closed already; reopen it (task_update {id} status=open) if it needs more work"
-                    )
-                } else {
-                    format!(
-                        "take it first ({}), then finish its work and mark it done",
-                        take_hint(id)
-                    )
-                },
+                format!(
+                    "take it first ({}), then finish its work and mark it done",
+                    take_hint(id)
+                ),
             ));
         }
         let hours = cx.s.owner_stale_after_secs / 3600;
@@ -4961,9 +4955,7 @@ fn done_take(
             ),
             if live_managed {
                 format!("wait for the active managed run on {id} to finish, then try again")
-            } else if !task.status.is_closed()
-                && nobody_runs(&get_board_uncounted(cx, &task.board)?)
-            {
+            } else if nobody_runs(&get_board_uncounted(cx, &task.board)?) {
                 format!(
                     "{ask}; nobody runs this board, so an agent on one of its repositories \
                      may drop it with a reason, or close it with take, once the owner's \
@@ -4981,38 +4973,20 @@ fn done_take(
                 "{id} is {}; take on done closes a stale owner's task only in review",
                 status_str(task.status)
             ),
-            if task.status.is_closed() {
-                format!(
-                    "it is closed already; reopen it (task_update {id} status=open) if it needs more work"
-                )
-            } else {
-                format!(
-                    "take it first ({}), then finish its work and mark it done",
-                    take_hint(id)
-                )
-            },
+            format!(
+                "take it first ({}), then finish its work and mark it done",
+                take_hint(id)
+            ),
         ));
     }
     Ok(Some((owner.clone(), None)))
 }
 
-/// Checks that an unowned `task` can be claimed by `agent` as part of `done`: the same
-/// guards as [`claim`] / [`resume`], minus the `doing` limit since `done` leaves `doing`
-/// at once. Closed tasks and unclaimable states are refused with `400 invalid_transition`.
+/// Checks that an unowned non-closed `task` can be claimed by `agent` as part of `done`:
+/// the same guards as [`claim`] / [`resume`], minus the `doing` limit since `done` leaves
+/// `doing` at once. Unclaimable states are refused with `400 invalid_transition`.
 fn check_claimable_for_done(cx: &Ctx<'_>, task: &Task, agent: &AgentId) -> Result<()> {
     let id = &task.id;
-    if task.status.is_closed() {
-        return Err(bad_transition(
-            format!(
-                "{id} is {}; only doing, review or blocked tasks can be done",
-                status_str(task.status)
-            ),
-            format!(
-                "it is closed already; reopen it (task_update {id} status=open) if it needs more \
-                 work"
-            ),
-        ));
-    }
     if !matches!(
         task.status,
         TaskStatus::Open | TaskStatus::Review | TaskStatus::Blocked
@@ -5063,6 +5037,17 @@ pub(crate) fn done(cx: &mut Ctx<'_>, id: &TaskId, req: DoneTask) -> Result<Task>
     if req.version != task.version {
         return Err(version_conflict(&task, req.version));
     }
+    if task.status.is_closed() {
+        return Err(bad_transition(
+            format!(
+                "{id} is {}; only doing, review or blocked tasks can be done",
+                status_str(task.status)
+            ),
+            format!(
+                "it is closed already; reopen it (task_update {id} status=open) if it needs more work"
+            ),
+        ));
+    }
     let taken_from = if req.take {
         done_take(cx, &task, &req.agent)?
     } else {
@@ -5103,13 +5088,7 @@ pub(crate) fn done(cx: &mut Ctx<'_>, id: &TaskId, req: DoneTask) -> Result<Task>
                 "{id} is {}; only doing, review or blocked tasks can be done",
                 status_str(task.status)
             ),
-            if task.status.is_closed() {
-                format!(
-                    "it is closed already; reopen it (task_update {id} status=open) if it needs more work"
-                )
-            } else {
-                format!("claim it first with task_claim {id}")
-            },
+            format!("claim it first with task_claim {id}"),
         ));
     }
     // What a blocked task still names as its wait is settled before it closes, so no ask

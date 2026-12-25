@@ -10181,6 +10181,119 @@ async fn done_refuses_unclaimable_unowned_tasks_and_keeps_403_for_other_owners()
 }
 
 #[tokio::test]
+async fn done_returns_invalid_transition_for_closed_tasks_owned_by_running_agent() {
+    let t = setup_with(|c| c.defaults.max_doing_per_agent = 5).await;
+    t.register(B, Some(REPO), None).await;
+
+    // A stays running while owning both a done task and a dropped task.
+    let done_task = task_in(&t, TaskStatus::Done).await;
+    let dropped_task = t.task(A, "factory", "Dropped while owned").await;
+    assert!(t.claim(A, &dropped_task).await.0.is_success());
+    let (s, v) = t
+        .patch(A, &dropped_task, json!({ "status": "dropped" }))
+        .await;
+    assert!(s.is_success(), "{v}");
+    assert_eq!(t.get_task(&done_task).await["owner"], A);
+    assert_eq!(t.get_task(&dropped_task).await["owner"], A);
+    assert_eq!(t.get_task(&dropped_task).await["status"], "dropped");
+
+    for (task, status) in [(&done_task, "done"), (&dropped_task, "dropped")] {
+        let before_events = events_of(&t, task).await.len();
+
+        // Non-owner with take=false gets 400 invalid_transition (not 403 forbidden).
+        let (s, v) = t.done(B, task, check(0)).await;
+        assert_eq!(
+            (s.as_u16(), v["code"].as_str()),
+            (400, Some("invalid_transition")),
+            "{status} take=false: {v}"
+        );
+        assert!(
+            v["message"].as_str().unwrap().contains(&format!(
+                "{task} is {status}; only doing, review or blocked tasks can be done"
+            )),
+            "{status} take=false: {v}"
+        );
+        assert!(
+            v["next"].as_str().unwrap().contains("it is closed already"),
+            "{status} take=false: {v}"
+        );
+        assert!(
+            v["next"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("task_update {task} status=open")),
+            "{status} take=false: {v}"
+        );
+
+        // Non-owner with take=true gets 400 invalid_transition (not 409 claim_refused).
+        let (s, v) = done_take(&t, B, task, check(0)).await;
+        assert_eq!(
+            (s, v["code"].as_str()),
+            (400, Some("invalid_transition")),
+            "{status} take=true: {v}"
+        );
+        assert!(
+            v["message"].as_str().unwrap().contains(&format!(
+                "{task} is {status}; only doing, review or blocked tasks can be done"
+            )),
+            "{status} take=true: {v}"
+        );
+        assert!(
+            v["next"].as_str().unwrap().contains("it is closed already"),
+            "{status} take=true: {v}"
+        );
+        assert!(
+            v["next"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("task_update {task} status=open")),
+            "{status} take=true: {v}"
+        );
+
+        // Stale version still returns 409 version_conflict before the closed check.
+        let (s, v) = t
+            .call(
+                "POST",
+                &format!("/v1/tasks/{task}/done"),
+                Some(B),
+                Some(json!({ "agent": B, "version": 999, "evidence": check(0) })),
+            )
+            .await;
+        assert_eq!(
+            (s.as_u16(), v["code"].as_str()),
+            (409, Some("version_conflict")),
+            "{status} stale version: {v}"
+        );
+
+        let after = t.get_task(task).await;
+        assert_eq!(
+            (after["status"].as_str(), after["owner"].as_str()),
+            (Some(status), Some(A)),
+            "{after}"
+        );
+        assert_eq!(events_of(&t, task).await.len(), before_events);
+    }
+
+    // Active states owned by running agent A keep 403 forbidden (take=false) and
+    // 409 claim_refused (take=true).
+    for status in [TaskStatus::Doing, TaskStatus::Review, TaskStatus::Blocked] {
+        let active = task_in(&t, status).await;
+        let (s, v) = t.done(B, &active, check(0)).await;
+        assert_eq!(
+            (s.as_u16(), v["code"].as_str()),
+            (403, Some("forbidden")),
+            "{status:?} take=false: {v}"
+        );
+        let (s, v) = done_take(&t, B, &active, check(0)).await;
+        assert_eq!(
+            (s, v["code"].as_str()),
+            (409, Some("claim_refused")),
+            "{status:?} take=true: {v}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn done_clears_caller_blocked_reason_on_unowned_task() {
     let t = setup_with(|c| c.defaults.max_doing_per_agent = 1).await;
     t.register(B, Some(REPO), None).await;
