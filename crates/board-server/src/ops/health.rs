@@ -544,6 +544,10 @@ fn is_pure_launchd_calendar(schedule_raw: &str) -> bool {
     schedule_raw.contains("StartCalendarInterval=") && !schedule_raw.contains("StartInterval=")
 }
 
+fn is_pure_launchd_interval(schedule_raw: &str) -> bool {
+    schedule_raw.contains("StartInterval=") && !schedule_raw.contains("StartCalendarInterval=")
+}
+
 /// Resolves the next launchd run candidate. Pure `StartCalendarInterval` jobs fire only on
 /// explicit calendar slots (never on an `observed + expected_interval_secs` timer), so clamping
 /// them by `interval_next` falsely flags 31-day monthly, multi-slot, and DST-spanning schedules
@@ -644,11 +648,13 @@ fn resolve_schedule_timestamps(
         .filter(|&s| s > 0)
         .map(|s| s.saturating_mul(1_000));
     let pure_calendar = is_pure_launchd_calendar(schedule_raw);
+    let pure_interval = is_pure_launchd_interval(schedule_raw);
 
     // A job that has never run (or was reloaded/rebooted back to runs=0).
-    // When `prev` already recorded a prior run, preserve `last_run_at`, and bound `next_run_at`
-    // to a fresh post-boot observation window (anchored at `observed`) so a host rebooted after
-    // being off/asleep is not falsely flagged `overdue` before its post-boot interval elapses.
+    // When `prev` already recorded a prior run (or a persisted log proves one), preserve
+    // `last_run_at`, and bound `next_run_at` to a fresh post-boot observation window (anchored at
+    // `observed`) so a host rebooted after being off/asleep is not falsely flagged `overdue`
+    // before its post-boot interval elapses.
     if new_rc == 0 {
         let schedule_unchanged = prev.is_some_and(|p| {
             p.expected_interval_secs == expected_secs && p.schedule_raw == schedule_raw
@@ -663,26 +669,38 @@ fn resolve_schedule_timestamps(
             (None, Some(inc)) => Some(inc),
             (None, None) => None,
         };
-        let had_prior_run = prev.is_some_and(|p| {
-            p.enabled
-                && (p.last_run_at.is_some()
-                    || p.run_count.unwrap_or(0) > 0
-                    || matches!(p.state.as_str(), "ok" | "failing"))
-        });
+        let had_prior_run = last_run_ms.is_some()
+            || matches!(state, ScheduleState::Ok | ScheduleState::Failing)
+            || prev.is_some_and(|p| {
+                p.enabled
+                    && (p.last_run_at.is_some()
+                        || p.run_count.unwrap_or(0) > 0
+                        || matches!(p.state.as_str(), "ok" | "failing"))
+            });
         let next_run_ms = if had_prior_run {
-            let incoming_future = incoming_next_run_ms.filter(|&n| n > observed);
-            let prev_future = if schedule_unchanged {
-                prev.and_then(|p| p.next_run_at).filter(|&n| n > observed)
-            } else {
-                None
-            };
             let interval_next = interval_ms.map(|iv| observed.saturating_add(iv));
-            bound_launchd_next_run(
-                pure_calendar,
-                incoming_future.or(prev_future),
-                interval_next,
-                incoming_next_run_ms,
-            )
+            if pure_interval {
+                // Pure `StartInterval` timers restart from boot/load when `runs == 0`: anchor to
+                // the post-boot observation window instead of any pre-reboot deadline still carried
+                // by `prev.next_run_at` or an older collector's `log_mtime + StartInterval`.
+                interval_next.or(incoming_next_run_ms)
+            } else {
+                let incoming_future = incoming_next_run_ms.filter(|&n| n > observed);
+                let prev_reboot_reset = prev.is_some_and(|p| p.run_count.unwrap_or(0) > 0);
+                let prev_future = if schedule_unchanged && (pure_calendar || !prev_reboot_reset) {
+                    prev.filter(|p| p.enabled)
+                        .and_then(|p| p.next_run_at)
+                        .filter(|&n| n > observed)
+                } else {
+                    None
+                };
+                bound_launchd_next_run(
+                    pure_calendar,
+                    incoming_future.or(prev_future),
+                    interval_next,
+                    incoming_next_run_ms,
+                )
+            }
         } else {
             incoming_next_run_ms
         };
