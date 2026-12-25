@@ -2546,6 +2546,33 @@ struct PendingToolMeta {
     input_display: Option<String>,
 }
 
+impl PendingToolMeta {
+    fn merge(
+        &mut self,
+        name: Option<&str>,
+        kind: Option<&str>,
+        title: Option<&str>,
+        input_canonical: Option<String>,
+        input_display: Option<String>,
+    ) {
+        if let Some(n) = name {
+            self.tool_name = Some(n.to_owned());
+        }
+        if let Some(k) = kind {
+            self.tool_kind = Some(k.to_owned());
+        }
+        if let Some(t) = title {
+            self.title = Some(t.to_owned());
+        }
+        if let Some(c) = input_canonical {
+            self.input_canonical = Some(c);
+        }
+        if let Some(d) = input_display {
+            self.input_display = Some(d);
+        }
+    }
+}
+
 /// Conservative runaway-loop guard over ACP `session/update` tool events.
 ///
 /// Trips **only** after `threshold` (default [`DEFAULT_ACP_LOOP_GUARD_THRESHOLD`] = 12)
@@ -2668,35 +2695,29 @@ impl LoopGuard {
             || (exit_code.is_some() && !status_is_in_progress);
 
         let meta = if let Some(id) = tool_call_id {
-            if !self.pending.contains_key(id) {
-                if self.pending.len() >= MAX_TRACKED_TOOL_CALLS
-                    && let Some(oldest) = self.pending_order.pop_front()
-                {
-                    self.pending.remove(&oldest);
-                }
-                self.pending_order.push_back(id.to_owned());
-            }
-            let entry = self.pending.entry(id.to_owned()).or_default();
-            if let Some(n) = name {
-                entry.tool_name = Some(n.to_owned());
-            }
-            if let Some(k) = kind {
-                entry.tool_kind = Some(k.to_owned());
-            }
-            if let Some(t) = title {
-                entry.title = Some(t.to_owned());
-            }
-            if let Some(c) = input_canonical {
-                entry.input_canonical = Some(c);
-            }
-            if let Some(d) = input_display {
-                entry.input_display = Some(d);
-            }
             if !is_terminal {
+                if !self.pending.contains_key(id) {
+                    while self.pending.len() >= MAX_TRACKED_TOOL_CALLS
+                        && let Some(oldest) = self.pending_order.pop_front()
+                    {
+                        self.pending.remove(&oldest);
+                    }
+                    self.pending_order.push_back(id.to_owned());
+                }
+                let entry = self.pending.entry(id.to_owned()).or_default();
+                entry.merge(name, kind, title, input_canonical, input_display);
                 return None;
             }
-            let removed = self.pending.remove(id).unwrap_or_default();
-            if self.finalized.len() >= MAX_TRACKED_TOOL_CALLS
+            let mut removed = if let Some(existing) = self.pending.remove(id) {
+                if let Some(pos) = self.pending_order.iter().rposition(|queued| queued == id) {
+                    self.pending_order.remove(pos);
+                }
+                existing
+            } else {
+                PendingToolMeta::default()
+            };
+            removed.merge(name, kind, title, input_canonical, input_display);
+            while self.finalized.len() >= MAX_TRACKED_TOOL_CALLS
                 && let Some(oldest) = self.finalized_order.pop_front()
             {
                 self.finalized.remove(&oldest);
@@ -6492,5 +6513,113 @@ done
                 None
             );
         }
+    }
+
+    #[test]
+    fn loop_guard_bounds_pending_and_finalized_tracking_across_sequential_and_leaked_calls() {
+        let mut guard = LoopGuard::new(DEFAULT_ACP_LOOP_GUARD_THRESHOLD);
+
+        // 600 sequential tool calls (start -> finalize): pending and pending_order must stay
+        // empty after each finalization instead of retaining stale ids in pending_order.
+        for i in 0..600 {
+            assert_eq!(
+                guard.observe_session_update(&json!({
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": format!("seq-{i}"),
+                        "name": "read_file",
+                        "status": "in_progress",
+                        "args": { "Path": format!("file-{i}.rs") }
+                    }
+                })),
+                None
+            );
+            assert_eq!(guard.pending.len(), 1);
+            assert_eq!(guard.pending_order.len(), 1);
+
+            assert_eq!(
+                guard.observe_session_update(&json!({
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": format!("seq-{i}"),
+                        "status": "completed"
+                    }
+                })),
+                None
+            );
+            assert_eq!(guard.pending.len(), 0);
+            assert_eq!(guard.pending_order.len(), 0);
+            assert!(guard.finalized.len() <= MAX_TRACKED_TOOL_CALLS);
+            assert_eq!(guard.finalized.len(), guard.finalized_order.len());
+        }
+        assert_eq!(guard.finalized.len(), MAX_TRACKED_TOOL_CALLS);
+        assert_eq!(guard.finalized_order.len(), MAX_TRACKED_TOOL_CALLS);
+
+        // 300 leaked in-progress tool calls (never finalized): both pending and pending_order
+        // must stay strictly bounded to MAX_TRACKED_TOOL_CALLS, evicting the oldest leaked ids.
+        let leaked_count = MAX_TRACKED_TOOL_CALLS + 44;
+        for i in 0..leaked_count {
+            assert_eq!(
+                guard.observe_session_update(&json!({
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": format!("leak-{i}"),
+                        "name": "run_command",
+                        "status": "in_progress",
+                        "args": { "CommandLine": format!("echo {i}") }
+                    }
+                })),
+                None
+            );
+            assert!(guard.pending.len() <= MAX_TRACKED_TOOL_CALLS);
+            assert!(guard.pending_order.len() <= MAX_TRACKED_TOOL_CALLS);
+            assert_eq!(guard.pending.len(), guard.pending_order.len());
+        }
+        assert_eq!(guard.pending.len(), MAX_TRACKED_TOOL_CALLS);
+        assert_eq!(guard.pending_order.len(), MAX_TRACKED_TOOL_CALLS);
+        assert!(!guard.pending.contains_key("leak-0"));
+        assert!(guard.pending.contains_key("leak-44"));
+        assert!(
+            guard
+                .pending
+                .contains_key(&format!("leak-{}", leaked_count - 1))
+        );
+
+        // Single-shot terminal updates arriving while pending is full must not grow pending or
+        // evict live in-flight entries.
+        for i in 0..20 {
+            assert_eq!(
+                guard.observe_session_update(&json!({
+                    "update": {
+                        "sessionUpdate": "tool_result",
+                        "toolCallId": format!("oneshot-{i}"),
+                        "name": "read_file",
+                        "status": "completed"
+                    }
+                })),
+                None
+            );
+        }
+        assert_eq!(guard.pending.len(), MAX_TRACKED_TOOL_CALLS);
+        assert_eq!(guard.pending_order.len(), MAX_TRACKED_TOOL_CALLS);
+        assert!(guard.pending.contains_key("leak-44"));
+        assert_eq!(guard.finalized.len(), MAX_TRACKED_TOOL_CALLS);
+        assert_eq!(guard.finalized_order.len(), MAX_TRACKED_TOOL_CALLS);
+
+        // Finalizing a live pending entry removes it from both pending and pending_order.
+        assert_eq!(
+            guard.observe_session_update(&json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "leak-44",
+                    "status": "completed"
+                }
+            })),
+            None
+        );
+        assert_eq!(guard.pending.len(), MAX_TRACKED_TOOL_CALLS - 1);
+        assert_eq!(guard.pending_order.len(), MAX_TRACKED_TOOL_CALLS - 1);
+        assert!(!guard.pending.contains_key("leak-44"));
+        assert!(!guard.pending_order.iter().any(|id| id == "leak-44"));
     }
 }
