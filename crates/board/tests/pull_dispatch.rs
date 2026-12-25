@@ -7182,3 +7182,381 @@ async fn pull_review_bounces_behind_pr_with_failed_checks_without_updating_branc
     assert_eq!(spawns.len(), 1, "{spawns:?}");
     assert!(!spawns[0].spec.title.starts_with("review "));
 }
+
+#[tokio::test]
+async fn pull_review_defers_billing_refused_gha_checks_during_fallback_window_and_bounces_genuine_failures()
+ {
+    let server = TestServer::start().await;
+    let board = server.create_autopilot_board("factory", 4).await;
+
+    let pr_fallback_pass_url = format!("https://{REPO}/pull/10681");
+    let pr_fallback_fail_url = format!("https://{REPO}/pull/10682");
+    let pr_genuine_fail_url = format!("https://{REPO}/pull/10683");
+    let pr_cap_expire_url = format!("https://{REPO}/pull/10684");
+    let pass_oid = "ca6463420123456789abcdef0123456789abcdef";
+    let fail_oid = "fb0011220123456789abcdef0123456789abcdef";
+    let genuine_oid = "de0011220123456789abcdef0123456789abcdef";
+    let expire_oid = "ee0011220123456789abcdef0123456789abcdef";
+
+    let shared_gh = FakeGh::default();
+    let billing_refused_pr = |url: &str, oid: &str| {
+        let mut pr = open_pr(
+            url,
+            oid,
+            MergeState::Waits,
+            Checks::Failed(vec!["rust-controllers".to_owned(), "validate".to_owned()]),
+        );
+        pr.draft = true;
+        pr.billing_refused_checks = vec!["rust-controllers".to_owned(), "validate".to_owned()];
+        pr
+    };
+
+    shared_gh.put(billing_refused_pr(&pr_fallback_pass_url, pass_oid));
+    shared_gh.put(billing_refused_pr(&pr_fallback_fail_url, fail_oid));
+
+    // Genuine failure (e.g. non-billing GHA failure or mixed billing + non-billing failure
+    // where `billing_refused_checks` is cleared).
+    let mut pr_genuine = open_pr(
+        &pr_genuine_fail_url,
+        genuine_oid,
+        MergeState::Waits,
+        Checks::Failed(vec!["validate".to_owned(), "rust-test".to_owned()]),
+    );
+    pr_genuine.draft = true;
+    shared_gh.put(pr_genuine);
+
+    let mut mac_pro = spawn_device_node(&server, "mac-pro", 16, 0, Some(shared_gh.clone()));
+    assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
+
+    let worker_agent: AgentId = "claude:worker-1068".parse().unwrap();
+    let worker_client = server.device_client(&mac_pro.token, Some(worker_agent.clone()));
+    worker_client
+        .register(&RegisterAgent {
+            id: worker_agent.clone(),
+            device: "mac-pro".parse().unwrap(),
+            runtime: Runtime::Claude,
+            role: AgentRole::Worker,
+            repo: Some(REPO.to_owned()),
+            branch: Some("task/billing-1068".to_owned()),
+            cwd: None,
+            title: None,
+            forked_from: None,
+            native_ids: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+
+    let park_task = |board_slug: &BoardSlug, title: &str, url: &str| {
+        let server_ref = &server;
+        let wc = worker_client.clone();
+        let wa = worker_agent.clone();
+        let board_slug = board_slug.clone();
+        let title = title.to_owned();
+        let url = url.to_owned();
+        async move {
+            let tid = server_ref.add_ready_task(&board_slug, &title).await;
+            let claimed = wc.task_action(&tid, "claim").await.unwrap();
+            wc.add_note(
+                &tid,
+                &AddNote {
+                    agent: wa.clone(),
+                    kind: NoteKind::Note,
+                    text: format!("Opened draft PR: {url}"),
+                },
+            )
+            .await
+            .unwrap();
+            wc.update_task(
+                &tid,
+                &UpdateTask {
+                    status: Some(TaskStatus::Review),
+                    ..update_task_base(wa, claimed.version)
+                },
+            )
+            .await
+            .unwrap();
+            tid
+        }
+    };
+
+    let t_pass = park_task(
+        &board,
+        "Billing-refused PR awaiting CircleCI pass",
+        &pr_fallback_pass_url,
+    )
+    .await;
+    let t_fb_fail = park_task(
+        &board,
+        "Billing-refused PR awaiting CircleCI fail",
+        &pr_fallback_fail_url,
+    )
+    .await;
+    let t_genuine = park_task(&board, "Genuine CI failure PR", &pr_genuine_fail_url).await;
+    worker_client
+        .set_state(
+            &worker_agent,
+            &AgentStateUpdate {
+                state: AgentState::Ended,
+                paused_until: None,
+                said: None,
+                token_usage: None,
+                stop: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Tick 1 (t0):
+    // - t_pass and t_fb_fail have only billing-refused 0-step GHA failures -> deferred at $0
+    //   (`review_ci_pending`), staying in `review` with zero Review LLM spawns.
+    // - t_genuine has a genuine non-billing failure -> bounced immediately to `open`
+    //   (`failed_checks_bounced`) with Trail Rule note and zero Review LLM spawns.
+    mac_pro.daemon.reconcile(server.now()).await.unwrap();
+
+    for tid in [&t_pass, &t_fb_fail] {
+        let runs = server
+            .user_client()
+            .list_runs(&RunFilter {
+                task: Some(tid.clone()),
+                kind: Some(RunKind::Review),
+                ..RunFilter::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(runs.len(), 1, "{tid}: {runs:?}");
+        assert_eq!(runs[0].state, RunState::Cancelled);
+        assert!(runs[0].started_at.is_none());
+        let outcome = runs[0].outcome.as_ref().unwrap();
+        assert_eq!(outcome["status"], "review_ci_pending");
+        assert_eq!(outcome["skipped_llm"], true);
+
+        let detail = server.user_client().task(tid).await.unwrap();
+        assert_eq!(
+            detail.task.status,
+            TaskStatus::Review,
+            "{tid} must stay in review during billing-refusal fallback window"
+        );
+        assert!(
+            !detail
+                .notes
+                .iter()
+                .any(|n| n.text.starts_with("decision: review: fail")),
+            "{tid} must not record a failed-CI bounce note: {:?}",
+            detail.notes
+        );
+    }
+
+    let genuine_runs = server
+        .user_client()
+        .list_runs(&RunFilter {
+            task: Some(t_genuine.clone()),
+            kind: Some(RunKind::Review),
+            ..RunFilter::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(genuine_runs.len(), 1, "{genuine_runs:?}");
+    assert_eq!(
+        genuine_runs[0].outcome.as_ref().unwrap()["status"],
+        "failed_checks_bounced"
+    );
+    let genuine_detail = server.user_client().task(&t_genuine).await.unwrap();
+    assert_eq!(genuine_detail.task.status, TaskStatus::Open);
+    assert!(genuine_detail.notes.iter().any(|n| {
+        n.kind == NoteKind::Decision
+            && n.text
+                .starts_with("decision: review: fail (failed CI checks)")
+            && n.text.contains("validate, rust-test")
+    }));
+    assert!(
+        !mac_pro
+            .runner
+            .spawns()
+            .iter()
+            .any(|s| s.spec.title.starts_with("review ")),
+        "no Review LLM should spawn on Tick 1: {:?}",
+        mac_pro.runner.spawns()
+    );
+
+    // Tick 2 (t0 + 65s):
+    // - For t_pass, ci-dispatcher posted ci/circleci: validate (PENDING) while
+    //   rust-controllers still awaits its fallback -> still `only_billing_refused_failures()`,
+    //   continues deferring without bouncing.
+    // - For t_fb_fail, CircleCI fallback genuinely failed -> `only_billing_refused_failures()`
+    //   is now false -> immediately bounces to `open` (`failed_checks_bounced`).
+    let mut pr_partial = billing_refused_pr(&pr_fallback_pass_url, pass_oid);
+    pr_partial.checks = Checks::Failed(vec!["rust-controllers".to_owned()]);
+    shared_gh.put(pr_partial);
+
+    let mut pr_fb_failed = open_pr(
+        &pr_fallback_fail_url,
+        fail_oid,
+        MergeState::Waits,
+        Checks::Failed(vec![
+            "validate".to_owned(),
+            "ci/circleci: validate".to_owned(),
+        ]),
+    );
+    pr_fb_failed.draft = true;
+    shared_gh.put(pr_fb_failed);
+
+    server.advance(TimeDelta::seconds(65));
+    assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
+    mac_pro.daemon.reconcile(server.now()).await.unwrap();
+
+    let pass_detail_t2 = server.user_client().task(&t_pass).await.unwrap();
+    assert_eq!(
+        pass_detail_t2.task.status,
+        TaskStatus::Review,
+        "partial fallback arrival must continue deferring in review"
+    );
+    let fb_fail_detail = server.user_client().task(&t_fb_fail).await.unwrap();
+    assert_eq!(
+        fb_fail_detail.task.status,
+        TaskStatus::Open,
+        "genuine CircleCI fallback failure must bounce to open"
+    );
+    let fb_fail_runs = server
+        .user_client()
+        .list_runs(&RunFilter {
+            task: Some(t_fb_fail.clone()),
+            kind: Some(RunKind::Review),
+            ..RunFilter::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        fb_fail_runs
+            .iter()
+            .any(|r| r.outcome.as_ref().and_then(|o| o["status"].as_str())
+                == Some("failed_checks_bounced")),
+        "expected failed_checks_bounced once CircleCI fallback failed: {fb_fail_runs:?}"
+    );
+
+    // Tick 3 (t0 + 130s): both CircleCI fallback statuses pass -> t_pass spawns LLM Review
+    // with `ci_verified_head` in pre-packed context!
+    let mut pr_passed = open_pr(
+        &pr_fallback_pass_url,
+        pass_oid,
+        MergeState::Clean,
+        Checks::Passed,
+    );
+    pr_passed.passed_checks = vec![
+        "ci/circleci: validate".to_owned(),
+        "ci/circleci: rust-controllers".to_owned(),
+    ];
+    pr_passed.billing_refused_checks = vec!["rust-controllers".to_owned(), "validate".to_owned()];
+    shared_gh.put(pr_passed);
+
+    server.advance(TimeDelta::seconds(65));
+    assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
+    mac_pro.daemon.reconcile(server.now()).await.unwrap();
+
+    let review_spawns: Vec<_> = mac_pro
+        .runner
+        .spawns()
+        .into_iter()
+        .filter(|s| s.spec.title.starts_with("review "))
+        .collect();
+    assert_eq!(review_spawns.len(), 1, "{review_spawns:?}");
+    assert!(
+        review_spawns[0].spec.title.contains(t_pass.as_str()),
+        "{:?}",
+        review_spawns[0]
+    );
+    assert!(
+        review_spawns[0].spec.prompt.contains(&format!(
+            "ci_verified_head: {pass_oid} | passed_checks: ci/circleci: validate, ci/circleci: rust-controllers"
+        )),
+        "{}",
+        review_spawns[0].spec.prompt
+    );
+
+    // Cap expiry: when billing-refused 0-step GHA checks remain unresolved past the 15-minute
+    // `review_ci_wait` window, proceed to LLM review without spuriously bouncing back to a
+    // worker (preserving agent-board-1039's non-bounce guarantee).
+    let board_b = server
+        .create_autopilot_board("factory-billing-cap", 2)
+        .await;
+    shared_gh.put(billing_refused_pr(&pr_cap_expire_url, expire_oid));
+    let t_expire = park_task(
+        &board_b,
+        "Billing-refused PR whose fallback never arrives",
+        &pr_cap_expire_url,
+    )
+    .await;
+    worker_client
+        .set_state(
+            &worker_agent,
+            &AgentStateUpdate {
+                state: AgentState::Ended,
+                paused_until: None,
+                said: None,
+                token_usage: None,
+                stop: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Immediately: deferred at $0, stays in review.
+    mac_pro.daemon.reconcile(server.now()).await.unwrap();
+    assert_eq!(
+        server
+            .user_client()
+            .task(&t_expire)
+            .await
+            .unwrap()
+            .task
+            .status,
+        TaskStatus::Review
+    );
+    assert_eq!(
+        mac_pro
+            .runner
+            .spawns()
+            .iter()
+            .filter(|s| s.spec.title.starts_with("review "))
+            .count(),
+        1
+    );
+
+    // Advance past 15-minute `review_ci_wait`: proceeds to LLM review without bouncing to open.
+    server.advance(TimeDelta::minutes(15) + TimeDelta::seconds(1));
+    assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
+    mac_pro.daemon.reconcile(server.now()).await.unwrap();
+    let review_spawns_after: Vec<_> = mac_pro
+        .runner
+        .spawns()
+        .into_iter()
+        .filter(|s| s.spec.title.starts_with("review "))
+        .collect();
+    assert_eq!(
+        review_spawns_after.len(),
+        2,
+        "billing-refused PR must proceed to LLM review once wait cap expires: {review_spawns_after:?}"
+    );
+    assert!(
+        review_spawns_after[1]
+            .spec
+            .title
+            .contains(t_expire.as_str())
+    );
+    assert!(
+        !review_spawns_after[1]
+            .spec
+            .prompt
+            .contains("ci_verified_head:"),
+        "unresolved billing-refused CI must not claim ci_verified_head"
+    );
+    assert_eq!(
+        server
+            .user_client()
+            .task(&t_expire)
+            .await
+            .unwrap()
+            .task
+            .status,
+        TaskStatus::Review
+    );
+}

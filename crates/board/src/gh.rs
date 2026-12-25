@@ -3196,6 +3196,233 @@ exit 1
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn gh_cli_view_marks_draft_budget_refused_zero_step_checks_and_rejects_non_billing_zero_step_failures()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("calls.log");
+        let view_json = dir.path().join("view.json");
+        let graphql_json = dir.path().join("graphql.json");
+        let fake_gh = dir.path().join("gh");
+        let script = format!(
+            r#"#!/bin/sh
+echo "$*" >> "{log}"
+if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
+  cat "{view}"
+  exit 0
+fi
+if [ "$1" = "api" ] && [ "$4" = "graphql" ]; then
+  cat "{gql}"
+  exit 0
+fi
+exit 1
+"#,
+            log = log.display(),
+            view = view_json.display(),
+            gql = graphql_json.display(),
+        );
+        crate::test_script::write_script(&fake_gh, &script);
+        let cli = GhCli::new(fake_gh).with_unknown_retry_delay(Duration::ZERO);
+        let url = "https://github.com/o/r/pull/329";
+
+        let budget_graphql = json!({
+            "data": {
+                "repository": {
+                    "object": {
+                        "checkSuites": {
+                            "nodes": [{
+                                "app": {"slug": "github-actions"},
+                                "checkRuns": {
+                                    "nodes": [
+                                        {
+                                            "databaseId": 101,
+                                            "steps": {"totalCount": 0},
+                                            "annotations": {
+                                                "totalCount": 1,
+                                                "nodes": [{
+                                                    "path": ".github",
+                                                    "annotationLevel": "FAILURE",
+                                                    "message": "The job was not started because an Actions budget is preventing further use.",
+                                                }],
+                                            },
+                                        },
+                                        {
+                                            "databaseId": 102,
+                                            "steps": {"totalCount": 0},
+                                            "annotations": {
+                                                "totalCount": 1,
+                                                "nodes": [{
+                                                    "path": ".github",
+                                                    "annotationLevel": "FAILURE",
+                                                    "message": "The job was not started because an Actions budget is preventing further use.",
+                                                }],
+                                            },
+                                        },
+                                    ],
+                                },
+                            }],
+                        },
+                    },
+                },
+            },
+        });
+        std::fs::write(&graphql_json, budget_graphql.to_string()).unwrap();
+
+        // 1. Pre-fallback snapshot on a draft PR: both 0-step Actions jobs failed for budget
+        //    refusal and no CircleCI fallback status has arrived yet.
+        let pre_fallback = view(json!({
+            "url": url,
+            "isDraft": true,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "DRAFT",
+            "statusCheckRollup": [
+                actions_check("CI", "rust-controllers", 51843670312_u64, 101, "FAILURE"),
+                actions_check("CI", "validate", 51843670312_u64, 102, "FAILURE"),
+            ],
+        }));
+        std::fs::write(&log, "").unwrap();
+        std::fs::write(&view_json, pre_fallback.to_string()).unwrap();
+
+        let pr = cli.view(dir.path(), url).await.unwrap();
+        assert!(pr.draft);
+        assert_eq!(
+            pr.checks,
+            Checks::Failed(vec!["rust-controllers".into(), "validate".into()])
+        );
+        assert_eq!(
+            pr.billing_refused_checks,
+            vec!["rust-controllers".to_owned(), "validate".to_owned()]
+        );
+        assert!(pr.only_billing_refused_failures());
+        let calls: Vec<String> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            calls.len(),
+            2,
+            "draft PR needs only view + graphql: {calls:?}"
+        );
+
+        // 2. Staggered fallback arrival: ci/circleci: validate posted PENDING while
+        //    rust-controllers still awaits its fallback status -> still pure billing refusal.
+        let partial_fallback = view(json!({
+            "url": url,
+            "isDraft": true,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "DRAFT",
+            "statusCheckRollup": [
+                actions_check("CI", "rust-controllers", 51843670312_u64, 101, "FAILURE"),
+                actions_check("CI", "validate", 51843670312_u64, 102, "FAILURE"),
+                {"__typename": "StatusContext", "context": "ci/circleci: validate", "state": "PENDING"},
+            ],
+        }));
+        std::fs::write(&view_json, partial_fallback.to_string()).unwrap();
+        let pr = cli.view(dir.path(), url).await.unwrap();
+        assert_eq!(pr.checks, Checks::Failed(vec!["rust-controllers".into()]));
+        assert_eq!(
+            pr.billing_refused_checks,
+            vec!["rust-controllers".to_owned(), "validate".to_owned()]
+        );
+        assert!(pr.only_billing_refused_failures());
+
+        // 3. Both CircleCI fallbacks succeed -> Checks::Passed.
+        let passed_fallback = view(json!({
+            "url": url,
+            "isDraft": true,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "DRAFT",
+            "statusCheckRollup": [
+                actions_check("CI", "rust-controllers", 51843670312_u64, 101, "FAILURE"),
+                actions_check("CI", "validate", 51843670312_u64, 102, "FAILURE"),
+                {"__typename": "StatusContext", "context": "ci/circleci: validate", "state": "SUCCESS"},
+                {"__typename": "StatusContext", "context": "ci/circleci: rust-controllers", "state": "SUCCESS"},
+            ],
+        }));
+        std::fs::write(&view_json, passed_fallback.to_string()).unwrap();
+        let pr = cli.view(dir.path(), url).await.unwrap();
+        assert_eq!(pr.checks, Checks::Passed);
+        assert_eq!(
+            pr.passed_checks,
+            vec![
+                "ci/circleci: validate".to_owned(),
+                "ci/circleci: rust-controllers".to_owned()
+            ]
+        );
+        assert!(!pr.only_billing_refused_failures());
+
+        // 4. Genuine 0-step Actions failure without a billing annotation (e.g. invalid
+        //    workflow YAML) must NOT be classified as billing-refused.
+        let non_billing_graphql = json!({
+            "data": {
+                "repository": {
+                    "object": {
+                        "checkSuites": {
+                            "nodes": [{
+                                "app": {"slug": "github-actions"},
+                                "checkRuns": {
+                                    "nodes": [{
+                                        "databaseId": 101,
+                                        "steps": {"totalCount": 0},
+                                        "annotations": {
+                                            "totalCount": 1,
+                                            "nodes": [{
+                                                "path": ".github",
+                                                "annotationLevel": "FAILURE",
+                                                "message": "Invalid workflow file: .github/workflows/ci.yml#L12",
+                                            }],
+                                        },
+                                    }],
+                                },
+                            }],
+                        },
+                    },
+                },
+            },
+        });
+        std::fs::write(&graphql_json, non_billing_graphql.to_string()).unwrap();
+        std::fs::write(&view_json, pre_fallback.to_string()).unwrap();
+        let pr = cli.view(dir.path(), url).await.unwrap();
+        assert_eq!(
+            pr.checks,
+            Checks::Failed(vec!["rust-controllers".into(), "validate".into()])
+        );
+        assert!(pr.billing_refused_checks.is_empty());
+        assert!(!pr.only_billing_refused_failures());
+
+        // 5. Fallback CircleCI check genuinely fails -> non-Actions failure short-circuits
+        //    GraphQL and is NOT classified as billing-refused.
+        let failed_fallback = view(json!({
+            "url": url,
+            "isDraft": true,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "DRAFT",
+            "statusCheckRollup": [
+                actions_check("CI", "rust-controllers", 51843670312_u64, 101, "FAILURE"),
+                actions_check("CI", "validate", 51843670312_u64, 102, "FAILURE"),
+                {"__typename": "StatusContext", "context": "ci/circleci: validate", "state": "FAILURE"},
+            ],
+        }));
+        std::fs::write(&log, "").unwrap();
+        std::fs::write(&graphql_json, budget_graphql.to_string()).unwrap();
+        std::fs::write(&view_json, failed_fallback.to_string()).unwrap();
+        let pr = cli.view(dir.path(), url).await.unwrap();
+        assert!(pr.billing_refused_checks.is_empty());
+        assert!(!pr.only_billing_refused_failures());
+        let calls: Vec<String> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            calls.len(),
+            1,
+            "genuine non-Actions failure must skip GraphQL billing lookup: {calls:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn gh_cli_ready_runs_pr_ready_and_propagates_errors() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("calls.log");
