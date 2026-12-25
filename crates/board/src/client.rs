@@ -382,13 +382,28 @@ pub fn relay_failure(err: &anyhow::Error) -> Option<RelayFailure> {
         .copied()
 }
 
+/// Request timed out before the server answered (used when `tokio::time::timeout` bounds
+/// opening the SSE event stream so [`is_unreachable`] still recognizes it even if the outer
+/// timer fires before `reqwest`'s connect timeout).
+#[derive(Debug, Clone, Copy)]
+struct RequestTimeout(Duration);
+
+impl fmt::Display for RequestTimeout {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "no answer in {}s", self.0.as_secs_f32())
+    }
+}
+
+impl std::error::Error for RequestTimeout {}
+
 /// Whether `err` is the server not answering at all (no connection, or no answer in
 /// time), rather than an answer that was an error.
 pub fn is_unreachable(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
-        cause
-            .downcast_ref::<reqwest::Error>()
-            .is_some_and(|e| e.is_connect() || e.is_timeout() || e.is_request())
+        cause.is::<RequestTimeout>()
+            || cause
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(|e| e.is_connect() || e.is_timeout() || e.is_request())
     })
 }
 
@@ -1323,7 +1338,7 @@ impl Client {
         let resp = match self.timeout {
             Some(timeout) => tokio::time::timeout(timeout, req.send())
                 .await
-                .map_err(|_| anyhow::anyhow!("no answer in {}s", timeout.as_secs_f32()))
+                .map_err(|_| anyhow::Error::new(RequestTimeout(timeout)))
                 .and_then(|sent| Ok(sent?)),
             None => Ok(req.send().await?),
         }
@@ -1793,7 +1808,7 @@ impl Client {
         let resp = match self.timeout {
             Some(timeout) => tokio::time::timeout(timeout, req.send())
                 .await
-                .map_err(|_| anyhow::anyhow!("no answer in {}s", timeout.as_secs_f32()))
+                .map_err(|_| anyhow::Error::new(RequestTimeout(timeout)))
                 .and_then(|sent| Ok(sent?)),
             None => Ok(req.send().await?),
         }
@@ -2180,5 +2195,42 @@ mod tests {
             "connect timeout must not sleep through LONG_RETRY; elapsed={elapsed:?}"
         );
         drop(blackhole);
+    }
+
+    #[tokio::test]
+    async fn event_stream_timeout_is_classified_as_unreachable_while_server_error_is_not() {
+        // A listener that accepts TCP connections and never sends HTTP headers forces
+        // `event_stream`'s outer `tokio::time::timeout` to expire.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", silent.local_addr().unwrap());
+        let accept_task = tokio::spawn(async move {
+            if let Ok((_socket, _)) = silent.accept().await {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+        let client =
+            Client::new(&url, "tok".into(), None, Some(Duration::from_millis(60))).unwrap();
+        let err = client.event_stream(None).await.unwrap_err();
+        assert!(
+            is_unreachable(&err),
+            "event_stream timeout must classify as is_unreachable: {err:#}"
+        );
+        accept_task.abort();
+
+        let server_err: anyhow::Error = ServerError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            error: ApiError {
+                code: ErrorCode::Internal,
+                message: "boom".into(),
+                next: None,
+            },
+        }
+        .into();
+        assert!(!is_unreachable(&server_err));
+
+        let decode_err: anyhow::Error = serde_json::from_str::<serde_json::Value>("{bad")
+            .unwrap_err()
+            .into();
+        assert!(!is_unreachable(&decode_err));
     }
 }

@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -22,10 +23,12 @@ use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use tracing::instrument::WithSubscriber as _;
 
-use crate::client::{Client, is_endpoint_unsupported};
+use crate::client::{Client, is_endpoint_unsupported, is_unreachable};
 use crate::config::{Config, Home, SchedulesConfig, TelemetryConfig};
 use crate::daemon::Shutdown;
+use crate::daemon::reachability::{ReachabilityLoop, ServerReachability};
 
 /// Default per-command timeout for external host probes (`docker`, `tailscale`, `systemctl`,
 /// `launchctl`, `plutil`, `df`, `sysctl`, `vm_stat`, `crontab`, `journalctl`, and
@@ -330,22 +333,67 @@ pub fn spawn_periodic(
     client: Client,
     device: DeviceName,
     config_rx: watch::Receiver<Config>,
-    mut shutdown: Shutdown,
+    shutdown: Shutdown,
 ) -> JoinHandle<()> {
-    tokio::spawn(async move {
+    spawn_periodic_with_reachability(
+        client,
+        device,
+        config_rx,
+        shutdown,
+        Arc::new(ServerReachability::new()),
+    )
+}
+
+/// Like [`spawn_periodic`], sharing `reachability` with the rest of `board watch` so
+/// unreachable failures back off, deduplicate `WARN` logs, and resume immediately on recovery.
+pub(crate) fn spawn_periodic_with_reachability(
+    client: Client,
+    device: DeviceName,
+    config_rx: watch::Receiver<Config>,
+    shutdown: Shutdown,
+    reachability: Arc<ServerReachability>,
+) -> JoinHandle<()> {
+    spawn_periodic_with_options(
+        client,
+        device,
+        config_rx,
+        shutdown,
+        reachability,
+        Duration::from_secs(3),
+        None,
+    )
+}
+
+fn spawn_periodic_with_options(
+    client: Client,
+    device: DeviceName,
+    config_rx: watch::Receiver<Config>,
+    mut shutdown: Shutdown,
+    reachability: Arc<ServerReachability>,
+    initial_jitter: Duration,
+    interval_override: Option<Duration>,
+) -> JoinHandle<()> {
+    tokio::spawn(
+        async move {
         let mut logged_unsupported = false;
         // Brief initial jitter so startup heartbeats/sync run first.
-        tokio::select! {
-            () = shutdown.wait() => return,
-            () = tokio::time::sleep(Duration::from_secs(3)) => {}
+        if !initial_jitter.is_zero() {
+            tokio::select! {
+                () = shutdown.wait() => return,
+                () = tokio::time::sleep(initial_jitter) => {}
+            }
         }
         loop {
             let cfg = config_rx.borrow().clone();
-            let interval_secs = cfg
-                .telemetry
-                .as_ref()
-                .map(|t| t.interval_secs.max(30))
-                .unwrap_or(60);
+            let base_interval = interval_override.unwrap_or_else(|| {
+                let secs = cfg
+                    .telemetry
+                    .as_ref()
+                    .map(|t| t.interval_secs.max(30))
+                    .unwrap_or(60);
+                Duration::from_secs(secs)
+            });
+            let mut unreachable_wait: Option<(Duration, u64)> = None;
             if is_enabled(&cfg) {
                 let outcome = tokio::select! {
                     () = shutdown.wait() => break,
@@ -359,6 +407,10 @@ pub fn spawn_periodic(
                 match outcome {
                     Ok(summary) => {
                         logged_unsupported = false;
+                        if summary.health_pushed || !summary.schedule_sources.is_empty() {
+                            reachability
+                                .record_reachable(ReachabilityLoop::HostReport, reachability.now());
+                        }
                         tracing::debug!(
                             host = %summary.host,
                             jobs = summary.total_jobs,
@@ -366,6 +418,8 @@ pub fn spawn_periodic(
                         );
                     }
                     Err(err) if is_endpoint_unsupported(&err) => {
+                        reachability
+                            .record_reachable(ReachabilityLoop::HostReport, reachability.now());
                         if !logged_unsupported {
                             tracing::info!(
                                 "board server does not expose /v1/hosts/{device}/health yet; pausing host telemetry"
@@ -373,22 +427,41 @@ pub fn spawn_periodic(
                             logged_unsupported = true;
                         }
                     }
+                    Err(err) if is_unreachable(&err) => {
+                        let decision = reachability.record_unreachable_and_log(
+                            ReachabilityLoop::HostReport,
+                            &err,
+                            reachability.now(),
+                            base_interval.saturating_mul(2),
+                        );
+                        unreachable_wait = Some((decision.wait, decision.recovery_gen));
+                    }
                     Err(err) => {
+                        reachability.clear_loop_backoff(ReachabilityLoop::HostReport);
                         tracing::warn!("periodic host report failed: {err:#}");
                     }
                 }
             }
-            let wait = if logged_unsupported {
-                Duration::from_secs(300)
+            if let Some((wait, recovery_gen)) = unreachable_wait {
+                tokio::select! {
+                    () = shutdown.wait() => break,
+                    () = reachability.wait_recovery_after(recovery_gen) => {}
+                    () = tokio::time::sleep(wait) => {}
+                }
             } else {
-                Duration::from_secs(interval_secs)
-            };
-            tokio::select! {
-                () = shutdown.wait() => break,
-                () = tokio::time::sleep(wait) => {}
+                let wait = if logged_unsupported {
+                    Duration::from_secs(300)
+                } else {
+                    base_interval
+                };
+                tokio::select! {
+                    () = shutdown.wait() => break,
+                    () = tokio::time::sleep(wait) => {}
+                }
             }
         }
-    })
+    }
+    .with_current_subscriber())
 }
 
 /// Runs `board report-host` from the CLI.
@@ -3276,5 +3349,152 @@ wait
                 "tick {tick} hung probe {pid} was still alive or unreaped"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn spawn_periodic_deduplicates_unreachable_warns_wakes_on_recovery_and_keeps_500_warns() {
+        use crate::daemon::reachability::{ReachabilityPolicy, test_capture::LogCapture};
+        use axum::{Router, http::StatusCode, routing::post};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tracing::Level;
+
+        let device: DeviceName = "test-mac".parse().unwrap();
+        let cfg = Config {
+            telemetry: Some(TelemetryConfig {
+                enabled: true,
+                resources: false,
+                tailscale: false,
+                docker: false,
+                ..TelemetryConfig::default()
+            }),
+            ..Config::default()
+        };
+        let (_cfg_tx, cfg_rx) = watch::channel(cfg);
+
+        // 1. Unreachable closed port: burst emits 1 initial WARN, suppresses repeats to DEBUG,
+        //    and wakes immediately on shared recovery notification.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_url = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+
+        let policy = ReachabilityPolicy {
+            summary_every: Duration::from_secs(600),
+            max_backoff: Duration::from_secs(10),
+            event_stream_max_backoff: Duration::from_secs(10),
+        };
+        let reach = Arc::new(ServerReachability::with_policy(policy));
+        let (capture, subscriber) = LogCapture::new();
+        let (stopper, shutdown) = Shutdown::manual();
+        let client = Client::new(
+            &closed_url,
+            "tok".into(),
+            None,
+            Some(Duration::from_secs(2)),
+        )
+        .unwrap();
+
+        let handle = tracing::subscriber::with_default(subscriber, || {
+            spawn_periodic_with_options(
+                client,
+                device.clone(),
+                cfg_rx.clone(),
+                shutdown,
+                Arc::clone(&reach),
+                Duration::ZERO,
+                Some(Duration::from_millis(10)),
+            )
+        });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while capture.count_level(Level::DEBUG) < 2 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for suppressed host_report unreachable failures: {:?}",
+                capture.events()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            capture.count_level(Level::WARN),
+            1,
+            "unreachable burst must emit only 1 initial WARN: {:?}",
+            capture.messages_at(Level::WARN)
+        );
+        assert!(reach.is_unreachable());
+
+        // Signal recovery from another loop: host_report must wake from its backoff immediately.
+        assert!(reach.record_reachable(ReachabilityLoop::EventStream, reach.now()));
+        let wake_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        while capture.count_level(Level::WARN) < 2 {
+            assert!(
+                tokio::time::Instant::now() < wake_deadline,
+                "host_report did not wake promptly after recovery: {:?}",
+                capture.events()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        stopper.stop();
+        let _ = handle.await;
+
+        // 2. Non-unreachable HTTP 500 ServerError: every failure logs WARN without suppression.
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let app = Router::new().route(
+            "/v1/hosts/{host}/health",
+            post(move || {
+                let hits_srv = Arc::clone(&hits_srv);
+                async move {
+                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        axum::Json(serde_json::json!({
+                            "code": "internal",
+                            "message": "telemetry write failed"
+                        })),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let reach500 = Arc::new(ServerReachability::with_policy(policy));
+        let (capture500, subscriber500) = LogCapture::new();
+        let (stopper500, shutdown500) = Shutdown::manual();
+        let client500 = Client::new(
+            &format!("http://{addr}"),
+            "tok".into(),
+            None,
+            Some(Duration::from_secs(2)),
+        )
+        .unwrap();
+        let handle500 = tracing::subscriber::with_default(subscriber500, || {
+            spawn_periodic_with_options(
+                client500,
+                device,
+                cfg_rx,
+                shutdown500,
+                Arc::clone(&reach500),
+                Duration::ZERO,
+                Some(Duration::from_millis(10)),
+            )
+        });
+        let deadline500 = tokio::time::Instant::now() + Duration::from_secs(2);
+        while capture500.count_level(Level::WARN) < 3 {
+            assert!(
+                tokio::time::Instant::now() < deadline500,
+                "HTTP 500 errors must log WARN without suppression: hits={}, warns={:?}",
+                hits.load(Ordering::SeqCst),
+                capture500.messages_at(Level::WARN)
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!reach500.is_unreachable());
+        stopper500.stop();
+        let _ = handle500.await;
+        server_task.abort();
     }
 }

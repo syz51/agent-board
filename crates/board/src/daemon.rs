@@ -85,6 +85,9 @@ pub mod device;
 pub mod device_rpc;
 pub mod judges;
 pub mod prepack;
+pub mod reachability;
+
+use reachability::{ReachabilityLoop, ServerReachability};
 
 pub use judges::{
     JUDGE_REGISTER_WAIT, JUDGE_RETRY, JUDGE_START_RETRY, JUDGE_TASKS_AT_ONCE, JUDGES_AT_ONCE,
@@ -1926,6 +1929,9 @@ pub struct Daemon<T: T3 + 'static> {
     /// ([`judges::HOME_VERDICTS_AT_ONCE`]): a queue of their own, so that their backlog
     /// never puts a dispatched board's judge behind them.
     verdict_turns: device::Turns,
+    /// Shared server-reachability state for backoff and WARN deduplication across all
+    /// `board watch` background loops (`agent-board-981`).
+    reachability: Arc<ServerReachability>,
     /// The time of the last reconcile.
     last_pass: Option<Timestamp>,
     /// The threads with a run in progress on this device, read from T3 at most once in a
@@ -2054,6 +2060,7 @@ impl<T: T3 + 'static> Daemon<T> {
             worker_turns: device::Turns::default(),
             judge_turns: device::Turns::default(),
             verdict_turns: device::Turns::default(),
+            reachability: Arc::new(ServerReachability::new()),
             last_pass: None,
             running: None,
         }
@@ -2171,6 +2178,19 @@ impl<T: T3 + 'static> Daemon<T> {
     /// Returns the shared [`crate::relay::DrainControl`] handle for this daemon.
     pub fn drain_control(&self) -> Arc<crate::relay::DrainControl> {
         Arc::clone(&self.drain)
+    }
+
+    /// Attaches a shared [`ServerReachability`] tracker coordinated across `board watch`'s
+    /// background loops.
+    #[must_use]
+    pub fn with_reachability(mut self, reachability: Arc<ServerReachability>) -> Self {
+        self.reachability = reachability;
+        self
+    }
+
+    /// Returns the shared [`ServerReachability`] tracker for this daemon.
+    pub fn reachability(&self) -> Arc<ServerReachability> {
+        Arc::clone(&self.reachability)
     }
 
     /// Pre-populates whether the server advertises `dispatch-claim-v1` (e.g. from `/healthz`).
@@ -3410,7 +3430,11 @@ impl<T: T3 + 'static> Daemon<T> {
         if (!self.state.managed_runs.is_empty() || !self.bg_merges.is_empty())
             && let Err(err) = self.renew_runs(now).await
         {
-            tracing::warn!("renewing managed run leases during heartbeat: {err:#}");
+            if is_unreachable(&err) && !self.heartbeat_unsupported {
+                tracing::debug!("renewing managed run leases during heartbeat: {err:#}");
+            } else {
+                tracing::warn!("renewing managed run leases during heartbeat: {err:#}");
+            }
         }
         if self.heartbeat_unsupported {
             return Ok(false);
@@ -13890,9 +13914,29 @@ impl<T: T3 + 'static> Daemon<T> {
             || self.ctx.config.dispatch_mode == DispatchMode::Pull
             || !self.state.managed_runs.is_empty())
             && !self.wakes_unsupported
-            && let Err(err) = self.poll_sticky_wakes(now).await
+            && self
+                .reachability
+                .should_attempt(ReachabilityLoop::StickyWakes, now)
         {
-            tracing::warn!("flush: polling device sticky wakes: {err:#}");
+            match self.poll_sticky_wakes(now).await {
+                Ok(_) => {
+                    self.reachability
+                        .record_reachable(ReachabilityLoop::StickyWakes, now);
+                }
+                Err(err) if is_unreachable(&err) => {
+                    self.reachability.record_unreachable_and_log(
+                        ReachabilityLoop::StickyWakes,
+                        &err,
+                        now,
+                        self.timing.flush_every.saturating_mul(2),
+                    );
+                }
+                Err(err) => {
+                    self.reachability
+                        .clear_loop_backoff(ReachabilityLoop::StickyWakes);
+                    tracing::warn!("flush: polling device sticky wakes: {err:#}");
+                }
+            }
         }
         if !self.state.managed_runs.is_empty()
             && let Err(err) = self.flush_run_events(now).await
@@ -15853,22 +15897,25 @@ pub async fn run(home: Home, once: bool) -> Result<()> {
     } else {
         start_relay(&ctx, Arc::clone(&drain))
     };
+    let reachability = Arc::new(ServerReachability::new());
     let (config_tx, rpc_task, report_task) = if once {
         (None, None, None)
     } else {
         let (tx, rx) = tokio::sync::watch::channel(ctx.config.clone());
-        let task = device_rpc::spawn(
+        let task = device_rpc::spawn_with_reachability(
             ctx.client.clone(),
             ctx.device.clone(),
             rx.clone(),
             t3.clone(),
             shutdown.clone(),
+            Arc::clone(&reachability),
         );
-        let reporter = crate::host_report::spawn_periodic(
+        let reporter = crate::host_report::spawn_periodic_with_reachability(
             ctx.client.clone(),
             ctx.device.clone(),
             rx,
             shutdown.clone(),
+            Arc::clone(&reachability),
         );
         (Some(tx), Some(task), Some(reporter))
     };
@@ -15894,7 +15941,8 @@ pub async fn run(home: Home, once: bool) -> Result<()> {
     let mut daemon = Daemon::new(ctx, t3.clone())
         .with_default_run_limit(device::default_run_limit(host_memory))
         .with_host_memory(host_memory)
-        .with_drain_control(drain);
+        .with_drain_control(drain)
+        .with_reachability(reachability);
     daemon.config_tx = config_tx;
     daemon.usage_source = usage_source;
     // Probe `/healthz` for initial cursor (when missing) and `dispatch-claim-v1` capability.
@@ -16088,8 +16136,15 @@ impl<T: T3 + 'static> Daemon<T> {
                 connected = client.event_stream(self.state.last_seq) => connected,
                 () = shutdown.wait() => return self.stop().await,
             };
-            match connected {
+            let (sleep_delay, next_delay, unreachable_recovery_gen) = match connected {
                 Ok(resp) => {
+                    if self
+                        .reachability
+                        .record_reachable(ReachabilityLoop::EventStream, (self.clock)())
+                    {
+                        delay = first;
+                        reconcile_needed = true;
+                    }
                     tracing::info!(
                         "event stream open after #{}",
                         self.state.last_seq.unwrap_or(0)
@@ -16119,7 +16174,13 @@ impl<T: T3 + 'static> Daemon<T> {
                                 // so a stream that drops after each event still backs off.
                                 Some(Ok(message)) => Step::Event(message.data),
                                 Some(Err(err)) => {
-                                    tracing::warn!("event stream: {err}");
+                                    if matches!(err, eventsource_stream::EventStreamError::Transport(_))
+                                        && self.reachability.is_unreachable()
+                                    {
+                                        tracing::debug!("event stream: {err}");
+                                    } else {
+                                        tracing::warn!("event stream: {err}");
+                                    }
                                     break;
                                 }
                                 None => break,
@@ -16143,15 +16204,39 @@ impl<T: T3 + 'static> Daemon<T> {
                         "event stream ended; reconnecting in {:.1}s",
                         delay.as_secs_f32()
                     );
+                    (delay, (delay * 2).min(RECONNECT_MAX), None)
                 }
-                Err(err) => tracing::warn!(
-                    "event stream: {err:#}; retrying in {:.1}s",
-                    delay.as_secs_f32()
-                ),
-            }
+                Err(err) if is_unreachable(&err) => {
+                    let decision = self.reachability.record_unreachable_and_log(
+                        ReachabilityLoop::EventStream,
+                        &err,
+                        (self.clock)(),
+                        delay.max(first),
+                    );
+                    (decision.wait, delay, Some(decision.recovery_gen))
+                }
+                Err(err) => {
+                    self.reachability
+                        .clear_loop_backoff(ReachabilityLoop::EventStream);
+                    tracing::warn!(
+                        "event stream: {err:#}; retrying in {:.1}s",
+                        delay.as_secs_f32()
+                    );
+                    (delay, (delay * 2).min(RECONNECT_MAX), None)
+                }
+            };
             // Until the stream is back, leases are still renewed and wake-ups still sent.
-            let reopen = tokio::time::sleep(delay);
+            let reopen = tokio::time::sleep(sleep_delay);
             tokio::pin!(reopen);
+            let reachability = Arc::clone(&self.reachability);
+            let recovery_wait = async move {
+                match unreachable_recovery_gen {
+                    Some(seen) => reachability.wait_recovery_after(seen).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::pin!(recovery_wait);
+            let mut woke_on_recovery = false;
             loop {
                 let draining = self.any_acp_drain_waiting();
                 if draining && !was_draining {
@@ -16160,6 +16245,10 @@ impl<T: T3 + 'static> Daemon<T> {
                 was_draining = draining;
                 let step = tokio::select! {
                     () = &mut reopen => break,
+                    () = &mut recovery_wait => {
+                        woke_on_recovery = true;
+                        break;
+                    }
                     () = drain_notify.notified() => Step::DrainCheck,
                     _ = drain_poll_tick.tick(), if draining => Step::DrainPoll,
                     _ = flush_tick.tick() => Step::Flush,
@@ -16172,7 +16261,7 @@ impl<T: T3 + 'static> Daemon<T> {
                     return self.stop().await;
                 }
             }
-            delay = (delay * 2).min(RECONNECT_MAX);
+            delay = if woke_on_recovery { first } else { next_delay };
         }
     }
 
@@ -16211,9 +16300,7 @@ impl<T: T3 + 'static> Daemon<T> {
                 self.reconcile_logged().await;
             }
             Step::Heartbeat => {
-                if let Err(err) = self.send_heartbeat(now).await {
-                    tracing::warn!("device heartbeat: {err:#}");
-                }
+                self.heartbeat_logged(now).await;
             }
             Step::DrainCheck => {
                 if self.any_acp_run_finished(now).await
@@ -16596,12 +16683,68 @@ impl<T: T3 + 'static> Daemon<T> {
         }
     }
 
-    async fn reconcile_logged(&mut self) {
-        let budget = self.timing.reconcile_budget;
+    pub(crate) async fn heartbeat_logged(&mut self, now: Timestamp) {
+        if !self
+            .reachability
+            .should_attempt(ReachabilityLoop::Heartbeat, now)
+        {
+            return;
+        }
+        let was_unsupported = self.heartbeat_unsupported;
+        match self.send_heartbeat(now).await {
+            Ok(true) => {
+                self.reachability
+                    .record_reachable(ReachabilityLoop::Heartbeat, now);
+            }
+            Ok(false) => {
+                if !was_unsupported {
+                    self.reachability
+                        .record_reachable(ReachabilityLoop::Heartbeat, now);
+                }
+            }
+            Err(err) if is_unreachable(&err) => {
+                self.reachability.record_unreachable_and_log(
+                    ReachabilityLoop::Heartbeat,
+                    &err,
+                    now,
+                    self.timing.heartbeat_every.saturating_mul(2),
+                );
+            }
+            Err(err) => {
+                self.reachability
+                    .clear_loop_backoff(ReachabilityLoop::Heartbeat);
+                tracing::warn!("device heartbeat: {err:#}");
+            }
+        }
+    }
+
+    pub(crate) async fn reconcile_logged(&mut self) {
         let now = (self.clock)();
+        if !self
+            .reachability
+            .should_attempt(ReachabilityLoop::Reconcile, now)
+        {
+            return;
+        }
+        let budget = self.timing.reconcile_budget;
         match tokio::time::timeout(budget, self.reconcile(now)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => tracing::warn!("reconcile: {err:#}"),
+            Ok(Ok(())) => {
+                self.reachability
+                    .record_reachable(ReachabilityLoop::Reconcile, (self.clock)());
+            }
+            Ok(Err(err)) if is_unreachable(&err) => {
+                self.reachability.record_unreachable_and_log(
+                    ReachabilityLoop::Reconcile,
+                    &err,
+                    (self.clock)(),
+                    self.timing.reconcile_every.saturating_mul(2),
+                );
+            }
+            Ok(Err(err)) => {
+                self.reachability
+                    .clear_loop_backoff(ReachabilityLoop::Reconcile);
+                tracing::warn!("reconcile: {err:#}");
+            }
             Err(_) => tracing::warn!(
                 "reconcile: still running after {}s; stopped until the next tick",
                 budget.as_secs()
@@ -26315,5 +26458,455 @@ done
         );
 
         server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn daemon_loops_deduplicate_unreachable_warns_resume_on_recovery_and_keep_server_error_warns()
+     {
+        use axum::{
+            Router,
+            routing::{get, put},
+        };
+        use reachability::test_capture::LogCapture;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tracing::Level;
+        use tracing::instrument::WithSubscriber as _;
+
+        // Controllable mock server that can return 200 OK or 500 ServerError.
+        let fail_500 = Arc::new(AtomicBool::new(false));
+        let wakes_hits = Arc::new(AtomicUsize::new(0));
+        let hb_hits = Arc::new(AtomicUsize::new(0));
+        let boards_hits = Arc::new(AtomicUsize::new(0));
+
+        let f_wakes = Arc::clone(&fail_500);
+        let c_wakes = Arc::clone(&wakes_hits);
+        let f_hb = Arc::clone(&fail_500);
+        let c_hb = Arc::clone(&hb_hits);
+        let f_boards = Arc::clone(&fail_500);
+        let c_boards = Arc::clone(&boards_hits);
+
+        let app = Router::new()
+            .route(
+                "/v1/devices/{device}/wakes",
+                get(move || {
+                    let f = Arc::clone(&f_wakes);
+                    let c = Arc::clone(&c_wakes);
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        if f.load(Ordering::SeqCst) {
+                            (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                axum::Json(serde_json::json!({
+                                    "code": "internal",
+                                    "message": "wakes db error"
+                                })),
+                            )
+                        } else {
+                            (StatusCode::OK, axum::Json(serde_json::json!([])))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/devices/{device}/heartbeat",
+                put(move || {
+                    let f = Arc::clone(&f_hb);
+                    let c = Arc::clone(&c_hb);
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        if f.load(Ordering::SeqCst) {
+                            (
+                                StatusCode::UNAUTHORIZED,
+                                axum::Json(serde_json::json!({
+                                    "code": "unauthorized",
+                                    "message": "bad token"
+                                })),
+                            )
+                        } else {
+                            let entry = serde_json::json!({
+                                "name": "test-mac",
+                                "online": true,
+                                "status": "online",
+                                "last_seen": "2026-12-24T00:00:00Z",
+                                "role": "worker"
+                            });
+                            (StatusCode::OK, axum::Json(entry))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/boards",
+                get(move || {
+                    let f = Arc::clone(&f_boards);
+                    let c = Arc::clone(&c_boards);
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        if f.load(Ordering::SeqCst) {
+                            (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                axum::Json(serde_json::json!({
+                                    "code": "internal",
+                                    "message": "boards query failed"
+                                })),
+                            )
+                        } else {
+                            (StatusCode::OK, axum::Json(serde_json::json!([])))
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ok_url = format!("http://{}", listener.local_addr().unwrap());
+        let srv_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_url = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let cfg = Config {
+            server: Some(closed_url.clone()),
+            device: Some("test-mac".parse().unwrap()),
+            dispatch_mode: DispatchMode::Pull,
+            ..Config::default()
+        };
+
+        let t0: Timestamp = "2026-12-24T00:00:00Z".parse().unwrap();
+        let fake_now = Arc::new(Mutex::new(t0));
+        let clock_ref = Arc::clone(&fake_now);
+        let clock: Clock = Arc::new(move || *clock_ref.lock().unwrap());
+
+        let unreachable_client = Client::new(
+            &closed_url,
+            "tok".into(),
+            None,
+            Some(Duration::from_secs(2)),
+        )
+        .unwrap();
+        let ok_client =
+            Client::new(&ok_url, "tok".into(), None, Some(Duration::from_secs(2))).unwrap();
+        let ctx = Ctx {
+            home,
+            config: cfg,
+            device: "test-mac".parse().unwrap(),
+            repo: crate::identity::RepoInfo::default(),
+            known: None,
+            client: unreachable_client,
+        };
+        let reach = Arc::new(ServerReachability::new().with_clock(Arc::clone(&clock)));
+        let mut daemon = Daemon::new(ctx, T3Cli::locate(None))
+            .with_clock(Arc::clone(&clock))
+            .with_reachability(Arc::clone(&reach));
+        // Avoid spawning real `t3` subprocesses during heartbeat tests.
+        daemon.runners = RunnerRegistry::new();
+
+        let (capture, subscriber) = LogCapture::new();
+        async {
+            // Simulate 35 minutes of offline ticks across flush (every 3s), heartbeat (30s),
+            // and reconcile (60s): 700 flush ticks, 70 heartbeat ticks, 35 reconcile ticks.
+            for sec in (0..=2_100i64).step_by(3) {
+                let now = t0 + TimeDelta::seconds(sec);
+                *fake_now.lock().unwrap() = now;
+                daemon.flush(now).await;
+                if sec % 30 == 0 {
+                    daemon.heartbeat_logged(now).await;
+                }
+                if sec % 60 == 0 {
+                    daemon.reconcile_logged().await;
+                }
+            }
+        }
+        .with_subscriber(subscriber)
+        .await;
+
+        let warns = capture.messages_at(Level::WARN);
+        // 35 minutes with 15-minute summary interval => 1 initial WARN + 2 periodic summary WARNs.
+        assert_eq!(
+            warns.len(),
+            3,
+            "35m unreachable burst across 3 loops must emit 1 initial + 2 summary WARNs, got {}: {warns:?}",
+            warns.len()
+        );
+        assert!(
+            warns[1].contains("still unreachable for")
+                && warns[1].contains("unreachable failures suppressed"),
+            "{}",
+            warns[1]
+        );
+        assert!(reach.is_unreachable());
+
+        // Connectivity returns: swap client to the live server. Even though all 3 loops were
+        // mid-backoff, calling one loop after its backoff expires (or any recovery) immediately
+        // logs 1 INFO and restores normal cadence for ALL loops!
+        daemon.ctx.client = ok_client;
+        let t_recover = t0 + TimeDelta::seconds(2_400);
+        *fake_now.lock().unwrap() = t_recover;
+
+        let (rec_capture, rec_subscriber) = LogCapture::new();
+        async {
+            // Reconcile recovers first -> logs 1 INFO and resets StickyWakes & Heartbeat backoff!
+            daemon.reconcile_logged().await;
+            // Immediately on the very same second, flush & heartbeat must NOT be skipped!
+            daemon.flush(t_recover).await;
+            daemon.heartbeat_logged(t_recover).await;
+            // Next normal tick 3s later also runs immediately.
+            let t_next = t_recover + TimeDelta::seconds(3);
+            *fake_now.lock().unwrap() = t_next;
+            daemon.flush(t_next).await;
+        }
+        .with_subscriber(rec_subscriber)
+        .await;
+
+        assert!(!reach.is_unreachable());
+        let rec_infos = rec_capture.messages_at(Level::INFO);
+        assert_eq!(
+            rec_infos.len(),
+            1,
+            "expected 1 recovery INFO: {rec_infos:?}"
+        );
+        assert!(
+            rec_infos[0].contains("board server reachable again"),
+            "{}",
+            rec_infos[0]
+        );
+        assert_eq!(boards_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(wakes_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(hb_hits.load(Ordering::SeqCst), 1);
+
+        // Non-unreachable errors (HTTP 500 / 401 ServerError): EVERY call emits WARN without
+        // suppression and without backing off!
+        fail_500.store(true, Ordering::SeqCst);
+        let (err_capture, err_subscriber) = LogCapture::new();
+        async {
+            for i in 1..=3i64 {
+                let now = t_recover + TimeDelta::seconds(10 + i * 3);
+                *fake_now.lock().unwrap() = now;
+                daemon.flush(now).await;
+                daemon.heartbeat_logged(now).await;
+                daemon.reconcile_logged().await;
+            }
+        }
+        .with_subscriber(err_subscriber)
+        .await;
+
+        assert!(!reach.is_unreachable());
+        let err_warns = err_capture.messages_at(Level::WARN);
+        assert_eq!(
+            err_warns.len(),
+            9,
+            "3 iterations x 3 loops of HTTP 401/500 must emit all 9 WARNs unsuppressed: {err_warns:?}"
+        );
+
+        srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn follow_event_stream_deduplicates_unreachable_warns_wakes_on_recovery_and_keeps_500_warns()
+     {
+        use axum::{Router, routing::get};
+        use reachability::{ReachabilityPolicy, test_capture::LogCapture};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tracing::Level;
+        use tracing::instrument::WithSubscriber as _;
+
+        // 1. Unreachable burst in `follow`: emits bounded WARN count and wakes immediately from
+        //    its long unreachable reopen sleep when `record_reachable` fires.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_url = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let cfg = Config {
+            server: Some(closed_url.clone()),
+            device: Some("test-mac".parse().unwrap()),
+            dispatch_mode: DispatchMode::Pull,
+            ..Config::default()
+        };
+
+        let policy = ReachabilityPolicy {
+            summary_every: Duration::from_secs(600),
+            max_backoff: Duration::from_secs(10),
+            event_stream_max_backoff: Duration::from_secs(10),
+        };
+        let reach = Arc::new(ServerReachability::with_policy(policy));
+        let client = Client::new(
+            &closed_url,
+            "tok".into(),
+            None,
+            Some(Duration::from_secs(2)),
+        )
+        .unwrap();
+        let ctx = Ctx {
+            home,
+            config: cfg,
+            device: "test-mac".parse().unwrap(),
+            repo: crate::identity::RepoInfo::default(),
+            known: None,
+            client,
+        };
+        let mut daemon =
+            Daemon::new(ctx, T3Cli::locate(None)).with_reachability(Arc::clone(&reach));
+        daemon.runners = RunnerRegistry::new();
+        daemon.timing = Timing {
+            reconcile_every: Duration::from_secs(60),
+            local_t3_sync_every: Duration::from_secs(60),
+            flush_every: Duration::from_secs(60),
+            heartbeat_every: Duration::from_secs(60),
+            reconnect_first: Duration::from_millis(15),
+            stop_budget: Duration::from_millis(200),
+            ..Timing::default()
+        };
+
+        let (capture, subscriber) = LogCapture::new();
+        let (stopper, mut shutdown) = Shutdown::manual();
+        let follow_fut = async { daemon.follow(&mut shutdown).await }.with_subscriber(subscriber);
+        let driver_fut = async {
+            // Wait for initial WARN + multiple suppressed DEBUGs (15ms + 30ms + 60ms -> next 120ms+).
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while capture.count_level(Level::DEBUG) < 3 {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for suppressed follow unreachable events: {:?}",
+                    capture.events()
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                capture.count_level(Level::WARN),
+                1,
+                "follow unreachable burst must emit only 1 initial WARN: {:?}",
+                capture.messages_at(Level::WARN)
+            );
+
+            // Trigger recovery from another loop: `follow` must break out of its reopen sleep
+            // promptly and attempt reconnect (emitting a new initial WARN against the closed port).
+            assert!(reach.record_reachable(ReachabilityLoop::DeviceRpc, reach.now()));
+            let wake_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+            while capture.count_level(Level::WARN) < 2 {
+                assert!(
+                    tokio::time::Instant::now() < wake_deadline,
+                    "follow did not wake promptly after recovery: {:?}",
+                    capture.events()
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            stopper.stop();
+        };
+        let (follow_res, ()) = tokio::join!(follow_fut, driver_fut);
+        follow_res.unwrap();
+
+        // 2. Non-unreachable HTTP 500 on `/v1/events`: every reconnect attempt logs WARN without
+        //    suppression.
+        let event_hits = Arc::new(AtomicUsize::new(0));
+        let event_hits_srv = Arc::clone(&event_hits);
+        let app = Router::new()
+            .route(
+                "/v1/events",
+                get(move || {
+                    let c = Arc::clone(&event_hits_srv);
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            axum::Json(serde_json::json!({
+                                "code": "internal",
+                                "message": "sse broken"
+                            })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/v1/boards",
+                get(|| async { (StatusCode::OK, axum::Json(serde_json::json!([]))) }),
+            )
+            .route(
+                "/v1/devices/{device}/heartbeat",
+                axum::routing::put(|| async {
+                    (
+                        StatusCode::OK,
+                        axum::Json(serde_json::json!({
+                            "name": "test-mac",
+                            "online": true,
+                            "status": "online",
+                            "last_seen": "2026-12-24T00:00:00Z",
+                            "role": "worker"
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/v1/devices/{device}/wakes",
+                get(|| async { (StatusCode::OK, axum::Json(serde_json::json!([]))) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir500 = tempfile::tempdir().unwrap();
+        let home500 = Home::at(dir500.path().join("home"));
+        let cfg500 = Config {
+            server: Some(format!("http://{addr}")),
+            device: Some("test-mac".parse().unwrap()),
+            ..Config::default()
+        };
+        let reach500 = Arc::new(ServerReachability::with_policy(policy));
+        let client500 = Client::new(
+            &format!("http://{addr}"),
+            "tok".into(),
+            None,
+            Some(Duration::from_secs(2)),
+        )
+        .unwrap();
+        let ctx500 = Ctx {
+            home: home500,
+            config: cfg500,
+            device: "test-mac".parse().unwrap(),
+            repo: crate::identity::RepoInfo::default(),
+            known: None,
+            client: client500,
+        };
+        let mut daemon500 =
+            Daemon::new(ctx500, T3Cli::locate(None)).with_reachability(Arc::clone(&reach500));
+        daemon500.runners = RunnerRegistry::new();
+        daemon500.timing = Timing {
+            reconcile_every: Duration::from_secs(60),
+            local_t3_sync_every: Duration::from_secs(60),
+            flush_every: Duration::from_secs(60),
+            heartbeat_every: Duration::from_secs(60),
+            reconnect_first: Duration::from_millis(10),
+            stop_budget: Duration::from_millis(200),
+            ..Timing::default()
+        };
+
+        let (capture500, subscriber500) = LogCapture::new();
+        let (stopper500, mut shutdown500) = Shutdown::manual();
+        let follow500_fut =
+            async { daemon500.follow(&mut shutdown500).await }.with_subscriber(subscriber500);
+        let driver500_fut = async {
+            let deadline500 = tokio::time::Instant::now() + Duration::from_secs(2);
+            while capture500.count_level(Level::WARN) < 3 {
+                assert!(
+                    tokio::time::Instant::now() < deadline500,
+                    "HTTP 500 on /v1/events must keep logging WARN without suppression: hits={}, warns={:?}",
+                    event_hits.load(Ordering::SeqCst),
+                    capture500.messages_at(Level::WARN)
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(!reach500.is_unreachable());
+            stopper500.stop();
+        };
+        let (follow500_res, ()) = tokio::join!(follow500_fut, driver500_fut);
+        follow500_res.unwrap();
+        srv_task.abort();
     }
 }
