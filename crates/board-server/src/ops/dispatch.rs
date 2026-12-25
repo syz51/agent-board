@@ -88,6 +88,9 @@ const LLM_SPAWN_FAIL_STREAK_GAP_MS: i64 = 3_600_000;
 const REVIEW_PR_FALLBACK_GRACE_MS: i64 = 15 * 60 * 1000;
 /// Maximum number of extracted likely paths tracked per worker candidate.
 const MAX_LIKELY_PATHS_PER_TASK: usize = 50;
+/// Maximum number of auto-derived repo-relative path `conflict_keys` attached to an open
+/// worker candidate when `explicit_conflict_keys` is empty.
+const MAX_DERIVED_PATH_CONFLICT_KEYS: usize = 16;
 /// Maximum Frontier rank (`1..=3`) treated as top-ranked for hot-file reservation and
 /// `lease_overlap` age-out anti-starvation (alongside `expedited` and `Priority::P1`).
 const HOT_FILE_PRIORITY_MAX_RANK: u32 = 3;
@@ -99,10 +102,17 @@ const LEASE_OVERLAP_AGE_OUT_MS: i64 = 30 * 60 * 1000;
 /// in `scheduler_holds` (bounded by the task's latest managed run activity so each new attempt
 /// starts a fresh timer).
 const LEASE_OVERLAP_HOLD_WINDOW_MS: i64 = 4 * 3_600_000;
+/// Grace window (5 minutes) after a worker reopens a task (`doing -> open`) to associate a
+/// follow-up lease-yield note authored by the yielding worker with that yield.
+const LEASE_YIELD_NOTE_GRACE_MS: i64 = 5 * 60 * 1000;
 /// Marker in `scheduler_holds.detail` distinguishing hot-file reservation holds from direct
 /// active-lease overlaps so reservation holds never prematurely age out a waiting task once the
 /// higher-ranked task starts.
 const LEASE_OVERLAP_RESERVED_MARKER: &str = "reserved for higher-ranked waiting task";
+/// Marker in `scheduler_holds.detail` distinguishing post-yield suppression holds (a worker
+/// already booted and yielded back to `open` due to an overlapping lease) from soft heuristic
+/// overlaps so yield-loop suppression is never bypassed by heuristic age-out.
+const LEASE_OVERLAP_YIELD_SUPPRESSED_MARKER: &str = "suppressed after lease-overlap yield";
 /// Rolling fair-share consumption window (24 hours).
 const FAIR_SHARE_WINDOW_MS: i64 = 24 * 3_600_000;
 /// Bounds matching `ops::devices`.
@@ -312,6 +322,19 @@ pub(crate) fn validate_claim(req: DispatchClaimRequest) -> Result<ValidatedClaim
     })
 }
 
+#[derive(Debug, Clone, Default)]
+struct LeaseYieldSuppression {
+    /// Specific active peer lease IDs that conflicted with this task's `lease_created` (or were
+    /// cited as `lease #<id>` in a lease-yield note) during its latest yield attempt.
+    conflict_lease_ids: Vec<i64>,
+    /// Peer task IDs explicitly named in a lease-yield note written around the latest yield.
+    conflict_tasks: Vec<TaskId>,
+    /// Timestamp (ms) of the latest yield event/note; `conflict_tasks` only matches peer leases
+    /// created at or before this timestamp so releasing/expiring the conflicting lease unblocks
+    /// the task immediately even if the peer later starts a new lease.
+    yield_at_ms: i64,
+}
+
 #[derive(Debug, Clone)]
 struct Candidate {
     /// Stable deduplication key within this claim transaction.
@@ -340,8 +363,10 @@ struct Candidate {
     affinity: Option<TaskAffinity>,
     preferred_runner: Option<String>,
     conflict_keys: Vec<ConflictKeySpec>,
+    derived_path_conflict_keys: Vec<ConflictKeySpec>,
     explicit_conflict_keys: Vec<ConflictKeySpec>,
     likely_paths: Vec<String>,
+    yield_suppression: Option<LeaseYieldSuppression>,
     housekeeping_action: Option<HousekeepingAction>,
     existing_run: Option<(RunId, RunState)>,
     existing_run_updated_at: Option<i64>,
@@ -399,17 +424,19 @@ struct LiveJudgeRow {
     running: bool,
 }
 
-struct ActiveDoingLease {
+struct ActiveTaskLease {
+    lease_id: Option<i64>,
     glob: String,
     task_id: Option<TaskId>,
+    created_at_ms: i64,
     /// True when inserted from a worker granted in an earlier round of this same
     /// `commit_claim` call (never bypassed by `lease_overlap` age-out in the same burst).
     claimed_this_call: bool,
 }
 
-/// Live file leases held by active `doing` tasks (or untagged live leases held by an agent
-/// that currently owns a `doing` task), keyed by normalized repo.
-type ActiveDoingLeases = HashMap<String, Vec<ActiveDoingLease>>;
+/// Live file leases held by active `doing` or `review` tasks (or untagged live leases held by
+/// an agent that currently owns a `doing` or `review` task), keyed by normalized repo.
+type ActiveTaskLeases = HashMap<String, Vec<ActiveTaskLease>>;
 
 /// Hot file paths reserved within a single dispatch round by strictly higher-scoring
 /// top-ranked workers held on `lease_overlap`, keyed by normalized repo -> `(glob, waiter)`.
@@ -442,9 +469,9 @@ struct SchedulerState {
     off_autopilot_verdicts: usize,
     /// Current `conflict_locks`: `key -> (holder_count, min_max_holders)`.
     conflict_locks: HashMap<String, (u32, u32)>,
-    /// Live file leases held by active `doing` tasks (and workers claimed earlier in this
-    /// multi-claim call), grouped by normalized repo -> `(glob, task_id)`.
-    active_doing_leases: ActiveDoingLeases,
+    /// Live file leases held by active `doing` or `review` tasks (and workers claimed earlier
+    /// in this multi-claim call), grouped by normalized repo.
+    active_task_leases: ActiveTaskLeases,
     /// Recent 24h managed `cost_units` consumed per board (for fair-share).
     recent_board_units: HashMap<BoardSlug, u64>,
     /// Total recent 24h managed `cost_units` across all boards.
@@ -725,7 +752,7 @@ pub(crate) fn commit_claim(
     let active_runs = load_active_managed_runs(cx)?;
     let live_judges = load_live_judges(cx)?;
     let conflict_locks = load_conflict_locks(cx)?;
-    let active_doing_leases = load_active_doing_leases(cx)?;
+    let active_task_leases = load_active_task_leases(cx)?;
     let all_devices = list_device_entries_with_free_updated(cx)?;
     let req_free_updated_at = all_devices
         .iter()
@@ -764,7 +791,11 @@ pub(crate) fn commit_claim(
                 key: format!("repo:{r}:write"),
                 max: board.parallel_tasks,
             });
-            pc.cand.conflict_keys = merge_conflict_keys(derived, &pc.cand.explicit_conflict_keys);
+            pc.cand.conflict_keys = merge_worker_conflict_keys(
+                derived,
+                &pc.cand.derived_path_conflict_keys,
+                &pc.cand.explicit_conflict_keys,
+            );
             pc.cand.read_board_parallel_tasks = Some(board.parallel_tasks);
         }
     }
@@ -892,7 +923,7 @@ pub(crate) fn commit_claim(
         active_judges_by_board,
         off_autopilot_verdicts,
         conflict_locks,
-        active_doing_leases,
+        active_task_leases,
         recent_board_units: ready.recent_board_units,
         total_recent_units: ready.total_recent_units,
         usage,
@@ -999,11 +1030,16 @@ pub(crate) fn commit_claim(
             ) {
                 Ok(aged_out) => aged_out,
                 Err((reason, detail, conflict_key)) => {
-                    if reason == DispatchHoldReason::LeaseOverlap
+                    let path_conflict_hold = reason == DispatchHoldReason::LeaseOverlap
+                        || (reason == DispatchHoldReason::ConflictKey
+                            && conflict_key
+                                .as_deref()
+                                .is_some_and(is_derived_path_conflict_key));
+                    if path_conflict_hold
                         && is_hot_file_priority(cand)
                         && let Some(ref repo) = cand.repo
                         && !cand.likely_paths.is_empty()
-                        && !has_saturated_conflict_key(cand, &state.conflict_locks)
+                        && !has_saturated_non_path_conflict_key(cand, &state.conflict_locks)
                         && candidate_runnable_on_any_device(
                             cand,
                             &req.device,
@@ -1248,12 +1284,15 @@ pub(crate) fn commit_claim(
             if let Some(ref repo) = winner.repo
                 && !winner.likely_paths.is_empty()
             {
-                let entry = state.active_doing_leases.entry(repo.clone()).or_default();
+                let entry = state.active_task_leases.entry(repo.clone()).or_default();
+                let now_ms = cx.now_ms();
                 for path in &winner.likely_paths {
                     if is_scoped_glob_for_scheduling(path) {
-                        entry.push(ActiveDoingLease {
+                        entry.push(ActiveTaskLease {
+                            lease_id: None,
                             glob: path.clone(),
                             task_id: winner.task_id.clone(),
+                            created_at_ms: now_ms,
                             claimed_this_call: true,
                         });
                     }
@@ -1574,28 +1613,47 @@ fn first_active_lease_overlap_hold_at(cx: &Ctx<'_>, cand: &Candidate) -> Result<
         .prepare_cached(
             "SELECT MIN(at) FROM scheduler_holds \
              WHERE board = ?1 AND task_id = ?2 AND reason = 'lease_overlap' \
-               AND (detail IS NULL OR detail NOT LIKE ?3) \
-               AND at > ?4",
+               AND (detail IS NULL OR (detail NOT LIKE ?3 AND detail NOT LIKE ?4)) \
+               AND at > ?5",
         )?
         .query_row(
             params![
                 cand.board.as_str(),
                 task_id.as_str(),
                 format!("%{LEASE_OVERLAP_RESERVED_MARKER}%"),
+                format!("%{LEASE_OVERLAP_YIELD_SUPPRESSED_MARKER}%"),
                 floor,
             ],
             |r| r.get(0),
         )?)
 }
 
-fn has_saturated_conflict_key(
+fn derived_path_conflict_key(repo: &str, path: &str) -> String {
+    format!("repo:{repo}:path:{path}")
+}
+
+fn parse_derived_path_conflict_key(key: &str) -> Option<(&str, &str)> {
+    let rest = key.strip_prefix("repo:")?;
+    let (repo, path) = rest.split_once(":path:")?;
+    if repo.is_empty() || path.is_empty() {
+        return None;
+    }
+    Some((repo, path))
+}
+
+fn is_derived_path_conflict_key(key: &str) -> bool {
+    parse_derived_path_conflict_key(key).is_some()
+}
+
+fn has_saturated_non_path_conflict_key(
     cand: &Candidate,
     conflict_locks: &HashMap<String, (u32, u32)>,
 ) -> bool {
     cand.conflict_keys.iter().any(|spec| {
-        conflict_locks
-            .get(&spec.key)
-            .is_some_and(|&(holders, existing_max)| holders >= existing_max.min(spec.max))
+        !is_derived_path_conflict_key(&spec.key)
+            && conflict_locks
+                .get(&spec.key)
+                .is_some_and(|&(holders, existing_max)| holders >= existing_max.min(spec.max))
     })
 }
 
@@ -1905,6 +1963,7 @@ fn record_scheduler_holds(
         let reason_str = enum_str(&hold.reason);
         let already: bool = if hold.reason == DispatchHoldReason::LeaseOverlap {
             let reserved_like = format!("%{LEASE_OVERLAP_RESERVED_MARKER}%");
+            let yield_like = format!("%{LEASE_OVERLAP_YIELD_SUPPRESSED_MARKER}%");
             if hold.detail.contains(LEASE_OVERLAP_RESERVED_MARKER) {
                 cx.db
                     .prepare_cached(
@@ -1927,6 +1986,28 @@ fn record_scheduler_holds(
                         ],
                         |r| r.get(0),
                     )?
+            } else if hold.detail.contains(LEASE_OVERLAP_YIELD_SUPPRESSED_MARKER) {
+                cx.db
+                    .prepare_cached(
+                        "SELECT EXISTS ( \
+                             SELECT 1 FROM scheduler_holds \
+                             WHERE board IS ?1 AND task_id IS ?2 AND reason = ?3 \
+                               AND conflict_key IS ?4 AND policy_version IS ?5 AND at > ?6 \
+                               AND detail LIKE ?7 \
+                         )",
+                    )?
+                    .query_row(
+                        params![
+                            hold.board.as_str(),
+                            task_str,
+                            &reason_str,
+                            ck_str,
+                            policy_version,
+                            cutoff,
+                            &yield_like,
+                        ],
+                        |r| r.get(0),
+                    )?
             } else {
                 cx.db
                     .prepare_cached(
@@ -1934,7 +2015,7 @@ fn record_scheduler_holds(
                              SELECT 1 FROM scheduler_holds \
                              WHERE board IS ?1 AND task_id IS ?2 AND reason = ?3 \
                                AND conflict_key IS ?4 AND policy_version IS ?5 AND at > ?6 \
-                               AND (detail IS NULL OR detail NOT LIKE ?7) \
+                               AND (detail IS NULL OR (detail NOT LIKE ?7 AND detail NOT LIKE ?8)) \
                          )",
                     )?
                     .query_row(
@@ -1946,6 +2027,7 @@ fn record_scheduler_holds(
                             policy_version,
                             cutoff,
                             &reserved_like,
+                            &yield_like,
                         ],
                         |r| r.get(0),
                     )?
@@ -2627,7 +2709,7 @@ fn revalidate_candidate_db(
             let sql = format!(
                 "SELECT t.board, t.version, t.repo, t.requires_json, t.tolerations_json, \
                         t.conflict_keys_json, t.expedited, t.weight, t.resource_units, \
-                        t.preferred_runner, t.affinity_json \
+                        t.preferred_runner, t.affinity_json, t.title, t.body, t.acceptance \
                  FROM tasks t \
                  WHERE t.id = :id \
                    AND {} \
@@ -2647,6 +2729,9 @@ fn revalidate_candidate_db(
                 resource_units: Option<u32>,
                 preferred_runner: Option<String>,
                 affinity_json: Option<String>,
+                title: String,
+                body: String,
+                acceptance: String,
             }
             let row: Option<WorkerCheckRow> = cx
                 .db
@@ -2666,6 +2751,9 @@ fn revalidate_candidate_db(
                             resource_units: r.get(8)?,
                             preferred_runner: r.get(9)?,
                             affinity_json: r.get(10)?,
+                            title: r.get(11)?,
+                            body: r.get(12)?,
+                            acceptance: r.get(13)?,
                         })
                     },
                 )
@@ -2696,6 +2784,13 @@ fn revalidate_candidate_db(
                     .map(parse_json)
                     .transpose()?
                     .unwrap_or_default();
+                let derived_path_keys = derive_worker_path_conflict_keys(
+                    eff_repo.as_deref(),
+                    &explicit_keys,
+                    &row.title,
+                    &row.body,
+                    &row.acceptance,
+                );
                 let weight: Option<ResourceWeight> =
                     row.weight.as_deref().map(parse_enum).transpose()?;
                 let (weight_tier, cost_units) = weight_and_units(weight, row.resource_units);
@@ -2705,6 +2800,7 @@ fn revalidate_candidate_db(
                     || requires != cand.requires
                     || tolerations != cand.tolerations
                     || explicit_keys != cand.explicit_conflict_keys
+                    || derived_path_keys != cand.derived_path_conflict_keys
                     || row.expedited != cand.expedited
                     || weight_tier != cand.weight_tier
                     || cost_units != cand.cost_units
@@ -3006,33 +3102,58 @@ fn revalidate_candidate_db(
     }
 }
 
-/// Loads live file leases held by active `doing` tasks (or untagged live leases held by an
-/// agent that currently owns a `doing` task), grouped by normalized repo.
-fn load_active_doing_leases(cx: &Ctx<'_>) -> Result<ActiveDoingLeases> {
+/// Loads live file leases held by active `doing` or `review` tasks (or untagged live leases
+/// held by an agent that currently owns a `doing` or `review` task), grouped by normalized repo.
+///
+/// For `review` tasks, unexpired task-tagged leases remain active even after the worker session
+/// ends (until the task leaves `review`, the lease is released, or the lease TTL expires).
+fn load_active_task_leases(cx: &Ctx<'_>) -> Result<ActiveTaskLeases> {
     let now = cx.now_ms();
     let cutoff = cx.stale_cutoff();
-    let mut map: ActiveDoingLeases = HashMap::new();
+    let mut map: ActiveTaskLeases = HashMap::new();
     let mut stmt = cx.db.prepare_cached(
-        "SELECT l.repo, l.glob, COALESCE(l.task, dt.id) \
+        "SELECT l.id, l.repo, l.glob, \
+                COALESCE( \
+                    l.task, \
+                    (SELECT dt.id FROM tasks dt \
+                     WHERE dt.owner = l.agent AND dt.status IN ('doing', 'review') \
+                     ORDER BY CASE WHEN dt.status = 'doing' THEN 0 ELSE 1 END, \
+                              dt.updated_at DESC \
+                     LIMIT 1) \
+                ), \
+                l.created_at \
          FROM leases l \
          LEFT JOIN tasks lt ON lt.id = l.task \
-         LEFT JOIN tasks dt ON dt.owner = l.agent AND dt.status = 'doing' \
          LEFT JOIN agents a ON a.id = l.agent \
          WHERE l.expires_at > ?1 \
-           AND (lt.status = 'doing' OR (l.task IS NULL AND dt.id IS NOT NULL)) \
-           AND (a.id IS NULL OR (a.state != 'ended' AND a.last_seen > ?2))",
+           AND ( \
+               lt.status = 'review' \
+               OR (lt.status = 'doing' \
+                   AND (a.id IS NULL OR (a.state != 'ended' AND a.last_seen > ?2))) \
+               OR (l.task IS NULL \
+                   AND (a.id IS NULL OR (a.state != 'ended' AND a.last_seen > ?2)) \
+                   AND EXISTS ( \
+                       SELECT 1 FROM tasks dt \
+                       WHERE dt.owner = l.agent AND dt.status IN ('doing', 'review') \
+                   )) \
+           ) \
+         ORDER BY l.created_at, l.id",
     )?;
     let mut rows = stmt.query(params![now, cutoff])?;
     while let Some(r) = rows.next()? {
-        let repo: String = r.get(0)?;
-        let glob: String = r.get(1)?;
+        let lease_id: i64 = r.get(0)?;
+        let repo: String = r.get(1)?;
+        let glob: String = r.get(2)?;
         let task_id: Option<TaskId> = r
-            .get::<_, Option<String>>(2)?
+            .get::<_, Option<String>>(3)?
             .map(|s| parse_id(&s))
             .transpose()?;
-        map.entry(repo).or_default().push(ActiveDoingLease {
+        let created_at_ms: i64 = r.get(4)?;
+        map.entry(repo).or_default().push(ActiveTaskLease {
+            lease_id: Some(lease_id),
             glob,
             task_id,
+            created_at_ms,
             claimed_this_call: false,
         });
     }
@@ -3655,7 +3776,8 @@ fn is_plausible_path_token(raw: &str) -> Option<String> {
     {
         return None;
     }
-    // Strip trailing `#L10-L20` or `:42` / `:42-50` line-number suffixes.
+    // Strip trailing `#L10-L20` or `:42` / `:42-50` line-number suffixes, then strip any
+    // remaining markdown wrappers (e.g. `` `crates/a.rs`:42 `` -> `crates/a.rs`).
     let no_frag = trimmed.split('#').next().unwrap_or(trimmed);
     let no_line = match no_frag.rsplit_once(':') {
         Some((head, tail))
@@ -3668,7 +3790,8 @@ fn is_plausible_path_token(raw: &str) -> Option<String> {
         }
         _ => no_frag,
     };
-    let clean = no_line.strip_prefix("./").unwrap_or(no_line);
+    let unwrapped = strip_markdown_wrappers(no_line);
+    let clean = unwrapped.strip_prefix("./").unwrap_or(unwrapped);
     if !clean.contains('/')
         || clean.starts_with('/')
         || clean.starts_with("../")
@@ -3702,28 +3825,141 @@ fn is_plausible_path_token(raw: &str) -> Option<String> {
         return is_scoped_glob_for_scheduling(clean).then(|| clean.to_owned());
     }
     const EXTS: &[&str] = &[
-        ".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".sql", ".toml", ".md", ".json",
-        ".yml", ".yaml", ".sh", ".py", ".css", ".scss", ".html", ".svelte", ".vue", ".go", ".c",
-        ".h", ".cpp", ".hpp", ".txt", ".lock", ".proto", ".nix",
+        ".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".sql", ".toml",
+        ".md", ".mdx", ".json", ".yml", ".yaml", ".sh", ".zsh", ".bash", ".fish", ".ps1", ".bat",
+        ".py", ".css", ".scss", ".html", ".svg", ".svelte", ".vue", ".go", ".c", ".h", ".cpp",
+        ".hpp", ".swift", ".kt", ".java", ".rb", ".xml", ".txt", ".lock", ".proto", ".nix", ".hcl",
+        ".conf", ".cfg", ".ini", ".service", ".timer", ".socket", ".target", ".plist", ".j2",
+        ".jinja2", ".tmpl", ".tf", ".tfvars",
     ];
     let clean_lower = clean.to_ascii_lowercase();
     if EXTS.iter().any(|ext| clean_lower.ends_with(ext)) {
         return Some(clean.to_owned());
     }
+    const KNOWN_BASENAMES: &[&str] = &[
+        "Dockerfile",
+        "Containerfile",
+        "Makefile",
+        "Justfile",
+        "Caddyfile",
+        "Procfile",
+    ];
+    if let Some((_, base)) = clean.rsplit_once('/')
+        && KNOWN_BASENAMES.contains(&base)
+    {
+        return Some(clean.to_owned());
+    }
     None
 }
 
-fn extract_paths_from_text(text: &str, out: &mut Vec<String>, seen: &mut HashSet<String>) {
-    for tok in text.split_whitespace() {
-        if out.len() >= MAX_LIKELY_PATHS_PER_TASK {
-            break;
-        }
-        if let Some(path) = is_plausible_path_token(tok)
-            && seen.insert(path.clone())
-        {
+fn is_url_token(raw: &str) -> bool {
+    let trimmed = strip_markdown_wrappers(raw).to_ascii_lowercase();
+    trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("mailto:")
+        || trimmed.starts_with("file://")
+}
+
+fn push_plausible_path(
+    candidate: &str,
+    out: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+    cap: usize,
+) -> bool {
+    if out.len() >= cap {
+        return false;
+    }
+    if let Some(path) = is_plausible_path_token(candidate) {
+        if seen.insert(path.clone()) {
             out.push(path);
         }
+        return true;
     }
+    false
+}
+
+fn extract_paths_from_text_capped(
+    text: &str,
+    out: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+    cap: usize,
+) {
+    for tok in text.split_whitespace() {
+        if out.len() >= cap {
+            break;
+        }
+        if is_url_token(tok) {
+            continue;
+        }
+        if push_plausible_path(tok, out, seen, cap) {
+            continue;
+        }
+        // Handle Markdown links `[label](target)` where target may be a repo-relative path.
+        if let Some((label, target)) = tok.split_once("](") {
+            push_plausible_path(label, out, seen, cap);
+            push_plausible_path(target, out, seen, cap);
+            continue;
+        }
+        // Handle comma-separated path lists without spaces (e.g. `src/a.rs,src/b.rs`) and
+        // `flag=path` / `key=path` forms (e.g. `--file=crates/board/src/daemon.rs`).
+        let parts: Vec<&str> = if tok.contains(',') {
+            tok.split(',').collect()
+        } else {
+            vec![tok]
+        };
+        for part in parts {
+            if out.len() >= cap {
+                break;
+            }
+            if is_url_token(part) {
+                continue;
+            }
+            if push_plausible_path(part, out, seen, cap) {
+                continue;
+            }
+            if let Some((_, rhs)) = part.split_once('=')
+                && !is_url_token(rhs)
+            {
+                push_plausible_path(rhs, out, seen, cap);
+            }
+        }
+    }
+}
+
+fn extract_paths_from_text(text: &str, out: &mut Vec<String>, seen: &mut HashSet<String>) {
+    extract_paths_from_text_capped(text, out, seen, MAX_LIKELY_PATHS_PER_TASK);
+}
+
+fn extract_task_text_paths(title: &str, body: &str, acceptance: &str, cap: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    extract_paths_from_text_capped(title, &mut out, &mut seen, cap);
+    extract_paths_from_text_capped(body, &mut out, &mut seen, cap);
+    extract_paths_from_text_capped(acceptance, &mut out, &mut seen, cap);
+    out
+}
+
+fn derive_worker_path_conflict_keys(
+    repo: Option<&str>,
+    explicit_conflict_keys: &[ConflictKeySpec],
+    title: &str,
+    body: &str,
+    acceptance: &str,
+) -> Vec<ConflictKeySpec> {
+    if !explicit_conflict_keys.is_empty() {
+        return Vec::new();
+    }
+    let Some(repo) = repo else {
+        return Vec::new();
+    };
+    extract_task_text_paths(title, body, acceptance, MAX_DERIVED_PATH_CONFLICT_KEYS)
+        .into_iter()
+        .filter(|path| is_scoped_glob_for_scheduling(path))
+        .map(|path| ConflictKeySpec {
+            key: derived_path_conflict_key(repo, &path),
+            max: 1,
+        })
+        .collect()
 }
 
 fn collect_likely_paths(
@@ -3748,9 +3984,9 @@ fn collect_likely_paths(
         if out.len() >= MAX_LIKELY_PATHS_PER_TASK {
             break;
         }
-        let rest = spec
-            .key
-            .strip_prefix("path:")
+        let rest = parse_derived_path_conflict_key(&spec.key)
+            .map(|(_, path)| path)
+            .or_else(|| spec.key.strip_prefix("path:"))
             .or_else(|| spec.key.strip_prefix("file:"))
             .or_else(|| spec.key.strip_prefix("glob:"));
         if let Some(p) = rest {
@@ -3760,6 +3996,7 @@ fn collect_likely_paths(
             }
         }
     }
+    extract_paths_from_text(&task.title, &mut out, &mut seen);
     extract_paths_from_text(&task.body, &mut out, &mut seen);
     extract_paths_from_text(&task.acceptance, &mut out, &mut seen);
     if let Some(notes) = notes {
@@ -3768,6 +4005,323 @@ fn collect_likely_paths(
         }
     }
     out
+}
+
+fn is_lease_yield_note(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("lease_overlap") {
+        return true;
+    }
+    if !lower.contains("lease") {
+        return false;
+    }
+    const YIELD_CUES: &[&str] = &[
+        "overlap", "conflict", "yield", "earlier", "senior", "held by", "holds", "stop", "reopen",
+        "defer", "wait",
+    ];
+    YIELD_CUES.iter().any(|cue| lower.contains(cue))
+}
+
+fn extract_referenced_task_ids_and_lease_ids(
+    text: &str,
+    self_id: &TaskId,
+) -> (Vec<TaskId>, Vec<i64>) {
+    let mut tasks = Vec::new();
+    let mut lease_ids = Vec::new();
+    let mut prev_was_lease = false;
+    for raw in text.split_whitespace() {
+        let trimmed = raw
+            .trim_matches([
+                '`', '"', '\'', '(', ')', '[', ']', '<', '>', ',', ';', ':', '*',
+            ])
+            .trim_end_matches(['.', '!', '?']);
+        if prev_was_lease
+            && let Some(digits) = trimmed.strip_prefix('#')
+            && !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(lid) = digits.parse::<i64>()
+            && !lease_ids.contains(&lid)
+        {
+            lease_ids.push(lid);
+        }
+        prev_was_lease =
+            trimmed.eq_ignore_ascii_case("lease") || trimmed.eq_ignore_ascii_case("leases");
+        if let Ok(tid) = trimmed.parse::<TaskId>()
+            && &tid != self_id
+            && !tasks.contains(&tid)
+        {
+            tasks.push(tid);
+        }
+    }
+    (tasks, lease_ids)
+}
+
+/// Batch-loads post-yield suppression signals for open worker candidates whose latest attempt
+/// yielded back to `open` due to an overlapping lease (via `lease_created.conflict_lease_ids`
+/// and/or a lease-yield note naming the conflicting peer task or lease ID).
+fn load_lease_yield_suppressions(
+    cx: &Ctx<'_>,
+    tasks: &[Task],
+) -> Result<HashMap<TaskId, LeaseYieldSuppression>> {
+    if tasks.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let json_ids = crate::store::json_ids(tasks.iter().map(|t| t.id.as_str()));
+
+    #[derive(Default)]
+    struct YieldAttemptState {
+        attempt_start_ms: Option<i64>,
+        attempt_actor: Option<String>,
+        reached_review: bool,
+        last_non_yield_ms: Option<i64>,
+        conflict_lease_ids: Vec<i64>,
+        latest_yield: Option<LatestYieldWindow>,
+    }
+    struct LatestYieldWindow {
+        started_at_ms: i64,
+        yield_at_ms: i64,
+        actors: Vec<String>,
+        conflict_lease_ids: Vec<i64>,
+    }
+
+    let mut by_task: HashMap<TaskId, YieldAttemptState> = HashMap::new();
+    let mut stmt = cx.db.prepare_cached(
+        "SELECT task, at, type, actor, payload \
+         FROM events \
+         WHERE task IN (SELECT value FROM json_each(?1)) \
+           AND ( \
+               type IN ('task_claimed', 'lease_created', 'task_released') \
+               OR (type = 'task_updated' \
+                   AND json_extract(payload, '$.to') IN ('open', 'review', 'done', 'dropped')) \
+           ) \
+         ORDER BY task, seq ASC",
+    )?;
+    let mut rows = stmt.query([&json_ids])?;
+    while let Some(r) = rows.next()? {
+        let tid: TaskId = parse_id(&r.get::<_, String>(0)?)?;
+        let at_ms: i64 = r.get(1)?;
+        let ev_type: String = r.get(2)?;
+        let actor: String = r.get(3)?;
+        let payload_raw: String = r.get(4)?;
+        let payload: serde_json::Value = serde_json::from_str(&payload_raw).unwrap_or_default();
+
+        let st = by_task.entry(tid).or_default();
+        match ev_type.as_str() {
+            "task_claimed" => {
+                st.attempt_start_ms = Some(at_ms);
+                st.attempt_actor = Some(actor);
+                st.reached_review = false;
+                st.conflict_lease_ids.clear();
+                st.latest_yield = None;
+            }
+            "lease_created" => {
+                if st.attempt_start_ms.is_none() {
+                    st.attempt_start_ms = Some(at_ms);
+                }
+                if st.attempt_actor.is_none() {
+                    st.attempt_actor = Some(actor);
+                }
+                if let Some(arr) = payload
+                    .get("conflict_lease_ids")
+                    .and_then(serde_json::Value::as_array)
+                {
+                    for lid in arr.iter().filter_map(serde_json::Value::as_i64) {
+                        if !st.conflict_lease_ids.contains(&lid) {
+                            st.conflict_lease_ids.push(lid);
+                        }
+                    }
+                }
+            }
+            "task_released" => {
+                let from = payload.get("from").and_then(serde_json::Value::as_str);
+                if from == Some("doing") && !st.reached_review {
+                    let mut actors = vec![actor];
+                    if let Some(ref owner) = st.attempt_actor
+                        && !actors.contains(owner)
+                    {
+                        actors.push(owner.clone());
+                    }
+                    st.latest_yield = Some(LatestYieldWindow {
+                        started_at_ms: st.attempt_start_ms.unwrap_or(at_ms),
+                        yield_at_ms: at_ms,
+                        actors,
+                        conflict_lease_ids: std::mem::take(&mut st.conflict_lease_ids),
+                    });
+                } else {
+                    st.latest_yield = None;
+                    st.last_non_yield_ms =
+                        Some(st.last_non_yield_ms.map_or(at_ms, |prev| prev.max(at_ms)));
+                    st.conflict_lease_ids.clear();
+                }
+                st.attempt_start_ms = None;
+                st.attempt_actor = None;
+                st.reached_review = false;
+            }
+            "task_updated" => {
+                let to = payload.get("to").and_then(serde_json::Value::as_str);
+                let from = payload.get("from").and_then(serde_json::Value::as_str);
+                match to {
+                    Some("review") => {
+                        st.reached_review = true;
+                        st.last_non_yield_ms =
+                            Some(st.last_non_yield_ms.map_or(at_ms, |prev| prev.max(at_ms)));
+                        st.latest_yield = None;
+                    }
+                    Some("done" | "dropped") => {
+                        st.latest_yield = None;
+                        st.last_non_yield_ms =
+                            Some(st.last_non_yield_ms.map_or(at_ms, |prev| prev.max(at_ms)));
+                        st.conflict_lease_ids.clear();
+                        st.attempt_start_ms = None;
+                        st.attempt_actor = None;
+                        st.reached_review = false;
+                    }
+                    Some("open") => {
+                        if from == Some("doing") && !st.reached_review {
+                            let mut actors = vec![actor];
+                            if let Some(ref owner) = st.attempt_actor
+                                && !actors.contains(owner)
+                            {
+                                actors.push(owner.clone());
+                            }
+                            if let Some(prev) = payload
+                                .get("previous_owner")
+                                .and_then(serde_json::Value::as_str)
+                                && !actors.iter().any(|a| a == prev)
+                            {
+                                actors.push(prev.to_owned());
+                            }
+                            st.latest_yield = Some(LatestYieldWindow {
+                                started_at_ms: st.attempt_start_ms.unwrap_or(at_ms),
+                                yield_at_ms: at_ms,
+                                actors,
+                                conflict_lease_ids: std::mem::take(&mut st.conflict_lease_ids),
+                            });
+                        } else {
+                            st.latest_yield = None;
+                            st.last_non_yield_ms =
+                                Some(st.last_non_yield_ms.map_or(at_ms, |prev| prev.max(at_ms)));
+                            st.conflict_lease_ids.clear();
+                        }
+                        st.attempt_start_ms = None;
+                        st.attempt_actor = None;
+                        st.reached_review = false;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    drop(rows);
+    drop(stmt);
+
+    // Also include tasks whose latest terminal managed worker run ended without claiming
+    // `doing` (e.g. worker saw an active lease in `board leases`, wrote a lease-yield note,
+    // and exited).
+    let mut rstmt = cx.db.prepare_cached(
+        "SELECT task_id, created_at, COALESCE(ended_at, updated_at), agent_id \
+         FROM runs \
+         WHERE origin = 'managed' AND kind = 'worker' \
+           AND state IN ('succeeded', 'failed', 'cancelled', 'orphaned') \
+           AND task_id IN (SELECT value FROM json_each(?1)) \
+         ORDER BY task_id, created_at DESC",
+    )?;
+    let mut seen_run_task: HashSet<TaskId> = HashSet::new();
+    let mut rrows = rstmt.query([&json_ids])?;
+    while let Some(r) = rrows.next()? {
+        let tid: TaskId = parse_id(&r.get::<_, String>(0)?)?;
+        if !seen_run_task.insert(tid.clone()) {
+            continue;
+        }
+        let created_at: i64 = r.get(1)?;
+        let ended_at: i64 = r.get(2)?;
+        let agent_id: Option<String> = r.get(3)?;
+        let st = by_task.entry(tid).or_default();
+        if st.latest_yield.is_none()
+            && !st.reached_review
+            && st.last_non_yield_ms.is_none_or(|t| ended_at > t)
+            && st.attempt_start_ms.is_none_or(|s| s <= ended_at)
+        {
+            let actors = agent_id.into_iter().collect();
+            st.latest_yield = Some(LatestYieldWindow {
+                started_at_ms: created_at,
+                yield_at_ms: ended_at,
+                actors,
+                conflict_lease_ids: std::mem::take(&mut st.conflict_lease_ids),
+            });
+        }
+    }
+    drop(rrows);
+    drop(rstmt);
+
+    let mut windows: HashMap<TaskId, LatestYieldWindow> = by_task
+        .into_iter()
+        .filter_map(|(tid, st)| st.latest_yield.map(|w| (tid, w)))
+        .collect();
+    if windows.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let window_ids = crate::store::json_ids(windows.keys().map(TaskId::as_str));
+    let mut notes_by_task: HashMap<TaskId, Vec<(i64, String, String)>> = HashMap::new();
+    let mut nstmt = cx.db.prepare_cached(
+        "SELECT task, at, agent, text FROM notes \
+         WHERE task IN (SELECT value FROM json_each(?1)) \
+         ORDER BY task, id ASC",
+    )?;
+    let mut nrows = nstmt.query([&window_ids])?;
+    while let Some(r) = nrows.next()? {
+        let tid: TaskId = parse_id(&r.get::<_, String>(0)?)?;
+        notes_by_task
+            .entry(tid)
+            .or_default()
+            .push((r.get(1)?, r.get(2)?, r.get(3)?));
+    }
+    drop(nrows);
+    drop(nstmt);
+
+    let mut out: HashMap<TaskId, LeaseYieldSuppression> = HashMap::new();
+    for (tid, win) in windows.drain() {
+        let mut sup = LeaseYieldSuppression {
+            conflict_lease_ids: win.conflict_lease_ids,
+            conflict_tasks: Vec::new(),
+            yield_at_ms: win.yield_at_ms,
+        };
+        if let Some(notes) = notes_by_task.get(&tid) {
+            let max_at = win.yield_at_ms.saturating_add(LEASE_YIELD_NOTE_GRACE_MS);
+            for (note_at, author, text) in notes {
+                if *note_at < win.started_at_ms || *note_at > max_at {
+                    continue;
+                }
+                if *note_at > win.yield_at_ms
+                    && !win.actors.is_empty()
+                    && !win.actors.iter().any(|a| a == author)
+                {
+                    continue;
+                }
+                if !is_lease_yield_note(text) {
+                    continue;
+                }
+                let (ref_tasks, ref_leases) = extract_referenced_task_ids_and_lease_ids(text, &tid);
+                for rt in ref_tasks {
+                    if !sup.conflict_tasks.contains(&rt) {
+                        sup.conflict_tasks.push(rt);
+                    }
+                }
+                for lid in ref_leases {
+                    if !sup.conflict_lease_ids.contains(&lid) {
+                        sup.conflict_lease_ids.push(lid);
+                    }
+                }
+                sup.yield_at_ms = sup.yield_at_ms.max(*note_at);
+            }
+        }
+        if !sup.conflict_lease_ids.is_empty() || !sup.conflict_tasks.is_empty() {
+            out.insert(tid, sup);
+        }
+    }
+    Ok(out)
 }
 
 fn note_has_pr_url(text: &str) -> bool {
@@ -3880,8 +4434,20 @@ pub(crate) fn merge_conflict_keys(
     derived: Option<ConflictKeySpec>,
     explicit: &[ConflictKeySpec],
 ) -> Vec<ConflictKeySpec> {
+    merge_worker_conflict_keys(derived, &[], explicit)
+}
+
+fn merge_worker_conflict_keys(
+    derived_write: Option<ConflictKeySpec>,
+    derived_paths: &[ConflictKeySpec],
+    explicit: &[ConflictKeySpec],
+) -> Vec<ConflictKeySpec> {
     let mut out: Vec<ConflictKeySpec> = Vec::new();
-    for spec in derived.into_iter().chain(explicit.iter().cloned()) {
+    for spec in derived_write
+        .into_iter()
+        .chain(derived_paths.iter().cloned())
+        .chain(explicit.iter().cloned())
+    {
         if let Some(existing) = out.iter_mut().find(|s| s.key == spec.key) {
             existing.max = existing.max.min(spec.max);
         } else {
@@ -4009,6 +4575,7 @@ fn enumerate_candidates(
         rework_wip_since,
     } = load_worker_notes_and_rework(cx, &ready_auto)?;
     let prior_globs_map = load_prior_lease_globs(cx, &ready_auto)?;
+    let mut yield_suppressions = load_lease_yield_suppressions(cx, &ready_auto)?;
     for task in ready_auto {
         boards_with_ready_auto.insert(task.board.clone());
         if active_task_kinds.contains(&(task.id.clone(), RunKind::Worker)) {
@@ -4026,12 +4593,21 @@ fn enumerate_candidates(
             key: format!("repo:{r}:write"),
             max: board.parallel_tasks,
         });
-        let conflict_keys = merge_conflict_keys(derived, &task.conflict_keys);
+        let derived_path_conflict_keys = derive_worker_path_conflict_keys(
+            repo.as_deref(),
+            &task.conflict_keys,
+            &task.title,
+            &task.body,
+            &task.acceptance,
+        );
+        let conflict_keys =
+            merge_worker_conflict_keys(derived, &derived_path_conflict_keys, &task.conflict_keys);
         let likely_paths = collect_likely_paths(
             &task,
             notes_text_map.get(&task.id).map(Vec::as_slice),
             prior_globs_map.get(&task.id).map(Vec::as_slice),
         );
+        let yield_suppression = yield_suppressions.remove(&task.id);
         let base_prio = task.effective_priority.unwrap_or(task.priority);
         let wip_since_ms = rework_wip_since.get(&task.id).copied();
         let rework = wip_since_ms.is_some();
@@ -4068,8 +4644,10 @@ fn enumerate_candidates(
             affinity: task.affinity,
             preferred_runner: task.preferred_runner,
             conflict_keys,
+            derived_path_conflict_keys,
             explicit_conflict_keys: task.conflict_keys,
             likely_paths,
+            yield_suppression,
             housekeeping_action: None,
             existing_run: None,
             existing_run_updated_at: None,
@@ -4268,8 +4846,10 @@ fn enumerate_candidates(
                 affinity: task.affinity.clone(),
                 preferred_runner: single_shot_judge_preferred_runner(task.preferred_runner.clone()),
                 conflict_keys: task.conflict_keys.clone(),
+                derived_path_conflict_keys: Vec::new(),
                 explicit_conflict_keys: Vec::new(),
                 likely_paths: Vec::new(),
+                yield_suppression: None,
                 housekeeping_action: None,
                 existing_run: None,
                 existing_run_updated_at: None,
@@ -4400,8 +4980,10 @@ fn enumerate_candidates(
             affinity: task.affinity.clone(),
             preferred_runner: Some("deterministic".to_owned()),
             conflict_keys,
+            derived_path_conflict_keys: Vec::new(),
             explicit_conflict_keys: Vec::new(),
             likely_paths: Vec::new(),
+            yield_suppression: None,
             housekeeping_action: None,
             existing_run: existing_waiting,
             existing_run_updated_at: existing_updated_at,
@@ -4533,8 +5115,10 @@ fn enumerate_candidates(
             affinity: first.task.affinity.clone(),
             preferred_runner: Some("deterministic".to_owned()),
             conflict_keys,
+            derived_path_conflict_keys: Vec::new(),
             explicit_conflict_keys: Vec::new(),
             likely_paths: Vec::new(),
+            yield_suppression: None,
             housekeeping_action: None,
             existing_run: existing_waiting,
             existing_run_updated_at: existing_updated_at,
@@ -4638,8 +5222,10 @@ fn enumerate_candidates(
                 first.task.preferred_runner.clone(),
             ),
             conflict_keys,
+            derived_path_conflict_keys: Vec::new(),
             explicit_conflict_keys: Vec::new(),
             likely_paths: Vec::new(),
+            yield_suppression: None,
             housekeeping_action: None,
             existing_run: None,
             existing_run_updated_at: None,
@@ -4835,8 +5421,10 @@ fn enumerate_candidates(
                     key: lock_key.clone(),
                     max: 1,
                 }],
+                derived_path_conflict_keys: Vec::new(),
                 explicit_conflict_keys: Vec::new(),
                 likely_paths: Vec::new(),
+                yield_suppression: None,
                 housekeeping_action: None,
                 existing_run: None,
                 existing_run_updated_at: None,
@@ -4944,8 +5532,10 @@ fn enumerate_candidates(
                     key: lock_key,
                     max: 1,
                 }],
+                derived_path_conflict_keys: Vec::new(),
                 explicit_conflict_keys: Vec::new(),
                 likely_paths: Vec::new(),
+                yield_suppression: None,
                 housekeeping_action: None,
                 existing_run: None,
                 existing_run_updated_at: None,
@@ -5020,8 +5610,10 @@ fn enumerate_candidates(
                     first.preferred_runner.clone(),
                 ),
                 conflict_keys,
+                derived_path_conflict_keys: Vec::new(),
                 explicit_conflict_keys: Vec::new(),
                 likely_paths: Vec::new(),
+                yield_suppression: None,
                 housekeeping_action: None,
                 existing_run: None,
                 existing_run_updated_at: None,
@@ -5112,8 +5704,10 @@ fn enumerate_candidates(
                 key: lock_key,
                 max: 1,
             }],
+            derived_path_conflict_keys: Vec::new(),
             explicit_conflict_keys: Vec::new(),
             likely_paths: Vec::new(),
+            yield_suppression: None,
             housekeeping_action: None,
             existing_run: None,
             existing_run_updated_at: None,
@@ -5280,8 +5874,10 @@ fn enumerate_candidates(
                 key: lock_key,
                 max: 1,
             }],
+            derived_path_conflict_keys: Vec::new(),
             explicit_conflict_keys: Vec::new(),
             likely_paths: Vec::new(),
+            yield_suppression: None,
             housekeeping_action: None,
             existing_run: None,
             existing_run_updated_at: None,
@@ -5386,8 +5982,10 @@ fn enumerate_candidates(
             affinity,
             preferred_runner: Some(run.runner.clone()),
             conflict_keys,
+            derived_path_conflict_keys: Vec::new(),
             explicit_conflict_keys: Vec::new(),
             likely_paths: Vec::new(),
+            yield_suppression: None,
             housekeeping_action: None,
             existing_run: Some((run.id.clone(), RunState::Queued)),
             existing_run_updated_at: Some(run.updated_at.timestamp_millis()),
@@ -5530,8 +6128,10 @@ fn enumerate_housekeeping(
                 key: lock_key,
                 max: 1,
             }],
+            derived_path_conflict_keys: Vec::new(),
             explicit_conflict_keys: Vec::new(),
             likely_paths: Vec::new(),
+            yield_suppression: None,
             housekeeping_action: Some(HousekeepingAction::AnswerGoneAsker {
                 ask_id,
                 task_id,
@@ -5675,8 +6275,10 @@ fn enumerate_housekeeping(
                 key: lock_key,
                 max: 1,
             }],
+            derived_path_conflict_keys: Vec::new(),
             explicit_conflict_keys: Vec::new(),
             likely_paths: Vec::new(),
+            yield_suppression: None,
             housekeeping_action: Some(HousekeepingAction::ReleaseAwayOwner {
                 task_id: task.id.clone(),
                 owner: owner.clone(),
@@ -7894,80 +8496,116 @@ fn admit_candidate(
                 None,
             ));
         }
-        if let Some(ref repo) = cand.repo
-            && !cand.likely_paths.is_empty()
-        {
-            if let Some(active_leases) = state.active_doing_leases.get(repo) {
-                let mut active_overlap: Option<(&str, &str, String)> = None;
-                for cand_path in &cand.likely_paths {
-                    for lease in active_leases {
-                        if lease.task_id.as_ref().is_some() && lease.task_id == cand.task_id {
-                            continue;
-                        }
-                        if crate::ops::leases::globs_overlap(cand_path, &lease.glob) {
-                            let holder = lease.task_id.as_ref().map_or_else(
-                                || "active doing task".to_owned(),
-                                ToString::to_string,
-                            );
-                            if lease.claimed_this_call {
-                                return Err((
-                                    DispatchHoldReason::LeaseOverlap,
-                                    format!(
-                                        "path {cand_path:?} overlaps active lease {:?} held by {holder}",
-                                        lease.glob
-                                    ),
-                                    None,
-                                ));
-                            }
-                            if active_overlap.is_none() {
-                                active_overlap =
-                                    Some((cand_path.as_str(), lease.glob.as_str(), holder));
-                            }
-                        }
-                    }
-                }
-                if let Some((cand_path, active_glob, holder)) = active_overlap {
-                    let waited_ms = first_lease_overlap_hold_at
-                        .map(|first_at| cx.now_ms().saturating_sub(first_at));
-                    if is_hot_file_priority(cand)
-                        && let Some(waited) = waited_ms
-                        && waited >= LEASE_OVERLAP_AGE_OUT_MS
+        if let Some(ref repo) = cand.repo {
+            if let Some(ref sup) = cand.yield_suppression
+                && let Some(active_leases) = state.active_task_leases.get(repo)
+            {
+                for lease in active_leases {
+                    if lease.claimed_this_call
+                        || (lease.task_id.as_ref().is_some() && lease.task_id == cand.task_id)
                     {
-                        aged_out = Some(LeaseOverlapAgedOut {
-                            waited_ms: waited,
-                            path: cand_path.to_owned(),
-                            active_glob: active_glob.to_owned(),
-                            holder,
-                        });
-                    } else {
+                        continue;
+                    }
+                    let matched_by_id = lease
+                        .lease_id
+                        .is_some_and(|id| sup.conflict_lease_ids.contains(&id));
+                    let matched_by_task = lease
+                        .task_id
+                        .as_ref()
+                        .is_some_and(|tid| sup.conflict_tasks.contains(tid))
+                        && lease.created_at_ms <= sup.yield_at_ms;
+                    if matched_by_id || matched_by_task {
+                        let holder = lease
+                            .task_id
+                            .as_ref()
+                            .map_or_else(|| "active task".to_owned(), ToString::to_string);
+                        let lease_label = lease
+                            .lease_id
+                            .map_or_else(String::new, |id| format!(" #{id}"));
                         return Err((
                             DispatchHoldReason::LeaseOverlap,
                             format!(
-                                "path {cand_path:?} overlaps active lease {active_glob:?} held by {holder}"
+                                "{LEASE_OVERLAP_YIELD_SUPPRESSED_MARKER} while active lease{lease_label} {:?} held by {holder} remains live",
+                                lease.glob
                             ),
                             None,
                         ));
                     }
                 }
             }
-            if let Some(reserved) = reserved_hot_paths.get(repo) {
-                for cand_path in &cand.likely_paths {
-                    for (reserved_glob, waiter_task) in reserved {
-                        if waiter_task.as_ref().is_some() && waiter_task == &cand.task_id {
-                            continue;
+            if !cand.likely_paths.is_empty() {
+                if let Some(active_leases) = state.active_task_leases.get(repo) {
+                    let mut active_overlap: Option<(&str, &str, String)> = None;
+                    for cand_path in &cand.likely_paths {
+                        for lease in active_leases {
+                            if lease.task_id.as_ref().is_some() && lease.task_id == cand.task_id {
+                                continue;
+                            }
+                            if crate::ops::leases::globs_overlap(cand_path, &lease.glob) {
+                                let holder = lease.task_id.as_ref().map_or_else(
+                                    || "active doing/review task".to_owned(),
+                                    ToString::to_string,
+                                );
+                                if lease.claimed_this_call {
+                                    return Err((
+                                        DispatchHoldReason::LeaseOverlap,
+                                        format!(
+                                            "path {cand_path:?} overlaps active lease {:?} held by {holder}",
+                                            lease.glob
+                                        ),
+                                        None,
+                                    ));
+                                }
+                                if active_overlap.is_none() {
+                                    active_overlap =
+                                        Some((cand_path.as_str(), lease.glob.as_str(), holder));
+                                }
+                            }
                         }
-                        if crate::ops::leases::globs_overlap(cand_path, reserved_glob) {
-                            let waiter = waiter_task.as_ref().map_or_else(
-                                || "higher-ranked waiting task".to_owned(),
-                                ToString::to_string,
-                            );
+                    }
+                    if let Some((cand_path, active_glob, holder)) = active_overlap {
+                        let waited_ms = first_lease_overlap_hold_at
+                            .map(|first_at| cx.now_ms().saturating_sub(first_at));
+                        if is_hot_file_priority(cand)
+                            && let Some(waited) = waited_ms
+                            && waited >= LEASE_OVERLAP_AGE_OUT_MS
+                        {
+                            aged_out = Some(LeaseOverlapAgedOut {
+                                waited_ms: waited,
+                                path: cand_path.to_owned(),
+                                active_glob: active_glob.to_owned(),
+                                holder,
+                            });
+                        } else {
                             return Err((
                                 DispatchHoldReason::LeaseOverlap,
                                 format!(
-                                    "path {cand_path:?} {LEASE_OVERLAP_RESERVED_MARKER} {waiter} (reserved path {reserved_glob:?})"
+                                    "path {cand_path:?} overlaps active lease {active_glob:?} held by {holder}"
                                 ),
                                 None,
                             ));
+                        }
+                    }
+                }
+                if let Some(reserved) = reserved_hot_paths.get(repo) {
+                    for cand_path in &cand.likely_paths {
+                        for (reserved_glob, waiter_task) in reserved {
+                            if waiter_task.as_ref().is_some() && waiter_task == &cand.task_id {
+                                continue;
+                            }
+                            if crate::ops::leases::globs_overlap(cand_path, reserved_glob) {
+                                let waiter = waiter_task.as_ref().map_or_else(
+                                    || "higher-ranked waiting task".to_owned(),
+                                    ToString::to_string,
+                                );
+                                return Err((
+                                    DispatchHoldReason::LeaseOverlap,
+                                    format!(
+                                        "path {cand_path:?} {LEASE_OVERLAP_RESERVED_MARKER} {waiter} (reserved path {reserved_glob:?})"
+                                    ),
+                                    None,
+                                ));
+                            }
                         }
                     }
                 }
@@ -8008,7 +8646,8 @@ fn admit_candidate(
         }
     }
 
-    // Fleet-wide `conflict_keys` capacity.
+    // Fleet-wide `conflict_keys` capacity (exact match first, then glob overlap against
+    // active derived path keys of other running workers in the same repo).
     for spec in &cand.conflict_keys {
         if let Some(&(holders, existing_max)) = state.conflict_locks.get(&spec.key) {
             let effective_max = existing_max.min(spec.max);
@@ -8022,6 +8661,49 @@ fn admit_candidate(
                     Some(spec.key.clone()),
                 ));
             }
+        }
+    }
+    if cand.kind == RunKind::Worker
+        && let Some(ref repo) = cand.repo
+        && !cand.likely_paths.is_empty()
+    {
+        let mut best_overlap: Option<(&str, &str, u32, u32)> = None;
+        for (active_key, &(holders, existing_max)) in &state.conflict_locks {
+            if holders < existing_max {
+                continue;
+            }
+            let Some((lock_repo, lock_path)) = parse_derived_path_conflict_key(active_key) else {
+                continue;
+            };
+            if lock_repo != repo.as_str() {
+                continue;
+            }
+            for cand_path in &cand.likely_paths {
+                if is_scoped_glob_for_scheduling(cand_path)
+                    && crate::ops::leases::globs_overlap(cand_path, lock_path)
+                {
+                    let replace = best_overlap
+                        .is_none_or(|(prev_key, _, _, _)| active_key.as_str() < prev_key);
+                    if replace {
+                        best_overlap = Some((
+                            active_key.as_str(),
+                            cand_path.as_str(),
+                            holders,
+                            existing_max,
+                        ));
+                    }
+                    break;
+                }
+            }
+        }
+        if let Some((active_key, cand_path, holders, existing_max)) = best_overlap {
+            return Err((
+                DispatchHoldReason::ConflictKey,
+                format!(
+                    "path {cand_path:?} overlaps active worker conflict key {active_key:?} ({holders}/{existing_max})"
+                ),
+                Some(active_key.to_owned()),
+            ));
         }
     }
 
@@ -8590,9 +9272,11 @@ fn grant_candidate(
 #[cfg(test)]
 mod path_token_tests {
     use super::{
-        Priority, WIP_AGE_PROMOTE_P1_MS, WIP_AGE_PROMOTE_P2_MS, WipAgePromotion,
-        apply_wip_age_promotion, is_plausible_path_token, is_scoped_glob_for_scheduling,
-        static_dir_depth,
+        ConflictKeySpec, MAX_DERIVED_PATH_CONFLICT_KEYS, Priority, TaskId, WIP_AGE_PROMOTE_P1_MS,
+        WIP_AGE_PROMOTE_P2_MS, WipAgePromotion, apply_wip_age_promotion,
+        derive_worker_path_conflict_keys, extract_referenced_task_ids_and_lease_ids,
+        extract_task_text_paths, is_lease_yield_note, is_plausible_path_token,
+        is_scoped_glob_for_scheduling, static_dir_depth,
     };
 
     #[test]
@@ -8755,5 +9439,95 @@ mod path_token_tests {
             apply_wip_age_promotion(Priority::P1, Some(opened), opened + WIP_AGE_PROMOTE_P1_MS),
             (Priority::P1, None)
         );
+    }
+
+    #[test]
+    fn extracts_paths_from_title_body_acceptance_with_markdown_links_and_cap() {
+        let paths = extract_task_text_paths(
+            "Fix `crates/board-server/src/ops/dispatch.rs`:42 overlap",
+            "See [daemon.rs](crates/board/src/daemon.rs#L10-L20), \
+             `infra/vault/config.hcl`,`deploy/ci/Dockerfile`, --file=web/src/app.ts, \
+             ignore https://github.com/syz51/agent-board/blob/main/crates/ignored.rs \
+             and [PR](https://github.com/syz51/agent-board/pull/99) and `infra/**`.",
+            "Ensure `crates/board-server/src/tests/dispatch.rs` and \
+             `crates/board-server/src/ops/dispatch.rs` pass.",
+            MAX_DERIVED_PATH_CONFLICT_KEYS,
+        );
+        assert_eq!(
+            paths,
+            vec![
+                "crates/board-server/src/ops/dispatch.rs",
+                "crates/board/src/daemon.rs",
+                "infra/vault/config.hcl",
+                "deploy/ci/Dockerfile",
+                "web/src/app.ts",
+                "crates/board-server/src/tests/dispatch.rs",
+            ]
+        );
+
+        // Derived path conflict keys respect explicit_conflict_keys and cap at 16.
+        let many_paths = (0..25)
+            .map(|i| format!("crates/mod_{i}/src/file_{i}.rs"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let derived = derive_worker_path_conflict_keys(
+            Some("github.com/example/app"),
+            &[],
+            "Title crates/top/src/a.rs",
+            &many_paths,
+            "Accept crates/top/src/a.rs",
+        );
+        assert_eq!(derived.len(), MAX_DERIVED_PATH_CONFLICT_KEYS);
+        assert_eq!(
+            derived[0],
+            ConflictKeySpec {
+                key: "repo:github.com/example/app:path:crates/top/src/a.rs".to_owned(),
+                max: 1,
+            }
+        );
+
+        // Non-empty explicit conflict_keys disables auto-derivation.
+        let explicit = vec![ConflictKeySpec {
+            key: "deploy:lock".to_owned(),
+            max: 1,
+        }];
+        assert!(
+            derive_worker_path_conflict_keys(
+                Some("github.com/example/app"),
+                &explicit,
+                "Fix crates/board-server/src/ops/dispatch.rs",
+                "",
+                "",
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn lease_yield_note_detection_and_reference_extraction() {
+        assert!(is_lease_yield_note(
+            "Yielding back to open: earlier lease #42 held by agent-board-1030 overlaps."
+        ));
+        assert!(is_lease_yield_note("Hit lease_overlap with vps-456"));
+        assert!(!is_lease_yield_note(
+            "Opened draft PR #42 after running cargo test."
+        ));
+        assert!(!is_lease_yield_note(
+            "Document lease TTL defaults in README.md"
+        ));
+
+        let self_id: TaskId = "agent-board-1035".parse().unwrap();
+        let (tasks, leases) = extract_referenced_task_ids_and_lease_ids(
+            "Reopening agent-board-1035: yielding to `agent-board-1030` (lease #42, PR #99) and vps-456.",
+            &self_id,
+        );
+        assert_eq!(
+            tasks,
+            vec![
+                "agent-board-1030".parse::<TaskId>().unwrap(),
+                "vps-456".parse::<TaskId>().unwrap(),
+            ]
+        );
+        assert_eq!(leases, vec![42]);
     }
 }
