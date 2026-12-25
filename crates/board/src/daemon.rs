@@ -3204,6 +3204,19 @@ impl<T: T3 + 'static> Daemon<T> {
             .collect()
     }
 
+    /// Returns the active `"acp"` authentication backoff entry when `"acp"` is configured and
+    /// registered as a claim runner on this device (`agent-board-987`).
+    ///
+    /// Devices without `"acp"` configured return `None` so they retain their normal `"t3"`
+    /// fallback for headless single-shot judges.
+    fn active_acp_auth_backoff(&self, now: Timestamp) -> Option<RunnerAuthBackoffEntry> {
+        let active = self.runner_auth_backoffs.active_for("acp", now)?;
+        let acp_configured = device::claim_runners(&self.ctx.config, &self.runners.kinds())
+            .iter()
+            .any(|r| r == "acp");
+        acp_configured.then(|| active.clone())
+    }
+
     /// Synchronizes live managed runs (workers, judges, `managed_runs`, and active
     /// `bg_merges`) and detected interactive turns into `daemon.db`'s `resource_ledger` table
     /// so `free_units` stays accurate for weighted capacity enforcement and device heartbeats.
@@ -3857,8 +3870,10 @@ impl<T: T3 + 'static> Daemon<T> {
                 && available_repos.is_empty()
                 && !self.has_healthy_board_project(now);
 
+            let acp_auth_backoff = self.active_acp_auth_backoff(now);
             let mut supported_kinds = Vec::new();
             if has_llm_runner && !t3_load_unknown && !all_repos_backed_off {
+                let mut withheld_judges: Vec<&'static str> = Vec::new();
                 for kind in [
                     RunKind::Worker,
                     RunKind::Review,
@@ -3867,6 +3882,15 @@ impl<T: T3 + 'static> Daemon<T> {
                     RunKind::Goal,
                     RunKind::Curate,
                 ] {
+                    // While `acp` is configured on this device and temporarily in device-wide
+                    // auth backoff, withhold headless single-shot judge kinds so they do not
+                    // fall back onto visible `t3` threads on the same host (letting healthy
+                    // peer devices with `acp` claim them, and resuming here once backoff
+                    // expires or clears; `agent-board-987`).
+                    if acp_auth_backoff.is_some() && is_single_shot_judge_kind(kind) {
+                        withheld_judges.push(run_kind_str(kind));
+                        continue;
+                    }
                     if kind == RunKind::Review && deferred_review {
                         continue;
                     }
@@ -3874,6 +3898,52 @@ impl<T: T3 + 'static> Daemon<T> {
                         continue;
                     }
                     supported_kinds.push(kind);
+                }
+                if let Some(ref backoff) = acp_auth_backoff
+                    && !withheld_judges.is_empty()
+                    && !backoff.judge_withhold_recorded
+                {
+                    let remaining_secs = (backoff.until - now).num_seconds().max(0);
+                    let cause = format!(
+                        "withholding single-shot judge kinds ({}) from dispatch/claim on {} while \
+                         runner acp is in auth backoff for {}s until {} (attempt {}); remaining \
+                         runners [{}] keep non-judge work while healthy acp peers claim judges: {}",
+                        withheld_judges.join(", "),
+                        self.ctx.device,
+                        remaining_secs,
+                        backoff.until.to_rfc3339(),
+                        backoff.attempts,
+                        available_runners.join(", "),
+                        backoff.error,
+                    );
+                    // Record before acting (Trail Rule).
+                    let trail_path = self.record_drop(
+                        "acp_auth_backoff_judges_withheld",
+                        None,
+                        None,
+                        None,
+                        &cause,
+                        serde_json::json!({
+                            "runner": "acp",
+                            "withheld_kinds": withheld_judges,
+                            "available_runners": available_runners,
+                            "backoff_secs": backoff.delay.num_seconds(),
+                            "remaining_secs": remaining_secs,
+                            "backoff_until": backoff.until,
+                            "attempts": backoff.attempts,
+                            "error": backoff.error,
+                        }),
+                        now,
+                    );
+                    self.runner_auth_backoffs
+                        .mark_judge_withhold_recorded("acp");
+                    tracing::info!(
+                        "{cause} (trail: {})",
+                        trail_path
+                            .as_deref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| "write failed".to_owned()),
+                    );
                 }
                 supported_kinds.push(RunKind::Command);
             }
@@ -17332,12 +17402,24 @@ fn is_runner_auth_error(text: &str) -> bool {
         || (lower.contains("-32000") && lower.contains("auth"))
 }
 
+/// Headless single-shot judge kinds that prefer `acp` and should not spill onto `t3` on the
+/// same device while `acp` is temporarily in `runner_auth_backoffs` (`agent-board-987`).
+fn is_single_shot_judge_kind(kind: RunKind) -> bool {
+    matches!(
+        kind,
+        RunKind::Review | RunKind::Verdict | RunKind::Triage | RunKind::Goal | RunKind::Curate
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RunnerAuthBackoffEntry {
     until: Timestamp,
     delay: TimeDelta,
     attempts: u32,
     error: String,
+    /// Whether a Trail Rule record has already been written for withholding single-shot
+    /// judge fallback during this backoff window (`agent-board-987`).
+    judge_withhold_recorded: bool,
 }
 
 /// Device-wide per-runner backoff tracker for runner authentication failures (`agent-board-825`).
@@ -17383,8 +17465,15 @@ impl RunnerAuthBackoff {
                 delay,
                 attempts,
                 error,
+                judge_withhold_recorded: false,
             },
         );
+    }
+
+    fn mark_judge_withhold_recorded(&mut self, runner: &str) {
+        if let Some(entry) = self.by_runner.get_mut(runner) {
+            entry.judge_withhold_recorded = true;
+        }
     }
 
     fn is_backed_off(&self, runner: &str, now: Timestamp) -> bool {
@@ -18335,6 +18424,52 @@ mod tests {
         assert!(!backoff.has_active_wait(until));
     }
 
+    /// Hermetic no-op `T3` double for pull-dispatch unit tests that register `FakeRunner`s
+    /// (avoids probing the host's real `t3` binary, which is absent on CI runners).
+    #[derive(Clone, Default)]
+    struct NoopT3;
+
+    impl T3 for NoopT3 {
+        async fn start_thread(
+            &self,
+            _: &Path,
+            _: &str,
+            _: &str,
+            _: Option<&crate::t3::NewWorktree>,
+            _: Option<&crate::config::ThreadModel>,
+        ) -> Result<String> {
+            anyhow::bail!("unexpected T3 start_thread call in NoopT3 unit test")
+        }
+
+        async fn send(&self, _: &str, _: &str) -> Result<()> {
+            anyhow::bail!("unexpected T3 send call in NoopT3 unit test")
+        }
+
+        async fn interrupt(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+
+        async fn thread_info(&self, _: &str) -> Result<Option<crate::t3::ThreadInfo>> {
+            Ok(None)
+        }
+
+        async fn recent_messages(&self, _: &str) -> Result<Option<crate::t3::RecentMessages>> {
+            Ok(None)
+        }
+
+        async fn thread_link(&self, _: &str) -> Result<Option<String>> {
+            Ok(None)
+        }
+
+        async fn threads_titled(&self, _: &Path, _: &str) -> Result<Vec<crate::t3::ListedThread>> {
+            Ok(Vec::new())
+        }
+
+        async fn running_threads(&self, _: &Path) -> Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+    }
+
     type UsageStubResponses = BTreeMap<(String, String), (StatusCode, serde_json::Value)>;
 
     struct UsageStubServer {
@@ -18405,7 +18540,17 @@ mod tests {
             }
         }
 
-        fn make_daemon(&self, home: &Home, mut cfg: Config, source: UsageSource) -> Daemon<T3Cli> {
+        fn make_daemon(&self, home: &Home, cfg: Config, source: UsageSource) -> Daemon<T3Cli> {
+            self.make_daemon_with_t3(home, cfg, source, T3Cli::locate(None))
+        }
+
+        fn make_daemon_with_t3<T: T3 + 'static>(
+            &self,
+            home: &Home,
+            mut cfg: Config,
+            source: UsageSource,
+            t3: T,
+        ) -> Daemon<T> {
             cfg.server = Some(format!("http://{}", self.addr));
             cfg.device = Some("test-mac".parse().unwrap());
             let client = Client::new(
@@ -18423,7 +18568,7 @@ mod tests {
                 known: None,
                 client,
             };
-            let mut daemon = Daemon::new(ctx, T3Cli::locate(None));
+            let mut daemon = Daemon::new(ctx, t3);
             daemon.usage_source = source;
             daemon
         }
@@ -22300,7 +22445,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
         ));
         let fake_t3 = Arc::new(FakeRunner::new("t3"));
 
-        let mut daemon = srv.make_daemon(&home, cfg, UsageSource::Server);
+        let mut daemon = srv.make_daemon_with_t3(&home, cfg, UsageSource::Server, NoopT3);
         daemon.runners = RunnerRegistry::new()
             .with_runner(Arc::clone(&fake_t3) as Arc<dyn Runner>)
             .with_runner(Arc::clone(&fake_acp) as Arc<dyn Runner>);
@@ -22369,6 +22514,11 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
         assert!(!claimed_runners.contains(&"acp"));
         assert!(claimed_runners.contains(&"t3"));
         assert!(claimed_runners.contains(&"deterministic"));
+        assert_eq!(
+            claim_bodies[0]["supported_kinds"],
+            serde_json::json!(["worker", "command", "merge", "housekeeping"]),
+            "single-shot judge kinds must be withheld while acp is auth-backed-off"
+        );
 
         // 3. Pre-check cancels any `acp` run handed to `execute_claimed_run` during backoff
         //    without invoking `runner.spawn`.
@@ -22450,6 +22600,296 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
             .runner_auth_backoffs
             .next_schedule("acp", t3 + TimeDelta::seconds(5));
         assert_eq!((next_delay, next_attempts), (RUNNER_AUTH_BACKOFF_FIRST, 1));
+    }
+
+    #[tokio::test]
+    async fn acp_auth_backoff_withholds_single_shot_judges_and_preserves_non_acp_fallback() {
+        use crate::runner::FakeRunner;
+
+        let srv = UsageStubServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let repo_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let t0: Timestamp = "2026-12-24T11:29:52Z".parse().unwrap();
+
+        let board_slug: BoardSlug = "factory".parse().unwrap();
+        let repo_key = "github.com/org/factory".to_owned();
+        let board_json = serde_json::json!({
+            "slug": board_slug,
+            "title": "Factory",
+            "goal": "",
+            "repos": [repo_key],
+            "status": "active",
+            "autopilot": true,
+            "coordinator": null,
+            "home_devices": ["test-mac"],
+            "counts": {
+                "open": 1, "doing": 0, "blocked": 0, "review": 0,
+                "done": 0, "dropped": 0, "ready": 1, "ready_auto": 1,
+            },
+            "open_asks": 0,
+            "created_at": t0.to_rfc3339(),
+            "updated_at": t0.to_rfc3339(),
+        });
+        srv.responses.lock().unwrap().insert(
+            ("GET".to_owned(), "/v1/boards".to_owned()),
+            (StatusCode::OK, serde_json::json!([board_json])),
+        );
+        srv.responses.lock().unwrap().insert(
+            ("GET".to_owned(), "/v1/tasks".to_owned()),
+            (StatusCode::OK, serde_json::json!([])),
+        );
+        srv.responses.lock().unwrap().insert(
+            ("POST".to_owned(), "/v1/dispatch/claim".to_owned()),
+            (
+                StatusCode::OK,
+                serde_json::json!({ "claimed": [], "holds_summary": [] }),
+            ),
+        );
+        srv.responses.lock().unwrap().insert(
+            ("GET".to_owned(), "/v1/devices/test-mac/wakes".to_owned()),
+            (StatusCode::OK, serde_json::json!([])),
+        );
+        srv.responses.lock().unwrap().insert(
+            (
+                "PUT".to_owned(),
+                "/v1/devices/test-mac/heartbeat".to_owned(),
+            ),
+            (StatusCode::OK, serde_json::json!({})),
+        );
+
+        let all_expected_kinds = serde_json::json!([
+            "worker",
+            "review",
+            "verdict",
+            "triage",
+            "goal",
+            "curate",
+            "command",
+            "merge",
+            "housekeeping",
+        ]);
+        let non_judge_kinds = serde_json::json!(["worker", "command", "merge", "housekeeping"]);
+
+        let last_claim = || -> serde_json::Value {
+            let claims: Vec<serde_json::Value> = srv
+                .bodies
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(m, p, _)| m == "POST" && p == "/v1/dispatch/claim")
+                .map(|(_, _, b)| b.clone())
+                .collect();
+            assert_eq!(claims.len(), 1, "expected 1 dispatch/claim: {claims:?}");
+            claims.into_iter().next().unwrap()
+        };
+        let trail_path = home.state_dir().join("daemon-drops.jsonl");
+        let withhold_trails = || -> Vec<serde_json::Value> {
+            std::fs::read_to_string(&trail_path)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+                .filter(|v| v["kind"] == "acp_auth_backoff_judges_withheld")
+                .collect()
+        };
+
+        let mut cfg = Config {
+            dispatch_mode: DispatchMode::Pull,
+            ..Config::default()
+        };
+        cfg.projects.insert(repo_key.clone(), repo_dir.clone());
+
+        let fake_acp = Arc::new(FakeRunner::new("acp"));
+        let fake_t3 = Arc::new(FakeRunner::new("t3"));
+        let mut daemon = srv.make_daemon_with_t3(&home, cfg.clone(), UsageSource::Server, NoopT3);
+        daemon.runners = RunnerRegistry::new()
+            .with_runner(Arc::clone(&fake_t3) as Arc<dyn Runner>)
+            .with_runner(Arc::clone(&fake_acp) as Arc<dyn Runner>);
+        daemon.set_dispatch_claim_supported(true);
+
+        // 1. Healthy dual (`t3` + `acp`) device advertises all kinds including single-shot judges.
+        srv.bodies.lock().unwrap().clear();
+        daemon.reconcile(t0).await.unwrap();
+        let baseline = last_claim();
+        assert_eq!(baseline["supported_kinds"], all_expected_kinds);
+        assert!(withhold_trails().is_empty());
+
+        // 2. When `acp` enters `runner_auth_backoffs`, single-shot judge kinds (`review`,
+        //    `verdict`, `triage`, `goal`, `curate`) are withheld while `worker`, `command`,
+        //    `merge`, and `housekeeping` stay advertised on `t3` / `deterministic`.
+        let _ = daemon.record_runner_auth_backoff(
+            &board_slug,
+            None,
+            None,
+            "acp",
+            "-32000: Authentication required",
+            t0,
+        );
+        let t1 = t0 + TimeDelta::seconds(20);
+        srv.bodies.lock().unwrap().clear();
+        daemon.reconcile(t1).await.unwrap();
+        let during_backoff = last_claim();
+        assert_eq!(
+            during_backoff["runners"],
+            serde_json::json!(["t3", "deterministic"])
+        );
+        assert_eq!(during_backoff["supported_kinds"], non_judge_kinds);
+
+        // Trail Rule entry records the withholding with backoff and runner context.
+        let trails = withhold_trails();
+        assert_eq!(
+            trails.len(),
+            1,
+            "expected 1 withhold trail entry: {trails:?}"
+        );
+        assert_eq!(trails[0]["subject"]["runner"], "acp");
+        assert_eq!(
+            trails[0]["subject"]["withheld_kinds"],
+            serde_json::json!(["review", "verdict", "triage", "goal", "curate"])
+        );
+        assert_eq!(
+            trails[0]["subject"]["available_runners"],
+            serde_json::json!(["t3", "deterministic"])
+        );
+        assert_eq!(trails[0]["subject"]["backoff_secs"], 60);
+        assert_eq!(trails[0]["subject"]["remaining_secs"], 40);
+        assert_eq!(trails[0]["subject"]["attempts"], 1);
+        assert_eq!(
+            trails[0]["subject"]["error"],
+            "-32000: Authentication required"
+        );
+        assert!(
+            trails[0]["cause"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("healthy acp peers"),
+            "cause should describe backoff/peer context: {}",
+            trails[0]["cause"]
+        );
+
+        // Repeated ticks inside the same backoff window still withhold judges without
+        // spamming duplicate Trail Rule entries.
+        srv.bodies.lock().unwrap().clear();
+        daemon.reconcile(t1 + TimeDelta::seconds(10)).await.unwrap();
+        let during_backoff_2 = last_claim();
+        assert_eq!(during_backoff_2["supported_kinds"], non_judge_kinds);
+        assert_eq!(withhold_trails().len(), 1);
+
+        // 3. Once the 60s backoff expires, `acp` and all 5 single-shot judge kinds resume.
+        let t2 = t0 + TimeDelta::seconds(60);
+        srv.bodies.lock().unwrap().clear();
+        daemon.reconcile(t2).await.unwrap();
+        let after_expiry = last_claim();
+        assert!(
+            after_expiry["runners"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "acp")
+        );
+        assert_eq!(after_expiry["supported_kinds"], all_expected_kinds);
+
+        // 4. A fresh backoff episode (attempt 2, 120s) withholds judges again and writes a
+        //    new Trail Rule entry; clearing the backoff restores judges immediately.
+        let _ = daemon.record_runner_auth_backoff(
+            &board_slug,
+            None,
+            None,
+            "acp",
+            "-32000: Authentication required",
+            t2,
+        );
+        srv.bodies.lock().unwrap().clear();
+        daemon.reconcile(t2 + TimeDelta::seconds(5)).await.unwrap();
+        let attempt2_claim = last_claim();
+        assert_eq!(attempt2_claim["supported_kinds"], non_judge_kinds);
+        let trails2 = withhold_trails();
+        assert_eq!(
+            trails2.len(),
+            2,
+            "expected 2nd withhold trail entry: {trails2:?}"
+        );
+        assert_eq!(trails2[1]["subject"]["attempts"], 2);
+        assert_eq!(trails2[1]["subject"]["backoff_secs"], 120);
+
+        daemon.clear_runner_auth_backoff("acp");
+        srv.bodies.lock().unwrap().clear();
+        daemon.reconcile(t2 + TimeDelta::seconds(10)).await.unwrap();
+        let after_clear = last_claim();
+        assert!(
+            after_clear["runners"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "acp")
+        );
+        assert_eq!(after_clear["supported_kinds"], all_expected_kinds);
+
+        // 5. Backing off `t3` (not `acp`) on a dual device keeps single-shot judges enabled on `acp`.
+        let _ = daemon.record_runner_auth_backoff(
+            &board_slug,
+            None,
+            None,
+            "t3",
+            "t3 auth error",
+            t2 + TimeDelta::seconds(15),
+        );
+        srv.bodies.lock().unwrap().clear();
+        daemon.reconcile(t2 + TimeDelta::seconds(20)).await.unwrap();
+        let t3_backed_off_claim = last_claim();
+        assert_eq!(
+            t3_backed_off_claim["runners"],
+            serde_json::json!(["acp", "deterministic"])
+        );
+        assert_eq!(t3_backed_off_claim["supported_kinds"], all_expected_kinds);
+        daemon.clear_runner_auth_backoff("t3");
+
+        // 6. A device without `acp` configured retains existing `t3` fallback for single-shot
+        //    judges (both when `acp` is unregistered and when `config.runners` omits `acp`).
+        let t3_only_dir = tempfile::tempdir().unwrap();
+        let t3_only_home = Home::at(t3_only_dir.path().join("home"));
+        let mut t3_only_daemon =
+            srv.make_daemon_with_t3(&t3_only_home, cfg.clone(), UsageSource::Server, NoopT3);
+        t3_only_daemon.runners =
+            RunnerRegistry::new().with_runner(Arc::clone(&fake_t3) as Arc<dyn Runner>);
+        t3_only_daemon.set_dispatch_claim_supported(true);
+        srv.bodies.lock().unwrap().clear();
+        t3_only_daemon.reconcile(t0).await.unwrap();
+        let t3_only_claim = last_claim();
+        assert_eq!(
+            t3_only_claim["runners"],
+            serde_json::json!(["t3", "deterministic"])
+        );
+        assert_eq!(t3_only_claim["supported_kinds"], all_expected_kinds);
+
+        // Even if `acp` is registered in `runners` and has a backoff entry, explicitly
+        // omitting `acp` via `config.runners = ["t3", "deterministic"]` treats the device as
+        // non-ACP and retains `t3` judge fallback.
+        let mut no_acp_cfg = cfg;
+        no_acp_cfg.runners = vec!["t3".to_owned(), "deterministic".to_owned()];
+        let mut no_acp_daemon =
+            srv.make_daemon_with_t3(&t3_only_home, no_acp_cfg, UsageSource::Server, NoopT3);
+        no_acp_daemon.runners = RunnerRegistry::new()
+            .with_runner(Arc::clone(&fake_t3) as Arc<dyn Runner>)
+            .with_runner(Arc::clone(&fake_acp) as Arc<dyn Runner>);
+        no_acp_daemon.set_dispatch_claim_supported(true);
+        let _ = no_acp_daemon.record_runner_auth_backoff(
+            &board_slug,
+            None,
+            None,
+            "acp",
+            "-32000: Authentication required",
+            t0,
+        );
+        srv.bodies.lock().unwrap().clear();
+        no_acp_daemon.reconcile(t1).await.unwrap();
+        let no_acp_claim = last_claim();
+        assert_eq!(
+            no_acp_claim["runners"],
+            serde_json::json!(["t3", "deterministic"])
+        );
+        assert_eq!(no_acp_claim["supported_kinds"], all_expected_kinds);
     }
 
     #[cfg(unix)]
