@@ -8351,3 +8351,109 @@ fn board_update_deploy_mode_sends_field_and_renders_manual_deploy() {
         "expected manual deploy marker in board output: {text}"
     );
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_ssh_keychain_fallback_backfill_and_actionable_error() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let e = env();
+    let task = task_fixture("factory-12", "Check SSH token loading");
+    e.stub.on("GET /v1/tasks", [task]);
+
+    let bin = e.home.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let security = bin.join("security");
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let run_ls = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_board"))
+            .args(["ls"])
+            .current_dir(&e.cwd)
+            .env("BOARD_HOME", &e.home)
+            .env("BOARD_KEYCHAIN", "1")
+            .env("PATH", &path)
+            .env("T3CODE_THREAD_ID", "thread-1")
+            .env_remove("BOARD_TOKEN")
+            .output()
+            .unwrap()
+    };
+
+    // 1. Keychain returns exit 36 (errSecInteractionNotAllowed, empty stderr over SSH) with
+    // no fallback token file yet -> explicit actionable error naming Keychain and fallback.
+    common::script::write_script(&security, "#!/bin/sh\nexit 36\n");
+    let out = run_ls();
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("macOS Keychain"), "{err}");
+    assert!(err.contains("User interaction is not allowed"), "{err}");
+    assert!(
+        err.contains(&e.home.join("token").display().to_string()),
+        "{err}"
+    );
+    assert!(err.contains("security unlock-keychain"), "{err}");
+    assert!(err.contains("BOARD_TOKEN"), "{err}");
+
+    // 2. Desktop session reads the token from Keychain -> succeeds and backfills 0600 file.
+    common::script::write_script(&security, &format!("#!/bin/sh\nprintf '%s\\n' '{TOKEN}'\n"));
+    let out = run_ls();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("factory-12"), "{}", stdout(&out));
+    let token_file = e.home.join("token");
+    assert_eq!(std::fs::read_to_string(&token_file).unwrap(), TOKEN);
+    let mode = std::fs::metadata(&token_file).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+
+    // 3. Subsequent non-GUI SSH session (security exits 36) loads the 0600 fallback cleanly.
+    common::script::write_script(&security, "#!/bin/sh\nexit 36\n");
+    let out = run_ls();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("factory-12"), "{}", stdout(&out));
+
+    // 4. Desktop `board login` writes Keychain AND mirrors the token to $BOARD_HOME/token (0600)
+    // without printing the secret, replacing any older token file.
+    common::script::write_script(&security, "#!/bin/sh\ncat >/dev/null\nexit 0\n");
+    let mut login_child = std::process::Command::new(env!("CARGO_BIN_EXE_board"))
+        .args(["login", "--server", &e.stub.url, "--device", DEVICE])
+        .current_dir(&e.cwd)
+        .env("BOARD_HOME", &e.home)
+        .env("BOARD_KEYCHAIN", "1")
+        .env("PATH", &path)
+        .env_remove("BOARD_TOKEN")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write as _;
+    login_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"rotated-ssh-tok\n")
+        .unwrap();
+    let login_out = login_child.wait_with_output().unwrap();
+    assert!(login_out.status.success(), "{}", stderr(&login_out));
+    let login_stdout = stdout(&login_out);
+    assert!(
+        !login_stdout.contains("rotated-ssh-tok")
+            && !stderr(&login_out).contains("rotated-ssh-tok")
+    );
+    assert!(
+        login_stdout.contains("the macOS Keychain and "),
+        "{login_stdout}"
+    );
+    assert!(
+        login_stdout.contains(&token_file.display().to_string()),
+        "{login_stdout}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&token_file).unwrap(),
+        "rotated-ssh-tok"
+    );
+    let mode = std::fs::metadata(&token_file).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}

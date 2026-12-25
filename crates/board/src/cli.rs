@@ -3038,7 +3038,10 @@ fn login(home: &Home, server: String, device: DeviceName) -> Result<()> {
     config.save(home)?;
     let stored = store_token(home, token)?;
     let place = match stored.store {
-        TokenStore::Keychain => "the macOS Keychain".to_owned(),
+        TokenStore::Keychain => format!(
+            "the macOS Keychain and {} (mode 0600)",
+            home.token_path().display()
+        ),
         TokenStore::File => format!("{} (mode 0600)", home.token_path().display()),
     };
     if let Some(note) = stored.note {
