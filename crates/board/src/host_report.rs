@@ -1356,7 +1356,7 @@ pub fn build_launchd_job(
     let last_run_at = log_mtime;
 
     let next_run_at = if !disabled {
-        compute_launchd_next_run(start_interval, calendar, last_run_at, now)
+        compute_launchd_next_run(start_interval, calendar, last_run_at, runs, now)
     } else {
         None
     };
@@ -1486,6 +1486,7 @@ fn compute_launchd_next_run(
     interval: Option<u64>,
     calendar: Option<&serde_json::Value>,
     last_run_at: Option<Timestamp>,
+    runs: Option<u64>,
     now: Timestamp,
 ) -> Option<Timestamp> {
     let mut earliest: Option<Timestamp> = None;
@@ -1562,9 +1563,12 @@ fn compute_launchd_next_run(
     }
     // `last_run_at` for launchd comes from stdout/stderr log mtime, which stops updating when a
     // clean run prints nothing. Only derive a `next_run_at` from `last_run_at + StartInterval`
-    // when it lands in the future; otherwise leave `None` so the server tracks real cadence via
-    // `launchctl print`'s `runs` counter instead of fabricating a past due time.
-    if let (Some(secs), Some(last)) = (interval, last_run_at) {
+    // when it lands in the future AND `runs != Some(0)`: after a reboot or reload (`runs == 0`),
+    // launchd restarts its `StartInterval` timer from load/boot, so a pre-reboot log mtime cannot
+    // determine when the next interval run will fire.
+    if runs != Some(0)
+        && let (Some(secs), Some(last)) = (interval, last_run_at)
+    {
         let candidate = last + TimeDelta::seconds(secs as i64);
         if candidate > now && earliest.is_none_or(|prev| candidate < prev) {
             earliest = Some(candidate);
@@ -2891,6 +2895,7 @@ ExecMainStatus=0
             None,
             combo_plist.get("StartCalendarInterval"),
             Some(log_mtime),
+            Some(70),
             now_recent,
         )
         .unwrap();
@@ -2902,6 +2907,7 @@ ExecMainStatus=0
             None,
             combo_plist.get("StartCalendarInterval"),
             Some(log_mtime),
+            Some(70),
             now_after,
         );
         assert_eq!(combo_stale.next_run_at, cal_after);
@@ -2955,7 +2961,8 @@ gui/501/dev.agent-board.watch = {\n\
         };
         let now = log_mtime + TimeDelta::minutes(15);
 
-        // Non-empty log proves the job ran prior to reboot -> Ok with log_mtime, not NeverRun.
+        // Non-empty log proves the job ran prior to reboot -> Ok with log_mtime, not NeverRun,
+        // and no pre-reboot `last_run_at + StartInterval` next_run_at while `runs == 0`.
         let plist_ran = serde_json::json!({
             "Label": "com.example.friction",
             "StartInterval": 3600,
@@ -2964,6 +2971,39 @@ gui/501/dev.agent-board.watch = {\n\
         let job = build_launchd_job(&plist_ran, Some(&lc_zero), &cfg, now).unwrap();
         assert_eq!(job.state, ScheduleState::Ok);
         assert_eq!(job.last_run_at, Some(log_mtime));
+        assert_eq!(
+            job.next_run_at, None,
+            "runs=0 after reboot must not emit pre-reboot log_mtime + StartInterval"
+        );
+
+        // Once the job runs post-boot (runs > 0), StartInterval next_run_at resumes normally.
+        let lc_one = LaunchctlPrintInfo {
+            state: Some("not running".to_owned()),
+            runs: Some(1),
+            last_exit_code: Some(0),
+            ..LaunchctlPrintInfo::default()
+        };
+        let ran_again = build_launchd_job(&plist_ran, Some(&lc_one), &cfg, now).unwrap();
+        assert_eq!(ran_again.next_run_at, Some(log_mtime + TimeDelta::hours(1)));
+
+        // Combined StartInterval + StartCalendarInterval at runs == 0 drops the pre-reboot
+        // interval candidate (`log_mtime + 1h`) and keeps only the calendar candidate.
+        let plist_combo = serde_json::json!({
+            "Label": "com.example.combo-reboot",
+            "StartInterval": 3600,
+            "StartCalendarInterval": { "Weekday": 1, "Hour": 9, "Minute": 0 },
+            "StandardOutPath": non_empty_log.to_string_lossy()
+        });
+        let combo = build_launchd_job(&plist_combo, Some(&lc_zero), &cfg, now).unwrap();
+        let expected_cal = compute_launchd_next_run(
+            None,
+            plist_combo.get("StartCalendarInterval"),
+            Some(log_mtime),
+            Some(0),
+            now,
+        );
+        assert_eq!(combo.last_run_at, Some(log_mtime));
+        assert_eq!(combo.next_run_at, expected_cal);
 
         // 0-byte log with runs == 0 truly never ran -> NeverRun.
         let plist_fresh = serde_json::json!({

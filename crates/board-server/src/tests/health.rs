@@ -4374,3 +4374,314 @@ async fn sweep_health_feedback_requires_host_contact_after_overdue_threshold() {
     );
     assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 1);
 }
+
+#[tokio::test]
+async fn launchd_reboot_before_preboot_next_run_anchors_start_interval_to_post_boot_window() {
+    let t = T::new();
+    let t0 = t.clock.now();
+    let preboot_next = t0 + TimeDelta::hours(1);
+
+    // 1. Pure StartInterval=3600 job runs cleanly at t0 (log_mtime = t0, next_run_at = t0 + 1h).
+    //    Cover both an upgraded collector (next_run_at omitted at runs=0) and an older collector
+    //    that still sends the pre-reboot `log_mtime + StartInterval` while it is in the future.
+    t.ok(
+        "POST",
+        "/v1/hosts/mac/schedules",
+        None,
+        Some(json!({
+            "source": "launchd",
+            "jobs": [
+                {
+                    "id": "com.example.friction.new-client",
+                    "name": "friction (new client)",
+                    "category": "agent_ops",
+                    "enabled": true,
+                    "schedule_human": "Hourly",
+                    "schedule_raw": "StartInterval=3600",
+                    "expected_interval_secs": 3600,
+                    "state": "ok",
+                    "last_run_at": iso(t0),
+                    "next_run_at": iso(preboot_next),
+                    "last_exit_code": 0,
+                    "run_count": 12
+                },
+                {
+                    "id": "com.example.friction.old-client",
+                    "name": "friction (old client)",
+                    "category": "agent_ops",
+                    "enabled": true,
+                    "schedule_human": "Hourly",
+                    "schedule_raw": "StartInterval=3600",
+                    "expected_interval_secs": 3600,
+                    "state": "ok",
+                    "last_run_at": iso(t0),
+                    "next_run_at": iso(preboot_next),
+                    "last_exit_code": 0,
+                    "run_count": 12
+                },
+                {
+                    "id": "com.example.combo.far-cal",
+                    "name": "combo far calendar",
+                    "category": "agent_ops",
+                    "enabled": true,
+                    "schedule_human": "Hourly Mon 09:00",
+                    "schedule_raw": "StartInterval=3600; StartCalendarInterval={\"Hour\":9,\"Minute\":0,\"Weekday\":1}",
+                    "expected_interval_secs": 3600,
+                    "state": "ok",
+                    "last_run_at": iso(t0),
+                    "next_run_at": iso(preboot_next),
+                    "last_exit_code": 0,
+                    "run_count": 5
+                },
+                {
+                    "id": "com.example.combo.soon-cal",
+                    "name": "combo soon calendar",
+                    "category": "agent_ops",
+                    "enabled": true,
+                    "schedule_human": "Hourly Daily 08:00",
+                    "schedule_raw": "StartInterval=3600; StartCalendarInterval={\"Hour\":8,\"Minute\":0}",
+                    "expected_interval_secs": 3600,
+                    "state": "ok",
+                    "last_run_at": iso(t0),
+                    "next_run_at": iso(preboot_next),
+                    "last_exit_code": 0,
+                    "run_count": 5
+                }
+            ]
+        })),
+    )
+    .await;
+
+    // 2. Host reboots 38m later (22m before pre-reboot next_run_at = t0 + 60m); first post-boot
+    //    poll arrives at t_boot = t0 + 38m with runs=0 and pre-reboot log_mtime = t0.
+    t.advance(TimeDelta::minutes(38));
+    let t_boot = t.clock.now();
+    let expected_post_boot_next = t_boot + TimeDelta::hours(1);
+    let far_cal = t_boot + TimeDelta::hours(4);
+    let soon_cal = t_boot + TimeDelta::minutes(30);
+
+    t.ok(
+        "POST",
+        "/v1/hosts/mac/schedules",
+        None,
+        Some(json!({
+            "source": "launchd",
+            "jobs": [
+                {
+                    "id": "com.example.friction.new-client",
+                    "name": "friction (new client)",
+                    "category": "agent_ops",
+                    "enabled": true,
+                    "schedule_human": "Hourly",
+                    "schedule_raw": "StartInterval=3600",
+                    "expected_interval_secs": 3600,
+                    "state": "ok",
+                    "last_run_at": iso(t0),
+                    "run_count": 0
+                },
+                {
+                    "id": "com.example.friction.old-client",
+                    "name": "friction (old client)",
+                    "category": "agent_ops",
+                    "enabled": true,
+                    "schedule_human": "Hourly",
+                    "schedule_raw": "StartInterval=3600",
+                    "expected_interval_secs": 3600,
+                    "state": "ok",
+                    "last_run_at": iso(t0),
+                    "next_run_at": iso(preboot_next),
+                    "run_count": 0
+                },
+                {
+                    "id": "com.example.combo.far-cal",
+                    "name": "combo far calendar",
+                    "category": "agent_ops",
+                    "enabled": true,
+                    "schedule_human": "Hourly Mon 09:00",
+                    "schedule_raw": "StartInterval=3600; StartCalendarInterval={\"Hour\":9,\"Minute\":0,\"Weekday\":1}",
+                    "expected_interval_secs": 3600,
+                    "state": "ok",
+                    "last_run_at": iso(t0),
+                    "next_run_at": iso(far_cal),
+                    "run_count": 0
+                },
+                {
+                    "id": "com.example.combo.soon-cal",
+                    "name": "combo soon calendar",
+                    "category": "agent_ops",
+                    "enabled": true,
+                    "schedule_human": "Hourly Daily 08:00",
+                    "schedule_raw": "StartInterval=3600; StartCalendarInterval={\"Hour\":8,\"Minute\":0}",
+                    "expected_interval_secs": 3600,
+                    "state": "ok",
+                    "last_run_at": iso(t0),
+                    "next_run_at": iso(soon_cal),
+                    "run_count": 0
+                }
+            ]
+        })),
+    )
+    .await;
+
+    let after_boot = t.ok("GET", "/v1/schedules", None, None).await;
+    let by_id = |list: &serde_json::Value, id: &str| {
+        list["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|j| j["id"] == id)
+            .unwrap()
+            .clone()
+    };
+
+    for id in [
+        "com.example.friction.new-client",
+        "com.example.friction.old-client",
+        "com.example.combo.far-cal",
+    ] {
+        let j = by_id(&after_boot, id);
+        assert_eq!(j["state"], "ok", "{id}: {j:?}");
+        assert_eq!(
+            j["next_run_at"],
+            iso(expected_post_boot_next),
+            "{id} must anchor to post-boot observed + interval, not pre-reboot next_run_at"
+        );
+    }
+    let soon = by_id(&after_boot, "com.example.combo.soon-cal");
+    assert_eq!(soon["state"], "ok");
+    assert_eq!(
+        soon["next_run_at"],
+        iso(soon_cal),
+        "combined job keeps an earlier calendar slot after reboot"
+    );
+
+    // 3. Advance to t0 + 76m (1m past pre-reboot next_run_at + 15m grace, but 22m BEFORE
+    //    post-boot interval + grace). Subsequent polls at runs=0 must remain `ok` and keep
+    //    `next_run_at` pinned to `t_boot + 1h` (never sliding forward).
+    t.advance(TimeDelta::minutes(38));
+    t.ok(
+        "POST",
+        "/v1/hosts/mac/schedules",
+        None,
+        Some(json!({
+            "source": "launchd",
+            "jobs": [
+                {
+                    "id": "com.example.friction.new-client",
+                    "name": "friction (new client)",
+                    "category": "agent_ops",
+                    "enabled": true,
+                    "schedule_human": "Hourly",
+                    "schedule_raw": "StartInterval=3600",
+                    "expected_interval_secs": 3600,
+                    "state": "ok",
+                    "last_run_at": iso(t0),
+                    "run_count": 0
+                },
+                {
+                    "id": "com.example.friction.old-client",
+                    "name": "friction (old client)",
+                    "category": "agent_ops",
+                    "enabled": true,
+                    "schedule_human": "Hourly",
+                    "schedule_raw": "StartInterval=3600",
+                    "expected_interval_secs": 3600,
+                    "state": "ok",
+                    "last_run_at": iso(t0),
+                    "run_count": 0
+                },
+                {
+                    "id": "com.example.combo.far-cal",
+                    "name": "combo far calendar",
+                    "category": "agent_ops",
+                    "enabled": true,
+                    "schedule_human": "Hourly Mon 09:00",
+                    "schedule_raw": "StartInterval=3600; StartCalendarInterval={\"Hour\":9,\"Minute\":0,\"Weekday\":1}",
+                    "expected_interval_secs": 3600,
+                    "state": "ok",
+                    "last_run_at": iso(t0),
+                    "next_run_at": iso(far_cal),
+                    "run_count": 0
+                }
+            ]
+        })),
+    )
+    .await;
+
+    let past_preboot = t.ok("GET", "/v1/schedules", None, None).await;
+    for id in [
+        "com.example.friction.new-client",
+        "com.example.friction.old-client",
+        "com.example.combo.far-cal",
+    ] {
+        let j = by_id(&past_preboot, id);
+        assert_eq!(
+            j["state"], "ok",
+            "{id} must NOT be overdue before post-boot interval + grace: {j:?}"
+        );
+        assert_eq!(j["next_run_at"], iso(expected_post_boot_next));
+    }
+
+    // 4. Advance past post-boot interval + 15m grace (t_boot + 76m) while runs stays 0:
+    //    genuine post-boot stall MUST be flagged overdue.
+    t.advance(TimeDelta::minutes(38));
+    let stalled = t.ok("GET", "/v1/schedules", None, None).await;
+    for id in [
+        "com.example.friction.new-client",
+        "com.example.friction.old-client",
+        "com.example.combo.far-cal",
+    ] {
+        let j = by_id(&stalled, id);
+        assert_eq!(
+            j["state"], "overdue",
+            "{id} must become overdue once post-boot interval + grace elapses: {j:?}"
+        );
+    }
+
+    // 5. Simulate an already-corrupted DB row from before this fix (prev.run_count = 0 with
+    //    stale pre-reboot next_run_at still persisted): next poll heals next_run_at to
+    //    observed + interval.
+    let t_heal_base = t.clock.now();
+    let stale_preboot_ms = (t_heal_base + TimeDelta::minutes(10)).timestamp_millis();
+    let obs_ms = t_heal_base.timestamp_millis();
+    t.exec(&format!(
+        "UPDATE scheduled_jobs \
+         SET run_count_observed_at = {obs_ms}, next_run_at = {stale_preboot_ms} \
+         WHERE job_key = 'mac:launchd:com.example.friction.new-client'"
+    ));
+    t.advance(TimeDelta::minutes(1));
+    t.ok(
+        "POST",
+        "/v1/hosts/mac/schedules",
+        None,
+        Some(json!({
+            "source": "launchd",
+            "jobs": [{
+                "id": "com.example.friction.new-client",
+                "name": "friction (new client)",
+                "category": "agent_ops",
+                "enabled": true,
+                "schedule_human": "Hourly",
+                "schedule_raw": "StartInterval=3600",
+                "expected_interval_secs": 3600,
+                "state": "ok",
+                "last_run_at": iso(t0),
+                "run_count": 0
+            }]
+        })),
+    )
+    .await;
+    let healed = t
+        .ok(
+            "GET",
+            "/v1/schedules?q=com.example.friction.new-client",
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(healed["jobs"][0]["state"], "ok");
+    assert_eq!(
+        healed["jobs"][0]["next_run_at"],
+        iso(t_heal_base + TimeDelta::hours(1))
+    );
+}
