@@ -6,9 +6,10 @@
 //! commits survive hard kills without losing or duplicating wake-ups, owed steps, or
 //! worktree/worker records (`agent-board-679`, incorporating `agent-board-539`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use board_proto::{AgentId, BoardSlug, TaskId, Timestamp};
@@ -157,6 +158,271 @@ pub struct ResourceEntry {
     pub run_id: Option<String>,
     pub cost_units: u32,
     pub updated_at: Timestamp,
+}
+
+/// Outcome of a read-only active-run query against `$BOARD_HOME/state/daemon.db`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalActiveRuns {
+    /// `daemon.db` does not exist on disk yet.
+    Missing,
+    /// `daemon.db` was read cleanly; contains the deduplicated identifiers of every live
+    /// run/turn currently active on this device (`resource_ledger` + active `local_runs`).
+    Present(BTreeSet<String>),
+    /// `daemon.db` exists on disk (or could not be stat'd), but could not be opened or
+    /// queried cleanly.
+    Unavailable(String),
+}
+
+/// Strictly read-only, non-creating query of `$BOARD_HOME/state/daemon.db` returning all
+/// live active runs (`resource_ledger` + uncovered non-terminal `local_runs`) at `now`.
+pub fn read_active_runs_readonly(home: &Home, now: Timestamp) -> LocalActiveRuns {
+    read_active_runs_from_path(&LocalDb::path_for(home), now)
+}
+
+/// Strictly read-only, non-creating query of `daemon.db` at `path` returning all live active
+/// runs (`resource_ledger` + uncovered non-terminal `local_runs`) at `now`.
+///
+/// Interactive `resource_ledger` entries whose `updated_at` is older than
+/// [`crate::relay::INTERACTIVE_STALE`] are ignored so crashed sessions never permanently
+/// block launches or `board device wait`. Managed rows are never expired by
+/// `INTERACTIVE_STALE`, and active `local_runs` rows are deduplicated against
+/// `resource_ledger` by `run_id`, `session_id`, and `meta_json.previous_session_ids`.
+pub fn read_active_runs_from_path(path: &Path, now: Timestamp) -> LocalActiveRuns {
+    match std::fs::metadata(path) {
+        Ok(meta) if !meta.is_file() => {
+            return LocalActiveRuns::Unavailable(format!(
+                "{} is not a regular file",
+                path.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return LocalActiveRuns::Missing;
+        }
+        Err(err) => {
+            return LocalActiveRuns::Unavailable(format!("stat {}: {err}", path.display()));
+        }
+    }
+
+    match query_active_runs_readonly(path, now) {
+        Ok(active) => LocalActiveRuns::Present(active),
+        Err(err) => LocalActiveRuns::Unavailable(format!("{err:#}")),
+    }
+}
+
+fn record_agent_keys(set: &mut BTreeSet<String>, raw: &str) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    set.insert(trimmed.to_owned());
+    if let Ok(agent) = trimmed.parse::<AgentId>() {
+        set.insert(agent.native().to_owned());
+    }
+}
+
+fn matches_agent_keys(set: &BTreeSet<String>, raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if set.contains(trimmed) {
+        return true;
+    }
+    trimmed
+        .parse::<AgentId>()
+        .is_ok_and(|agent| set.contains(agent.native()))
+}
+
+fn query_active_runs_readonly(path: &Path, now: Timestamp) -> Result<BTreeSet<String>> {
+    let conn = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .with_context(|| format!("opening {}", path.display()))?;
+    conn.busy_timeout(Duration::from_millis(250))
+        .context("setting busy_timeout on daemon.db")?;
+    conn.execute_batch("PRAGMA query_only = ON; BEGIN DEFERRED;")
+        .with_context(|| format!("starting read snapshot on {}", path.display()))?;
+
+    struct LedgerRow {
+        entry_id: String,
+        origin: ResourceOrigin,
+        agent_id: Option<String>,
+        run_id: Option<String>,
+        updated_at: Timestamp,
+    }
+
+    struct ActiveLocalRunRow {
+        run_id: String,
+        session_id: Option<String>,
+        aliases: Vec<String>,
+    }
+
+    let read_result = (|| -> Result<BTreeSet<String>> {
+        let ledger_rows: Vec<LedgerRow> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT entry_id, origin, agent_id, run_id, updated_at \
+                       FROM resource_ledger \
+                      ORDER BY entry_id ASC",
+                )
+                .context("preparing resource_ledger query")?;
+            let rows = stmt.query_map([], |r| {
+                Ok(LedgerRow {
+                    entry_id: r.get::<_, String>(0)?,
+                    origin: ResourceOrigin::parse(&r.get::<_, String>(1)?),
+                    agent_id: r.get::<_, Option<String>>(2)?,
+                    run_id: r.get::<_, Option<String>>(3)?,
+                    updated_at: ms_ts(r.get::<_, i64>(4)?),
+                })
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .context("reading resource_ledger rows")?
+        };
+
+        let local_runs: Vec<ActiveLocalRunRow> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT run_id, session_id, meta_json \
+                       FROM local_runs \
+                      WHERE state IN ('intent', 'starting', 'running') \
+                      ORDER BY created_at ASC, run_id ASC",
+                )
+                .context("preparing local_runs query")?;
+            let rows = stmt.query_map([], |r| {
+                let run_id: String = r.get(0)?;
+                let session_id: Option<String> = r.get(1)?;
+                let meta_json: Option<String> = r.get(2)?;
+                let aliases = meta_json
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                    .and_then(|v| {
+                        v.get("previous_session_ids")
+                            .and_then(serde_json::Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(serde_json::Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_owned)
+                                    .collect::<Vec<_>>()
+                            })
+                    })
+                    .unwrap_or_default();
+                Ok(ActiveLocalRunRow {
+                    run_id,
+                    session_id,
+                    aliases,
+                })
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .context("reading active local_runs rows")?
+        };
+
+        let stale_window = chrono::Duration::from_std(crate::relay::INTERACTIVE_STALE)
+            .unwrap_or(chrono::Duration::MAX);
+        let stale_cutoff = now - stale_window;
+
+        let mut active = BTreeSet::new();
+        let mut managed_run_ids = BTreeSet::new();
+        let mut managed_agents = BTreeSet::new();
+
+        // 1. Managed resource_ledger entries (never expired by INTERACTIVE_STALE).
+        for row in &ledger_rows {
+            if row.origin != ResourceOrigin::Managed {
+                continue;
+            }
+            let rid = row
+                .run_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(rid) = rid
+                && !managed_run_ids.insert(rid.to_owned())
+            {
+                continue;
+            }
+            if let Some(aid) = row.agent_id.as_deref() {
+                record_agent_keys(&mut managed_agents, aid);
+            }
+            let label = row
+                .agent_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| rid.map(|r| format!("run:{r}")))
+                .unwrap_or_else(|| row.entry_id.clone());
+            active.insert(label);
+        }
+
+        // 2. Active local_runs not yet reflected in resource_ledger (e.g. write-ahead
+        //    Intent/Starting rows committed before sync_resource_ledger ran).
+        for run in &local_runs {
+            let sid = run
+                .session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let already_counted = managed_run_ids.contains(&run.run_id)
+                || sid.is_some_and(|s| matches_agent_keys(&managed_agents, s))
+                || run
+                    .aliases
+                    .iter()
+                    .any(|a| matches_agent_keys(&managed_agents, a));
+            managed_run_ids.insert(run.run_id.clone());
+            if let Some(s) = sid {
+                record_agent_keys(&mut managed_agents, s);
+            }
+            for alias in &run.aliases {
+                record_agent_keys(&mut managed_agents, alias);
+            }
+            if !already_counted {
+                let label = sid.map_or_else(|| format!("run:{}", run.run_id), str::to_owned);
+                active.insert(label);
+            }
+        }
+
+        // 3. Fresh interactive resource_ledger entries not already accounted as managed.
+        for row in &ledger_rows {
+            if row.origin != ResourceOrigin::Interactive || row.updated_at <= stale_cutoff {
+                continue;
+            }
+            let raw_agent = row
+                .agent_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let stripped_entry = row
+                .entry_id
+                .strip_prefix("interactive:")
+                .unwrap_or(&row.entry_id)
+                .trim();
+            if raw_agent.is_some_and(|a| matches_agent_keys(&managed_agents, a))
+                || (!stripped_entry.is_empty()
+                    && matches_agent_keys(&managed_agents, stripped_entry))
+            {
+                continue;
+            }
+            let label = if let Some(a) = raw_agent {
+                a.to_owned()
+            } else if !stripped_entry.is_empty() && !stripped_entry.contains(':') {
+                // Legacy unprefixed `interactive:<thread>` deduplicates with `t3:<thread>`.
+                format!("t3:{stripped_entry}")
+            } else if !stripped_entry.is_empty() {
+                stripped_entry.to_owned()
+            } else {
+                row.entry_id.clone()
+            };
+            active.insert(label);
+        }
+
+        Ok(active)
+    })();
+
+    let _ = conn.execute_batch("COMMIT;");
+    read_result
 }
 
 /// Queued item in `daemon.db`'s `telemetry_outbox` table for crash-safe archival/flushing.
@@ -3150,5 +3416,206 @@ mod tests {
         db.delete_unsure_send(&agent, "dig-1").unwrap();
         let loaded = db.load_watch_state().unwrap();
         assert!(!loaded.unsure_wakes.contains_key(&agent));
+    }
+
+    #[test]
+    fn read_active_runs_readonly_handles_missing_corrupt_wal_dedup_and_staleness() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().to_path_buf());
+        let db_path = LocalDb::path_for(&home);
+        let now = at(1_000);
+
+        // 1. Missing daemon.db returns Missing and does NOT create the file.
+        assert_eq!(
+            read_active_runs_readonly(&home, now),
+            LocalActiveRuns::Missing
+        );
+        assert!(!db_path.exists());
+
+        // 2. Corrupt daemon.db returns Unavailable.
+        std::fs::create_dir_all(home.state_dir()).unwrap();
+        std::fs::write(&db_path, b"not a valid sqlite database").unwrap();
+        assert!(matches!(
+            read_active_runs_readonly(&home, now),
+            LocalActiveRuns::Unavailable(_)
+        ));
+        std::fs::remove_file(&db_path).unwrap();
+
+        // 3. Valid empty daemon.db returns Present(empty).
+        let db = LocalDb::open_for_home(&home).unwrap();
+        assert_eq!(
+            read_active_runs_readonly(&home, now),
+            LocalActiveRuns::Present(BTreeSet::new())
+        );
+
+        // 4. Uncheckpointed WAL writes are immediately visible to read-only readers.
+        //    - Managed worker in resource_ledger (old updated_at > INTERACTIVE_STALE: NOT expired)
+        db.upsert_resource(&ResourceEntry {
+            entry_id: "worker:factory-1".into(),
+            origin: ResourceOrigin::Managed,
+            agent_id: Some("antigravity:run-1".into()),
+            run_id: Some("run-1".into()),
+            cost_units: 2,
+            updated_at: now - chrono::TimeDelta::hours(2),
+        })
+        .unwrap();
+        //    - Matching active local_runs row for run-1 must NOT double-count.
+        db.upsert_local_run(&LocalRunRecord {
+            run_id: "run-1".into(),
+            task_id: Some("factory-1".parse().unwrap()),
+            board: "factory".parse().unwrap(),
+            kind: "worker".into(),
+            runner: "acp".into(),
+            session_id: Some("antigravity:run-1".into()),
+            worktree_path: None,
+            branch: None,
+            cost_units: 2,
+            pid: Some(12345),
+            process_identity: None,
+            state: LocalRunState::Running,
+            lease_expires_at: None,
+            created_at: now,
+            updated_at: now,
+            meta_json: None,
+        })
+        .unwrap();
+        //    - Uncovered write-ahead Intent row in local_runs IS counted.
+        db.upsert_local_run(&LocalRunRecord {
+            run_id: "run-intent-2".into(),
+            task_id: Some("factory-2".parse().unwrap()),
+            board: "factory".parse().unwrap(),
+            kind: "review".into(),
+            runner: "acp".into(),
+            session_id: None,
+            worktree_path: None,
+            branch: None,
+            cost_units: 2,
+            pid: None,
+            process_identity: None,
+            state: LocalRunState::Intent,
+            lease_expires_at: None,
+            created_at: now,
+            updated_at: now,
+            meta_json: None,
+        })
+        .unwrap();
+        //    - Terminal local_runs row is ignored.
+        db.upsert_local_run(&LocalRunRecord {
+            run_id: "run-done-3".into(),
+            task_id: Some("factory-3".parse().unwrap()),
+            board: "factory".parse().unwrap(),
+            kind: "worker".into(),
+            runner: "acp".into(),
+            session_id: Some("antigravity:run-done".into()),
+            worktree_path: None,
+            branch: None,
+            cost_units: 2,
+            pid: None,
+            process_identity: None,
+            state: LocalRunState::Finished,
+            lease_expires_at: None,
+            created_at: now,
+            updated_at: now,
+            meta_json: None,
+        })
+        .unwrap();
+        //    - Active local_runs row with a T3 session_id + matching interactive row must NOT double-count.
+        db.upsert_local_run(&LocalRunRecord {
+            run_id: "run-t3-4".into(),
+            task_id: Some("factory-4".parse().unwrap()),
+            board: "factory".parse().unwrap(),
+            kind: "worker".into(),
+            runner: "t3".into(),
+            session_id: Some("mcp:thr-managed".into()),
+            worktree_path: None,
+            branch: None,
+            cost_units: 2,
+            pid: None,
+            process_identity: None,
+            state: LocalRunState::Running,
+            lease_expires_at: None,
+            created_at: now,
+            updated_at: now,
+            meta_json: Some(r#"{"previous_session_ids":["mcp:thr-old"]}"#.into()),
+        })
+        .unwrap();
+        db.upsert_resource(&ResourceEntry {
+            entry_id: "interactive:t3:mcp:thr-managed".into(),
+            origin: ResourceOrigin::Interactive,
+            agent_id: Some("t3:mcp:thr-managed".into()),
+            run_id: None,
+            cost_units: 2,
+            updated_at: now,
+        })
+        .unwrap();
+        db.upsert_resource(&ResourceEntry {
+            entry_id: "interactive:t3:mcp:thr-old".into(),
+            origin: ResourceOrigin::Interactive,
+            agent_id: Some("t3:mcp:thr-old".into()),
+            run_id: None,
+            cost_units: 2,
+            updated_at: now,
+        })
+        .unwrap();
+        //    - Fresh interactive session IS counted; legacy + canonical T3 interactive deduplicate.
+        db.upsert_resource(&ResourceEntry {
+            entry_id: "interactive:claude:sess-live".into(),
+            origin: ResourceOrigin::Interactive,
+            agent_id: Some("claude:sess-live".into()),
+            run_id: None,
+            cost_units: 2,
+            updated_at: now - chrono::TimeDelta::seconds(30),
+        })
+        .unwrap();
+        db.upsert_resource(&ResourceEntry {
+            entry_id: "interactive:thr-user".into(),
+            origin: ResourceOrigin::Interactive,
+            agent_id: None,
+            run_id: None,
+            cost_units: 2,
+            updated_at: now,
+        })
+        .unwrap();
+        db.upsert_resource(&ResourceEntry {
+            entry_id: "interactive:t3:thr-user".into(),
+            origin: ResourceOrigin::Interactive,
+            agent_id: Some("t3:thr-user".into()),
+            run_id: None,
+            cost_units: 2,
+            updated_at: now,
+        })
+        .unwrap();
+        //    - Stale interactive session (> INTERACTIVE_STALE) is excluded.
+        db.upsert_resource(&ResourceEntry {
+            entry_id: "interactive:claude:sess-crashed".into(),
+            origin: ResourceOrigin::Interactive,
+            agent_id: Some("claude:sess-crashed".into()),
+            run_id: None,
+            cost_units: 2,
+            updated_at: now - chrono::TimeDelta::seconds(601),
+        })
+        .unwrap();
+
+        let expected: BTreeSet<String> = [
+            "antigravity:run-1",
+            "run:run-intent-2",
+            "mcp:thr-managed",
+            "claude:sess-live",
+            "t3:thr-user",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(
+            read_active_runs_readonly(&home, now),
+            LocalActiveRuns::Present(expected.clone())
+        );
+
+        // 5. After closing LocalDb (checkpoint/close), read-only query still reads cleanly.
+        drop(db);
+        assert_eq!(
+            read_active_runs_readonly(&home, now),
+            LocalActiveRuns::Present(expected)
+        );
     }
 }
