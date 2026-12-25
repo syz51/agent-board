@@ -16754,3 +16754,254 @@ async fn triage_noop_batch_partial_resolution_mutating_cancelled_and_goal_not_st
         "{fb2_notes:?}"
     );
 }
+
+#[tokio::test]
+async fn prose_broad_globs_and_markdown_bold_do_not_trigger_false_lease_overlap_or_reservation() {
+    let t = T::new();
+    let tok = create_device(&t, "mac-broad-glob").await;
+    t.register(WORKER, Some(REPO), None).await;
+    autopilot_board(&t, "bglob", &[REPO], 4).await;
+
+    // Active doing task holds a specific file under `infra/github-runners/` and `crates/`.
+    let active = t.task(WORKER, "bglob", "Active runner edit").await;
+    assert_eq!(t.claim(WORKER, &active).await.0, 200);
+    t.ok(
+        "POST",
+        "/v1/leases",
+        Some(WORKER),
+        Some(json!({
+            "agent": WORKER,
+            "task": active,
+            "repo": REPO,
+            "globs": [
+                "infra/github-runners/image/job-started.sh",
+                "crates/board-server/src/ops/dispatch.rs"
+            ]
+        })),
+    )
+    .await;
+
+    // 1. Top-ranked task mentioning single-segment prose directories (`infra/`, `crates/`),
+    //    single-segment wildcards (`infra/*`, `crates/**`), leading wildcards (`**/models--*`),
+    //    and Markdown bold rates (`**1.55/day**`), plus an unrelated exact file (`infra/ansible/site.yml`).
+    //    None of these should falsely collide with `active`'s leases!
+    let prose_broad = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "bglob",
+                "title": "Top ranked prose broad tokens",
+                "body": "Files are tracked in `infra/` and `crates/` (7 `infra/*` bundles, `crates/**`, exclude `**/models--*`, rate **1.55/day**). Edit **infra/ansible/site.yml**.",
+                "priority": "p2",
+                "rank": 1
+            }),
+        )
+        .await;
+
+    // 2. Sibling task under `infra/ciwatch/compose.json` that would previously have been frozen
+    //    by `prose_broad` reserving `infra/**` or `**1.55/day**`.
+    let sibling_infra = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "bglob",
+                "title": "Disjoint ciwatch compose pin",
+                "body": "Update `infra/ciwatch/compose.json` digest",
+                "priority": "p3",
+                "rank": 1
+            }),
+        )
+        .await;
+
+    // 3. Task with a legitimate 2-segment directory mention (`infra/github-runners/`) SHOULD
+    //    still be held by `lease_overlap` against `active`'s lease in `infra/github-runners/`.
+    let scoped_subdir = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "bglob",
+                "title": "Scoped github-runners subdir edit",
+                "body": "Update scripts under `infra/github-runners/`",
+                "priority": "p2",
+                "rank": 2
+            }),
+        )
+        .await;
+
+    let (s, r) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-broad-glob",
+            "free_units": 8,
+            "runners": ["acp"],
+            "repos": [REPO],
+            "supported_kinds": ["worker"],
+            "max_claims": 3
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{r}");
+    let claimed_ids: Vec<&str> = r["claimed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["task_id"].as_str().unwrap())
+        .collect();
+    assert!(
+        claimed_ids.contains(&prose_broad.as_str()),
+        "broad prose tokens must not trigger false lease_overlap: {r}"
+    );
+    assert!(
+        claimed_ids.contains(&sibling_infra.as_str()),
+        "sibling infra task must not be frozen by broad prose tokens: {r}"
+    );
+    assert!(
+        !claimed_ids.contains(&scoped_subdir.as_str()),
+        "scoped 2-segment subdir `infra/github-runners/` must still hold on active lease overlap: {r}"
+    );
+    assert_eq!(r["holds_summary"][0]["reason"], "lease_overlap");
+    assert_eq!(r["holds_summary"][0]["count"], 1, "{r}");
+}
+
+#[tokio::test]
+async fn hot_file_reservation_skips_broad_prior_lease_globs() {
+    let t = T::new();
+    let tok = create_device(&t, "mac-broad-res").await;
+    t.register(WORKER, Some(REPO), None).await;
+    t.register("t3:peer-active", Some(REPO), None).await;
+    autopilot_board(&t, "bres", &[REPO], 4).await;
+
+    // Top-ranked task had a prior worker attempt that leased a broad `infra/**` glob alongside
+    // a specific hot file `infra/monitoring/alerts.yml`.
+    let top_waiter = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "bres",
+                "title": "Top waiter with broad prior lease",
+                "body": "Update `infra/monitoring/alerts.yml`",
+                "priority": "p2",
+                "rank": 1
+            }),
+        )
+        .await;
+    assert_eq!(t.claim(WORKER, &top_waiter).await.0, 200);
+    t.ok(
+        "POST",
+        "/v1/leases",
+        Some(WORKER),
+        Some(json!({
+            "agent": WORKER,
+            "task": top_waiter,
+            "repo": REPO,
+            "globs": ["infra/**", "infra/monitoring/alerts.yml"]
+        })),
+    )
+    .await;
+    assert_eq!(
+        t.patch(WORKER, &top_waiter, json!({ "status": "open" }))
+            .await
+            .0,
+        200
+    );
+
+    // Peer doing task currently holds `infra/monitoring/alerts.yml`, holding `top_waiter`.
+    let peer = t.task("t3:peer-active", "bres", "Active alerts edit").await;
+    assert_eq!(t.claim("t3:peer-active", &peer).await.0, 200);
+    t.ok(
+        "POST",
+        "/v1/leases",
+        Some("t3:peer-active"),
+        Some(json!({
+            "agent": "t3:peer-active",
+            "task": peer,
+            "repo": REPO,
+            "globs": ["infra/monitoring/alerts.yml"]
+        })),
+    )
+    .await;
+
+    // Unrelated lower-ranked task under `infra/ciwatch/compose.json` MUST NOT be frozen by
+    // `top_waiter`'s broad `infra/**` prior lease.
+    let disjoint_infra = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "bres",
+                "title": "Unrelated ciwatch pin",
+                "body": "Update `infra/ciwatch/compose.json`",
+                "priority": "p3",
+                "rank": 1
+            }),
+        )
+        .await;
+
+    let (s, r) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-broad-res",
+            "free_units": 8,
+            "runners": ["acp"],
+            "repos": [REPO],
+            "supported_kinds": ["worker"],
+            "max_claims": 2
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{r}");
+    let claimed_ids: Vec<&str> = r["claimed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["task_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        claimed_ids,
+        vec![disjoint_infra.as_str()],
+        "hot-file reservation must skip repo-wide `infra/**` glob while still holding top_waiter: {r}"
+    );
+
+    // Once `peer` finishes, a multi-claim call claiming `top_waiter` (which still carries the
+    // broad `infra/**` prior lease) alongside a second disjoint sibling must NOT propagate
+    // `infra/**` into same-call `active_doing_leases` and falsely hold the sibling!
+    assert_eq!(t.done("t3:peer-active", &peer, check(0)).await.0, 200);
+    let disjoint_infra_2 = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "bres",
+                "title": "Second unrelated infra edit",
+                "body": "Update `infra/vault/config.hcl` and `infra/vault/README.md`",
+                "priority": "p3",
+                "rank": 2
+            }),
+        )
+        .await;
+    let (s2, r2) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-broad-res",
+            "free_units": 8,
+            "runners": ["acp"],
+            "repos": [REPO],
+            "supported_kinds": ["worker"],
+            "max_claims": 2
+        }),
+    )
+    .await;
+    assert_eq!(s2, 200, "{r2}");
+    let claimed_ids_2: Vec<&str> = r2["claimed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["task_id"].as_str().unwrap())
+        .collect();
+    assert!(
+        claimed_ids_2.contains(&top_waiter.as_str())
+            && claimed_ids_2.contains(&disjoint_infra_2.as_str()),
+        "same-call active_doing_leases must skip repo-wide `infra/**` prior lease: {r2}"
+    );
+}
