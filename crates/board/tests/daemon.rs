@@ -12554,8 +12554,8 @@ async fn reconcile_local_t3_agents_probes_idle_owners_by_owner_most_recently_see
 
     let synced = e.daemon.reconcile_local_t3_agents(now).await;
     assert_eq!(
-        synced, 1,
-        "only the idle agent owning an active (doing/review/blocked) task should sync to ended"
+        synced, 3,
+        "active-task idle owner and remaining archived non-owner idle agents should all sync to ended"
     );
 
     let task_reqs = e.stub.requests_to("GET /v1/tasks");
@@ -12612,11 +12612,21 @@ async fn reconcile_local_t3_agents_probes_idle_owners_by_owner_most_recently_see
         .collect();
     assert_eq!(
         state_calls,
-        vec![(
-            format!("/v1/agents/{}/state", enc(newer_id.as_str())),
-            Some("ended".to_owned()),
-        )],
-        "expected only archived idle review-task owner to sync to ended: {state_calls:?}"
+        vec![
+            (
+                format!("/v1/agents/{}/state", enc(newer_id.as_str())),
+                Some("ended".to_owned()),
+            ),
+            (
+                format!("/v1/agents/{}/state", enc(middle_id.as_str())),
+                Some("ended".to_owned()),
+            ),
+            (
+                format!("/v1/agents/{}/state", enc(older_id.as_str())),
+                Some("ended".to_owned()),
+            ),
+        ],
+        "expected active review-task owner first, followed by remaining archived non-owner idle agents: {state_calls:?}"
     );
 }
 
@@ -12743,6 +12753,364 @@ async fn reconcile_local_t3_agents_ends_settled_threads_unless_waiting_on_user_c
             Some("ended".to_owned()),
         )],
         "settled threads waiting on user, CI/PR, reset, or delegate must stay idle: {state_calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn reconcile_local_t3_agents_ends_idle_non_owners_when_settled_archived_deleted_or_worktree_gone()
+ {
+    let now = at() + chrono::Duration::minutes(2);
+    let settled_done_tid = "mcp:non-owner:01-settled-done-task";
+    let archived_none_tid = "mcp:non-owner:02-archived-no-task";
+    let deleted_none_tid = "mcp:non-owner:03-deleted-no-task";
+    let worktree_gone_tid = "mcp:non-owner:04-worktree-gone";
+    let live_unsettled_wt_tid = "mcp:non-owner:05-live-unsettled-wt";
+    let live_unsettled_no_wt_tid = "mcp:non-owner:06-live-unsettled-no-wt";
+    let paused_settled_tid = "mcp:non-owner:07-paused-settled";
+    let delegate_parent_tid = "mcp:non-owner:08-delegate-parent";
+    let open_pr_settled_tid = "mcp:non-owner:09-open-pr-settled";
+    let pending_user_settled_tid = "mcp:non-owner:10-pending-user-settled";
+    let live_child_tid = "mcp:non-owner:11-live-child";
+
+    let mut e = env();
+    let existing_wt = e._dir.path().join("existing-worktree");
+    std::fs::create_dir_all(&existing_wt).unwrap();
+    let missing_wt = e._dir.path().join("removed-worktree");
+
+    let make_idle = |tid: &str, paused_until: Option<Timestamp>| {
+        let mut a = agent_fixture(&format!("t3:{tid}"), DEVICE, AgentState::Idle);
+        a.runtime = Runtime::Antigravity;
+        a.last_seen = now - chrono::Duration::minutes(1);
+        a.paused_until = paused_until;
+        a.native_ids.insert("t3_thread".to_owned(), tid.to_owned());
+        a
+    };
+
+    let mut live_child =
+        agent_fixture(&format!("t3:{live_child_tid}"), DEVICE, AgentState::Running);
+    live_child.runtime = Runtime::Antigravity;
+    live_child.last_seen = now - chrono::Duration::seconds(1);
+    live_child
+        .native_ids
+        .insert("t3_thread".to_owned(), live_child_tid.to_owned());
+    live_child
+        .native_ids
+        .insert("t3_parent".to_owned(), delegate_parent_tid.to_owned());
+
+    let all_idle_tids = [
+        settled_done_tid,
+        archived_none_tid,
+        deleted_none_tid,
+        worktree_gone_tid,
+        live_unsettled_wt_tid,
+        live_unsettled_no_wt_tid,
+        paused_settled_tid,
+        delegate_parent_tid,
+        open_pr_settled_tid,
+        pending_user_settled_tid,
+    ];
+
+    let mut all_agents = vec![live_child];
+    for tid in all_idle_tids {
+        let paused = if tid == paused_settled_tid {
+            Some(now + chrono::Duration::hours(1))
+        } else {
+            None
+        };
+        all_agents.push(make_idle(tid, paused));
+    }
+
+    let make_thread = |archived: bool,
+                       settled: bool,
+                       pending_requests: u64,
+                       has_open_pr: bool,
+                       worktree: Option<std::path::PathBuf>,
+                       busy: bool| ThreadInfo {
+        archived,
+        settled,
+        pending_requests,
+        has_open_pr,
+        runtime: Runtime::Antigravity,
+        worktree,
+        runs: Some(1),
+        busy,
+    };
+    {
+        let mut threads = e.t3.threads.lock().unwrap();
+        threads.insert(
+            settled_done_tid.to_owned(),
+            make_thread(false, true, 0, false, None, false),
+        );
+        threads.insert(
+            archived_none_tid.to_owned(),
+            make_thread(true, false, 0, false, None, false),
+        );
+        // deleted_none_tid is intentionally absent from e.t3.threads (deleted in T3).
+        threads.insert(
+            worktree_gone_tid.to_owned(),
+            make_thread(false, false, 0, false, Some(missing_wt), false),
+        );
+        threads.insert(
+            live_unsettled_wt_tid.to_owned(),
+            make_thread(false, false, 0, false, Some(existing_wt), false),
+        );
+        threads.insert(
+            live_unsettled_no_wt_tid.to_owned(),
+            make_thread(false, false, 0, false, None, false),
+        );
+        threads.insert(
+            paused_settled_tid.to_owned(),
+            make_thread(false, true, 0, false, None, false),
+        );
+        threads.insert(
+            delegate_parent_tid.to_owned(),
+            make_thread(false, true, 0, false, None, false),
+        );
+        threads.insert(
+            open_pr_settled_tid.to_owned(),
+            make_thread(false, true, 0, true, None, false),
+        );
+        threads.insert(
+            pending_user_settled_tid.to_owned(),
+            make_thread(false, true, 1, false, None, false),
+        );
+        threads.insert(
+            live_child_tid.to_owned(),
+            make_thread(false, false, 0, false, None, true),
+        );
+    }
+
+    // Done task for settled_done_tid (not active) and no active tasks for any other idle agent.
+    let mut done_task = task_fixture("factory-950", "Completed worker task");
+    done_task.status = TaskStatus::Done;
+    done_task.owner = Some(format!("t3:{settled_done_tid}").parse().unwrap());
+
+    e.stub.on("GET /v1/agents", all_agents);
+    e.stub.on("GET /v1/tasks", vec![done_task]);
+    for tid in all_idle_tids {
+        let id = format!("t3:{tid}");
+        e.stub.on(
+            &format!("POST /v1/agents/{}/state", enc(&id)),
+            agent_fixture(&id, DEVICE, AgentState::Ended),
+        );
+    }
+
+    let synced = e.daemon.reconcile_local_t3_agents(now).await;
+    assert_eq!(
+        synced, 4,
+        "settled, archived, deleted, and worktree-removed idle non-owners must transition to ended"
+    );
+
+    let ended_paths: Vec<(String, Option<String>)> = e
+        .stub
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "POST" && r.path.ends_with("/state"))
+        .map(|r| {
+            (
+                r.path,
+                r.body
+                    .get("state")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned),
+            )
+        })
+        .collect();
+    let expected: Vec<(String, Option<String>)> = [
+        settled_done_tid,
+        archived_none_tid,
+        deleted_none_tid,
+        worktree_gone_tid,
+    ]
+    .into_iter()
+    .map(|tid| {
+        let id = format!("t3:{tid}");
+        (
+            format!("/v1/agents/{}/state", enc(&id)),
+            Some("ended".to_owned()),
+        )
+    })
+    .collect();
+    assert_eq!(
+        ended_paths, expected,
+        "only settled/archived/deleted/worktree-gone idle non-owners may end; unsettled, paused, delegate-parent, open-PR, and pending-user threads must stay idle"
+    );
+}
+
+#[tokio::test]
+async fn reconcile_local_t3_agents_prioritizes_active_owners_and_rotates_idle_non_owners_within_limit()
+ {
+    let now = at() + chrono::Duration::minutes(2);
+    let mut e = env();
+
+    let owner_doing_tid = "mcp:rot:z-owner-1";
+    let owner_review_tid = "mcp:rot:z-owner-2";
+    let owner_doing_id: board_proto::AgentId = format!("t3:{owner_doing_tid}").parse().unwrap();
+    let owner_review_id: board_proto::AgentId = format!("t3:{owner_review_tid}").parse().unwrap();
+
+    let make_idle = |tid: &str, last_seen: Timestamp| {
+        let mut a = agent_fixture(&format!("t3:{tid}"), DEVICE, AgentState::Idle);
+        a.runtime = Runtime::Antigravity;
+        a.last_seen = last_seen;
+        a.native_ids.insert("t3_thread".to_owned(), tid.to_owned());
+        a
+    };
+
+    // 35 live unsettled non-owner interactive threads (newest last_seen, earliest IDs),
+    // 3 older finished/settled non-owner threads (IDs after the live threads),
+    // and 2 active-task idle owners (older last_seen and latest IDs) -> 40 idle agents (> 32 limit).
+    let mut live_agents = Vec::new();
+    for i in 0..35 {
+        let tid = format!("mcp:rot:a-live-{i:02}");
+        e.t3.threads.lock().unwrap().insert(
+            tid.clone(),
+            ThreadInfo {
+                archived: false,
+                settled: false,
+                pending_requests: 0,
+                has_open_pr: false,
+                runtime: Runtime::Antigravity,
+                worktree: None,
+                runs: Some(1),
+                busy: false,
+            },
+        );
+        live_agents.push(make_idle(&tid, now - chrono::Duration::seconds(10 + i)));
+    }
+
+    let mut settled_agents = Vec::new();
+    let mut settled_ids = Vec::new();
+    for i in 0..3 {
+        let tid = format!("mcp:rot:m-done-{i}");
+        let id = format!("t3:{tid}");
+        e.t3.threads.lock().unwrap().insert(
+            tid.clone(),
+            ThreadInfo {
+                archived: false,
+                settled: true,
+                pending_requests: 0,
+                has_open_pr: false,
+                runtime: Runtime::Antigravity,
+                worktree: None,
+                runs: Some(1),
+                busy: false,
+            },
+        );
+        e.stub.on(
+            &format!("POST /v1/agents/{}/state", enc(&id)),
+            agent_fixture(&id, DEVICE, AgentState::Ended),
+        );
+        settled_ids.push(id);
+        settled_agents.push(make_idle(&tid, now - chrono::Duration::minutes(30 + i)));
+    }
+
+    for tid in [owner_doing_tid, owner_review_tid] {
+        let id = format!("t3:{tid}");
+        e.t3.threads.lock().unwrap().insert(
+            tid.to_owned(),
+            ThreadInfo {
+                archived: true,
+                settled: false,
+                pending_requests: 0,
+                has_open_pr: false,
+                runtime: Runtime::Antigravity,
+                worktree: None,
+                runs: Some(1),
+                busy: false,
+            },
+        );
+        e.stub.on(
+            &format!("POST /v1/agents/{}/state", enc(&id)),
+            agent_fixture(&id, DEVICE, AgentState::Ended),
+        );
+    }
+
+    let mut owner_doing_task = task_fixture("factory-960", "Active doing task");
+    owner_doing_task.status = TaskStatus::Doing;
+    owner_doing_task.owner = Some(owner_doing_id.clone());
+
+    let mut owner_review_task = task_fixture("factory-961", "Active review task");
+    owner_review_task.status = TaskStatus::Review;
+    owner_review_task.owner = Some(owner_review_id.clone());
+
+    let mut pass1_agents = live_agents.clone();
+    pass1_agents.extend(settled_agents.clone());
+    pass1_agents.push(make_idle(
+        owner_doing_tid,
+        now - chrono::Duration::minutes(40),
+    ));
+    pass1_agents.push(make_idle(
+        owner_review_tid,
+        now - chrono::Duration::minutes(41),
+    ));
+
+    e.stub.on("GET /v1/agents", pass1_agents);
+    e.stub
+        .on("GET /v1/tasks", vec![owner_doing_task, owner_review_task]);
+
+    // Pass 1: active-task idle owners take priority (2 slots), remaining 30 slots go to
+    // non-owner idle agents a-live-00..29 (staying within LOCAL_T3_SYNC_LIMIT == 32).
+    let synced_pass1 = e.daemon.reconcile_local_t3_agents(now).await;
+    assert_eq!(
+        synced_pass1, 2,
+        "pass 1 must prioritize and end both active-task idle owners ahead of non-owners"
+    );
+    assert_eq!(
+        e.t3.infos.load(Ordering::SeqCst),
+        32,
+        "pass 1 must inspect at most LOCAL_T3_SYNC_LIMIT (32) threads"
+    );
+
+    let pass1_ended: Vec<String> = e
+        .stub
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "POST" && r.path.ends_with("/state"))
+        .map(|r| r.path)
+        .collect();
+    assert_eq!(
+        pass1_ended,
+        vec![
+            format!("/v1/agents/{}/state", enc(owner_doing_id.as_str())),
+            format!("/v1/agents/{}/state", enc(owner_review_id.as_str())),
+        ],
+        "pass 1 must end the active-task idle owners first: {pass1_ended:?}"
+    );
+
+    // Pass 2: owners are now ended, leaving 35 live + 3 settled non-owners (38 > 32 limit).
+    // Cursor rotation resumes past a-live-29 -> checks a-live-30..34, then m-done-0..2,
+    // ensuring live interactive threads never starve older finished threads.
+    let mut pass2_agents = live_agents;
+    pass2_agents.extend(settled_agents);
+    e.stub.on("GET /v1/agents", pass2_agents);
+    e.stub.on("GET /v1/tasks", Vec::<board_proto::Task>::new());
+
+    let synced_pass2 = e.daemon.reconcile_local_t3_agents(now).await;
+    assert_eq!(
+        synced_pass2, 3,
+        "pass 2 must rotate past live interactive threads and end all 3 older settled non-owners"
+    );
+    assert_eq!(
+        e.t3.infos.load(Ordering::SeqCst),
+        64,
+        "pass 2 must inspect at most LOCAL_T3_SYNC_LIMIT (32) additional threads"
+    );
+
+    let all_ended: Vec<String> = e
+        .stub
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "POST" && r.path.ends_with("/state"))
+        .map(|r| r.path)
+        .collect();
+    let expected_pass2_ended: Vec<String> = settled_ids
+        .iter()
+        .map(|id| format!("/v1/agents/{}/state", enc(id)))
+        .collect();
+    assert_eq!(
+        &all_ended[2..],
+        expected_pass2_ended.as_slice(),
+        "pass 2 must end all 3 older settled non-owner threads while leaving live unsettled threads idle: {all_ended:?}"
     );
 }
 
