@@ -3082,13 +3082,13 @@ mod tests {
         };
         let list = vec![
             make(
-                "sai",
+                "board-host",
                 DeviceRole::Control,
                 DeviceStatus::Online,
                 DeviceStatusSource::Telemetry,
             ),
             make(
-                "svps",
+                "worker-host",
                 DeviceRole::ServiceHost,
                 DeviceStatus::Stale,
                 DeviceStatusSource::Telemetry,
@@ -3102,11 +3102,11 @@ mod tests {
         ];
         let full = render_devices(&list);
         assert!(
-            full.contains("sai · control · online (telemetry)"),
+            full.contains("board-host · control · online (telemetry)"),
             "{full}"
         );
         assert!(
-            full.contains("svps · service_host · stale (telemetry)"),
+            full.contains("worker-host · service_host · stale (telemetry)"),
             "{full}"
         );
         assert!(full.contains("mcp-http · control · token-only"), "{full}");
@@ -3114,7 +3114,7 @@ mod tests {
 
         let compact = render_devices_compact(&list);
         assert!(
-            compact.contains("sai online (telemetry) control"),
+            compact.contains("board-host online (telemetry) control"),
             "{compact}"
         );
         assert!(compact.contains("mcp-http token-only control"), "{compact}");

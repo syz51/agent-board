@@ -562,7 +562,7 @@ fn wire_prefix_and_header_names_stay_stable() {
 fn device_entry_status_source_and_telemetry_at_are_v1_additive() {
     // Older server omitting `status_source` and `telemetry_at` decodes cleanly with defaults.
     let legacy = json!({
-        "name": "sai",
+        "name": "board-host",
         "role": "control",
         "status": "offline"
     });
@@ -573,7 +573,7 @@ fn device_entry_status_source_and_telemetry_at_are_v1_additive() {
 
     // Newer server sending telemetry / token_only / future status_source decodes cleanly.
     let telemetry: DeviceEntry = serde_json::from_value(json!({
-        "name": "sai",
+        "name": "board-host",
         "role": "control",
         "status": "online",
         "status_source": "telemetry",

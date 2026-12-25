@@ -2454,7 +2454,7 @@ fn install_image_pulls_verified_digest_on_docker_hosts_and_falls_back_to_compres
     let new = &env.main[1];
     let pulled = format!("{IMAGE}@sha256:{}", digest(new));
 
-    let vps_bin = env.root.join("state/board-svps");
+    let vps_bin = env.root.join("state/board-worker-host");
     let plain_bin = env.root.join("state/board-plain");
     let reset_bins = |rev: &str| {
         for bin in [&vps_bin, &plain_bin] {
@@ -2472,7 +2472,7 @@ fn install_image_pulls_verified_digest_on_docker_hosts_and_falls_back_to_compres
         format!(
             "server board-host clone={} db={} port=7377\n\
              device local\n\
-             device svps watch=no install=image bin={}\n",
+             device worker-host watch=no install=image bin={}\n",
             env.root.join("server").display(),
             env.root.join("data/board.db").display(),
             vps_bin.display(),
@@ -2482,23 +2482,23 @@ fn install_image_pulls_verified_digest_on_docker_hosts_and_falls_back_to_compres
 
     // 1. Docker-enabled remote Linux amd64 host pulls the verified digest directly on host,
     //    installs, and cleans up the temporary image without extracting through the operator.
-    let stdout = succeeds(env.run(&["--yes", new], &[("STUB_DOCKER_HOSTS", "svps")]));
+    let stdout = succeeds(env.run(&["--yes", new], &[("STUB_DOCKER_HOSTS", "worker-host")]));
     let log = env.read("log");
     assert!(
-        stdout.contains("device svps: installing from verified image"),
+        stdout.contains("device worker-host: installing from verified image"),
         "{stdout}"
     );
     assert!(
-        log.contains(&format!("svps pull {pulled}"))
-            && log.contains(&format!("svps create-extract {pulled}"))
-            && log.contains(&format!("svps cp-bin {}", &new[..12]))
-            && log.contains("svps rm-extract")
-            && log.contains(&format!("svps rm {pulled}")),
-        "expected direct verified pull and cleanup on svps:\n{log}"
+        log.contains(&format!("worker-host pull {pulled}"))
+            && log.contains(&format!("worker-host create-extract {pulled}"))
+            && log.contains(&format!("worker-host cp-bin {}", &new[..12]))
+            && log.contains("worker-host rm-extract")
+            && log.contains(&format!("worker-host rm {pulled}")),
+        "expected direct verified pull and cleanup on worker-host:\n{log}"
     );
     assert!(
         !log.contains("server-extract-bin")
-            && !log.contains("svps raw")
+            && !log.contains("worker-host raw")
             && !log.contains("device-install-bin"),
         "direct pull must avoid server extract and SSH upload:\n{log}"
     );
@@ -2509,18 +2509,18 @@ fn install_image_pulls_verified_digest_on_docker_hosts_and_falls_back_to_compres
     );
 
     // 2. Catch-up rerun when server is already at `new` (server_skip=1): still verifies
-    //    provenance and pulls directly on svps without routing through the operator.
+    //    provenance and pulls directly on worker-host without routing through the operator.
     reset_bins(old);
     env.clear_log();
-    let catchup = succeeds(env.run(&["--yes", new], &[("STUB_DOCKER_HOSTS", "svps")]));
+    let catchup = succeeds(env.run(&["--yes", new], &[("STUB_DOCKER_HOSTS", "worker-host")]));
     let log = env.read("log");
     assert!(
         catchup.contains(&format!("image: provenance verified for {pulled}")),
         "{catchup}"
     );
     assert!(
-        log.contains(&format!("svps pull {pulled}")) && !log.contains("server-extract-bin"),
-        "catch-up run should pull verified digest on svps:\n{log}"
+        log.contains(&format!("worker-host pull {pulled}")) && !log.contains("server-extract-bin"),
+        "catch-up run should pull verified digest on worker-host:\n{log}"
     );
 
     // 3. Catch-up rerun when gh is unavailable under pull=auto: falls back cleanly to
@@ -2530,16 +2530,19 @@ fn install_image_pulls_verified_digest_on_docker_hosts_and_falls_back_to_compres
     fs::write(env.state("ssh-args"), "").unwrap();
     let fallback_gh = succeeds(env.run(
         &["--yes", new],
-        &[("STUB_DOCKER_HOSTS", "svps"), ("STUB_GH_LOGGED_OUT", "1")],
+        &[
+            ("STUB_DOCKER_HOSTS", "worker-host"),
+            ("STUB_GH_LOGGED_OUT", "1"),
+        ],
     ));
     let log = env.read("log");
     let ssh_args = env.read("ssh-args");
     assert!(
-        fallback_gh.contains("device svps: installing from server image"),
+        fallback_gh.contains("device worker-host: installing from server image"),
         "{fallback_gh}"
     );
     assert!(
-        log.contains("board-host server-extract-bin-gz") && !log.contains("svps pull"),
+        log.contains("board-host server-extract-bin-gz") && !log.contains("worker-host pull"),
         "expected gzip-compressed server fallback when gh is unavailable:\n{log}"
     );
     assert!(
@@ -2547,7 +2550,7 @@ fn install_image_pulls_verified_digest_on_docker_hosts_and_falls_back_to_compres
         "expected compressed SSH upload stream:\n{ssh_args}"
     );
 
-    // 4. When docker pull fails on svps under default pull=auto, falls back cleanly to
+    // 4. When docker pull fails on worker-host under default pull=auto, falls back cleanly to
     //    gzip-compressed transfer from the server.
     reset_bins(old);
     env.clear_log();
@@ -2555,19 +2558,20 @@ fn install_image_pulls_verified_digest_on_docker_hosts_and_falls_back_to_compres
     let fallback_pull = succeeds(env.run(
         &["--yes", new],
         &[
-            ("STUB_DOCKER_HOSTS", "svps"),
-            ("STUB_FAIL_PULL_HOSTS", "svps"),
+            ("STUB_DOCKER_HOSTS", "worker-host"),
+            ("STUB_FAIL_PULL_HOSTS", "worker-host"),
         ],
     ));
     let log = env.read("log");
     assert!(
         fallback_pull.contains(
-            "device svps: direct image pull unavailable; falling back to compressed transfer from board-host"
+            "device worker-host: direct image pull unavailable; falling back to compressed transfer from board-host"
         ),
         "{fallback_pull}"
     );
     assert!(
-        log.contains("board-host server-extract-bin-gz") && log.contains("svps device-install-bin"),
+        log.contains("board-host server-extract-bin-gz")
+            && log.contains("worker-host device-install-bin"),
         "expected compressed server transfer fallback after pull failure:\n{log}"
     );
     let ver = Command::new(&vps_bin).arg("--version").output().unwrap();
@@ -2581,7 +2585,10 @@ fn install_image_pulls_verified_digest_on_docker_hosts_and_falls_back_to_compres
     env.clear_log();
     let arch_fallback = succeeds(env.run(
         &["--yes", new],
-        &[("STUB_DOCKER_HOSTS", "svps"), ("STUB_ARCH", "aarch64")],
+        &[
+            ("STUB_DOCKER_HOSTS", "worker-host"),
+            ("STUB_ARCH", "aarch64"),
+        ],
     ));
     let log = env.read("log");
     assert!(
@@ -2589,7 +2596,7 @@ fn install_image_pulls_verified_digest_on_docker_hosts_and_falls_back_to_compres
         "{arch_fallback}"
     );
     assert!(
-        !log.contains("svps pull") && log.contains("board-host server-extract-bin-gz"),
+        !log.contains("worker-host pull") && log.contains("board-host server-extract-bin-gz"),
         "non-amd64 host must not pull linux/amd64 image:\n{log}"
     );
 
@@ -2599,11 +2606,14 @@ fn install_image_pulls_verified_digest_on_docker_hosts_and_falls_back_to_compres
     env.clear_log();
     succeeds(env.run(
         &["--yes", "--build", new],
-        &[("STUB_DOCKER_HOSTS", "svps"), ("STUB_GH_LOGGED_OUT", "1")],
+        &[
+            ("STUB_DOCKER_HOSTS", "worker-host"),
+            ("STUB_GH_LOGGED_OUT", "1"),
+        ],
     ));
     let log = env.read("log");
     assert!(
-        !log.contains("svps pull") && log.contains("board-host server-extract-bin-gz"),
+        !log.contains("worker-host pull") && log.contains("board-host server-extract-bin-gz"),
         "--build must skip remote pull and transfer compressed from server:\n{log}"
     );
 
@@ -2614,7 +2624,7 @@ fn install_image_pulls_verified_digest_on_docker_hosts_and_falls_back_to_compres
         format!(
             "server board-host clone={} db={} port=7377\n\
              device local\n\
-             device svps watch=no install=image pull=no bin={}\n\
+             device worker-host watch=no install=image pull=no bin={}\n\
              device plain watch=no install=image bin={}\n",
             env.root.join("server").display(),
             env.root.join("data/board.db").display(),
@@ -2625,10 +2635,10 @@ fn install_image_pulls_verified_digest_on_docker_hosts_and_falls_back_to_compres
     .unwrap();
     reset_bins(old);
     env.clear_log();
-    succeeds(env.run(&["--yes", new], &[("STUB_DOCKER_HOSTS", "svps")]));
+    succeeds(env.run(&["--yes", new], &[("STUB_DOCKER_HOSTS", "worker-host")]));
     let log = env.read("log");
     assert!(
-        !log.contains("svps device-install-pull-image")
+        !log.contains("worker-host device-install-pull-image")
             && log.matches("board-host server-extract-bin-gz").count() == 1,
         "pull=no must skip pull and reuse one compressed server extract across hosts:\n{log}"
     );
@@ -2638,7 +2648,7 @@ fn install_image_pulls_verified_digest_on_docker_hosts_and_falls_back_to_compres
         format!(
             "server board-host clone={} db={} port=7377\n\
              device local\n\
-             device svps watch=no install=image pull=yes bin={}\n",
+             device worker-host watch=no install=image pull=yes bin={}\n",
             env.root.join("server").display(),
             env.root.join("data/board.db").display(),
             vps_bin.display(),
@@ -2650,11 +2660,11 @@ fn install_image_pulls_verified_digest_on_docker_hosts_and_falls_back_to_compres
     let err = fails(env.run(
         &["--yes", new],
         &[
-            ("STUB_DOCKER_HOSTS", "svps"),
-            ("STUB_FAIL_PULL_HOSTS", "svps"),
+            ("STUB_DOCKER_HOSTS", "worker-host"),
+            ("STUB_FAIL_PULL_HOSTS", "worker-host"),
         ],
     ));
-    assert!(err.contains("svps stopped"), "{err}");
+    assert!(err.contains("worker-host stopped"), "{err}");
     assert!(
         !env.read("log").contains("server-extract-bin"),
         "pull=yes must not silently fall back to server upload:\n{}",
@@ -2667,7 +2677,7 @@ fn install_image_pulls_verified_digest_on_docker_hosts_and_falls_back_to_compres
         &conf,
         format!(
             "server board-host clone={} db={} port=7377\n\
-             device svps watch=yes install=image bin={}\n",
+             device worker-host watch=yes install=image bin={}\n",
             env.root.join("server").display(),
             env.root.join("data/board.db").display(),
             vps_bin.display(),
@@ -2678,13 +2688,16 @@ fn install_image_pulls_verified_digest_on_docker_hosts_and_falls_back_to_compres
     env.clear_log();
     let err = fails(env.run(
         &["--yes", new],
-        &[("STUB_DOCKER_HOSTS", "svps"), ("STUB_FAIL_RESTART", "1")],
+        &[
+            ("STUB_DOCKER_HOSTS", "worker-host"),
+            ("STUB_FAIL_RESTART", "1"),
+        ],
     ));
     let log = env.read("log");
     assert!(err.contains("board watch did not restart"), "{err}");
     assert!(
-        log.contains(&format!("svps pull {pulled}"))
-            && log.contains(&format!("svps rm {pulled}"))
+        log.contains(&format!("worker-host pull {pulled}"))
+            && log.contains(&format!("worker-host rm {pulled}"))
             && !log.contains("server-extract-bin"),
         "install failure after pull must fail without SSH fallback and still remove pulled image:\n{log}"
     );
@@ -2694,7 +2707,7 @@ fn install_image_pulls_verified_digest_on_docker_hosts_and_falls_back_to_compres
         &conf,
         format!(
             "server board-host clone={} db={} port=7377\n\
-             device svps install=image pull=maybe bin={}\n",
+             device worker-host install=image pull=maybe bin={}\n",
             env.root.join("server").display(),
             env.root.join("data/board.db").display(),
             vps_bin.display(),
@@ -2730,7 +2743,7 @@ fn install_image_mirror_pulls_verified_digest_and_falls_back_cleanly() {
     let canonical = format!("{IMAGE}@sha256:{digest_hex}");
     let mirrored = format!("mirror.example.test/syz51/agent-board@sha256:{digest_hex}");
 
-    let vps_bin = env.root.join("state/board-svps");
+    let vps_bin = env.root.join("state/board-worker-host");
     let reset_bin = |rev: &str| {
         common::script::write_script(
             &vps_bin,
@@ -2745,7 +2758,7 @@ fn install_image_mirror_pulls_verified_digest_and_falls_back_cleanly() {
         format!(
             "server board-host clone={} db={} port=7377\n\
              device local\n\
-             device svps watch=no install=image mirror=mirror.example.test bin={}\n",
+             device worker-host watch=no install=image mirror=mirror.example.test bin={}\n",
             env.root.join("server").display(),
             env.root.join("data/board.db").display(),
             vps_bin.display(),
@@ -2754,17 +2767,17 @@ fn install_image_mirror_pulls_verified_digest_and_falls_back_cleanly() {
     .unwrap();
 
     // 1. Happy path: mirror pulls exact provenance-verified digest and cleans it up.
-    let stdout = succeeds(env.run(&["--yes", new], &[("STUB_DOCKER_HOSTS", "svps")]));
+    let stdout = succeeds(env.run(&["--yes", new], &[("STUB_DOCKER_HOSTS", "worker-host")]));
     let log = env.read("log");
     assert!(
         stdout.contains("via mirror mirror.example.test"),
         "{stdout}"
     );
     assert!(
-        log.contains(&format!("svps pull {mirrored}"))
-            && log.contains(&format!("svps create-extract {mirrored}"))
-            && log.contains(&format!("svps rm {mirrored}"))
-            && !log.contains(&format!("svps pull {canonical}")),
+        log.contains(&format!("worker-host pull {mirrored}"))
+            && log.contains(&format!("worker-host create-extract {mirrored}"))
+            && log.contains(&format!("worker-host rm {mirrored}"))
+            && !log.contains(&format!("worker-host pull {canonical}")),
         "expected mirror digest pull without canonical pull:\n{log}"
     );
 
@@ -2774,14 +2787,14 @@ fn install_image_mirror_pulls_verified_digest_and_falls_back_cleanly() {
     succeeds(env.run(
         &["--yes", new],
         &[
-            ("STUB_DOCKER_HOSTS", "svps"),
+            ("STUB_DOCKER_HOSTS", "worker-host"),
             ("STUB_FAIL_PULL_PREFIX", "mirror.example.test/"),
         ],
     ));
     let log = env.read("log");
     assert!(
-        log.contains(&format!("svps pull {canonical}"))
-            && log.contains(&format!("svps rm {canonical}"))
+        log.contains(&format!("worker-host pull {canonical}"))
+            && log.contains(&format!("worker-host rm {canonical}"))
             && !log.contains("server-extract-bin"),
         "mirror failure should fall back to canonical digest pull:\n{log}"
     );
@@ -2797,7 +2810,7 @@ fn install_image_mirror_pulls_verified_digest_and_falls_back_cleanly() {
         &conf,
         format!(
             "server board-host clone={} db={} port=7377\n\
-             device svps install=image pull=no mirror=mirror.example.test bin={}\n",
+             device worker-host install=image pull=no mirror=mirror.example.test bin={}\n",
             env.root.join("server").display(),
             env.root.join("data/board.db").display(),
             vps_bin.display(),
@@ -2814,7 +2827,7 @@ fn install_image_mirror_pulls_verified_digest_and_falls_back_cleanly() {
         &conf,
         format!(
             "server board-host clone={} db={} port=7377\n\
-             device svps install=image mirror=https://bad.example bin={}\n",
+             device worker-host install=image mirror=https://bad.example bin={}\n",
             env.root.join("server").display(),
             env.root.join("data/board.db").display(),
             vps_bin.display(),
@@ -3383,7 +3396,7 @@ fn main_rev_shows_pending_commits_and_ci_dispatches_before_locking() {
 
     // 9. --ci must NOT skip CI when server already runs target sha if a remote install=image
     //    pull=yes device still needs the attested GHCR image.
-    let vps_bin = env.root.join("state/board-svps-ci");
+    let vps_bin = env.root.join("state/board-worker-host-ci");
     common::script::write_script(
         &vps_bin,
         &format!("#!/bin/sh\necho \"board 0.1.0 ({})\"\n", &old[..12]),
@@ -3394,7 +3407,7 @@ fn main_rev_shows_pending_commits_and_ci_dispatches_before_locking() {
         format!(
             "server board-host clone={} db={} port=7377\n\
              device local\n\
-             device svps watch=no install=image pull=yes bin={}\n",
+             device worker-host watch=no install=image pull=yes bin={}\n",
             env.root.join("server").display(),
             env.root.join("data/board.db").display(),
             vps_bin.display(),
@@ -3411,11 +3424,12 @@ fn main_rev_shows_pending_commits_and_ci_dispatches_before_locking() {
             ("BOARD_CI_POLL_SECS", "0"),
             ("STUB_GH_VERIFY_ONLY_AFTER_CI", "1"),
             ("STUB_CI_RUN_SHA", tip),
-            ("STUB_DOCKER_HOSTS", "svps"),
+            ("STUB_DOCKER_HOSTS", "worker-host"),
         ],
     ));
     assert!(
-        env.read("log").contains("gh workflow run") && env.read("log").contains("svps pull "),
+        env.read("log").contains("gh workflow run")
+            && env.read("log").contains("worker-host pull "),
         "remote install=image pull=yes must trigger --ci even when server already runs tip:\n{out}\n{}",
         env.read("log")
     );

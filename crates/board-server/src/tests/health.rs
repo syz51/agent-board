@@ -2443,7 +2443,7 @@ async fn health_feedback_disabled_by_default_never_files_for_failures_overdue_or
             "collector": "prometheus",
             "ttl_secs": 3600,
             "alerts": [
-                { "name": "HighCPU", "severity": "critical", "state": "firing", "host": "sai", "summary": "CPU pegged" }
+                { "name": "HighCPU", "severity": "critical", "state": "firing", "host": "board-host", "summary": "CPU pegged" }
             ]
         })),
     )
@@ -2461,8 +2461,8 @@ async fn health_feedback_disabled_by_default_never_files_for_failures_overdue_or
                 "source": "launchd",
                 "jobs": [
                     {
-                        "id": "sai-storage.backup",
-                        "name": "Sai storage backup",
+                        "id": "backup.job",
+                        "name": "Backup job",
                         "category": "backup",
                         "enabled": true,
                         "schedule_human": "Hourly",
@@ -2524,8 +2524,8 @@ async fn schedule_feedback_failure_threshold_dedup_redaction_running_and_recover
             "source": "launchd",
             "jobs": [
                 {
-                    "id": "sai-storage.backup",
-                    "name": "Sai storage backup",
+                    "id": "backup.job",
+                    "name": "Backup job",
                     "category": "backup",
                     "enabled": true,
                     "schedule_human": "Hourly",
@@ -2553,8 +2553,8 @@ async fn schedule_feedback_failure_threshold_dedup_redaction_running_and_recover
             "source": "launchd",
             "jobs": [
                 {
-                    "id": "sai-storage.backup",
-                    "name": "Sai storage backup",
+                    "id": "backup.job",
+                    "name": "Backup job",
                     "category": "backup",
                     "enabled": true,
                     "schedule_human": "Hourly",
@@ -2582,8 +2582,8 @@ async fn schedule_feedback_failure_threshold_dedup_redaction_running_and_recover
             "source": "launchd",
             "jobs": [
                 {
-                    "id": "sai-storage.backup",
-                    "name": "Sai storage backup",
+                    "id": "backup.job",
+                    "name": "Backup job",
                     "category": "backup",
                     "enabled": true,
                     "schedule_human": "Hourly",
@@ -2611,8 +2611,8 @@ async fn schedule_feedback_failure_threshold_dedup_redaction_running_and_recover
             "source": "launchd",
             "jobs": [
                 {
-                    "id": "sai-storage.backup",
-                    "name": "Sai storage backup",
+                    "id": "backup.job",
+                    "name": "Backup job",
                     "category": "backup",
                     "enabled": true,
                     "schedule_human": "Hourly",
@@ -2638,7 +2638,7 @@ async fn schedule_feedback_failure_threshold_dedup_redaction_running_and_recover
     let first_id = item["id"].as_str().unwrap().to_owned();
     assert_eq!(
         item["feedback"]["signature"],
-        "schedule:mac:launchd:sai-storage.backup"
+        "schedule:mac:launchd:backup.job"
     );
     assert_eq!(item["feedback"]["about"], "schedules");
     assert_eq!(item["feedback"]["source"], "signal");
@@ -2664,8 +2664,8 @@ async fn schedule_feedback_failure_threshold_dedup_redaction_running_and_recover
             "source": "launchd",
             "jobs": [
                 {
-                    "id": "sai-storage.backup",
-                    "name": "Sai storage backup",
+                    "id": "backup.job",
+                    "name": "Backup job",
                     "category": "backup",
                     "enabled": true,
                     "schedule_human": "Hourly",
@@ -2695,8 +2695,8 @@ async fn schedule_feedback_failure_threshold_dedup_redaction_running_and_recover
             "source": "launchd",
             "jobs": [
                 {
-                    "id": "sai-storage.backup",
-                    "name": "Sai storage backup",
+                    "id": "backup.job",
+                    "name": "Backup job",
                     "category": "backup",
                     "enabled": true,
                     "schedule_human": "Hourly",
@@ -2728,8 +2728,8 @@ async fn schedule_feedback_failure_threshold_dedup_redaction_running_and_recover
                     "source": "launchd",
                     "jobs": [
                         {
-                            "id": "sai-storage.backup",
-                            "name": "Sai storage backup",
+                            "id": "backup.job",
+                            "name": "Backup job",
                             "category": "backup",
                             "enabled": true,
                             "schedule_human": "Hourly",
@@ -2752,7 +2752,7 @@ async fn schedule_feedback_failure_threshold_dedup_redaction_running_and_recover
     assert!(
         items
             .iter()
-            .any(|i| i["feedback"]["signature"] == "schedule:pro:launchd:sai-storage.backup")
+            .any(|i| i["feedback"]["signature"] == "schedule:pro:launchd:backup.job")
     );
 
     // Recovery (`ok`) resets consecutive failure streak for `mac`.
@@ -2766,8 +2766,8 @@ async fn schedule_feedback_failure_threshold_dedup_redaction_running_and_recover
             "source": "launchd",
             "jobs": [
                 {
-                    "id": "sai-storage.backup",
-                    "name": "Sai storage backup",
+                    "id": "backup.job",
+                    "name": "Backup job",
                     "category": "backup",
                     "enabled": true,
                     "schedule_human": "Hourly",
@@ -2795,8 +2795,8 @@ async fn schedule_feedback_failure_threshold_dedup_redaction_running_and_recover
             "source": "launchd",
             "jobs": [
                 {
-                    "id": "sai-storage.backup",
-                    "name": "Sai storage backup",
+                    "id": "backup.job",
+                    "name": "Backup job",
                     "category": "backup",
                     "enabled": true,
                     "schedule_human": "Hourly",
@@ -2825,8 +2825,8 @@ async fn schedule_feedback_failure_threshold_dedup_redaction_running_and_recover
             "source": "launchd",
             "jobs": [
                 {
-                    "id": "sai-storage.backup",
-                    "name": "Sai storage backup",
+                    "id": "backup.job",
+                    "name": "Backup job",
                     "category": "backup",
                     "enabled": true,
                     "schedule_human": "Hourly",
@@ -2872,8 +2872,8 @@ async fn schedule_feedback_failure_threshold_dedup_redaction_running_and_recover
             "source": "launchd",
             "jobs": [
                 {
-                    "id": "sai-storage.backup",
-                    "name": "Sai storage backup",
+                    "id": "backup.job",
+                    "name": "Backup job",
                     "category": "backup",
                     "enabled": true,
                     "schedule_human": "Hourly",
@@ -2901,8 +2901,8 @@ async fn schedule_feedback_failure_threshold_dedup_redaction_running_and_recover
                 "source": "launchd",
                 "jobs": [
                     {
-                        "id": "sai-storage.backup",
-                        "name": "Sai storage backup",
+                        "id": "backup.job",
+                        "name": "Backup job",
                         "category": "backup",
                         "enabled": true,
                         "schedule_human": "Hourly",
@@ -2927,7 +2927,7 @@ async fn schedule_feedback_failure_threshold_dedup_redaction_running_and_recover
         .expect("expected recurring feedback item");
     assert_eq!(
         recurred["feedback"]["signature"],
-        "schedule:mac:launchd:sai-storage.backup"
+        "schedule:mac:launchd:backup.job"
     );
     assert_eq!(recurred["feedback"]["reports"], 1);
 }
@@ -3126,9 +3126,9 @@ async fn external_alert_feedback_persistence_watchdog_pending_dedup_and_recovery
         json!([
             { "name": "Watchdog", "severity": "info", "state": "firing", "is_watchdog": true, "summary": "alive", "source": "alertmanager" },
             { "name": "watchdog", "severity": "warning", "state": "firing", "is_watchdog": false, "summary": "name-only watchdog", "source": "alertmanager" },
-            { "name": "PendingDisk", "severity": "warning", "state": "pending", "host": "sai", "summary": "disk rising", "source": "alertmanager" },
-            { "name": "HighMemory", "severity": "critical", "state": "firing", "host": "sai", "summary": "RAM > 95% on sai", "source": "alertmanager" },
-            { "name": "FlappyAlert", "severity": "warning", "state": "firing", "host": "sai", "summary": "brief spike", "source": "alertmanager" }
+            { "name": "PendingDisk", "severity": "warning", "state": "pending", "host": "board-host", "summary": "disk rising", "source": "alertmanager" },
+            { "name": "HighMemory", "severity": "critical", "state": "firing", "host": "board-host", "summary": "RAM > 95% on board-host", "source": "alertmanager" },
+            { "name": "FlappyAlert", "severity": "warning", "state": "firing", "host": "board-host", "summary": "brief spike", "source": "alertmanager" }
         ]),
         300,
     )
@@ -3154,25 +3154,25 @@ async fn external_alert_feedback_persistence_watchdog_pending_dedup_and_recovery
     push_alerts(
         json!([
             { "name": "Watchdog", "severity": "info", "is_watchdog": true, "summary": "alive" },
-            { "name": "PendingDisk", "severity": "warning", "state": "pending", "host": "sai", "summary": "disk rising" },
-            { "name": "HighMemory", "severity": "critical", "state": "firing", "host": "sai", "summary": "RAM > 95% on sai", "source": "alertmanager" },
-            { "name": "FlappyAlert", "severity": "warning", "state": "pending", "host": "sai", "summary": "brief spike" }
+            { "name": "PendingDisk", "severity": "warning", "state": "pending", "host": "board-host", "summary": "disk rising" },
+            { "name": "HighMemory", "severity": "critical", "state": "firing", "host": "board-host", "summary": "RAM > 95% on board-host", "source": "alertmanager" },
+            { "name": "FlappyAlert", "severity": "warning", "state": "pending", "host": "board-host", "summary": "brief spike" }
         ]),
         300,
     )
     .await;
     assert_eq!(t.count("SELECT COUNT(*) FROM feedback"), 0);
 
-    // t = 10m: `HighMemory` hits 600s continuous firing -> files `alert:HighMemory:sai`!
+    // t = 10m: `HighMemory` hits 600s continuous firing -> files `alert:HighMemory:board-host`!
     // `FlappyAlert` and `PendingDisk` start firing at t = 10m -> must NOT file yet.
     // `Watchdog` is always excluded.
     t.advance(TimeDelta::minutes(5));
     push_alerts(
         json!([
             { "name": "Watchdog", "severity": "info", "is_watchdog": true, "summary": "alive" },
-            { "name": "PendingDisk", "severity": "warning", "state": "firing", "host": "sai", "summary": "disk rising" },
-            { "name": "HighMemory", "severity": "critical", "state": "firing", "host": "sai", "summary": "RAM > 95% on sai", "source": "alertmanager" },
-            { "name": "FlappyAlert", "severity": "warning", "state": "firing", "host": "sai", "summary": "brief spike" }
+            { "name": "PendingDisk", "severity": "warning", "state": "firing", "host": "board-host", "summary": "disk rising" },
+            { "name": "HighMemory", "severity": "critical", "state": "firing", "host": "board-host", "summary": "RAM > 95% on board-host", "source": "alertmanager" },
+            { "name": "FlappyAlert", "severity": "warning", "state": "firing", "host": "board-host", "summary": "brief spike" }
         ]),
         300,
     )
@@ -3186,21 +3186,24 @@ async fn external_alert_feedback_persistence_watchdog_pending_dedup_and_recovery
         .unwrap();
     assert_eq!(tasks.len(), 1);
     let mem_id = tasks[0]["id"].as_str().unwrap().to_owned();
-    assert_eq!(tasks[0]["feedback"]["signature"], "alert:HighMemory:sai");
+    assert_eq!(
+        tasks[0]["feedback"]["signature"],
+        "alert:HighMemory:board-host"
+    );
     assert_eq!(tasks[0]["feedback"]["about"], "alerts");
     assert_eq!(tasks[0]["feedback"]["source"], "signal");
     assert_eq!(tasks[0]["feedback"]["reports"], 1);
     let body = tasks[0]["body"].as_str().unwrap();
     assert!(body.contains("Severity: critical"), "{body}");
-    assert!(body.contains("Host: sai"), "{body}");
-    assert!(body.contains("RAM > 95% on sai"), "{body}");
+    assert!(body.contains("Host: board-host"), "{body}");
+    assert!(body.contains("RAM > 95% on board-host"), "{body}");
 
     // t = 12m: repeat scrape within cooldown does NOT spam tasks or inflate reports.
     t.advance(TimeDelta::minutes(2));
     push_alerts(
         json!([
             { "name": "Watchdog", "severity": "info", "is_watchdog": true, "summary": "alive" },
-            { "name": "HighMemory", "severity": "critical", "state": "firing", "host": "sai", "summary": "RAM > 95% on sai", "source": "alertmanager" }
+            { "name": "HighMemory", "severity": "critical", "state": "firing", "host": "board-host", "summary": "RAM > 95% on board-host", "source": "alertmanager" }
         ]),
         300,
     )
@@ -3213,7 +3216,7 @@ async fn external_alert_feedback_persistence_watchdog_pending_dedup_and_recovery
     push_alerts(
         json!([
             { "name": "Watchdog", "severity": "info", "is_watchdog": true, "summary": "alive" },
-            { "name": "HighMemory", "severity": "critical", "state": "firing", "host": "sai", "summary": "RAM > 95% on sai", "source": "alertmanager" }
+            { "name": "HighMemory", "severity": "critical", "state": "firing", "host": "board-host", "summary": "RAM > 95% on board-host", "source": "alertmanager" }
         ]),
         300,
     )
@@ -3236,7 +3239,7 @@ async fn external_alert_feedback_persistence_watchdog_pending_dedup_and_recovery
     t.advance(TimeDelta::minutes(2));
     push_alerts(
         json!([
-            { "name": "HighMemory", "severity": "critical", "host": "sai", "summary": "RAM > 95% again", "source": "alertmanager" }
+            { "name": "HighMemory", "severity": "critical", "host": "board-host", "summary": "RAM > 95% again", "source": "alertmanager" }
         ]),
         900,
     )
@@ -3261,7 +3264,7 @@ async fn launchd_runs_zero_schedule_change_and_pure_calendar_never_falsely_overd
     let base = t.clock.now();
     let nov30_last_run = base - TimeDelta::days(9);
 
-    // 1. Exact `sai-storage.repack` scenario: pure StartCalendarInterval job at runs=0 starts
+    // 1. Exact `storage.repack` scenario: pure StartCalendarInterval job at runs=0 starts
     //    monthly (Day=1 05:00, expected_interval_secs=None), then 13 days later switches to weekly
     //    Sunday 05:00 (expected_interval_secs=604800) while still at runs=0.
     //    Must reset run_count_observed_at and trust incoming next_run_at instead of clamping to
@@ -3273,8 +3276,8 @@ async fn launchd_runs_zero_schedule_change_and_pure_calendar_never_falsely_overd
         Some(json!({
             "source": "launchd",
             "jobs": [{
-                "id": "com.syz51.sai-storage.repack",
-                "name": "com.syz51.sai-storage.repack",
+                "id": "com.example.storage.repack",
+                "name": "com.example.storage.repack",
                 "category": "backup",
                 "enabled": true,
                 "schedule_human": "Monthly day 1 05:00",
@@ -3298,8 +3301,8 @@ async fn launchd_runs_zero_schedule_change_and_pure_calendar_never_falsely_overd
         Some(json!({
             "source": "launchd",
             "jobs": [{
-                "id": "com.syz51.sai-storage.repack",
-                "name": "com.syz51.sai-storage.repack",
+                "id": "com.example.storage.repack",
+                "name": "com.example.storage.repack",
                 "category": "backup",
                 "enabled": true,
                 "schedule_human": "Sun 05:00",
@@ -3315,7 +3318,7 @@ async fn launchd_runs_zero_schedule_change_and_pure_calendar_never_falsely_overd
     .await;
 
     let switched = t
-        .ok("GET", "/v1/schedules?q=sai-storage.repack", None, None)
+        .ok("GET", "/v1/schedules?q=storage.repack", None, None)
         .await;
     assert_eq!(
         switched["jobs"][0]["state"], "ok",
@@ -3324,7 +3327,7 @@ async fn launchd_runs_zero_schedule_change_and_pure_calendar_never_falsely_overd
     assert_eq!(switched["jobs"][0]["next_run_at"], iso(next_sunday));
     let observed_ms: i64 = t.count(
         "SELECT run_count_observed_at FROM scheduled_jobs \
-         WHERE job_key = 'mac:launchd:com.syz51.sai-storage.repack'",
+         WHERE job_key = 'mac:launchd:com.example.storage.repack'",
     );
     assert_eq!(observed_ms, switch_at.timestamp_millis());
 
@@ -3335,10 +3338,10 @@ async fn launchd_runs_zero_schedule_change_and_pure_calendar_never_falsely_overd
     t.exec(&format!(
         "UPDATE scheduled_jobs \
          SET run_count_observed_at = {stale_obs_ms}, next_run_at = {stale_next_ms} \
-         WHERE job_key = 'mac:launchd:com.syz51.sai-storage.repack'"
+         WHERE job_key = 'mac:launchd:com.example.storage.repack'"
     ));
     let before_heal = t
-        .ok("GET", "/v1/schedules?q=sai-storage.repack", None, None)
+        .ok("GET", "/v1/schedules?q=storage.repack", None, None)
         .await;
     assert_eq!(before_heal["jobs"][0]["state"], "overdue");
 
@@ -3351,8 +3354,8 @@ async fn launchd_runs_zero_schedule_change_and_pure_calendar_never_falsely_overd
         Some(json!({
             "source": "launchd",
             "jobs": [{
-                "id": "com.syz51.sai-storage.repack",
-                "name": "com.syz51.sai-storage.repack",
+                "id": "com.example.storage.repack",
+                "name": "com.example.storage.repack",
                 "category": "backup",
                 "enabled": true,
                 "schedule_human": "Sun 05:00",
@@ -3367,7 +3370,7 @@ async fn launchd_runs_zero_schedule_change_and_pure_calendar_never_falsely_overd
     )
     .await;
     let healed = t
-        .ok("GET", "/v1/schedules?q=sai-storage.repack", None, None)
+        .ok("GET", "/v1/schedules?q=storage.repack", None, None)
         .await;
     assert_eq!(healed["jobs"][0]["state"], "ok");
     assert_eq!(healed["jobs"][0]["next_run_at"], iso(next_sunday));

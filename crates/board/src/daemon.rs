@@ -26007,7 +26007,7 @@ done
                 device: dev.clone(),
                 runtime: Runtime::Antigravity,
                 role,
-                repo: Some("github.com/syz51/vps".into()),
+                repo: Some("github.com/example/infra".into()),
                 branch: None,
                 cwd: None,
                 title: None,
@@ -26023,7 +26023,7 @@ done
                 slug: "vps".parse().unwrap(),
                 title: "VPS".into(),
                 goal: String::new(),
-                repos: vec!["github.com/syz51/vps".into()],
+                repos: vec!["github.com/example/infra".into()],
                 autopilot: true,
                 home_devices: vec![dev.clone()],
                 temporary: false,
@@ -26054,7 +26054,7 @@ done
                         not_before: None,
                         rank: None,
                         rank_top: false,
-                        repo: Some("github.com/syz51/vps".into()),
+                        repo: Some("github.com/example/infra".into()),
                         weight: None,
                         resource_units: None,
                         requires: vec![],
@@ -26114,8 +26114,8 @@ done
         let t_other = create_review_task("Kernel upgrade owning PR #138").await;
         let t_own_pr = create_review_task("Own code change owning PR #140").await;
 
-        let pr_other_url = "https://github.com/syz51/vps/pull/138";
-        let pr_own_url = "https://github.com/syz51/vps/pull/140";
+        let pr_other_url = "https://github.com/example/infra/pull/138";
+        let pr_own_url = "https://github.com/example/infra/pull/140";
         let other_branch = crate::worktree::worker_branch(&t_other);
         let own_branch = crate::worktree::worker_branch(&t_own_pr);
 
@@ -26216,7 +26216,7 @@ done
                     agent: worker_id.clone(),
                     kind: NoteKind::Note,
                     text: format!(
-                        "Verified reboot on sai (6.12.118+deb13-amd64, {t_other} note #12420, PR {pr_other_url})."
+                        "Verified reboot on board-host (6.12.118+deb13-amd64, {t_other} note #12420, PR {pr_other_url})."
                     ),
                 },
             )
@@ -26242,7 +26242,7 @@ done
         let mut daemon_cfg = Config::default();
         daemon_cfg
             .projects
-            .insert("github.com/syz51/vps".into(), repo_dir.clone());
+            .insert("github.com/example/infra".into(), repo_dir.clone());
         let ctx = Ctx {
             home: Home::at(dir.path().join("home")),
             config: daemon_cfg,
@@ -26263,7 +26263,7 @@ done
             .prepare_claimed_review_worktree(
                 &board,
                 &detail_no_pr,
-                Some("github.com/syz51/vps"),
+                Some("github.com/example/infra"),
                 &repo_dir,
                 t_after_wait,
             )
@@ -26288,7 +26288,7 @@ done
             .prepare_claimed_review_worktree(
                 &board,
                 &detail_own_pr,
-                Some("github.com/syz51/vps"),
+                Some("github.com/example/infra"),
                 &repo_dir,
                 t_after_wait,
             )
@@ -26315,7 +26315,7 @@ done
             .prepare_claimed_review_worktree(
                 &board,
                 &detail_no_pr,
-                Some("github.com/syz51/vps"),
+                Some("github.com/example/infra"),
                 &repo_dir,
                 t_after_wait,
             )
@@ -26342,7 +26342,7 @@ done
             .prepare_claimed_review_worktree(
                 &board,
                 &detail_explicit_ev,
-                Some("github.com/syz51/vps"),
+                Some("github.com/example/infra"),
                 &repo_dir,
                 t_after_wait,
             )

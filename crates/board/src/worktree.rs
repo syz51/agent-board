@@ -5025,7 +5025,7 @@ mod tests {
             .expect("review worktree created");
 
         // Delete the worktree's `.git/worktrees/<name>` gitdir so `<wt>/.git` becomes a broken
-        // gitfile pointing to a missing gitdir (reproducing the live sunmacbook-air incident).
+        // gitfile pointing to a missing gitdir (reproducing a live broken-worktree incident).
         let gitfile = std::fs::read_to_string(prepared.handle.path.join(".git")).unwrap();
         let gitdir = PathBuf::from(
             gitfile

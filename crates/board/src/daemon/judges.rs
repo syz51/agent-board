@@ -5311,11 +5311,11 @@ mod tests {
             passed_checks: Vec::new(),
         };
 
-        let pr_other = "https://github.com/syz51/vps/pull/138";
-        let pr_own = "https://github.com/syz51/vps/pull/140";
-        let pr_own_ts = "https://github.com/syz51/vps/pull/141";
-        let pr_custom = "https://github.com/syz51/vps/pull/142";
-        let pr_non_board_task_branch = "https://github.com/syz51/vps/pull/143";
+        let pr_other = "https://github.com/example/infra/pull/138";
+        let pr_own = "https://github.com/example/infra/pull/140";
+        let pr_own_ts = "https://github.com/example/infra/pull/141";
+        let pr_custom = "https://github.com/example/infra/pull/142";
+        let pr_non_board_task_branch = "https://github.com/example/infra/pull/143";
         let gh = MapGh(Mutex::new(HashMap::from([
             (pr_other.to_owned(), make_pr(pr_other, "task/vps-305")),
             (pr_own.to_owned(), make_pr(pr_own, "task/vps-181")),
@@ -5329,7 +5329,7 @@ mod tests {
                 make_pr(pr_non_board_task_branch, "task/issue-42"),
             ),
         ])));
-        let repos = ["github.com/syz51/vps".to_owned()];
+        let repos = ["github.com/example/infra".to_owned()];
         let task_id: TaskId = "vps-181".parse().unwrap();
         let project = Path::new(".");
 
@@ -5347,7 +5347,7 @@ mod tests {
             1,
             "t3:worker",
             NoteKind::Note,
-            "Reboot verified on sai (6.12.118+deb13-amd64, vps-305 note #12420, PR https://github.com/syz51/vps/pull/138).",
+            "Reboot verified on board-host (6.12.118+deb13-amd64, vps-305 note #12420, PR https://github.com/example/infra/pull/138).",
             "2026-11-24T10:00:00Z",
         );
         let d_prov = make_detail(vec![provenance.clone()], Vec::new());
@@ -5370,7 +5370,7 @@ mod tests {
             1,
             "t3:worker",
             NoteKind::Note,
-            "Opened draft PR https://github.com/syz51/vps/pull/140",
+            "Opened draft PR https://github.com/example/infra/pull/140",
             "2026-11-24T09:50:00Z",
         );
         let d_both = make_detail(vec![own_note, provenance.clone()], Vec::new());
@@ -5389,7 +5389,7 @@ mod tests {
             2,
             "t3:worker",
             NoteKind::Note,
-            "Opened https://github.com/syz51/vps/pull/141 (after vps-305 PR https://github.com/syz51/vps/pull/138).",
+            "Opened https://github.com/example/infra/pull/141 (after vps-305 PR https://github.com/example/infra/pull/138).",
             "2026-11-24T10:05:00Z",
         );
         let d_combined = make_detail(vec![combined], Vec::new());
@@ -5405,7 +5405,7 @@ mod tests {
             3,
             "t3:worker",
             NoteKind::Note,
-            "Shared with vps-305.\nPR: https://github.com/syz51/vps/pull/138\nSee also https://github.com/syz51/vps/pull/142",
+            "Shared with vps-305.\nPR: https://github.com/example/infra/pull/138\nSee also https://github.com/example/infra/pull/142",
             "2026-11-24T10:10:00Z",
         );
         let d_explicit = make_detail(vec![explicit_note], Vec::new());
@@ -5445,7 +5445,7 @@ mod tests {
             4,
             "t3:worker",
             NoteKind::Note,
-            "Opened PR https://github.com/syz51/vps/pull/142",
+            "Opened PR https://github.com/example/infra/pull/142",
             "2026-11-24T10:20:00Z",
         );
         let d_custom = make_detail(vec![custom_note], Vec::new());
@@ -5458,7 +5458,7 @@ mod tests {
             5,
             "t3:worker",
             NoteKind::Note,
-            "Opened PR https://github.com/syz51/vps/pull/143",
+            "Opened PR https://github.com/example/infra/pull/143",
             "2026-11-24T10:22:00Z",
         );
         let d_non_board = make_detail(vec![non_board_note], Vec::new());
@@ -5473,7 +5473,7 @@ mod tests {
             5,
             "t3:verdict",
             NoteKind::Decision,
-            "verdict: accept (p3). Distinct from https://github.com/syz51/vps/pull/142.",
+            "verdict: accept (p3). Distinct from https://github.com/example/infra/pull/142.",
             "2026-11-24T10:25:00Z",
         );
         let d_verdict = make_detail(vec![verdict_note], Vec::new());
