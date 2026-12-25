@@ -12,14 +12,14 @@ use board_proto::{
     CreateFeedback, CreateLeases, CreateRun, CreateTask, CreatedAsk,
     DEVICE_RPC_TIMEOUT_SECS_DEFAULT, DeviceEntry, DeviceHeartbeat, DeviceName, DeviceRpcCall,
     DeviceRpcReply, DeviceRpcRequest, DeviceRpcResponse, DispatchClaimRequest,
-    DispatchClaimResponse, DoneTask, ErrorCode, ErrorLog, EventType, EventsPage, FeedbackResult,
-    Handoff, JoinBoard, Judge, Lease, LeaseResult, MarkSeen, Note, PushRunEvents, PutHandoff,
-    PutSchedulerPolicy, PutUsageBucket, PutUsageBucketReserve, RegisterAgent, RegisterJudge,
-    ReportUsage, ResolveFeedback, Run, RunEventRecord, RunFilter, RunId, SchedulerPolicy,
-    SchedulerPolicyResponse, SchedulerStats, SeenCursor, Snapshot, SnapshotFormat, SnapshotKind,
-    Stats, SteerRunRequest, SteerRunResponse, StickyWake, Task, TaskAction, TaskDetail, TaskId,
-    TaskStatus, Timestamp, TouchResult, Touches, UpdateBoard, UpdateRun, UpdateTask, Updates,
-    Usage, UsageBucket, UsageReserve,
+    DispatchClaimResponse, DispatchHoldReason, DoneTask, ErrorCode, ErrorLog, EventType,
+    EventsPage, FeedbackResult, Handoff, JoinBoard, Judge, Lease, LeaseResult, MarkSeen, Note,
+    PushRunEvents, PutHandoff, PutSchedulerPolicy, PutUsageBucket, PutUsageBucketReserve,
+    RegisterAgent, RegisterJudge, ReportUsage, ResolveFeedback, Run, RunEventRecord, RunFilter,
+    RunId, SchedulerHoldsResponse, SchedulerPolicy, SchedulerPolicyResponse, SchedulerStats,
+    SeenCursor, Snapshot, SnapshotFormat, SnapshotKind, Stats, SteerRunRequest, SteerRunResponse,
+    StickyWake, Task, TaskAction, TaskDetail, TaskId, TaskStatus, Timestamp, TouchResult, Touches,
+    UpdateBoard, UpdateRun, UpdateTask, Updates, Usage, UsageBucket, UsageReserve,
 };
 use reqwest::{Method, RequestBuilder, StatusCode};
 use serde::Serialize;
@@ -661,6 +661,24 @@ pub struct ErrorsQuery {
     pub route: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub q: Option<String>,
+    pub limit: u32,
+}
+
+/// `GET /v1/scheduler/holds` filters; absent ones are left out.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct SchedulerHoldsQuery {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub board: Option<BoardSlug>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task: Option<TaskId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device: Option<DeviceName>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<DispatchHoldReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since: Option<Timestamp>,
     pub limit: u32,
 }
 
@@ -1801,6 +1819,10 @@ impl Client {
     pub async fn put_scheduler_policy(&self, req: &PutSchedulerPolicy) -> Result<SchedulerPolicy> {
         self.with_body(Method::PUT, "/v1/scheduler/policy", req)
             .await
+    }
+
+    pub async fn scheduler_holds(&self, q: &SchedulerHoldsQuery) -> Result<SchedulerHoldsResponse> {
+        self.get_query("/v1/scheduler/holds", q).await
     }
 
     pub async fn errors(&self, q: &ErrorsQuery) -> Result<ErrorLog> {

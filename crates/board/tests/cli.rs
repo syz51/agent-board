@@ -2941,6 +2941,126 @@ fn scheduler_stats_renders_token_usage_and_cache_hit_rate() {
 }
 
 #[test]
+fn scheduler_holds_cli_queries_renders_and_validates() {
+    let e = env();
+    let ts = |s: &str| {
+        chrono::DateTime::parse_from_rfc3339(s)
+            .unwrap()
+            .with_timezone(&chrono::Utc)
+    };
+    let resp = board_proto::SchedulerHoldsResponse {
+        since: ts("2026-11-07T08:00:00Z"),
+        total: 3,
+        retention_days: 35,
+        holds: vec![
+            board_proto::SchedulerHold {
+                id: 12,
+                at: ts("2026-11-08T09:30:00Z"),
+                board: Some("vps".parse().unwrap()),
+                task_id: Some("vps-42".parse().unwrap()),
+                device: Some("sunmacbook-air".parse().unwrap()),
+                reason: board_proto::DispatchHoldReason::Requires,
+                detail: Some("missing capability:\ndocker".into()),
+                conflict_key: None,
+                policy_version: Some("v1-default".into()),
+            },
+            board_proto::SchedulerHold {
+                id: 11,
+                at: ts("2026-11-08T09:00:00Z"),
+                board: Some("vps".parse().unwrap()),
+                task_id: Some("vps-43".parse().unwrap()),
+                device: Some("yizhemacbook-pro".parse().unwrap()),
+                reason: board_proto::DispatchHoldReason::ConflictKey,
+                detail: Some("held by active run".into()),
+                conflict_key: Some("repo:vps".into()),
+                policy_version: None,
+            },
+        ],
+    };
+    e.stub.on("GET /v1/scheduler/holds", &resp);
+
+    let out = e.run(&[
+        "holds",
+        "--board",
+        "vps",
+        "--task",
+        "vps-42",
+        "--device",
+        "sunmacbook-air",
+        "--reason",
+        "requires",
+        "--policy-version",
+        "v1-default",
+        "--since",
+        "2026-11-07T08:00:00Z",
+        "--limit",
+        "2",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.starts_with(
+            "scheduler holds since 2026-11-07 08:00Z (showing 2 of 3, kept 35 days)\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("requires · vps · vps-42 · on sunmacbook-air · policy=v1-default · missing capability: docker"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "conflict_key · vps · vps-43 · on yizhemacbook-pro · key=repo:vps · held by active run"
+        ),
+        "{text}"
+    );
+    assert_eq!(
+        e.stub.requests_to("GET /v1/scheduler/holds")[0].query,
+        "board=vps&task=vps-42&device=sunmacbook-air&reason=requires&policy_version=v1-default&since=2026-11-07T08%3A00%3A00Z&limit=2"
+    );
+
+    // `--json` prints the server's response unchanged, and `--since 6h` sends a computed timestamp.
+    let out = e.run(&["holds", "--board", "vps", "--since", "6h", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let printed: board_proto::SchedulerHoldsResponse = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(printed, resp);
+    let query = &e.stub.requests_to("GET /v1/scheduler/holds")[1].query;
+    assert!(
+        query.starts_with("board=vps&since=") && query.ends_with("&limit=50"),
+        "{query}"
+    );
+
+    // Empty holds renders `0 holds` and `none`.
+    e.stub.on(
+        "GET /v1/scheduler/holds",
+        board_proto::SchedulerHoldsResponse {
+            since: ts("2026-11-07T08:00:00Z"),
+            holds: vec![],
+            total: 0,
+            retention_days: 35,
+        },
+    );
+    let out = e.run(&["holds"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out).trim(),
+        "scheduler holds since 2026-11-07 08:00Z (0 holds, kept 35 days)\nnone"
+    );
+
+    // Invalid CLI flags fail locally before sending any request.
+    for (args, says) in [
+        (vec!["--reason", "unknown"], "unknown"),
+        (vec!["--limit", "0"], "1..=500"),
+        (vec!["--since", "yesterday"], "duration back from now"),
+    ] {
+        let out = e.run(&[&["holds"][..], &args].concat());
+        assert!(!out.status.success(), "{args:?}");
+        assert!(stderr(&out).contains(says), "{args:?}: {}", stderr(&out));
+    }
+    assert_eq!(e.stub.requests_to("GET /v1/scheduler/holds").len(), 3);
+}
+
+#[test]
 fn usage_shows_the_reading_and_the_boards_it_holds() {
     let e = env();
     e.stub.on("GET /v1/usage", serde_json::Value::Null);
