@@ -151,11 +151,13 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 const REPO_VIEW_CACHE_TTL: Duration = Duration::from_secs(3600);
 
 /// GitHub records each Actions job it never started for billing as a failed check run with no
-/// steps and one failure-level annotation, on path `.github`, whose message starts with this
-/// text. GitHub may add notice-level annotations on `.github`, such as a runner label's
+/// steps and one failure-level annotation, on path `.github`, whose message starts with one of
+/// these prefixes. GitHub may add notice-level annotations on `.github`, such as a runner label's
 /// migration notice.
-const BILLING_ANNOTATION_PREFIX: &str =
-    "The job was not started because recent account payments have failed or your spending limit";
+const BILLING_ANNOTATION_PREFIXES: &[&str] = &[
+    "The job was not started because recent account payments have failed or your spending limit",
+    "The job was not started because an Actions budget is preventing further use.",
+];
 
 /// Failed check runs in the head commit's GitHub Actions suites (`appId: 15368` on github.com),
 /// with their step count and annotations. On another host the call finds no suites, so failed
@@ -955,9 +957,11 @@ pub fn parse_billing_skipped_jobs(graphql: &Value) -> BTreeSet<String> {
             for ann in annotations {
                 let level = ann["annotationLevel"].as_str();
                 let is_billing = level == Some("FAILURE")
-                    && ann["message"]
-                        .as_str()
-                        .is_some_and(|msg| msg.starts_with(BILLING_ANNOTATION_PREFIX));
+                    && ann["message"].as_str().is_some_and(|msg| {
+                        BILLING_ANNOTATION_PREFIXES
+                            .iter()
+                            .any(|prefix| msg.starts_with(prefix))
+                    });
                 if is_billing {
                     billing_failures += 1;
                 } else if level != Some("NOTICE") {
@@ -1960,6 +1964,305 @@ mod tests {
         assert_eq!(skipped, BTreeSet::from(["101".to_owned()]));
     }
 
+    #[test]
+    fn parse_billing_skipped_jobs_accepts_actions_budget_refusal_annotation() {
+        let budget_msg =
+            "The job was not started because an Actions budget is preventing further use.";
+        let legacy_msg = "The job was not started because recent account payments have failed or your spending limit needs to be increased.";
+        let graphql = json!({
+            "data": {
+                "repository": {
+                    "object": {
+                        "checkSuites": {
+                            "nodes": [
+                                {
+                                    "app": {"slug": "github-actions"},
+                                    "checkRuns": {
+                                        "nodes": [
+                                            // Valid: 0 steps, sole Actions budget FAILURE on .github.
+                                            {
+                                                "databaseId": 201,
+                                                "steps": {"totalCount": 0},
+                                                "annotations": {
+                                                    "totalCount": 1,
+                                                    "nodes": [{
+                                                        "path": ".github",
+                                                        "annotationLevel": "FAILURE",
+                                                        "message": budget_msg
+                                                    }]
+                                                }
+                                            },
+                                            // Valid: 0 steps, Actions budget FAILURE + NOTICE on .github.
+                                            {
+                                                "databaseId": 202,
+                                                "steps": {"totalCount": 0},
+                                                "annotations": {
+                                                    "totalCount": 2,
+                                                    "nodes": [
+                                                        {
+                                                            "path": ".github",
+                                                            "annotationLevel": "FAILURE",
+                                                            "message": budget_msg
+                                                        },
+                                                        {
+                                                            "path": ".github",
+                                                            "annotationLevel": "NOTICE",
+                                                            "message": "Runner notice"
+                                                        }
+                                                    ]
+                                                }
+                                            },
+                                            // Valid: legacy spending-limit prefix still accepted alongside budget wording.
+                                            {
+                                                "databaseId": 203,
+                                                "steps": {"totalCount": 0},
+                                                "annotations": {
+                                                    "totalCount": 1,
+                                                    "nodes": [{
+                                                        "path": ".github",
+                                                        "annotationLevel": "FAILURE",
+                                                        "message": legacy_msg
+                                                    }]
+                                                }
+                                            },
+                                            // Rejected: non-zero steps.
+                                            {
+                                                "databaseId": 204,
+                                                "steps": {"totalCount": 1},
+                                                "annotations": {
+                                                    "totalCount": 1,
+                                                    "nodes": [{
+                                                        "path": ".github",
+                                                        "annotationLevel": "FAILURE",
+                                                        "message": budget_msg
+                                                    }]
+                                                }
+                                            },
+                                            // Rejected: non-.github path.
+                                            {
+                                                "databaseId": 205,
+                                                "steps": {"totalCount": 0},
+                                                "annotations": {
+                                                    "totalCount": 1,
+                                                    "nodes": [{
+                                                        "path": "Cargo.toml",
+                                                        "annotationLevel": "FAILURE",
+                                                        "message": budget_msg
+                                                    }]
+                                                }
+                                            },
+                                            // Rejected: WARNING alongside budget FAILURE.
+                                            {
+                                                "databaseId": 206,
+                                                "steps": {"totalCount": 0},
+                                                "annotations": {
+                                                    "totalCount": 2,
+                                                    "nodes": [
+                                                        {
+                                                            "path": ".github",
+                                                            "annotationLevel": "FAILURE",
+                                                            "message": budget_msg
+                                                        },
+                                                        {
+                                                            "path": ".github",
+                                                            "annotationLevel": "WARNING",
+                                                            "message": "Other warning"
+                                                        }
+                                                    ]
+                                                }
+                                            },
+                                            // Rejected: non-billing FAILURE annotation on .github.
+                                            {
+                                                "databaseId": 207,
+                                                "steps": {"totalCount": 0},
+                                                "annotations": {
+                                                    "totalCount": 1,
+                                                    "nodes": [{
+                                                        "path": ".github",
+                                                        "annotationLevel": "FAILURE",
+                                                        "message": "Workflow syntax error"
+                                                    }]
+                                                }
+                                            },
+                                            // Rejected: truncated/non-matching budget wording without trailing period.
+                                            {
+                                                "databaseId": 208,
+                                                "steps": {"totalCount": 0},
+                                                "annotations": {
+                                                    "totalCount": 1,
+                                                    "nodes": [{
+                                                        "path": ".github",
+                                                        "annotationLevel": "FAILURE",
+                                                        "message": "The job was not started because an Actions budget is preventing further use"
+                                                    }]
+                                                }
+                                            },
+                                            // Rejected: two billing FAILURE annotations (legacy + budget).
+                                            {
+                                                "databaseId": 209,
+                                                "steps": {"totalCount": 0},
+                                                "annotations": {
+                                                    "totalCount": 2,
+                                                    "nodes": [
+                                                        {
+                                                            "path": ".github",
+                                                            "annotationLevel": "FAILURE",
+                                                            "message": legacy_msg
+                                                        },
+                                                        {
+                                                            "path": ".github",
+                                                            "annotationLevel": "FAILURE",
+                                                            "message": budget_msg
+                                                        }
+                                                    ]
+                                                }
+                                            },
+                                            // Rejected: NOTICE level instead of FAILURE.
+                                            {
+                                                "databaseId": 210,
+                                                "steps": {"totalCount": 0},
+                                                "annotations": {
+                                                    "totalCount": 1,
+                                                    "nodes": [{
+                                                        "path": ".github",
+                                                        "annotationLevel": "NOTICE",
+                                                        "message": budget_msg
+                                                    }]
+                                                }
+                                            }
+                                        ]
+                                    }
+                                },
+                                // Rejected: non-github-actions app.
+                                {
+                                    "app": {"slug": "other-ci"},
+                                    "checkRuns": {
+                                        "nodes": [{
+                                            "databaseId": 211,
+                                            "steps": {"totalCount": 0},
+                                            "annotations": {
+                                                "totalCount": 1,
+                                                "nodes": [{
+                                                    "path": ".github",
+                                                    "annotationLevel": "FAILURE",
+                                                    "message": budget_msg
+                                                }]
+                                            }
+                                        }]
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        let skipped = parse_billing_skipped_jobs(&graphql);
+        assert_eq!(
+            skipped,
+            BTreeSet::from(["201".to_owned(), "202".to_owned(), "203".to_owned()])
+        );
+    }
+
+    #[test]
+    fn actions_budget_refusal_resolves_circleci_and_tier3_actions_fallbacks() {
+        let graphql = json!({
+            "data": {
+                "repository": {
+                    "object": {
+                        "checkSuites": {
+                            "nodes": [{
+                                "app": {"slug": "github-actions"},
+                                "checkRuns": {
+                                    "nodes": [
+                                        {
+                                            "databaseId": 101,
+                                            "steps": {"totalCount": 0},
+                                            "annotations": {
+                                                "totalCount": 1,
+                                                "nodes": [{
+                                                    "path": ".github",
+                                                    "annotationLevel": "FAILURE",
+                                                    "message": "The job was not started because an Actions budget is preventing further use."
+                                                }]
+                                            }
+                                        },
+                                        {
+                                            "databaseId": 102,
+                                            "steps": {"totalCount": 0},
+                                            "annotations": {
+                                                "totalCount": 1,
+                                                "nodes": [{
+                                                    "path": ".github",
+                                                    "annotationLevel": "FAILURE",
+                                                    "message": "The job was not started because an Actions budget is preventing further use."
+                                                }]
+                                            }
+                                        }
+                                    ]
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+        let skipped = parse_billing_skipped_jobs(&graphql);
+        assert_eq!(
+            skipped,
+            BTreeSet::from(["101".to_owned(), "102".to_owned()])
+        );
+
+        // CircleCI fallback passes both budget-refused jobs.
+        let circleci = parse_pull_request_with_billing_skipped(
+            &view(json!({
+                "mergeStateStatus": "UNSTABLE",
+                "statusCheckRollup": [
+                    actions_check("Infrastructure checks", "rust-controllers", 10, 101, "FAILURE"),
+                    actions_check("Infrastructure checks", "validate", 10, 102, "FAILURE"),
+                    {"__typename": "StatusContext", "context": "ci/circleci: rust-controllers", "state": "SUCCESS"},
+                    {"__typename": "StatusContext", "context": "ci/circleci: validate", "state": "SUCCESS"},
+                ],
+            })),
+            &skipped,
+        )
+        .unwrap();
+        assert_eq!(circleci.merge_state, MergeState::Clean);
+        assert_eq!(circleci.checks, Checks::Passed);
+
+        // Tier-3 same-(workflowName, name) Actions fallback passes both budget-refused jobs.
+        let tier3 = parse_pull_request_with_billing_skipped(
+            &view(json!({
+                "mergeStateStatus": "UNSTABLE",
+                "statusCheckRollup": [
+                    actions_check("Infrastructure checks", "rust-controllers", 10, 101, "FAILURE"),
+                    actions_check("Infrastructure checks", "validate", 10, 102, "FAILURE"),
+                    actions_check("Infrastructure checks", "rust-controllers", 11, 201, "SUCCESS"),
+                    actions_check("Infrastructure checks", "validate", 11, 202, "SUCCESS"),
+                ],
+            })),
+            &skipped,
+        )
+        .unwrap();
+        assert_eq!(tier3.merge_state, MergeState::Clean);
+        assert_eq!(tier3.checks, Checks::Passed);
+
+        // Missing fallback for a budget-refused job stays Failed.
+        let missing = parse_pull_request_with_billing_skipped(
+            &view(json!({
+                "mergeStateStatus": "UNSTABLE",
+                "statusCheckRollup": [
+                    actions_check("Infrastructure checks", "rust-controllers", 10, 101, "FAILURE"),
+                    actions_check("Infrastructure checks", "validate", 10, 102, "FAILURE"),
+                    {"__typename": "StatusContext", "context": "ci/circleci: rust-controllers", "state": "SUCCESS"},
+                ],
+            })),
+            &skipped,
+        )
+        .unwrap();
+        assert_eq!(missing.checks, Checks::Failed(vec!["validate".into()]));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn gh_cli_view_queries_graphql_only_when_all_failed_checks_are_actions() {
@@ -2098,6 +2401,86 @@ mod tests {
                     actions_check("Infrastructure checks", "validate", 11, 202, "SUCCESS"),
                 ],
             }))
+            .to_string(),
+        )
+        .unwrap();
+        let pr = cli
+            .view(dir.path(), "https://github.com/o/r/pull/7")
+            .await
+            .unwrap();
+        assert_eq!(pr.merge_state, MergeState::Clean);
+        assert_eq!(pr.checks, Checks::Passed);
+        let calls: Vec<String> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(calls.len(), 3);
+        assert!(calls[1].starts_with("api --hostname github.com graphql "));
+        assert_eq!(
+            calls[2],
+            "api --hostname github.com repos/o/r/compare/abc123...main?per_page=1"
+        );
+
+        // Case 2c: Actions budget refusal wording + passing CircleCI -> Passed + Clean.
+        std::fs::write(&log, "").unwrap();
+        std::fs::write(
+            &view_json,
+            view(json!({
+                "mergeStateStatus": "UNSTABLE",
+                "statusCheckRollup": [
+                    actions_check("Infrastructure checks", "rust-controllers", 10, 101, "FAILURE"),
+                    actions_check("Infrastructure checks", "validate", 10, 102, "FAILURE"),
+                    {"__typename": "StatusContext", "context": "ci/circleci: rust-controllers", "state": "SUCCESS"},
+                    {"__typename": "StatusContext", "context": "ci/circleci: validate", "state": "SUCCESS"},
+                ],
+            }))
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            &graphql_json,
+            json!({
+                "data": {
+                    "repository": {
+                        "object": {
+                            "checkSuites": {
+                                "nodes": [{
+                                    "app": {"slug": "github-actions"},
+                                    "checkRuns": {
+                                        "nodes": [
+                                            {
+                                                "databaseId": 101,
+                                                "steps": {"totalCount": 0},
+                                                "annotations": {
+                                                    "totalCount": 1,
+                                                    "nodes": [{
+                                                        "path": ".github",
+                                                        "annotationLevel": "FAILURE",
+                                                        "message": "The job was not started because an Actions budget is preventing further use."
+                                                    }]
+                                                }
+                                            },
+                                            {
+                                                "databaseId": 102,
+                                                "steps": {"totalCount": 0},
+                                                "annotations": {
+                                                    "totalCount": 1,
+                                                    "nodes": [{
+                                                        "path": ".github",
+                                                        "annotationLevel": "FAILURE",
+                                                        "message": "The job was not started because an Actions budget is preventing further use."
+                                                    }]
+                                                }
+                                            }
+                                        ]
+                                    }
+                                }]
+                            }
+                        }
+                    }
+                }
+            })
             .to_string(),
         )
         .unwrap();
