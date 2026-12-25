@@ -1081,6 +1081,14 @@ pub(crate) fn format_review_context_with_pr(
             review_decision_str(pr.review_decision),
             checks_summary(&pr.checks, &pr.passed_checks),
         );
+        if pr.checks == Checks::Passed && !pr.passed_checks.is_empty() && !pr.head_oid.is_empty() {
+            let _ = writeln!(
+                out,
+                "ci_verified_head: {} | passed_checks: {} (CI passed on exact headRefOid; trust green CI and focus on logic, invariants, and uncovered gaps rather than re-running the full CI test suite)",
+                pr.head_oid,
+                pr.passed_checks.join(", "),
+            );
+        }
     }
 
     if let Some(stat) = diff_stat.map(str::trim).filter(|s| !s.is_empty()) {
@@ -2542,6 +2550,10 @@ channel = "board"
         );
         assert!(text.contains("headRefOid: deadbeef1234567890"), "{text}");
         assert!(text.contains("checks: passed (rust, web)"), "{text}");
+        assert!(
+            text.contains("ci_verified_head: deadbeef1234567890 | passed_checks: rust, web"),
+            "green CI on exact headRefOid must be clearly surfaced: {text}"
+        );
         assert!(text.contains("#### Diff stat"), "{text}");
         assert!(text.contains("#### Unified diff"), "{text}");
         assert!(
@@ -2575,6 +2587,10 @@ channel = "board"
         assert!(
             no_ci_text.contains("checks: none (no passing CI checks reported)"),
             "{no_ci_text}"
+        );
+        assert!(
+            !no_ci_text.contains("ci_verified_head:"),
+            "empty passed_checks must not emit ci_verified_head: {no_ci_text}"
         );
     }
 

@@ -21,8 +21,9 @@
 use std::collections::{HashMap, HashSet};
 
 use board_proto::{
-    AskKind, CreateAsk, DoneTask, EvidenceKind, Judge, JudgeKind, NewEvidence, Note, RegisterJudge,
-    RunFilter, RunOrigin, SUMMARY_CHARS_MAX, TaskDetail, UpdateTask,
+    AskKind, CreateAsk, DeviceName, DeviceStatus, DoneTask, EvidenceKind, Judge, JudgeKind,
+    NewEvidence, Note, RegisterJudge, RunFilter, RunOrigin, SUMMARY_CHARS_MAX, TaskDetail,
+    UpdateTask,
 };
 use futures_util::future::join_all;
 
@@ -73,6 +74,22 @@ pub const PR_HOLD_WAIT: TimeDelta = TimeDelta::minutes(30);
 /// How long the dispatcher waits for a task in `review` without a recorded PR or pushed
 /// worker branch on `origin` before falling back to the repository's default base.
 pub const REVIEW_PR_WAIT: TimeDelta = TimeDelta::minutes(2);
+
+/// Default maximum seconds (15 minutes) the dispatcher defers spawning a pre-merge `Review`
+/// judge while an open pull request's CI checks are still `Checks::Pending`.
+pub const REVIEW_CI_WAIT_DEFAULT_SECS: u64 = 15 * 60;
+
+/// Default bounded wait cap (15 minutes) for pending PR checks before spawning a pre-merge
+/// `Review` judge so stuck CI never deadlocks.
+pub const REVIEW_CI_WAIT: TimeDelta = TimeDelta::minutes(15);
+
+/// Poll interval (60 seconds) while deferring a pre-merge `Review` on pending CI or after
+/// deterministically updating a behind PR branch.
+pub const REVIEW_CI_POLL: TimeDelta = TimeDelta::seconds(60);
+
+/// Reason prefix recorded on cancelled pre-review runs when the dispatcher deterministically
+/// called `gh pr update-branch` on a behind PR before spawning Review.
+pub(crate) const REVIEW_BRANCH_UPDATED_REASON_PREFIX: &str = "updated behind PR branch";
 
 /// A judge thread the dispatcher started, until its judge ends.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1791,6 +1808,44 @@ pub(crate) fn within_pr_wait(parked_at: Timestamp, now: Timestamp) -> bool {
     elapsed >= -TimeDelta::minutes(5) && elapsed < REVIEW_PR_WAIT
 }
 
+/// Anchor timestamp for the bounded pending-CI pre-review wait window: when `detail`'s task
+/// last entered `review`, extended once if the dispatcher updated a behind PR branch after
+/// parking (capped at `parked_at + cap` so repeated base-branch moves never deadlock).
+pub(crate) fn review_ci_wait_anchor(detail: &TaskDetail, cap: TimeDelta) -> Timestamp {
+    let parked_at = parked_in_review_at(detail);
+    if cap <= TimeDelta::zero() {
+        return parked_at;
+    }
+    let latest_branch_update = detail
+        .history
+        .iter()
+        .rev()
+        .find(|e| {
+            matches!(
+                e.event_type,
+                EventType::RunCancelled | EventType::RunUpdated
+            ) && e.at >= parked_at
+                && e.payload["reason"]
+                    .as_str()
+                    .is_some_and(|r| r.contains(REVIEW_BRANCH_UPDATED_REASON_PREFIX))
+        })
+        .map(|e| e.at);
+    match latest_branch_update {
+        Some(updated_at) => updated_at.min(parked_at + cap),
+        None => parked_at,
+    }
+}
+
+/// Whether `now` is still inside the bounded `cap` wait window after `anchor`.
+/// Returns `false` when `cap <= 0`. Allows up to 5 minutes of forward server-clock skew.
+pub(crate) fn within_ci_wait(anchor: Timestamp, now: Timestamp, cap: TimeDelta) -> bool {
+    if cap <= TimeDelta::zero() {
+        return false;
+    }
+    let elapsed = now - anchor;
+    elapsed >= -TimeDelta::minutes(5) && elapsed < cap
+}
+
 /// The checks a pass note records, one `check: <command> => <exit code>` line each.
 pub(crate) fn passed_checks(pass: &str) -> Vec<NewEvidence> {
     pass.lines()
@@ -2896,6 +2951,77 @@ impl<T: T3 + 'static> Daemon<T> {
                         },
                 }),
             ) => {
+                if let Ok(detail) = client.task(task).await {
+                    if let Some(ref wait_dev) = detail.task.wait_for_device {
+                        let cause = format!(
+                            "{task} is parked waiting for device {wait_dev}; deferring after-merge review"
+                        );
+                        self.record_hold("review_wait", &board.slug, &want.title, 0, &cause, now);
+                        tracing::info!("after-merge review of {task}: {cause}");
+                        return Ok(StartOutcome::Waited);
+                    }
+                    if let Ok(devices) = client.list_devices().await {
+                        let device_names: Vec<DeviceName> =
+                            devices.iter().map(|d| d.name.clone()).collect();
+                        let mut targeted: Vec<DeviceName> = Vec::new();
+                        if let StandingReview::Passed(pass) = standing_review(&detail, &[]) {
+                            let checks = after_merge_checks(&pass.text);
+                            let check_refs: Vec<&str> = checks.iter().map(String::as_str).collect();
+                            for dev in
+                                board_proto::targeted_devices_in_checks(&check_refs, &device_names)
+                            {
+                                if !targeted.contains(&dev) {
+                                    targeted.push(dev);
+                                }
+                            }
+                        }
+                        for req in &detail.task.requires {
+                            if let Some(target_name) =
+                                req.strip_prefix(board_proto::DEVICE_CAPABILITY_PREFIX)
+                                && let Some(dev) = device_names
+                                    .iter()
+                                    .find(|d| d.as_str().eq_ignore_ascii_case(target_name))
+                                && !targeted.contains(dev)
+                            {
+                                targeted.push(dev.clone());
+                            }
+                        }
+                        let offline: Vec<String> = targeted
+                            .iter()
+                            .filter_map(|dev| {
+                                let status = devices
+                                    .iter()
+                                    .find(|d| &d.name == dev)
+                                    .map_or(DeviceStatus::Offline, |d| d.status);
+                                if status != DeviceStatus::Online {
+                                    let label = match status {
+                                        DeviceStatus::Stale => "stale/asleep",
+                                        _ => "offline",
+                                    };
+                                    Some(format!("{dev} ({label})"))
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+                        if !offline.is_empty() {
+                            let cause = format!(
+                                "after-merge review of {task} targets offline/asleep device(s): {}",
+                                offline.join(", ")
+                            );
+                            self.record_hold(
+                                "review_wait",
+                                &board.slug,
+                                &want.title,
+                                0,
+                                &cause,
+                                now,
+                            );
+                            tracing::info!("{cause}");
+                            return Ok(StartOutcome::Waited);
+                        }
+                    }
+                }
                 let default_base = self.ctx.config.base_branch(&board.slug, repo_key);
                 self.prepare_after_merge_worktree(
                     task,
@@ -2926,31 +3052,140 @@ impl<T: T3 + 'static> Daemon<T> {
                     (false, None, Some("task notes declare pr: none".to_owned()))
                 } else {
                     match resolve_task_pr(&*self.gh, project, task, pr_candidates).await {
-                        // Explicit CONFLICTING/DIRTY on an open PR: skip spawning an LLM
-                        // review judge, record a Trail Rule `review: fail` decision note,
-                        // and reopen the task directly for worker conflict rework. Never
-                        // short-circuit on transient UNKNOWN (`MergeState::Unknown`) or errors.
-                        ResolvedTaskPr::Found { url: pr_url, pr }
-                            if pr.state == PrState::Open
-                                && pr.merge_state == MergeState::Conflict =>
-                        {
-                            let detail = client.task(task).await.with_context(|| {
-                                format!("reading {task} before bouncing conflicting PR {pr_url}")
-                            })?;
-                            let dispatch_agent = self.dispatch_agent();
-                            if reopen_conflicting_review_task(
-                                &dispatch_agent,
-                                client,
-                                &detail,
-                                &pr_url,
-                                &pr,
-                                None,
-                            )
-                            .await?
-                            {
-                                self.state.merges.remove(task);
+                        // Deterministic $0 pre-review gate on open PRs:
+                        // 1. Explicit CONFLICTING/DIRTY -> bounce to open for conflict rework.
+                        // 2. Explicit BEHIND -> call `gh pr update-branch` deterministically
+                        //    (bouncing on conflict, else deferring for fresh CI).
+                        // 3. Checks::Failed -> bounce to open with Trail Rule note naming failed
+                        //    checks and headRefOid.
+                        // 4. Checks::Pending within bounded CI wait cap -> defer without LLM.
+                        ResolvedTaskPr::Found { url: pr_url, pr } if pr.state == PrState::Open => {
+                            if pr.merge_state == MergeState::Conflict {
+                                let detail = client.task(task).await.with_context(|| {
+                                    format!(
+                                        "reading {task} before bouncing conflicting PR {pr_url}"
+                                    )
+                                })?;
+                                let dispatch_agent = self.dispatch_agent();
+                                if reopen_conflicting_review_task(
+                                    &dispatch_agent,
+                                    client,
+                                    &detail,
+                                    &pr_url,
+                                    &pr,
+                                    None,
+                                )
+                                .await?
+                                {
+                                    self.state.merges.remove(task);
+                                }
+                                return Ok(StartOutcome::Bounced);
                             }
-                            return Ok(StartOutcome::Bounced);
+                            if let Checks::Failed(ref names) = pr.checks {
+                                let detail = client.task(task).await.with_context(|| {
+                                    format!("reading {task} before bouncing failed-CI PR {pr_url}")
+                                })?;
+                                let dispatch_agent = self.dispatch_agent();
+                                if reopen_failed_checks_review_task(
+                                    &dispatch_agent,
+                                    client,
+                                    &detail,
+                                    &pr_url,
+                                    &pr,
+                                    names,
+                                    None,
+                                )
+                                .await?
+                                {
+                                    self.state.merges.remove(task);
+                                }
+                                return Ok(StartOutcome::Bounced);
+                            }
+                            if pr.merge_state == MergeState::Behind {
+                                match self.gh.update_branch(project, &pr_url).await {
+                                    Ok(Updated::Done) => {
+                                        let cause = format!(
+                                            "{REVIEW_BRANCH_UPDATED_REASON_PREFIX} {pr_url} from `{}` for {task}; deferring LLM review until fresh checks settle",
+                                            pr.base_ref
+                                        );
+                                        self.record_hold(
+                                            "review_wait",
+                                            &board.slug,
+                                            &want.title,
+                                            0,
+                                            &cause,
+                                            now,
+                                        );
+                                        tracing::info!("review of {task}: {cause}");
+                                        return Ok(StartOutcome::Waited);
+                                    }
+                                    Ok(Updated::Conflict) => {
+                                        let detail = client.task(task).await.with_context(|| {
+                                            format!(
+                                                "reading {task} before bouncing conflicting PR {pr_url} after update-branch"
+                                            )
+                                        })?;
+                                        let dispatch_agent = self.dispatch_agent();
+                                        if reopen_conflicting_review_task(
+                                            &dispatch_agent,
+                                            client,
+                                            &detail,
+                                            &pr_url,
+                                            &pr,
+                                            None,
+                                        )
+                                        .await?
+                                        {
+                                            self.state.merges.remove(task);
+                                        }
+                                        return Ok(StartOutcome::Bounced);
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            "review of {task}: gh pr update-branch failed for behind PR {pr_url}: {err:#}; continuing pre-review checks"
+                                        );
+                                    }
+                                }
+                            }
+                            if pr.checks == Checks::Pending {
+                                let ci_wait_cap = self.ctx.config.review_ci_wait();
+                                if within_ci_wait(*parked_at, now, ci_wait_cap) {
+                                    let until = *parked_at + ci_wait_cap;
+                                    let cause = format!(
+                                        "{task} PR {pr_url} has pending CI checks; waiting until {until} ({}s cap) before spawning LLM review",
+                                        ci_wait_cap.num_seconds()
+                                    );
+                                    self.record_hold(
+                                        "review_wait",
+                                        &board.slug,
+                                        &want.title,
+                                        0,
+                                        &cause,
+                                        now,
+                                    );
+                                    tracing::info!("review of {task}: {cause}");
+                                    return Ok(StartOutcome::Waited);
+                                }
+                            }
+                            if !pr.cross_repository {
+                                if !pr.head_ref.is_empty() {
+                                    (true, Some(pr.head_ref), None)
+                                } else {
+                                    (
+                                        true,
+                                        None,
+                                        Some(format!("pull request {pr_url} has no head branch")),
+                                    )
+                                }
+                            } else {
+                                (
+                                    true,
+                                    None,
+                                    Some(format!(
+                                        "pull request {pr_url} is from a fork and not on origin"
+                                    )),
+                                )
+                            }
                         }
                         // A merged pull request's head branch may be deleted or pre-squash:
                         // review the landed code on its base branch instead.
@@ -3967,6 +4202,76 @@ pub(crate) async fn reopen_conflicting_review_task(
     tracing::info!(
         "{}: skipped LLM review judge for conflicting PR {url} ({short_head}) and reopened for conflict rework",
         detail.task.id
+    );
+    Ok(true)
+}
+
+/// Formats the Trail Rule `decision` note recorded when the dispatcher skips spawning an LLM
+/// review judge for an open pull request whose checks are explicitly [`Checks::Failed`].
+pub(crate) fn failed_checks_review_note(
+    url: &str,
+    pr: &PullRequest,
+    failed_checks: &[String],
+    run_id: Option<&RunId>,
+) -> String {
+    let checks_list = if failed_checks.is_empty() {
+        "required CI checks".to_owned()
+    } else {
+        failed_checks.join(", ")
+    };
+    let head_part = if pr.head_oid.is_empty() {
+        String::new()
+    } else {
+        format!(" at headRefOid {}", pr.head_oid)
+    };
+    let branch_hint = if pr.head_ref.is_empty() {
+        String::new()
+    } else {
+        format!(" on branch `{}`", pr.head_ref)
+    };
+    let run_part = run_id.map(|id| format!(" (run {id})")).unwrap_or_default();
+    clip_note(format!(
+        "decision: review: fail (failed CI checks){run_part}. Skipped LLM review judge: pull request {url}{head_part} has failing checks ({checks_list}). Fix the failing checks{branch_hint}, push, verify checks pass, and park the task in review again."
+    ))
+}
+
+/// Deterministically bounces a task in `review` whose open pull request explicitly reports
+/// [`Checks::Failed`] back to `open` for worker rework without spawning an LLM review judge.
+///
+/// Follows the Trail Rule: records a deduplicated `decision: review: fail (failed CI checks)`
+/// note citing the failing check names, PR URL, and `headRefOid` before reopening the task.
+/// Returns `Ok(false)` without acting when the task is no longer in `review`.
+pub(crate) async fn reopen_failed_checks_review_task(
+    agent: &AgentId,
+    client: &Client,
+    detail: &TaskDetail,
+    url: &str,
+    pr: &PullRequest,
+    failed_checks: &[String],
+    run_id: Option<&RunId>,
+) -> Result<bool> {
+    if detail.task.status != TaskStatus::Review {
+        return Ok(false);
+    }
+    let parked_at = parked_in_review_at(detail);
+    let already_noted = detail.notes.iter().any(|n| {
+        n.kind == NoteKind::Decision
+            && n.agent == *agent
+            && n.at >= parked_at
+            && review_verdict(&n.text) == Some(ReviewVerdict::Fail)
+            && n.text.contains(url)
+            && (pr.head_oid.is_empty() || n.text.contains(&pr.head_oid))
+    });
+    if !already_noted {
+        let text = failed_checks_review_note(url, pr, failed_checks, run_id);
+        add_note(client, &detail.task.id, agent, NoteKind::Decision, text).await?;
+    }
+    reopen_held_task(client, agent, &detail.task).await?;
+    let short_head: String = pr.head_oid.chars().take(12).collect();
+    tracing::info!(
+        "{}: skipped LLM review judge for failed-CI PR {url} ({short_head}: {}) and reopened for rework",
+        detail.task.id,
+        failed_checks.join(", ")
     );
     Ok(true)
 }
@@ -5676,5 +5981,92 @@ mod tests {
             !err.to_string().is_empty(),
             "expected reopen client error at PR_HOLD_WAIT"
         );
+    }
+
+    #[test]
+    fn within_ci_wait_and_branch_update_anchor_are_bounded() {
+        let t0: Timestamp = "2026-12-25T10:00:00Z".parse().unwrap();
+        let cap = REVIEW_CI_WAIT;
+        assert!(within_ci_wait(t0, t0, cap));
+        assert!(within_ci_wait(t0, t0 + cap - TimeDelta::seconds(1), cap));
+        assert!(!within_ci_wait(t0, t0 + cap, cap));
+        assert!(!within_ci_wait(t0, t0, TimeDelta::zero()));
+
+        // Without a branch-update event, anchor is `parked_at`.
+        let mut d = detail(
+            Vec::new(),
+            serde_json::json!([
+                {
+                    "seq": 1,
+                    "at": "2026-12-25T10:00:00Z",
+                    "actor": "t3:w",
+                    "type": "task_updated",
+                    "task": "factory-1",
+                    "payload": { "from": "doing", "to": "review" }
+                }
+            ]),
+        );
+        assert_eq!(review_ci_wait_anchor(&d, cap), t0);
+
+        // A deterministic branch update at +10m (recorded as `run_cancelled` by board-server)
+        // extends anchor to +10m (giving fresh CI up to +25m), capped at `parked_at + cap`
+        // (+15m -> max +30m) so repeated base moves never deadlock.
+        d.history.push(board_proto::Event {
+            seq: 2,
+            at: t0 + TimeDelta::minutes(10),
+            board: Some("factory".parse().unwrap()),
+            actor: "server".to_owned(),
+            event_type: EventType::RunCancelled,
+            task: Some("factory-1".parse().unwrap()),
+            payload: serde_json::json!({
+                "reason": "updated behind PR branch https://github.com/o/r/pull/1 from `main`"
+            }),
+        });
+        assert_eq!(review_ci_wait_anchor(&d, cap), t0 + TimeDelta::minutes(10));
+        d.history.push(board_proto::Event {
+            seq: 3,
+            at: t0 + TimeDelta::minutes(22),
+            board: Some("factory".parse().unwrap()),
+            actor: "server".to_owned(),
+            event_type: EventType::RunUpdated,
+            task: Some("factory-1".parse().unwrap()),
+            payload: serde_json::json!({
+                "reason": "updated behind PR branch https://github.com/o/r/pull/1 from `main`"
+            }),
+        });
+        assert_eq!(
+            review_ci_wait_anchor(&d, cap),
+            t0 + cap,
+            "repeated branch updates must clamp anchor at parked_at + cap"
+        );
+    }
+
+    #[test]
+    fn failed_checks_review_note_records_checks_pr_url_head_oid_and_fail_verdict() {
+        let pr = PullRequest {
+            url: "https://github.com/o/r/pull/77".to_owned(),
+            state: PrState::Open,
+            draft: true,
+            base_ref: "main".to_owned(),
+            head_ref: "task/factory-77".to_owned(),
+            head_oid: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            cross_repository: false,
+            merge_commit: None,
+            merge_state: MergeState::Waits,
+            review_decision: ReviewDecision::None,
+            checks: Checks::Failed(vec!["rust".into(), "CodeQL".into()]),
+            passed_checks: Vec::new(),
+        };
+        let note_text = failed_checks_review_note(
+            &pr.url,
+            &pr,
+            &["rust".to_owned(), "CodeQL".to_owned()],
+            None,
+        );
+        assert_eq!(review_verdict(&note_text), Some(ReviewVerdict::Fail));
+        assert!(note_text.contains("https://github.com/o/r/pull/77"));
+        assert!(note_text.contains("0123456789abcdef0123456789abcdef01234567"));
+        assert!(note_text.contains("rust, CodeQL"));
+        assert!(note_text.contains("`task/factory-77`"));
     }
 }

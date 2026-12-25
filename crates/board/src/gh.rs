@@ -407,9 +407,10 @@ impl Gh for GhCli {
                     .await?;
                 if !skipped.is_empty() {
                     let pr_repo = repo_of(&parsed.url);
-                    parsed.checks =
-                        classify_checks(&value["statusCheckRollup"], pr_repo.as_deref(), &skipped)
-                            .checks;
+                    let classified =
+                        classify_checks(&value["statusCheckRollup"], pr_repo.as_deref(), &skipped);
+                    parsed.checks = classified.checks;
+                    parsed.passed_checks = classified.passed_checks;
                     if matches!(parsed.merge_state, MergeState::Clean | MergeState::Unknown)
                         && self
                             .base_is_ahead_of_head(
@@ -1061,7 +1062,11 @@ fn classify_checks(
             .unwrap_or("a check");
         if let Some(state) = check["state"].as_str() {
             match state {
-                "SUCCESS" => passed_checks.push(name.to_owned()),
+                "SUCCESS" => {
+                    if !passed_checks.iter().any(|existing| existing == name) {
+                        passed_checks.push(name.to_owned());
+                    }
+                }
                 "NEUTRAL" | "SKIPPED" => {}
                 "PENDING" | "EXPECTED" | "" => pending = true,
                 _ => failed.push(name.to_owned()),
@@ -1105,7 +1110,11 @@ fn classify_checks(
         }
         let outcome = check["conclusion"].as_str().unwrap_or_default();
         match outcome {
-            "SUCCESS" => passed_checks.push(name.to_owned()),
+            "SUCCESS" => {
+                if !passed_checks.iter().any(|existing| existing == name) {
+                    passed_checks.push(name.to_owned());
+                }
+            }
             "NEUTRAL" | "SKIPPED" => {}
             "PENDING" | "EXPECTED" | "" => pending = true,
             _ => {
