@@ -6012,8 +6012,84 @@ fn has_waking_change_after_verdict(
     Ok(false)
 }
 
-/// Latest waking non-note change (`task_updated` or blocker `task_done`/`dropped`) strictly
-/// before `latest_run` started, separating earlier verdict cycles from the current one.
+/// Loads succeeded `RunKind::Verdict` runs covering `task` (matching `runs.task_id` or
+/// batched `run_created` `payload.tasks`) that ended at or after `task.created_at`.
+fn load_succeeded_verdict_runs_for_task(
+    cx: &Ctx<'_>,
+    task: &Task,
+) -> Result<Vec<LatestVerdictRun>> {
+    let mut stmt = cx.db.prepare_cached(
+        "SELECT r.id, r.task_id, r.agent_id, r.created_at, COALESCE(r.ended_at, r.updated_at), \
+                (SELECT json_extract(e.payload, '$.tasks') \
+                 FROM events e \
+                 WHERE json_extract(e.payload, '$.run_id') = r.id \
+                   AND e.type = 'run_created' \
+                 ORDER BY e.seq DESC LIMIT 1) \
+         FROM runs r \
+         WHERE r.board = ?1 AND r.kind = 'verdict' AND r.state = 'succeeded' \
+           AND r.ended_at >= ?2 \
+         ORDER BY r.ended_at DESC, r.rowid DESC",
+    )?;
+    let mut seq_stmt = cx.db.prepare_cached(
+        "SELECT MIN(e.seq), \
+                COALESCE( \
+                    MAX(CASE \
+                        WHEN e.type = 'run_updated' \
+                             AND json_extract(e.payload, '$.to') = 'succeeded' THEN e.seq \
+                        WHEN e.type = 'run_created' \
+                             AND json_extract(e.payload, '$.state') = 'succeeded' THEN e.seq \
+                    END), \
+                    MAX(e.seq) \
+                ) \
+         FROM events e \
+         WHERE json_extract(e.payload, '$.run_id') = ?1 \
+           AND e.type IN ('run_created', 'run_updated')",
+    )?;
+    let mut out = Vec::new();
+    let mut rows = stmt.query(params![
+        task.board.as_str(),
+        task.created_at.timestamp_millis()
+    ])?;
+    while let Some(r) = rows.next()? {
+        let run_id: String = r.get(0)?;
+        let primary_task: Option<TaskId> = r
+            .get::<_, Option<String>>(1)?
+            .as_deref()
+            .map(parse_id)
+            .transpose()?;
+        let tasks_json: Option<String> = r.get(5)?;
+        let covers_task = primary_task.as_ref() == Some(&task.id)
+            || tasks_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Vec<TaskId>>(raw).ok())
+                .is_some_and(|batch| batch.contains(&task.id));
+        if !covers_task {
+            continue;
+        }
+        let agent_id: Option<AgentId> = r
+            .get::<_, Option<String>>(2)?
+            .as_deref()
+            .map(parse_id)
+            .transpose()?;
+        let created_at_ms: i64 = r.get(3)?;
+        let ended_at_ms: i64 = r.get(4)?;
+        let (start_seq, end_seq): (Option<i64>, Option<i64>) =
+            seq_stmt.query_row([run_id.as_str()], |sr| Ok((sr.get(0)?, sr.get(1)?)))?;
+        out.push(LatestVerdictRun {
+            id: run_id,
+            agent_id,
+            created_at_ms,
+            ended_at_ms,
+            start_seq,
+            end_seq,
+        });
+    }
+    Ok(out)
+}
+
+/// Latest waking non-note change (`task_updated` outside a succeeded verdict judge's own
+/// run window, or blocker `task_done`/`dropped`) strictly before `latest_run` started,
+/// separating earlier verdict cycles from the current one.
 fn latest_verdict_cycle_floor(
     cx: &Ctx<'_>,
     task: &Task,
@@ -6021,10 +6097,9 @@ fn latest_verdict_cycle_floor(
 ) -> Result<(Option<i64>, Option<i64>)> {
     let mut floor_seq: Option<i64> = None;
     let mut floor_at: Option<i64> = None;
-    let task_floor: Option<(i64, i64)> = cx
-        .db
-        .prepare_cached(
-            "SELECT seq, at FROM events \
+    let task_updates: Vec<(i64, i64, String)> = {
+        let mut stmt = cx.db.prepare_cached(
+            "SELECT seq, at, actor FROM events \
              WHERE task = ?1 \
                AND ( \
                    (?2 IS NOT NULL AND seq < ?2) \
@@ -6036,20 +6111,35 @@ fn latest_verdict_cycle_floor(
                    AND COALESCE(json_array_length(json_extract(payload, '$.fields')), 0) = 0 \
                ) \
                AND COALESCE(json_extract(payload, '$.fields'), '') != '[\"rank\"]' \
-             ORDER BY seq DESC LIMIT 1",
-        )?
-        .query_row(
-            params![
-                task.id.as_str(),
-                latest_run.start_seq,
-                latest_run.created_at_ms
-            ],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    if let Some((s, a)) = task_floor {
-        floor_seq = Some(s);
-        floor_at = Some(a);
+             ORDER BY seq DESC",
+        )?;
+        let mut rows = stmt.query(params![
+            task.id.as_str(),
+            latest_run.start_seq,
+            latest_run.created_at_ms
+        ])?;
+        let mut updates = Vec::new();
+        while let Some(r) = rows.next()? {
+            updates.push((r.get(0)?, r.get(1)?, r.get(2)?));
+        }
+        updates
+    };
+    if !task_updates.is_empty() {
+        let verdict_runs = load_succeeded_verdict_runs_for_task(cx, task)?;
+        for (ev_seq, ev_at, ev_actor) in task_updates {
+            let by_verdict_judge_in_run = verdict_runs.iter().any(|r| {
+                let in_window = match (r.start_seq, r.end_seq) {
+                    (Some(s), Some(e)) => ev_seq >= s && ev_seq <= e,
+                    _ => ev_at >= r.created_at_ms && ev_at <= r.ended_at_ms,
+                };
+                in_window && r.agent_id.as_ref().is_some_and(|a| a.as_str() == ev_actor)
+            });
+            if !by_verdict_judge_in_run {
+                floor_seq = Some(ev_seq);
+                floor_at = Some(ev_at);
+                break;
+            }
+        }
     }
     if !task.blockers.is_empty() {
         let mut stmt = cx.db.prepare_cached(

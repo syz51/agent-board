@@ -828,9 +828,10 @@ pub struct UpdateTask {
     )]
     pub wait_for_device: Option<Option<DeviceName>>,
     /// Toggle proposal status (`tasks.is_proposal`). Clearing (`false`) on an unaccepted
-    /// proposal without accepting (`auto = true`) is user-only (`403 forbidden` for non-users).
-    /// Setting (`true`) marks an open/blocked non-feedback task as an unaccepted proposal
-    /// (`auto = false`). Absent leaves it unchanged.
+    /// proposal without `auto = true` requires either a user session or a non-proposer agent
+    /// after a non-proposer `verdict: accept` decision note is recorded (same acceptance gate
+    /// as `auto = true`). Setting (`true`) marks an open/blocked non-feedback task as an
+    /// unaccepted proposal (`auto = false`). Absent leaves it unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposal: Option<bool>,
 }

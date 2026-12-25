@@ -784,7 +784,7 @@ const TOOLS: &[ToolSpec] = &[
                 (
                     "proposal",
                     b(
-                        "Set or clear proposal status (clearing on an unaccepted proposal is user-only).",
+                        "Set or clear proposal status (clearing on an unaccepted proposal requires a user session or a non-proposer verdict: accept decision note).",
                     ),
                     false,
                 ),

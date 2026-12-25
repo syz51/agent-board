@@ -3749,10 +3749,12 @@ fn has_non_proposer_verdict_accept(cx: &Ctx<'_>, task: &Task) -> Result<bool> {
     Ok(false)
 }
 
-/// Guards non-user `task_update` flipping an unaccepted proposal (`is_unaccepted_proposal`)
-/// from `auto=false` to `auto=true`: refuses when the caller is the proposer (`created_by`)
-/// or when no `verdict:` accept decision note by a non-proposer exists.
-fn check_proposal_auto_accept(
+/// Guards non-user `task_update` accepting an unaccepted proposal (`is_unaccepted_proposal`)
+/// — either by flipping `auto=false` to `auto=true`, or by clearing `proposal=false` while
+/// keeping `auto=false` (e.g. user-owned work). Refuses when the caller is missing an agent
+/// id or is the proposer (`created_by`) with `403 forbidden`, or when no `verdict:` accept
+/// decision note by a non-proposer exists with `400 invalid_transition`.
+fn check_proposal_accept(
     cx: &Ctx<'_>,
     task: &Task,
     actor_agent: Option<&AgentId>,
@@ -3787,8 +3789,8 @@ fn check_proposal_auto_accept(
             format!(
                 "wait for a verdict judge, or if you are reviewing {id}, record a decision \
                  note starting `verdict: accept` (task_note {id} kind=decision) before \
-                 setting auto=true; if the user explicitly approved it in chat, run \
-                 `board approved accept {id} --said \"<their words>\"`"
+                 setting auto=true or clearing proposal=false; if the user explicitly approved \
+                 it in chat, run `board approved accept {id} --said \"<their words>\"`"
             ),
         ));
     }
@@ -3797,30 +3799,24 @@ fn check_proposal_auto_accept(
 
 /// Guards `task_update` toggling the typed `proposal` flag (`tasks.is_proposal`).
 ///
-/// - Clearing (`false`) on an unaccepted proposal without accepting (`effective_auto = true`)
-///   is user-only (`403 forbidden` for non-users).
+/// - Clearing (`false`) on an unaccepted proposal without `auto=true` requires either a user
+///   session (`by_user`) or a non-proposer agent after a non-proposer `verdict: accept`
+///   decision note is recorded (same acceptance gate as `auto=true`).
 /// - Setting (`true`) is refused on feedback items, with `auto=true`, or outside `open`/`blocked`.
 fn check_proposal_flag_update(
+    cx: &Ctx<'_>,
     task: &Task,
-    req_proposal: Option<bool>,
-    req_auto: Option<bool>,
+    actor_agent: Option<&AgentId>,
+    req: &UpdateTask,
     to: TaskStatus,
     effective_auto: bool,
     by_user: bool,
 ) -> Result<()> {
     let id = &task.id;
-    match req_proposal {
+    match req.proposal {
         Some(false) => {
-            if !by_user && !effective_auto && is_unaccepted_proposal(task) {
-                return Err(forbidden(
-                    format!("only the user may clear proposal status on unaccepted proposal {id}"),
-                    format!(
-                        "keep {id} as a proposal when editing it, or accept it with a \
-                         non-proposer `verdict: accept` decision note and auto=true; if the user \
-                         explicitly approved it in chat, run `board approved accept {id} --said \
-                         \"<their words>\"`"
-                    ),
-                ));
+            if !effective_auto {
+                check_proposal_accept(cx, task, actor_agent, by_user)?;
             }
         }
         Some(true) => {
@@ -3831,7 +3827,7 @@ fn check_proposal_flag_update(
                 ));
             }
             if !task.is_proposal.unwrap_or(false) {
-                if req_auto == Some(true) {
+                if req.auto == Some(true) {
                     return Err(invalid(
                         format!("cannot mark {id} as a proposal with auto=true"),
                         "omit auto or set auto=false when marking a task as a proposal",
@@ -4051,7 +4047,7 @@ fn update_inner(
         ));
     }
     if req.auto == Some(true) {
-        check_proposal_auto_accept(cx, &task, actor_agent, by_user)?;
+        check_proposal_accept(cx, &task, actor_agent, by_user)?;
     }
     let actor = actor_agent.map_or("user", AgentId::as_str);
     let from = task.status;
@@ -4063,7 +4059,7 @@ fn update_inner(
     } else {
         req.auto.unwrap_or(task.auto)
     };
-    check_proposal_flag_update(&task, req.proposal, req.auto, to, effective_auto, by_user)?;
+    check_proposal_flag_update(cx, &task, actor_agent, &req, to, effective_auto, by_user)?;
     if req.proposal.is_none()
         && !effective_is_proposal
         && (req.title.is_some() || req.body.is_some())
