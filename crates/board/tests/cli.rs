@@ -7569,3 +7569,180 @@ fn add_and_update_accept_blocker_and_blockers_aliases_and_forms() {
         "{update_help_text}"
     );
 }
+
+#[test]
+fn task_id_commands_accept_matching_board_and_reject_mismatch_locally() {
+    let e = env();
+    let task = task_fixture("factory-12", "Do it");
+    let detail = TaskDetail {
+        task: task.clone(),
+        notes: vec![],
+        evidence: vec![],
+        blocks: vec![],
+        children: vec![],
+        child_tasks: vec![],
+        asks: vec![],
+        history: vec![],
+        handles: Default::default(),
+    };
+    let note = Note {
+        id: 1,
+        task: "factory-12".parse().unwrap(),
+        agent: ME.parse().unwrap(),
+        kind: NoteKind::Note,
+        text: "Checked".into(),
+        at: at(),
+    };
+    e.stub.on("GET /v1/tasks/factory-12", &detail);
+    e.stub.on("POST /v1/tasks/factory-12/claim", &task);
+    e.stub.on("POST /v1/tasks/factory-12/release", &task);
+    e.stub.on("POST /v1/tasks/factory-12/take", &task);
+    e.stub.on("PATCH /v1/tasks/factory-12", &task);
+    e.stub.on("POST /v1/tasks/factory-12/notes", &note);
+    e.stub.on("POST /v1/tasks/factory-12/done", &task);
+    e.stub.on(
+        "POST /v1/boards/factory/rank",
+        json!({"tasks": [task.clone()]}),
+    );
+    let mut resolved = task_fixture("board-feedback-1", "Slow CLI");
+    resolved.status = board_proto::TaskStatus::Done;
+    e.stub
+        .on("POST /v1/feedback/board-feedback-1/resolve", &resolved);
+
+    // Matching `--board` succeeds on show, claim, note, update, done, release, take, rank, resolve.
+    for argv in [
+        &["show", "factory-12", "--board", "factory"][..],
+        &["show", "--board", "factory", "factory-12"],
+        &["claim", "factory-12", "--board", "factory"],
+        &["claim", "--board", "factory", "factory-12"],
+        &["note", "factory-12", "Checked", "--board", "factory"],
+        &["note", "--board", "factory", "factory-12", "Checked"],
+        &[
+            "update",
+            "factory-12",
+            "--board",
+            "factory",
+            "--priority",
+            "p2",
+        ],
+        &[
+            "update",
+            "--board",
+            "factory",
+            "factory-12",
+            "--priority",
+            "p2",
+        ],
+        &[
+            "done",
+            "factory-12",
+            "--board",
+            "factory",
+            "--commit",
+            "4e1c2ab",
+        ],
+        &[
+            "done",
+            "--board",
+            "factory",
+            "factory-12",
+            "--commit",
+            "4e1c2ab",
+        ],
+        &["release", "factory-12", "--board", "factory"],
+        &["take", "factory-12", "--board", "factory"],
+        &["rank", "factory-12", "--board", "factory"],
+        &[
+            "resolve",
+            "board-feedback-1",
+            "--board",
+            "board-feedback",
+            "--declined",
+            "works as designed",
+        ],
+    ] {
+        let out = e.run(argv);
+        assert!(out.status.success(), "{argv:?}: {}", stderr(&out));
+    }
+
+    assert_eq!(
+        e.stub.requests_to("POST /v1/tasks/factory-12/claim").len(),
+        2
+    );
+    assert_eq!(
+        e.stub.requests_to("POST /v1/tasks/factory-12/notes").len(),
+        2
+    );
+    assert_eq!(e.stub.requests_to("PATCH /v1/tasks/factory-12").len(), 2);
+    assert_eq!(
+        e.stub.requests_to("POST /v1/tasks/factory-12/done").len(),
+        2
+    );
+    assert_eq!(
+        e.stub
+            .requests_to("POST /v1/tasks/factory-12/release")
+            .len(),
+        1
+    );
+    assert_eq!(
+        e.stub.requests_to("POST /v1/tasks/factory-12/take").len(),
+        1
+    );
+    assert_eq!(e.stub.requests_to("POST /v1/boards/factory/rank").len(), 1);
+    assert_eq!(
+        e.stub
+            .requests_to("POST /v1/feedback/board-feedback-1/resolve")
+            .len(),
+        1
+    );
+
+    // Mismatched `--board` is refused locally before sending any request, with a message
+    // explaining that task ids carry their board.
+    e.stub.clear();
+    for argv in [
+        &["show", "factory-12", "--board", "other"][..],
+        &["show", "factory-12", "other-2", "--board", "factory"],
+        &["claim", "--board", "other", "factory-12"],
+        &["note", "factory-12", "Checked", "--board", "other"],
+        &[
+            "update",
+            "--board",
+            "other",
+            "factory-12",
+            "--priority",
+            "p2",
+        ],
+        &[
+            "done",
+            "factory-12",
+            "--board",
+            "other",
+            "--commit",
+            "4e1c2ab",
+        ],
+        &["release", "factory-12", "--board", "other"],
+        &["take", "factory-12", "--board", "other"],
+        &["rank", "factory-12", "--board", "other"],
+        &[
+            "resolve",
+            "board-feedback-1",
+            "--board",
+            "factory",
+            "--declined",
+            "no",
+        ],
+    ] {
+        let out = e.run(argv);
+        assert_eq!(out.status.code(), Some(1), "{argv:?}");
+        let err = stderr(&out);
+        assert!(
+            err.contains("task ids carry their board") && err.contains("drop --board"),
+            "{argv:?}: {err}"
+        );
+    }
+    assert!(
+        e.stub.requests().is_empty(),
+        "mismatched --board must fail before sending any request: {:?}",
+        e.stub.requests()
+    );
+}

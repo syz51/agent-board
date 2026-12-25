@@ -279,6 +279,10 @@ pub enum Command {
     Show {
         #[arg(required = true)]
         ids: Vec<TaskId>,
+        /// Optional board check: task ids already carry their board, so this is refused only
+        /// when it does not match a task id's board.
+        #[arg(long)]
+        board: Option<BoardSlug>,
         #[arg(long)]
         detailed: bool,
         /// Only what changed on one task after this: the number the last show ended with,
@@ -301,6 +305,10 @@ pub enum Command {
     /// chat, run `board approved accept <id> --said "<their words>" --claim`.
     Claim {
         id: TaskId,
+        /// Optional board check: task ids already carry their board, so this is refused only
+        /// when it does not match the task id's board.
+        #[arg(long)]
+        board: Option<BoardSlug>,
         /// Accept a pending proposal and claim it in one transaction (non-proposers only;
         /// requires --verdict; records one accept, so proposals needing two judges must not
         /// use it).
@@ -316,10 +324,22 @@ pub enum Command {
     },
     /// Release a task you own back to open. First add a note that says which steps are
     /// done, and file what is not in the task (follow-up tasks, proposals).
-    Release { id: TaskId },
+    Release {
+        id: TaskId,
+        /// Optional board check: task ids already carry their board, so this is refused only
+        /// when it does not match the task id's board.
+        #[arg(long)]
+        board: Option<BoardSlug>,
+    },
     /// Take a task whose owner is stale, whose owner's session ended when you created
     /// the task, or whose owner's session is idle or ended when you delegated that owner.
-    Take { id: TaskId },
+    Take {
+        id: TaskId,
+        /// Optional board check: task ids already carry their board, so this is refused only
+        /// when it does not match the task id's board.
+        #[arg(long)]
+        board: Option<BoardSlug>,
+    },
     /// Change a task's fields or status.
     Update(UpdateArgs),
     /// Order tasks inside their priority levels: the tasks named start in this order, each
@@ -328,6 +348,10 @@ pub enum Command {
         /// Task ids, first to start first.
         #[arg(required = true)]
         ids: Vec<TaskId>,
+        /// Optional board check: task ids already carry their board, so this is refused only
+        /// when it does not match a task id's board.
+        #[arg(long)]
+        board: Option<BoardSlug>,
         /// Clear the rank of every task of the board that is not named.
         #[arg(long)]
         clear_others: bool,
@@ -349,6 +373,10 @@ pub enum Command {
             limits().note_chars,
         ))]
         text: String,
+        /// Optional board check: task ids already carry their board, so this is refused only
+        /// when it does not match the task id's board.
+        #[arg(long)]
+        board: Option<BoardSlug>,
         #[arg(long, default_value = "note", value_parser = enum_arg_hiding::<NoteKind>(&["feedback"]))]
         kind: NoteKind,
     },
@@ -661,6 +689,10 @@ pub enum Command {
     #[command(group(clap::ArgGroup::new("resolution").required(true)))]
     Resolve {
         id: TaskId,
+        /// Optional board check: task ids already carry their board, so this is refused only
+        /// when it does not match the task id's board.
+        #[arg(long)]
+        board: Option<BoardSlug>,
         /// A task now does the work.
         #[arg(long, group = "resolution", value_name = "TASK")]
         routed: Option<TaskId>,
@@ -1168,6 +1200,10 @@ pub struct AddArgs {
 #[derive(Debug, Args)]
 pub struct UpdateArgs {
     id: TaskId,
+    /// Optional board check: task ids already carry their board, so this is refused only
+    /// when it does not match the task id's board.
+    #[arg(long)]
+    board: Option<BoardSlug>,
     /// Done goes through `board done`, with evidence.
     #[arg(long, value_parser = enum_arg_hiding::<TaskStatus>(&["done"]))]
     status: Option<TaskStatus>,
@@ -1280,6 +1316,10 @@ pub struct DoneArgs {
         )
     )]
     summary_pos: Option<String>,
+    /// Optional board check: task ids already carry their board, so this is refused only
+    /// when it does not match the task id's board.
+    #[arg(long)]
+    board: Option<BoardSlug>,
     #[arg(long = "check", help = at_most(
         "A check command that was run; pair each with --exit",
         EVIDENCE_VALUE_CHARS_MAX,
@@ -1486,6 +1526,10 @@ pub enum ApprovedCommand {
     /// Take a task into doing as the user approved, quoting the user's words.
     Take {
         id: TaskId,
+        /// Optional board check: task ids already carry their board, so this is refused only
+        /// when it does not match the task id's board.
+        #[arg(long)]
+        board: Option<BoardSlug>,
         #[arg(long, help = at_most(
             "The user's words that approve taking this task, quoted",
             board_proto::APPROVAL_SAID_CHARS_MAX,
@@ -1495,6 +1539,10 @@ pub enum ApprovedCommand {
     /// Accept/promote a pending proposal as the user approved, quoting the user's words.
     Accept {
         id: TaskId,
+        /// Optional board check: task ids already carry their board, so this is refused only
+        /// when it does not match the task id's board.
+        #[arg(long)]
+        board: Option<BoardSlug>,
         /// Priority to set when promoting the proposal (also accepts 1, 2, 3).
         #[arg(long, value_parser = priority_arg())]
         priority: Option<Priority>,
@@ -1513,6 +1561,10 @@ pub enum ApprovedCommand {
     /// Set or clear `expedited` on a task as the user approved, quoting the user's words.
     Expedite {
         id: TaskId,
+        /// Optional board check: task ids already carry their board, so this is refused only
+        /// when it does not match the task id's board.
+        #[arg(long)]
+        board: Option<BoardSlug>,
         /// Clear `expedited` instead of setting it.
         #[arg(long, conflicts_with = "expedite")]
         clear: bool,
@@ -1892,16 +1944,34 @@ impl Command {
     }
 
     /// Refuses accidental CLI misuse (such as `board feedback list`, invalid `board handoff`
-    /// positional arguments, or invalid blocker task ids) before any request is sent.
+    /// positional arguments, mismatched `--board` on task-id commands, or invalid blocker task
+    /// ids) before any request is sent.
     fn check_cli_guards(&self) -> Result<()> {
         match self {
+            Self::Show { ids, board, .. } | Self::Rank { ids, board, .. } => {
+                check_task_board(board.as_ref(), ids)?;
+            }
+            Self::Claim { id, board, .. }
+            | Self::Release { id, board }
+            | Self::Take { id, board }
+            | Self::Note { id, board, .. }
+            | Self::Resolve { id, board, .. }
+            | Self::Approved(
+                ApprovedCommand::Take { id, board, .. }
+                | ApprovedCommand::Accept { id, board, .. }
+                | ApprovedCommand::Expedite { id, board, .. },
+            ) => {
+                check_task_board(board.as_ref(), std::slice::from_ref(id))?;
+            }
             Self::Add(a) => {
                 a.parsed_blockers()?;
             }
             Self::Update(a) => {
+                check_task_board(a.board.as_ref(), std::slice::from_ref(&a.id))?;
                 a.parsed_blockers()?;
             }
             Self::Done(a) => {
+                check_task_board(a.board.as_ref(), std::slice::from_ref(&a.id))?;
                 a.check_evidence()?;
             }
             Self::Feedback {
@@ -2188,6 +2258,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
         }
         Command::Show {
             ids,
+            board: _,
             detailed,
             since,
         } => {
@@ -2225,12 +2296,13 @@ async fn dispatch(cli: Cli) -> Result<()> {
         }
         Command::Claim {
             id,
+            board: _,
             accept,
             verdict,
             override_limit,
         } => ops::task_claim(&ctx()?, &id, accept, verdict, override_limit).await?,
-        Command::Release { id } => ops::task_action(&ctx()?, &id, "release").await?,
-        Command::Take { id } => ops::task_action(&ctx()?, &id, "take").await?,
+        Command::Release { id, board: _ } => ops::task_action(&ctx()?, &id, "release").await?,
+        Command::Take { id, board: _ } => ops::task_action(&ctx()?, &id, "take").await?,
         Command::Update(a) => {
             let blockers = a.parsed_blockers()?;
             let requires = if a.clear_requires {
@@ -2277,7 +2349,11 @@ async fn dispatch(cli: Cli) -> Result<()> {
             };
             ops::task_update(&ctx()?, &a.id, changes).await?
         }
-        Command::Rank { ids, clear_others } => ops::task_rank(&ctx()?, ids, clear_others).await?,
+        Command::Rank {
+            ids,
+            board: _,
+            clear_others,
+        } => ops::task_rank(&ctx()?, ids, clear_others).await?,
         Command::Done(a) => {
             a.check_evidence()?;
             let evidence = ops::Evidence {
@@ -2289,7 +2365,12 @@ async fn dispatch(cli: Cli) -> Result<()> {
             let summary = a.summary.or(a.summary_pos);
             ops::task_done(&ctx()?, &a.id, evidence, summary, a.take).await?
         }
-        Command::Note { id, text, kind } => ops::task_note(&ctx()?, &id, kind, text).await?,
+        Command::Note {
+            id,
+            text,
+            board: _,
+            kind,
+        } => ops::task_note(&ctx()?, &id, kind, text).await?,
         Command::Handoff {
             args,
             now,
@@ -2538,13 +2619,14 @@ async fn dispatch(cli: Cli) -> Result<()> {
             let ctx = Ctx::load_user_login(agent()?)?;
             ops::ask_approved(&ctx, id, answer, said).await?
         }
-        Command::Approved(ApprovedCommand::Take { id, said }) => {
+        Command::Approved(ApprovedCommand::Take { id, board: _, said }) => {
             // The user's login, not the session's device token; the agent is recorded.
             let ctx = Ctx::load_user_login(agent()?)?;
             ops::task_approved_take(&ctx, &id, said).await?
         }
         Command::Approved(ApprovedCommand::Accept {
             id,
+            board: _,
             priority,
             rank_top,
             claim,
@@ -2556,6 +2638,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
         }
         Command::Approved(ApprovedCommand::Expedite {
             id,
+            board: _,
             clear,
             expedite,
             said,
@@ -2598,6 +2681,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
         }
         Command::Resolve {
             id,
+            board: _,
             routed,
             duplicate,
             forwarded,
@@ -2768,6 +2852,23 @@ async fn device_wait(home: &Home, args: DeviceWaitArgs) -> Result<Output> {
         text: ready.summary(),
         json: serde_json::to_value(&ready)?,
     })
+}
+
+/// Verifies an optional `--board` flag matches every task id's embedded board slug.
+fn check_task_board(board: Option<&BoardSlug>, ids: &[TaskId]) -> Result<()> {
+    let Some(board) = board else {
+        return Ok(());
+    };
+    for id in ids {
+        let task_board = id.board();
+        if task_board != *board {
+            bail!(
+                "task {id} belongs to board {task_board}, not --board {board}: \
+                 task ids carry their board; drop --board or pass a task on {board}"
+            );
+        }
+    }
+    Ok(())
 }
 
 fn parse_task_lists(lists: &[String]) -> Result<Vec<TaskId>> {
@@ -4193,6 +4294,315 @@ mod tests {
         assert!(
             !update_help.contains("--blocked_reason"),
             "underscore alias should stay hidden from --help: {update_help}"
+        );
+    }
+
+    #[test]
+    fn task_id_commands_accept_matching_board_and_refuse_mismatch() {
+        // Matching `--board` (both before and after the task id, including hyphenated board slugs
+        // and multi-id commands) parses cleanly and passes CLI guards.
+        for argv in [
+            &["board", "show", "agent-board-546", "--board", "agent-board"][..],
+            &["board", "show", "--board", "agent-board", "agent-board-546"],
+            &[
+                "board",
+                "show",
+                "agent-board-546",
+                "agent-board-547",
+                "--board",
+                "agent-board",
+            ],
+            &[
+                "board",
+                "show",
+                "--board",
+                "agent-board",
+                "agent-board-546",
+                "agent-board-547",
+            ],
+            &["board", "claim", "factory-12", "--board", "factory"],
+            &["board", "claim", "--board", "factory", "factory-12"],
+            &["board", "release", "factory-12", "--board", "factory"],
+            &["board", "take", "factory-12", "--board", "factory"],
+            &[
+                "board",
+                "update",
+                "factory-12",
+                "--board",
+                "factory",
+                "--status",
+                "review",
+            ],
+            &[
+                "board",
+                "update",
+                "--board",
+                "factory",
+                "factory-12",
+                "--status",
+                "review",
+            ],
+            &[
+                "board",
+                "rank",
+                "factory-12",
+                "factory-13",
+                "--board",
+                "factory",
+            ],
+            &[
+                "board",
+                "done",
+                "factory-12",
+                "--board",
+                "factory",
+                "--commit",
+                "abc1234",
+            ],
+            &[
+                "board",
+                "done",
+                "--board",
+                "factory",
+                "factory-12",
+                "Shipped it",
+                "--commit",
+                "abc1234",
+            ],
+            &[
+                "board",
+                "note",
+                "factory-12",
+                "Checked",
+                "--board",
+                "factory",
+            ],
+            &[
+                "board",
+                "note",
+                "--board",
+                "factory",
+                "factory-12",
+                "Checked",
+            ],
+            &[
+                "board",
+                "note",
+                "factory-12",
+                "--board",
+                "factory",
+                "Checked",
+            ],
+            &[
+                "board",
+                "resolve",
+                "board-feedback-1",
+                "--board",
+                "board-feedback",
+                "--declined",
+                "works as designed",
+            ],
+            &[
+                "board",
+                "approved",
+                "take",
+                "factory-12",
+                "--board",
+                "factory",
+                "--said",
+                "take it",
+            ],
+            &[
+                "board",
+                "approved",
+                "accept",
+                "factory-12",
+                "--board",
+                "factory",
+                "--said",
+                "accept it",
+            ],
+            &[
+                "board",
+                "approved",
+                "expedite",
+                "factory-12",
+                "--board",
+                "factory",
+                "--said",
+                "fast lane",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            assert!(cli.command.check_cli_guards().is_ok(), "{argv:?}");
+        }
+
+        // Mismatched `--board` fails locally with a clear message naming the task id, its board,
+        // the passed `--board`, and stating that task ids carry their board.
+        for (argv, bad_id, id_board, passed_board) in [
+            (
+                &["board", "show", "dotfiles-1", "--board", "agent-board"][..],
+                "dotfiles-1",
+                "dotfiles",
+                "agent-board",
+            ),
+            (
+                &[
+                    "board",
+                    "show",
+                    "factory-1",
+                    "other-2",
+                    "--board",
+                    "factory",
+                ],
+                "other-2",
+                "other",
+                "factory",
+            ),
+            (
+                &["board", "claim", "--board", "other", "factory-12"],
+                "factory-12",
+                "factory",
+                "other",
+            ),
+            (
+                &["board", "release", "factory-12", "--board", "other"],
+                "factory-12",
+                "factory",
+                "other",
+            ),
+            (
+                &["board", "take", "factory-12", "--board", "other"],
+                "factory-12",
+                "factory",
+                "other",
+            ),
+            (
+                &[
+                    "board",
+                    "update",
+                    "--board",
+                    "other",
+                    "factory-12",
+                    "--status",
+                    "review",
+                ],
+                "factory-12",
+                "factory",
+                "other",
+            ),
+            (
+                &[
+                    "board",
+                    "rank",
+                    "factory-1",
+                    "other-2",
+                    "--board",
+                    "factory",
+                ],
+                "other-2",
+                "other",
+                "factory",
+            ),
+            (
+                &[
+                    "board",
+                    "done",
+                    "factory-12",
+                    "--board",
+                    "other",
+                    "--commit",
+                    "abc1234",
+                ],
+                "factory-12",
+                "factory",
+                "other",
+            ),
+            (
+                &["board", "note", "factory-12", "hello", "--board", "other"],
+                "factory-12",
+                "factory",
+                "other",
+            ),
+            (
+                &[
+                    "board",
+                    "resolve",
+                    "board-feedback-1",
+                    "--board",
+                    "factory",
+                    "--declined",
+                    "no",
+                ],
+                "board-feedback-1",
+                "board-feedback",
+                "factory",
+            ),
+            (
+                &[
+                    "board",
+                    "approved",
+                    "take",
+                    "factory-12",
+                    "--board",
+                    "other",
+                    "--said",
+                    "take it",
+                ],
+                "factory-12",
+                "factory",
+                "other",
+            ),
+            (
+                &[
+                    "board",
+                    "approved",
+                    "accept",
+                    "factory-12",
+                    "--board",
+                    "other",
+                    "--said",
+                    "accept it",
+                ],
+                "factory-12",
+                "factory",
+                "other",
+            ),
+            (
+                &[
+                    "board",
+                    "approved",
+                    "expedite",
+                    "factory-12",
+                    "--board",
+                    "other",
+                    "--said",
+                    "fast lane",
+                ],
+                "factory-12",
+                "factory",
+                "other",
+            ),
+        ] {
+            let cli = Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            let err = cli
+                .command
+                .check_cli_guards()
+                .expect_err(&format!("{argv:?} should fail"))
+                .to_string();
+            assert!(
+                err.contains(bad_id)
+                    && err.contains(&format!("belongs to board {id_board}"))
+                    && err.contains(&format!("--board {passed_board}"))
+                    && err.contains("task ids carry their board")
+                    && err.contains("drop --board"),
+                "{argv:?}: {err}"
+            );
+        }
+
+        // `--board` stays off the top-level options (not every subcommand uses it).
+        assert!(
+            Cli::try_parse_from(["board", "--board", "factory", "show", "factory-12"]).is_err()
         );
     }
 }
