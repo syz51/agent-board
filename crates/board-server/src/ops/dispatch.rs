@@ -960,7 +960,9 @@ pub(crate) fn commit_claim(
                     {
                         let entry = reserved_hot_paths.entry(repo.clone()).or_default();
                         for path in &cand.likely_paths {
-                            entry.push((path.clone(), cand.task_id.clone()));
+                            if is_scoped_glob_for_scheduling(path) {
+                                entry.push((path.clone(), cand.task_id.clone()));
+                            }
                         }
                     }
                     round_holds.push(HoldRecord {
@@ -3292,15 +3294,71 @@ fn load_prior_lease_globs(cx: &Ctx<'_>, tasks: &[Task]) -> Result<HashMap<TaskId
     Ok(map)
 }
 
+/// Minimum literal directory segments before a glob wildcard (`*`, `?`, `[`, `{`) required
+/// for heuristic `lease_overlap` extraction and hot-file reservation (`infra/ansible/**` has
+/// depth 2; repo-wide globs like `infra/**`, `crates/*`, and `**/models--*` have depth 0–1).
+const MIN_HEURISTIC_GLOB_DIR_DEPTH: usize = 2;
+
+fn static_dir_depth(glob: &str) -> usize {
+    let literal = glob.find(['*', '?', '[', '{']).map_or(glob, |i| &glob[..i]);
+    let dir = literal.rfind('/').map_or("", |i| &literal[..i]);
+    dir.split('/').filter(|seg| !seg.is_empty()).count()
+}
+
+fn is_scoped_glob_for_scheduling(path: &str) -> bool {
+    if !path.contains(['*', '?', '[', '{']) {
+        return true;
+    }
+    static_dir_depth(path) >= MIN_HEURISTIC_GLOB_DIR_DEPTH
+}
+
+fn strip_markdown_wrappers(mut s: &str) -> &str {
+    loop {
+        let trimmed = s
+            .trim_matches(['`', '"', '\'', '(', ')', '[', ']', '<', '>', ',', ';', ':'])
+            .trim_end_matches(['.', '!', '?']);
+        let next = if let Some(inner) = trimmed
+            .strip_prefix("**")
+            .and_then(|x| x.strip_suffix("**"))
+        {
+            inner
+        } else if let Some(inner) = trimmed
+            .strip_prefix("~~")
+            .and_then(|x| x.strip_suffix("~~"))
+        {
+            inner
+        } else if let Some(inner) = trimmed
+            .strip_prefix("__")
+            .and_then(|x| x.strip_suffix("__"))
+        {
+            inner
+        } else if trimmed.len() >= 2
+            && trimmed.starts_with('*')
+            && trimmed.ends_with('*')
+            && !trimmed.starts_with("**")
+            && !trimmed.ends_with("**")
+        {
+            &trimmed[1..trimmed.len() - 1]
+        } else if let Some(rest) = trimmed.strip_prefix("**")
+            && !rest.starts_with('/')
+        {
+            rest
+        } else if let Some(rest) = trimmed.strip_suffix("**")
+            && !rest.ends_with('/')
+        {
+            rest
+        } else {
+            return trimmed;
+        };
+        if next == s {
+            return trimmed;
+        }
+        s = next;
+    }
+}
+
 fn is_plausible_path_token(raw: &str) -> Option<String> {
-    let trimmed = raw
-        .trim_matches(|c: char| {
-            matches!(
-                c,
-                '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';' | ':'
-            )
-        })
-        .trim_end_matches('.');
+    let trimmed = strip_markdown_wrappers(raw);
     if trimmed.is_empty() || trimmed.len() > 200 {
         return None;
     }
@@ -3330,6 +3388,7 @@ fn is_plausible_path_token(raw: &str) -> Option<String> {
         || clean.starts_with('/')
         || clean.starts_with("../")
         || clean.contains("..")
+        || clean.contains("//")
     {
         return None;
     }
@@ -3344,10 +3403,18 @@ fn is_plausible_path_token(raw: &str) -> Option<String> {
         if dir.is_empty() {
             return None;
         }
-        return Some(format!("{dir}/**"));
+        let glob = format!("{dir}/**");
+        return is_scoped_glob_for_scheduling(&glob).then_some(glob);
     }
-    if clean.contains('*') {
-        return Some(clean.to_owned());
+    if clean.contains(['*', '?']) {
+        if clean.contains("**")
+            && clean
+                .split('/')
+                .any(|seg| seg.contains("**") && seg != "**")
+        {
+            return None;
+        }
+        return is_scoped_glob_for_scheduling(clean).then(|| clean.to_owned());
     }
     const EXTS: &[&str] = &[
         ".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".sql", ".toml", ".md", ".json",
@@ -7794,4 +7861,88 @@ fn grant_candidate(
         conflict_keys: cand.conflict_keys.clone(),
         housekeeping_action: cand.housekeeping_action.clone(),
     })
+}
+
+#[cfg(test)]
+mod path_token_tests {
+    use super::{is_plausible_path_token, is_scoped_glob_for_scheduling, static_dir_depth};
+
+    #[test]
+    fn rejects_broad_dirs_leading_wildcards_and_markdown_bold() {
+        for bad in [
+            "infra/",
+            "`infra/`",
+            "crates/",
+            "docs/",
+            "gemini/",
+            "infra/**",
+            "infra/*",
+            "crates/**",
+            "crates/*.rs",
+            "**/models--*",
+            "*/Cargo.toml",
+            "**1.55/day**",
+            "(**1.55/day**),",
+            "**1.55/day",
+            "1.55/day**",
+            "infra/ansible/foo**",
+            "infra/ansible/a**b.yml",
+            "infra/test_?.py",
+            "infra//ansible/",
+            "a/b//c.rs",
+            "*infra/ansible/foo.yml",
+        ] {
+            assert_eq!(
+                is_plausible_path_token(bad),
+                None,
+                "token {bad:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_exact_files_and_scoped_multi_segment_globs() {
+        for (raw, expected) in [
+            ("docs/networking.md", "docs/networking.md"),
+            (
+                "./crates/board-server/src/ops/dispatch.rs:42-50",
+                "crates/board-server/src/ops/dispatch.rs",
+            ),
+            (
+                "**`crates/board/src/daemon.rs`**",
+                "crates/board/src/daemon.rs",
+            ),
+            ("crates/board/src/daemon.rs**", "crates/board/src/daemon.rs"),
+            ("infra/ansible/site.yml?", "infra/ansible/site.yml"),
+            ("infra/ansible/", "infra/ansible/**"),
+            ("crates/board-server/", "crates/board-server/**"),
+            ("infra/ansible/*.yml", "infra/ansible/*.yml"),
+            ("infra/ansible/**/*.yml", "infra/ansible/**/*.yml"),
+            ("infra/ansible/test_?.py", "infra/ansible/test_?.py"),
+        ] {
+            assert_eq!(
+                is_plausible_path_token(raw).as_deref(),
+                Some(expected),
+                "token {raw:?} should extract {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn static_dir_depth_and_scheduling_scope() {
+        assert_eq!(static_dir_depth("**"), 0);
+        assert_eq!(static_dir_depth("**/models--*"), 0);
+        assert_eq!(static_dir_depth("infra/**"), 1);
+        assert_eq!(static_dir_depth("crates/*.rs"), 1);
+        assert_eq!(static_dir_depth("infra/ansible/**"), 2);
+        assert_eq!(static_dir_depth("crates/board-server/src/*.rs"), 3);
+
+        assert!(is_scoped_glob_for_scheduling("AGENTS.md"));
+        assert!(is_scoped_glob_for_scheduling("docs/networking.md"));
+        assert!(is_scoped_glob_for_scheduling("infra/ansible/**"));
+        assert!(!is_scoped_glob_for_scheduling("**"));
+        assert!(!is_scoped_glob_for_scheduling("**/models--*"));
+        assert!(!is_scoped_glob_for_scheduling("infra/**"));
+        assert!(!is_scoped_glob_for_scheduling("crates/*"));
+    }
 }
