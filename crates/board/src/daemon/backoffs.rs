@@ -856,7 +856,7 @@ pub(super) fn append_worktree_note(existing: Option<String>, extra: &str) -> Str
     }
 }
 
-impl<T: T3 + 'static> Daemon<T> {
+impl Daemon {
     /// Adds the start of a hold by the device limit to the device's trail
     /// (`state/device-holds.jsonl`), once until the held task or judge starts: the time,
     /// the board, what is held, the limit and its `cause` (the device's load, or the count

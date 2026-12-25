@@ -563,7 +563,7 @@ async fn pull_dispatch_review_applies_adaptive_thought_level_end_to_end() {
 
     // Helper: drive one review task, read its spawned thought_level, then close task & run.
     async fn run_case(
-        daemon: &mut Daemon<T3Cli>,
+        daemon: &mut Daemon,
         fake_runner: &crate::runner::FakeRunner,
         user_client: &Client,
         task_id: TaskId,

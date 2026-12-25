@@ -1092,6 +1092,51 @@ impl Running {
     }
 }
 
+/// Active interactive sessions in the configured projects of `config`, queried through
+/// an [`crate::interactive_host::InteractiveHost`] plugin.
+pub async fn running_sessions(
+    host: &dyn crate::interactive_host::InteractiveHost,
+    config: &Config,
+) -> Running {
+    let projects: BTreeSet<&Path> = config
+        .projects
+        .values()
+        .chain(config.board_projects.values())
+        .map(std::path::PathBuf::as_path)
+        .collect();
+    if projects.is_empty() {
+        return Running::default();
+    }
+    let project_slice: Vec<&Path> = projects.iter().copied().collect();
+    if let Some(batch) = host.running_sessions_batch(&project_slice).await {
+        return Running {
+            threads: batch.sessions,
+            unread: batch.unread,
+            holds: batch.holds,
+        };
+    }
+    let lists = projects
+        .iter()
+        .map(|project| host.running_sessions(project));
+    let lists = futures_util::future::join_all(lists).await;
+    let mut running = Running::default();
+    for (project, list) in projects.iter().zip(lists) {
+        match list {
+            Ok(threads) => running.threads.extend(threads),
+            Err(err) => {
+                let proj = project.display().to_string();
+                let msg = format!("{err:#}");
+                running.unread.push(format!("{proj} ({msg})"));
+                running.holds.push(board_proto::T3ListHold {
+                    project: proj,
+                    error: msg,
+                });
+            }
+        }
+    }
+    running
+}
+
 /// The threads with a run in progress in the T3 projects of `config`, whoever started
 /// them: the user, an agent or the dispatcher. These are the turns that take the device's
 /// memory now. A project T3 cannot list adds no thread and is named in

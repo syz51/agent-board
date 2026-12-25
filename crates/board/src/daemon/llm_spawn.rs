@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl<T: T3 + 'static> Daemon<T> {
+impl Daemon {
     pub(super) async fn spawn_claimed_llm_run(
         &mut self,
         claimed: &ClaimedRun,
@@ -1417,7 +1417,7 @@ impl<T: T3 + 'static> Daemon<T> {
         };
         let handle = match runner.spawn(&spec, &workdir).await {
             Ok(handle) => {
-                self.t3.invalidate_running_cache();
+                self.invalidate_interactive_running_cache();
                 self.clear_runner_auth_backoff(&runner_kind);
                 handle
             }
@@ -1584,8 +1584,12 @@ impl<T: T3 + 'static> Daemon<T> {
             && matches!(claimed.run.kind, RunKind::Worker | RunKind::Review)
             && let Ok(dispatch_agent) = self.ensure_dispatch_registered().await
         {
-            let link = if handle.runner == "t3" {
-                match self.t3.thread_link(&handle.native_id).await {
+            let link = if let Some(host) = self
+                .interactive_host
+                .as_ref()
+                .filter(|h| h.kind() == handle.runner)
+            {
+                match host.session_link(&handle.native_id).await {
                     Ok(Some(link)) => link,
                     _ => format!("thread {}", handle.native_id),
                 }
@@ -1655,7 +1659,7 @@ impl<T: T3 + 'static> Daemon<T> {
     ) {
         match runner.cancel(handle, reason).await {
             Ok(()) => {
-                self.t3.invalidate_running_cache();
+                self.invalidate_interactive_running_cache();
                 if let Some(wt_id) = worktree_id {
                     self.cleanup_worktree(wt_id, now).await;
                 }

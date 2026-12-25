@@ -1363,14 +1363,18 @@ esac
         runner1_client,
         dev1.clone(),
         cfg1_rx,
-        board::t3::T3Cli::locate(Some(&t3_runner1)),
+        Some(board::interactive_host::t3::rpc_host(
+            board::t3::T3Cli::locate(Some(&t3_runner1)),
+        )),
         shutdown.clone(),
     );
     let rpc2 = board::daemon::device_rpc::spawn(
         runner2_client,
         dev2.clone(),
         cfg2_rx,
-        board::t3::T3Cli::locate(Some(&t3_runner2)),
+        Some(board::interactive_host::t3::rpc_host(
+            board::t3::T3Cli::locate(Some(&t3_runner2)),
+        )),
         shutdown,
     );
 
@@ -1556,6 +1560,177 @@ esac
     stopper.stop();
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), rpc1).await;
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), rpc2).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn t3_bridge_skips_headless_pure_acp_device_on_auto_fallback() {
+    let h = TestHarness::start().await;
+    let (_cid, token, _refresh) = h.complete_dcr_oauth("state-headless-fallback").await;
+
+    let temp = tempfile::tempdir().unwrap();
+    let repo_dir = temp.path().join("agent-board");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    let t3_mac = temp.path().join("t3-mac");
+    let script = r#"#!/bin/sh
+cmd="$1 $2"
+case "$cmd" in
+  "thread list")
+    printf '%s\n' '[{"threadId":"thr-mac-1","title":"Mac thread","status":"idle","updatedAt":"2026-12-25T10:00:00Z"}]'
+    ;;
+  "thread show")
+    tid="$6"
+    if [ "$tid" = "thr-mac-1" ]; then
+      printf '%s\n' '{"thread":{"threadId":"thr-mac-1","title":"Mac thread","status":"idle","activeRunId":null,"runCount":1},"messages":[{"role":"assistant","runId":"r1","text":"hello from mac"}]}'
+    else
+      echo "Thread not found: $tid" >&2
+      exit 1
+    fi
+    ;;
+  *)
+    echo "unexpected: $*" >&2
+    exit 1
+    ;;
+esac
+"#;
+    common::script::write_script(&t3_mac, script);
+
+    let dev_acp: DeviceName = "mac-runner".parse().unwrap();
+    let dev_mac: DeviceName = "mac-backup".parse().unwrap();
+    let acp_client =
+        board::client::Client::new(&h.board_url, h.runner_token.clone(), None, None).unwrap();
+    let mac_client =
+        board::client::Client::new(&h.board_url, h.runner2_token.clone(), None, None).unwrap();
+
+    // Higher-preference pure-ACP device advertises `device-rpc-v1` (e.g. for host.report_now)
+    // but has `InteractiveHost = None`.
+    acp_client
+        .device_heartbeat(
+            &dev_acp,
+            &DeviceHeartbeat {
+                os: Some("linux".into()),
+                arch: Some("x86_64".into()),
+                capacity: None,
+                free_units: Some(16),
+                capabilities: vec!["os:linux".into()],
+                runners: vec!["acp".into(), "deterministic".into()],
+                repos: vec!["github.com/syz51/agent-board".into()],
+                protocol_features: vec!["v1-json".into(), "device-rpc-v1".into()],
+                t3_list_holds: None,
+                harness_list_holds: None,
+            },
+        )
+        .await
+        .unwrap();
+    mac_client
+        .device_heartbeat(
+            &dev_mac,
+            &DeviceHeartbeat {
+                os: Some("macos".into()),
+                arch: Some("aarch64".into()),
+                capacity: None,
+                free_units: Some(8),
+                capabilities: vec!["os:macos".into()],
+                runners: vec!["t3".into(), "acp".into()],
+                repos: vec!["github.com/syz51/agent-board".into()],
+                protocol_features: vec!["v1-json".into(), "device-rpc-v1".into()],
+                t3_list_holds: None,
+                harness_list_holds: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut mac_cfg = board::config::Config::default();
+    mac_cfg
+        .projects
+        .insert("github.com/syz51/agent-board".into(), repo_dir);
+    let (_acp_tx, acp_rx) = tokio::sync::watch::channel(board::config::Config::default());
+    let (_mac_tx, mac_rx) = tokio::sync::watch::channel(mac_cfg);
+    let (stopper, shutdown) = board::daemon::Shutdown::manual();
+    let rpc_acp = board::daemon::device_rpc::spawn(
+        acp_client,
+        dev_acp.clone(),
+        acp_rx,
+        None,
+        shutdown.clone(),
+    );
+    let rpc_mac = board::daemon::device_rpc::spawn(
+        mac_client,
+        dev_mac.clone(),
+        mac_rx,
+        Some(board::interactive_host::t3::rpc_host(
+            board::t3::T3Cli::locate(Some(&t3_mac)),
+        )),
+        shutdown,
+    );
+
+    // Auto-selected t3_projects_list skips `mac-runner` (no interactive host) and succeeds on `mac-backup`.
+    let projs = h
+        .mcp_call(
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 201,
+                "method": "tools/call",
+                "params": { "name": "t3_projects_list", "arguments": {} }
+            }),
+        )
+        .await;
+    let projs_txt = projs["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        !projs["result"]["isError"].as_bool().unwrap_or(false),
+        "{projs}"
+    );
+    assert!(projs_txt.contains("device mac-backup"), "{projs_txt}");
+
+    // Auto-selected t3_thread_read skips `mac-runner` and reads from `mac-backup`.
+    let read = h
+        .mcp_call(
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 202,
+                "method": "tools/call",
+                "params": { "name": "t3_thread_read", "arguments": { "thread_id": "thr-mac-1" } }
+            }),
+        )
+        .await;
+    let read_txt = read["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        !read["result"]["isError"].as_bool().unwrap_or(false),
+        "{read}"
+    );
+    assert!(read_txt.contains("hello from mac"), "{read_txt}");
+
+    // Explicitly targeting the pure-ACP device surfaces the clear `no interactive host` error.
+    let explicit = h
+        .mcp_call(
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 203,
+                "method": "tools/call",
+                "params": { "name": "t3_projects_list", "arguments": { "device": "mac-runner" } }
+            }),
+        )
+        .await;
+    let explicit_txt = explicit["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        explicit["result"]["isError"].as_bool().unwrap_or(false),
+        "{explicit}"
+    );
+    assert!(
+        explicit_txt
+            .to_ascii_lowercase()
+            .contains("no interactive host"),
+        "{explicit_txt}"
+    );
+
+    stopper.stop();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), rpc_acp).await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), rpc_mac).await;
 }
 
 #[test]

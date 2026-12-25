@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl<T: T3 + 'static> Daemon<T> {
+impl Daemon {
     /// Checks every active pull-claimed [`ManagedRun`] via [`Runner::status`]:
     /// - still live (`starting | running | waiting_external | idle` and `runnable`): renews
     ///   its server lease (`lease_ttl_secs = 180`) via `PATCH /v1/runs/{id}`;
@@ -1345,6 +1345,13 @@ impl<T: T3 + 'static> Daemon<T> {
         const LOCAL_T3_SYNC_BUDGET: Duration = Duration::from_secs(10);
         const LOCAL_T3_TOKEN_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
+        let Some(host) = self.interactive_host.clone() else {
+            return 0;
+        };
+        let host_kind = host.kind();
+        let host_source = host.agent_source();
+        let host_native_key = host.native_id_key();
+
         /// Whether any currently `running` agent on the board is delegated (directly or
         /// transitively up to 8 hops via `parent_agent` / legacy `t3_parent`) by `agent_id`.
         fn has_live_delegate(
@@ -1403,7 +1410,7 @@ impl<T: T3 + 'static> Daemon<T> {
             .filter(|a| {
                 a.device == self.ctx.device
                     && a.state == AgentState::Running
-                    && a.id.source() == AgentSource::T3
+                    && a.id.source() == host_source
                     && !self.is_tracked_managed_agent(&a.id)
             })
             .map(|a| (a, false))
@@ -1444,7 +1451,7 @@ impl<T: T3 + 'static> Daemon<T> {
                             .filter(|info| {
                                 info.device == self.ctx.device
                                     && info.state == AgentState::Idle
-                                    && info.id.source() == AgentSource::T3
+                                    && info.id.source() == host_source
                                     && info.paused_until.is_none_or(|until| until <= now)
                                     && !seen_ids.contains(&info.id)
                                     && !self.is_tracked_managed_agent(&info.id)
@@ -1575,9 +1582,9 @@ impl<T: T3 + 'static> Daemon<T> {
                 );
                 break;
             }
-            let thread_id = agent.id.native();
+            let session_id = agent.id.native();
             let check_timeout = self.timing.thread_check.min(remaining);
-            let info = match tokio::time::timeout(check_timeout, self.t3.thread_info(thread_id))
+            let info = match tokio::time::timeout(check_timeout, host.session_info(session_id))
                 .await
             {
                 Ok(Ok(info)) => {
@@ -1588,13 +1595,13 @@ impl<T: T3 + 'static> Daemon<T> {
                 }
                 Ok(Err(err)) => {
                     tracing::debug!(
-                        "checking local T3 thread {thread_id}: {err:#}; stopping T3 sync for this pass"
+                        "checking local {host_kind} session {session_id}: {err:#}; stopping {host_kind} sync for this pass"
                     );
                     break;
                 }
                 Err(_) => {
                     tracing::debug!(
-                        "timed out checking local T3 thread {thread_id}; stopping T3 sync for this pass"
+                        "timed out checking local {host_kind} session {session_id}; stopping {host_kind} sync for this pass"
                     );
                     break;
                 }
@@ -1605,7 +1612,7 @@ impl<T: T3 + 'static> Daemon<T> {
             let may_end = !paused_future && !delegate_live;
             let desired: Option<(AgentState, &'static str)> = match info {
                 Some(ref t) if may_end && t.archived && !t.busy => {
-                    Some((AgentState::Ended, "T3 thread is archived"))
+                    Some((AgentState::Ended, "interactive session is archived"))
                 }
                 Some(ref t)
                     if may_end
@@ -1615,7 +1622,7 @@ impl<T: T3 + 'static> Daemon<T> {
                         && !t.has_watched_pr
                         && unseen >= LOCAL_T3_IDLE_GRACE =>
                 {
-                    Some((AgentState::Ended, "T3 thread is settled"))
+                    Some((AgentState::Ended, "interactive session is settled"))
                 }
                 Some(ref t)
                     if may_end
@@ -1623,7 +1630,7 @@ impl<T: T3 + 'static> Daemon<T> {
                         && t.worktree.as_deref().is_some_and(crate::t3::folder_gone)
                         && unseen >= LOCAL_T3_IDLE_GRACE =>
                 {
-                    Some((AgentState::Ended, "T3 thread worktree is gone"))
+                    Some((AgentState::Ended, "interactive session worktree is gone"))
                 }
                 Some(ref t)
                     if agent.state == AgentState::Running
@@ -1632,49 +1639,37 @@ impl<T: T3 + 'static> Daemon<T> {
                         && unseen >= LOCAL_T3_IDLE_GRACE
                         && !paused_future =>
                 {
-                    Some((AgentState::Idle, "T3 thread is no longer busy"))
+                    Some((AgentState::Idle, "interactive session is no longer busy"))
                 }
                 None if may_end
-                    && agent.native_ids.contains_key("t3_thread")
+                    && agent.native_ids.contains_key(host_native_key)
                     && unseen >= LOCAL_T3_IDLE_GRACE =>
                 {
-                    Some((AgentState::Ended, "T3 thread no longer exists"))
+                    Some((AgentState::Ended, "interactive session no longer exists"))
                 }
                 _ => None,
             };
             let Some((target_state, reason)) = desired else {
                 continue;
             };
-            let token_usage = if let Some(db_path) = self.t3_state_db_path.clone() {
+            let token_usage = {
                 let token_timeout = LOCAL_T3_TOKEN_READ_TIMEOUT
                     .min(sync_deadline.saturating_duration_since(tokio::time::Instant::now()));
                 if token_timeout.is_zero() {
                     None
                 } else {
-                    let home = self.ctx.home.clone();
-                    let agent_id = agent.id.clone();
-                    let tid = thread_id.to_owned();
-                    let task = tokio::task::spawn_blocking(move || {
-                        let session_since = state::load_agent(&home, &agent_id).session_started_at;
-                        crate::runner::read_t3_thread_token_usage_window(
-                            &db_path,
-                            &tid,
-                            session_since,
-                            Some(now),
-                        )
-                    });
-                    match tokio::time::timeout(token_timeout, task).await {
-                        Ok(Ok(usage)) => usage.map(board_proto::TokenUsage::from),
-                        Ok(Err(err)) => {
-                            tracing::debug!(
-                                "local T3 token read task failed for {}: {err:#}",
-                                agent.id
-                            );
-                            None
-                        }
+                    let session_since =
+                        state::load_agent(&self.ctx.home, &agent.id).session_started_at;
+                    match tokio::time::timeout(
+                        token_timeout,
+                        host.read_session_token_usage(session_id, session_since, Some(now)),
+                    )
+                    .await
+                    {
+                        Ok(usage) => usage.map(board_proto::TokenUsage::from),
                         Err(_) => {
                             tracing::debug!(
-                                "timed out reading local T3 tokens for {} after {}ms",
+                                "timed out reading local {host_kind} tokens for {} after {}ms",
                                 agent.id,
                                 token_timeout.as_millis()
                             );
@@ -1682,8 +1677,6 @@ impl<T: T3 + 'static> Daemon<T> {
                         }
                     }
                 }
-            } else {
-                None
             };
             let update = board_proto::AgentStateUpdate {
                 state: target_state,

@@ -560,7 +560,10 @@ async fn execute_claimed_review_seeds_target_before_spawn_and_across_rereview_cl
     let mut daemon = srv
         .make_daemon(&home, cfg, UsageSource::Server)
         .with_clock(Arc::new(move || t0));
-    daemon.t3 = Arc::new(T3Cli::locate(Some(Path::new("/nonexistent/t3-missing"))));
+    daemon =
+        daemon.with_interactive_host(Some(Arc::new(crate::interactive_host::t3::T3Host::new(
+            Arc::new(T3Cli::locate(Some(Path::new("/nonexistent/t3-missing")))),
+        ))));
     daemon.runners = RunnerRegistry::new().with_runner(Arc::clone(&fake_acp) as Arc<dyn Runner>);
     daemon.worktrees = daemon.worktrees.clone().with_test_copy_fallback();
 
@@ -946,7 +949,10 @@ async fn daemon_worker_build_cache_baseline_seeding_and_bun_deps_for_acp_and_t3(
     let mut daemon = srv
         .make_daemon(&home, cfg, UsageSource::Server)
         .with_clock(Arc::new(move || t0));
-    daemon.t3 = Arc::new(T3Cli::locate(Some(Path::new("/nonexistent/t3-missing"))));
+    daemon =
+        daemon.with_interactive_host(Some(Arc::new(crate::interactive_host::t3::T3Host::new(
+            Arc::new(T3Cli::locate(Some(Path::new("/nonexistent/t3-missing")))),
+        ))));
     daemon.runners = RunnerRegistry::new().with_runner(Arc::clone(&fake_acp) as Arc<dyn Runner>);
     daemon.worktrees = daemon
         .worktrees

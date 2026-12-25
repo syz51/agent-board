@@ -367,7 +367,7 @@ struct DeviceNode {
     project: PathBuf,
     token: String,
     runner: FakeRunner,
-    daemon: Daemon<NoopT3>,
+    daemon: Daemon,
 }
 
 fn spawn_device_node(

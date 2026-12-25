@@ -539,7 +539,9 @@ async fn check_paused(
                     .and_then(|a| a.as_str().strip_prefix("t3:").map(str::to_owned))
             })
             .zip(super::t3_state_db_path(config))
-            .is_some_and(|(tid, db)| crate::runner::is_t3_scheduled_thread(&db, &tid));
+            .is_some_and(|(tid, db)| {
+                crate::interactive_host::t3::is_t3_scheduled_thread(&db, &tid)
+            });
     if scheduled {
         return Ok(None);
     }

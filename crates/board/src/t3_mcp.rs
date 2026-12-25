@@ -3489,8 +3489,9 @@ exit 1
         let mut cfg = Config::default();
         cfg.projects
             .insert("github.com/org/repo-a".into(), repo_a.clone());
+        let rpc_host = crate::interactive_host::t3::rpc_host(t3_ro.clone());
         let rpc_read = device_rpc::handle_call(
-            &t3_ro,
+            Some(rpc_host.as_ref()),
             &cfg,
             &DeviceRpcCall {
                 id: "rpc-1".into(),

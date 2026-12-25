@@ -66,18 +66,18 @@ use crate::deterministic_runner::{
     RealUpgradeDeployer, UpgradeDeployer, UpgradeRunOutput,
 };
 use crate::gh::{Gh, GhCli, PrState};
+use crate::interactive_host::InteractiveHost;
 use crate::local_db::{
     LocalDb, LocalRunRecord, LocalRunState, ResourceEntry, ResourceOrigin, SqliteWorktreeStore,
 };
 use crate::ops::Ctx;
 use crate::runner::{
     CancelUnsupported, Clock, RunEvent, RunEventKind, RunHandle, RunSpec, RunTokenUsage, Runner,
-    RunnerRegistry, RunnerState, RunnerStatus, SteerMessage, T3Runner, clip_event_summary,
-    runner_agent_source, system_clock,
+    RunnerRegistry, RunnerState, RunnerStatus, SteerMessage, T3Runner, UnconfiguredRunner,
+    clip_event_summary, runner_agent_source, system_clock,
 };
 use crate::state;
-use crate::t3::{SendMode, T3, T3Cli, TimedOut, folder_gone};
-use crate::t3_mcp::T3Mcp;
+use crate::t3::{SendMode, T3, TimedOut, folder_gone};
 use crate::usage::UsageSource;
 use crate::worktree::WorktreeManager;
 
@@ -307,9 +307,12 @@ impl Default for Timing {
     }
 }
 
-pub struct Daemon<T: T3 + 'static> {
+pub struct Daemon {
     ctx: Ctx,
-    t3: Arc<T>,
+    /// Optional interactive agent host plugin (such as T3 Code, Herder, Pi, or OpenCode).
+    /// When `None`, `board watch` runs in pure ACP / headless mode with zero interactive-host
+    /// subprocesses or state DB reads.
+    interactive_host: Option<Arc<dyn InteractiveHost>>,
     /// Local SQLite WAL database (`$BOARD_HOME/state/daemon.db`) holding write-ahead intent,
     /// resource ledger, sticky wakes, unsure sends, worktrees, cursor, and outbox.
     db: LocalDb,
@@ -371,9 +374,6 @@ pub struct Daemon<T: T3 + 'static> {
     orphaned_transcripts_checked: bool,
     /// Run ids already archived (or confirmed not needing archival) in this daemon process.
     archived_transcripts: BTreeSet<String>,
-    /// Path to T3 Code's local `statev2.sqlite` (read-only) for token backfill on orphaned
-    /// managed and interactive runs. Overridable in tests.
-    t3_state_db_path: Option<PathBuf>,
     /// Local directories holding Antigravity conversation `.db` files for read-only token
     /// backfill on standalone Antigravity interactive runs. Overridable in tests.
     antigravity_conversation_dirs: Vec<PathBuf>,
@@ -493,9 +493,31 @@ pub struct Daemon<T: T3 + 'static> {
     local_t3_idle_non_owner_cursor: Option<AgentId>,
 }
 
-impl<T: T3 + 'static> Daemon<T> {
-    /// A daemon acting as the device of `ctx` (whose client must carry no agent id).
-    pub fn new(ctx: Ctx, t3: T) -> Self {
+impl Daemon {
+    /// A daemon acting as the device of `ctx` (whose client must carry no agent id), backed
+    /// by a T3 interactive host adapter and (unless `config.runners` explicitly excludes `"t3"`
+    /// with `[acp_runner]` configured) a [`T3Runner`].
+    pub fn new(ctx: Ctx, t3: impl T3 + 'static) -> Self {
+        let t3 = Arc::new(t3);
+        let host: Arc<dyn InteractiveHost> =
+            Arc::new(crate::interactive_host::t3::T3Host::new(Arc::clone(&t3)));
+        let t3_runner: Arc<dyn Runner> = Arc::new(T3Runner::new(t3, ctx.home.clone()));
+        Self::new_with_interactive_host(ctx, Some(host), Some(t3_runner))
+    }
+
+    /// A daemon running with `InteractiveHost = None` (pure ACP / headless mode, zero T3
+    /// installation or config required).
+    pub fn new_headless(ctx: Ctx) -> Self {
+        Self::new_with_interactive_host(ctx, None, None)
+    }
+
+    /// A daemon constructed with an optional [`InteractiveHost`] plugin and optional
+    /// host-backed managed [`Runner`] (such as [`T3Runner`]).
+    pub fn new_with_interactive_host(
+        ctx: Ctx,
+        interactive_host: Option<Arc<dyn InteractiveHost>>,
+        interactive_runner: Option<Arc<dyn Runner>>,
+    ) -> Self {
         let (db, db_open_error) = match LocalDb::open_for_home(&ctx.home) {
             Ok(db) => (db, None),
             Err(err) => {
@@ -516,7 +538,6 @@ impl<T: T3 + 'static> Daemon<T> {
         };
         let config_text = std::fs::read_to_string(ctx.home.config_path()).ok();
         let dispatcher_warnings = state::load_dispatcher_warnings(&ctx.home);
-        let t3 = Arc::new(t3);
         let acp_runner: Option<Arc<dyn Runner>> = ctx
             .config
             .acp_runner
@@ -529,28 +550,44 @@ impl<T: T3 + 'static> Daemon<T> {
                     db.clone(),
                 )) as Arc<dyn Runner>
             });
-        let explicit_excludes_t3 =
-            !ctx.config.runners.is_empty() && !ctx.config.runners.iter().any(|r| r.trim() == "t3");
-        let (default_runner, runners, daemon_worktrees) =
-            if explicit_excludes_t3 && let Some(acp) = acp_runner {
-                let registry = RunnerRegistry::new().with_runner(Arc::clone(&acp));
-                (acp, registry, true)
-            } else {
-                let t3_runner: Arc<dyn Runner> =
-                    Arc::new(T3Runner::new(Arc::clone(&t3), ctx.home.clone()));
-                let mut registry = RunnerRegistry::new().with_runner(Arc::clone(&t3_runner));
-                if let Some(acp) = acp_runner {
+        let interactive_runner_kind = interactive_runner.as_ref().map(|r| r.kind());
+        let explicit_excludes_interactive = interactive_runner_kind.is_some_and(|kind| {
+            !ctx.config.runners.is_empty() && !ctx.config.runners.iter().any(|r| r.trim() == kind)
+        });
+        let (default_runner, runners, daemon_worktrees) = match (
+            interactive_runner,
+            explicit_excludes_interactive,
+            acp_runner,
+        ) {
+            (Some(ir), false, acp) => {
+                let daemon_wt = ir.kind() != "t3";
+                let mut registry = RunnerRegistry::new().with_runner(Arc::clone(&ir));
+                if let Some(acp) = acp {
                     registry.register(acp);
                 }
-                (t3_runner, registry, false)
-            };
+                (ir, registry, daemon_wt)
+            }
+            (_, _, Some(acp)) => {
+                let registry = RunnerRegistry::new().with_runner(Arc::clone(&acp));
+                (acp, registry, true)
+            }
+            (Some(ir), true, None) => {
+                let daemon_wt = ir.kind() != "t3";
+                let registry = RunnerRegistry::new().with_runner(Arc::clone(&ir));
+                (ir, registry, daemon_wt)
+            }
+            (None, _, None) => {
+                let placeholder: Arc<dyn Runner> = Arc::new(UnconfiguredRunner);
+                (placeholder, RunnerRegistry::new(), true)
+            }
+        };
         let worktrees = WorktreeManager::with_store(
             ctx.home.clone(),
             Arc::new(SqliteWorktreeStore::new(db.clone())),
         );
         Self {
             ctx,
-            t3,
+            interactive_host,
             db,
             db_open_error,
             runner: default_runner,
@@ -574,7 +611,6 @@ impl<T: T3 + 'static> Daemon<T> {
             usage_from_fallback: false,
             orphaned_transcripts_checked: false,
             archived_transcripts: BTreeSet::new(),
-            t3_state_db_path: crate::runner::default_t3_state_db_path(),
             antigravity_conversation_dirs: crate::runner::default_antigravity_conversation_dirs(),
             token_backfill_checked: BTreeSet::new(),
             last_token_backfill: None,
@@ -701,11 +737,44 @@ impl<T: T3 + 'static> Daemon<T> {
         self
     }
 
-    /// Overrides the local T3 Code SQLite DB path used for read-only token backfill (for tests).
+    /// Replaces the daemon's optional [`InteractiveHost`] plugin (`None` for pure ACP /
+    /// headless mode).
     #[must_use]
-    pub fn with_t3_state_db_path(mut self, path: Option<PathBuf>) -> Self {
-        self.t3_state_db_path = path;
+    pub fn with_interactive_host(mut self, host: Option<Arc<dyn InteractiveHost>>) -> Self {
+        self.interactive_host = host;
         self
+    }
+
+    /// The daemon's optional [`InteractiveHost`] plugin, when attached.
+    pub fn interactive_host(&self) -> Option<&Arc<dyn InteractiveHost>> {
+        self.interactive_host.as_ref()
+    }
+
+    /// Overrides the local read-only state DB path on the attached [`InteractiveHost`] (for tests).
+    #[must_use]
+    pub fn with_t3_state_db_path(self, path: Option<PathBuf>) -> Self {
+        if let Some(host) = &self.interactive_host {
+            host.set_state_db_path(path);
+        }
+        self
+    }
+
+    pub(super) fn interactive_source(&self) -> Option<AgentSource> {
+        self.interactive_host.as_ref().map(|h| h.agent_source())
+    }
+
+    pub(super) fn interactive_kind(&self) -> Option<&'static str> {
+        self.interactive_host.as_ref().map(|h| h.kind())
+    }
+
+    pub(super) fn matches_interactive_host_source(&self, source: AgentSource) -> bool {
+        self.interactive_source() == Some(source)
+    }
+
+    pub(super) fn invalidate_interactive_running_cache(&self) {
+        if let Some(host) = &self.interactive_host {
+            host.invalidate_running_cache();
+        }
     }
 
     /// Overrides the local Antigravity conversation DB search directories used for read-only
@@ -790,7 +859,7 @@ impl<T: T3 + 'static> Daemon<T> {
     /// Cancels an active run through the active [`Runner`], recording a Trail Rule entry.
     pub async fn cancel_run(&self, handle: &RunHandle, reason: &str) -> Result<()> {
         let res = self.runner.cancel(handle, reason).await;
-        self.t3.invalidate_running_cache();
+        self.invalidate_interactive_running_cache();
         res
     }
 
@@ -864,6 +933,7 @@ impl<T: T3 + 'static> Daemon<T> {
         let workers = workers.filter(|(task, _)| self.counts_runs(&task.board()));
         let judges = self.state.judges.iter();
         let judges = judges.filter(|run| self.counts_judges(&run.board));
+        let interactive_kind = self.interactive_kind();
         let own: BTreeSet<&str> = workers
             .filter_map(|(_, worker)| worker.thread.as_deref())
             .chain(judges.filter_map(|run| run.thread.as_deref()))
@@ -871,7 +941,7 @@ impl<T: T3 + 'static> Daemon<T> {
                 self.state
                     .managed_runs
                     .values()
-                    .filter(|run| run.runner == "t3")
+                    .filter(|run| interactive_kind.is_some_and(|k| run.runner == k))
                     .filter_map(|run| run.native_id.as_deref()),
             )
             .collect();
@@ -893,11 +963,15 @@ impl<T: T3 + 'static> Daemon<T> {
         if self.running.is_none()
             && (self.run_limit() != usize::MAX || self.ctx.config.weight_units.is_some())
         {
-            if self.runner.kind() != "t3" {
+            let Some(host) = self.interactive_host.as_ref() else {
+                self.running = Some(device::Running::default());
+                return;
+            };
+            if self.runner.kind() != host.kind() {
                 self.running = Some(device::Running::default());
                 return;
             }
-            let running = device::running_threads(&*self.t3, &self.ctx.config).await;
+            let running = device::running_sessions(host.as_ref(), &self.ctx.config).await;
             if let Some(unknown) = running.unknown() {
                 tracing::warn!("{unknown}; the dispatcher starts nothing in this pass");
             }
@@ -999,6 +1073,7 @@ impl<T: T3 + 'static> Daemon<T> {
             &new.server,
             &new.device,
             &new.t3_bin,
+            &new.interactive_host,
             &new.thread_model,
             &new.judge_model,
             &new.judge_models,
@@ -1006,12 +1081,13 @@ impl<T: T3 + 'static> Daemon<T> {
             &current.server,
             &current.device,
             &current.t3_bin,
+            &current.interactive_host,
             &current.thread_model,
             &current.judge_model,
             &current.judge_models,
         ) {
             tracing::warn!(
-                "{} changes server, device, t3_bin, thread_model, judge_model or judge_models: restart board watch to apply them",
+                "{} changes server, device, t3_bin, interactive_host, thread_model, judge_model or judge_models: restart board watch to apply them",
                 path.display()
             );
         }
@@ -1201,21 +1277,26 @@ impl<T: T3 + 'static> Daemon<T> {
         // `self.running` is an empty placeholder), using canonical `interactive:t3:<thread>`
         // ids so passive `hook.sock` rows for non-T3 runtimes (`claude:`, `codex:`,
         // `opencode:`, `antigravity:`) are preserved (`agent-board-689`).
-        if self.runner.kind() == "t3" && self.running.is_some() && self.load_unknown().is_none() {
+        if let Some(host) = self.interactive_host.as_ref()
+            && self.runner.kind() == host.kind()
+            && self.running.is_some()
+            && self.load_unknown().is_none()
+        {
+            let src = host.agent_source().as_str();
             let interactive: Vec<ResourceEntry> = self
                 .other_turns()
                 .into_iter()
                 .map(|thread| ResourceEntry {
-                    entry_id: format!("interactive:t3:{thread}"),
+                    entry_id: format!("interactive:{src}:{thread}"),
                     origin: ResourceOrigin::Interactive,
-                    agent_id: Some(format!("t3:{thread}")),
+                    agent_id: Some(format!("{src}:{thread}")),
                     run_id: None,
                     cost_units: device::STANDARD_RUN_UNITS,
                     updated_at: now,
                 })
                 .collect();
             if let Err(err) = self.db.replace_t3_interactive_resources(&interactive) {
-                tracing::warn!("syncing T3 interactive resource_ledger entries: {err:#}");
+                tracing::warn!("syncing interactive resource_ledger entries: {err:#}");
             }
         }
     }
@@ -1337,8 +1418,11 @@ impl<T: T3 + 'static> Daemon<T> {
         if self.heartbeat_unsupported {
             return Ok(false);
         }
-        if self.runner.kind() == "t3" && self.runners.get("t3").is_some() {
-            let running = device::running_threads(&*self.t3, &self.ctx.config).await;
+        if let Some(host) = self.interactive_host.as_ref()
+            && self.runner.kind() == host.kind()
+            && self.runners.get(host.kind()).is_some()
+        {
+            let running = device::running_sessions(host.as_ref(), &self.ctx.config).await;
             self.running = Some(running);
             self.sync_t3_hold_warning(now);
         }
@@ -1656,10 +1740,18 @@ impl<T: T3 + 'static> Daemon<T> {
             }
             return (runner, handle);
         }
-        let kind = match agent.source() {
-            AgentSource::T3 => "t3",
-            AgentSource::Antigravity => "acp",
-            _ => self.runner.kind(),
+        let kind = if let Some(host) = self
+            .interactive_host
+            .as_ref()
+            .filter(|h| agent.source() == h.agent_source())
+        {
+            host.kind()
+        } else {
+            match agent.source() {
+                AgentSource::T3 => "t3",
+                AgentSource::Antigravity => "acp",
+                _ => self.runner.kind(),
+            }
         };
         let runner = self
             .runners
@@ -1715,10 +1807,16 @@ impl<T: T3 + 'static> Daemon<T> {
         agent: &AgentId,
         project: Option<&Path>,
     ) -> Result<RunnerStatus> {
-        if agent.source() == AgentSource::T3 && self.runner.kind() != "t3" {
-            let thread = agent.native();
-            return match tokio::time::timeout(self.timing.thread_check, self.t3.thread_info(thread))
-                .await
+        if let Some(host) = self.interactive_host.as_ref()
+            && agent.source() == host.agent_source()
+            && self.runner.kind() != host.kind()
+        {
+            let session_id = agent.native();
+            return match tokio::time::timeout(
+                self.timing.thread_check,
+                host.session_info(session_id),
+            )
+            .await
             {
                 Ok(Ok(Some(info))) => Ok(RunnerStatus {
                     state: if info.archived {
@@ -1743,7 +1841,7 @@ impl<T: T3 + 'static> Daemon<T> {
                     runs: None,
                 }),
                 Ok(Err(err)) => Err(err),
-                Err(_) => Err(TimedOut(format!("t3 status {thread}")).into()),
+                Err(_) => Err(TimedOut(format!("{} status {session_id}", host.kind())).into()),
             };
         }
         self.thread_status(agent.native(), project).await
@@ -1764,7 +1862,7 @@ impl<T: T3 + 'static> Daemon<T> {
             // wakes them too (`agent-board-619`).
             if let Some(stop) = event.payload.get("stop").filter(|v| v.is_object())
                 && let Ok(agent) = event.actor.parse::<AgentId>()
-                && agent.source() == AgentSource::T3
+                && self.matches_interactive_host_source(agent.source())
             {
                 let same_device = stop
                     .get("device")
@@ -1925,7 +2023,9 @@ impl<T: T3 + 'static> Daemon<T> {
                 let (Some(ask), Some(asker)) = (event.payload["id"].as_i64(), asker) else {
                     return false;
                 };
-                if asker.source() == self.runner_source() || asker.source() == AgentSource::T3 {
+                if asker.source() == self.runner_source()
+                    || self.matches_interactive_host_source(asker.source())
+                {
                     return false;
                 }
                 let check_gone = asker.source() != AgentSource::Dispatch;
@@ -2303,13 +2403,24 @@ pub async fn run(home: Home, once: bool) -> Result<()> {
     // Listen first, so a stop during start-up is handled once the loop runs.
     let mut shutdown = Shutdown::listen()?;
     let ctx = Ctx::load(home, None, Some(crate::client::REQUEST_TIMEOUT))?;
-    let t3_cli = T3Cli::locate(ctx.config.t3_bin.as_deref());
-    tracing::info!(
-        "watching as device {} with {} (persistent local /mcp client with CLI fallback)",
-        ctx.device,
-        t3_cli.bin.display()
-    );
-    let t3 = T3Mcp::new(t3_cli);
+    let attached_t3 = crate::interactive_host::t3::resolve_t3_for_watch(&ctx.config);
+    let interactive_host: Option<Arc<dyn InteractiveHost>> =
+        attached_t3.as_ref().map(|(_, host)| Arc::clone(host));
+    let interactive_runner: Option<Arc<dyn Runner>> = attached_t3.as_ref().map(|(t3, _)| {
+        Arc::new(T3Runner::new(Arc::new(t3.clone()), ctx.home.clone())) as Arc<dyn Runner>
+    });
+    if let Some(host) = &interactive_host {
+        tracing::info!(
+            "watching as device {} with interactive host `{}`",
+            ctx.device,
+            host.kind()
+        );
+    } else {
+        tracing::info!(
+            "watching as device {} without interactive host (pure ACP / headless mode)",
+            ctx.device
+        );
+    }
     // Hooks of this home reach the server through the relay while the daemon runs; without
     // it they call the server directly, so a relay that cannot start costs only speed.
     let drain = Arc::new(crate::relay::DrainControl::new());
@@ -2327,7 +2438,7 @@ pub async fn run(home: Home, once: bool) -> Result<()> {
             ctx.client.clone(),
             ctx.device.clone(),
             rx.clone(),
-            t3.clone(),
+            interactive_host.clone(),
             shutdown.clone(),
             Arc::clone(&reachability),
         );
@@ -2359,11 +2470,12 @@ pub async fn run(home: Home, once: bool) -> Result<()> {
             device::FALLBACK_RUNS
         );
     }
-    let mut daemon = Daemon::new(ctx, t3.clone())
-        .with_default_run_limit(device::default_run_limit(host_memory))
-        .with_host_memory(host_memory)
-        .with_drain_control(drain)
-        .with_reachability(reachability);
+    let mut daemon =
+        Daemon::new_with_interactive_host(ctx, interactive_host.clone(), interactive_runner)
+            .with_default_run_limit(device::default_run_limit(host_memory))
+            .with_host_memory(host_memory)
+            .with_drain_control(drain)
+            .with_reachability(reachability);
     daemon.config_tx = config_tx;
     daemon.usage_source = usage_source;
     // Probe `/healthz` for initial cursor (when missing) and `dispatch-claim-v1` capability.
@@ -2377,7 +2489,9 @@ pub async fn run(home: Home, once: bool) -> Result<()> {
             }
         }
         Err(err) if daemon.state.last_seq.is_none() => {
-            t3.shutdown().await;
+            if let Some(host) = &interactive_host {
+                host.shutdown().await;
+            }
             return Err(err);
         }
         Err(err) => {
@@ -2399,7 +2513,9 @@ pub async fn run(home: Home, once: bool) -> Result<()> {
             daemon.save()
         }
         .await;
-        t3.shutdown().await;
+        if let Some(host) = &interactive_host {
+            host.shutdown().await;
+        }
         return once_res;
     }
     let result = daemon.follow(&mut shutdown).await;
@@ -2409,7 +2525,9 @@ pub async fn run(home: Home, once: bool) -> Result<()> {
     if let Some(report_task) = report_task {
         let _ = tokio::time::timeout(Duration::from_secs(2), report_task).await;
     }
-    t3.shutdown().await;
+    if let Some(host) = &interactive_host {
+        host.shutdown().await;
+    }
     result
 }
 
@@ -2516,7 +2634,7 @@ impl Drop for DrainAttachedGuard {
     }
 }
 
-impl<T: T3 + 'static> Daemon<T> {
+impl Daemon {
     /// Reconciles at once, then follows the event stream, flushing, heartbeating and
     /// reconciling on their ticks, also while the stream is down, until `shutdown` asks it
     /// to stop. Each step races the request to stop, so a step that waits on a server or
@@ -2589,6 +2707,7 @@ impl<T: T3 + 'static> Daemon<T> {
                             drain_poll_tick.reset();
                         }
                         was_draining = draining;
+                        let has_interactive_host = self.interactive_host.is_some();
                         let step = tokio::select! {
                             item = stream.next() => match item {
                                 // The delay resets only after a stable connection (below),
@@ -2609,7 +2728,7 @@ impl<T: T3 + 'static> Daemon<T> {
                             () = drain_notify.notified() => Step::DrainCheck,
                             _ = drain_poll_tick.tick(), if draining => Step::DrainPoll,
                             _ = flush_tick.tick() => Step::Flush,
-                            _ = local_t3_sync_tick.tick() => Step::LocalT3Sync,
+                            _ = local_t3_sync_tick.tick(), if has_interactive_host => Step::LocalT3Sync,
                             _ = reconcile_tick.tick() => Step::Reconcile,
                             _ = heartbeat_tick.tick() => Step::Heartbeat,
                             () = shutdown.wait() => return self.stop().await,
@@ -2664,6 +2783,7 @@ impl<T: T3 + 'static> Daemon<T> {
                     drain_poll_tick.reset();
                 }
                 was_draining = draining;
+                let has_interactive_host = self.interactive_host.is_some();
                 let step = tokio::select! {
                     () = &mut reopen => break,
                     () = &mut recovery_wait => {
@@ -2673,7 +2793,7 @@ impl<T: T3 + 'static> Daemon<T> {
                     () = drain_notify.notified() => Step::DrainCheck,
                     _ = drain_poll_tick.tick(), if draining => Step::DrainPoll,
                     _ = flush_tick.tick() => Step::Flush,
-                    _ = local_t3_sync_tick.tick() => Step::LocalT3Sync,
+                    _ = local_t3_sync_tick.tick(), if has_interactive_host => Step::LocalT3Sync,
                     _ = reconcile_tick.tick() => Step::Reconcile,
                     _ = heartbeat_tick.tick() => Step::Heartbeat,
                     () = shutdown.wait() => return self.stop().await,
