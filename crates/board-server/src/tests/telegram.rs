@@ -2568,17 +2568,37 @@ async fn schedule_alerts_retry_failed_sends_paginate_long_lists_and_replay_on_re
         "update_id": 2,
         "message": { "message_id": 2, "chat": { "id": 9999, "type": "private" }, "text": format!("/start {replace_code}") }
     }));
-    // Wait for "Paired..." + the first page sent to chat 9999.
-    let sent = fake.wait("sendMessage", 5).await;
-    assert_eq!(sent[4]["chat_id"], 9999);
+    // `poll_loop` ("Paired...") and `alert_loop` (replayed paginated schedule alerts) send
+    // concurrently once `redeem` commits, so the three messages to chat 9999 may arrive in
+    // any interleaved order (while the two alert pages stay ordered relative to each other).
+    let sent = fake.wait("sendMessage", 6).await;
+    let replayed = &sent[3..];
     assert!(
-        sent[4]["text"]
-            .as_str()
-            .unwrap()
-            .starts_with("Scheduled jobs: 20 jobs failing or overdue"),
-        "{}",
-        sent[4]["text"]
+        replayed.iter().all(|m| m["chat_id"] == 9999),
+        "expected all post-re-pair messages to go to chat 9999: {replayed:?}"
     );
+    assert!(
+        replayed
+            .iter()
+            .any(|m| m["text"].as_str().is_some_and(|t| t.starts_with("Paired"))),
+        "expected Paired confirmation for chat 9999: {replayed:?}"
+    );
+    let replayed_alerts: Vec<&str> = replayed
+        .iter()
+        .filter_map(|m| m["text"].as_str())
+        .filter(|text| text.starts_with("Scheduled jobs: "))
+        .collect();
+    assert_eq!(
+        replayed_alerts.len(),
+        2,
+        "expected both paginated schedule alert pages for chat 9999: {replayed:?}"
+    );
+    assert!(
+        replayed_alerts[0].starts_with("Scheduled jobs: 20 jobs failing or overdue"),
+        "{}",
+        replayed_alerts[0]
+    );
+    assert_eq!(notifier.sent_after_check(&fake).await.len(), 6);
 }
 
 fn t3_hold_after() -> TimeDelta {
