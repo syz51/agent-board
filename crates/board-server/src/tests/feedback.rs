@@ -1424,7 +1424,18 @@ async fn api_errors_record_target_task_id_without_changing_signature_hash() {
     t.fail("GET", "/v1/boards/no-such-board", Some(A), None)
         .await;
     t.fail("GET", "/v1/asks/999", Some(A), None).await;
-    t.fail("DELETE", "/v1/leases/999", Some(A), None).await;
+    let lease_id = t
+        .ok(
+            "POST",
+            "/v1/leases",
+            Some(A),
+            Some(json!({ "agent": A, "repo": super::REPO, "globs": ["src/lib.rs"] })),
+        )
+        .await["leases"][0]["id"]
+        .as_i64()
+        .unwrap();
+    t.fail("DELETE", &format!("/v1/leases/{lease_id}"), Some(B), None)
+        .await;
 
     // All four `task ID does not exist` hits cluster into one signature matching the
     // pre-existing hash formula (task id is excluded from the signature hash).
@@ -1460,7 +1471,7 @@ async fn api_errors_record_target_task_id_without_changing_signature_hash() {
         ("POST /v1/tasks", "not_found"),
         ("GET /v1/boards/{slug}", "not_found"),
         ("GET /v1/asks/{id}", "not_found"),
-        ("DELETE /v1/leases/{id}", "not_found"),
+        ("DELETE /v1/leases/{id}", "forbidden"),
     ] {
         let row = find_route(route, code, "");
         assert_eq!(row["tasks"], json!([]), "{route} must not record a task id");
