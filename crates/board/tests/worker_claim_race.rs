@@ -229,6 +229,9 @@ async fn register_agent(client: &Client, id: &str, device: &str, role: AgentRole
             cwd: None,
             native_ids: BTreeMap::new(),
             forked_from: None,
+
+            parent_agent: None,
+            wakeable: None,
         })
         .await
         .unwrap();

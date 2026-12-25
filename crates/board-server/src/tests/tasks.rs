@@ -13332,3 +13332,66 @@ async fn claim_refused_while_managed_worker_run_is_active_and_allows_assigned_wo
     assert!(refusals[4].2.contains(&prop_run_id) && refusals[4].3 == "refused");
     assert!(refusals[5].2.contains(&stale_run_id) && refusals[5].3 == "take_refused");
 }
+
+#[tokio::test]
+async fn non_t3_delegating_grandparent_stands_in_for_idle_child_via_parent_agent() {
+    let t = T::new();
+    let grandparent = "herder:gp";
+    let parent = "acp:parent";
+    let child = "pi:child";
+
+    t.ok(
+        "POST",
+        "/v1/agents",
+        Some(grandparent),
+        Some(json!({
+            "id": grandparent,
+            "runtime": "herder",
+            "device": "mac",
+            "repo": REPO,
+        })),
+    )
+    .await;
+    for (id, runtime, up) in [(parent, "acp", grandparent), (child, "pi", parent)] {
+        t.ok(
+            "POST",
+            "/v1/agents",
+            Some(id),
+            Some(json!({
+                "id": id,
+                "runtime": runtime,
+                "device": "mac",
+                "repo": REPO,
+                "parent_agent": up,
+            })),
+        )
+        .await;
+    }
+
+    t.board("factory", &[REPO]).await;
+    let id = t.task(child, "factory", "Delegated non-T3 task").await;
+    assert!(t.claim(child, &id).await.0.is_success());
+
+    // Child goes idle -> grandparent (two hops up parent_agent) stands in with stand_in=true.
+    t.ok(
+        "POST",
+        &format!("/v1/agents/{}/state", child.replace(':', "%3A")),
+        Some(child),
+        Some(json!({ "state": "idle" })),
+    )
+    .await;
+    let (status, taken) = t
+        .call(
+            "POST",
+            &format!("/v1/tasks/{id}/take"),
+            Some(grandparent),
+            Some(json!({
+                "agent": grandparent,
+                "reason": "standing in for idle child",
+                "stand_in": true,
+            })),
+        )
+        .await;
+    assert_eq!(status.as_u16(), 200, "{taken}");
+    assert_eq!(taken["owner"], grandparent);
+}

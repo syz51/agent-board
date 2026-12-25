@@ -74,6 +74,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0056_withdraw_asks_on_closed_tasks.sql"),
     include_str!("../migrations/0057_task_is_proposal.sql"),
     include_str!("../migrations/0058_board_deploy_mode.sql"),
+    include_str!("../migrations/0059_agent_parent_wakeable_and_harness_holds.sql"),
 ];
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -462,7 +463,7 @@ pub(crate) fn open_read_only(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-fn configure(conn: &Connection, cache_kib: u32) -> Result<()> {
+pub(crate) fn configure(conn: &Connection, cache_kib: u32) -> Result<()> {
     conn.busy_timeout(BUSY_TIMEOUT)?;
     conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
     if cache_kib > 0 {

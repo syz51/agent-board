@@ -1314,6 +1314,7 @@ impl<T: T3 + 'static> Daemon<T> {
             repos: self.available_repos(now),
             protocol_features: device::effective_protocol_features(&self.ctx.config),
             t3_list_holds: self.current_t3_list_holds(),
+            harness_list_holds: None,
         }
     }
 

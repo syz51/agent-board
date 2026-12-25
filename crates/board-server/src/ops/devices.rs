@@ -2,8 +2,8 @@ use std::collections::HashMap;
 
 use board_proto::{
     AdminUpdateDevice, AgentId, BoardSlug, DeviceCapacity, DeviceEntry, DeviceHeartbeat,
-    DeviceName, DeviceRole, DeviceStatus, DeviceStatusSource, DeviceToken, EventType, T3ListHold,
-    Taint, TaintEffect, TaskId, TaskStatus,
+    DeviceName, DeviceRole, DeviceStatus, DeviceStatusSource, DeviceToken, EventType,
+    HarnessListHold, T3ListHold, Taint, TaintEffect, TaskId, TaskStatus,
 };
 use rusqlite::{OptionalExtension, Row, params};
 
@@ -24,12 +24,14 @@ const DEVICE_RUNNERS_MAX: usize = 32;
 const DEVICE_REPOS_MAX: usize = 200;
 /// Most protocol features one device heartbeat may advertise.
 const DEVICE_FEATURES_MAX: usize = 32;
-/// Most T3 list-hold entries one device heartbeat may report.
-const DEVICE_T3_HOLDS_MAX: usize = 200;
-/// Maximum characters for a T3 list-hold project name/path.
-const DEVICE_T3_HOLD_PROJECT_MAX: usize = 512;
-/// Maximum characters for a T3 list-hold error message.
-const DEVICE_T3_HOLD_ERROR_MAX: usize = 1024;
+/// Most harness list-hold entries one device heartbeat may report.
+const DEVICE_HARNESS_HOLDS_MAX: usize = 200;
+/// Maximum characters for a harness list-hold harness name.
+const DEVICE_HOLD_HARNESS_MAX: usize = 32;
+/// Maximum characters for a harness list-hold project name/path.
+const DEVICE_HOLD_PROJECT_MAX: usize = 512;
+/// Maximum characters for a harness list-hold error message.
+const DEVICE_HOLD_ERROR_MAX: usize = 1024;
 /// Bounds on `DeviceCapacity::weight_units` and `free_units`.
 const DEVICE_UNITS_MAX: u32 = 10_000;
 /// Bounds on `DeviceEntry::preference`.
@@ -416,10 +418,10 @@ pub(crate) fn validate_heartbeat(mut req: DeviceHeartbeat) -> Result<DeviceHeart
         64,
     )?;
     if let Some(holds) = req.t3_list_holds.take() {
-        if holds.len() > DEVICE_T3_HOLDS_MAX {
+        if holds.len() > DEVICE_HARNESS_HOLDS_MAX {
             return Err(invalid(
-                format!("a device may report at most {DEVICE_T3_HOLDS_MAX} t3_list_holds"),
-                format!("send at most {DEVICE_T3_HOLDS_MAX} t3_list_holds entries"),
+                format!("a device may report at most {DEVICE_HARNESS_HOLDS_MAX} t3_list_holds"),
+                format!("send at most {DEVICE_HARNESS_HOLDS_MAX} t3_list_holds entries"),
             ));
         }
         let mut clean: Vec<T3ListHold> = Vec::with_capacity(holds.len());
@@ -427,10 +429,10 @@ pub(crate) fn validate_heartbeat(mut req: DeviceHeartbeat) -> Result<DeviceHeart
             let project = check_t3_hold_text(
                 "t3_list_holds.project",
                 &hold.project,
-                DEVICE_T3_HOLD_PROJECT_MAX,
+                DEVICE_HOLD_PROJECT_MAX,
             )?;
             let error =
-                check_t3_hold_text("t3_list_holds.error", &hold.error, DEVICE_T3_HOLD_ERROR_MAX)?;
+                check_t3_hold_text("t3_list_holds.error", &hold.error, DEVICE_HOLD_ERROR_MAX)?;
             if let Some(existing) = clean.iter_mut().find(|h| h.project == project) {
                 existing.error = error;
             } else {
@@ -439,7 +441,60 @@ pub(crate) fn validate_heartbeat(mut req: DeviceHeartbeat) -> Result<DeviceHeart
         }
         req.t3_list_holds = Some(clean);
     }
+    if let Some(holds) = req.harness_list_holds.take() {
+        if holds.len() > DEVICE_HARNESS_HOLDS_MAX {
+            return Err(invalid(
+                format!(
+                    "a device may report at most {DEVICE_HARNESS_HOLDS_MAX} harness_list_holds"
+                ),
+                format!("send at most {DEVICE_HARNESS_HOLDS_MAX} harness_list_holds entries"),
+            ));
+        }
+        let mut clean: Vec<HarnessListHold> = Vec::with_capacity(holds.len());
+        for hold in holds {
+            let harness = check_hold_harness(&hold.harness)?;
+            let project = check_t3_hold_text(
+                "harness_list_holds.project",
+                &hold.project,
+                DEVICE_HOLD_PROJECT_MAX,
+            )?;
+            let error = check_t3_hold_text(
+                "harness_list_holds.error",
+                &hold.error,
+                DEVICE_HOLD_ERROR_MAX,
+            )?;
+            if let Some(existing) = clean
+                .iter_mut()
+                .find(|h| h.harness == harness && h.project == project)
+            {
+                existing.error = error;
+            } else {
+                clean.push(HarnessListHold {
+                    harness,
+                    project,
+                    error,
+                });
+            }
+        }
+        req.harness_list_holds = Some(clean);
+    }
     Ok(req)
+}
+
+fn check_hold_harness(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty()
+        || trimmed.len() > DEVICE_HOLD_HARNESS_MAX
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    {
+        return Err(invalid(
+            format!("harness_list_holds.harness {raw:?} is invalid"),
+            "send a 1-32 char lowercase harness name (a-z, 0-9, -, _), such as t3, herder, or pi",
+        ));
+    }
+    Ok(trimmed)
 }
 
 /// Creates a device and returns its token, shown once. A revoked name may be reused.
@@ -487,7 +542,7 @@ pub(crate) fn create(
         ],
     )?;
     cx.db.execute(
-        "DELETE FROM telegram_t3_holds WHERE device = ?1",
+        "DELETE FROM telegram_harness_holds WHERE device = ?1",
         [name.as_str()],
     )?;
     Ok(DeviceToken {
@@ -598,13 +653,43 @@ pub(crate) fn heartbeat(
             "GET /v1/devices lists the active devices",
         ));
     }
-    if let Some(holds) = req.t3_list_holds {
+    if let Some(holds) = req.harness_list_holds {
         let now = cx.now_ms();
         for hold in &holds {
             cx.db.execute(
-                "INSERT INTO telegram_t3_holds (device, project, error, since, last_seen, sent_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?4, NULL) \
-                 ON CONFLICT (device, project) DO UPDATE SET \
+                "INSERT INTO telegram_harness_holds \
+                 (device, harness, project, error, since, last_seen, sent_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5, NULL) \
+                 ON CONFLICT (device, harness, project) DO UPDATE SET \
+                   error = excluded.error, \
+                   last_seen = excluded.last_seen",
+                params![name.as_str(), hold.harness, hold.project, hold.error, now],
+            )?;
+        }
+        let kept: Vec<(&str, &str)> = holds
+            .iter()
+            .map(|h| (h.harness.as_str(), h.project.as_str()))
+            .collect();
+        cx.db.execute(
+            "DELETE FROM telegram_harness_holds WHERE device = ?1 \
+             AND NOT EXISTS ( \
+               SELECT 1 FROM json_each(?2) j \
+               WHERE json_extract(j.value, '$[0]') = harness \
+                 AND json_extract(j.value, '$[1]') = project \
+             )",
+            params![
+                name.as_str(),
+                serde_json::to_string(&kept).expect("pairs serialize")
+            ],
+        )?;
+    } else if let Some(holds) = req.t3_list_holds {
+        let now = cx.now_ms();
+        for hold in &holds {
+            cx.db.execute(
+                "INSERT INTO telegram_harness_holds \
+                 (device, harness, project, error, since, last_seen, sent_at) \
+                 VALUES (?1, 't3', ?2, ?3, ?4, ?4, NULL) \
+                 ON CONFLICT (device, harness, project) DO UPDATE SET \
                    error = excluded.error, \
                    last_seen = excluded.last_seen",
                 params![name.as_str(), hold.project, hold.error, now],
@@ -612,7 +697,7 @@ pub(crate) fn heartbeat(
         }
         let kept: Vec<&str> = holds.iter().map(|h| h.project.as_str()).collect();
         cx.db.execute(
-            "DELETE FROM telegram_t3_holds WHERE device = ?1 \
+            "DELETE FROM telegram_harness_holds WHERE device = ?1 AND harness = 't3' \
              AND project NOT IN (SELECT value FROM json_each(?2))",
             params![
                 name.as_str(),
@@ -913,7 +998,7 @@ pub(crate) fn revoke(cx: &mut Ctx<'_>, name: &DeviceName) -> Result<()> {
         ));
     }
     cx.db.execute(
-        "DELETE FROM telegram_t3_holds WHERE device = ?1",
+        "DELETE FROM telegram_harness_holds WHERE device = ?1",
         [name.as_str()],
     )?;
     Ok(())

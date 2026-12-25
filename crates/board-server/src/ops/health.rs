@@ -302,11 +302,12 @@ pub(crate) fn validate_schedules_report(mut req: PostHostSchedules) -> Result<Po
                 || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
                 || !(trimmed.starts_with("https://")
                     || trimmed.starts_with("t3://")
+                    || trimmed.starts_with("t3-thread://")
                     || (trimmed.starts_with('/') && !trimmed.starts_with("//")))
             {
                 return Err(invalid(
                     format!("job {:?} deep_link {trimmed:?} is invalid", job.id),
-                    "send deep_link starting with https://, t3://, or / without whitespace",
+                    "send deep_link starting with https://, t3://, t3-thread://, or / without whitespace",
                 ));
             } else {
                 job.deep_link = Some(trimmed.to_owned());

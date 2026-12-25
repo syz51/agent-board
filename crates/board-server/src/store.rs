@@ -870,7 +870,7 @@ pub(crate) fn list_boards(cx: &Ctx<'_>) -> Result<Vec<Board>> {
 // Agents
 
 const AGENT_COLUMNS: &str = "id, handle, runtime, device, role, title, repo, branch, cwd, \
-     native_ids, forked_from, state, paused_until, last_seen, created_at";
+     native_ids, forked_from, state, paused_until, last_seen, created_at, parent_agent, wakeable";
 
 fn agent_row(r: &Row<'_>) -> rusqlite::Result<Agent> {
     Ok(Agent {
@@ -888,6 +888,11 @@ fn agent_row(r: &Row<'_>) -> rusqlite::Result<Agent> {
             .get::<_, Option<String>>(10)?
             .map(|f| parse_id(&f))
             .transpose()?,
+        parent_agent: r
+            .get::<_, Option<String>>(15)?
+            .map(|p| parse_id(&p))
+            .transpose()?,
+        wakeable: Some(r.get::<_, bool>(16)?),
         state: parse_enum(&r.get::<_, String>(11)?)?,
         paused_until: r.get::<_, Option<i64>>(12)?.map(ts),
         boards: Vec::new(),

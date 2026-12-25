@@ -3768,3 +3768,198 @@ async fn ended_antigravity_sessions_leave_snapshot_peers_and_revive_back_to_runn
         "revived antigravity peer must return as running:\n{snap_revived}"
     );
 }
+
+#[tokio::test]
+async fn generic_parent_agent_drives_held_by_and_delegate_at_work_for_non_t3_harnesses() {
+    let t = T::new();
+    let root = "herder:coord-1";
+    let child = "acp:worker-1";
+    let grandchild = "pi:sub-1";
+
+    t.ok(
+        "POST",
+        "/v1/agents",
+        Some(root),
+        Some(json!({
+            "id": root,
+            "runtime": "herder",
+            "device": "mac",
+            "repo": REPO,
+        })),
+    )
+    .await;
+    for (id, runtime, parent) in [(child, "acp", root), (grandchild, "pi", child)] {
+        t.ok(
+            "POST",
+            "/v1/agents",
+            Some(id),
+            Some(json!({
+                "id": id,
+                "runtime": runtime,
+                "device": "mac",
+                "repo": REPO,
+                "parent_agent": parent,
+            })),
+        )
+        .await;
+    }
+
+    t.board("factory", &[REPO]).await;
+    let task_id = t.task(root, "factory", "Non-T3 delegated work").await;
+    assert!(t.claim(root, &task_id).await.0.is_success());
+
+    // 1. DELEGATE_AT_WORK: root and child go idle while non-T3 grandchild keeps running.
+    set_state(&t, root, "idle").await;
+    set_state(&t, child, "idle").await;
+    t.advance(TimeDelta::minutes(25));
+    set_state(&t, grandchild, "running").await;
+    t.advance(TimeDelta::minutes(10));
+    assert_eq!(
+        sweep_idle_doing(&t),
+        0,
+        "running non-T3 grandchild must suppress idle_doing via parent_agent"
+    );
+
+    // Once grandchild goes idle past doing_idle_secs, idle_doing announces.
+    set_state(&t, grandchild, "idle").await;
+    t.advance(TimeDelta::minutes(35));
+    assert_eq!(sweep_idle_doing(&t), 1);
+
+    // 2. HELD_BY: pausing `factory` holds not only root, but also child and grandchild via parent_agent.
+    t.ok(
+        "PATCH",
+        "/v1/boards/factory",
+        None,
+        Some(json!({ "status": "paused" })),
+    )
+    .await;
+    for id in [root, child, grandchild] {
+        let snap = snapshot(&t, id, "kind=full").await;
+        assert_eq!(
+            snap["held_by"],
+            json!(["factory"]),
+            "{id} must be held when ancestor owns doing task on paused board: {snap}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn idle_notice_for_uses_explicit_wakeable_flag_instead_of_t3_source() {
+    let t = T::new();
+    let coord = "herder:coord";
+    let wakeable_non_t3 = "herder:wake-worker";
+    let unwakeable_t3 = "t3:nowake-worker";
+
+    t.ok(
+        "POST",
+        "/v1/agents",
+        Some(coord),
+        Some(json!({
+            "id": coord,
+            "runtime": "herder",
+            "device": "mac",
+            "role": "coordinator",
+            "repo": REPO,
+        })),
+    )
+    .await;
+    t.ok(
+        "POST",
+        "/v1/agents",
+        Some(wakeable_non_t3),
+        Some(json!({
+            "id": wakeable_non_t3,
+            "runtime": "herder",
+            "device": "mac",
+            "repo": REPO,
+            "wakeable": true,
+        })),
+    )
+    .await;
+    t.ok(
+        "POST",
+        "/v1/agents",
+        Some(unwakeable_t3),
+        Some(json!({
+            "id": unwakeable_t3,
+            "runtime": "claude",
+            "device": "mac",
+            "repo": REPO,
+            "wakeable": false,
+        })),
+    )
+    .await;
+
+    t.board("factory", &[REPO]).await;
+    let (s, v) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/factory",
+            Some(json!({ "autopilot": true, "parallel_tasks": 2 })),
+        )
+        .await;
+    assert!(s.is_success(), "{s} {v}");
+    t.ok(
+        "POST",
+        "/v1/boards/factory/coordinator",
+        Some(coord),
+        Some(json!({ "agent": coord, "device": "mac", "ttl_secs": 7200 })),
+    )
+    .await;
+
+    let wake_task = t.task(coord, "factory", "Wakeable herder task").await;
+    let nowake_task = t.task(coord, "factory", "Non-wakeable T3 task").await;
+    assert!(t.claim(wakeable_non_t3, &wake_task).await.0.is_success());
+    assert!(t.claim(unwakeable_t3, &nowake_task).await.0.is_success());
+    set_state(&t, wakeable_non_t3, "idle").await;
+    set_state(&t, unwakeable_t3, "idle").await;
+    // Prime coordinator cursor.
+    let _ = snapshot(&t, coord, "kind=full").await;
+
+    // At 1x doing_idle_secs (31m):
+    // - unwakeable T3 agent IS immediately surfaced to coordinator.
+    // - wakeable non-T3 agent is NOT surfaced to coordinator yet (owner gets first turn).
+    t.advance(TimeDelta::minutes(31));
+    t.ok(
+        "POST",
+        "/v1/boards/factory/coordinator",
+        Some(coord),
+        Some(json!({ "agent": coord, "device": "mac" })),
+    )
+    .await;
+    assert_eq!(sweep_idle_doing(&t), 2);
+    let snap_1x = text(&snapshot(&t, coord, "kind=delta").await).to_owned();
+    assert!(
+        snap_1x.contains(&nowake_task),
+        "non-wakeable T3 owner should alert coordinator at 1x:\n{snap_1x}"
+    );
+    assert!(
+        !snap_1x.contains(&wake_task),
+        "wakeable non-T3 owner should wait until 2x before alerting coordinator:\n{snap_1x}"
+    );
+
+    // Release nowake_task so the 2x delta snapshot carries only wake_task's alert.
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{nowake_task}/release"),
+        Some(unwakeable_t3),
+        Some(json!({ "agent": unwakeable_t3 })),
+    )
+    .await;
+
+    // At 2x doing_idle_secs (61m): wakeable non-T3 agent now alerts coordinator too.
+    t.advance(TimeDelta::minutes(30));
+    t.ok(
+        "POST",
+        "/v1/boards/factory/coordinator",
+        Some(coord),
+        Some(json!({ "agent": coord, "device": "mac" })),
+    )
+    .await;
+    assert_eq!(sweep_idle_doing(&t), 1);
+    let snap_2x = text(&snapshot(&t, coord, "kind=delta").await).to_owned();
+    assert!(
+        snap_2x.contains(&wake_task),
+        "wakeable non-T3 owner should alert coordinator at 2x:\n{snap_2x}"
+    );
+}

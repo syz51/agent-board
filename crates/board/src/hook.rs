@@ -4720,6 +4720,11 @@ impl Hook<'_> {
         if let Some(parent) = &parent {
             native.insert("t3_parent".to_owned(), parent.clone());
         }
+        let parent_agent = parent
+            .as_deref()
+            .and_then(|p| format!("t3:{p}").parse::<board_proto::AgentId>().ok())
+            .or_else(|| crate::identity::resolve_parent_agent(|k| std::env::var(k).ok()))
+            .filter(|p| p != &self.agent);
         if let Some(link) = facts.and_then(|f| f.link.clone()) {
             native.insert("t3_link".to_owned(), link);
         }
@@ -4741,6 +4746,8 @@ impl Hook<'_> {
                 cwd,
                 native_ids: native,
                 forked_from: None,
+                parent_agent,
+                wakeable: None,
             })
             .await?;
         self.registered = true;

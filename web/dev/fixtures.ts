@@ -142,6 +142,8 @@ export function createFixtures(now: number): Fixtures {
     cwd: null,
     native_ids: {},
     forked_from: null,
+    parent_agent: null,
+    wakeable: null,
     paused_until: null,
     boards: ["factory"],
     created_at: ago(3 * day),

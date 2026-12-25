@@ -4,6 +4,7 @@ import { describe, expect, test } from "vite-plus/test";
 import { DevState } from "../../dev/state.ts";
 import { renderRoute } from "../../test/render.tsx";
 import { queries } from "../live/query.ts";
+import { safeJobLink } from "./schedules.tsx";
 
 const now = Date.parse("2026-11-06T12:00:00Z");
 const state = new DevState(() => now);
@@ -53,5 +54,31 @@ describe("SchedulesScreen", () => {
 
     // Strict CSP compliance
     expect(container.querySelectorAll("[style]").length).toBe(0);
+  });
+
+  test("safeJobLink preserves T3 links and generalizes non-T3 interactive harness links", () => {
+    const bases = new Map([["env-1", "https://t3.example/threads/"]]);
+    expect(safeJobLink("t3://thread/abc", bases)).toEqual({
+      href: "t3://thread/abc",
+      label: "Open in T3 Code",
+    });
+    expect(safeJobLink("t3-thread://v2/env-1/mcp:abc", bases)).toEqual({
+      href: "https://t3.example/threads/env-1/mcp%3Aabc",
+      label: "Open in T3 Code",
+    });
+    expect(safeJobLink("https://t3.example/threads/env-1/thread-1", bases)).toEqual({
+      href: "https://t3.example/threads/env-1/thread-1",
+      label: "Open in T3 Code",
+    });
+    expect(safeJobLink("https://herder.example/sessions/run-42", bases)).toEqual({
+      href: "https://herder.example/sessions/run-42",
+      label: "Open source session",
+    });
+    expect(safeJobLink("/tasks/factory-1", bases)).toEqual({
+      href: "/tasks/factory-1",
+      label: "Open target",
+    });
+    expect(safeJobLink("javascript:alert(1)", bases)).toBeNull();
+    expect(safeJobLink("//evil.example/x", bases)).toBeNull();
   });
 });

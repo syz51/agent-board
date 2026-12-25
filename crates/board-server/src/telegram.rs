@@ -596,9 +596,9 @@ async fn check(state: &AppState, bot: &Bot, schedule: &Schedule) {
         tracing::error!(%error, "telegram: the stalled-board alert failed; retrying at the next check");
     }
     if schedule.t3_hold_after_secs > 0
-        && let Err(error) = send_t3_holds(state, bot, schedule).await
+        && let Err(error) = send_harness_holds(state, bot, schedule).await
     {
-        tracing::error!(%error, "telegram: the T3 hold alert failed; retrying at the next check");
+        tracing::error!(%error, "telegram: the harness hold alert failed; retrying at the next check");
     }
     if let Some(at) = schedule.digest_at
         && let Err(error) = send_digest(state, bot, at, bot.utc_offset).await
@@ -992,10 +992,12 @@ fn schedule_alert_text(
 }
 
 /// Reports configured projects that T3 could not list on a device for at least
-/// `t3_hold_after_secs`, in one message per check, once per hold spell until T3 lists the
-/// project again (or it is removed from `config.toml`). Only what was sent is recorded, so a
-/// failed send, or holds past the message's length, go in the next check's message.
-async fn send_t3_holds(state: &AppState, bot: &Bot, schedule: &Schedule) -> Result<()> {
+/// Sends active harness list holds that have lasted at least `t3_hold_after_secs` (alias
+/// `harness_hold_after_secs`), in one message per check, once per hold spell until the
+/// harness lists the project again (or it is removed from `config.toml`). Only what was sent
+/// is recorded, so a failed send, or holds past the message's length, go in the next check's
+/// message.
+async fn send_harness_holds(state: &AppState, bot: &Bot, schedule: &Schedule) -> Result<()> {
     let hold_ms =
         i64::try_from(schedule.t3_hold_after_secs.saturating_mul(1000)).unwrap_or(i64::MAX);
     let configured = bot.configured;
@@ -1004,7 +1006,10 @@ async fn send_t3_holds(state: &AppState, bot: &Bot, schedule: &Schedule) -> Resu
             let Some(target) = telegram_ops::resolve_target(cx, configured)? else {
                 return Ok(None);
             };
-            Ok(Some((target, telegram_ops::due_t3_holds(cx, hold_ms)?)))
+            Ok(Some((
+                target,
+                telegram_ops::due_harness_holds(cx, hold_ms)?,
+            )))
         })
         .await?
     else {
@@ -1013,35 +1018,61 @@ async fn send_t3_holds(state: &AppState, bot: &Bot, schedule: &Schedule) -> Resu
     if holds.is_empty() {
         return Ok(());
     }
-    let (text, shown) = t3_hold_text(state, &holds, schedule, bot.utc_offset);
+    let (text, shown) = harness_hold_text(state, &holds, schedule, bot.utc_offset);
     bot.send(json!({ "chat_id": target.chat, "text": text }))
         .await?;
     let sent: Vec<_> = holds
         .into_iter()
         .take(shown)
-        .map(|h| (h.device, h.project, h.since))
+        .map(|h| (h.device, h.harness, h.project, h.since))
         .collect();
     state
-        .write(move |cx| telegram_ops::record_t3_holds(cx, target, &sent))
+        .write(move |cx| telegram_ops::record_harness_holds(cx, target, &sent))
         .await
 }
 
-/// The T3 list-hold alert message, and how many of `holds` it lists: per hold, the device,
-/// the project, how long it has been held, the error, and the fix.
-fn t3_hold_text(
+fn harness_display_name(harness: &str) -> &str {
+    match harness {
+        "t3" => "T3",
+        "acp" => "ACP",
+        "pi" => "Pi",
+        "opencode" => "OpenCode",
+        "herder" => "Herder",
+        other => other,
+    }
+}
+
+/// The harness list-hold alert message, and how many of `holds` it lists: per hold, the
+/// device, harness (when mixed), project, how long it has been held, the error, and the fix.
+fn harness_hold_text(
     state: &AppState,
-    holds: &[telegram_ops::T3Hold],
+    holds: &[telegram_ops::HarnessHold],
     schedule: &Schedule,
     offset: FixedOffset,
 ) -> (String, usize) {
     let threshold =
         TimeDelta::seconds(i64::try_from(schedule.t3_hold_after_secs).unwrap_or(i64::MAX));
-    let mut text = format!(
-        "T3 hold: {} {} unlisted for {} or more (dispatch is held while T3 cannot list it).\n",
-        holds.len(),
-        plural(holds.len(), "project", "projects"),
-        span(threshold),
-    );
+    let single_harness = holds
+        .first()
+        .map(|h| h.harness.as_str())
+        .filter(|first| holds.iter().all(|h| h.harness == *first));
+    let mut text = match single_harness {
+        Some(harness) => {
+            let display = harness_display_name(harness);
+            format!(
+                "{display} hold: {} {} unlisted for {} or more (dispatch is held while {display} cannot list it).\n",
+                holds.len(),
+                plural(holds.len(), "project", "projects"),
+                span(threshold),
+            )
+        }
+        None => format!(
+            "Harness hold: {} {} unlisted for {} or more (dispatch is held while the harness cannot list it).\n",
+            holds.len(),
+            plural(holds.len(), "project", "projects"),
+            span(threshold),
+        ),
+    };
     let footer = state
         .public_url()
         .map(|url| format!("\n\n{url}/fleet"))
@@ -1049,13 +1080,17 @@ fn t3_hold_text(
     let footer_chars = footer.chars().count();
     let mut shown = 0;
     for hold in holds {
+        let display = harness_display_name(&hold.harness);
         let error = redact_tail(&hold.error, 1, 512)
             .map(|line| cut(line.trim()))
             .unwrap_or_else(|| cut(&hold.error));
+        let label = if single_harness.is_some() {
+            format!("{} · {}", hold.device, cut(&hold.project))
+        } else {
+            format!("{} · {} · {}", hold.device, display, cut(&hold.project))
+        };
         let item = format!(
-            "\n{} · {}: held for {} (since {}).\nError: {error}\nFix: start T3, or take this entry out of config.toml.\n",
-            hold.device,
-            cut(&hold.project),
+            "\n{label}: held for {} (since {}).\nError: {error}\nFix: start {display}, or take this entry out of config.toml.\n",
             span(state.now() - hold.since),
             local(hold.since, offset),
         );

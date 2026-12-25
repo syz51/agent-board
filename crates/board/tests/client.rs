@@ -365,6 +365,8 @@ async fn client_calls_device_registry_and_usage_bucket_endpoints() {
                 repos: vec!["github.com/example/app".into()],
                 protocol_features: vec!["v1-json".into()],
                 t3_list_holds: None,
+
+                harness_list_holds: None,
             },
         )
         .await

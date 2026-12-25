@@ -8197,6 +8197,9 @@ mod tests {
                 title: None,
                 forked_from: None,
                 native_ids: BTreeMap::new(),
+
+                parent_agent: None,
+                wakeable: None,
             })
             .await
             .unwrap();
@@ -8539,6 +8542,9 @@ mod tests {
                 title: None,
                 forked_from: None,
                 native_ids: BTreeMap::new(),
+
+                parent_agent: None,
+                wakeable: None,
             })
             .await
             .unwrap();

@@ -1165,6 +1165,8 @@ impl FleetMcp {
             cwd: None,
             title: Some("Remote MCP gateway".to_owned()),
             forked_from: None,
+            parent_agent: None,
+            wakeable: None,
             native_ids: Default::default(),
         };
         self.agent_client

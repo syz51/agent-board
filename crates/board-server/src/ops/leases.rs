@@ -28,39 +28,38 @@ fn matcher(glob: &str) -> Option<GlobMatcher> {
         .map(|g| g.compile_matcher())
 }
 
-/// How many delegations deep [`delegation_family`] follows, so a cycle of `t3_parent`
-/// ids ends.
+/// How many delegations deep [`delegation_family`] follows, so a cycle of `parent_agent`
+/// links ends.
 pub(crate) const DELEGATION_DEPTH: i64 = 8;
 
-/// The recursive CTE `down(id, depth)`: agent `?1` at depth 0, then the T3 threads it
-/// delegated, down every branch, to depth `?2`. The join compares the indexed expression
-/// `agents_t3_parent` with the parent's id without `t3:`, so it is an index search rather
-/// than a scan of every agent per step. A macro, so queries built with `concat!` stay
-/// constants.
+/// The recursive CTE `down(id, depth)`: agent `?1` at depth 0, then the agents it
+/// delegated, down every branch, to depth `?2`. The join compares the indexed column
+/// `agents.parent_agent` (`agents_parent_agent`) with `down.id`, so it is an O(log N)
+/// index search per step across all harnesses. A macro, so queries built with `concat!`
+/// stay constants.
 macro_rules! delegated_down_cte {
     () => {
         "down(id, depth) AS ( \
            SELECT ?1, 0 \
            UNION \
            SELECT a.id, down.depth + 1 \
-           FROM down JOIN agents a \
-             ON json_extract(a.native_ids, '$.t3_parent') = substr(down.id, 4) \
-           WHERE substr(down.id, 1, 3) = 't3:' AND down.depth < ?2)"
+           FROM down JOIN agents a ON a.parent_agent = down.id \
+           WHERE down.depth < ?2)"
     };
 }
 pub(crate) use delegated_down_cte;
 
-/// The recursive CTE `up(id, depth)`: agent `?1` at depth 0, then the T3 threads that
-/// delegated it, up the chain, to depth `?2`. A macro, as [`delegated_down_cte`].
+/// The recursive CTE `up(id, depth)`: agent `?1` at depth 0, then the agents that
+/// delegated it, up the chain, to depth `?2`, following `agents.parent_agent` by primary
+/// key per step. A macro, as [`delegated_down_cte`].
 macro_rules! delegated_up_cte {
     () => {
         "up(id, depth) AS ( \
            SELECT ?1, 0 \
            UNION \
-           SELECT 't3:' || json_extract(a.native_ids, '$.t3_parent'), up.depth + 1 \
+           SELECT a.parent_agent, up.depth + 1 \
            FROM agents a JOIN up ON a.id = up.id \
-           WHERE json_extract(a.native_ids, '$.t3_parent') IS NOT NULL \
-             AND up.depth < ?2)"
+           WHERE a.parent_agent IS NOT NULL AND up.depth < ?2)"
     };
 }
 pub(crate) use delegated_up_cte;
@@ -74,10 +73,11 @@ pub(crate) const DELEGATION_FAMILY: &str = concat!(
     " SELECT id FROM up UNION SELECT id FROM down"
 );
 
-/// The T3 threads that delegated `agent`, up the chain, and those it delegated, down every
-/// branch (each `t3_parent` native id names the thread that delegated it), without `agent`.
-/// A thread and those it delegates do one piece of work, so their edits and leases never
-/// overlap each other. Siblings are not family: parallel children can collide.
+/// The agents that delegated `agent`, up the chain, and those it delegated, down every
+/// branch (via `agents.parent_agent`, backfilled from legacy `native_ids["t3_parent"]`),
+/// without `agent`. An agent and those it delegates do one piece of work, so their edits
+/// and leases never overlap each other. Siblings are not family: parallel children can
+/// collide.
 pub(crate) fn delegation_family(cx: &Ctx<'_>, agent: &str) -> Result<HashSet<String>> {
     let mut family: HashSet<String> = cx
         .db

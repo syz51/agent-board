@@ -313,10 +313,11 @@ pub struct TelegramConfig {
     /// move. 0 turns the alert off. Default 2 hours.
     #[serde(default = "default_stalled_after")]
     pub stalled_after_secs: u64,
-    /// A configured project that T3 cannot list on a device for this long is reported once
-    /// per hold spell, and again only after T3 lists it (or it is removed from
-    /// `config.toml`) and fails anew. 0 turns the alert off. Default 15 minutes.
-    #[serde(default = "default_t3_hold_after")]
+    /// A configured project that an interactive harness (such as T3, Herder, or Pi) cannot
+    /// list on a device for this long is reported once per hold spell, and again only after
+    /// the harness lists it (or it is removed from `config.toml`) and fails anew. 0 turns the
+    /// alert off. Default 15 minutes. Also accepts `harness_hold_after_secs` in TOML.
+    #[serde(default = "default_t3_hold_after", alias = "harness_hold_after_secs")]
     pub t3_hold_after_secs: u64,
     /// Local time of the daily Needs you digest (`HH:MM`, at `utc_offset`); `None`
     /// (`"off"` in the file) sends none. Default 09:00.

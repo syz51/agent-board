@@ -7862,6 +7862,9 @@ async fn approved_board_update_works_with_approver_only_token_and_records_event(
             cwd: None,
             native_ids: Default::default(),
             forked_from: None,
+
+            parent_agent: None,
+            wakeable: None,
         })
         .await
         .unwrap();

@@ -651,8 +651,8 @@ impl<T: T3 + 'static> Daemon<T> {
     }
 
     /// Whether `agent` is directly in `held_roots` or delegated from an ancestor in
-    /// `held_roots` (via `native_ids["t3_parent"]` or local `launched-threads/` state),
-    /// matching the server's `HELD_BY` delegation walk.
+    /// `held_roots` (via `parent_agent`, legacy `native_ids["t3_parent"]`, or local
+    /// `launched-threads/` state), matching the server's `HELD_BY` delegation walk.
     pub(super) async fn is_agent_held_by_roots(
         &self,
         agent: &Agent,
@@ -666,22 +666,13 @@ impl<T: T3 + 'static> Daemon<T> {
         let mut visited: BTreeSet<AgentId> = BTreeSet::from([agent.id.clone()]);
         let mut cur = agent.clone();
         for _ in 0..MAX_DELEGATION_HOPS {
-            let parent_tid = cur
-                .native_ids
-                .get("t3_parent")
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .or_else(|| {
-                    (cur.id.source() == AgentSource::T3)
-                        .then(|| state::load_launched_thread(&self.ctx.home, cur.id.native()))
-                        .flatten()
-                        .map(|l| l.parent)
-                });
-            let Some(parent_tid) = parent_tid else {
-                break;
-            };
-            let Ok(parent_id) = format!("t3:{parent_tid}").parse::<AgentId>() else {
+            let parent_id = cur.effective_parent_agent().or_else(|| {
+                (cur.id.source() == AgentSource::T3)
+                    .then(|| state::load_launched_thread(&self.ctx.home, cur.id.native()))
+                    .flatten()
+                    .and_then(|l| format!("t3:{}", l.parent).parse::<AgentId>().ok())
+            });
+            let Some(parent_id) = parent_id else {
                 break;
             };
             if !visited.insert(parent_id.clone()) {

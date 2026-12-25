@@ -1345,34 +1345,31 @@ impl<T: T3 + 'static> Daemon<T> {
         const LOCAL_T3_SYNC_BUDGET: Duration = Duration::from_secs(10);
         const LOCAL_T3_TOKEN_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
-        /// Whether any currently `running` agent on the board is a T3 thread delegated
-        /// (directly or transitively up to 8 hops) by `agent_id`.
-        fn has_live_t3_delegate(
-            known: &[(AgentId, Option<String>, bool)],
+        /// Whether any currently `running` agent on the board is delegated (directly or
+        /// transitively up to 8 hops via `parent_agent` / legacy `t3_parent`) by `agent_id`.
+        fn has_live_delegate(
+            known: &[(AgentId, Option<AgentId>, bool)],
             agent_id: &AgentId,
         ) -> bool {
-            if agent_id.source() != AgentSource::T3 {
-                return false;
-            }
-            let mut frontier: Vec<&str> = vec![agent_id.native()];
-            let mut visited: BTreeSet<&str> = BTreeSet::from([agent_id.native()]);
+            let mut frontier: Vec<AgentId> = vec![agent_id.clone()];
+            let mut visited: BTreeSet<AgentId> = BTreeSet::from([agent_id.clone()]);
             for _ in 0..8 {
                 if frontier.is_empty() {
                     break;
                 }
                 let mut next = Vec::new();
                 for (id, parent, is_running) in known {
-                    let Some(parent) = parent.as_deref() else {
+                    let Some(parent) = parent else {
                         continue;
                     };
-                    if !frontier.contains(&parent) {
+                    if !frontier.contains(parent) {
                         continue;
                     }
                     if *is_running {
                         return true;
                     }
-                    if id.source() == AgentSource::T3 && visited.insert(id.native()) {
-                        next.push(id.native());
+                    if visited.insert(id.clone()) {
+                        next.push(id.clone());
                     }
                 }
                 frontier = next;
@@ -1397,9 +1394,9 @@ impl<T: T3 + 'static> Daemon<T> {
             }
         };
 
-        let mut known_parent_links: Vec<(AgentId, Option<String>, bool)> = running_agents
+        let mut known_parent_links: Vec<(AgentId, Option<AgentId>, bool)> = running_agents
             .iter()
-            .map(|a| (a.id.clone(), a.native_ids.get("t3_parent").cloned(), true))
+            .map(|a| (a.id.clone(), a.effective_parent_agent(), true))
             .collect();
         let mut candidates: Vec<(Agent, bool)> = running_agents
             .into_iter()
@@ -1438,7 +1435,7 @@ impl<T: T3 + 'static> Daemon<T> {
                         for a in &idle_agents {
                             known_parent_links.push((
                                 a.id.clone(),
-                                a.native_ids.get("t3_parent").cloned(),
+                                a.effective_parent_agent(),
                                 false,
                             ));
                         }
@@ -1604,7 +1601,7 @@ impl<T: T3 + 'static> Daemon<T> {
             };
             let unseen = now - agent.last_seen;
             let paused_future = agent.paused_until.is_some_and(|until| until > now);
-            let delegate_live = has_live_t3_delegate(&known_parent_links, &agent.id);
+            let delegate_live = has_live_delegate(&known_parent_links, &agent.id);
             let may_end = !paused_future && !delegate_live;
             let desired: Option<(AgentState, &'static str)> = match info {
                 Some(ref t) if may_end && t.archived && !t.busy => {

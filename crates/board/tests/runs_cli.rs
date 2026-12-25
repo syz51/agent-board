@@ -93,6 +93,9 @@ impl RealServer {
                     "https://t3.example/threads/env-1/local".into(),
                 )]),
                 forked_from: None,
+
+                parent_agent: None,
+                wakeable: None,
             })
             .await
             .unwrap();

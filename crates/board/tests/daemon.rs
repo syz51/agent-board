@@ -9093,6 +9093,9 @@ async fn failed_acp_judge_spawn_rolls_back_server_judge_and_local_state() {
             cwd: None,
             native_ids: BTreeMap::new(),
             forked_from: None,
+
+            parent_agent: None,
+            wakeable: None,
         })
         .await
         .unwrap();
@@ -9108,6 +9111,9 @@ async fn failed_acp_judge_spawn_rolls_back_server_judge_and_local_state() {
             cwd: None,
             native_ids: BTreeMap::new(),
             forked_from: None,
+
+            parent_agent: None,
+            wakeable: None,
         })
         .await
         .unwrap();

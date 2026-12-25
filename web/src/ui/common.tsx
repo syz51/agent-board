@@ -328,10 +328,57 @@ export function agentIndex(agents: Agent[] | undefined): Map<string, Agent> {
   return new Map((agents ?? []).map((agent) => [agent.id, agent]));
 }
 
-/** The https link to the agent's T3 thread, as its hook registered it; null without one. */
+const HARNESS_NAMES: Record<string, string> = {
+  t3: "T3 Code",
+  herder: "Herder",
+  pi: "Pi",
+  opencode: "OpenCode",
+  acp: "ACP",
+  antigravity: "Antigravity",
+  claude: "Claude Code",
+  codex: "Codex",
+};
+
+export interface SessionLink {
+  href: string;
+  /** Display name of the interactive harness (e.g. "T3 Code", "Herder"), or null if generic. */
+  harness: string | null;
+  /** Action label (e.g. "Open in T3 Code", "Open in Herder", or "Open session"). */
+  label: string;
+}
+
+/**
+ * The https web link to an agent's interactive session or thread, along with its harness
+ * label. Supports generic `session_link` and `thread_link` native ids alongside T3 Code's
+ * `t3_link` (preserving T3 links and "Open in T3 Code" labels when present).
+ */
+export function sessionLink(agent: Agent | undefined): SessionLink | null {
+  if (!agent) return null;
+  const source = agent.id.split(":", 1)[0] ?? "";
+  const candidates: Array<{
+    key: "session_link" | "thread_link" | "t3_link";
+    raw: string | undefined;
+  }> = [
+    { key: "session_link", raw: agent.native_ids.session_link },
+    { key: "thread_link", raw: agent.native_ids.thread_link },
+    { key: "t3_link", raw: agent.native_ids.t3_link },
+  ];
+  for (const { key, raw } of candidates) {
+    if (raw && safeHref(raw)?.startsWith("https://")) {
+      const harness = key === "t3_link" ? "T3 Code" : (HARNESS_NAMES[source] ?? null);
+      return {
+        href: raw,
+        harness,
+        label: harness ? `Open in ${harness}` : "Open session",
+      };
+    }
+  }
+  return null;
+}
+
+/** The https link to the agent's interactive session or thread; null without one. */
 export function threadLink(agent: Agent | undefined): string | null {
-  const link = agent?.native_ids.t3_link;
-  return link && safeHref(link)?.startsWith("https://") ? link : null;
+  return sessionLink(agent)?.href ?? null;
 }
 
 /** The id of an agent's card on the Agents page, for links to it. */
@@ -357,7 +404,7 @@ export function Who({
   if (id === "user") return <span className="font-[550] text-foreground">you</span>;
   const handle = agent ? agent.handle : id;
   const title = agent?.title ?? null;
-  const thread = threadLink(agent);
+  const link = sessionLink(agent);
   const body = (
     <>
       <Avatar handle={handle} />
@@ -376,17 +423,24 @@ export function Who({
     "relative z-1 inline-flex min-w-0 gap-1.5 text-subtle-foreground",
     withTitle && title ? "items-start" : "items-center",
   );
-  if (thread) {
+  if (link) {
+    const target = title ? `“${title}”` : handle;
+    const noun =
+      link.harness === "T3 Code"
+        ? "T3 Code thread"
+        : link.harness
+          ? `${link.harness} session`
+          : "session";
     return (
       <a
         className={cn(className, "hover:text-foreground")}
-        href={thread}
+        href={link.href}
         target="_blank"
         rel="noopener noreferrer"
-        title={`Open ${title ? `“${title}”` : handle} in T3 Code`}
+        title={link.harness ? `Open ${target} in ${link.harness}` : `Open ${target}`}
       >
         {body}
-        <span className="sr-only"> (opens its T3 Code thread)</span>
+        <span className="sr-only"> (opens its {noun})</span>
       </a>
     );
   }

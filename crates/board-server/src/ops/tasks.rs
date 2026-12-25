@@ -1267,7 +1267,7 @@ pub(crate) const TOLD: &str = "SELECT COUNT(*), MIN(at) FROM events \
        AND json_extract(payload, '$.idle_doing') IS NOT NULL \
        AND json_extract(payload, '$.away') = ?3 AND (?4 IS NULL OR at >= ?4)";
 
-/// Whether a T3 thread agent `?1` delegated, to depth `?2`, is at work: running and seen
+/// Whether an agent that `?1` delegated, to depth `?2`, is at work: running and seen
 /// after `?3`, or waiting for a usage-limit reset still to come (`?4`, now), paused or with
 /// its session closed meanwhile.
 pub(crate) const DELEGATE_AT_WORK: &str = concat!(
@@ -1287,10 +1287,10 @@ pub(crate) const DELEGATE_AT_WORK: &str = concat!(
 /// short by an error leaves a thread. An owner waiting for a usage-limit reset still to
 /// come (paused, or ended meanwhile) is not away. Twice per spell at most: once at
 /// `doing_idle_secs`, and once more at twice that, when the board's coordinator stands in
-/// for a T3 owner, unless the first came that late. An owner that runs again and stops
+/// for a wakeable owner, unless the first came that late. An owner that runs again and stops
 /// starts a new spell, and so does a running owner seen again. The snapshot shows it as an
 /// alert to the owner, or to the board's coordinator, and the owner's device daemon wakes
-/// a T3 owner. Run by the sweeper.
+/// a wakeable owner. Run by the sweeper.
 pub(crate) fn announce_idle_doing(cx: &mut Ctx<'_>) -> Result<usize> {
     let now = cx.now_ms();
     let cutoff = now - cx.s.doing_idle_ms();
@@ -3240,7 +3240,7 @@ enum OwnerStandInState {
     /// Owner's session is `ended`: both the task's non-feedback creator and any delegating
     /// parent may stand in.
     Ended,
-    /// Owner's session is `idle`: only a delegating parent (in `t3_parent` chain) may
+    /// Owner's session is `idle`: only a delegating parent (in the `parent_agent` chain) may
     /// stand in.
     Idle,
 }
@@ -3312,12 +3312,12 @@ pub(crate) fn delegate_at_work(cx: &Ctx<'_>, owner: &AgentId) -> Result<bool> {
 /// whether the owner's session is [`OwnerStandInState::Ended`] or
 /// [`OwnerStandInState::Idle`]:
 /// - When the owner's session has ended ([`owner_session_ended`]), the task's creator
-///   (unless it is a feedback item, whose creator is only its reporter) or any T3 thread
-///   that delegated the owner (whose `t3_parent` chain leads from the owner to `agent`)
-///   stands in.
+///   (unless it is a feedback item, whose creator is only its reporter) or any agent that
+///   delegated the owner (whose `parent_agent` chain leads from the owner to `agent`) stands
+///   in.
 /// - When the owner's session is `idle` (with no usage-limit reset ahead and no delegate
-///   at work), only a T3 thread that delegated the owner stands in; creator-only stand-in
-///   stays scoped to `ended`.
+///   at work), only an agent that delegated the owner stands in; creator-only stand-in stays
+///   scoped to `ended`.
 ///
 /// Such an agent may take the task at once and move, hand over, release or close it as its
 /// owner may, so a parent can finish what its finished or idle child still owns.
