@@ -6,7 +6,7 @@ use rusqlite::{OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
 use crate::auth::{cross_device_agent_forbidden, hex};
-use crate::db::{Ctx, enum_str, parse_id, ts};
+use crate::db::{Ctx, enum_str, parse_enum, parse_id, ts};
 use crate::error::{Result, conflict, invalid};
 use crate::ops::{expires, join_board, note_agent_seen, touch_agent};
 use crate::store::{agent_missing, find_handoff, get_agent, load_agents};
@@ -530,23 +530,33 @@ pub(crate) fn set_state(cx: &mut Ctx<'_>, id: &AgentId, update: AgentStateUpdate
     get_agent(cx, id)
 }
 
-/// Ends each session marked `running` but not seen for `owner_left_secs`, as a session
-/// that stops without its end hook leaves itself (a crash, a closed terminal), and returns
-/// how many it ended. Skipped: an agent waiting for a usage-limit reset still ahead, one
-/// with a thread it delegated at work ([`DELEGATE_AT_WORK`]), a board's coordinator while
-/// its lease is live, a live judge, and a device's dispatch agent, which is no session.
-/// `last_seen` stays as it was, and the state-change event names it as `unseen_since`, so
-/// the spell away starts when the session stopped. Its file leases are released, as an end
+/// Ends each session that stopped without its end hook and returns how many it ended:
+/// - Any session marked `running` and unseen for `owner_left_secs` (a crash or closed
+///   terminal).
+/// - Any Antigravity session (`runtime = 'antigravity'`) marked `idle` and unseen for
+///   `owner_stale_after_secs` (24 hours by default): Antigravity defines no `SessionEnd`
+///   hook, so abandoned standalone or T3-hosted Antigravity sessions would otherwise remain
+///   `idle` indefinitely. Waiting until `owner_stale_after_secs` avoids falsely ending an
+///   active interactive session waiting on the user or CI.
+///
+/// Skipped: an agent waiting for a usage-limit reset still ahead (`paused_until > now`),
+/// one with a thread it delegated at work ([`DELEGATE_AT_WORK`]), a board's coordinator
+/// while its lease is live, a live judge, a live managed run, and a device's dispatch
+/// agent, which is no session. `last_seen` stays as it was, and the state-change event
+/// names it as `unseen_since` with the actual previous state (`running` or `idle`), so the
+/// spell away starts when the session stopped. Its file leases are released, as an end
 /// releases them; its judge registrations stay, as its next call marks it running again.
 /// Run by the sweeper.
 ///
 /// [`DELEGATE_AT_WORK`]: crate::ops::tasks::DELEGATE_AT_WORK
 pub(crate) fn end_unseen(cx: &mut Ctx<'_>) -> Result<usize> {
     let now = cx.now_ms();
-    let cutoff = now - cx.s.owner_left_ms();
+    let running_cutoff = now - cx.s.owner_left_ms();
+    let idle_cutoff = now - cx.s.stale_ms();
     let sql = format!(
-        "SELECT a.id, a.last_seen FROM agents a \
-         WHERE a.state = 'running' AND a.last_seen <= :cutoff \
+        "SELECT a.id, a.state, a.last_seen FROM agents a \
+         WHERE ((a.state = 'running' AND a.last_seen <= :running_cutoff) \
+                OR (a.state = 'idle' AND a.runtime = 'antigravity' AND a.last_seen <= :idle_cutoff)) \
            AND (a.paused_until IS NULL OR a.paused_until <= :now) \
            AND a.id NOT LIKE 'dispatch:%' \
            AND NOT EXISTS (SELECT 1 FROM boards b \
@@ -557,16 +567,26 @@ pub(crate) fn end_unseen(cx: &mut Ctx<'_>) -> Result<usize> {
         crate::ops::judges::LIVE,
         crate::ops::runs::LIVE_RUN_RIGHTS
     );
-    let unseen: Vec<(AgentId, i64)> = cx
+    let unseen: Vec<(AgentId, AgentState, i64)> = cx
         .db
         .prepare_cached(&sql)?
         .query_map(
-            rusqlite::named_params! { ":cutoff": cutoff, ":now": now },
-            |r| Ok((parse_id(&r.get::<_, String>(0)?)?, r.get(1)?)),
+            rusqlite::named_params! {
+                ":running_cutoff": running_cutoff,
+                ":idle_cutoff": idle_cutoff,
+                ":now": now,
+            },
+            |r| {
+                Ok((
+                    parse_id(&r.get::<_, String>(0)?)?,
+                    parse_enum(&r.get::<_, String>(1)?)?,
+                    r.get(2)?,
+                ))
+            },
         )?
         .collect::<rusqlite::Result<_>>()?;
     let mut ended = 0;
-    for (id, last_seen) in unseen {
+    for (id, prev_state, last_seen) in unseen {
         if crate::ops::tasks::delegate_at_work(cx, &id)? {
             continue;
         }
@@ -582,7 +602,7 @@ pub(crate) fn end_unseen(cx: &mut Ctx<'_>) -> Result<usize> {
             EventType::AgentStateChanged,
             None,
             serde_json::json!({
-                "from": AgentState::Running,
+                "from": prev_state,
                 "to": AgentState::Ended,
                 "paused_until": null,
                 "unseen_since": ts(last_seen),

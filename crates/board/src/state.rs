@@ -1024,6 +1024,35 @@ pub fn load_antigravity_pid_agent(home: &Home, pid: u32) -> Option<AntigravityPi
     read_json(&antigravity_pid_path(home, pid))
 }
 
+/// Lists all readable standalone Antigravity PID handoff records in
+/// `$BOARD_HOME/state/antigravity-pids/`, sorted by PID.
+pub fn list_antigravity_pid_agents(home: &Home) -> Vec<(u32, AntigravityPidAgent)> {
+    let dir = home.state_dir().join("antigravity-pids");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(pid) = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|&p| p > 0)
+        else {
+            continue;
+        };
+        if let Some(rec) = read_json::<AntigravityPidAgent>(&path) {
+            out.push((pid, rec));
+        }
+    }
+    out.sort_by_key(|(pid, _)| *pid);
+    out
+}
+
 /// Removes the PID mapping for `pid` when it still names `agent` and matches `process`;
 /// a missing file, a mapping updated for a newer conversation, or one belonging to a
 /// different live process is left alone.
@@ -1318,6 +1347,10 @@ mod tests {
         // Pruning drops stale entries and keeps fresh ones.
         save_antigravity_pid_agent(&home, 1001, &rec2).unwrap();
         save_antigravity_pid_agent(&home, 1002, &rec2).unwrap();
+        assert_eq!(
+            list_antigravity_pid_agents(&home),
+            vec![(1001, rec2.clone()), (1002, rec2.clone())]
+        );
         let old = antigravity_pid_path(&home, 1001);
         std::fs::File::options()
             .write(true)

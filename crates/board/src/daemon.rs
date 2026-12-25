@@ -3743,6 +3743,7 @@ impl<T: T3 + 'static> Daemon<T> {
         self.reconcile_stale_local_runs(now).await;
         self.reconcile_local_t3_agents_budgeted(now, reconcile_deadline, true)
             .await;
+        self.reconcile_local_antigravity_agents(now).await;
         self.sync_resource_ledger(now);
         self.save_at(now)
     }
@@ -4140,6 +4141,7 @@ impl<T: T3 + 'static> Daemon<T> {
         self.cleanup_ended_worktrees(now).await;
         self.reconcile_local_t3_agents_budgeted(now, reconcile_deadline, true)
             .await;
+        self.reconcile_local_antigravity_agents(now).await;
         self.state
             .merges
             .retain(|task, _| self.boards.contains_key(&task.board()));
@@ -8374,6 +8376,41 @@ impl<T: T3 + 'static> Daemon<T> {
         const LOCAL_T3_SYNC_LIMIT: usize = 32;
         const LOCAL_T3_SYNC_BUDGET: Duration = Duration::from_secs(10);
         const LOCAL_T3_TOKEN_READ_TIMEOUT: Duration = Duration::from_secs(2);
+
+        /// Whether any currently `running` agent on the board is a T3 thread delegated
+        /// (directly or transitively up to 8 hops) by `agent_id`.
+        fn has_live_t3_delegate(
+            known: &[(AgentId, Option<String>, bool)],
+            agent_id: &AgentId,
+        ) -> bool {
+            if agent_id.source() != AgentSource::T3 {
+                return false;
+            }
+            let mut frontier: Vec<&str> = vec![agent_id.native()];
+            let mut visited: BTreeSet<&str> = BTreeSet::from([agent_id.native()]);
+            for _ in 0..8 {
+                if frontier.is_empty() {
+                    break;
+                }
+                let mut next = Vec::new();
+                for (id, parent, is_running) in known {
+                    let Some(parent) = parent.as_deref() else {
+                        continue;
+                    };
+                    if !frontier.contains(&parent) {
+                        continue;
+                    }
+                    if *is_running {
+                        return true;
+                    }
+                    if id.source() == AgentSource::T3 && visited.insert(id.native()) {
+                        next.push(id.native());
+                    }
+                }
+                frontier = next;
+            }
+            false
+        }
         let sync_deadline =
             (tokio::time::Instant::now() + LOCAL_T3_SYNC_BUDGET).min(reconcile_deadline);
         if tokio::time::Instant::now() >= sync_deadline {
@@ -8392,6 +8429,10 @@ impl<T: T3 + 'static> Daemon<T> {
             }
         };
 
+        let mut known_parent_links: Vec<(AgentId, Option<String>, bool)> = running_agents
+            .iter()
+            .map(|a| (a.id.clone(), a.native_ids.get("t3_parent").cloned(), true))
+            .collect();
         let mut candidates: Vec<Agent> = running_agents
             .into_iter()
             .filter(|a| {
@@ -8404,10 +8445,10 @@ impl<T: T3 + 'static> Daemon<T> {
         let mut seen_ids: BTreeSet<AgentId> = candidates.iter().map(|a| a.id.clone()).collect();
 
         // On full reconcile passes, also check `idle` local T3 agents that still own an active
-        // task (`doing`, `review`, or `blocked`) so archiving an idle thread in T3 marks it
-        // `ended` promptly too. Fetch `GET /v1/agents?state=idle` first and filter to local
-        // non-paused, non-managed `t3:` agents before issuing owner-filtered task probes, so
-        // devices without local idle T3 agents issue zero task queries and global 200-task
+        // task (`doing`, `review`, or `blocked`) so archiving or settling an idle thread in T3
+        // marks it `ended` promptly too. Fetch `GET /v1/agents?state=idle` first and filter to
+        // local non-paused, non-managed `t3:` agents before issuing owner-filtered task probes,
+        // so devices without local idle T3 agents issue zero task queries and global 200-task
         // status listings cannot truncate active owners.
         if include_idle_owners && candidates.len() < LOCAL_T3_SYNC_LIMIT {
             let idle_remaining =
@@ -8421,6 +8462,13 @@ impl<T: T3 + 'static> Daemon<T> {
                 .await
                 {
                     Ok(Ok(idle_agents)) => {
+                        for a in &idle_agents {
+                            known_parent_links.push((
+                                a.id.clone(),
+                                a.native_ids.get("t3_parent").cloned(),
+                                false,
+                            ));
+                        }
                         let mut local_idle: Vec<Agent> = idle_agents
                             .into_iter()
                             .filter(|info| {
@@ -8531,12 +8579,26 @@ impl<T: T3 + 'static> Daemon<T> {
                 }
             };
             let unseen = now - agent.last_seen;
+            let paused_future = agent.paused_until.is_some_and(|until| until > now);
+            let delegate_live = has_live_t3_delegate(&known_parent_links, &agent.id);
+            let may_end = !paused_future && !delegate_live;
             let desired: Option<(AgentState, &'static str)> = match info {
-                Some(ref t) if t.archived && !t.busy => {
+                Some(ref t) if may_end && t.archived && !t.busy => {
                     Some((AgentState::Ended, "T3 thread is archived"))
                 }
                 Some(ref t)
-                    if !t.busy
+                    if may_end
+                        && t.settled
+                        && !t.busy
+                        && t.pending_requests == 0
+                        && !t.has_open_pr
+                        && unseen >= LOCAL_T3_IDLE_GRACE =>
+                {
+                    Some((AgentState::Ended, "T3 thread is settled"))
+                }
+                Some(ref t)
+                    if may_end
+                        && !t.busy
                         && t.worktree.as_deref().is_some_and(crate::t3::folder_gone)
                         && unseen >= LOCAL_T3_IDLE_GRACE =>
                 {
@@ -8547,11 +8609,12 @@ impl<T: T3 + 'static> Daemon<T> {
                         && !t.busy
                         && t.runs.unwrap_or(0) > 0
                         && unseen >= LOCAL_T3_IDLE_GRACE
-                        && agent.paused_until.is_none_or(|until| until <= now) =>
+                        && !paused_future =>
                 {
                     Some((AgentState::Idle, "T3 thread is no longer busy"))
                 }
-                None if agent.native_ids.contains_key("t3_thread")
+                None if may_end
+                    && agent.native_ids.contains_key("t3_thread")
                     && unseen >= LOCAL_T3_IDLE_GRACE =>
                 {
                     Some((AgentState::Ended, "T3 thread no longer exists"))
@@ -8632,6 +8695,203 @@ impl<T: T3 + 'static> Daemon<T> {
                         agent.id,
                         target_state
                     );
+                }
+            }
+        }
+        synced
+    }
+
+    /// Reconciles local standalone `antigravity:` sessions recorded in
+    /// `$BOARD_HOME/state/antigravity-pids/<pid>.json` whose `agy` / `antigravity` process
+    /// has exited. Antigravity defines no `SessionEnd` hook, so exited standalone sessions
+    /// would otherwise remain `idle` (or `running`) until server-side `end_unseen`.
+    ///
+    /// Performs zero network I/O when no PID handoff files exist or all recorded processes
+    /// remain live. Skips sessions still backed by another live PID, tracked managed runs,
+    /// sessions waiting on a future usage-limit reset (`paused_until > now`), and sessions
+    /// seen within the 5-second exit grace window.
+    pub async fn reconcile_local_antigravity_agents(&mut self, now: Timestamp) -> usize {
+        self.reconcile_local_antigravity_agents_with(
+            now,
+            crate::process_identity::is_process_exited,
+        )
+        .await
+    }
+
+    /// [`Self::reconcile_local_antigravity_agents`] with an injectable process-exit check
+    /// for deterministic testing.
+    pub async fn reconcile_local_antigravity_agents_with<F>(
+        &mut self,
+        now: Timestamp,
+        is_exited: F,
+    ) -> usize
+    where
+        F: Fn(u32, Option<&crate::process_identity::ProcessIdentity>) -> bool,
+    {
+        const LOCAL_AGY_EXIT_GRACE: TimeDelta = TimeDelta::seconds(5);
+        const LOCAL_AGY_SYNC_BUDGET: Duration = Duration::from_secs(5);
+
+        let records = state::list_antigravity_pid_agents(&self.ctx.home);
+        if records.is_empty() {
+            return 0;
+        }
+        let mut live_agents: BTreeSet<AgentId> = BTreeSet::new();
+        let mut exited: Vec<(u32, state::AntigravityPidAgent)> = Vec::new();
+        for (pid, rec) in records {
+            if rec.agent.source() != AgentSource::Antigravity {
+                continue;
+            }
+            if is_exited(pid, rec.process.as_ref()) {
+                exited.push((pid, rec));
+            } else {
+                live_agents.insert(rec.agent);
+            }
+        }
+        if exited.is_empty() {
+            return 0;
+        }
+
+        let mut exited_by_agent: BTreeMap<AgentId, Vec<(u32, state::AntigravityPidAgent)>> =
+            BTreeMap::new();
+        for (pid, rec) in exited {
+            if live_agents.contains(&rec.agent) {
+                let _ = state::remove_antigravity_pid_agent_if_matches(
+                    &self.ctx.home,
+                    pid,
+                    &rec.agent,
+                    rec.process.as_ref(),
+                );
+                continue;
+            }
+            if self.is_tracked_managed_agent(&rec.agent) {
+                continue;
+            }
+            exited_by_agent
+                .entry(rec.agent.clone())
+                .or_default()
+                .push((pid, rec));
+        }
+        if exited_by_agent.is_empty() {
+            return 0;
+        }
+
+        let deadline = tokio::time::Instant::now() + LOCAL_AGY_SYNC_BUDGET;
+        let running = match tokio::time::timeout(
+            deadline.saturating_duration_since(tokio::time::Instant::now()),
+            self.client()
+                .agents_with_state(None, Some(AgentState::Running)),
+        )
+        .await
+        {
+            Ok(Ok(list)) => list,
+            Ok(Err(err)) => {
+                tracing::debug!("listing running agents for local Antigravity sync: {err:#}");
+                return 0;
+            }
+            Err(_) => {
+                tracing::debug!("timed out listing running agents for local Antigravity sync");
+                return 0;
+            }
+        };
+        let idle = match tokio::time::timeout(
+            deadline.saturating_duration_since(tokio::time::Instant::now()),
+            self.client()
+                .agents_with_state(None, Some(AgentState::Idle)),
+        )
+        .await
+        {
+            Ok(Ok(list)) => list,
+            Ok(Err(err)) => {
+                tracing::debug!("listing idle agents for local Antigravity sync: {err:#}");
+                return 0;
+            }
+            Err(_) => {
+                tracing::debug!("timed out listing idle agents for local Antigravity sync");
+                return 0;
+            }
+        };
+
+        let mut active_local: BTreeMap<AgentId, Agent> = BTreeMap::new();
+        for agent in running.into_iter().chain(idle) {
+            if agent.device == self.ctx.device
+                && agent.id.source() == AgentSource::Antigravity
+                && matches!(agent.state, AgentState::Running | AgentState::Idle)
+            {
+                active_local.insert(agent.id.clone(), agent);
+            }
+        }
+
+        let mut synced = 0usize;
+        for (agent_id, pid_recs) in exited_by_agent {
+            let Some(agent) = active_local.get(&agent_id) else {
+                // Already ended, paused, or not registered on this device: drop stale dead PID
+                // handoff files so future passes skip them.
+                for (pid, rec) in pid_recs {
+                    let _ = state::remove_antigravity_pid_agent_if_matches(
+                        &self.ctx.home,
+                        pid,
+                        &rec.agent,
+                        rec.process.as_ref(),
+                    );
+                }
+                continue;
+            };
+            if agent.paused_until.is_some_and(|until| until > now) {
+                continue;
+            }
+            if now - agent.last_seen < LOCAL_AGY_EXIT_GRACE {
+                continue;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let update = board_proto::AgentStateUpdate {
+                state: AgentState::Ended,
+                paused_until: None,
+                said: None,
+                token_usage: None,
+                stop: None,
+            };
+            match tokio::time::timeout(
+                remaining,
+                self.client()
+                    .with_agent(Some(agent.id.clone()))
+                    .set_state(&agent.id, &update),
+            )
+            .await
+            {
+                Ok(Ok(_)) => {
+                    for (pid, rec) in pid_recs {
+                        let _ = state::remove_antigravity_pid_agent_if_matches(
+                            &self.ctx.home,
+                            pid,
+                            &rec.agent,
+                            rec.process.as_ref(),
+                        );
+                    }
+                    let _ = self
+                        .db
+                        .remove_resource(&format!("interactive:{}", agent.id));
+                    tracing::info!(
+                        "synced local standalone Antigravity agent {} ({:?} -> Ended): process exited",
+                        agent.id,
+                        agent.state,
+                    );
+                    synced += 1;
+                }
+                Ok(Err(err)) => {
+                    tracing::debug!(
+                        "updating exited local Antigravity agent {} to Ended: {err:#}",
+                        agent.id
+                    );
+                }
+                Err(_) => {
+                    tracing::debug!(
+                        "timed out updating exited local Antigravity agent {} to Ended",
+                        agent.id
+                    );
+                    break;
                 }
             }
         }

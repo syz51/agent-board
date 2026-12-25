@@ -181,6 +181,74 @@ pub fn verify_process_group(
     )
 }
 
+/// Returns `true` only when `pid` is confirmed no longer running as `expected`:
+/// - `pid == 0` or `kill(pid, 0)` reports `ESRCH`,
+/// - the live process at `pid` is a zombie, or
+/// - when `expected` is `Some`, the OS boot session changed or the live process at `pid`
+///   has a different `start_time`, `executable`, or `argv_fingerprint` (PID reuse).
+///
+/// Fails safe (`false`) on transient inspection errors while `pid` still exists, or when
+/// `expected` is `None` and `pid` is still a non-zombie process, so live sessions are never
+/// falsely ended.
+pub fn is_process_exited(pid: u32, expected: Option<&ProcessIdentity>) -> bool {
+    is_process_exited_with(
+        pid,
+        expected,
+        raw_process_exists,
+        current_boot_session,
+        inspect_process,
+    )
+}
+
+fn is_process_exited_with<FExists, FBoot, FInspect>(
+    pid: u32,
+    expected: Option<&ProcessIdentity>,
+    pid_exists: FExists,
+    boot_session_fn: FBoot,
+    inspect_fn: FInspect,
+) -> bool
+where
+    FExists: Fn(u32) -> bool,
+    FBoot: FnOnce() -> Option<String>,
+    FInspect: FnOnce(u32) -> Option<ObservedProcess>,
+{
+    if pid == 0 || i32::try_from(pid).is_err() {
+        return true;
+    }
+    if !pid_exists(pid) {
+        return true;
+    }
+    let Some(expected) = expected else {
+        return inspect_fn(pid).is_some_and(|obs| obs.is_zombie);
+    };
+    let Some(current_boot) = boot_session_fn() else {
+        return false;
+    };
+    if current_boot != expected.boot_session {
+        return true;
+    }
+    let Some(observed) = inspect_fn(pid) else {
+        return !pid_exists(pid);
+    };
+    if observed.is_zombie {
+        return true;
+    }
+    if observed.start_time != expected.start_time {
+        return true;
+    }
+    if let Some(exp_exe) = expected.executable.as_deref()
+        && observed.executable.as_deref() != Some(exp_exe)
+    {
+        return true;
+    }
+    if let Some(exp_argv) = expected.argv_fingerprint.as_deref()
+        && observed.argv_fingerprint.as_deref() != Some(exp_argv)
+    {
+        return true;
+    }
+    false
+}
+
 /// Core verification state machine with injectable probes for deterministic unit testing across
 /// all platforms and mismatch branches.
 fn verify_process_group_with<FExists, FBoot, FInspect, FHasLive>(
@@ -369,6 +437,28 @@ where
     }
 
     ProcessVerification::Verified(observed)
+}
+
+/// Returns whether the OS currently has a live process with `pid` (ignoring identity
+/// verification; use [`is_process_exited`] for persisted PID records).
+#[cfg(unix)]
+pub(crate) fn raw_process_exists(pid: u32) -> bool {
+    let Some(raw) = i32::try_from(pid).ok().filter(|&p| p > 0) else {
+        return false;
+    };
+    let Some(pid) = rustix::process::Pid::from_raw(raw) else {
+        return false;
+    };
+    match rustix::process::test_kill_process(pid) {
+        Ok(()) => true,
+        Err(rustix::io::Errno::SRCH) => false,
+        Err(_) => true,
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn raw_process_exists(_pid: u32) -> bool {
+    false
 }
 
 /// Returns whether the OS currently has any process in Unix process group `pgid` (ignoring
@@ -1022,6 +1112,129 @@ mod tests {
             }
             other => panic!("expected ProcessNotInspectable, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn is_process_exited_distinguishes_live_dead_zombie_mismatch_and_transient_errors() {
+        let exp = sample_identity();
+
+        // Live matching process -> not exited.
+        assert!(!is_process_exited_with(
+            500,
+            Some(&exp),
+            |_| true,
+            || Some("boot-uuid-1".to_owned()),
+            |p| Some(sample_observed(p)),
+        ));
+
+        // Dead process (ESRCH) -> exited.
+        assert!(is_process_exited_with(
+            500,
+            Some(&exp),
+            |_| false,
+            || Some("boot-uuid-1".to_owned()),
+            |_| None,
+        ));
+
+        // Zombie -> exited.
+        assert!(is_process_exited_with(
+            500,
+            Some(&exp),
+            |_| true,
+            || Some("boot-uuid-1".to_owned()),
+            |p| {
+                let mut obs = sample_observed(p);
+                obs.is_zombie = true;
+                Some(obs)
+            },
+        ));
+
+        // Boot session mismatch (rebooted) -> exited.
+        assert!(is_process_exited_with(
+            500,
+            Some(&exp),
+            |_| true,
+            || Some("boot-uuid-after-reboot".to_owned()),
+            |p| Some(sample_observed(p)),
+        ));
+
+        // Start time / executable / argv mismatch (PID reused) -> exited.
+        assert!(is_process_exited_with(
+            500,
+            Some(&exp),
+            |_| true,
+            || Some("boot-uuid-1".to_owned()),
+            |p| {
+                let mut obs = sample_observed(p);
+                obs.start_time = "Wed Dec 23 00:00:00 2026".to_owned();
+                Some(obs)
+            },
+        ));
+        assert!(is_process_exited_with(
+            500,
+            Some(&exp),
+            |_| true,
+            || Some("boot-uuid-1".to_owned()),
+            |p| {
+                let mut obs = sample_observed(p);
+                obs.executable = Some("vim".to_owned());
+                Some(obs)
+            },
+        ));
+        assert!(is_process_exited_with(
+            500,
+            Some(&exp),
+            |_| true,
+            || Some("boot-uuid-1".to_owned()),
+            |p| {
+                let mut obs = sample_observed(p);
+                obs.argv_fingerprint = Some("different-argv".to_owned());
+                Some(obs)
+            },
+        ));
+
+        // Transient boot-session or inspect failure while PID still exists -> fail safe (false).
+        assert!(!is_process_exited_with(
+            500,
+            Some(&exp),
+            |_| true,
+            || None,
+            |p| Some(sample_observed(p)),
+        ));
+        assert!(!is_process_exited_with(
+            500,
+            Some(&exp),
+            |_| true,
+            || Some("boot-uuid-1".to_owned()),
+            |_| None,
+        ));
+
+        // Legacy record (expected = None): live non-zombie -> false; dead -> true; zombie -> true.
+        assert!(!is_process_exited_with(
+            500,
+            None,
+            |_| true,
+            || Some("boot-uuid-1".to_owned()),
+            |p| Some(sample_observed(p)),
+        ));
+        assert!(is_process_exited_with(
+            500,
+            None,
+            |_| false,
+            || Some("boot-uuid-1".to_owned()),
+            |_| None,
+        ));
+        assert!(is_process_exited_with(
+            500,
+            None,
+            |_| true,
+            || Some("boot-uuid-1".to_owned()),
+            |p| {
+                let mut obs = sample_observed(p);
+                obs.is_zombie = true;
+                Some(obs)
+            },
+        ));
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

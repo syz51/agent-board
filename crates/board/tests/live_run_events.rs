@@ -560,6 +560,9 @@ async fn sticky_cancel_wake_interrupts_live_t3_runner_thread_and_cleans_up() {
                 id.clone(),
                 ThreadInfo {
                     archived: false,
+                    settled: false,
+                    pending_requests: 0,
+                    has_open_pr: false,
                     runtime: Runtime::Antigravity,
                     worktree: None,
                     runs: Some(1),
@@ -1145,6 +1148,9 @@ async fn board_pause_via_event_and_reconcile_cancels_managed_runs_and_interrupts
                 id.to_owned(),
                 ThreadInfo {
                     archived: false,
+                    settled: false,
+                    pending_requests: 0,
+                    has_open_pr: false,
                     runtime: Runtime::Antigravity,
                     worktree: None,
                     runs: Some(1),
@@ -1544,6 +1550,9 @@ async fn board_pause_interrupts_once_per_pause_rearms_on_resume_and_respects_use
                 id.to_owned(),
                 ThreadInfo {
                     archived: false,
+                    settled: false,
+                    pending_requests: 0,
+                    has_open_pr: false,
                     runtime: Runtime::Antigravity,
                     worktree: None,
                     runs: Some(1),
@@ -1896,6 +1905,9 @@ async fn daemon_interrupt_and_hook_halt_write_stop_notes_and_board_resume_wakes_
                 id.to_owned(),
                 ThreadInfo {
                     archived: false,
+                    settled: false,
+                    pending_requests: 0,
+                    has_open_pr: false,
                     runtime: Runtime::Antigravity,
                     worktree: None,
                     runs: Some(1),
@@ -2508,6 +2520,9 @@ async fn failed_t3_interrupt_does_not_queue_resume_wakeup() {
         "fail-worker".to_owned(),
         ThreadInfo {
             archived: false,
+            settled: false,
+            pending_requests: 0,
+            has_open_pr: false,
             runtime: Runtime::Antigravity,
             worktree: None,
             runs: Some(1),
@@ -2766,6 +2781,9 @@ async fn acp_only_daemon_read_messages_routes_t3_threads_for_timed_out_resume_wa
         "t3-worker".to_owned(),
         ThreadInfo {
             archived: false,
+            settled: false,
+            pending_requests: 0,
+            has_open_pr: false,
             runtime: Runtime::Antigravity,
             worktree: None,
             runs: Some(1),

@@ -12431,3 +12431,151 @@ async fn patch_open_to_review_hints_task_claim_first() {
         "expected task_claim hint for open -> review, got: {next}"
     );
 }
+
+#[tokio::test]
+async fn owner_left_and_creator_stand_in_track_idle_and_ended_antigravity_sessions() {
+    let t = T::new();
+    t.board("factory", &[REPO]).await;
+    let creator = "t3:creator";
+    let agy = "antigravity:worker-idle";
+    let agy_t3 = "t3:agy-idle-parent";
+    let agy_child = "t3:agy-idle-child";
+    t.register(creator, Some(REPO), Some("main")).await;
+    t.register_as(agy, "antigravity", Some(REPO), Some("main"))
+        .await;
+    t.register_as(agy_t3, "antigravity", Some(REPO), Some("main"))
+        .await;
+    let child_reg = json!({
+        "id": agy_child,
+        "runtime": "antigravity",
+        "device": "mac",
+        "repo": REPO,
+        "branch": "main",
+        "native_ids": { "t3_thread": "agy-idle-child", "t3_parent": "agy-idle-parent" },
+    });
+    t.ok(
+        "POST",
+        "/v1/agents",
+        Some(agy_child),
+        Some(child_reg.clone()),
+    )
+    .await;
+
+    let task_id = t.task(creator, "factory", "Standalone agy task").await;
+    assert!(t.claim(agy, &task_id).await.0.is_success());
+
+    // Mark both Antigravity sessions idle.
+    for id in [agy, agy_t3] {
+        t.ok(
+            "POST",
+            &format!("/v1/agents/{}/state", id.replace(':', "%3A")),
+            Some(id),
+            Some(json!({ "state": "idle" })),
+        )
+        .await;
+    }
+
+    let check_owner_left = |owner: &str| {
+        let id: board_proto::AgentId = owner.parse().unwrap();
+        t.state
+            .db()
+            .read(t.state.now(), t.state.settings(), |cx| {
+                crate::ops::tasks::owner_left(cx, &id)
+            })
+            .unwrap()
+    };
+
+    // At 61m (past owner_left_secs, before owner_stale_after_secs): idle Antigravity session
+    // still waits on user/CI, so owner_left is false.
+    t.advance(TimeDelta::minutes(61));
+    t.ok(
+        "POST",
+        "/v1/agents",
+        Some(agy_child),
+        Some(child_reg.clone()),
+    )
+    .await;
+    assert!(!check_owner_left(agy));
+    assert!(!check_owner_left(agy_t3));
+
+    // Attach a live managed worker run to `creator` so interactive recovery does NOT apply
+    // and only creator-only stand-in (requiring ended owner) or owner_stale can unlock takeover.
+    let other_task = t.task(creator, "factory", "Creator managed work").await;
+    t.ok(
+        "POST",
+        "/v1/runs",
+        None,
+        Some(json!({
+            "task_id": other_task,
+            "board": "factory",
+            "kind": "worker",
+            "origin": "managed",
+            "device": "mac",
+            "runner": "t3",
+            "agent_id": creator,
+            "state": "running",
+        })),
+    )
+    .await;
+    // Creator cannot stand in while standalone Antigravity owner is still freshly idle (<24h).
+    let (s, v) = t
+        .patch(creator, &task_id, json!({ "status": "open" }))
+        .await;
+    assert_eq!(s.as_u16(), 403, "fresh idle owner must remain guarded: {v}");
+
+    // At 24h+ (past owner_stale_after_secs), BEFORE end_unseen runs:
+    // - `agy` counts as owner_left immediately,
+    // - `agy_t3` does NOT count as owner_left while `agy_child` is still at work!
+    t.advance(TimeDelta::hours(23));
+    t.register(creator, Some(REPO), Some("main")).await;
+    t.ok("POST", "/v1/agents", Some(agy_child), Some(child_reg))
+        .await;
+    assert!(
+        check_owner_left(agy),
+        "abandoned idle Antigravity owner past owner_stale_after_secs must count as owner_left"
+    );
+    assert!(
+        !check_owner_left(agy_t3),
+        "idle Antigravity owner with delegated child at work must not count as owner_left"
+    );
+
+    // Running end_unseen ends `agy` (leaving `agy_t3` idle); creator stand-in works at once.
+    assert_eq!(t.end_unseen(), 1);
+    assert_eq!(t.state_of(agy), "ended");
+    assert_eq!(t.state_of(agy_t3), "idle");
+
+    let (s, v) = t
+        .patch(creator, &task_id, json!({ "status": "open" }))
+        .await;
+    assert_eq!(
+        s.as_u16(),
+        200,
+        "creator stand-in must succeed once Antigravity owner ended: {v}"
+    );
+    assert_eq!(v["status"], "open");
+
+    // A future paused_until also suppresses owner_left on an idle Antigravity session.
+    let reset = t.state.now() + TimeDelta::hours(4);
+    t.register_as(agy, "antigravity", Some(REPO), Some("main"))
+        .await;
+    assert_eq!(t.state_of(agy), "running");
+    t.ok(
+        "POST",
+        &format!("/v1/agents/{}/state", agy.replace(':', "%3A")),
+        Some(agy),
+        Some(json!({ "state": "paused", "paused_until": reset })),
+    )
+    .await;
+    t.exec(&format!(
+        "UPDATE agents SET state = 'idle' WHERE id = '{agy}'"
+    ));
+    // Push last_seen back >24h while keeping paused_until in the future.
+    let old_seen = (t.state.now() - TimeDelta::hours(25)).timestamp_millis();
+    t.exec(&format!(
+        "UPDATE agents SET last_seen = {old_seen} WHERE id = '{agy}'"
+    ));
+    assert!(
+        !check_owner_left(agy),
+        "future paused_until must suppress owner_left on idle Antigravity session"
+    );
+}

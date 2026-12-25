@@ -4789,7 +4789,10 @@ pub(crate) fn owner_left_ms(cx: &Ctx<'_>) -> i64 {
 /// back ([`owner_session_ended`]), or it stopped without an end hook. A running session
 /// marks itself seen at each hook, so one that is still `running` and unseen for
 /// [`owner_left_ms`], with no usage-limit reset ahead and no delegated thread at work,
-/// has stopped. An idle session waits, on CI or on the user, and has not left.
+/// has stopped. An idle session normally waits, on CI or on the user, and has not left;
+/// Antigravity defines no `SessionEnd` hook, so an idle Antigravity session unseen for
+/// `owner_stale_after_secs` (with no usage-limit reset ahead and no delegated thread at
+/// work) has also left, matching [`crate::ops::agents::end_unseen`].
 pub(crate) fn owner_left(cx: &Ctx<'_>, owner: &AgentId) -> Result<bool> {
     if owner_session_ended(cx, owner)? {
         return Ok(true);
@@ -4798,9 +4801,15 @@ pub(crate) fn owner_left(cx: &Ctx<'_>, owner: &AgentId) -> Result<bool> {
     let stopped = cx
         .db
         .query_row(
-            "SELECT state = 'running' AND last_seen <= ?2 \
-             AND (paused_until IS NULL OR paused_until <= ?3) FROM agents WHERE id = ?1",
-            params![owner.as_str(), now - owner_left_ms(cx), now],
+            "SELECT ((state = 'running' AND last_seen <= ?2) \
+                  OR (state = 'idle' AND runtime = 'antigravity' AND last_seen <= ?3)) \
+             AND (paused_until IS NULL OR paused_until <= ?4) FROM agents WHERE id = ?1",
+            params![
+                owner.as_str(),
+                now - owner_left_ms(cx),
+                now - cx.s.stale_ms(),
+                now,
+            ],
             |r| r.get::<_, bool>(0),
         )
         .optional()?

@@ -3688,3 +3688,83 @@ async fn idle_antigravity_subagents_are_hidden_from_peers_and_headers_stay_kv_st
     };
     assert_eq!(header_lines(&snap_a), header_lines(&snap_b));
 }
+
+#[tokio::test]
+async fn ended_antigravity_sessions_leave_snapshot_peers_and_revive_back_to_running() {
+    let t = T::new();
+    t.board("factory", &[REPO]).await;
+    t.register("t3:me", Some(REPO), Some("main")).await;
+    t.register_as(
+        "antigravity:owned-idle",
+        "antigravity",
+        Some(REPO),
+        Some("main"),
+    )
+    .await;
+    t.register_as("t3:agy-idle", "antigravity", Some(REPO), Some("main"))
+        .await;
+
+    let task_id = t.task("t3:me", "factory", "Owned by idle agy").await;
+    assert!(
+        t.claim("antigravity:owned-idle", &task_id)
+            .await
+            .0
+            .is_success()
+    );
+    for id in ["antigravity:owned-idle", "t3:agy-idle"] {
+        t.ok(
+            "POST",
+            &format!("/v1/agents/{}/state", id.replace(':', "%3A")),
+            Some(id),
+            Some(json!({ "state": "idle" })),
+        )
+        .await;
+    }
+
+    // While recently idle, both appear in snapshot peers (standalone owns a task; t3:agy-idle is t3:).
+    let snap_before = text(&snapshot(&t, "t3:me", "kind=full").await).to_owned();
+    assert!(
+        snap_before.contains("Owned by idle agy"),
+        "idle task-owning antigravity peer visible before end:\n{snap_before}"
+    );
+    assert!(
+        snap_before.contains("antigravity idle"),
+        "idle t3 antigravity peer visible before end:\n{snap_before}"
+    );
+
+    // Marking them ended (e.g. via daemon settle/exit reconciliation) immediately drops both
+    // from snapshot peers even while still within 24h last_seen.
+    for id in ["antigravity:owned-idle", "t3:agy-idle"] {
+        t.ok(
+            "POST",
+            &format!("/v1/agents/{}/state", id.replace(':', "%3A")),
+            Some(id),
+            Some(json!({ "state": "ended" })),
+        )
+        .await;
+    }
+    let snap_ended = text(&snapshot(&t, "t3:me", "kind=full").await).to_owned();
+    assert!(
+        !snap_ended.contains("Owned by idle agy"),
+        "ended task-owning antigravity peer must leave peers:\n{snap_ended}"
+    );
+    assert!(
+        !snap_ended.contains("antigravity idle"),
+        "ended t3 antigravity peer must leave peers:\n{snap_ended}"
+    );
+
+    // Resuming `antigravity:owned-idle` revives it to `running` and restores it in peers.
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{task_id}/notes"),
+        Some("antigravity:owned-idle"),
+        Some(json!({ "agent": "antigravity:owned-idle", "kind": "note", "text": "Back online" })),
+    )
+    .await;
+    assert_eq!(t.state_of("antigravity:owned-idle"), "running");
+    let snap_revived = text(&snapshot(&t, "t3:me", "kind=full").await).to_owned();
+    assert!(
+        snap_revived.contains("antigravity running") && snap_revived.contains("Owned by idle agy"),
+        "revived antigravity peer must return as running:\n{snap_revived}"
+    );
+}
