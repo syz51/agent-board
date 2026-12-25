@@ -100,7 +100,7 @@ const EARLY_REPORT: Duration = Duration::from_secs(600);
 const INTERACTIVE_COST_UNITS: u32 = 2;
 /// How long an interactive `resource_ledger` entry may go without a hook refresh before the
 /// relay prunes it as crashed/abandoned (well above `PostToolUse`'s 60s heartbeat).
-const INTERACTIVE_STALE: Duration = Duration::from_secs(600);
+pub const INTERACTIVE_STALE: Duration = Duration::from_secs(600);
 
 /// The relay's socket for `home`.
 pub fn socket_path(home: &Home) -> PathBuf {

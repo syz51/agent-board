@@ -1,6 +1,9 @@
 //! The launch check (`docs/DESIGN.md`, "Daemon dispatch", Device limit): before an agent
 //! starts a thread through T3, the `PreToolUse` hook counts the turns that run on the
-//! device and refuses the launch when it would pass the device's limit.
+//! device (reading local `$BOARD_HOME/state/daemon.db`'s `resource_ledger` / `local_runs`
+//! directly, falling back to optional T3 thread enumeration only when `daemon.db` is absent
+//! and T3 is configured and active) and refuses the launch when it would pass the device's
+//! limit.
 //!
 //! A refusal loses nothing. The whole call is kept in a file on the device before the
 //! hook answers, and a note on the task the agent works on records the time, the cause,
@@ -333,19 +336,19 @@ pub(super) async fn check(
     if asked == 0 {
         return Ok(Reply::Nothing);
     }
-    let t3 = device::t3_cli(&config);
-    let counted = tokio::time::timeout(COUNT_BUDGET, device::running_threads(&t3, &config)).await;
-    // What T3 did not count: everything, when it did not answer in time, else the projects
-    // it could not list.
+    let counted = tokio::time::timeout(COUNT_BUDGET, device::active_runs(home, &config, at)).await;
+    // What could not be counted: everything when the check timed out, else an unreadable
+    // `daemon.db` or T3 projects that could not be listed.
     let (running, unknown) = match counted {
-        Ok(running) => {
-            let unknown = running.unknown();
-            (running.threads, unknown)
+        Ok(load) => (load.running, load.unknown),
+        Err(_) => {
+            let cause = if crate::local_db::LocalDb::path_for(home).exists() {
+                format!("reading local daemon.db timed out within {COUNT_BUDGET:?}")
+            } else {
+                format!("T3 listed no threads within {COUNT_BUDGET:?}")
+            };
+            (std::collections::BTreeSet::new(), Some(cause))
         }
-        Err(_) => (
-            std::collections::BTreeSet::new(),
-            Some(format!("T3 listed no threads within {COUNT_BUDGET:?}")),
-        ),
     };
     if device::fits(running.len(), asked, limit) {
         let Some(cause) = unknown else {

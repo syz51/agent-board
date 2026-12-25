@@ -5980,6 +5980,418 @@ fn a_launch_runs_when_the_check_cannot_count_or_keep_it() {
 
 #[cfg(unix)]
 #[test]
+fn launch_hook_and_device_wait_enforce_identical_limits_via_daemon_db_with_zero_t3_calls() {
+    use board::config::Home;
+    use board::local_db::{LocalDb, LocalRunRecord, LocalRunState, ResourceEntry, ResourceOrigin};
+
+    let e = env();
+    let t3 = e.home.join("sentinel-t3");
+    let t3_log = e.home.join("sentinel-t3.log");
+    common::script::write_script(
+        &t3,
+        &format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nexit 99\n",
+            t3_log.display()
+        ),
+    );
+    let config = std::fs::read_to_string(e.home.join("config.toml")).unwrap();
+    std::fs::write(
+        e.home.join("config.toml"),
+        format!(
+            "{config}runs_at_once = 2\nt3_bin = {t3:?}\n[projects]\n\"github.com/syz51/agent-board\" = {:?}\n",
+            e.repo
+        ),
+    )
+    .unwrap();
+    e.stub.on("GET /v1/tasks", Vec::<Value>::new());
+
+    let home = Home::at(e.home.clone());
+    let db = LocalDb::open_for_home(&home).unwrap();
+    #[allow(clippy::disallowed_methods)]
+    let now = chrono::Utc::now();
+
+    // 1 managed run present in BOTH resource_ledger and local_runs (deduplicated to 1)
+    // + 1 uncovered write-ahead Intent row in local_runs = 2 active runs.
+    // Plus 1 stale interactive entry (> 10m) and 1 Finished local_runs row (both ignored).
+    db.upsert_resource(&ResourceEntry {
+        entry_id: "worker:factory-1".into(),
+        origin: ResourceOrigin::Managed,
+        agent_id: Some("antigravity:run-1".into()),
+        run_id: Some("run-1".into()),
+        cost_units: 2,
+        updated_at: now - chrono::TimeDelta::hours(1),
+    })
+    .unwrap();
+    db.upsert_local_run(&LocalRunRecord {
+        run_id: "run-1".into(),
+        task_id: Some("factory-1".parse().unwrap()),
+        board: "factory".parse().unwrap(),
+        kind: "worker".into(),
+        runner: "acp".into(),
+        session_id: Some("antigravity:run-1".into()),
+        worktree_path: None,
+        branch: None,
+        cost_units: 2,
+        pid: Some(4242),
+        process_identity: None,
+        state: LocalRunState::Running,
+        lease_expires_at: None,
+        created_at: now,
+        updated_at: now,
+        meta_json: None,
+    })
+    .unwrap();
+    let mut intent_run = LocalRunRecord {
+        run_id: "run-intent-2".into(),
+        task_id: Some("factory-2".parse().unwrap()),
+        board: "factory".parse().unwrap(),
+        kind: "review".into(),
+        runner: "acp".into(),
+        session_id: None,
+        worktree_path: None,
+        branch: None,
+        cost_units: 2,
+        pid: None,
+        process_identity: None,
+        state: LocalRunState::Intent,
+        lease_expires_at: None,
+        created_at: now,
+        updated_at: now,
+        meta_json: None,
+    };
+    db.upsert_local_run(&intent_run).unwrap();
+    db.upsert_local_run(&LocalRunRecord {
+        run_id: "run-finished-3".into(),
+        task_id: Some("factory-3".parse().unwrap()),
+        board: "factory".parse().unwrap(),
+        kind: "worker".into(),
+        runner: "acp".into(),
+        session_id: Some("antigravity:run-done".into()),
+        worktree_path: None,
+        branch: None,
+        cost_units: 2,
+        pid: None,
+        process_identity: None,
+        state: LocalRunState::Finished,
+        lease_expires_at: None,
+        created_at: now,
+        updated_at: now,
+        meta_json: None,
+    })
+    .unwrap();
+    db.upsert_resource(&ResourceEntry {
+        entry_id: "interactive:claude:stale-sess".into(),
+        origin: ResourceOrigin::Interactive,
+        agent_id: Some("claude:stale-sess".into()),
+        run_id: None,
+        cost_units: 2,
+        updated_at: now - chrono::TimeDelta::minutes(15),
+    })
+    .unwrap();
+
+    let call = json!({"task": "x", "title": "ACP-backed check"});
+
+    // Full (2 of 2): hook refuses and records both active ids; device wait exits nonzero.
+    let (reply, _) = e.hook(
+        "pre-tool-use",
+        "claude",
+        launch(&e, "mcp__t3-code__delegate_task", call.clone()),
+    );
+    let reason = reply.unwrap()["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        reason.contains("has 2 of 2 agent turns running"),
+        "{reason}"
+    );
+    assert_eq!(
+        refused_launches(&e)[0]["running"],
+        json!(["antigravity:run-1", "run:run-intent-2"])
+    );
+
+    let out = board(
+        &e.home,
+        &e.repo,
+        &[],
+        &["device", "wait", "--timeout", "0"],
+        "",
+    );
+    assert!(!out.status.success(), "{}", stdout(&out));
+    assert!(
+        stderr(&out).contains("still has 2 of 2 agent turns running"),
+        "{}",
+        stderr(&out)
+    );
+
+    // Finish the intent run (1 of 2): both device wait and hook allow the launch.
+    intent_run.state = LocalRunState::Finished;
+    db.upsert_local_run(&intent_run).unwrap();
+
+    let out = board(
+        &e.home,
+        &e.repo,
+        &[],
+        &["device", "wait", "--timeout", "0", "--json"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let parsed: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(parsed["running"], 1);
+    assert_eq!(parsed["limit"], 2);
+    assert_eq!(parsed["free"], 1);
+
+    let (reply, text) = e.hook(
+        "pre-tool-use",
+        "claude",
+        launch(&e, "mcp__t3-code__delegate_task", call.clone()),
+    );
+    assert_eq!((reply, text.as_str()), (None, ""), "{}", e.ran());
+
+    // Add a fresh interactive session (back to 2 of 2): both refuse again.
+    db.upsert_resource(&ResourceEntry {
+        entry_id: "interactive:claude:live-sess".into(),
+        origin: ResourceOrigin::Interactive,
+        agent_id: Some("claude:live-sess".into()),
+        run_id: None,
+        cost_units: 2,
+        updated_at: now,
+    })
+    .unwrap();
+    let (reply, _) = e.hook(
+        "pre-tool-use",
+        "claude",
+        launch(&e, "mcp__t3-code__delegate_task", call),
+    );
+    assert_eq!(
+        reply.unwrap()["hookSpecificOutput"]["permissionDecision"],
+        "deny"
+    );
+    let out = board(
+        &e.home,
+        &e.repo,
+        &[],
+        &["device", "wait", "--timeout", "0"],
+        "",
+    );
+    assert!(!out.status.success(), "{}", stdout(&out));
+
+    assert!(
+        !t3_log.exists(),
+        "daemon.db path must make zero t3 subprocess calls, got: {:?}",
+        std::fs::read_to_string(&t3_log)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn acp_only_host_without_daemon_db_makes_zero_t3_subprocess_calls() {
+    let e = env();
+    let t3 = e.home.join("sentinel-t3");
+    let t3_log = e.home.join("sentinel-t3.log");
+    common::script::write_script(
+        &t3,
+        &format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nexit 99\n",
+            t3_log.display()
+        ),
+    );
+    let empty_t3_home = e.home.join("empty-t3-home");
+    std::fs::create_dir_all(&empty_t3_home).unwrap();
+
+    // 1. Explicit ACP-only (`runners = ["acp"]`), no daemon.db, even with t3_bin set.
+    let base_config = std::fs::read_to_string(e.home.join("config.toml")).unwrap();
+    std::fs::write(
+        e.home.join("config.toml"),
+        format!(
+            "{base_config}runs_at_once = 2\nrunners = [\"acp\"]\nt3_bin = {t3:?}\n[projects]\n\"github.com/syz51/agent-board\" = {:?}\n",
+            e.repo
+        ),
+    )
+    .unwrap();
+
+    let call = json!({"task": "x", "title": "ACP host launch"});
+    let out = e.hook_output(
+        "pre-tool-use",
+        "claude",
+        launch(&e, "mcp__t3-code__delegate_task", call.clone()),
+        &[("T3CODE_HOME", empty_t3_home.to_str().unwrap())],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "", "{}", e.ran());
+    assert!(!e.home.join("state/unchecked-launches.jsonl").exists());
+    assert!(!e.home.join("state/daemon.db").exists());
+
+    let out = board(
+        &e.home,
+        &e.repo,
+        &[("T3CODE_HOME", empty_t3_home.to_str().unwrap())],
+        &["device", "wait", "--timeout", "0", "--json"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let parsed: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(parsed["running"], 0);
+    assert_eq!(parsed["free"], 2);
+    assert!(!t3_log.exists(), "ACP-only host must never invoke t3");
+
+    // 2. Default runners (unset), no t3_bin, no live T3 server (empty T3CODE_HOME), no daemon.db.
+    std::fs::write(
+        e.home.join("config.toml"),
+        format!(
+            "{base_config}runs_at_once = 2\n[projects]\n\"github.com/syz51/agent-board\" = {:?}\n",
+            e.repo
+        ),
+    )
+    .unwrap();
+    let out = board(
+        &e.home,
+        &e.repo,
+        &[("T3CODE_HOME", empty_t3_home.to_str().unwrap())],
+        &["device", "wait", "--timeout", "0", "--json"],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let parsed: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(parsed["running"], 0);
+    assert_eq!(parsed["free"], 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn corrupt_daemon_db_fails_open_with_trail_record_on_launch_and_fails_closed_on_device_wait() {
+    let e = env();
+    let t3 = e.home.join("sentinel-t3");
+    let t3_log = e.home.join("sentinel-t3.log");
+    common::script::write_script(
+        &t3,
+        &format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nexit 99\n",
+            t3_log.display()
+        ),
+    );
+    let config = std::fs::read_to_string(e.home.join("config.toml")).unwrap();
+    std::fs::write(
+        e.home.join("config.toml"),
+        format!(
+            "{config}runs_at_once = 2\nt3_bin = {t3:?}\n[projects]\n\"github.com/syz51/agent-board\" = {:?}\n",
+            e.repo
+        ),
+    )
+    .unwrap();
+    std::fs::create_dir_all(e.home.join("state")).unwrap();
+    std::fs::write(e.home.join("state/daemon.db"), b"corrupt sqlite bytes").unwrap();
+
+    let mut doing = task_fixture("factory-9", "Check corrupt db");
+    doing.status = TaskStatus::Doing;
+    e.stub.on("GET /v1/tasks", vec![doing]);
+    e.stub.on(
+        "POST /v1/tasks/factory-9/notes",
+        json!({
+            "id": 91, "task": "factory-9", "agent": CLAUDE_AGENT, "kind": "note",
+            "text": "x", "at": at(),
+        }),
+    );
+
+    // Hook fails open and writes Trail Rule unchecked-launches.jsonl + task note.
+    let call = json!({"task": "x", "title": "Corrupt db launch"});
+    let (reply, text) = e.hook(
+        "pre-tool-use",
+        "claude",
+        launch(&e, "mcp__t3-code__delegate_task", call),
+    );
+    assert_eq!((reply, text.as_str()), (None, ""), "{}", e.ran());
+    let file = e.home.join("state/unchecked-launches.jsonl");
+    let raw = std::fs::read_to_string(&file).unwrap();
+    let record: Value = serde_json::from_str(raw.lines().next().unwrap()).unwrap();
+    assert!(
+        record["cause"].as_str().unwrap().contains("daemon.db"),
+        "{record}"
+    );
+    assert_eq!(
+        e.stub.requests_to("POST /v1/tasks/factory-9/notes").len(),
+        1
+    );
+
+    // `board device wait` fails closed with actionable daemon.db hint (not blaming T3).
+    let out = board(
+        &e.home,
+        &e.repo,
+        &[],
+        &["device", "wait", "--timeout", "0"],
+        "",
+    );
+    assert!(!out.status.success(), "{}", stdout(&out));
+    let err = stderr(&out);
+    assert!(err.contains("daemon.db"), "{err}");
+    assert!(err.contains("board watch"), "{err}");
+    assert!(!err.contains("check that T3 is running"), "{err}");
+    assert!(!t3_log.exists(), "corrupt daemon.db must not invoke t3");
+}
+
+#[cfg(unix)]
+#[test]
+fn device_wait_polls_daemon_db_until_active_run_finishes_with_zero_t3_calls() {
+    use board::config::Home;
+    use board::local_db::{LocalDb, ResourceEntry, ResourceOrigin};
+
+    let e = env();
+    let t3 = e.home.join("sentinel-t3");
+    let t3_log = e.home.join("sentinel-t3.log");
+    common::script::write_script(
+        &t3,
+        &format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nexit 99\n",
+            t3_log.display()
+        ),
+    );
+    let config = std::fs::read_to_string(e.home.join("config.toml")).unwrap();
+    std::fs::write(
+        e.home.join("config.toml"),
+        format!("{config}runs_at_once = 2\nt3_bin = {t3:?}\n"),
+    )
+    .unwrap();
+
+    let home = Home::at(e.home.clone());
+    let db = LocalDb::open_for_home(&home).unwrap();
+    #[allow(clippy::disallowed_methods)]
+    let now = chrono::Utc::now();
+    for i in 1..=2 {
+        db.upsert_resource(&ResourceEntry {
+            entry_id: format!("worker:factory-{i}"),
+            origin: ResourceOrigin::Managed,
+            agent_id: Some(format!("antigravity:run-{i}")),
+            run_id: Some(format!("run-{i}")),
+            cost_units: 2,
+            updated_at: now,
+        })
+        .unwrap();
+    }
+
+    let db_bg = db.clone();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        db_bg.remove_resource("worker:factory-2").unwrap();
+    });
+
+    let out = board(
+        &e.home,
+        &e.repo,
+        &[(board::daemon::device::WAIT_POLL_ENV, "25")],
+        &["device", "wait", "--timeout", "5", "--json"],
+        "",
+    );
+    releaser.join().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let parsed: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(parsed["running"], 1);
+    assert_eq!(parsed["limit"], 2);
+    assert_eq!(parsed["free"], 1);
+    assert!(!t3_log.exists(), "daemon.db wait must never invoke t3");
+}
+
+#[cfg(unix)]
+#[test]
 fn paused_board_launch_hook_refuses_t3_delegate_agent_and_invoke_subagent_and_keeps_call() {
     let paused_board = |slug: &str| {
         let mut board = board_fixture(slug, &[]);
