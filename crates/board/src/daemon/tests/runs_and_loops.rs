@@ -1,0 +1,1966 @@
+use super::*;
+
+#[tokio::test]
+async fn renew_runs_attaches_token_usage_outcome_on_terminal_transition() {
+    use crate::runner::{FakeRunner, RunnerStatus};
+
+    let srv = UsageStubServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    let now: Timestamp = "2026-11-25T03:00:00Z".parse().unwrap();
+
+    let run_id: RunId = "run-telemetry-1".parse().unwrap();
+    let board: BoardSlug = "factory".parse().unwrap();
+    srv.responses.lock().unwrap().insert(
+        ("PATCH".to_owned(), format!("/v1/runs/{run_id}")),
+        (
+            StatusCode::OK,
+            serde_json::json!({
+                "id": run_id,
+                "board": board,
+                "kind": "triage",
+                "origin": "managed",
+                "runner": "acp",
+                "state": "succeeded",
+                "cost_units": 1,
+                "created_at": now.to_rfc3339(),
+                "updated_at": now.to_rfc3339()
+            }),
+        ),
+    );
+
+    let fake = Arc::new(FakeRunner::new("acp"));
+    fake.set_status(
+        "sess-1",
+        RunnerStatus {
+            state: RunnerState::Idle,
+            runnable: true,
+            busy: false,
+            runtime: Some(Runtime::Antigravity),
+            workdir: Some(dir.path().to_path_buf()),
+            runs: Some(1),
+        },
+    );
+    fake.set_token_usage(
+        "sess-1",
+        RunTokenUsage {
+            tokens_in: 120_000,
+            cached_tokens: 90_000,
+            tokens_out: 2_400,
+            reasoning_tokens: 600,
+        },
+    );
+
+    let mut daemon = srv.make_daemon(
+        &home,
+        Config::default(),
+        UsageSource::Antigravity {
+            cli_bin: None,
+            snapshots: vec![],
+        },
+    );
+    daemon.runners.register(fake);
+    daemon.state.managed_runs.insert(
+        run_id.clone(),
+        ManagedRun {
+            run_id: run_id.clone(),
+            board,
+            kind: RunKind::Triage,
+            task_id: None,
+            tasks: vec![],
+            runner: "acp".to_owned(),
+            native_id: Some("sess-1".to_owned()),
+            agent_id: Some("antigravity:sess-1".parse().unwrap()),
+            worktree_id: None,
+            worktree_path: Some(dir.path().to_path_buf()),
+            branch: None,
+            cost_units: 1,
+            title: "triage factory".to_owned(),
+            started_at: now - TimeDelta::seconds(30),
+            last_renewed_at: Some(now - TimeDelta::seconds(10)),
+            lease_expires_at: Some(now + TimeDelta::minutes(2)),
+            noted: false,
+            waiting_external: false,
+            last_event_seq: 0,
+        },
+    );
+
+    daemon.renew_runs(now).await.unwrap();
+    let patches: Vec<serde_json::Value> = srv
+        .bodies
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, p, _)| m == "PATCH" && p == &format!("/v1/runs/{run_id}"))
+        .map(|(_, _, b)| b.clone())
+        .collect();
+    assert_eq!(patches.len(), 1, "expected one terminal PATCH: {patches:?}");
+    assert_eq!(patches[0]["state"], "succeeded");
+    assert_eq!(
+        patches[0]["outcome"],
+        serde_json::json!({
+            "tokens_in": 120_000,
+            "cached_tokens": 90_000,
+            "tokens_out": 2_400,
+            "reasoning_tokens": 600,
+            "warm_cache_hit": true,
+        })
+    );
+}
+
+#[tokio::test]
+async fn backfill_missing_run_tokens_recovers_orphaned_acp_and_interactive_t3_runs() {
+    let srv = UsageStubServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    let now: Timestamp = "2026-11-28T05:30:00Z".parse().unwrap();
+
+    let orphan_id: RunId = "run-orphan-acp-1".parse().unwrap();
+    let interactive_id: RunId = "run-interactive-deadbeef0001".parse().unwrap();
+    let blind_id: RunId = "run-orphan-blind-1".parse().unwrap();
+    let merge_id: RunId = "run-merge-det-1".parse().unwrap();
+
+    // 1. Write local ACP transcript for the orphaned worker run.
+    let transcript_dir = home.state_dir().join("transcripts");
+    std::fs::create_dir_all(&transcript_dir).unwrap();
+    std::fs::write(
+        transcript_dir.join(format!("{orphan_id}.jsonl")),
+        concat!(
+            r#"{"dir":"agent","payload":{"id":2,"result":{"stopReason":"end_turn","usage":{"inputTokens":20000,"cachedReadTokens":50000,"outputTokens":1100,"thoughtTokens":250,"totalTokens":71350}}}}"#, "\n",
+        ),
+    )
+    .unwrap();
+
+    // 2. Write local T3 SQLite projection DB for the completed interactive T3 run.
+    let t3_db = dir.path().join("statev2.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&t3_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE orchestration_v2_projection_provider_turns (
+                provider_turn_id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                started_at TEXT,
+                completed_at TEXT,
+                payload_json TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_provider_turns
+             (provider_turn_id, thread_id, started_at, completed_at, payload_json)
+             VALUES ('turn-1', 'thr-inter-1', '2026-11-28T05:05:00Z', '2026-11-28T05:15:00Z', ?1)",
+            [r#"{"turnTokenUsage":{"inputTokens":64000,"cachedInputTokens":48000,"outputTokens":1800,"reasoningTokens":400}}"#],
+        )
+        .unwrap();
+    }
+
+    // Stub `GET /v1/runs` returning all 4 terminal runs on this device ("air").
+    srv.responses.lock().unwrap().insert(
+        ("GET".to_owned(), "/v1/runs".to_owned()),
+        (
+            StatusCode::OK,
+            serde_json::json!([
+                {
+                    "id": orphan_id,
+                    "board": "factory",
+                    "task_id": "factory-1",
+                    "kind": "worker",
+                    "origin": "managed",
+                    "device": "air",
+                    "runner": "acp",
+                    "state": "orphaned",
+                    "cost_units": 2,
+                    "outcome": { "quota_bucket": "antigravity/default" },
+                    "created_at": "2026-11-28T04:50:00Z",
+                    "started_at": "2026-11-28T04:51:00Z",
+                    "ended_at": "2026-11-28T05:00:00Z",
+                    "updated_at": "2026-11-28T05:00:00Z"
+                },
+                {
+                    "id": interactive_id,
+                    "board": "factory",
+                    "kind": "interactive",
+                    "origin": "interactive",
+                    "device": "air",
+                    "runner": "t3",
+                    "agent_id": "t3:thr-inter-1",
+                    "state": "succeeded",
+                    "cost_units": 2,
+                    "created_at": "2026-11-28T05:00:00Z",
+                    "started_at": "2026-11-28T05:00:00Z",
+                    "ended_at": "2026-11-28T05:20:00Z",
+                    "updated_at": "2026-11-28T05:20:00Z"
+                },
+                {
+                    "id": blind_id,
+                    "board": "factory",
+                    "kind": "worker",
+                    "origin": "managed",
+                    "device": "air",
+                    "runner": "acp",
+                    "state": "orphaned",
+                    "cost_units": 2,
+                    "created_at": "2026-11-28T04:00:00Z",
+                    "started_at": "2026-11-28T04:01:00Z",
+                    "ended_at": "2026-11-28T04:10:00Z",
+                    "updated_at": "2026-11-28T04:10:00Z"
+                },
+                {
+                    "id": merge_id,
+                    "board": "factory",
+                    "kind": "merge",
+                    "origin": "managed",
+                    "device": "air",
+                    "runner": "deterministic",
+                    "state": "succeeded",
+                    "cost_units": 1,
+                    "created_at": "2026-11-28T05:10:00Z",
+                    "started_at": "2026-11-28T05:10:00Z",
+                    "ended_at": "2026-11-28T05:11:00Z",
+                    "updated_at": "2026-11-28T05:11:00Z"
+                }
+            ]),
+        ),
+    );
+    for rid in [&orphan_id, &interactive_id] {
+        srv.responses.lock().unwrap().insert(
+            ("PATCH".to_owned(), format!("/v1/runs/{rid}")),
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "id": rid,
+                    "board": "factory",
+                    "kind": "worker",
+                    "origin": "managed",
+                    "device": "air",
+                    "runner": "acp",
+                    "state": "orphaned",
+                    "cost_units": 2,
+                    "created_at": now.to_rfc3339(),
+                    "updated_at": now.to_rfc3339()
+                }),
+            ),
+        );
+    }
+
+    let mut daemon = srv
+        .make_daemon(
+            &home,
+            Config::default(),
+            UsageSource::Antigravity {
+                cli_bin: None,
+                snapshots: vec![],
+            },
+        )
+        .with_t3_state_db_path(Some(t3_db))
+        .with_antigravity_conversation_dirs(Vec::new());
+
+    let count = daemon.backfill_missing_run_tokens(now).await;
+    assert_eq!(
+        count, 2,
+        "must backfill both orphaned ACP run and interactive T3 run, skipping blind & deterministic runs"
+    );
+    // Second call is an idempotent no-op because checked runs are remembered.
+    assert_eq!(daemon.backfill_missing_run_tokens(now).await, 0);
+
+    let bodies = srv.bodies.lock().unwrap().clone();
+    let orphan_patch = bodies
+        .iter()
+        .find(|(m, p, _)| m == "PATCH" && p == &format!("/v1/runs/{orphan_id}"))
+        .map(|(_, _, b)| b.clone())
+        .expect("expected PATCH for orphaned ACP run");
+    assert_eq!(
+        orphan_patch["outcome"],
+        serde_json::json!({
+            "quota_bucket": "antigravity/default",
+            "tokens_in": 70_000,
+            "cached_tokens": 50_000,
+            "tokens_out": 1_100,
+            "reasoning_tokens": 250,
+            "warm_cache_hit": true,
+        })
+    );
+    let inter_patch = bodies
+        .iter()
+        .find(|(m, p, _)| m == "PATCH" && p == &format!("/v1/runs/{interactive_id}"))
+        .map(|(_, _, b)| b.clone())
+        .expect("expected PATCH for interactive T3 run");
+    assert_eq!(
+        inter_patch["outcome"],
+        serde_json::json!({
+            "tokens_in": 64_000,
+            "cached_tokens": 48_000,
+            "tokens_out": 1_800,
+            "reasoning_tokens": 400,
+            "warm_cache_hit": true,
+        })
+    );
+    assert!(
+        !bodies
+            .iter()
+            .any(|(m, p, _)| m == "PATCH" && p == &format!("/v1/runs/{blind_id}")),
+        "missing transcript must no-op cleanly without patching"
+    );
+    assert!(
+        !bodies
+            .iter()
+            .any(|(m, p, _)| m == "PATCH" && p == &format!("/v1/runs/{merge_id}")),
+        "deterministic merge runs must not be patched"
+    );
+}
+
+#[tokio::test]
+async fn backfill_missing_run_tokens_recovers_antigravity_t3_acp_meta_and_interactive_runs() {
+    let srv = UsageStubServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    std::fs::create_dir_all(home.state_dir().join("transcripts")).unwrap();
+    let now: Timestamp = "2026-12-23T01:20:00Z".parse().unwrap();
+
+    fn pb_varint(buf: &mut Vec<u8>, mut val: u64) {
+        loop {
+            let mut b = (val & 0x7f) as u8;
+            val >>= 7;
+            if val != 0 {
+                b |= 0x80;
+            }
+            buf.push(b);
+            if val == 0 {
+                break;
+            }
+        }
+    }
+    fn pb_field_varint(buf: &mut Vec<u8>, field: u32, val: u64) {
+        pb_varint(buf, u64::from(field) << 3);
+        pb_varint(buf, val);
+    }
+    fn pb_field_bytes(buf: &mut Vec<u8>, field: u32, payload: &[u8]) {
+        pb_varint(buf, (u64::from(field) << 3) | 2);
+        pb_varint(buf, payload.len() as u64);
+        buf.extend_from_slice(payload);
+    }
+    fn write_ag_conv_db(
+        path: &Path,
+        ts_secs: u64,
+        uncached: u64,
+        cached: u64,
+        out: u64,
+        reasoning: u64,
+        key: &str,
+    ) {
+        let mut usage = Vec::new();
+        pb_field_varint(&mut usage, 2, uncached);
+        pb_field_varint(&mut usage, 3, out);
+        pb_field_varint(&mut usage, 5, cached);
+        pb_field_varint(&mut usage, 9, reasoning);
+        pb_field_bytes(&mut usage, 11, key.as_bytes());
+        let mut ts = Vec::new();
+        pb_field_varint(&mut ts, 1, ts_secs);
+        let mut step = Vec::new();
+        pb_field_bytes(&mut step, 8, &ts);
+        pb_field_bytes(&mut step, 9, &usage);
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute_batch("CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);")
+            .unwrap();
+        conn.execute("INSERT INTO steps (idx, metadata) VALUES (0, ?1)", [step])
+            .unwrap();
+    }
+
+    // 1. ACP run whose transcript only captured `update._meta.antigravity.turnUsage`.
+    let acp_id = "run-ag-meta-1";
+    std::fs::write(
+        state::transcript_path(&home, acp_id),
+        concat!(
+            r#"{"dir":"agent","payload":{"method":"session/update","params":{"sessionId":"s-1","update":{"_meta":{"antigravity":{"turnUsage":{"cachedReadTokens":350000,"cachedWriteTokens":0,"inputTokens":100000,"outputTokens":7500,"thoughtTokens":5000,"totalTokens":457500}}},"sessionUpdate":"usage_update","size":1048576,"used":47000}}}}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+
+    // 2. T3 worker run with `usageStatus: "unavailable"` backed by Antigravity conversation DB.
+    let t3_worker_id = "run-t3-unavail-1";
+    let t3_userdata = dir.path().join("t3-userdata");
+    let t3_ag_dir = t3_userdata
+        .join("providers")
+        .join("antigravity")
+        .join("profile-a")
+        .join("antigravity-acp")
+        .join("conversations");
+    std::fs::create_dir_all(&t3_ag_dir).unwrap();
+    let t3_conv_id = "b01677de-c5b3-4753-8862-008b198c5969";
+    let t3_ts: Timestamp = "2026-12-23T01:00:00Z".parse().unwrap();
+    write_ag_conv_db(
+        &t3_ag_dir.join(format!("{t3_conv_id}.db")),
+        t3_ts.timestamp() as u64,
+        200_000,
+        1_800_000,
+        12_000,
+        8_000,
+        "k-t3-1",
+    );
+    let t3_db = t3_userdata.join("statev2.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&t3_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE orchestration_v2_projection_provider_turns (
+                provider_turn_id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                started_at TEXT,
+                completed_at TEXT,
+                payload_json TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_provider_turns
+             (provider_turn_id, thread_id, started_at, completed_at, payload_json)
+             VALUES ('turn-1', 'mcp:thr-worker-1', '2026-12-23T00:55:00Z', '2026-12-23T01:05:00Z', ?1)",
+            [format!(
+                r#"{{"nativeTurnRef":{{"driver":"antigravity","nativeId":"{t3_conv_id}:turn:1"}},"turnTokenUsage":{{"usageStatus":"unavailable"}}}}"#
+            )],
+        )
+        .unwrap();
+    }
+
+    // 3. Standalone Antigravity interactive run backed by `~/.gemini/antigravity-cli/conversations`.
+    let ag_inter_id = "run-interactive-ag-1";
+    let standalone_ag_dir = dir.path().join("antigravity-cli-convs");
+    std::fs::create_dir_all(&standalone_ag_dir).unwrap();
+    let standalone_conv_id = "b22c7f40-aea7-4d42-bec0-3cec62933706";
+    write_ag_conv_db(
+        &standalone_ag_dir.join(format!("{standalone_conv_id}.db")),
+        t3_ts.timestamp() as u64,
+        50_000,
+        250_000,
+        2_000,
+        900,
+        "k-ag-1",
+    );
+
+    srv.responses.lock().unwrap().insert(
+        ("GET".to_owned(), "/v1/runs".to_owned()),
+        (
+            StatusCode::OK,
+            serde_json::json!([
+                {
+                    "id": acp_id,
+                    "board": "agent-board",
+                    "task_id": "agent-board-922",
+                    "kind": "review",
+                    "origin": "managed",
+                    "device": "air",
+                    "runner": "acp",
+                    "state": "succeeded",
+                    "cost_units": 2,
+                    "created_at": "2026-12-23T00:50:00Z",
+                    "started_at": "2026-12-23T00:50:00Z",
+                    "ended_at": "2026-12-23T00:55:00Z",
+                    "updated_at": "2026-12-23T00:55:00Z"
+                },
+                {
+                    "id": t3_worker_id,
+                    "board": "agent-board",
+                    "task_id": "agent-board-961",
+                    "kind": "worker",
+                    "origin": "managed",
+                    "device": "air",
+                    "runner": "t3",
+                    "agent_id": "t3:mcp:thr-worker-1",
+                    "state": "succeeded",
+                    "cost_units": 2,
+                    "created_at": "2026-12-23T00:54:00Z",
+                    "started_at": "2026-12-23T00:55:00Z",
+                    "ended_at": "2026-12-23T01:06:00Z",
+                    "updated_at": "2026-12-23T01:06:00Z"
+                },
+                {
+                    "id": ag_inter_id,
+                    "kind": "interactive",
+                    "origin": "interactive",
+                    "device": "air",
+                    "runner": "antigravity",
+                    "agent_id": format!("antigravity:{standalone_conv_id}"),
+                    "state": "succeeded",
+                    "cost_units": 2,
+                    "created_at": "2026-12-23T00:55:00Z",
+                    "started_at": "2026-12-23T00:55:00Z",
+                    "ended_at": "2026-12-23T01:05:00Z",
+                    "updated_at": "2026-12-23T01:05:00Z"
+                }
+            ]),
+        ),
+    );
+    for rid in [acp_id, t3_worker_id, ag_inter_id] {
+        srv.responses.lock().unwrap().insert(
+            ("PATCH".to_owned(), format!("/v1/runs/{rid}")),
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "id": rid,
+                    "kind": "worker",
+                    "origin": "managed",
+                    "device": "air",
+                    "runner": "t3",
+                    "state": "succeeded",
+                    "cost_units": 2,
+                    "created_at": now.to_rfc3339(),
+                    "updated_at": now.to_rfc3339()
+                }),
+            ),
+        );
+    }
+
+    let mut daemon = srv
+        .make_daemon(
+            &home,
+            Config::default(),
+            UsageSource::Antigravity {
+                cli_bin: None,
+                snapshots: vec![],
+            },
+        )
+        .with_t3_state_db_path(Some(t3_db))
+        .with_antigravity_conversation_dirs(vec![standalone_ag_dir]);
+
+    assert_eq!(daemon.backfill_missing_run_tokens(now).await, 3);
+
+    let bodies = srv.bodies.lock().unwrap().clone();
+    let outcome_for = |rid: &str| {
+        bodies
+            .iter()
+            .find(|(m, p, _)| m == "PATCH" && p == &format!("/v1/runs/{rid}"))
+            .map(|(_, _, b)| b["outcome"].clone())
+            .unwrap_or_else(|| panic!("expected PATCH for {rid}"))
+    };
+    assert_eq!(
+        outcome_for(acp_id),
+        serde_json::json!({
+            "tokens_in": 450_000,
+            "cached_tokens": 350_000,
+            "tokens_out": 7_500,
+            "reasoning_tokens": 5_000,
+            "warm_cache_hit": true,
+        })
+    );
+    assert_eq!(
+        outcome_for(t3_worker_id),
+        serde_json::json!({
+            "tokens_in": 2_000_000,
+            "cached_tokens": 1_800_000,
+            "tokens_out": 12_000,
+            "reasoning_tokens": 8_000,
+            "warm_cache_hit": true,
+        })
+    );
+    assert_eq!(
+        outcome_for(ag_inter_id),
+        serde_json::json!({
+            "tokens_in": 300_000,
+            "cached_tokens": 250_000,
+            "tokens_out": 2_000,
+            "reasoning_tokens": 900,
+            "warm_cache_hit": true,
+        })
+    );
+}
+
+#[test]
+fn dispatch_runtime_maps_configured_provider() {
+    let mut cfg = Config::default();
+    assert_eq!(
+        Daemon::<crate::t3::T3Cli>::runtime_for_config(&cfg),
+        Runtime::Claude
+    );
+
+    // Judge-only host with `[judge_model] provider = "antigravity"` and no `[thread_model]`.
+    cfg.judge_model = Some(crate::config::ThreadModel {
+        provider: "antigravity".into(),
+        model: "gemini-4-neon".into(),
+        options: BTreeMap::new(),
+    });
+    assert_eq!(
+        Daemon::<crate::t3::T3Cli>::runtime_for_config(&cfg),
+        Runtime::Antigravity
+    );
+
+    // `[thread_model]` takes precedence over `[judge_model]`.
+    cfg.thread_model = Some(crate::config::ThreadModel {
+        provider: "codex".into(),
+        model: "gpt-5".into(),
+        options: BTreeMap::new(),
+    });
+    assert_eq!(
+        Daemon::<crate::t3::T3Cli>::runtime_for_config(&cfg),
+        Runtime::Codex
+    );
+
+    cfg.thread_model = Some(crate::config::ThreadModel {
+        provider: "opencode".into(),
+        model: "default".into(),
+        options: BTreeMap::new(),
+    });
+    assert_eq!(
+        Daemon::<crate::t3::T3Cli>::runtime_for_config(&cfg),
+        Runtime::Opencode
+    );
+
+    cfg.thread_model = Some(crate::config::ThreadModel {
+        provider: "claudeAgent".into(),
+        model: "claude-sonnet".into(),
+        options: BTreeMap::new(),
+    });
+    assert_eq!(
+        Daemon::<crate::t3::T3Cli>::runtime_for_config(&cfg),
+        Runtime::Claude
+    );
+
+    // ACP-only fallback respects `acp_runner.model` and requires a resolvable binary.
+    let mut acp_cfg = Config {
+        acp_runner: Some(crate::config::AcpRunnerConfig {
+            bin: Some(PathBuf::from("/bin/sh")),
+            model: Some("claude-sonnet".into()),
+            ..Default::default()
+        }),
+        ..Config::default()
+    };
+    assert_eq!(
+        Daemon::<crate::t3::T3Cli>::runtime_for_config(&acp_cfg),
+        Runtime::Claude
+    );
+    acp_cfg.acp_runner.as_mut().unwrap().model = Some("gemini-4-neon".into());
+    assert_eq!(
+        Daemon::<crate::t3::T3Cli>::runtime_for_config(&acp_cfg),
+        Runtime::Antigravity
+    );
+}
+
+#[test]
+fn weighted_capacity_treats_reserve_runs_as_interactive_headroom_floor() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    let now: Timestamp = "2026-12-22T15:00:00Z".parse().unwrap();
+    let cfg = Config {
+        server: Some("http://127.0.0.1:1".to_owned()),
+        device: Some("test-mac".parse().unwrap()),
+        weight_units: Some(8),
+        reserve_runs: Some(1),
+        ..Config::default()
+    };
+    let client = Client::new(
+        cfg.server.as_deref().unwrap(),
+        "test-token".to_owned(),
+        None,
+        None,
+    )
+    .unwrap();
+    let ctx = Ctx {
+        home,
+        config: cfg,
+        device: "test-mac".parse().unwrap(),
+        repo: crate::identity::RepoInfo::default(),
+        known: None,
+        client,
+    };
+    let mut daemon = Daemon::new(ctx, T3Cli::locate(None));
+    let make_managed = |id: &str, units: u32| ManagedRun {
+        run_id: id.parse().unwrap(),
+        board: "agent-board".parse().unwrap(),
+        kind: RunKind::Worker,
+        task_id: None,
+        tasks: vec![],
+        runner: "acp".to_owned(),
+        native_id: Some(format!("acp-{id}")),
+        agent_id: None,
+        worktree_id: None,
+        worktree_path: None,
+        branch: None,
+        cost_units: units,
+        title: format!("worker {id}"),
+        started_at: now,
+        last_renewed_at: None,
+        lease_expires_at: Some(now + TimeDelta::minutes(3)),
+        noted: false,
+        waiting_external: false,
+        last_event_seq: 0,
+    };
+
+    // 1. Idle (0 managed, 0 interactive): 8 - 0 - max(0, 2) = 6 free.
+    daemon.running = Some(device::Running::default());
+    daemon.sync_resource_ledger(now);
+    assert_eq!(daemon.free_units_for_claim(), 6);
+    assert_eq!(daemon.build_heartbeat_at(now).free_units, Some(6));
+    assert!(!daemon.weighted_full(6));
+    assert!(daemon.weighted_full(7));
+
+    // 2. Measured baseline: 3 interactive T3 turns (6u), 0 managed => 2 free (NOT 0).
+    daemon.running = Some(device::Running {
+        threads: ["int-1", "int-2", "int-3"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        unread: Vec::new(),
+        holds: Vec::new(),
+    });
+    daemon.sync_resource_ledger(now);
+    assert_eq!(daemon.free_units_for_claim(), 2);
+    assert_eq!(daemon.build_heartbeat_at(now).free_units, Some(2));
+    assert!(!daemon.weighted_full(2));
+    assert!(daemon.weighted_full(4));
+    let (max_units, load_text) = daemon.weighted_load(4);
+    assert_eq!(max_units, 8);
+    assert!(
+        load_text.contains("6 of 8 weight units active")
+            && load_text.contains("0 managed")
+            && load_text.contains("6 interactive")
+            && load_text.contains("2 reserved")
+            && load_text.contains("2 free")
+            && load_text.contains("need 4"),
+        "unexpected weighted_load text: {load_text}"
+    );
+
+    // 3. 1 managed standard run (2u) + 1 interactive (2u) => 8 - 2 - max(2, 2) = 4 free.
+    let r1 = make_managed("run-m1", 2);
+    daemon.state.managed_runs.insert(r1.run_id.clone(), r1);
+    daemon.running = Some(device::Running {
+        threads: ["int-1".to_owned()].into_iter().collect(),
+        unread: Vec::new(),
+        holds: Vec::new(),
+    });
+    daemon.sync_resource_ledger(now);
+    assert_eq!(daemon.free_units_for_claim(), 4);
+    assert_eq!(daemon.build_heartbeat_at(now).free_units, Some(4));
+    assert!(!daemon.weighted_full(4));
+    assert!(daemon.weighted_full(5));
+
+    // 4. 3 managed standard runs (6u) + 0 interactive => 8 - 6 - max(0, 2) = 0 free
+    //    (interactive floor still reserves 2u headroom when no interactive turn is active).
+    let r2 = make_managed("run-m2", 2);
+    let r3 = make_managed("run-m3", 2);
+    daemon.state.managed_runs.insert(r2.run_id.clone(), r2);
+    daemon.state.managed_runs.insert(r3.run_id.clone(), r3);
+    daemon.running = Some(device::Running::default());
+    daemon.sync_resource_ledger(now);
+    assert_eq!(daemon.free_units_for_claim(), 0);
+    assert_eq!(daemon.build_heartbeat_at(now).free_units, Some(0));
+    assert!(daemon.weighted_full(1));
+
+    // 5. Setting reserve_runs = 0 removes the floor => 8 - 6 - 0 = 2 free.
+    daemon.ctx.config.reserve_runs = Some(0);
+    assert_eq!(daemon.free_units_for_claim(), 2);
+    assert_eq!(daemon.build_heartbeat_at(now).free_units, Some(2));
+    assert!(!daemon.weighted_full(2));
+}
+
+#[tokio::test]
+async fn sync_resource_ledger_preserves_bg_merges_capacity_until_finished() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    let now: Timestamp = "2026-12-22T15:00:00Z".parse().unwrap();
+    let cfg = Config {
+        server: Some("http://127.0.0.1:1".to_owned()),
+        device: Some("test-mac".parse().unwrap()),
+        weight_units: Some(8),
+        reserve_runs: Some(1),
+        ..Config::default()
+    };
+    let client = Client::new(
+        cfg.server.as_deref().unwrap(),
+        "test-token".to_owned(),
+        None,
+        None,
+    )
+    .unwrap();
+    let ctx = Ctx {
+        home,
+        config: cfg,
+        device: "test-mac".parse().unwrap(),
+        repo: crate::identity::RepoInfo::default(),
+        known: None,
+        client,
+    };
+    let mut daemon = Daemon::new(ctx, T3Cli::locate(None));
+    daemon.running = Some(device::Running::default());
+
+    // Baseline: 8 total - 0 managed - 2 reserved = 6 free.
+    daemon.sync_resource_ledger(now);
+    assert_eq!(daemon.free_units_for_claim(), 6);
+
+    // Add two in-flight background merges (cost_units = 1 and cost_units = 3).
+    let run_1: RunId = "run-bg-deploy-1".parse().unwrap();
+    let task_1: TaskId = "agent-board-101".parse().unwrap();
+    let (tx_1, rx_1) = tokio::sync::oneshot::channel::<()>();
+    let handle_1 = tokio::spawn(async move {
+        let _ = rx_1.await;
+        BgMergeResult {
+            local_state: LocalRunState::Finished,
+            check_self_restart: false,
+            pending_sync: None,
+        }
+    });
+    daemon.bg_merges.insert(
+        run_1.clone(),
+        BgMergeEntry {
+            task_id: task_1,
+            cost_units: 1,
+            handle: handle_1,
+        },
+    );
+
+    let run_2: RunId = "run-bg-deploy-2".parse().unwrap();
+    let task_2: TaskId = "agent-board-102".parse().unwrap();
+    let (tx_2, rx_2) = tokio::sync::oneshot::channel::<()>();
+    let handle_2 = tokio::spawn(async move {
+        let _ = rx_2.await;
+        BgMergeResult {
+            local_state: LocalRunState::Finished,
+            check_self_restart: false,
+            pending_sync: None,
+        }
+    });
+    daemon.bg_merges.insert(
+        run_2.clone(),
+        BgMergeEntry {
+            task_id: task_2,
+            cost_units: 3,
+            handle: handle_2,
+        },
+    );
+
+    // sync_resource_ledger must emit ResourceOrigin::Managed entries for both bg_merges
+    // with their recorded cost_units and preserve them across repeated syncs.
+    for tick in 0..2 {
+        daemon.sync_resource_ledger(now + TimeDelta::seconds(tick));
+        let entries = daemon.db().list_resources().unwrap();
+        assert_eq!(
+            entries.len(),
+            2,
+            "expected 2 bg_merges entries: {entries:?}"
+        );
+        assert!(
+            entries.iter().any(|e| {
+                e.entry_id == format!("run:{run_1}")
+                    && e.origin == ResourceOrigin::Managed
+                    && e.agent_id.is_none()
+                    && e.run_id.as_deref() == Some(run_1.as_str())
+                    && e.cost_units == 1
+            }),
+            "missing or mismatched run_1 entry: {entries:?}"
+        );
+        assert!(
+            entries.iter().any(|e| {
+                e.entry_id == format!("run:{run_2}")
+                    && e.origin == ResourceOrigin::Managed
+                    && e.agent_id.is_none()
+                    && e.run_id.as_deref() == Some(run_2.as_str())
+                    && e.cost_units == 3
+            }),
+            "missing or mismatched run_2 entry: {entries:?}"
+        );
+        // 8 total - (1 + 3) managed - 2 reserved = 2 free.
+        assert_eq!(daemon.free_units_for_claim(), 2);
+        assert_eq!(daemon.build_heartbeat_at(now).free_units, Some(2));
+    }
+
+    // Complete run_1 while run_2 stays in flight; renew_runs frees only run_1.
+    let _ = tx_1.send(());
+    for _ in 0..100 {
+        if daemon
+            .bg_merges
+            .get(&run_1)
+            .is_some_and(|bg| bg.handle.is_finished())
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    daemon
+        .renew_runs(now + TimeDelta::seconds(5))
+        .await
+        .unwrap();
+    assert!(!daemon.bg_merges.contains_key(&run_1));
+    assert!(daemon.bg_merges.contains_key(&run_2));
+    let entries_after_1 = daemon.db().list_resources().unwrap();
+    assert_eq!(entries_after_1.len(), 1);
+    assert_eq!(entries_after_1[0].entry_id, format!("run:{run_2}"));
+    assert_eq!(entries_after_1[0].cost_units, 3);
+    // 8 total - 3 managed - 2 reserved = 3 free.
+    assert_eq!(daemon.free_units_for_claim(), 3);
+
+    // Complete run_2; renew_runs frees all capacity back to 6 free.
+    let _ = tx_2.send(());
+    for _ in 0..100 {
+        if daemon
+            .bg_merges
+            .get(&run_2)
+            .is_some_and(|bg| bg.handle.is_finished())
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    daemon
+        .renew_runs(now + TimeDelta::seconds(10))
+        .await
+        .unwrap();
+    assert!(daemon.bg_merges.is_empty());
+    assert!(daemon.db().list_resources().unwrap().is_empty());
+    assert_eq!(daemon.free_units_for_claim(), 6);
+    assert_eq!(daemon.build_heartbeat_at(now).free_units, Some(6));
+}
+
+#[tokio::test]
+async fn renew_runs_renews_healthy_runs_in_parallel_when_one_run_stalls() {
+    use tokio::sync::Notify;
+
+    struct StallingStatusRunner {
+        stalled_native: String,
+        stall_entered: Arc<Notify>,
+        release_stall: Arc<Notify>,
+    }
+
+    impl Runner for StallingStatusRunner {
+        fn kind(&self) -> &'static str {
+            "acp"
+        }
+        fn spawn<'a>(
+            &'a self,
+            _spec: &'a RunSpec,
+            _workdir: &'a Path,
+        ) -> BoxFuture<'a, Result<RunHandle>> {
+            Box::pin(async { anyhow::bail!("unused") })
+        }
+        fn send<'a>(
+            &'a self,
+            _handle: &'a RunHandle,
+            _msg: &'a SteerMessage,
+        ) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn status<'a>(&'a self, handle: &'a RunHandle) -> BoxFuture<'a, Result<RunnerStatus>> {
+            let stalled = handle.native_id == self.stalled_native;
+            let entered = Arc::clone(&self.stall_entered);
+            let release = Arc::clone(&self.release_stall);
+            Box::pin(async move {
+                if stalled {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                Ok(RunnerStatus {
+                    state: RunnerState::Running,
+                    runnable: true,
+                    busy: true,
+                    runtime: Some(Runtime::Antigravity),
+                    workdir: None,
+                    runs: Some(1),
+                })
+            })
+        }
+        fn cancel<'a>(
+            &'a self,
+            _handle: &'a RunHandle,
+            _reason: &'a str,
+        ) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn poll_events<'a>(
+            &'a self,
+            _handle: &'a RunHandle,
+            _after_seq: u64,
+        ) -> BoxFuture<'a, Result<Vec<crate::runner::RunEvent>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn close<'a>(&'a self, _handle: &'a RunHandle) -> BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let srv = UsageStubServer::start().await;
+    let t0: Timestamp = "2026-12-22T20:00:00Z".parse().unwrap();
+    let t1 = t0 + TimeDelta::seconds(30);
+    let run_a: RunId = "run-par-a-stalled".parse().unwrap();
+    let run_b: RunId = "run-par-b-fast".parse().unwrap();
+    let board_slug: BoardSlug = "agent-board".parse().unwrap();
+
+    for rid in [&run_a, &run_b] {
+        srv.responses.lock().unwrap().insert(
+            ("PATCH".to_owned(), format!("/v1/runs/{rid}")),
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "id": rid,
+                    "board": board_slug,
+                    "task_id": null,
+                    "kind": "worker",
+                    "origin": "managed",
+                    "device": "test-mac",
+                    "runner": "acp",
+                    "agent_id": null,
+                    "state": "running",
+                    "lease_expires_at": (t1 + TimeDelta::seconds(180)).to_rfc3339(),
+                    "cost_units": 2,
+                    "created_at": t0.to_rfc3339(),
+                    "updated_at": t1.to_rfc3339(),
+                    "transcript_uri": null,
+                    "transcript_sha256": null,
+                }),
+            ),
+        );
+    }
+
+    let stall_entered = Arc::new(Notify::new());
+    let release_stall = Arc::new(Notify::new());
+    let runner = Arc::new(StallingStatusRunner {
+        stalled_native: "sess-a".to_owned(),
+        stall_entered: Arc::clone(&stall_entered),
+        release_stall: Arc::clone(&release_stall),
+    });
+
+    let home = Home::at(dir.path().join("home"));
+    let mut daemon = srv
+        .make_daemon(&home, Config::default(), UsageSource::Server)
+        .with_clock(Arc::new(move || t1));
+    daemon.runners = RunnerRegistry::new().with_runner(runner as Arc<dyn Runner>);
+    daemon.timing.thread_check = Duration::from_secs(5);
+
+    for (rid, native) in [(&run_a, "sess-a"), (&run_b, "sess-b")] {
+        daemon.state.managed_runs.insert(
+            rid.clone(),
+            ManagedRun {
+                run_id: rid.clone(),
+                board: board_slug.clone(),
+                kind: RunKind::Worker,
+                task_id: None,
+                tasks: Vec::new(),
+                runner: "acp".to_owned(),
+                native_id: Some(native.to_owned()),
+                agent_id: None,
+                worktree_id: None,
+                worktree_path: None,
+                branch: None,
+                cost_units: 2,
+                title: rid.to_string(),
+                started_at: t0,
+                last_renewed_at: None,
+                lease_expires_at: None,
+                noted: false,
+                waiting_external: false,
+                last_event_seq: 0,
+            },
+        );
+    }
+
+    let srv_requests = Arc::clone(&srv.requests);
+    let release_clone = Arc::clone(&release_stall);
+    let fast_path = format!("/v1/runs/{run_b}");
+    let unblocker = tokio::spawn(async move {
+        // Wait until the stalled run enters `status()`, then verify the fast run ALREADY
+        // renewed its lease on the server while `run_a` is still stalled!
+        stall_entered.notified().await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let renewed_b = srv_requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(m, p)| m == "PATCH" && p == &fast_path);
+            if renewed_b {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "fast run must renew concurrently while stalled run is still blocked"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        release_clone.notify_one();
+    });
+
+    daemon.renew_runs(t1).await.unwrap();
+    unblocker.await.unwrap();
+    assert_eq!(daemon.state.managed_runs[&run_a].last_renewed_at, Some(t1));
+    assert_eq!(daemon.state.managed_runs[&run_b].last_renewed_at, Some(t1));
+}
+
+#[tokio::test]
+async fn prune_local_transcripts_respects_active_pending_archived_and_retention() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    let srv = UsageStubServer::start().await;
+    let mut daemon = srv.make_daemon(&home, Config::default(), UsageSource::Server);
+
+    let transcript_dir = home.state_dir().join("transcripts");
+    std::fs::create_dir_all(&transcript_dir).unwrap();
+    for name in [
+        "run-active",
+        "run-pending-upload",
+        "run-archived",
+        "run-unarchived",
+    ] {
+        std::fs::write(transcript_dir.join(format!("{name}.jsonl")), "{}\n").unwrap();
+    }
+
+    // Active run in managed_runs.
+    let active_id: RunId = "run-active".parse().unwrap();
+    let now_disk = chrono::DateTime::<chrono::Utc>::from(
+        std::fs::metadata(transcript_dir.join("run-active.jsonl"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+    );
+    daemon.state.managed_runs.insert(
+        active_id.clone(),
+        ManagedRun {
+            run_id: active_id,
+            board: "agent-board".parse().unwrap(),
+            kind: RunKind::Worker,
+            task_id: None,
+            tasks: Vec::new(),
+            runner: "acp".to_owned(),
+            native_id: Some("sess-active".to_owned()),
+            agent_id: None,
+            worktree_id: None,
+            worktree_path: None,
+            branch: None,
+            cost_units: 2,
+            title: "active".to_owned(),
+            started_at: now_disk,
+            last_renewed_at: None,
+            lease_expires_at: None,
+            noted: false,
+            waiting_external: false,
+            last_event_seq: 0,
+        },
+    );
+    // Pending upload in telemetry_outbox.
+    let pending_job = TranscriptArchiveJob {
+        run_id: "run-pending-upload".parse().unwrap(),
+        board: Some("agent-board".parse().unwrap()),
+        file: transcript_dir.join("run-pending-upload.jsonl"),
+        sha256: "deadbeef".to_owned(),
+        uploaded_uri: None,
+    };
+    daemon
+        .db
+        .enqueue_telemetry(
+            TELEMETRY_KIND_TRANSCRIPT_ARCHIVE,
+            &serde_json::to_string(&pending_job).unwrap(),
+            now_disk,
+        )
+        .unwrap();
+    // Already archived run.
+    daemon
+        .archived_transcripts
+        .insert("run-archived".to_owned());
+
+    // 2 hours later: archived transcript is pruned past 1h grace; others survive.
+    let pruned_2h = daemon.prune_local_transcripts(now_disk + TimeDelta::hours(2));
+    assert_eq!(pruned_2h, 1);
+    assert!(!transcript_dir.join("run-archived.jsonl").exists());
+    assert!(!daemon.archived_transcripts.contains("run-archived"));
+    assert!(transcript_dir.join("run-unarchived.jsonl").exists());
+    assert!(transcript_dir.join("run-active.jsonl").exists());
+    assert!(transcript_dir.join("run-pending-upload.jsonl").exists());
+
+    // 15 days later: unarchived transcript is pruned; active & pending upload stay protected.
+    let pruned_15d = daemon.prune_local_transcripts(now_disk + TimeDelta::days(15));
+    assert_eq!(pruned_15d, 1);
+    assert!(!transcript_dir.join("run-unarchived.jsonl").exists());
+    assert!(transcript_dir.join("run-active.jsonl").exists());
+    assert!(transcript_dir.join("run-pending-upload.jsonl").exists());
+}
+
+#[tokio::test]
+async fn daemon_loops_deduplicate_unreachable_warns_resume_on_recovery_and_keep_server_error_warns()
+{
+    use axum::{
+        Router,
+        routing::{get, put},
+    };
+    use reachability::test_capture::LogCapture;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tracing::Level;
+    use tracing::instrument::WithSubscriber as _;
+
+    // Controllable mock server that can return 200 OK or 500 ServerError.
+    let fail_500 = Arc::new(AtomicBool::new(false));
+    let wakes_hits = Arc::new(AtomicUsize::new(0));
+    let hb_hits = Arc::new(AtomicUsize::new(0));
+    let boards_hits = Arc::new(AtomicUsize::new(0));
+
+    let f_wakes = Arc::clone(&fail_500);
+    let c_wakes = Arc::clone(&wakes_hits);
+    let f_hb = Arc::clone(&fail_500);
+    let c_hb = Arc::clone(&hb_hits);
+    let f_boards = Arc::clone(&fail_500);
+    let c_boards = Arc::clone(&boards_hits);
+
+    let app = Router::new()
+        .route(
+            "/v1/devices/{device}/wakes",
+            get(move || {
+                let f = Arc::clone(&f_wakes);
+                let c = Arc::clone(&c_wakes);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    if f.load(Ordering::SeqCst) {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            axum::Json(serde_json::json!({
+                                "code": "internal",
+                                "message": "wakes db error"
+                            })),
+                        )
+                    } else {
+                        (StatusCode::OK, axum::Json(serde_json::json!([])))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/devices/{device}/heartbeat",
+            put(move || {
+                let f = Arc::clone(&f_hb);
+                let c = Arc::clone(&c_hb);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    if f.load(Ordering::SeqCst) {
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            axum::Json(serde_json::json!({
+                                "code": "unauthorized",
+                                "message": "bad token"
+                            })),
+                        )
+                    } else {
+                        let entry = serde_json::json!({
+                            "name": "test-mac",
+                            "online": true,
+                            "status": "online",
+                            "last_seen": "2026-12-24T00:00:00Z",
+                            "role": "worker"
+                        });
+                        (StatusCode::OK, axum::Json(entry))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/boards",
+            get(move || {
+                let f = Arc::clone(&f_boards);
+                let c = Arc::clone(&c_boards);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    if f.load(Ordering::SeqCst) {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            axum::Json(serde_json::json!({
+                                "code": "internal",
+                                "message": "boards query failed"
+                            })),
+                        )
+                    } else {
+                        (StatusCode::OK, axum::Json(serde_json::json!([])))
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ok_url = format!("http://{}", listener.local_addr().unwrap());
+    let srv_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_url = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    let cfg = Config {
+        server: Some(closed_url.clone()),
+        device: Some("test-mac".parse().unwrap()),
+        dispatch_mode: DispatchMode::Pull,
+        ..Config::default()
+    };
+
+    let t0: Timestamp = "2026-12-24T00:00:00Z".parse().unwrap();
+    let fake_now = Arc::new(Mutex::new(t0));
+    let clock_ref = Arc::clone(&fake_now);
+    let clock: Clock = Arc::new(move || *clock_ref.lock().unwrap());
+
+    let unreachable_client = Client::new(
+        &closed_url,
+        "tok".into(),
+        None,
+        Some(Duration::from_secs(2)),
+    )
+    .unwrap();
+    let ok_client = Client::new(&ok_url, "tok".into(), None, Some(Duration::from_secs(2))).unwrap();
+    let ctx = Ctx {
+        home,
+        config: cfg,
+        device: "test-mac".parse().unwrap(),
+        repo: crate::identity::RepoInfo::default(),
+        known: None,
+        client: unreachable_client,
+    };
+    let reach = Arc::new(ServerReachability::new().with_clock(Arc::clone(&clock)));
+    let mut daemon = Daemon::new(ctx, T3Cli::locate(None))
+        .with_clock(Arc::clone(&clock))
+        .with_reachability(Arc::clone(&reach));
+    // Avoid spawning real `t3` subprocesses during heartbeat tests.
+    daemon.runners = RunnerRegistry::new();
+
+    let (capture, subscriber) = LogCapture::new();
+    async {
+        // Simulate 35 minutes of offline ticks across flush (every 3s), heartbeat (30s),
+        // and reconcile (60s): 700 flush ticks, 70 heartbeat ticks, 35 reconcile ticks.
+        for sec in (0..=2_100i64).step_by(3) {
+            let now = t0 + TimeDelta::seconds(sec);
+            *fake_now.lock().unwrap() = now;
+            daemon.flush(now).await;
+            if sec % 30 == 0 {
+                daemon.heartbeat_logged(now).await;
+            }
+            if sec % 60 == 0 {
+                daemon.reconcile_logged().await;
+            }
+        }
+    }
+    .with_subscriber(subscriber)
+    .await;
+
+    let warns = capture.messages_at(Level::WARN);
+    // 35 minutes with 15-minute summary interval => 1 initial WARN + 2 periodic summary WARNs.
+    assert_eq!(
+        warns.len(),
+        3,
+        "35m unreachable burst across 3 loops must emit 1 initial + 2 summary WARNs, got {}: {warns:?}",
+        warns.len()
+    );
+    assert!(
+        warns[1].contains("still unreachable for")
+            && warns[1].contains("unreachable failures suppressed"),
+        "{}",
+        warns[1]
+    );
+    assert!(reach.is_unreachable());
+
+    // Connectivity returns: swap client to the live server. Even though all 3 loops were
+    // mid-backoff, calling one loop after its backoff expires (or any recovery) immediately
+    // logs 1 INFO and restores normal cadence for ALL loops!
+    daemon.ctx.client = ok_client;
+    let t_recover = t0 + TimeDelta::seconds(2_400);
+    *fake_now.lock().unwrap() = t_recover;
+
+    let (rec_capture, rec_subscriber) = LogCapture::new();
+    async {
+        // Reconcile recovers first -> logs 1 INFO and resets StickyWakes & Heartbeat backoff!
+        daemon.reconcile_logged().await;
+        // Immediately on the very same second, flush & heartbeat must NOT be skipped!
+        daemon.flush(t_recover).await;
+        daemon.heartbeat_logged(t_recover).await;
+        // Next normal tick 3s later also runs immediately.
+        let t_next = t_recover + TimeDelta::seconds(3);
+        *fake_now.lock().unwrap() = t_next;
+        daemon.flush(t_next).await;
+    }
+    .with_subscriber(rec_subscriber)
+    .await;
+
+    assert!(!reach.is_unreachable());
+    let rec_infos = rec_capture.messages_at(Level::INFO);
+    assert_eq!(
+        rec_infos.len(),
+        1,
+        "expected 1 recovery INFO: {rec_infos:?}"
+    );
+    assert!(
+        rec_infos[0].contains("board server reachable again"),
+        "{}",
+        rec_infos[0]
+    );
+    assert_eq!(boards_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(wakes_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(hb_hits.load(Ordering::SeqCst), 1);
+
+    // Non-unreachable errors (HTTP 500 / 401 ServerError): EVERY call emits WARN without
+    // suppression and without backing off!
+    fail_500.store(true, Ordering::SeqCst);
+    let (err_capture, err_subscriber) = LogCapture::new();
+    async {
+        for i in 1..=3i64 {
+            let now = t_recover + TimeDelta::seconds(10 + i * 3);
+            *fake_now.lock().unwrap() = now;
+            daemon.flush(now).await;
+            daemon.heartbeat_logged(now).await;
+            daemon.reconcile_logged().await;
+        }
+    }
+    .with_subscriber(err_subscriber)
+    .await;
+
+    assert!(!reach.is_unreachable());
+    let err_warns = err_capture.messages_at(Level::WARN);
+    assert_eq!(
+        err_warns.len(),
+        9,
+        "3 iterations x 3 loops of HTTP 401/500 must emit all 9 WARNs unsuppressed: {err_warns:?}"
+    );
+
+    srv_task.abort();
+}
+
+#[tokio::test]
+async fn follow_event_stream_deduplicates_unreachable_warns_wakes_on_recovery_and_keeps_500_warns()
+{
+    use axum::{Router, routing::get};
+    use reachability::{ReachabilityPolicy, test_capture::LogCapture};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tracing::Level;
+    use tracing::instrument::WithSubscriber as _;
+
+    // 1. Unreachable burst in `follow`: emits bounded WARN count and wakes immediately from
+    //    its long unreachable reopen sleep when `record_reachable` fires.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_url = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    let cfg = Config {
+        server: Some(closed_url.clone()),
+        device: Some("test-mac".parse().unwrap()),
+        dispatch_mode: DispatchMode::Pull,
+        ..Config::default()
+    };
+
+    let policy = ReachabilityPolicy {
+        summary_every: Duration::from_secs(600),
+        max_backoff: Duration::from_secs(10),
+        event_stream_max_backoff: Duration::from_secs(10),
+    };
+    let reach = Arc::new(ServerReachability::with_policy(policy));
+    let client = Client::new(
+        &closed_url,
+        "tok".into(),
+        None,
+        Some(Duration::from_secs(2)),
+    )
+    .unwrap();
+    let ctx = Ctx {
+        home,
+        config: cfg,
+        device: "test-mac".parse().unwrap(),
+        repo: crate::identity::RepoInfo::default(),
+        known: None,
+        client,
+    };
+    let mut daemon = Daemon::new(ctx, T3Cli::locate(None)).with_reachability(Arc::clone(&reach));
+    daemon.runners = RunnerRegistry::new();
+    daemon.timing = Timing {
+        reconcile_every: Duration::from_secs(60),
+        local_t3_sync_every: Duration::from_secs(60),
+        flush_every: Duration::from_secs(60),
+        heartbeat_every: Duration::from_secs(60),
+        reconnect_first: Duration::from_millis(15),
+        stop_budget: Duration::from_millis(200),
+        ..Timing::default()
+    };
+
+    let (capture, subscriber) = LogCapture::new();
+    let (stopper, mut shutdown) = Shutdown::manual();
+    let follow_fut = async { daemon.follow(&mut shutdown).await }.with_subscriber(subscriber);
+    let driver_fut = async {
+        // Wait for initial WARN + multiple suppressed DEBUGs (15ms + 30ms + 60ms -> next 120ms+).
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while capture.count_level(Level::DEBUG) < 3 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for suppressed follow unreachable events: {:?}",
+                capture.events()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            capture.count_level(Level::WARN),
+            1,
+            "follow unreachable burst must emit only 1 initial WARN: {:?}",
+            capture.messages_at(Level::WARN)
+        );
+
+        // Trigger recovery from another loop: `follow` must break out of its reopen sleep
+        // promptly and attempt reconnect (emitting a new initial WARN against the closed port).
+        assert!(reach.record_reachable(ReachabilityLoop::DeviceRpc, reach.now()));
+        let wake_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        while capture.count_level(Level::WARN) < 2 {
+            assert!(
+                tokio::time::Instant::now() < wake_deadline,
+                "follow did not wake promptly after recovery: {:?}",
+                capture.events()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        stopper.stop();
+    };
+    let (follow_res, ()) = tokio::join!(follow_fut, driver_fut);
+    follow_res.unwrap();
+
+    // 2. Non-unreachable HTTP 500 on `/v1/events`: every reconnect attempt logs WARN without
+    //    suppression.
+    let event_hits = Arc::new(AtomicUsize::new(0));
+    let event_hits_srv = Arc::clone(&event_hits);
+    let app = Router::new()
+        .route(
+            "/v1/events",
+            get(move || {
+                let c = Arc::clone(&event_hits_srv);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        axum::Json(serde_json::json!({
+                            "code": "internal",
+                            "message": "sse broken"
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/v1/boards",
+            get(|| async { (StatusCode::OK, axum::Json(serde_json::json!([]))) }),
+        )
+        .route(
+            "/v1/devices/{device}/heartbeat",
+            axum::routing::put(|| async {
+                (
+                    StatusCode::OK,
+                    axum::Json(serde_json::json!({
+                        "name": "test-mac",
+                        "online": true,
+                        "status": "online",
+                        "last_seen": "2026-12-24T00:00:00Z",
+                        "role": "worker"
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/v1/devices/{device}/wakes",
+            get(|| async { (StatusCode::OK, axum::Json(serde_json::json!([]))) }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let dir500 = tempfile::tempdir().unwrap();
+    let home500 = Home::at(dir500.path().join("home"));
+    let cfg500 = Config {
+        server: Some(format!("http://{addr}")),
+        device: Some("test-mac".parse().unwrap()),
+        ..Config::default()
+    };
+    let reach500 = Arc::new(ServerReachability::with_policy(policy));
+    let client500 = Client::new(
+        &format!("http://{addr}"),
+        "tok".into(),
+        None,
+        Some(Duration::from_secs(2)),
+    )
+    .unwrap();
+    let ctx500 = Ctx {
+        home: home500,
+        config: cfg500,
+        device: "test-mac".parse().unwrap(),
+        repo: crate::identity::RepoInfo::default(),
+        known: None,
+        client: client500,
+    };
+    let mut daemon500 =
+        Daemon::new(ctx500, T3Cli::locate(None)).with_reachability(Arc::clone(&reach500));
+    daemon500.runners = RunnerRegistry::new();
+    daemon500.timing = Timing {
+        reconcile_every: Duration::from_secs(60),
+        local_t3_sync_every: Duration::from_secs(60),
+        flush_every: Duration::from_secs(60),
+        heartbeat_every: Duration::from_secs(60),
+        reconnect_first: Duration::from_millis(10),
+        stop_budget: Duration::from_millis(200),
+        ..Timing::default()
+    };
+
+    let (capture500, subscriber500) = LogCapture::new();
+    let (stopper500, mut shutdown500) = Shutdown::manual();
+    let follow500_fut =
+        async { daemon500.follow(&mut shutdown500).await }.with_subscriber(subscriber500);
+    let driver500_fut = async {
+        let deadline500 = tokio::time::Instant::now() + Duration::from_secs(2);
+        while capture500.count_level(Level::WARN) < 3 {
+            assert!(
+                tokio::time::Instant::now() < deadline500,
+                "HTTP 500 on /v1/events must keep logging WARN without suppression: hits={}, warns={:?}",
+                event_hits.load(Ordering::SeqCst),
+                capture500.messages_at(Level::WARN)
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!reach500.is_unreachable());
+        stopper500.stop();
+    };
+    let (follow500_res, ()) = tokio::join!(follow500_fut, driver500_fut);
+    follow500_res.unwrap();
+    srv_task.abort();
+}
+
+#[tokio::test]
+async fn worker_redispatch_resumes_orphaned_branch_and_unnoted_draft_pr_while_clean_task_unchanged()
+{
+    use crate::gh::{Checks, Gh, MergeState, PrState, PullRequest, ReviewDecision, Updated};
+
+    struct BranchLookupGh {
+        by_branch: BTreeMap<String, PullRequest>,
+    }
+    impl Gh for BranchLookupGh {
+        fn view<'a>(
+            &'a self,
+            _project: &'a Path,
+            _pr: &'a str,
+        ) -> BoxFuture<'a, Result<PullRequest>> {
+            Box::pin(async { anyhow::bail!("unexpected view") })
+        }
+        fn ready<'a>(&'a self, _project: &'a Path, _pr: &'a str) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn update_branch<'a>(
+            &'a self,
+            _project: &'a Path,
+            _pr: &'a str,
+        ) -> BoxFuture<'a, Result<Updated>> {
+            Box::pin(async { Ok(Updated::Done) })
+        }
+        fn merge<'a>(
+            &'a self,
+            _project: &'a Path,
+            _pr: &'a str,
+            _head: &'a str,
+        ) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn find_open_pr_for_branch<'a>(
+            &'a self,
+            _project: &'a Path,
+            head_branch: &'a str,
+        ) -> BoxFuture<'a, Result<Option<PullRequest>>> {
+            let pr = self.by_branch.get(head_branch).cloned();
+            Box::pin(async move { Ok(pr) })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    std::fs::create_dir_all(home.root()).unwrap();
+    let bare = dir.path().join("origin.git");
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&bare).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+
+    let run_git = |cwd: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    run_git(&bare, &["init", "--bare", "--initial-branch=main"]);
+    run_git(&repo, &["init", "--initial-branch=main"]);
+    run_git(&repo, &["config", "user.email", "test@example.com"]);
+    run_git(&repo, &["config", "user.name", "Test"]);
+    std::fs::write(repo.join("README.md"), "base\n").unwrap();
+    run_git(&repo, &["add", "README.md"]);
+    run_git(&repo, &["commit", "-m", "init"]);
+    run_git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    run_git(&repo, &["push", "-u", "origin", "main"]);
+    run_git(&repo, &["remote", "set-head", "origin", "main"]);
+
+    // Simulate an orphaned worker that pushed a commit on task/agent-board-777 and opened
+    // a draft PR without writing a PR note on the board before dying.
+    run_git(&repo, &["checkout", "-b", "task/agent-board-777"]);
+    std::fs::create_dir_all(repo.join("crates/board/src")).unwrap();
+    std::fs::write(
+        repo.join("crates/board/src/resume_demo.rs"),
+        "pub fn resumed() -> bool { true }\n",
+    )
+    .unwrap();
+    run_git(&repo, &["add", "crates/board/src/resume_demo.rs"]);
+    run_git(
+        &repo,
+        &["commit", "-m", "feat: partial orphaned worker progress"],
+    );
+    let prior_sha = run_git(&repo, &["rev-parse", "HEAD"]);
+    run_git(&repo, &["push", "origin", "task/agent-board-777"]);
+    run_git(&repo, &["checkout", "main"]);
+    run_git(&repo, &["branch", "-D", "task/agent-board-777"]);
+    run_git(
+        &repo,
+        &[
+            "update-ref",
+            "-d",
+            "refs/remotes/origin/task/agent-board-777",
+        ],
+    );
+
+    let srv = UsageStubServer::start().await;
+    let now: Timestamp = "2026-12-26T04:20:00Z".parse().unwrap();
+    let board_slug: BoardSlug = "agent-board".parse().unwrap();
+    let orphaned_tid: TaskId = "agent-board-777".parse().unwrap();
+    let clean_tid: TaskId = "agent-board-778".parse().unwrap();
+
+    srv.responses.lock().unwrap().insert(
+        ("GET".to_owned(), "/v1/runs".to_owned()),
+        (
+            StatusCode::OK,
+            serde_json::json!([{
+                "id": "run-orphaned-777",
+                "task_id": orphaned_tid,
+                "board": board_slug,
+                "kind": "worker",
+                "origin": "managed",
+                "device": "laptop-pro",
+                "runner": "acp",
+                "state": "orphaned",
+                "worktree_branch": "task/agent-board-777",
+                "cost_units": 2,
+                "created_at": (now - TimeDelta::minutes(20)).to_rfc3339(),
+                "updated_at": (now - TimeDelta::minutes(5)).to_rfc3339(),
+                "ended_at": (now - TimeDelta::minutes(5)).to_rfc3339(),
+            }]),
+        ),
+    );
+
+    let draft_pr = PullRequest {
+        url: "https://github.com/syz51/agent-board/pull/777".to_owned(),
+        state: PrState::Open,
+        draft: true,
+        base_ref: "main".to_owned(),
+        head_ref: "task/agent-board-777".to_owned(),
+        head_oid: prior_sha.clone(),
+        cross_repository: false,
+        merge_commit: None,
+        merge_state: MergeState::Waits,
+        draft_mergeable: true,
+        review_decision: ReviewDecision::None,
+        checks: Checks::Pending,
+        passed_checks: Vec::new(),
+        billing_refused_checks: Vec::new(),
+    };
+    let gh = BranchLookupGh {
+        by_branch: BTreeMap::from([("task/agent-board-777".to_owned(), draft_pr)]),
+    };
+    let daemon = srv
+        .make_daemon(&home, Config::default(), UsageSource::Server)
+        .with_gh(gh);
+
+    let board = Board {
+        slug: board_slug.clone(),
+        title: "Agent Board".to_owned(),
+        goal: String::new(),
+        status: BoardStatus::Active,
+        autopilot: true,
+        temporary: false,
+        repos: vec!["github.com/syz51/agent-board".to_owned()],
+        home_devices: vec!["test-mac".parse().unwrap()],
+        coordinator: None,
+        parallel_tasks: 1,
+        parallel_tasks_until: None,
+        parallel_tasks_prev: None,
+        usage_stop_at: 90,
+        usage_stop_at_until: None,
+        usage_stop_at_prev: None,
+        reserve_exempt: false,
+        verdict_judges: true,
+        goal_review_every_secs: None,
+        kind: board_proto::BoardKind::Project,
+        curate_every_secs: None,
+        deploy_mode: board_proto::DeployMode::Auto,
+        dispatch: board_proto::Dispatch::Daemon,
+        counts: board_proto::StatusCounts::default(),
+        open_asks: 0,
+        paused_at: None,
+        created_at: now,
+        updated_at: now,
+    };
+    let make_detail = |id: &TaskId, title: &str, with_orphan_event: bool| {
+        let task: Task = serde_json::from_value(serde_json::json!({
+            "id": id,
+            "board": board_slug,
+            "title": title,
+            "body": "Body text",
+            "acceptance": "Tests pass",
+            "status": "open",
+            "priority": "p2",
+            "size": "s",
+            "auto": true,
+            "proposal": false,
+            "created_by": "t3:user",
+            "owner_stale": false,
+            "blockers": [],
+            "blockers_closed": true,
+            "ready": true,
+            "version": 1,
+            "created_at": now.to_rfc3339(),
+            "updated_at": now.to_rfc3339(),
+        }))
+        .unwrap();
+        let history = if with_orphan_event {
+            vec![Event {
+                seq: 10,
+                at: now - TimeDelta::minutes(5),
+                board: Some(board_slug.clone()),
+                task: Some(id.clone()),
+                actor: "laptop-pro".to_owned(),
+                event_type: EventType::RunOrphaned,
+                payload: serde_json::json!({"run_id": "run-orphaned-777"}),
+            }]
+        } else {
+            Vec::new()
+        };
+        board_proto::TaskDetail {
+            task,
+            children: Vec::new(),
+            child_tasks: Vec::new(),
+            blocks: Vec::new(),
+            notes: Vec::new(),
+            asks: Vec::new(),
+            evidence: Vec::new(),
+            history,
+            handles: BTreeMap::new(),
+        }
+    };
+
+    // 1. Re-dispatched task after orphaned worker: worktree bases on origin/task/agent-board-777
+    //    and pre-packed context receives branch, HEAD SHA, diff-stat, draft PR URL, and prior run.
+    let orphaned_detail = make_detail(&orphaned_tid, "Resumed task", true);
+    let current_run_id: RunId = "run-fresh-777".parse().unwrap();
+    let prepared = daemon
+        .prepare_worker_worktree(
+            &board,
+            Some(&orphaned_detail),
+            &orphaned_tid,
+            Some(&current_run_id),
+            &repo,
+            None,
+            now,
+        )
+        .await
+        .unwrap()
+        .expect("resumed worktree");
+    assert_eq!(prepared.worktree.base, "origin/task/agent-board-777");
+    let pw = prepared
+        .prior_work
+        .as_ref()
+        .expect("expected PriorWorkerWork for orphaned branch + draft PR");
+    assert_eq!(pw.branch, "task/agent-board-777");
+    assert!(pw.worktree_based_on_prior);
+    assert_eq!(pw.head_sha.as_deref(), Some(prior_sha.as_str()));
+    assert_eq!(pw.ahead_commits, Some(1));
+    assert!(
+        pw.diff_stat
+            .as_deref()
+            .is_some_and(|s| s.contains("resume_demo.rs")),
+        "{pw:?}"
+    );
+    assert_eq!(
+        pw.pr_url.as_deref(),
+        Some("https://github.com/syz51/agent-board/pull/777")
+    );
+    assert!(pw.pr_draft);
+    assert!(
+        pw.prior_run_summary
+            .as_deref()
+            .is_some_and(|s| s.contains("run-orphaned-777") && s.contains("orphaned")),
+        "{pw:?}"
+    );
+
+    let mut resumed_brief = crate::brief::worker_brief_for_task_with_base(
+        &board.slug,
+        &orphaned_detail.task,
+        crate::brief::WORKER_CLOSER,
+        false,
+        None,
+    );
+    let clean_prefix = resumed_brief.clone();
+    crate::brief::append_worker_resume_assignment(
+        &mut resumed_brief,
+        Some(&pw.branch),
+        pw.pr_url.as_deref(),
+        pw.worktree_based_on_prior,
+    );
+    let resumed_prepack = prepack::format_worker_context_with_prior(
+        &orphaned_detail,
+        Some(&prepared.worktree.branch),
+        Some("github.com/syz51/agent-board"),
+        Some(pw),
+    );
+    let resumed_full = crate::brief::append_prepacked_context(resumed_brief, &resumed_prepack);
+    assert!(resumed_full.starts_with(&clean_prefix));
+    for needle in [
+        "Resume prior work:",
+        "#### Prior work to resume",
+        "task/agent-board-777",
+        prior_sha.as_str(),
+        "resume_demo.rs",
+        "https://github.com/syz51/agent-board/pull/777",
+    ] {
+        assert!(
+            resumed_full.contains(needle),
+            "missing {needle:?} in resumed worker brief"
+        );
+    }
+
+    // 2. Clean task with no prior branch/PR: defaults to origin/main, prior_work is None,
+    //    and brief/prepack stay identical to the clean baseline.
+    let clean_detail = make_detail(&clean_tid, "Clean task", false);
+    let clean_prepared = daemon
+        .prepare_worker_worktree(
+            &board,
+            Some(&clean_detail),
+            &clean_tid,
+            None,
+            &repo,
+            None,
+            now,
+        )
+        .await
+        .unwrap()
+        .expect("clean worktree");
+    assert_eq!(clean_prepared.worktree.base, "origin/main");
+    assert!(clean_prepared.prior_work.is_none());
+    let clean_prepack = prepack::format_worker_context_with_prior(
+        &clean_detail,
+        Some(&clean_prepared.worktree.branch),
+        Some("github.com/syz51/agent-board"),
+        clean_prepared.prior_work.as_ref(),
+    );
+    assert_eq!(
+        clean_prepack,
+        prepack::format_worker_context(
+            &clean_detail,
+            Some(&clean_prepared.worktree.branch),
+            Some("github.com/syz51/agent-board"),
+        )
+    );
+    assert!(!clean_prepack.contains("Prior work to resume"));
+}
