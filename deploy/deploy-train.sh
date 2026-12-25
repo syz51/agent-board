@@ -160,15 +160,25 @@ apply_log="$tmp_dir/apply.log"
 # Encode one string as a RFC 8259 JSON string literal (portable bash 3.2 + POSIX awk).
 json_quote() {
     awk '
+    function replace_lit(s, needle, rep,    pos, out, nlen) {
+        out = ""
+        nlen = length(needle)
+        while ((pos = index(s, needle)) > 0) {
+            out = out substr(s, 1, pos - 1) rep
+            s = substr(s, pos + nlen)
+        }
+        return out s
+    }
     BEGIN { ORS = ""; printf "\"" }
     {
-        gsub(/\\/, "\\\\")
-        gsub(/"/, "\\\"")
-        gsub(/\t/, "\\t")
-        gsub(/\r/, "\\r")
-        gsub(/[\001-\010\013\014\016-\037]/, " ")
+        s = $0
+        s = replace_lit(s, "\\", "\\\\")
+        s = replace_lit(s, "\"", "\\\"")
+        s = replace_lit(s, "\t", "\\t")
+        s = replace_lit(s, "\r", "\\r")
+        gsub(/[\001-\010\013\014\016-\037]/, " ", s)
         if (NR > 1) printf "\\n"
-        printf "%s", $0
+        printf "%s", s
     }
     END { printf "\"" }
     ' <<<"$1"
@@ -451,6 +461,9 @@ plan_args=(--config "$config")
 if [ $skip_unreachable = 1 ]; then
     plan_args+=(--skip-unreachable)
 fi
+if [ $no_restart_local = 1 ]; then
+    plan_args+=(--no-restart-local)
+fi
 plan_args+=("$rev")
 
 plan_cmd_str="deploy/upgrade.sh ${plan_args[*]}"
@@ -560,7 +573,7 @@ cat "$apply_log"
 
 # Update deployed SHA if --ci built a newer main commit during the workflow run.
 deployed_sha=$target_sha
-ci_newer_sha=$(sed -n 's/^ci: workflow run .* built newer main commit [0-9a-f]\{12\} (\([0-9a-f]\{40\}\))$/\1/p' "$apply_log" | tail -n 1 || true)
+ci_newer_sha=$(sed -n 's/^ci: workflow run .* built newer main commit [0-9a-f]\{12\} (\([0-9a-f]\{40\}\)); upgrading to it$/\1/p' "$apply_log" | tail -n 1 || true)
 if [[ $ci_newer_sha =~ $sha_re ]]; then
     deployed_sha=$ci_newer_sha
 else

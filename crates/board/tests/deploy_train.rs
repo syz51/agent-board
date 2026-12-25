@@ -643,3 +643,164 @@ fn rejects_invalid_arguments_without_invoking_upgrade() {
         "invalid args must fail before invoking upgrade.sh"
     );
 }
+
+#[test]
+fn ci_advancing_main_updates_sha_on_failure_without_done_line() {
+    let f = TrainFixture::new();
+    let c0 = &f.commits[0];
+    let c2 = &f.commits[2];
+    let c3 = &f.commits[3];
+    let c0_s = &c0[..12];
+    let c2_s = &c2[..12];
+    let c3_s = &c3[..12];
+
+    f.write_upgrade_stub(&format!(
+        r#"
+if [[ " $* " == *" --yes "* ]]; then
+    echo "ci: workflow run 99 built newer main commit {c3_s} ({c3}); upgrading to it"
+    echo "upgrade: the server upgrade stopped: docker pull failed" >&2
+    exit 1
+else
+    echo "upgrade to {c2_s} (main, {c2})"
+    echo "  server sai: {c0_s} (running {c0_s}) -> {c2_s}"
+    echo "  device local: {c0_s} -> {c2_s}"
+    echo "plan only: nothing changed. Run again with --yes to apply."
+fi
+"#
+    ));
+
+    let out = f.run(&["main"]);
+    assert_eq!(out.status.code(), Some(1));
+
+    let records = f.state_records();
+    assert_eq!(records.len(), 1);
+    let rec = &records[0];
+    assert_eq!(rec["status"], "deploy_failed");
+    assert_eq!(rec["from_sha"], c0.as_str());
+    assert_eq!(rec["to_sha"], c3.as_str());
+    assert_eq!(rec["pending_commits_count"], 3);
+    assert_eq!(rec["pending_commits"].as_array().unwrap().len(), 3);
+    assert_eq!(rec["failure_task"], "agent-board-9999");
+
+    let board_calls = f.board_calls();
+    assert_eq!(board_calls.len(), 2, "expected ls + add: {board_calls:?}");
+    assert!(
+        board_calls[1].contains(&format!("Deploy train failed: {c0_s}..{c3_s}"))
+            && board_calls[1].contains("3 pending commit(s)"),
+        "failure task must reference CI-advanced commit {c3_s}: {}",
+        board_calls[1]
+    );
+}
+
+#[test]
+fn json_quote_escapes_backslashes_quotes_tabs_and_newlines_portably() {
+    let f = TrainFixture::new();
+    let c0 = &f.commits[0];
+    let c0_s = &c0[..12];
+
+    // Add a commit whose subject contains backslashes, double quotes, a tab, and ampersand.
+    let tricky_subject = "fix: keep C:\\path\\to\\\"file\"\t&\t\\\\tail\\";
+    fs::write(f.repo.join("file.txt"), "rev tricky\n").expect("write file");
+    run_git(&f.repo, &["add", "file.txt"]);
+    run_git(&f.repo, &["commit", "-m", tricky_subject]);
+    let c_tricky = run_git(&f.repo, &["rev-parse", "HEAD"]);
+    let c_tricky_s = &c_tricky[..12];
+
+    f.write_upgrade_stub(&format!(
+        r#"
+if [[ " $* " == *" --yes "* ]]; then
+    printf 'line1: path=C:\\Users\\dev\\a\\\\b\\ "quoted" & \tcol2\r\nline2: trailing\\\n' >&2
+    exit 1
+else
+    echo "upgrade to {c_tricky_s} (main, {c_tricky})"
+    echo "  server sai: {c0_s} (running {c0_s}) -> {c_tricky_s}"
+    echo "  device local: {c0_s} -> {c_tricky_s}"
+    echo "plan only: nothing changed. Run again with --yes to apply."
+fi
+"#
+    ));
+
+    let out = f.run(&["--no-file-on-failure", "main"]);
+    assert_eq!(out.status.code(), Some(1));
+
+    let records = f.state_records();
+    assert_eq!(records.len(), 1);
+    let rec = &records[0];
+    assert_eq!(rec["status"], "deploy_failed");
+
+    let commits = rec["pending_commits"]
+        .as_array()
+        .expect("pending_commits array");
+    assert!(
+        commits
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|s| s.ends_with(tricky_subject)),
+        "expected tricky commit subject to round-trip cleanly through JSON: {commits:?}"
+    );
+
+    let output_tail = rec["output_tail"].as_str().expect("output_tail string");
+    assert_eq!(
+        output_tail,
+        "line1: path=C:\\Users\\dev\\a\\\\b\\ \"quoted\" & \tcol2\r\nline2: trailing\\"
+    );
+}
+
+#[test]
+fn no_restart_local_is_passed_to_plan_and_skips_apply_when_already_at_rev() {
+    let f = TrainFixture::new();
+    let c3 = &f.commits[3];
+    let c3_s = &c3[..12];
+
+    f.write_upgrade_stub(&format!(
+        r#"
+if [[ " $* " == *" --yes "* ]]; then
+    echo "done: the server runs {c3_s}; device revisions:"
+    echo "  local: {c3_s} (was {c3_s})"
+else
+    echo "upgrade to {c3_s} (main, {c3})"
+    echo "  server sai: {c3_s} (already there)"
+    if [[ " $* " == *" --no-restart-local "* ]]; then
+        echo "  device local: {c3_s} (already there; local board watch restart skipped)"
+    else
+        echo "  device local: {c3_s} (already there; board watch restarts)"
+    fi
+    echo "plan only: nothing changed. Run again with --yes to apply."
+fi
+"#
+    ));
+
+    // With --no-restart-local: Phase 1 passes --no-restart-local, sees no work needed, skips Phase 2.
+    let out = f.run(&["--no-restart-local", "--record-noop", "main"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+
+    let calls = f.upgrade_calls();
+    assert_eq!(
+        calls.len(),
+        1,
+        "must not invoke Phase 2 apply when --no-restart-local makes fleet current: {calls:?}"
+    );
+    assert!(
+        calls[0].contains("--no-restart-local") && !calls[0].contains("--yes"),
+        "Phase 1 plan must pass --no-restart-local: {}",
+        calls[0]
+    );
+    let records = f.state_records();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["status"], "noop");
+
+    // Without --no-restart-local: board watch restart still triggers Phase 2 apply.
+    let out2 = f.run(&["main"]);
+    assert!(out2.status.success());
+    let calls2 = f.upgrade_calls();
+    assert_eq!(
+        calls2.len(),
+        3,
+        "expected plan + apply without --no-restart-local: {calls2:?}"
+    );
+    let records2 = f.state_records();
+    assert_eq!(records2.len(), 2);
+    assert_eq!(records2[1]["status"], "deployed");
+}
