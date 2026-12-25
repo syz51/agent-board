@@ -13964,6 +13964,322 @@ async fn verdict_hold_skips_unchanged_pending_proposal_until_change_or_blocker_d
 }
 
 #[tokio::test]
+async fn verdict_auto_false_proposal_accept_and_judge_edits_stop_redispatch_loop() {
+    let t = T::new();
+    let tok = create_device(&t, "mac-pro").await;
+    let judge2 = "claude:judge-2";
+    let judge3 = "claude:judge-3";
+    t.register(WORKER, Some(REPO), None).await;
+    t.register(REVIEWER, Some(REPO), None).await;
+    t.register(judge2, Some(REPO), None).await;
+    t.register(judge3, Some(REPO), None).await;
+
+    let (s, v) = t
+        .as_user(
+            "POST",
+            "/v1/boards",
+            Some(json!({
+                "slug": "manual",
+                "title": "Manual",
+                "repos": [REPO],
+                "autopilot": false,
+                "verdict_judges": true,
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{v}");
+
+    let claim_verdict = || {
+        json!({
+            "device": "mac-pro",
+            "free_units": 8,
+            "runners": ["acp", "t3", "deterministic"],
+            "repos": [REPO],
+            "supported_kinds": ["verdict"],
+            "max_claims": 1,
+        })
+    };
+
+    // 1. User-owned (`auto=false`) proposal accepted by Judge 1 with `verdict: accept` +
+    //    `proposal: false` (keeping `auto: false`) immediately leaves the verdict queue with
+    //    zero re-dispatches.
+    let user_owned_prop = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "manual",
+                "title": "Proposal: Register custom domain (user-owned)",
+                "body": "Proposal: founder action required.",
+                "priority": "p1",
+                "auto": false,
+            }),
+        )
+        .await;
+    let (s, c1) = claim_as(&t, &tok, claim_verdict()).await;
+    assert_eq!(s, 200, "{c1}");
+    assert_eq!(c1["claimed"][0]["tasks"], json!([user_owned_prop]));
+    let r1 = c1["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{r1}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": REVIEWER })),
+        )
+        .await
+        .0,
+        200
+    );
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{user_owned_prop}/notes"),
+        Some(REVIEWER),
+        Some(json!({
+            "agent": REVIEWER,
+            "kind": "decision",
+            "text": "verdict: accept — valid user-owned p1, keeping auto=false"
+        })),
+    )
+    .await;
+    let (s, cleared) = t
+        .patch(
+            REVIEWER,
+            &user_owned_prop,
+            json!({ "proposal": false, "body": "Founder action required." }),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{cleared}");
+    assert_eq!(cleared["is_proposal"], json!(false));
+    assert_eq!(cleared["proposal"], json!(false));
+    assert_eq!(cleared["auto"], json!(false));
+    assert_eq!(cleared["ready"], json!(true));
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{r1}"),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await
+        .0,
+        200
+    );
+    let (s, c_after_clear) = claim_as(&t, &tok, claim_verdict()).await;
+    assert_eq!(s, 200, "{c_after_clear}");
+    assert!(
+        c_after_clear["claimed"].as_array().unwrap().is_empty(),
+        "clearing proposal=false after verdict: accept must stop verdict re-dispatch: {c_after_clear}"
+    );
+
+    // 2. Regression for verdict-cycle floor self-erasure: when Judge 1 writes `verdict: accept`
+    //    AND edits the task (e.g. strips `Proposal:` from body or tightens acceptance) during
+    //    Run 1 while leaving `proposal=true, auto=false`, Judge 2 runs once; if Judge 2 also
+    //    writes `verdict: accept` and edits the task without clearing `proposal=false`, the
+    //    dispatcher MUST preserve Judge 1's vote and hold instead of looping forever.
+    let edited_prop = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "manual",
+                "title": "Proposal: Founder GTM checklist",
+                "body": "Proposal: founder GTM sprint.",
+                "priority": "p1",
+                "auto": false,
+            }),
+        )
+        .await;
+    let (s, e1) = claim_as(&t, &tok, claim_verdict()).await;
+    assert_eq!(s, 200, "{e1}");
+    assert_eq!(e1["claimed"][0]["tasks"], json!([edited_prop]));
+    let er1 = e1["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{er1}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": REVIEWER })),
+        )
+        .await
+        .0,
+        200
+    );
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{edited_prop}/notes"),
+        Some(REVIEWER),
+        Some(json!({
+            "agent": REVIEWER,
+            "kind": "decision",
+            "text": "verdict: accept — keeping auto=false and tightening body"
+        })),
+    )
+    .await;
+    // Judge 1 edits body AFTER writing the verdict note (inside Run 1) without clearing proposal.
+    assert_eq!(
+        t.patch(
+            REVIEWER,
+            &edited_prop,
+            json!({ "body": "Founder GTM sprint (body cleaned by judge 1)." }),
+        )
+        .await
+        .0
+        .as_u16(),
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{er1}"),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // Judge 2 dispatches (1 vote so far -> two-judge handoff).
+    let (s, e2) = claim_as(&t, &tok, claim_verdict()).await;
+    assert_eq!(s, 200, "{e2}");
+    assert_eq!(e2["claimed"][0]["tasks"], json!([edited_prop]));
+    let er2 = e2["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{er2}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": judge2 })),
+        )
+        .await
+        .0,
+        200
+    );
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{edited_prop}/notes"),
+        Some(judge2),
+        Some(json!({
+            "agent": judge2,
+            "kind": "decision",
+            "text": "verdict: accept — concur, still forgot --proposal=false"
+        })),
+    )
+    .await;
+    // Judge 2 also edits acceptance inside Run 2.
+    assert_eq!(
+        t.patch(
+            judge2,
+            &edited_prop,
+            json!({ "acceptance": "Founder GTM sprint checklist completed." }),
+        )
+        .await
+        .0
+        .as_u16(),
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{er2}"),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // With both Judge 1 and Judge 2 counted (2 accepts), Judge 3 MUST NOT dispatch.
+    let (s, e3) = claim_as(&t, &tok, claim_verdict()).await;
+    assert_eq!(s, 200, "{e3}");
+    assert!(
+        e3["claimed"].as_array().unwrap().is_empty(),
+        "judge 1's own task_updated must not erase its vote and spin an infinite loop: {e3}"
+    );
+
+    // 3. An external edit by the proposer AFTER Run 2 ended still wakes a new verdict cycle.
+    assert_eq!(
+        t.patch(
+            WORKER,
+            &edited_prop,
+            json!({ "body": "Founder GTM sprint revised with new milestones." }),
+        )
+        .await
+        .0
+        .as_u16(),
+        200
+    );
+    let (s, e_wake) = claim_as(&t, &tok, claim_verdict()).await;
+    assert_eq!(s, 200, "{e_wake}");
+    assert_eq!(
+        e_wake["claimed"][0]["tasks"],
+        json!([edited_prop]),
+        "external proposer edit after verdict hold must wake a new verdict cycle: {e_wake}"
+    );
+    let er3 = e_wake["claimed"][0]["run"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{er3}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": judge3 })),
+        )
+        .await
+        .0,
+        200
+    );
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{edited_prop}/notes"),
+        Some(judge3),
+        Some(json!({
+            "agent": judge3,
+            "kind": "decision",
+            "text": "verdict: accept (1/2) — revised scope looks good"
+        })),
+    )
+    .await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{er3}"),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await
+        .0,
+        200
+    );
+    // Because the external edit started a fresh cycle, Judge 3's single vote allows a 2nd judge.
+    let (s, e_cycle2) = claim_as(&t, &tok, claim_verdict()).await;
+    assert_eq!(s, 200, "{e_cycle2}");
+    assert_eq!(
+        e_cycle2["claimed"][0]["tasks"],
+        json!([edited_prop]),
+        "new cycle after external edit must reset prior-cycle votes: {e_cycle2}"
+    );
+}
+
+#[tokio::test]
 async fn verdict_hold_post_terminal_run_patch_does_not_swallow_waking_changes() {
     let t = T::new();
     let tok = create_device(&t, "mac-pro").await;

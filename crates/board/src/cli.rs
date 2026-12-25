@@ -1310,7 +1310,7 @@ pub struct UpdateArgs {
     /// Fast-lane this task through soft daily usage pace holds (`true` or `false`; user-only).
     #[arg(long, value_parser = clap::builder::BoolishValueParser::new())]
     expedite: Option<bool>,
-    /// Set or clear proposal status (`true` or `false`; clearing an unaccepted proposal is user-only).
+    /// Set or clear proposal status (`true` or `false`; clearing an unaccepted proposal requires a user session or a non-proposer `verdict: accept` decision note).
     #[arg(long, value_parser = clap::builder::BoolishValueParser::new())]
     proposal: Option<bool>,
 }

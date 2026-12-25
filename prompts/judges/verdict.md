@@ -1,7 +1,7 @@
 ## Verdict
 
-Judge the assigned pending proposals (`auto=false`, body starting `Proposal:`, no accept
-yet) in the project folder without editing files. Skip ones you proposed or already judged.
+Judge the assigned pending proposals (`proposal=true`, `auto=false`) in the project folder
+without editing files. Skip ones you proposed or already judged.
 
 1. Read each proposal from the pre-packed context below (`task_show` only if omitted); check for
    duplicates in the pre-packed index (`board ls --search` / open branches if needed).
@@ -29,8 +29,9 @@ yet) in the project folder without editing files. Skip ones you proposed or alre
    with reasons and checked evidence.
 
 **Verdicts**:
-- **Accept**: confirm priority with criterion; set `auto=true` once accepts are met (add
-  `--cool` for low-urgency `p3` Icebox), else leave pending for the second judge.
+- **Accept**: confirm priority with criterion; once accepts are met, set `auto=true` (`--cool`
+  for `p3` Icebox) or `--proposal=false` for user-owned `auto=false` work, else leave
+  pending for the second judge.
 - **Merge / decline**: set `dropped` citing exact `<task id>`, `<commit sha>`, or `file:line`
   (merge also notes evidence on the target).
 - **Escalate**: ask once per batch (Shared-rules reasons only) with a recommendation and

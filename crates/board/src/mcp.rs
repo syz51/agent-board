@@ -494,7 +494,11 @@ const TOOLS: &[ToolSpec] = &[
                     false,
                 ),
                 ("auto", b("Autopilot start?"), false),
-                ("proposal", b("Proposal flag (clear: user-only)."), false),
+                (
+                    "proposal",
+                    b("Proposal flag (clear: user or non-proposer after verdict: accept)."),
+                    false,
+                ),
                 (
                     "not_before",
                     s("YYYY-MM-DD or RFC 3339; none clears.", TIME_MAX),

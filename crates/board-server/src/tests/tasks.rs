@@ -4025,24 +4025,31 @@ async fn task_update_stripping_proposal_prefix_on_unaccepted_proposal_requires_u
         assert_eq!(v["ready"], json!(false));
     }
 
-    // Non-user callers (both proposer A and another agent B) cannot clear `proposal: false`
-    // on an unaccepted proposal without accepting it (`403 forbidden`).
-    for caller in [A, B] {
-        let (s, v) = t
-            .patch(caller, &open_prop, json!({ "proposal": false }))
-            .await;
-        assert_eq!(
-            (s.as_u16(), v["code"].as_str()),
-            (403, Some("forbidden")),
-            "caller={caller} -> {v}"
-        );
-        let next = v["next"].as_str().unwrap();
-        assert!(next.contains("verdict: accept"), "{v}");
-        assert!(next.contains("board approved accept"), "{v}");
-        let unchanged = t.get_task(&open_prop).await;
-        assert_eq!(unchanged["is_proposal"], json!(true));
-        assert_eq!(unchanged["proposal"], json!(true));
-    }
+    // Proposer A cannot clear `proposal: false` on their own unaccepted proposal (`403 forbidden`),
+    // and non-proposer B cannot clear `proposal: false` without a `verdict: accept` decision note
+    // (`400 invalid_transition`).
+    let (s, v) = t.patch(A, &open_prop, json!({ "proposal": false })).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (403, Some("forbidden")),
+        "proposer A -> {v}"
+    );
+    let next = v["next"].as_str().unwrap();
+    assert!(next.contains("verdict:"), "{v}");
+    assert!(next.contains("board approved accept"), "{v}");
+
+    let (s, v) = t.patch(B, &open_prop, json!({ "proposal": false })).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "non-proposer B without verdict -> {v}"
+    );
+    let next = v["next"].as_str().unwrap();
+    assert!(next.contains("verdict: accept"), "{v}");
+    assert!(next.contains("board approved accept"), "{v}");
+    let unchanged = t.get_task(&open_prop).await;
+    assert_eq!(unchanged["is_proposal"], json!(true));
+    assert_eq!(unchanged["proposal"], json!(true));
 
     // Flipping `auto: true` (with or without `body` / `proposal`) is still guarded by
     // check_proposal_auto_accept: refused without a non-proposer verdict note, refused for the
@@ -12865,4 +12872,152 @@ async fn typed_proposal_creation_inference_and_toggling() {
         released["ready_at"].is_null(),
         "released pending proposal must have null ready_at: {released}"
     );
+}
+
+#[tokio::test]
+async fn non_proposer_can_clear_proposal_on_auto_false_after_verdict_accept() {
+    let t = T::new();
+    const C: &str = "claude:ccc";
+    t.board("factory", &[]).await;
+    t.register(A, None, None).await;
+    t.register(B, None, None).await;
+    t.register(C, None, None).await;
+
+    let prop_id = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Proposal: Register custom domain (user-owned)",
+                "body": "Proposal: requires founder registrar action.",
+                "priority": "p1",
+                "auto": false,
+            }),
+        )
+        .await;
+
+    // 1. Non-proposer B cannot clear `proposal: false` without a non-proposer `verdict: accept`
+    //    decision note (nor after non-accept verdict notes or a proposer self-verdict).
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{prop_id}/notes"),
+        Some(B),
+        Some(json!({ "agent": B, "kind": "decision", "text": "verdict: pending — checking" })),
+    )
+    .await;
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{prop_id}/notes"),
+        Some(A),
+        Some(json!({ "agent": A, "kind": "decision", "text": "verdict: accept — self" })),
+    )
+    .await;
+    let (s, v) = t.patch(B, &prop_id, json!({ "proposal": false })).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "self-verdict / non-accept must not satisfy acceptance gate: {v}"
+    );
+
+    // 2. Non-proposer B records a `verdict: accept` decision note.
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{prop_id}/notes"),
+        Some(B),
+        Some(json!({
+            "agent": B,
+            "kind": "decision",
+            "text": "verdict: accept — valid user-owned p1 task, keeping auto=false"
+        })),
+    )
+    .await;
+
+    // 3. Proposer A is STILL forbidden from clearing `proposal: false` on their own proposal.
+    let (s, v) = t.patch(A, &prop_id, json!({ "proposal": false })).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (403, Some("forbidden")),
+        "proposer must remain forbidden even after non-proposer verdict: {v}"
+    );
+
+    // 4. Non-proposer B clears `proposal: false` while keeping `auto: false` and stripping prose.
+    let (s, cleared) = t
+        .patch(
+            B,
+            &prop_id,
+            json!({
+                "proposal": false,
+                "body": "Requires founder registrar action.",
+            }),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{cleared}");
+    assert_eq!(cleared["is_proposal"], json!(false));
+    assert_eq!(cleared["proposal"], json!(false));
+    assert_eq!(cleared["auto"], json!(false));
+    assert_eq!(cleared["ready"], json!(true));
+    assert!(
+        !cleared["ready_at"].is_null(),
+        "clearing proposal on open unblocked auto=false task must populate ready_at: {cleared}"
+    );
+    let detail = t
+        .ok("GET", &format!("/v1/tasks/{prop_id}"), None, None)
+        .await;
+    let last_event = detail["history"].as_array().unwrap().last().unwrap();
+    assert_eq!(last_event["type"], json!("task_updated"));
+    assert_eq!(last_event["payload"]["proposal"], json!(false));
+
+    // Excluded from pending proposals listing (`proposal=true`).
+    let listed = t
+        .ok("GET", "/v1/tasks?board=factory&proposal=true", None, None)
+        .await;
+    assert!(
+        listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["id"] != json!(prop_id)),
+        "cleared task must not appear in proposal=true list: {listed}"
+    );
+
+    // 5. Another non-proposer C can also clear `proposal: false` on a blocked unaccepted proposal
+    //    after a non-proposer `verdict: accept` decision note exists.
+    let blocked_prop = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Proposal: Blocked user-owned task",
+                "body": "Proposal: waiting on founder action.",
+                "auto": false,
+            }),
+        )
+        .await;
+    assert_eq!(
+        t.patch(
+            B,
+            &blocked_prop,
+            json!({ "status": "blocked", "blocked_reason": "paused" })
+        )
+        .await
+        .0
+        .as_u16(),
+        200
+    );
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{blocked_prop}/notes"),
+        Some(B),
+        Some(json!({ "agent": B, "kind": "decision", "text": "verdict: accept — valid" })),
+    )
+    .await;
+    let (s, cleared_blocked) = t
+        .patch(C, &blocked_prop, json!({ "proposal": false }))
+        .await;
+    assert_eq!(s.as_u16(), 200, "{cleared_blocked}");
+    assert_eq!(cleared_blocked["is_proposal"], json!(false));
+    assert_eq!(cleared_blocked["proposal"], json!(false));
+    assert_eq!(cleared_blocked["auto"], json!(false));
+    assert_eq!(cleared_blocked["status"], json!("blocked"));
+    assert_eq!(cleared_blocked["ready"], json!(false));
 }
