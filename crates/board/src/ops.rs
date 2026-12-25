@@ -4726,32 +4726,35 @@ mod tests {
             telemetry_at: None,
         };
 
-        let sai_online = device_line(&base(
-            "sai",
+        let ctrl_online = device_line(&base(
+            "board-host",
             DeviceRole::Control,
             DeviceStatus::Online,
             DeviceStatusSource::Telemetry,
         ));
         assert_eq!(
-            sai_online,
-            "sai · control · online (telemetry) · taints role=control:no_schedule"
+            ctrl_online,
+            "board-host · control · online (telemetry) · taints role=control:no_schedule"
         );
 
-        let sai_stale = device_line(&base(
-            "sai",
+        let ctrl_stale = device_line(&base(
+            "board-host",
             DeviceRole::Control,
             DeviceStatus::Stale,
             DeviceStatusSource::Telemetry,
         ));
-        assert!(sai_stale.contains("stale (telemetry)"), "{sai_stale}");
+        assert!(ctrl_stale.contains("stale (telemetry)"), "{ctrl_stale}");
 
-        let sai_offline = device_line(&base(
-            "sai",
+        let ctrl_offline = device_line(&base(
+            "board-host",
             DeviceRole::Control,
             DeviceStatus::Offline,
             DeviceStatusSource::Telemetry,
         ));
-        assert!(sai_offline.contains("offline (telemetry)"), "{sai_offline}");
+        assert!(
+            ctrl_offline.contains("offline (telemetry)"),
+            "{ctrl_offline}"
+        );
 
         let token = device_line(&base(
             "mcp-http",

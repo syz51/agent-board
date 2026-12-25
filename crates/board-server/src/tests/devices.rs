@@ -551,12 +551,12 @@ async fn unrelated_updates_preserve_unknown_future_open_enum_values_on_rollback(
 async fn devices_distinguish_telemetry_control_hosts_token_identities_and_offline_runners() {
     let t = T::new();
 
-    // Register a control host (`sai`), a service_host (`svps`), token-only identities
+    // Register a control host (`board-host`), a service_host (`worker-host`), token-only identities
     // (`mcp-http` via `--user` + `control`, `air-user` via `--user` with default runner role),
     // and an enrolled runner (`linux-idle`) with no heartbeat.
     for (name, user, role, taint) in [
-        ("sai", false, Some("control"), true),
-        ("svps", false, Some("service_host"), true),
+        ("board-host", false, Some("control"), true),
+        ("worker-host", false, Some("service_host"), true),
         ("mcp-http", true, Some("control"), true),
         ("air-user", true, None, false),
         ("linux-idle", false, None, false),
@@ -587,9 +587,9 @@ async fn devices_distinguish_telemetry_control_hosts_token_identities_and_offlin
         }
     }
 
-    // Push fresh host telemetry for `sai` (control, ttl 300s), `svps` (service_host, ttl 300s),
+    // Push fresh host telemetry for `board-host` (control, ttl 300s), `worker-host` (service_host, ttl 300s),
     // and `linux-idle` (runner, ttl 300s — runner must still stay offline without `board watch`).
-    for host in ["sai", "svps", "linux-idle"] {
+    for host in ["board-host", "worker-host", "linux-idle"] {
         t.as_user(
             "POST",
             &format!("/v1/hosts/{host}/health"),
@@ -614,7 +614,7 @@ async fn devices_distinguish_telemetry_control_hosts_token_identities_and_offlin
     // token-only identities are status_source="token_only", and non-heartbeating runners stay
     // status_source="heartbeat" + status="offline".
     let list = t.ok("GET", "/v1/devices", None, None).await;
-    for (host, expected_role) in [("sai", "control"), ("svps", "service_host")] {
+    for (host, expected_role) in [("board-host", "control"), ("worker-host", "service_host")] {
         let d = by_name(&list, host);
         assert_eq!(d["role"], expected_role);
         assert_eq!(d["status"], "online", "{d}");
@@ -655,7 +655,7 @@ async fn devices_distinguish_telemetry_control_hosts_token_identities_and_offlin
     // At T+301s (past 1x ttl_secs, within 3x ttl_secs grace): telemetry hosts flip to stale.
     t.advance(TimeDelta::seconds(301));
     let list = t.ok("GET", "/v1/devices", None, None).await;
-    for host in ["sai", "svps"] {
+    for host in ["board-host", "worker-host"] {
         let d = by_name(&list, host);
         assert_eq!(d["status"], "stale", "{d}");
         assert_eq!(d["status_source"], "telemetry", "{d}");
@@ -664,23 +664,23 @@ async fn devices_distinguish_telemetry_control_hosts_token_identities_and_offlin
     // At T+901s (past 3x ttl_secs grace): telemetry hosts flip to offline.
     t.advance(TimeDelta::seconds(600));
     let list = t.ok("GET", "/v1/devices", None, None).await;
-    for host in ["sai", "svps"] {
+    for host in ["board-host", "worker-host"] {
         let d = by_name(&list, host);
         assert_eq!(d["status"], "offline", "{d}");
         assert_eq!(d["status_source"], "telemetry", "{d}");
     }
 
-    // Fresh telemetry brings `sai` right back to online.
+    // Fresh telemetry brings `board-host` right back to online.
     t.as_user(
         "POST",
-        "/v1/hosts/sai/health",
+        "/v1/hosts/board-host/health",
         Some(json!({ "collector": "host", "ttl_secs": 300 })),
     )
     .await;
     let list = t.ok("GET", "/v1/devices", None, None).await;
-    assert_eq!(by_name(&list, "sai")["status"], "online");
-    assert_eq!(by_name(&list, "sai")["status_source"], "telemetry");
-    assert_eq!(by_name(&list, "svps")["status"], "offline");
+    assert_eq!(by_name(&list, "board-host")["status"], "online");
+    assert_eq!(by_name(&list, "board-host")["status_source"], "telemetry");
+    assert_eq!(by_name(&list, "worker-host")["status"], "offline");
 }
 
 #[tokio::test]

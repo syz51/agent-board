@@ -210,7 +210,7 @@ describe("Fleet redirect to HealthScreen", () => {
         client.setQueryData(queries.devices().queryKey, [
           ...baseDevices,
           {
-            name: "sai",
+            name: "board-host",
             role: "control",
             status: "online",
             status_source: "telemetry",
@@ -230,7 +230,7 @@ describe("Fleet redirect to HealthScreen", () => {
             telemetry_at: "2026-11-06T11:59:30Z",
           },
           {
-            name: "svps",
+            name: "worker-host",
             role: "service_host",
             status: "stale",
             status_source: "telemetry",
@@ -290,7 +290,7 @@ describe("Fleet redirect to HealthScreen", () => {
             telemetry_at: null,
           },
           {
-            name: "sunmacbook-air-user",
+            name: "laptop-a-user",
             role: "control",
             status: "offline",
             status_source: "token_only",
@@ -315,7 +315,7 @@ describe("Fleet redirect to HealthScreen", () => {
           hosts: [
             ...baseOverview.hosts,
             {
-              host: "sai",
+              host: "board-host",
               device_role: "control",
               status: "online",
               sleepable: false,
@@ -342,7 +342,7 @@ describe("Fleet redirect to HealthScreen", () => {
     expect(screen.getByText("Offline (telemetry)")).toBeTruthy();
     expect(screen.getByText("Token-only API identities")).toBeTruthy();
     expect(screen.getByText("mcp-http")).toBeTruthy();
-    expect(screen.getByText("sunmacbook-air-user")).toBeTruthy();
+    expect(screen.getByText("laptop-a-user")).toBeTruthy();
     expect(screen.getAllByText("Token-only")).toHaveLength(2);
     expect(screen.queryByText("Offline")).toBeNull();
     expect(container.querySelectorAll("[style]").length).toBe(0);
