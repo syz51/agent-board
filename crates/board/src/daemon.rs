@@ -4710,6 +4710,8 @@ impl<T: T3 + 'static> Daemon<T> {
         }
 
         let deployer = TrackingDeployer::new(Arc::clone(&self.upgrade_deployer));
+        let resolved_merge_project: std::sync::Mutex<Option<(Option<String>, PathBuf)>> =
+            std::sync::Mutex::new(None);
         let result = self
             .deterministic
             .execute_merge_with_deployer(
@@ -4720,7 +4722,13 @@ impl<T: T3 + 'static> Daemon<T> {
                 &*self.gh,
                 &deployer,
                 |task| {
-                    project_for_task_config(&config_snapshot, &board, Some(task))
+                    let resolved = project_for_task_config(&config_snapshot, &board, Some(task));
+                    if let Some((ref rk, ref p)) = resolved
+                        && let Ok(mut guard) = resolved_merge_project.lock()
+                    {
+                        *guard = Some((rk.clone(), p.clone()));
+                    }
+                    resolved
                         .map(|(_, p)| p)
                         .unwrap_or_else(|| home_root.clone())
                 },
@@ -4755,7 +4763,12 @@ impl<T: T3 + 'static> Daemon<T> {
                     merge_deferred_this_tick.insert(task_id.clone(), stamp);
                 }
                 if matches!(outcome, MergeOutcome::MergedAndDone { .. }) {
-                    let slug = project_for_task_config(&config_snapshot, &board, None)
+                    let resolved = resolved_merge_project
+                        .lock()
+                        .ok()
+                        .and_then(|mut guard| guard.take())
+                        .or_else(|| project_for_task_config(&config_snapshot, &board, None));
+                    let slug = resolved
                         .map(|(rk, p)| crate::worktree::repo_slug(rk.as_deref(), &p))
                         .unwrap_or_else(|| crate::worktree::repo_slug(None, &home_root));
                     if let Some(stashed) = self.worktrees.task_build_cache_candidate(&slug, task_id)
@@ -11937,10 +11950,13 @@ impl<T: T3 + 'static> Daemon<T> {
         final_server_state: Option<RunState>,
         now: Timestamp,
     ) {
+        let mut fetched_task: Option<Task> = None;
+        let mut task_fetch_attempted = false;
         if run.kind == RunKind::Worker
             && let Some(task_id) = run.task_id.as_ref()
             && let Some(branch) = run.branch.as_deref()
         {
+            task_fetch_attempted = true;
             match self.client().task(task_id).await {
                 Ok(detail) => {
                     let left_open =
@@ -11986,6 +12002,7 @@ impl<T: T3 + 'static> Daemon<T> {
                             .await;
                         return;
                     }
+                    fetched_task = Some(detail.task);
                 }
                 Err(err) => {
                     tracing::warn!(
@@ -12020,42 +12037,78 @@ impl<T: T3 + 'static> Daemon<T> {
             self.cleanup_worktree(wt_id, now).await;
         } else if clean_completion
             && matches!(run.kind, RunKind::Worker | RunKind::Review)
-            && let Some(project) = self
-                .resolve_project_for_empty_worker(&run.board, None, None)
-                .await
+            && (observed_workdir.is_some() || run.worktree_path.is_some())
         {
-            let t3_wt = observed_workdir
-                .filter(|p| !crate::worktree::same_path_paths(p, &project))
-                .map(Path::to_path_buf)
-                .or_else(|| {
-                    run.worktree_path
-                        .as_deref()
-                        .filter(|p| !crate::worktree::same_path_paths(p, &project))
-                        .map(Path::to_path_buf)
-                });
-            if let Some(wt_path) = t3_wt {
-                let target_dir = wt_path.join("target");
-                if target_dir.is_dir() && self.worktrees.worktree_is_git_clean(&wt_path).await {
-                    let repo_key = self
-                        .boards
-                        .get(&run.board)
-                        .and_then(|b| self.project_for_run(b, None))
-                        .and_then(|(rk, _)| rk);
-                    let slug = crate::worktree::repo_slug(repo_key.as_deref(), &project);
-                    let _ = self
-                        .worktrees
-                        .refresh_baseline_build_cache(
-                            &slug,
-                            &target_dir,
+            if fetched_task.is_none()
+                && !task_fetch_attempted
+                && let Some(task_id) = run.task_id.as_ref().or_else(|| run.tasks.first())
+            {
+                match self.client().task(task_id).await {
+                    Ok(detail) => fetched_task = Some(detail.task),
+                    Err(err) => {
+                        tracing::warn!(
+                            "reading task {task_id} for {} run {} baseline refresh ({err:#}); falling back to board repo resolution",
                             run_kind_str(run.kind),
-                            run.run_id.as_str(),
-                            run.task_id.as_ref(),
-                            now,
-                        )
-                        .await;
+                            run.run_id
+                        );
+                    }
+                }
+            }
+            if let Some((repo_key, project)) = self
+                .resolve_repo_and_project_for_run(&run.board, fetched_task.as_ref())
+                .await
+            {
+                let t3_wt = observed_workdir
+                    .filter(|p| !crate::worktree::same_path_paths(p, &project))
+                    .map(Path::to_path_buf)
+                    .or_else(|| {
+                        run.worktree_path
+                            .as_deref()
+                            .filter(|p| !crate::worktree::same_path_paths(p, &project))
+                            .map(Path::to_path_buf)
+                    });
+                if let Some(wt_path) = t3_wt {
+                    let target_dir = wt_path.join("target");
+                    if target_dir.is_dir() && self.worktrees.worktree_is_git_clean(&wt_path).await {
+                        let slug = crate::worktree::repo_slug(repo_key.as_deref(), &project);
+                        let _ = self
+                            .worktrees
+                            .refresh_baseline_build_cache(
+                                &slug,
+                                &target_dir,
+                                run_kind_str(run.kind),
+                                run.run_id.as_str(),
+                                run.task_id.as_ref().or_else(|| run.tasks.first()),
+                                now,
+                            )
+                            .await;
+                    }
                 }
             }
         }
+    }
+
+    async fn resolve_repo_and_project_for_run(
+        &self,
+        board_slug: &BoardSlug,
+        task: Option<&Task>,
+    ) -> Option<(Option<String>, PathBuf)> {
+        if let Some(board) = self.boards.get(board_slug)
+            && let Some(found) = self.project_for_run(board, task)
+        {
+            return Some(found);
+        }
+        if let Some(repo) = task.and_then(|t| t.repo.as_deref())
+            && let Some(found) = lookup_project_repo(&self.ctx.config, repo)
+        {
+            return Some(found);
+        }
+        if let Ok(board) = self.client().board(board_slug).await
+            && let Some(found) = self.project_for_run(&board, task)
+        {
+            return Some(found);
+        }
+        None
     }
 
     async fn resolve_project_for_empty_worker(
@@ -12069,22 +12122,9 @@ impl<T: T3 + 'static> Daemon<T> {
         {
             return Some(record.repo_root);
         }
-        if let Some(board) = self.boards.get(board_slug)
-            && let Some((_, project)) = self.project_for_run(board, task)
-        {
-            return Some(project);
-        }
-        if let Some(repo) = task.and_then(|t| t.repo.as_deref())
-            && let Some(project) = self.ctx.config.projects.get(repo)
-        {
-            return Some(project.clone());
-        }
-        if let Ok(board) = self.client().board(board_slug).await
-            && let Some((_, project)) = self.project_for_run(&board, task)
-        {
-            return Some(project);
-        }
-        None
+        self.resolve_repo_and_project_for_run(board_slug, task)
+            .await
+            .map(|(_, project)| project)
     }
 
     fn base_branch_for_empty_worker(&self, board_slug: &BoardSlug, task: &Task) -> Option<String> {
@@ -29858,6 +29898,654 @@ done
     }
 
     #[tokio::test]
+    async fn finalize_and_merged_and_done_resolve_multi_repo_and_uncached_board_baseline_slug() {
+        let srv = UsageStubServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?} in {} failed: {}",
+                cwd.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        let init_repo = |name: &str| {
+            let origin = dir.path().join(format!("origin-{name}.git"));
+            let repo = dir.path().join(format!("checkout-{name}"));
+            std::fs::create_dir_all(&origin).unwrap();
+            run_git(&origin, &["init", "--bare", "--initial-branch=main"]);
+            run_git(
+                dir.path(),
+                &["clone", origin.to_str().unwrap(), repo.to_str().unwrap()],
+            );
+            std::fs::write(repo.join(".gitignore"), "/target\n").unwrap();
+            std::fs::write(repo.join("src.txt"), format!("{name}-v0\n")).unwrap();
+            run_git(&repo, &["add", ".gitignore", "src.txt"]);
+            run_git(&repo, &["commit", "-m", "init"]);
+            run_git(&repo, &["push", "-u", "origin", "main"]);
+            repo
+        };
+
+        let repo_a = init_repo("repo-a");
+        let repo_b = init_repo("repo-b");
+
+        let t0: Timestamp = "2026-12-25T15:00:00Z".parse().unwrap();
+        let t1 = t0 + TimeDelta::minutes(1);
+        let t2 = t0 + TimeDelta::minutes(2);
+        let t3 = t0 + TimeDelta::minutes(3);
+        let t4 = t0 + TimeDelta::minutes(4);
+
+        let board_slug: BoardSlug = "multi".parse().unwrap();
+        let repo_key_a = "github.com/org/repo-a".to_owned();
+        let repo_key_b = "github.com/org/repo-b".to_owned();
+        let slug_a = crate::worktree::repo_slug(Some(&repo_key_a), &repo_a);
+        let slug_b = crate::worktree::repo_slug(Some(&repo_key_b), &repo_b);
+        let unkeyed_slug_a = crate::worktree::repo_slug(None, &repo_a);
+        assert_ne!(slug_a, slug_b);
+        assert_ne!(
+            slug_a, unkeyed_slug_a,
+            "test requires repo_key slug to differ from basename fallback"
+        );
+
+        let board_json = serde_json::json!({
+            "slug": board_slug,
+            "title": "Multi Repo Board",
+            "goal": "",
+            "repos": [repo_key_a, repo_key_b],
+            "status": "active",
+            "autopilot": true,
+            "coordinator": null,
+            "home_devices": ["test-mac"],
+            "counts": {
+                "open": 0,
+                "doing": 0,
+                "blocked": 0,
+                "review": 1,
+                "done": 0,
+                "dropped": 0,
+                "ready": 0,
+                "ready_auto": 0,
+            },
+            "open_asks": 0,
+            "created_at": t0.to_rfc3339(),
+            "updated_at": t0.to_rfc3339(),
+        });
+        srv.responses.lock().unwrap().insert(
+            ("GET".to_owned(), format!("/v1/boards/{board_slug}")),
+            (StatusCode::OK, board_json.clone()),
+        );
+        srv.responses.lock().unwrap().insert(
+            ("GET".to_owned(), "/v1/runs".to_owned()),
+            (StatusCode::OK, serde_json::json!([])),
+        );
+        srv.responses.lock().unwrap().insert(
+            ("POST".to_owned(), "/v1/agents".to_owned()),
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "id": "dispatch:test-mac",
+                    "handle": "dispatch:test-mac",
+                    "runtime": "claude",
+                    "device": "test-mac",
+                    "role": "coordinator",
+                    "title": "dispatcher on test-mac",
+                    "repo": null,
+                    "branch": null,
+                    "cwd": null,
+                    "native_ids": {},
+                    "forked_from": null,
+                    "state": "running",
+                    "paused_until": null,
+                    "boards": [board_slug],
+                    "last_seen": t0.to_rfc3339(),
+                    "created_at": t0.to_rfc3339(),
+                }),
+            ),
+        );
+
+        let stub_task = |tid: &TaskId,
+                         status: &str,
+                         repo: Option<&str>,
+                         owner: Option<&str>,
+                         notes: serde_json::Value| {
+            srv.responses.lock().unwrap().insert(
+                ("GET".to_owned(), format!("/v1/tasks/{tid}")),
+                (
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "task": {
+                            "id": tid,
+                            "board": board_slug,
+                            "parent": null,
+                            "title": format!("Task {tid}"),
+                            "body": "",
+                            "acceptance": "",
+                            "priority": "p2",
+                            "status": status,
+                            "blocked_reason": null,
+                            "owner": owner,
+                            "owner_stale": false,
+                            "blockers": [],
+                            "ready": false,
+                            "auto": true,
+                            "repo": repo,
+                            "version": 1,
+                            "created_by": "t3:user",
+                            "created_at": t0.to_rfc3339(),
+                            "updated_at": t0.to_rfc3339(),
+                        },
+                        "notes": notes,
+                        "evidence": [],
+                        "blocks": [],
+                        "children": [],
+                        "history": [],
+                    }),
+                ),
+            );
+        };
+
+        struct MergedPrGh;
+        impl Gh for MergedPrGh {
+            fn view<'a>(
+                &'a self,
+                _project: &'a Path,
+                url: &'a str,
+            ) -> futures_util::future::BoxFuture<'a, Result<crate::gh::PullRequest>> {
+                let url = url.to_owned();
+                Box::pin(async move {
+                    Ok(crate::gh::PullRequest {
+                        url,
+                        state: PrState::Merged,
+                        draft: false,
+                        base_ref: "main".to_owned(),
+                        head_ref: "task/multi-2".to_owned(),
+                        head_oid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                        cross_repository: false,
+                        merge_commit: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned()),
+                        merge_state: crate::gh::MergeState::Clean,
+                        draft_mergeable: false,
+                        review_decision: crate::gh::ReviewDecision::Approved,
+                        checks: crate::gh::Checks::Passed,
+                        passed_checks: vec!["rust".to_owned()],
+                        billing_refused_checks: Vec::new(),
+                    })
+                })
+            }
+
+            fn ready<'a>(
+                &'a self,
+                _project: &'a Path,
+                _pr: &'a str,
+            ) -> futures_util::future::BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn update_branch<'a>(
+                &'a self,
+                _project: &'a Path,
+                _pr: &'a str,
+            ) -> futures_util::future::BoxFuture<'a, Result<crate::gh::Updated>> {
+                Box::pin(async { Ok(crate::gh::Updated::Done) })
+            }
+
+            fn merge<'a>(
+                &'a self,
+                _project: &'a Path,
+                _pr: &'a str,
+                _head: &'a str,
+            ) -> futures_util::future::BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn commit_check_status<'a>(
+                &'a self,
+                _project: &'a Path,
+                _pr_url: Option<&'a str>,
+                _sha: &'a str,
+                _check_name: &'a str,
+            ) -> futures_util::future::BoxFuture<'a, Result<crate::gh::Checks>> {
+                Box::pin(async { Ok(crate::gh::Checks::Passed) })
+            }
+        }
+
+        let mut cfg = Config {
+            dispatch_mode: DispatchMode::Pull,
+            ..Config::default()
+        };
+        cfg.projects.insert(repo_key_a.clone(), repo_a.clone());
+        cfg.projects.insert(repo_key_b.clone(), repo_b.clone());
+
+        let mut daemon = srv
+            .make_daemon(&home, cfg, UsageSource::Server)
+            .with_clock(Arc::new(move || t0))
+            .with_gh(MergedPrGh);
+        daemon.worktrees = daemon.worktrees.clone().with_test_copy_fallback();
+
+        // Create clean T3 worktrees for repo A and repo B.
+        let t3_wt_a = dir.path().join("t3-wt-a");
+        run_git(
+            &repo_a,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "task/multi-1",
+                t3_wt_a.to_str().unwrap(),
+                "origin/main",
+            ],
+        );
+        std::fs::create_dir_all(t3_wt_a.join("target/debug/deps")).unwrap();
+        std::fs::write(t3_wt_a.join("target/debug/deps/liba.rlib"), b"repo-a-v1").unwrap();
+
+        let t3_wt_b = dir.path().join("t3-wt-b");
+        run_git(
+            &repo_b,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "task/multi-2",
+                t3_wt_b.to_str().unwrap(),
+                "origin/main",
+            ],
+        );
+        std::fs::create_dir_all(t3_wt_b.join("target/debug/deps")).unwrap();
+        std::fs::write(t3_wt_b.join("target/debug/deps/libb.rlib"), b"repo-b-v1").unwrap();
+
+        // Also put a target/ in repo B's shared checkout to prove shared checkouts are filtered.
+        std::fs::create_dir_all(repo_b.join("target/debug/deps")).unwrap();
+        std::fs::write(
+            repo_b.join("target/debug/deps/libshared_b.rlib"),
+            b"shared-repo-b-must-not-refresh",
+        )
+        .unwrap();
+
+        let make_t3_run =
+            |rid: &str, kind: RunKind, tid: &TaskId, wt: &Path, branch: Option<&str>| ManagedRun {
+                run_id: rid.parse().unwrap(),
+                board: board_slug.clone(),
+                kind,
+                task_id: Some(tid.clone()),
+                tasks: vec![tid.clone()],
+                runner: "t3".to_owned(),
+                native_id: Some(format!("thread-{rid}")),
+                agent_id: Some("t3:worker".parse().unwrap()),
+                worktree_id: None,
+                worktree_path: Some(wt.to_path_buf()),
+                branch: branch.map(ToOwned::to_owned),
+                cost_units: 2,
+                title: format!("{rid} test"),
+                started_at: t0,
+                last_renewed_at: None,
+                lease_expires_at: None,
+                noted: false,
+                waiting_external: false,
+                last_event_seq: 0,
+            };
+
+        // 1. T3 Worker run on non-first repo B with `self.boards` uncached:
+        //    must refresh repo B's `_baseline` (not repo A's).
+        let task_b: TaskId = "multi-2".parse().unwrap();
+        stub_task(
+            &task_b,
+            "review",
+            Some(&repo_key_b),
+            Some("t3:worker"),
+            serde_json::json!([]),
+        );
+        daemon.boards.clear();
+        let worker_b_run = make_t3_run(
+            "run-t3-worker-b",
+            RunKind::Worker,
+            &task_b,
+            &t3_wt_b,
+            Some("task/multi-2"),
+        );
+        daemon
+            .finalize_ended_managed_run_worktree(
+                &worker_b_run,
+                Some(&t3_wt_b),
+                Some(RunState::Succeeded),
+                t1,
+            )
+            .await;
+        assert_eq!(
+            std::fs::read(
+                daemon
+                    .worktrees
+                    .baseline_build_cache_slot(&slug_b)
+                    .join("target/debug/deps/libb.rlib")
+            )
+            .unwrap(),
+            b"repo-b-v1",
+            "T3 worker on repo B must refresh repo B's _baseline"
+        );
+        assert!(
+            daemon
+                .worktrees
+                .baseline_build_cache_candidate(&slug_a)
+                .is_none(),
+            "T3 worker on repo B must NOT pollute repo A's _baseline"
+        );
+
+        // 2. T3 Worker run pointing at repo B's shared checkout must be filtered out using
+        //    repo B's project path (not repo A's).
+        let shared_b_run = make_t3_run(
+            "run-t3-shared-b",
+            RunKind::Worker,
+            &task_b,
+            &repo_b,
+            Some("task/multi-2"),
+        );
+        daemon
+            .finalize_ended_managed_run_worktree(
+                &shared_b_run,
+                Some(&repo_b),
+                Some(RunState::Succeeded),
+                t2,
+            )
+            .await;
+        assert!(
+            !daemon
+                .worktrees
+                .baseline_build_cache_slot(&slug_b)
+                .join("target/debug/deps/libshared_b.rlib")
+                .exists(),
+            "repo B's shared checkout must be filtered out when resolving task.repo"
+        );
+
+        // 3. T3 Review run on repo B (where worker block didn't fetch task) must still fetch
+        //    task B and refresh repo B's `_baseline`, not repo A's.
+        std::fs::write(
+            t3_wt_b.join("target/debug/deps/libb.rlib"),
+            b"repo-b-review-v2",
+        )
+        .unwrap();
+        let review_b_run = make_t3_run("run-t3-review-b", RunKind::Review, &task_b, &t3_wt_b, None);
+        daemon
+            .finalize_ended_managed_run_worktree(
+                &review_b_run,
+                Some(&t3_wt_b),
+                Some(RunState::Succeeded),
+                t2,
+            )
+            .await;
+        assert_eq!(
+            std::fs::read(
+                daemon
+                    .worktrees
+                    .baseline_build_cache_slot(&slug_b)
+                    .join("target/debug/deps/libb.rlib")
+            )
+            .unwrap(),
+            b"repo-b-review-v2",
+            "T3 review on repo B must refresh repo B's _baseline"
+        );
+        assert!(
+            daemon
+                .worktrees
+                .baseline_build_cache_candidate(&slug_a)
+                .is_none(),
+            "T3 review on repo B must NOT pollute repo A's _baseline"
+        );
+
+        // 4. T3 Worker run when `self.boards` is uncached and `task.repo` is None:
+        //    must fetch the board and use its `repo_key` so `repo_slug` matches
+        //    `seed_worker_worktree_build_cache` (not the unkeyed directory basename fallback).
+        let task_a: TaskId = "multi-1".parse().unwrap();
+        stub_task(
+            &task_a,
+            "review",
+            None,
+            Some("t3:worker"),
+            serde_json::json!([]),
+        );
+        daemon.boards.clear();
+        let worker_a_run = make_t3_run(
+            "run-t3-worker-a",
+            RunKind::Worker,
+            &task_a,
+            &t3_wt_a,
+            Some("task/multi-1"),
+        );
+        daemon
+            .finalize_ended_managed_run_worktree(
+                &worker_a_run,
+                Some(&t3_wt_a),
+                Some(RunState::Succeeded),
+                t3,
+            )
+            .await;
+        assert_eq!(
+            std::fs::read(
+                daemon
+                    .worktrees
+                    .baseline_build_cache_slot(&slug_a)
+                    .join("target/debug/deps/liba.rlib")
+            )
+            .unwrap(),
+            b"repo-a-v1",
+            "uncached board must still resolve repo_key from fetched board for repo_slug parity"
+        );
+        assert!(
+            daemon
+                .worktrees
+                .baseline_build_cache_candidate(&unkeyed_slug_a)
+                .is_none(),
+            "uncached board must NOT fall back to unkeyed basename slug"
+        );
+
+        // 5. `MergedAndDone` on non-first repo B must promote task B's stashed cache into
+        //    repo B's `_baseline` and remove task B's stashed slot under repo B.
+        std::fs::write(
+            t3_wt_b.join("target/debug/deps/libb.rlib"),
+            b"repo-b-merged-v3",
+        )
+        .unwrap();
+        let stashed = daemon
+            .worktrees
+            .stash_build_cache(&slug_b, &task_b, &t3_wt_b, "review", "run-rev-b", t3)
+            .await
+            .unwrap();
+        assert!(matches!(
+            stashed,
+            crate::worktree::BuildCacheStashOutcome::Stashed { .. }
+        ));
+        assert!(
+            daemon
+                .worktrees
+                .task_build_cache_candidate(&slug_b, &task_b)
+                .is_some()
+        );
+
+        stub_task(
+            &task_b,
+            "review",
+            Some(&repo_key_b),
+            Some("dispatch:test-mac"),
+            serde_json::json!([
+                {
+                    "id": 10,
+                    "task": task_b,
+                    "agent": "antigravity:judge",
+                    "kind": "decision",
+                    "text": "review: pass. Verified clean diff.\npr: https://github.com/org/repo-b/pull/42",
+                    "at": t3.to_rfc3339(),
+                }
+            ]),
+        );
+        srv.responses.lock().unwrap().insert(
+            ("GET".to_owned(), "/v1/runs".to_owned()),
+            (
+                StatusCode::OK,
+                serde_json::json!([
+                    {
+                        "id": "run-rev-b",
+                        "board": board_slug,
+                        "task_id": task_b,
+                        "agent_id": "antigravity:judge",
+                        "device": "test-mac",
+                        "kind": "review",
+                        "origin": "managed",
+                        "runner": "acp",
+                        "state": "succeeded",
+                        "cost_units": 1,
+                        "created_at": t2.to_rfc3339(),
+                        "updated_at": t3.to_rfc3339(),
+                    }
+                ]),
+            ),
+        );
+        srv.responses.lock().unwrap().insert(
+            ("POST".to_owned(), format!("/v1/tasks/{task_b}/notes")),
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "id": 11,
+                    "task": task_b,
+                    "agent": "dispatch:test-mac",
+                    "kind": "note",
+                    "text": "merged",
+                    "at": t4.to_rfc3339(),
+                }),
+            ),
+        );
+        let merge_run_id: RunId = "run-merge-b".parse().unwrap();
+        srv.responses.lock().unwrap().insert(
+            ("PATCH".to_owned(), format!("/v1/runs/{merge_run_id}")),
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "id": merge_run_id,
+                    "board": board_slug,
+                    "task_id": task_b,
+                    "device": "test-mac",
+                    "kind": "merge",
+                    "origin": "managed",
+                    "runner": "deterministic",
+                    "state": "running",
+                    "cost_units": 1,
+                    "lease_expires_at": (t4 + TimeDelta::minutes(3)).to_rfc3339(),
+                    "created_at": t4.to_rfc3339(),
+                    "updated_at": t4.to_rfc3339(),
+                }),
+            ),
+        );
+        srv.responses.lock().unwrap().insert(
+            ("POST".to_owned(), format!("/v1/tasks/{task_b}/done")),
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "id": task_b,
+                    "board": board_slug,
+                    "parent": null,
+                    "title": format!("Task {task_b}"),
+                    "body": "",
+                    "acceptance": "",
+                    "priority": "p2",
+                    "status": "done",
+                    "blocked_reason": null,
+                    "owner": "dispatch:test-mac",
+                    "owner_stale": false,
+                    "blockers": [],
+                    "ready": false,
+                    "auto": true,
+                    "repo": repo_key_b,
+                    "version": 2,
+                    "created_by": "t3:user",
+                    "created_at": t0.to_rfc3339(),
+                    "updated_at": t4.to_rfc3339(),
+                }),
+            ),
+        );
+
+        let merge_claimed = ClaimedRun {
+            run: board_proto::Run {
+                id: merge_run_id.clone(),
+                board: Some(board_slug.clone()),
+                task_id: Some(task_b.clone()),
+                agent_id: None,
+                device: "test-mac".parse().unwrap(),
+                kind: RunKind::Merge,
+                origin: board_proto::RunOrigin::Managed,
+                runner: "deterministic".to_owned(),
+                state: RunState::Leased,
+                cost_units: 1,
+                policy_version: None,
+                title: Some("merge multi-2".to_owned()),
+                worktree_branch: None,
+                cwd: None,
+                attach_hint: None,
+                transcript_uri: None,
+                transcript_sha256: None,
+                conflict_locks: vec![],
+                outcome: None,
+                lease_expires_at: Some(t4 + TimeDelta::minutes(3)),
+                started_at: None,
+                ended_at: None,
+                created_at: t4,
+                updated_at: t4,
+            },
+            board: board_slug.clone(),
+            task_id: Some(task_b.clone()),
+            tasks: vec![task_b.clone()],
+            score: 1.0,
+            score_breakdown: board_proto::ScoreBreakdown::default(),
+            conflict_keys: vec![],
+            housekeeping_action: None,
+        };
+        daemon.boards.clear();
+        let mut merge_deferred = BTreeMap::new();
+        daemon
+            .execute_claimed_run(merge_claimed, t4, &mut merge_deferred)
+            .await;
+
+        assert_eq!(
+            std::fs::read(
+                daemon
+                    .worktrees
+                    .baseline_build_cache_slot(&slug_b)
+                    .join("target/debug/deps/libb.rlib")
+            )
+            .unwrap(),
+            b"repo-b-merged-v3",
+            "MergedAndDone must promote task B's stashed cache into repo B's _baseline; requests={:?} bodies={:?}",
+            srv.requests.lock().unwrap(),
+            srv.bodies.lock().unwrap()
+        );
+        assert!(
+            daemon
+                .worktrees
+                .task_build_cache_candidate(&slug_b, &task_b)
+                .is_none(),
+            "MergedAndDone must remove task B's stashed cache under repo B's slug"
+        );
+        assert_eq!(
+            std::fs::read(
+                daemon
+                    .worktrees
+                    .baseline_build_cache_slot(&slug_a)
+                    .join("target/debug/deps/liba.rlib")
+            )
+            .unwrap(),
+            b"repo-a-v1",
+            "MergedAndDone for repo B must leave repo A's _baseline untouched"
+        );
+    }
+
+    #[tokio::test]
     async fn renew_runs_renews_healthy_runs_in_parallel_when_one_run_stalls() {
         use tokio::sync::Notify;
 
@@ -31236,7 +31924,7 @@ done
                     "board": board_slug,
                     "kind": "worker",
                     "origin": "managed",
-                    "device": "yizhemacbook-pro",
+                    "device": "laptop-pro",
                     "runner": "acp",
                     "state": "orphaned",
                     "worktree_branch": "task/agent-board-777",
@@ -31262,6 +31950,7 @@ done
             review_decision: ReviewDecision::None,
             checks: Checks::Pending,
             passed_checks: Vec::new(),
+            billing_refused_checks: Vec::new(),
         };
         let gh = BranchLookupGh {
             by_branch: BTreeMap::from([("task/agent-board-777".to_owned(), draft_pr)]),
@@ -31327,7 +32016,7 @@ done
                     at: now - TimeDelta::minutes(5),
                     board: Some(board_slug.clone()),
                     task: Some(id.clone()),
-                    actor: "yizhemacbook-pro".to_owned(),
+                    actor: "laptop-pro".to_owned(),
                     event_type: EventType::RunOrphaned,
                     payload: serde_json::json!({"run_id": "run-orphaned-777"}),
                 }]

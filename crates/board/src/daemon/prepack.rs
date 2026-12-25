@@ -3960,6 +3960,7 @@ channel = "board"
             review_decision: ReviewDecision::None,
             checks: Checks::Pending,
             passed_checks: Vec::new(),
+            billing_refused_checks: Vec::new(),
         };
 
         let collected = collect_prior_worker_work(

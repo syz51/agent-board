@@ -107,6 +107,12 @@ pub const BUILD_CACHE_DIR_NAME: &str = ".build-cache";
 /// per-repo baseline `target/` cache used to warm fresh worker worktrees.
 pub const BUILD_CACHE_BASELINE_SLOT: &str = "_baseline";
 
+/// Hidden staging directory under `$BOARD_HOME/worktrees/.build-cache/` holding in-progress
+/// CoW clones and temporary metadata files before they are atomically swapped into a repo slot
+/// under `build_cache_lock`. Leading dot guarantees it never collides with a [`safe_segment`]
+/// repo slug.
+const BUILD_CACHE_STAGING_DIR: &str = ".staging";
+
 /// Maximum age of an untouched per-task build-cache entry before pruning.
 pub const BUILD_CACHE_TTL: TimeDelta = TimeDelta::hours(12);
 
@@ -584,6 +590,58 @@ pub fn repo_slug(repo_key: Option<&str>, project: &Path) -> String {
     safe_segment(&name)
 }
 
+/// RAII guard registering in-flight staging entry names under `.build-cache/.staging/` so a
+/// concurrent [`WorktreeManager::prune_build_cache`] skips active staging paths while still
+/// reaping orphaned leftovers from crashed runs.
+struct ActiveStagingGuard {
+    active: Arc<Mutex<BTreeSet<String>>>,
+    names: Vec<String>,
+}
+
+impl ActiveStagingGuard {
+    fn register(
+        active: &Arc<Mutex<BTreeSet<String>>>,
+        names: impl IntoIterator<Item = String>,
+    ) -> Self {
+        let names: Vec<String> = names.into_iter().collect();
+        let mut guard = active.lock().unwrap_or_else(PoisonError::into_inner);
+        for name in &names {
+            guard.insert(name.clone());
+        }
+        Self {
+            active: Arc::clone(active),
+            names,
+        }
+    }
+}
+
+impl Drop for ActiveStagingGuard {
+    fn drop(&mut self) {
+        let mut guard = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        for name in &self.names {
+            guard.remove(name);
+        }
+    }
+}
+
+/// Test-only synchronization hook allowing a test to pause `clone_dir` after the staged clone
+/// exists on disk so a concurrent `prune_build_cache` can be exercised deterministically.
+#[cfg(test)]
+struct TestClonePause {
+    entered: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+impl TestClonePause {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            entered: tokio::sync::Notify::new(),
+            resume: tokio::sync::Notify::new(),
+        })
+    }
+}
+
 /// Creates, tracks, and safely cleans up daemon-owned git worktrees under
 /// `$BOARD_HOME/worktrees/<repo-slug>/<run-or-task-id>`.
 #[derive(Clone)]
@@ -592,10 +650,13 @@ pub struct WorktreeManager {
     root: PathBuf,
     store: Arc<dyn WorktreeStore>,
     build_cache_lock: Arc<tokio::sync::RwLock<()>>,
+    active_build_cache_staging: Arc<Mutex<BTreeSet<String>>>,
     #[cfg(test)]
     cloner: BuildCacheCloner,
     #[cfg(test)]
     bun_bin: Option<Option<PathBuf>>,
+    #[cfg(test)]
+    clone_pause: Option<Arc<TestClonePause>>,
 }
 
 impl WorktreeManager {
@@ -626,10 +687,13 @@ impl WorktreeManager {
             root,
             store,
             build_cache_lock: Arc::new(tokio::sync::RwLock::new(())),
+            active_build_cache_staging: Arc::new(Mutex::new(BTreeSet::new())),
             #[cfg(test)]
             cloner: BuildCacheCloner::CowOnly,
             #[cfg(test)]
             bun_bin: None,
+            #[cfg(test)]
+            clone_pause: None,
         }
     }
 
@@ -649,6 +713,13 @@ impl WorktreeManager {
     #[must_use]
     pub fn with_bun_bin(mut self, bin: Option<PathBuf>) -> Self {
         self.bun_bin = Some(bin);
+        self
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    fn with_clone_pause(mut self, pause: Arc<TestClonePause>) -> Self {
+        self.clone_pause = Some(pause);
         self
     }
 
@@ -1787,6 +1858,10 @@ impl WorktreeManager {
             .join(BUILD_CACHE_BASELINE_SLOT)
     }
 
+    fn build_cache_staging_dir(&self) -> PathBuf {
+        self.build_cache_root().join(BUILD_CACHE_STAGING_DIR)
+    }
+
     fn is_inside_build_cache(&self, path: &Path) -> bool {
         let root = self.build_cache_root();
         if path.starts_with(&root) {
@@ -1961,13 +2036,22 @@ impl WorktreeManager {
         };
 
         let slot = self.task_build_cache_slot(repo_slug, task_id);
-        tokio::fs::create_dir_all(&slot)
-            .await
-            .with_context(|| format!("creating build cache slot {}", slot.display()))?;
-
+        let staging_dir = self.build_cache_staging_dir();
         let seq = COW_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let staged = slot.join(format!(".target.stash-{pid}-{seq}"));
+        let staged_name = format!("stash-{pid}-{seq}");
+        let meta_tmp_name = format!("meta-stash-{pid}-{seq}.json");
+        let _staging_guard = ActiveStagingGuard::register(
+            &self.active_build_cache_staging,
+            [staged_name.clone(), meta_tmp_name.clone()],
+        );
+        tokio::fs::create_dir_all(&staging_dir)
+            .await
+            .with_context(|| {
+                format!("creating build cache staging dir {}", staging_dir.display())
+            })?;
+
+        let staged = staging_dir.join(&staged_name);
         let outcome = self.clone_dir(&src_target, &staged).await;
         drop(_cargo_lock);
         match outcome {
@@ -2031,14 +2115,22 @@ impl WorktreeManager {
             source_run_id: source_run_id.to_owned(),
             updated_at: now,
         };
-        let meta_tmp = slot.join(format!(".meta.json.tmp-{pid}-{seq}"));
+        let meta_tmp = staging_dir.join(&meta_tmp_name);
         let meta_bytes = serde_json::to_vec_pretty(&meta)?;
-        tokio::fs::write(&meta_tmp, meta_bytes)
-            .await
-            .with_context(|| format!("writing {}", meta_tmp.display()))?;
+        if let Err(err) = tokio::fs::write(&meta_tmp, meta_bytes).await {
+            let _ = tokio::fs::remove_dir_all(&staged).await;
+            let _ = tokio::fs::remove_file(&meta_tmp).await;
+            return Err(err).with_context(|| format!("writing {}", meta_tmp.display()));
+        }
 
         {
             let _write_guard = self.build_cache_lock.write().await;
+            if let Err(err) = tokio::fs::create_dir_all(&slot).await {
+                let _ = tokio::fs::remove_dir_all(&staged).await;
+                let _ = tokio::fs::remove_file(&meta_tmp).await;
+                return Err(err)
+                    .with_context(|| format!("creating build cache slot {}", slot.display()));
+            }
             let moved_old = if tokio::fs::symlink_metadata(&live_target).await.is_ok() {
                 match tokio::fs::rename(&live_target, &old_target).await {
                     Ok(()) => true,
@@ -2077,6 +2169,7 @@ impl WorktreeManager {
                 let _ = tokio::fs::remove_dir_all(&old_target).await;
             }
         }
+        drop(_staging_guard);
 
         let _ = state::append_worktree_event(
             &self.home,
@@ -2099,14 +2192,16 @@ impl WorktreeManager {
 
     /// Refreshes the rolling per-repo baseline cache at
     /// `$BOARD_HOME/worktrees/.build-cache/<repo>/_baseline/target` by CoW-cloning `src_target`
-    /// into a hidden staging sibling and swapping it in atomically.
+    /// into a hidden `.build-cache/.staging/` directory and swapping it in atomically under
+    /// `build_cache_lock`.
     ///
     /// Guarantees:
     /// - Only clones a real non-empty directory literally named `target`.
     /// - Skips cleanly when `src_target/.cargo-lock` is exclusively held by an active Cargo
     ///   build so active builds are never corrupted or snapshotted mid-compile.
-    /// - Holds `build_cache_lock` during the atomic swap and old-directory cleanup so
-    ///   concurrent seeders reading `_baseline/target` never observe a vanished directory.
+    /// - Stages outside `<repo>/_baseline` and holds `build_cache_lock` during slot creation,
+    ///   atomic swap, and old-directory cleanup so concurrent pruners and seeders never observe
+    ///   a half-populated or vanished directory.
     /// - Never falls back to a physical byte copy when CoW is unsupported.
     /// - Records a Trail Rule entry in `$BOARD_HOME/state/worktree-events.jsonl`.
     pub async fn refresh_baseline_build_cache(
@@ -2167,13 +2262,22 @@ impl WorktreeManager {
             }
         };
 
-        tokio::fs::create_dir_all(&slot)
-            .await
-            .with_context(|| format!("creating baseline build cache slot {}", slot.display()))?;
-
+        let staging_dir = self.build_cache_staging_dir();
         let seq = COW_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let staged = slot.join(format!(".target.baseline-{pid}-{seq}"));
+        let staged_name = format!("baseline-{pid}-{seq}");
+        let meta_tmp_name = format!("meta-baseline-{pid}-{seq}.json");
+        let _staging_guard = ActiveStagingGuard::register(
+            &self.active_build_cache_staging,
+            [staged_name.clone(), meta_tmp_name.clone()],
+        );
+        tokio::fs::create_dir_all(&staging_dir)
+            .await
+            .with_context(|| {
+                format!("creating build cache staging dir {}", staging_dir.display())
+            })?;
+
+        let staged = staging_dir.join(&staged_name);
         let outcome = {
             let _read_guard = if self.is_inside_build_cache(src_target) {
                 Some(self.build_cache_lock.read().await)
@@ -2269,14 +2373,23 @@ impl WorktreeManager {
             source_run_id: source_run_id.to_owned(),
             updated_at: now,
         };
-        let meta_tmp = slot.join(format!(".meta.json.tmp-{pid}-{seq}"));
+        let meta_tmp = staging_dir.join(&meta_tmp_name);
         let meta_bytes = serde_json::to_vec_pretty(&meta)?;
-        tokio::fs::write(&meta_tmp, meta_bytes)
-            .await
-            .with_context(|| format!("writing {}", meta_tmp.display()))?;
+        if let Err(err) = tokio::fs::write(&meta_tmp, meta_bytes).await {
+            let _ = tokio::fs::remove_dir_all(&staged).await;
+            let _ = tokio::fs::remove_file(&meta_tmp).await;
+            return Err(err).with_context(|| format!("writing {}", meta_tmp.display()));
+        }
 
         {
             let _write_guard = self.build_cache_lock.write().await;
+            if let Err(err) = tokio::fs::create_dir_all(&slot).await {
+                let _ = tokio::fs::remove_dir_all(&staged).await;
+                let _ = tokio::fs::remove_file(&meta_tmp).await;
+                return Err(err).with_context(|| {
+                    format!("creating baseline build cache slot {}", slot.display())
+                });
+            }
             let moved_old = if tokio::fs::symlink_metadata(&live_target).await.is_ok() {
                 match tokio::fs::rename(&live_target, &old_target).await {
                     Ok(()) => true,
@@ -2341,6 +2454,7 @@ impl WorktreeManager {
                 let _ = tokio::fs::remove_dir_all(&old_target).await;
             }
         }
+        drop(_staging_guard);
 
         let _ = state::append_worktree_event(
             &self.home,
@@ -2699,6 +2813,40 @@ impl WorktreeManager {
             if !repo_entry.file_type().await?.is_dir() {
                 continue;
             }
+            if repo_entry.file_name() == OsStr::new(BUILD_CACHE_STAGING_DIR) {
+                if let Ok(mut staging_entries) = tokio::fs::read_dir(&repo_dir).await {
+                    while let Some(entry) = staging_entries.next_entry().await? {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        // Check `active_build_cache_staging` AFTER observing the entry on disk:
+                        // writers always register names before creating paths and drop the guard
+                        // only after renaming or deleting them, so an entry missing from the set
+                        // here is guaranteed to be an orphaned leftover.
+                        let is_active = self
+                            .active_build_cache_staging
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .contains(&name);
+                        if is_active {
+                            continue;
+                        }
+                        let is_dir = match entry.file_type().await {
+                            Ok(ft) => ft.is_dir(),
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                            Err(err) => return Err(err.into()),
+                        };
+                        let path = entry.path();
+                        let remove_res = if is_dir {
+                            tokio::fs::remove_dir_all(&path).await
+                        } else {
+                            tokio::fs::remove_file(&path).await
+                        };
+                        if remove_res.is_ok() {
+                            removed += 1;
+                        }
+                    }
+                }
+                continue;
+            }
             let repo_slug = repo_entry.file_name().to_string_lossy().into_owned();
             let mut entries = tokio::fs::read_dir(&repo_dir).await?;
             let mut live: Vec<(Timestamp, PathBuf)> = Vec::new();
@@ -2773,10 +2921,17 @@ impl WorktreeManager {
     async fn clone_dir(&self, src: &Path, dst: &Path) -> CowCloneOutcome {
         let outcome = cow_clone_dir(src, dst).await;
         #[cfg(test)]
-        if self.cloner == BuildCacheCloner::TestCopyIfUnsupported
+        let outcome = if self.cloner == BuildCacheCloner::TestCopyIfUnsupported
             && matches!(outcome, CowCloneOutcome::Unsupported { .. })
         {
-            return test_plain_copy_dir(src, dst).await;
+            test_plain_copy_dir(src, dst).await
+        } else {
+            outcome
+        };
+        #[cfg(test)]
+        if let Some(ref pause) = self.clone_pause {
+            pause.entered.notify_one();
+            pause.resume.notified().await;
         }
         outcome
     }
@@ -8064,5 +8219,163 @@ mod tests {
             .try_lock()
             .expect("exclusive lock must succeed immediately after CargoTargetLockGuard drops");
         exclusive_after_guard.unlock().unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_prune_does_not_delete_in_progress_baseline_or_stash_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let manager = WorktreeManager::with_store(home, Arc::new(InMemoryWorktreeStore::default()))
+            .with_test_copy_fallback();
+        let slug = "org/concurrent-prune";
+        let task: TaskId = "agent-board-1054".parse().unwrap();
+        let t0: Timestamp = "2026-12-25T16:00:00Z".parse().unwrap();
+        let t1 = t0 + TimeDelta::minutes(1);
+        let t_expired = t0 + BUILD_CACHE_TTL + TimeDelta::seconds(5);
+
+        // Source worktree outside `.build-cache` (the exact case where `build_cache_lock.read()`
+        // is not held during `clone_dir`).
+        let src_wt = dir.path().join("worker-src");
+        let src_dep = src_wt.join("target/debug/deps/libconcurrent.rlib");
+        std::fs::create_dir_all(src_dep.parent().unwrap()).unwrap();
+        std::fs::write(&src_dep, b"baseline-fresh-v1").unwrap();
+
+        // 1. Brand-new `_baseline` slot: `prune_build_cache` runs mid-`refresh_baseline_build_cache`
+        //    while the staged clone exists on disk.
+        let baseline_pause = TestClonePause::new();
+        let baseline_mgr = manager
+            .clone()
+            .with_clone_pause(Arc::clone(&baseline_pause));
+        let src_target = src_wt.join("target");
+        let baseline_task = tokio::spawn(async move {
+            baseline_mgr
+                .refresh_baseline_build_cache(
+                    slug,
+                    &src_target,
+                    "worker",
+                    "run-baseline-1",
+                    Some(&task),
+                    t0,
+                )
+                .await
+        });
+
+        baseline_pause.entered.notified().await;
+        // Also drop an orphaned staging entry from a hypothetical crashed run to confirm
+        // `prune_build_cache` reaps inactive leftovers while sparing active staging entries.
+        let orphan_dir = manager.build_cache_staging_dir().join("stash-99999-orphan");
+        std::fs::create_dir_all(&orphan_dir).unwrap();
+        std::fs::write(orphan_dir.join("stale"), b"leftover").unwrap();
+        let orphan_meta = manager
+            .build_cache_staging_dir()
+            .join("meta-stash-99999-orphan.json");
+        std::fs::write(&orphan_meta, b"{}").unwrap();
+
+        let pruned_during_baseline = manager.prune_build_cache(t0).await.unwrap();
+        assert_eq!(
+            pruned_during_baseline, 2,
+            "prune should reap only the two orphaned staging leftovers, not active staging"
+        );
+        assert!(!orphan_dir.exists());
+        assert!(!orphan_meta.exists());
+
+        baseline_pause.resume.notify_one();
+        let baseline_out = baseline_task.await.unwrap().unwrap();
+        assert!(
+            matches!(baseline_out, BuildCacheStashOutcome::Stashed { .. }),
+            "baseline refresh must succeed despite concurrent prune, got {baseline_out:?}"
+        );
+        assert_eq!(
+            std::fs::read(
+                manager
+                    .baseline_build_cache_slot(slug)
+                    .join("target/debug/deps/libconcurrent.rlib")
+            )
+            .unwrap(),
+            b"baseline-fresh-v1"
+        );
+
+        // 2. Brand-new per-task slot: `prune_build_cache` runs mid-`stash_build_cache`.
+        std::fs::write(&src_dep, b"task-stash-v1").unwrap();
+        let stash_pause = TestClonePause::new();
+        let stash_mgr = manager.clone().with_clone_pause(Arc::clone(&stash_pause));
+        let stash_wt = src_wt.clone();
+        let stash_task_id: TaskId = "agent-board-1054".parse().unwrap();
+        let stash_handle = tokio::spawn(async move {
+            stash_mgr
+                .stash_build_cache(slug, &stash_task_id, &stash_wt, "worker", "run-stash-1", t1)
+                .await
+        });
+
+        stash_pause.entered.notified().await;
+        let pruned_during_stash = manager.prune_build_cache(t1).await.unwrap();
+        assert_eq!(
+            pruned_during_stash, 0,
+            "prune must not remove active stash staging or fresh slots"
+        );
+        stash_pause.resume.notify_one();
+
+        let stash_out = stash_handle.await.unwrap().unwrap();
+        assert!(
+            matches!(stash_out, BuildCacheStashOutcome::Stashed { .. }),
+            "stash_build_cache must succeed despite concurrent prune, got {stash_out:?}"
+        );
+        let task_id_check: TaskId = "agent-board-1054".parse().unwrap();
+        assert_eq!(
+            std::fs::read(
+                manager
+                    .task_build_cache_slot(slug, &task_id_check)
+                    .join("target/debug/deps/libconcurrent.rlib")
+            )
+            .unwrap(),
+            b"task-stash-v1"
+        );
+
+        // 3. Existing EXPIRED `_baseline` slot: `prune_build_cache(t_expired)` evicts the old
+        //    expired `_baseline` slot mid-refresh, yet the in-progress refresh still activates
+        //    cleanly under `build_cache_lock.write()`.
+        std::fs::write(&src_dep, b"baseline-after-expiry-v2").unwrap();
+        let expiry_pause = TestClonePause::new();
+        let expiry_mgr = manager.clone().with_clone_pause(Arc::clone(&expiry_pause));
+        let src_target_exp = src_wt.join("target");
+        let expiry_handle = tokio::spawn(async move {
+            expiry_mgr
+                .refresh_baseline_build_cache(
+                    slug,
+                    &src_target_exp,
+                    "worker",
+                    "run-baseline-2",
+                    None,
+                    t_expired,
+                )
+                .await
+        });
+
+        expiry_pause.entered.notified().await;
+        let pruned_expired = manager.prune_build_cache(t_expired).await.unwrap();
+        assert!(
+            pruned_expired >= 1,
+            "expired _baseline should be evicted by concurrent prune"
+        );
+        assert!(
+            manager.baseline_build_cache_candidate(slug).is_none(),
+            "old expired _baseline should be gone before in-progress refresh swaps in"
+        );
+
+        expiry_pause.resume.notify_one();
+        let expiry_out = expiry_handle.await.unwrap().unwrap();
+        assert!(
+            matches!(expiry_out, BuildCacheStashOutcome::Stashed { .. }),
+            "refresh_baseline_build_cache must succeed even when concurrent prune evicted old expired slot, got {expiry_out:?}"
+        );
+        assert_eq!(
+            std::fs::read(
+                manager
+                    .baseline_build_cache_slot(slug)
+                    .join("target/debug/deps/libconcurrent.rlib")
+            )
+            .unwrap(),
+            b"baseline-after-expiry-v2"
+        );
     }
 }
