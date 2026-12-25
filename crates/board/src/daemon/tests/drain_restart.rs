@@ -1,0 +1,2306 @@
+use super::*;
+
+#[test]
+fn should_self_restart_requires_known_differing_commits() {
+    assert!(!should_self_restart("unknown", Some("abcdef012345")));
+    assert!(!should_self_restart("", Some("abcdef012345")));
+    assert!(!should_self_restart("abcdef012345", None));
+    assert!(!should_self_restart("abcdef012345", Some("unknown")));
+    assert!(!should_self_restart("abcdef012345", Some("")));
+    assert!(!should_self_restart("abcdef012345", Some("abcdef012345")));
+    assert!(should_self_restart("111111111111", Some("222222222222")));
+}
+
+#[cfg(unix)]
+#[test]
+fn macos_self_restart_script_reloads_plist_with_bootout_and_bootstrap_and_falls_back_to_kickstart()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let bin_dir = dir.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let log_path = dir.path().join("launchctl.log");
+    let loaded_path = dir.path().join("loaded");
+    let stub = bin_dir.join("launchctl");
+    crate::test_script::write_script(
+        &stub,
+        &format!(
+            "#!/bin/sh\n\
+             echo \"$*\" >> '{}'\n\
+             case \"$1\" in\n\
+             print) [ -f '{}' ] || exit 113 ;;\n\
+             bootout) rm -f '{}' ;;\n\
+             bootstrap) : > '{}' ;;\n\
+             esac\n",
+            log_path.display(),
+            loaded_path.display(),
+            loaded_path.display(),
+            loaded_path.display(),
+        ),
+    );
+
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    // 1. When the LaunchAgent plist exists, reload via bootout + bootstrap (no kickstart).
+    let plist = dir.path().join("dev.agent-board.watch.plist");
+    std::fs::write(&plist, "<plist/>").unwrap();
+    std::fs::write(&loaded_path, "").unwrap();
+    let script = macos_self_restart_script(501, "dev.agent-board.watch", Some(&plist));
+    assert!(
+        script.contains("trap '' TERM HUP"),
+        "macos self-restart script must trap TERM and HUP"
+    );
+    let fast_script = script.replacen("sleep 1; ", "", 1);
+    let out = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(&fast_script)
+        .env("PATH", &path_env)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "script failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let log = std::fs::read_to_string(&log_path).unwrap();
+    assert!(
+        log.contains("bootout gui/501/dev.agent-board.watch"),
+        "{log}"
+    );
+    assert!(
+        log.contains(&format!("bootstrap gui/501 {}", plist.display())),
+        "{log}"
+    );
+    assert!(!log.contains("kickstart"), "{log}");
+
+    // 2. When no plist exists, fall back to kickstart -k.
+    std::fs::remove_file(&plist).unwrap();
+    std::fs::remove_file(&loaded_path).unwrap();
+    std::fs::write(&log_path, "").unwrap();
+    let out2 = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(&fast_script)
+        .env("PATH", &path_env)
+        .output()
+        .unwrap();
+    assert!(
+        out2.status.success(),
+        "fallback script failed: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let log2 = std::fs::read_to_string(&log_path).unwrap();
+    assert!(
+        log2.contains("kickstart -k gui/501/dev.agent-board.watch"),
+        "{log2}"
+    );
+}
+
+#[tokio::test]
+async fn after_merge_deploy_finishes_task_and_run_before_triggering_self_restart() {
+    use std::sync::Mutex;
+
+    use board_proto::{CreateBoard, CreateRun, CreateTask, Priority, RegisterAgent, RunOrigin};
+    use board_server::{AppState, Db, ManualClock, ServerConfig};
+
+    struct FakeGh;
+
+    impl Gh for FakeGh {
+        fn view<'a>(
+            &'a self,
+            _project: &'a Path,
+            url: &'a str,
+        ) -> BoxFuture<'a, Result<crate::gh::PullRequest>> {
+            let url = url.to_owned();
+            Box::pin(async move {
+                Ok(crate::gh::PullRequest {
+                    url,
+                    state: PrState::Merged,
+                    draft: false,
+                    base_ref: "main".to_owned(),
+                    head_ref: "task/deploy".to_owned(),
+                    head_oid: "1111111111111111111111111111111111111111".to_owned(),
+                    cross_repository: false,
+                    merge_commit: Some("2222222222222222222222222222222222222222".to_owned()),
+                    merge_state: crate::gh::MergeState::Clean,
+                    draft_mergeable: false,
+                    review_decision: crate::gh::ReviewDecision::Approved,
+                    checks: crate::gh::Checks::Passed,
+                    passed_checks: vec!["rust".to_owned()],
+                    billing_refused_checks: Vec::new(),
+                })
+            })
+        }
+
+        fn ready<'a>(&'a self, _project: &'a Path, _pr: &'a str) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn update_branch<'a>(
+            &'a self,
+            _project: &'a Path,
+            _pr: &'a str,
+        ) -> BoxFuture<'a, Result<crate::gh::Updated>> {
+            Box::pin(async { Ok(crate::gh::Updated::Done) })
+        }
+
+        fn merge<'a>(
+            &'a self,
+            _project: &'a Path,
+            _pr: &'a str,
+            _head: &'a str,
+        ) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn commit_check_status<'a>(
+            &'a self,
+            _project: &'a Path,
+            _pr_url: Option<&'a str>,
+            _sha: &'a str,
+            _check_name: &'a str,
+        ) -> BoxFuture<'a, Result<crate::gh::Checks>> {
+            Box::pin(async { Ok(crate::gh::Checks::Passed) })
+        }
+    }
+
+    struct FakeDeployer {
+        events: Arc<Mutex<Vec<String>>>,
+        installed: Arc<Mutex<Option<String>>>,
+        next_installed: Option<String>,
+    }
+
+    impl UpgradeDeployer for FakeDeployer {
+        fn run_upgrade<'a>(
+            &'a self,
+            _project: &'a Path,
+            sha: &'a str,
+        ) -> BoxFuture<'a, Result<UpgradeRunOutput>> {
+            self.events.lock().unwrap().push(format!("upgrade:{sha}"));
+            if let Some(ref commit) = self.next_installed {
+                *self.installed.lock().unwrap() = Some(commit.clone());
+            }
+            Box::pin(async {
+                Ok(UpgradeRunOutput {
+                    exit_code: 0,
+                    output_tail: "done: local restart deferred".to_owned(),
+                })
+            })
+        }
+    }
+
+    struct FakeRestarter {
+        running: String,
+        installed: Arc<Mutex<Option<String>>>,
+        events: Arc<Mutex<Vec<String>>>,
+        server_db_path: PathBuf,
+        expected_task: TaskId,
+        expected_run_id: Arc<Mutex<Option<RunId>>>,
+        local_db: LocalDb,
+    }
+
+    impl SelfRestarter for FakeRestarter {
+        fn running_commit(&self) -> &str {
+            &self.running
+        }
+
+        fn installed_commit(&self) -> BoxFuture<'_, Option<String>> {
+            let commit = self.installed.lock().unwrap().clone();
+            Box::pin(async move { commit })
+        }
+
+        fn trigger_restart(&self, running: &str, installed: &str) -> Result<()> {
+            // Verify ordering invariant: at the moment self-restart triggers, the task MUST
+            // already be Done on the server, the server Run MUST already be Succeeded, and
+            // local daemon.db MUST already record the run as Finished.
+            let conn = rusqlite::Connection::open(&self.server_db_path).unwrap();
+            let task_status: String = conn
+                .query_row(
+                    "SELECT status FROM tasks WHERE id = ?1",
+                    [self.expected_task.as_str()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                task_status, "done",
+                "task must be marked done BEFORE self-restart triggers"
+            );
+            let run_id = self
+                .expected_run_id
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("expected run id");
+            let run_state: String = conn
+                .query_row(
+                    "SELECT state FROM runs WHERE id = ?1",
+                    [run_id.as_str()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                run_state, "succeeded",
+                "after-merge-deploy run must be Succeeded on server BEFORE self-restart triggers"
+            );
+            let local_rec = self
+                .local_db
+                .get_local_run(run_id.as_str())
+                .unwrap()
+                .expect("local run record");
+            assert_eq!(
+                local_rec.state,
+                LocalRunState::Finished,
+                "local daemon.db run must be Finished BEFORE self-restart triggers"
+            );
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("restart:{running}->{installed}"));
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("board.db");
+    let db = Db::open(&db_path).unwrap();
+    let t0: Timestamp = "2026-11-27T00:00:00Z".parse().unwrap();
+    let clock = Arc::new(ManualClock::new(t0));
+    let state = AppState::new(db, &ServerConfig::new(db_path.clone()), clock);
+    let dev: DeviceName = "mac-air".parse().unwrap();
+    let token = state.create_device(&dev, true).unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_state = state.clone();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, board_server::app(srv_state)).await;
+    });
+
+    let base_url = format!("http://{addr}");
+    let client_as =
+        |agent: Option<AgentId>| Client::new(&base_url, token.clone(), agent, None).unwrap();
+    let worker_id: AgentId = "t3:worker-1".parse().unwrap();
+    let review_id: AgentId = "antigravity:rev-1".parse().unwrap();
+    let dispatch_id: AgentId = "dispatch:mac-air".parse().unwrap();
+    let admin_client = client_as(Some(dispatch_id.clone()));
+    let worker_client = client_as(Some(worker_id.clone()));
+    let review_client = client_as(Some(review_id.clone()));
+    for (c, id, role) in [
+        (&worker_client, &worker_id, AgentRole::Worker),
+        (&review_client, &review_id, AgentRole::Worker),
+        (&admin_client, &dispatch_id, AgentRole::Coordinator),
+    ] {
+        c.register(&RegisterAgent {
+            id: id.clone(),
+            runtime: Runtime::Antigravity,
+            device: dev.clone(),
+            role,
+            title: None,
+            repo: Some("github.com/o/r".into()),
+            branch: None,
+            cwd: None,
+            native_ids: BTreeMap::new(),
+            forked_from: None,
+        })
+        .await
+        .unwrap();
+    }
+    let _board = admin_client
+        .create_board(&CreateBoard {
+            slug: "factory".parse().unwrap(),
+            title: "Factory".into(),
+            goal: "Ship".into(),
+            autopilot: true,
+            temporary: false,
+            repos: vec!["github.com/o/r".into()],
+            home_devices: vec![dev.clone()],
+        })
+        .await
+        .unwrap();
+
+    let sha = "2222222222222222222222222222222222222222";
+    let setup_deploy_task = |title: &str| {
+        let admin_client = admin_client.clone();
+        let worker_client = worker_client.clone();
+        let review_client = review_client.clone();
+        let worker_id = worker_id.clone();
+        let review_id = review_id.clone();
+        let dispatch_id = dispatch_id.clone();
+        let dev = dev.clone();
+        let title = title.to_owned();
+        async move {
+            let created = worker_client
+                .create_task(&CreateTask {
+                    board: "factory".parse().unwrap(),
+                    title,
+                    body: "Deploy".into(),
+                    acceptance: "deploy/upgrade.sh --yes".into(),
+                    priority: Priority::P1,
+                    parent: None,
+                    blockers: vec![],
+                    auto: Some(true),
+                    not_before: None,
+                    rank: None,
+                    rank_top: false,
+                    claim: true,
+                    agent: worker_id.clone(),
+                    repo: Some("github.com/o/r".into()),
+                    weight: None,
+                    resource_units: None,
+                    requires: vec![],
+                    tolerations: vec![],
+                    conflict_keys: vec![],
+                    affinity: None,
+                    preferred_runner: None,
+                    origin: None,
+                    size: None,
+                    before: None,
+                    after: None,
+                    expedited: None,
+                    wait_for_device: None,
+                    proposal: None,
+                })
+                .await
+                .unwrap();
+            worker_client
+                .update_task(
+                    &created.id,
+                    &UpdateTask {
+                        agent: Some(worker_id.clone().into()),
+                        version: created.version,
+                        status: Some(TaskStatus::Review),
+                        title: None,
+                        body: None,
+                        acceptance: None,
+                        priority: None,
+                        blockers: None,
+                        blocked_reason: None,
+                        auto: None,
+                        not_before: None,
+                        rank: None,
+                        owner: None,
+                        reason: None,
+                        repo: None,
+                        weight: None,
+                        resource_units: None,
+                        requires: None,
+                        tolerations: None,
+                        conflict_keys: None,
+                        affinity: None,
+                        preferred_runner: None,
+                        size: None,
+                        cooled: None,
+                        before: None,
+                        after: None,
+                        expedited: None,
+                        wait_for_device: None,
+                        proposal: None,
+                    },
+                )
+                .await
+                .unwrap();
+            let rev_run = admin_client
+                .create_run(&CreateRun {
+                    task_id: Some(created.id.clone()),
+                    board: Some("factory".parse().unwrap()),
+                    kind: RunKind::Review,
+                    origin: RunOrigin::Managed,
+                    device: dev,
+                    runner: "acp".into(),
+                    agent_id: Some(review_id.clone()),
+                    state: Some(RunState::Running),
+                    lease_ttl_secs: Some(300),
+                    lease_expires_at: None,
+                    worktree_branch: None,
+                    cwd: None,
+                    title: Some("review".into()),
+                    attach_hint: None,
+                    cost_units: 2,
+                    policy_version: None,
+                    conflict_keys: vec![],
+                })
+                .await
+                .unwrap();
+            let pass_note = review_client
+                .add_note(
+                    &created.id,
+                    &AddNote {
+                        agent: review_id.clone(),
+                        kind: NoteKind::Decision,
+                        text: "review: pass. Clean diff.\npr: https://github.com/o/r/pull/99\nafter merge: deploy/upgrade.sh --yes".into(),
+                    },
+                )
+                .await
+                .unwrap();
+            admin_client
+                .update_run(
+                    &rev_run.id,
+                    &UpdateRun {
+                        state: Some(RunState::Succeeded),
+                        outcome: Some(Some(serde_json::json!({"status": "review_pass"}))),
+                        ..UpdateRun::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let ready_text = format!(
+                "{} review pass #{}. pr: https://github.com/o/r/pull/99; merge_commit: {sha}.\n\
+                 after merge: deploy/upgrade.sh --yes",
+                judges::AFTER_MERGE_READY_NOTE,
+                pass_note.id
+            );
+            admin_client
+                .add_note(
+                    &created.id,
+                    &AddNote {
+                        agent: dispatch_id.clone(),
+                        kind: NoteKind::Note,
+                        text: ready_text,
+                    },
+                )
+                .await
+                .unwrap();
+            created.id
+        }
+    };
+
+    let proj_dir = dir.path().join("repo");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+
+    // Scenario 1: Binary changes ("111111111111" -> "222222222222") ->
+    // upgrade runs, task closes, run succeeds, daemon.db updates, and ONLY THEN self-restart fires.
+    let task_1 = setup_deploy_task("Upgrade binary").await;
+    let home_1 = Home::at(dir.path().join("home-1"));
+    let mut cfg_1 = Config {
+        server: Some(base_url.clone()),
+        device: Some(dev.clone()),
+        dispatch_mode: DispatchMode::Pull,
+        ..Config::default()
+    };
+    cfg_1
+        .projects
+        .insert("github.com/o/r".into(), proj_dir.clone());
+    let ctx_1 = Ctx {
+        home: home_1,
+        config: cfg_1,
+        client: client_as(None),
+        device: dev.clone(),
+        repo: crate::identity::RepoInfo::default(),
+        known: None,
+    };
+    let events_1 = Arc::new(Mutex::new(Vec::<String>::new()));
+    let installed_1 = Arc::new(Mutex::new(Some("111111111111".to_owned())));
+    let expected_run_1 = Arc::new(Mutex::new(None::<RunId>));
+    let mut daemon_1 = Daemon::new(ctx_1, T3Cli::locate(None))
+        .with_runner(crate::runner::FakeRunner::new("acp"))
+        .with_upgrade_conf(true)
+        .with_gh(FakeGh)
+        .with_upgrade_deployer(FakeDeployer {
+            events: Arc::clone(&events_1),
+            installed: Arc::clone(&installed_1),
+            next_installed: Some("222222222222".to_owned()),
+        });
+    let local_db_1 = daemon_1.db().clone();
+    daemon_1 = daemon_1.with_self_restarter(FakeRestarter {
+        running: "111111111111".to_owned(),
+        installed: Arc::clone(&installed_1),
+        events: Arc::clone(&events_1),
+        server_db_path: db_path.clone(),
+        expected_task: task_1.clone(),
+        expected_run_id: Arc::clone(&expected_run_1),
+        local_db: local_db_1,
+    });
+
+    daemon_1.send_heartbeat(t0).await.unwrap();
+    daemon_1.reconcile(t0).await.unwrap();
+    assert_eq!(
+        daemon_1.bg_merges.len(),
+        1,
+        "after-merge-deploy must spawn into bg_merges"
+    );
+    let run_id_1 = daemon_1.bg_merges.keys().next().unwrap().clone();
+    *expected_run_1.lock().unwrap() = Some(run_id_1.clone());
+    // reconcile_pull calls sync_resource_ledger right after spawning bg_merges;
+    // verify run:{run_id} stays in resource_ledger while the deploy is tracked.
+    let ledger_during_bg = daemon_1.db().list_resources().unwrap();
+    assert!(
+        ledger_during_bg.iter().any(|e| {
+            e.entry_id == format!("run:{run_id_1}")
+                && e.origin == ResourceOrigin::Managed
+                && e.run_id.as_deref() == Some(run_id_1.as_str())
+                && e.cost_units == 1
+        }),
+        "sync_resource_ledger must preserve active bg_merges entry: {ledger_during_bg:?}"
+    );
+
+    // Wait for the background deploy task to finish `upgrade.sh` + `task_done` + `update_run`.
+    for _ in 0..100 {
+        if daemon_1
+            .bg_merges
+            .values()
+            .all(|bg| bg.handle.is_finished())
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        daemon_1
+            .bg_merges
+            .values()
+            .all(|bg| bg.handle.is_finished()),
+        "bg deploy task did not complete in time"
+    );
+    // Before `renew_runs` reaps it, self-restart has not triggered yet.
+    assert_eq!(*events_1.lock().unwrap(), vec![format!("upgrade:{sha}")]);
+
+    // Reaping updates daemon.db and triggers self-restart (whose assertions prove server
+    // task=Done, server run=Succeeded, and daemon.db=Finished all completed first).
+    daemon_1
+        .renew_runs(t0 + TimeDelta::seconds(5))
+        .await
+        .unwrap();
+    assert!(
+        daemon_1
+            .db()
+            .list_resources()
+            .unwrap()
+            .iter()
+            .all(|e| e.entry_id != format!("run:{run_id_1}")),
+        "renew_runs must remove reaped bg_merges entry from resource_ledger"
+    );
+    assert_eq!(
+        *events_1.lock().unwrap(),
+        vec![
+            format!("upgrade:{sha}"),
+            "restart:111111111111->222222222222".to_owned(),
+        ]
+    );
+    assert!(daemon_1.self_restart_triggered_at.is_some());
+
+    // Scenario 2: Binary unchanged ("222222222222" == "222222222222") ->
+    // task closes and run succeeds cleanly, and NO self-restart is triggered.
+    let task_2 = setup_deploy_task("No-op binary deploy").await;
+    let home_2 = Home::at(dir.path().join("home-2"));
+    let mut cfg_2 = Config {
+        server: Some(base_url.clone()),
+        device: Some(dev.clone()),
+        dispatch_mode: DispatchMode::Pull,
+        ..Config::default()
+    };
+    cfg_2.projects.insert("github.com/o/r".into(), proj_dir);
+    let ctx_2 = Ctx {
+        home: home_2,
+        config: cfg_2,
+        client: client_as(None),
+        device: dev,
+        repo: crate::identity::RepoInfo::default(),
+        known: None,
+    };
+    let events_2 = Arc::new(Mutex::new(Vec::<String>::new()));
+    let installed_2 = Arc::new(Mutex::new(Some("222222222222".to_owned())));
+    let expected_run_2 = Arc::new(Mutex::new(None::<RunId>));
+    let mut daemon_2 = Daemon::new(ctx_2, T3Cli::locate(None))
+        .with_runner(crate::runner::FakeRunner::new("acp"))
+        .with_upgrade_conf(true)
+        .with_gh(FakeGh)
+        .with_upgrade_deployer(FakeDeployer {
+            events: Arc::clone(&events_2),
+            installed: Arc::clone(&installed_2),
+            next_installed: None,
+        });
+    let local_db_2 = daemon_2.db().clone();
+    daemon_2 = daemon_2.with_self_restarter(FakeRestarter {
+        running: "222222222222".to_owned(),
+        installed: Arc::clone(&installed_2),
+        events: Arc::clone(&events_2),
+        server_db_path: db_path,
+        expected_task: task_2.clone(),
+        expected_run_id: Arc::clone(&expected_run_2),
+        local_db: local_db_2,
+    });
+
+    let t2 = t0 + TimeDelta::seconds(30);
+    daemon_2.send_heartbeat(t2).await.unwrap();
+    daemon_2.reconcile(t2).await.unwrap();
+    assert_eq!(daemon_2.bg_merges.len(), 1);
+    let run_id_2 = daemon_2.bg_merges.keys().next().unwrap().clone();
+    *expected_run_2.lock().unwrap() = Some(run_id_2.clone());
+    for _ in 0..100 {
+        if daemon_2
+            .bg_merges
+            .values()
+            .all(|bg| bg.handle.is_finished())
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    daemon_2
+        .renew_runs(t2 + TimeDelta::seconds(5))
+        .await
+        .unwrap();
+    assert_eq!(
+        admin_client.task(&task_2).await.unwrap().task.status,
+        TaskStatus::Done
+    );
+    assert_eq!(
+        admin_client.get_run(&run_id_2).await.unwrap().state,
+        RunState::Succeeded
+    );
+    assert_eq!(
+        *events_2.lock().unwrap(),
+        vec![format!("upgrade:{sha}")],
+        "unchanged binary must NOT trigger self-restart"
+    );
+    assert!(daemon_2.self_restart_triggered_at.is_none());
+
+    state.shutdown();
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn self_restart_drains_active_acp_runs_and_records_trail_on_drain_and_timeout() {
+    use std::sync::Mutex;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().to_path_buf());
+    let dev: DeviceName = "test-mac".parse().unwrap();
+    let config = Config {
+        server: Some("http://127.0.0.1:1".into()),
+        device: Some(dev.clone()),
+        ..Config::default()
+    };
+    let ctx = Ctx {
+        home: home.clone(),
+        config,
+        client: Client::new("http://127.0.0.1:1", "tok".into(), None, None).unwrap(),
+        device: dev,
+        repo: crate::identity::RepoInfo::default(),
+        known: None,
+    };
+
+    struct CountingRestarter {
+        running: String,
+        installed: String,
+        triggers: Arc<Mutex<Vec<(String, String)>>>,
+    }
+    impl SelfRestarter for CountingRestarter {
+        fn running_commit(&self) -> &str {
+            &self.running
+        }
+        fn installed_commit(&self) -> BoxFuture<'_, Option<String>> {
+            let installed = self.installed.clone();
+            Box::pin(async move { Some(installed) })
+        }
+        fn trigger_restart(&self, running: &str, installed: &str) -> Result<()> {
+            self.triggers
+                .lock()
+                .unwrap()
+                .push((running.to_owned(), installed.to_owned()));
+            Ok(())
+        }
+    }
+
+    let triggers = Arc::new(Mutex::new(Vec::new()));
+    let mut daemon = Daemon::new(ctx, T3Cli::locate(None)).with_self_restarter(CountingRestarter {
+        running: "111111111111".into(),
+        installed: "222222222222".into(),
+        triggers: Arc::clone(&triggers),
+    });
+    let t0 = chrono::Utc::now();
+
+    // 1. Active ACP run holds self-restart in drain mode (blocking new claims) until done.
+    let acp_run_id: RunId = "run-acp-drain-test".parse().unwrap();
+    daemon.state.managed_runs.insert(
+        acp_run_id.clone(),
+        ManagedRun {
+            run_id: acp_run_id.clone(),
+            board: "agent-board".parse().unwrap(),
+            task_id: None,
+            tasks: vec![],
+            kind: RunKind::Review,
+            runner: "acp".into(),
+            native_id: Some("sess-1".into()),
+            agent_id: None,
+            worktree_id: None,
+            worktree_path: None,
+            branch: None,
+            cost_units: 2,
+            title: "review test".into(),
+            started_at: t0,
+            last_renewed_at: None,
+            lease_expires_at: None,
+            noted: false,
+            waiting_external: false,
+            last_event_seq: 0,
+        },
+    );
+    daemon.self_restart_needed = true;
+    daemon.maybe_trigger_self_restart(t0).await;
+    assert!(
+        daemon.self_restart_draining(t0 + TimeDelta::seconds(5)),
+        "must enter pre-restart ACP drain mode while ACP run is active"
+    );
+    assert!(
+        triggers.lock().unwrap().is_empty(),
+        "must NOT trigger self-restart while ACP run is active"
+    );
+    let started_trail = std::fs::read_to_string(home.state_dir().join("self-restart-drains.jsonl"))
+        .expect("Trail Rule started record must be written before entering drain");
+    assert!(
+        started_trail.contains("\"outcome\":\"started\"")
+            && started_trail.contains("run-acp-drain-test"),
+        "{started_trail}"
+    );
+
+    // Once the ACP run finishes, self-restart triggers immediately and writes a Trail record.
+    daemon.state.managed_runs.remove(&acp_run_id);
+    let t1 = t0 + TimeDelta::seconds(42);
+    daemon.maybe_trigger_self_restart(t1).await;
+    assert_eq!(
+        *triggers.lock().unwrap(),
+        vec![("111111111111".into(), "222222222222".into())]
+    );
+    let trail = std::fs::read_to_string(home.state_dir().join("self-restart-drains.jsonl"))
+        .expect("Trail Rule drain record must exist");
+    assert!(
+        trail.contains("\"outcome\":\"drained\"") && trail.contains("\"waited_secs\":42"),
+        "{trail}"
+    );
+
+    // 2. Bounded timeout: if an ACP run exceeds SELF_RESTART_ACP_DRAIN_SECS, logs timeout
+    //    Trail Rule record naming remaining ACP run(s) and proceeds with restart.
+    daemon.self_restart_triggered_at = None;
+    triggers.lock().unwrap().clear();
+    let stuck_run_id: RunId = "run-acp-stuck-test".parse().unwrap();
+    daemon.state.managed_runs.insert(
+        stuck_run_id.clone(),
+        ManagedRun {
+            run_id: stuck_run_id.clone(),
+            board: "agent-board".parse().unwrap(),
+            task_id: None,
+            tasks: vec![],
+            kind: RunKind::Review,
+            runner: "acp".into(),
+            native_id: Some("sess-2".into()),
+            agent_id: None,
+            worktree_id: None,
+            worktree_path: None,
+            branch: None,
+            cost_units: 2,
+            title: "review stuck".into(),
+            started_at: t1,
+            last_renewed_at: None,
+            lease_expires_at: None,
+            noted: false,
+            waiting_external: false,
+            last_event_seq: 0,
+        },
+    );
+    daemon.self_restart_needed = true;
+    daemon.maybe_trigger_self_restart(t1).await;
+    assert!(triggers.lock().unwrap().is_empty());
+    let t2 = t1 + TimeDelta::seconds(SELF_RESTART_ACP_DRAIN_SECS);
+    daemon.maybe_trigger_self_restart(t2).await;
+    assert_eq!(triggers.lock().unwrap().len(), 1);
+    let trail =
+        std::fs::read_to_string(home.state_dir().join("self-restart-drains.jsonl")).unwrap();
+    assert!(
+        trail.contains("\"outcome\":\"timeout\"") && trail.contains("run-acp-stuck-test"),
+        "{trail}"
+    );
+}
+
+#[tokio::test]
+async fn external_deploy_drain_blocks_new_claims_drains_acp_runs_and_records_trail() {
+    use crate::relay::{DrainControl, DrainRequest};
+
+    struct StubRestarter;
+    impl SelfRestarter for StubRestarter {
+        fn running_commit(&self) -> &str {
+            "111111111111"
+        }
+        fn installed_commit(&self) -> BoxFuture<'_, Option<String>> {
+            Box::pin(async { Some("222222222222".to_owned()) })
+        }
+        fn trigger_restart(&self, _running: &str, _installed: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().to_path_buf());
+    let dev: DeviceName = "mac-air".parse().unwrap();
+    let client = Client::new("http://127.0.0.1:9", "tok".into(), None, None).unwrap();
+    let ctx = Ctx {
+        home: home.clone(),
+        config: Config {
+            server: Some("http://127.0.0.1:9".into()),
+            device: Some(dev.clone()),
+            ..Config::default()
+        },
+        device: dev,
+        client,
+        repo: crate::identity::RepoInfo::default(),
+        known: None,
+    };
+    let drain = Arc::new(DrainControl::new());
+    let mut daemon = Daemon::new(ctx, T3Cli::locate(None))
+        .with_self_restarter(StubRestarter)
+        .with_drain_control(Arc::clone(&drain));
+
+    let t0 = chrono::Utc::now();
+    let acp_run_id: RunId = "run-acp-ext-1".parse().unwrap();
+    daemon.state.managed_runs.insert(
+        acp_run_id.clone(),
+        ManagedRun {
+            run_id: acp_run_id.clone(),
+            board: "agent-board".parse().unwrap(),
+            task_id: None,
+            tasks: vec![],
+            kind: RunKind::Review,
+            runner: "acp".into(),
+            native_id: Some("sess-ext-1".into()),
+            agent_id: None,
+            worktree_id: None,
+            worktree_path: None,
+            branch: None,
+            cost_units: 2,
+            title: "review ext".into(),
+            started_at: t0,
+            last_renewed_at: None,
+            lease_expires_at: None,
+            noted: false,
+            waiting_external: false,
+            last_event_seq: 0,
+        },
+    );
+
+    // 1. Request external drain while an ACP run is active: blocks new claims immediately,
+    //    writes Trail Rule `"started"` record, and reports `ready_to_restart: false`.
+    let (_epoch, _) = drain.request(
+        DrainRequest {
+            timeout_secs: Some(240),
+            target_commit: Some("222222222222".into()),
+            reason: Some("upgrade".into()),
+        },
+        t0,
+        SELF_RESTART_DRAIN_SECS,
+    );
+    assert!(
+        daemon.self_restart_draining(t0),
+        "must block new pull claims immediately once external drain is requested"
+    );
+    daemon.check_external_drain(t0).await;
+    let st = drain.status(t0);
+    assert!(st.draining && st.acknowledged && !st.ready_to_restart && !st.drained);
+    assert_eq!(st.active_acp_runs, vec!["run-acp-ext-1".to_owned()]);
+    assert_eq!(st.active_acp_count, 1);
+    assert_eq!(st.timeout_secs, 240);
+
+    let trail =
+        std::fs::read_to_string(home.state_dir().join("self-restart-drains.jsonl")).unwrap();
+    assert!(
+        trail.contains("\"trigger\":\"external_drain\"")
+            && trail.contains("\"outcome\":\"started\"")
+            && trail.contains("\"reason\":\"upgrade\"")
+            && trail.contains("\"timeout_secs\":240")
+            && trail.contains("run-acp-ext-1"),
+        "{trail}"
+    );
+
+    // 2. Once the ACP run completes, drain transitions to `drained` + `ready_to_restart: true`,
+    //    writes Trail Rule `"drained"` record, and holds claims briefly during restart grace.
+    daemon.state.managed_runs.remove(&acp_run_id);
+    let t1 = t0 + TimeDelta::seconds(37);
+    daemon.check_external_drain(t1).await;
+    let st = drain.status(t1);
+    assert!(st.ready_to_restart && st.drained && !st.timed_out);
+    assert_eq!(st.active_acp_count, 0);
+    assert_eq!(st.waited_secs, 37);
+    assert!(
+        daemon.self_restart_draining(t1 + TimeDelta::seconds(5)),
+        "must still hold new claims during post-drain restart grace window"
+    );
+    // After post-drain grace elapses without SIGTERM, normal dispatch resumes automatically.
+    assert!(
+        !daemon.self_restart_draining(t1 + TimeDelta::seconds(SELF_RESTART_DRAIN_SECS)),
+        "must resume dispatch once post-drain grace expires without SIGTERM"
+    );
+    let trail =
+        std::fs::read_to_string(home.state_dir().join("self-restart-drains.jsonl")).unwrap();
+    assert!(
+        trail.contains("\"outcome\":\"drained\"") && trail.contains("\"waited_secs\":37"),
+        "{trail}"
+    );
+
+    // 3. Bounded timeout: an ACP run still active at `timeout_secs` writes `"timeout"` Trail
+    //    Rule record naming the remaining run and marks `ready_to_restart: true`.
+    let stuck_id: RunId = "run-acp-ext-stuck".parse().unwrap();
+    daemon.state.managed_runs.insert(
+        stuck_id.clone(),
+        ManagedRun {
+            run_id: stuck_id.clone(),
+            board: "agent-board".parse().unwrap(),
+            task_id: None,
+            tasks: vec![],
+            kind: RunKind::Review,
+            runner: "acp".into(),
+            native_id: Some("sess-ext-2".into()),
+            agent_id: None,
+            worktree_id: None,
+            worktree_path: None,
+            branch: None,
+            cost_units: 2,
+            title: "review stuck".into(),
+            started_at: t1,
+            last_renewed_at: None,
+            lease_expires_at: None,
+            noted: false,
+            waiting_external: false,
+            last_event_seq: 0,
+        },
+    );
+    let t2 = t1 + TimeDelta::seconds(SELF_RESTART_DRAIN_SECS + 1);
+    drain.request(
+        DrainRequest {
+            timeout_secs: Some(300),
+            target_commit: Some("333333333333".into()),
+            reason: Some("upgrade".into()),
+        },
+        t2,
+        SELF_RESTART_DRAIN_SECS,
+    );
+    daemon.check_external_drain(t2).await;
+    assert!(!drain.status(t2).ready_to_restart);
+    let t3 = t2 + TimeDelta::seconds(300);
+    daemon.check_external_drain(t3).await;
+    let st = drain.status(t3);
+    assert!(st.ready_to_restart && st.timed_out && !st.drained);
+    assert_eq!(st.active_acp_runs, vec!["run-acp-ext-stuck".to_owned()]);
+    assert_eq!(st.waited_secs, 300);
+    let trail =
+        std::fs::read_to_string(home.state_dir().join("self-restart-drains.jsonl")).unwrap();
+    assert!(
+        trail.contains("\"outcome\":\"timeout\"")
+            && trail.contains("run-acp-ext-stuck")
+            && trail.contains("\"installed_commit\":\"333333333333\""),
+        "{trail}"
+    );
+
+    // 4. Zero active ACP runs: marks `ready_to_restart: true` immediately on first check,
+    //    records `"drained"` with `waited_secs: 0`, and briefly holds claims for restart.
+    daemon.state.managed_runs.remove(&stuck_id);
+    let t4 = t3 + TimeDelta::seconds(SELF_RESTART_DRAIN_SECS + 1);
+    drain.request(
+        DrainRequest {
+            timeout_secs: Some(300),
+            target_commit: Some("444444444444".into()),
+            reason: Some("upgrade".into()),
+        },
+        t4,
+        SELF_RESTART_DRAIN_SECS,
+    );
+    daemon.check_external_drain(t4).await;
+    let st = drain.status(t4);
+    assert!(st.ready_to_restart && st.drained && !st.timed_out && st.waited_secs == 0);
+    assert!(daemon.self_restart_draining(t4 + TimeDelta::seconds(1)));
+}
+
+#[tokio::test]
+async fn external_drain_trail_write_failure_does_not_hold_claims_or_stall_restart() {
+    use crate::relay::{DrainControl, DrainRequest};
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().to_path_buf());
+    // Create a directory at the trail file path so opening it for append fails.
+    std::fs::create_dir_all(home.state_dir().join("self-restart-drains.jsonl")).unwrap();
+
+    let dev: DeviceName = "mac-air".parse().unwrap();
+    let client = Client::new("http://127.0.0.1:9", "tok".into(), None, None).unwrap();
+    let ctx = Ctx {
+        home,
+        config: Config {
+            server: Some("http://127.0.0.1:9".into()),
+            device: Some(dev.clone()),
+            ..Config::default()
+        },
+        device: dev,
+        client,
+        repo: crate::identity::RepoInfo::default(),
+        known: None,
+    };
+    let drain = Arc::new(DrainControl::new());
+    let mut daemon = Daemon::new(ctx, T3Cli::locate(None)).with_drain_control(Arc::clone(&drain));
+
+    let t0 = chrono::Utc::now();
+    let acp_run_id: RunId = "run-acp-unwritable".parse().unwrap();
+    daemon.state.managed_runs.insert(
+        acp_run_id.clone(),
+        ManagedRun {
+            run_id: acp_run_id,
+            board: "agent-board".parse().unwrap(),
+            task_id: None,
+            tasks: vec![],
+            kind: RunKind::Review,
+            runner: "acp".into(),
+            native_id: Some("sess-unwritable".into()),
+            agent_id: None,
+            worktree_id: None,
+            worktree_path: None,
+            branch: None,
+            cost_units: 2,
+            title: "review".into(),
+            started_at: t0,
+            last_renewed_at: None,
+            lease_expires_at: None,
+            noted: false,
+            waiting_external: false,
+            last_event_seq: 0,
+        },
+    );
+    drain.request(DrainRequest::default(), t0, SELF_RESTART_DRAIN_SECS);
+    daemon.check_external_drain(t0).await;
+    let st = drain.status(t0);
+    assert!(
+        st.ready_to_restart && !st.draining,
+        "Trail Rule failure must neither hold claims nor stall restart: {st:?}"
+    );
+    assert!(!daemon.self_restart_draining(t0));
+}
+
+#[tokio::test]
+async fn maybe_trigger_self_restart_is_suppressed_during_external_deploy_drain() {
+    use crate::relay::{DrainControl, DrainRequest};
+    use std::sync::Mutex;
+
+    struct CountingRestarter {
+        running: String,
+        installed: String,
+        triggers: Arc<Mutex<Vec<(String, String)>>>,
+    }
+    impl SelfRestarter for CountingRestarter {
+        fn running_commit(&self) -> &str {
+            &self.running
+        }
+        fn installed_commit(&self) -> BoxFuture<'_, Option<String>> {
+            let installed = self.installed.clone();
+            Box::pin(async move { Some(installed) })
+        }
+        fn trigger_restart(&self, running: &str, installed: &str) -> Result<()> {
+            self.triggers
+                .lock()
+                .unwrap()
+                .push((running.to_owned(), installed.to_owned()));
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().to_path_buf());
+    let dev: DeviceName = "test-mac".parse().unwrap();
+    let ctx = Ctx {
+        home: home.clone(),
+        config: Config {
+            server: Some("http://127.0.0.1:1".into()),
+            device: Some(dev.clone()),
+            ..Config::default()
+        },
+        client: Client::new("http://127.0.0.1:1", "tok".into(), None, None).unwrap(),
+        device: dev,
+        repo: crate::identity::RepoInfo::default(),
+        known: None,
+    };
+    let triggers = Arc::new(Mutex::new(Vec::new()));
+    let drain = Arc::new(DrainControl::new());
+    let mut daemon = Daemon::new(ctx, T3Cli::locate(None))
+        .with_self_restarter(CountingRestarter {
+            running: "111111111111".into(),
+            installed: "222222222222".into(),
+            triggers: Arc::clone(&triggers),
+        })
+        .with_drain_control(Arc::clone(&drain));
+    let t0 = chrono::Utc::now();
+
+    let acp_run_id: RunId = "run-acp-race-test".parse().unwrap();
+    daemon.state.managed_runs.insert(
+        acp_run_id.clone(),
+        ManagedRun {
+            run_id: acp_run_id.clone(),
+            board: "agent-board".parse().unwrap(),
+            task_id: None,
+            tasks: vec![],
+            kind: RunKind::Review,
+            runner: "acp".into(),
+            native_id: Some("sess-race-1".into()),
+            agent_id: None,
+            worktree_id: None,
+            worktree_path: None,
+            branch: None,
+            cost_units: 2,
+            title: "review race".into(),
+            started_at: t0,
+            last_renewed_at: None,
+            lease_expires_at: None,
+            noted: false,
+            waiting_external: false,
+            last_event_seq: 0,
+        },
+    );
+
+    // 1. External deploy drain is active while an ACP run is in flight.
+    drain.request(
+        DrainRequest {
+            timeout_secs: Some(300),
+            target_commit: Some("222222222222".into()),
+            reason: Some("upgrade".into()),
+        },
+        t0,
+        SELF_RESTART_DRAIN_SECS,
+    );
+    daemon.check_external_drain(t0).await;
+    daemon.self_restart_needed = true;
+    daemon.maybe_trigger_self_restart(t0).await;
+    assert!(
+        triggers.lock().unwrap().is_empty(),
+        "must not trigger self-restart while external deploy drain is active"
+    );
+    assert!(
+        daemon.self_restart_drain_started_at.is_none(),
+        "must not open a competing self_restart drain while external drain owns restart"
+    );
+    assert!(daemon.self_restart_needed);
+
+    // 2. Active ACP run finishes (reaping a Review run sets self_restart_needed).
+    //    Even before check_external_drain transitions the drain to Drained, AND throughout
+    //    the post-drain restart hold window, detached self-restart must stay suppressed.
+    daemon.state.managed_runs.remove(&acp_run_id);
+    let t1 = t0 + TimeDelta::seconds(137);
+    daemon.maybe_trigger_self_restart(t1).await;
+    assert!(
+        triggers.lock().unwrap().is_empty(),
+        "must not fire detached self-restart right before external drain completes"
+    );
+    daemon.check_external_drain(t1).await;
+    assert!(drain.status(t1).ready_to_restart);
+    daemon.maybe_trigger_self_restart(t1).await;
+    daemon
+        .maybe_trigger_self_restart(t1 + TimeDelta::seconds(SELF_RESTART_DRAIN_SECS - 1))
+        .await;
+    assert!(
+        triggers.lock().unwrap().is_empty(),
+        "must stay suppressed throughout the post-drain restart hold window"
+    );
+    assert!(daemon.self_restart_needed);
+    let trail =
+        std::fs::read_to_string(home.state_dir().join("self-restart-drains.jsonl")).unwrap();
+    assert!(
+        !trail.contains("\"trigger\":\"self_restart\""),
+        "must not write competing self_restart trail events during external drain:\n{trail}"
+    );
+
+    // 3. If the external deployer never stops the daemon and the post-drain hold window
+    //    expires, self-restart resumes on the next check.
+    let t2 = t1 + TimeDelta::seconds(SELF_RESTART_DRAIN_SECS);
+    daemon.maybe_trigger_self_restart(t2).await;
+    assert_eq!(
+        *triggers.lock().unwrap(),
+        vec![("111111111111".into(), "222222222222".into())],
+        "self-restart should resume once external post-drain hold window expires"
+    );
+    assert!(!daemon.self_restart_needed);
+
+    // 4. External drain finishing via timeout also suppresses self-restart during its
+    //    post-drain hold window.
+    triggers.lock().unwrap().clear();
+    daemon.self_restart_triggered_at = None;
+    let stuck_id: RunId = "run-acp-race-stuck".parse().unwrap();
+    daemon.state.managed_runs.insert(
+        stuck_id.clone(),
+        ManagedRun {
+            run_id: stuck_id.clone(),
+            board: "agent-board".parse().unwrap(),
+            task_id: None,
+            tasks: vec![],
+            kind: RunKind::Review,
+            runner: "acp".into(),
+            native_id: Some("sess-race-2".into()),
+            agent_id: None,
+            worktree_id: None,
+            worktree_path: None,
+            branch: None,
+            cost_units: 2,
+            title: "review race stuck".into(),
+            started_at: t2,
+            last_renewed_at: None,
+            lease_expires_at: None,
+            noted: false,
+            waiting_external: false,
+            last_event_seq: 0,
+        },
+    );
+    let t3 = t2 + TimeDelta::seconds(SELF_RESTART_DRAIN_SECS + 1);
+    drain.request(
+        DrainRequest {
+            timeout_secs: Some(60),
+            target_commit: Some("222222222222".into()),
+            reason: Some("upgrade".into()),
+        },
+        t3,
+        SELF_RESTART_DRAIN_SECS,
+    );
+    daemon.check_external_drain(t3).await;
+    let t4 = t3 + TimeDelta::seconds(60);
+    daemon.check_external_drain(t4).await;
+    assert!(drain.status(t4).timed_out);
+    daemon.state.managed_runs.remove(&stuck_id);
+    daemon.self_restart_needed = true;
+    daemon
+        .maybe_trigger_self_restart(t4 + TimeDelta::seconds(5))
+        .await;
+    assert!(
+        triggers.lock().unwrap().is_empty(),
+        "must stay suppressed during post-timeout external drain hold window"
+    );
+}
+
+#[tokio::test]
+async fn daemon_stop_preempts_in_flight_acp_runs_with_trail_and_partial_tokens() {
+    let srv = UsageStubServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    let now: Timestamp = "2026-11-30T12:00:00Z".parse().unwrap();
+    let board: BoardSlug = "agent-board".parse().unwrap();
+
+    let acp_mem_run: RunId = "run-stop-acp-mem".parse().unwrap();
+    let acp_transcript_run: RunId = "run-stop-acp-transcript".parse().unwrap();
+    let acp_retry_run: RunId = "run-stop-acp-retry".parse().unwrap();
+    let t3_run: RunId = "run-stop-t3-keep".parse().unwrap();
+
+    // Write partial mid-turn transcript usage for `acp_transcript_run` and `acp_retry_run`.
+    let transcript_dir = home.state_dir().join("transcripts");
+    std::fs::create_dir_all(&transcript_dir).unwrap();
+    std::fs::write(
+        transcript_dir.join(format!("{acp_transcript_run}.jsonl")),
+        concat!(
+            r#"{"dir":"agent","payload":{"method":"session/update","params":{"update":{"usage":{"inputTokens":12000,"cachedReadTokens":38000,"outputTokens":750,"thoughtTokens":180}}}}}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        transcript_dir.join(format!("{acp_retry_run}.jsonl")),
+        concat!(
+            r#"{"dir":"agent","payload":{"method":"session/update","params":{"update":{"usage":{"inputTokens":4000,"cachedReadTokens":6000,"outputTokens":200,"thoughtTokens":50}}}}}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+
+    for rid in [&acp_mem_run, &acp_transcript_run] {
+        srv.responses.lock().unwrap().insert(
+            ("PATCH".to_owned(), format!("/v1/runs/{rid}")),
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "id": rid,
+                    "board": board,
+                    "kind": "review",
+                    "origin": "managed",
+                    "device": "test-mac",
+                    "runner": "acp",
+                    "state": "preempted",
+                    "cost_units": 2,
+                    "created_at": now.to_rfc3339(),
+                    "updated_at": now.to_rfc3339()
+                }),
+            ),
+        );
+    }
+    // Transient 502 for `acp_retry_run` during stop -> deferred via pending_terminal_sync.
+    srv.responses.lock().unwrap().insert(
+        ("PATCH".to_owned(), format!("/v1/runs/{acp_retry_run}")),
+        (
+            StatusCode::BAD_GATEWAY,
+            serde_json::json!({ "error": "temporary outage" }),
+        ),
+    );
+
+    let fake_acp = Arc::new(crate::runner::FakeRunner::new("acp"));
+    fake_acp.set_status(
+        "sess-mem",
+        RunnerStatus {
+            state: RunnerState::Running,
+            runnable: true,
+            busy: true,
+            runtime: Some(Runtime::Antigravity),
+            workdir: Some(dir.path().to_path_buf()),
+            runs: Some(1),
+        },
+    );
+    fake_acp.set_token_usage(
+        "sess-mem",
+        RunTokenUsage {
+            tokens_in: 90_000,
+            cached_tokens: 60_000,
+            tokens_out: 1_500,
+            reasoning_tokens: 300,
+        },
+    );
+
+    let mut daemon = srv
+        .make_daemon(
+            &home,
+            Config::default(),
+            UsageSource::Antigravity {
+                cli_bin: None,
+                snapshots: vec![],
+            },
+        )
+        .with_clock(Arc::new(move || now));
+    daemon.runners.register(fake_acp);
+
+    // Seed active backoffs to verify stop preemption does NOT clear them.
+    daemon.runner_auth_backoffs.record(
+        "acp".to_owned(),
+        TimeDelta::seconds(120),
+        now + TimeDelta::seconds(120),
+        1,
+        "auth_required".to_owned(),
+    );
+    daemon.llm_spawn_backoffs.entries.insert(
+        LlmSpawnKey {
+            kind: RunKind::Review,
+            board: board.clone(),
+            task_id: None,
+            runner: "acp".to_owned(),
+        },
+        LlmSpawnFailEntry {
+            until: now + TimeDelta::seconds(120),
+            attempts: 1,
+            observed_at: now,
+            task_stamp: None,
+            hold_kind: false,
+        },
+    );
+
+    for (rid, native, runner_name) in [
+        (&acp_mem_run, "sess-mem", "acp"),
+        (&acp_transcript_run, "sess-tr", "acp"),
+        (&acp_retry_run, "sess-retry", "acp"),
+        (&t3_run, "thr-keep", "t3"),
+    ] {
+        let managed = ManagedRun {
+            run_id: rid.clone(),
+            board: board.clone(),
+            kind: RunKind::Review,
+            task_id: None,
+            tasks: vec![],
+            runner: runner_name.to_owned(),
+            native_id: Some(native.to_owned()),
+            agent_id: None,
+            worktree_id: None,
+            worktree_path: Some(dir.path().to_path_buf()),
+            branch: None,
+            cost_units: 2,
+            title: format!("review {rid}"),
+            started_at: now - TimeDelta::seconds(60),
+            last_renewed_at: Some(now - TimeDelta::seconds(10)),
+            lease_expires_at: Some(now + TimeDelta::minutes(2)),
+            noted: false,
+            waiting_external: false,
+            last_event_seq: 0,
+        };
+        daemon
+            .db
+            .upsert_local_run(&local_run_from_managed(&managed, now))
+            .unwrap();
+        daemon.state.managed_runs.insert(rid.clone(), managed);
+    }
+
+    daemon.stop().await.unwrap();
+
+    // Non-ACP (T3) runs survive daemon stop untouched; all ACP runs are removed.
+    assert!(daemon.state.managed_runs.contains_key(&t3_run));
+    assert!(!daemon.state.managed_runs.contains_key(&acp_mem_run));
+    assert!(!daemon.state.managed_runs.contains_key(&acp_transcript_run));
+    assert!(!daemon.state.managed_runs.contains_key(&acp_retry_run));
+
+    // Backoffs remain active (never cleared on preemption).
+    assert!(daemon.runner_auth_backoffs.is_backed_off("acp", now));
+    assert!(!daemon.llm_spawn_backoffs.entries.is_empty());
+
+    // Server received `preempted` with exact partial tokens (never `succeeded`).
+    let bodies = srv.bodies.lock().unwrap().clone();
+    let mem_patch = bodies
+        .iter()
+        .find(|(m, p, _)| m == "PATCH" && p == &format!("/v1/runs/{acp_mem_run}"))
+        .map(|(_, _, b)| b.clone())
+        .expect("expected PATCH for in-memory ACP run");
+    assert_eq!(mem_patch["state"], "preempted");
+    assert_eq!(
+        mem_patch["outcome"],
+        serde_json::json!({
+            "tokens_in": 90_000,
+            "cached_tokens": 60_000,
+            "tokens_out": 1_500,
+            "reasoning_tokens": 300,
+            "warm_cache_hit": true,
+        })
+    );
+
+    let tr_patch = bodies
+        .iter()
+        .find(|(m, p, _)| m == "PATCH" && p == &format!("/v1/runs/{acp_transcript_run}"))
+        .map(|(_, _, b)| b.clone())
+        .expect("expected PATCH for transcript-fallback ACP run");
+    assert_eq!(tr_patch["state"], "preempted");
+    assert_eq!(
+        tr_patch["outcome"],
+        serde_json::json!({
+            "tokens_in": 50_000,
+            "cached_tokens": 38_000,
+            "tokens_out": 750,
+            "reasoning_tokens": 180,
+            "warm_cache_hit": true,
+        })
+    );
+
+    // `daemon.db` marks settled ACP runs `Orphaned` (pid cleared); 502 run holds
+    // `pending_terminal_sync` with `Preempted` + partial tokens for next startup.
+    for rid in [&acp_mem_run, &acp_transcript_run] {
+        let row = daemon.db.get_local_run(rid.as_str()).unwrap().unwrap();
+        assert_eq!(row.state, LocalRunState::Orphaned, "{rid}: {row:?}");
+        assert_eq!(row.pid, None);
+    }
+    let retry_row = daemon
+        .db
+        .get_local_run(acp_retry_run.as_str())
+        .unwrap()
+        .unwrap();
+    assert_eq!(retry_row.state, LocalRunState::Running);
+    let pending = parse_pending_terminal_sync(retry_row.meta_json.as_deref())
+        .expect("expected pending_terminal_sync after 502 on stop");
+    assert_eq!(pending.server_state, RunState::Preempted);
+    assert_eq!(pending.local_state, LocalRunState::Orphaned);
+    assert_eq!(
+        pending.outcome,
+        Some(serde_json::json!({
+            "tokens_in": 10_000,
+            "cached_tokens": 6_000,
+            "tokens_out": 200,
+            "reasoning_tokens": 50,
+            "warm_cache_hit": true,
+        }))
+    );
+
+    // Trail Rule records written to `daemon-drops.jsonl` for every preempted ACP run.
+    let drops: Vec<serde_json::Value> =
+        std::fs::read_to_string(home.state_dir().join("daemon-drops.jsonl"))
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+    for rid in [&acp_mem_run, &acp_transcript_run, &acp_retry_run] {
+        assert!(
+            drops.iter().any(|v| {
+                v["kind"] == "daemon_stop_acp_preempted" && v["subject"]["run_id"] == rid.as_str()
+            }),
+            "missing daemon_stop_acp_preempted trail record for {rid}: {drops:?}"
+        );
+    }
+
+    // Server recovers -> reconcile_stale_local_runs finishes the deferred Preempted PATCH.
+    srv.responses.lock().unwrap().insert(
+        ("PATCH".to_owned(), format!("/v1/runs/{acp_retry_run}")),
+        (
+            StatusCode::OK,
+            serde_json::json!({
+                "id": acp_retry_run,
+                "board": board,
+                "kind": "review",
+                "origin": "managed",
+                "device": "test-mac",
+                "runner": "acp",
+                "state": "preempted",
+                "cost_units": 2,
+                "created_at": now.to_rfc3339(),
+                "updated_at": now.to_rfc3339()
+            }),
+        ),
+    );
+    let reconciled = daemon
+        .reconcile_stale_local_runs(now + TimeDelta::seconds(5))
+        .await;
+    assert_eq!(reconciled, 1);
+    assert_eq!(
+        daemon
+            .db
+            .get_local_run(acp_retry_run.as_str())
+            .unwrap()
+            .unwrap()
+            .state,
+        LocalRunState::Orphaned
+    );
+}
+
+#[tokio::test]
+async fn restart_recovery_orphans_interrupted_acp_runs_with_transcript_tokens_and_preserves_backoffs()
+ {
+    let srv = UsageStubServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    let now: Timestamp = "2026-11-30T13:00:00Z".parse().unwrap();
+    let board: BoardSlug = "agent-board".parse().unwrap();
+
+    let tracked_run: RunId = "run-crash-acp-tracked".parse().unwrap();
+    let untracked_run: RunId = "run-crash-acp-untracked".parse().unwrap();
+
+    // Write partial mid-turn ACP transcripts for both crashed runs.
+    let transcript_dir = home.state_dir().join("transcripts");
+    std::fs::create_dir_all(&transcript_dir).unwrap();
+    std::fs::write(
+        transcript_dir.join(format!("{tracked_run}.jsonl")),
+        concat!(
+            r#"{"dir":"agent","payload":{"method":"session/update","params":{"update":{"usage":{"inputTokens":25000,"cachedReadTokens":75000,"outputTokens":1200,"thoughtTokens":350}}}}}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        transcript_dir.join(format!("{untracked_run}.jsonl")),
+        concat!(
+            r#"{"dir":"agent","payload":{"method":"session/update","params":{"update":{"usage":{"inputTokens":8000,"cachedReadTokens":22000,"outputTokens":400,"thoughtTokens":90}}}}}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+
+    for rid in [&tracked_run, &untracked_run] {
+        srv.responses.lock().unwrap().insert(
+            ("PATCH".to_owned(), format!("/v1/runs/{rid}")),
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "id": rid,
+                    "board": board,
+                    "kind": "review",
+                    "origin": "managed",
+                    "device": "test-mac",
+                    "runner": "acp",
+                    "state": "orphaned",
+                    "cost_units": 2,
+                    "created_at": now.to_rfc3339(),
+                    "updated_at": now.to_rfc3339()
+                }),
+            ),
+        );
+    }
+    srv.responses.lock().unwrap().insert(
+        ("GET".to_owned(), format!("/v1/runs/{untracked_run}")),
+        (
+            StatusCode::OK,
+            serde_json::json!({
+                "id": untracked_run,
+                "board": board,
+                "kind": "review",
+                "origin": "managed",
+                "device": "air",
+                "runner": "acp",
+                "state": "running",
+                "cost_units": 2,
+                "created_at": (now - TimeDelta::seconds(90)).to_rfc3339(),
+                "started_at": (now - TimeDelta::seconds(85)).to_rfc3339(),
+                "updated_at": (now - TimeDelta::seconds(30)).to_rfc3339()
+            }),
+        ),
+    );
+    srv.responses.lock().unwrap().insert(
+        ("GET".to_owned(), "/v1/runs".to_owned()),
+        (StatusCode::OK, serde_json::json!([])),
+    );
+
+    let mut daemon = srv
+        .make_daemon(
+            &home,
+            Config::default(),
+            UsageSource::Antigravity {
+                cli_bin: None,
+                snapshots: vec![],
+            },
+        )
+        .with_clock(Arc::new(move || now));
+
+    // Register a fresh real AcpRunner backed by daemon.db (simulating post-crash restart).
+    let acp_runner = Arc::new(crate::acp_runner::AcpRunner::new(
+        crate::config::AcpRunnerConfig::default(),
+        home.clone(),
+        daemon.db.clone(),
+    ));
+    daemon.runners.register(acp_runner);
+
+    // Seed active backoffs so we verify recovery never clears them.
+    daemon.runner_auth_backoffs.record(
+        "acp".to_owned(),
+        TimeDelta::seconds(120),
+        now + TimeDelta::seconds(120),
+        1,
+        "auth_required".to_owned(),
+    );
+    daemon.llm_spawn_backoffs.entries.insert(
+        LlmSpawnKey {
+            kind: RunKind::Review,
+            board: board.clone(),
+            task_id: None,
+            runner: "acp".to_owned(),
+        },
+        LlmSpawnFailEntry {
+            until: now + TimeDelta::seconds(120),
+            attempts: 1,
+            observed_at: now,
+            task_stamp: None,
+            hold_kind: false,
+        },
+    );
+
+    // 1. Tracked in `managed_runs` + dead pre-restart `Running` row in `local_runs`.
+    let tracked_managed = ManagedRun {
+        run_id: tracked_run.clone(),
+        board: board.clone(),
+        kind: RunKind::Review,
+        task_id: None,
+        tasks: vec![],
+        runner: "acp".to_owned(),
+        native_id: Some("sess-crash-tracked".to_owned()),
+        agent_id: Some("antigravity:sess-crash-tracked".parse().unwrap()),
+        worktree_id: None,
+        worktree_path: Some(dir.path().to_path_buf()),
+        branch: None,
+        cost_units: 2,
+        title: "crashed review tracked".to_owned(),
+        started_at: now - TimeDelta::seconds(120),
+        last_renewed_at: Some(now - TimeDelta::seconds(30)),
+        lease_expires_at: Some(now + TimeDelta::minutes(2)),
+        noted: false,
+        waiting_external: false,
+        last_event_seq: 0,
+    };
+    let mut tracked_local = local_run_from_managed(&tracked_managed, now);
+    tracked_local.pid = Some(999_998);
+    daemon.db.upsert_local_run(&tracked_local).unwrap();
+    daemon
+        .state
+        .managed_runs
+        .insert(tracked_run.clone(), tracked_managed);
+
+    // 2. Untracked in `managed_runs`, dead pre-restart `Running` row in `local_runs`.
+    daemon
+        .db
+        .upsert_local_run(&LocalRunRecord {
+            run_id: untracked_run.to_string(),
+            task_id: None,
+            board: board.clone(),
+            kind: "review".to_owned(),
+            runner: "acp".to_owned(),
+            session_id: Some("sess-crash-untracked".to_owned()),
+            worktree_path: Some(dir.path().to_path_buf()),
+            branch: None,
+            cost_units: 2,
+            pid: Some(999_999),
+            process_identity: None,
+            state: LocalRunState::Running,
+            lease_expires_at: None,
+            created_at: now - TimeDelta::seconds(90),
+            updated_at: now - TimeDelta::seconds(30),
+            meta_json: None,
+        })
+        .unwrap();
+
+    daemon.renew_runs(now).await.unwrap();
+    let reconciled = daemon.reconcile_stale_local_runs(now).await;
+    assert_eq!(reconciled, 1);
+
+    // Neither path cleared `llm_spawn_backoffs` or `runner_auth_backoffs`.
+    assert!(daemon.runner_auth_backoffs.is_backed_off("acp", now));
+    assert!(!daemon.llm_spawn_backoffs.entries.is_empty());
+
+    // Both runs were finalized on server as `orphaned` (never `succeeded` or `failed`)
+    // with their partial transcript tokens preserved.
+    let bodies = srv.bodies.lock().unwrap().clone();
+    let tracked_patch = bodies
+        .iter()
+        .find(|(m, p, _)| m == "PATCH" && p == &format!("/v1/runs/{tracked_run}"))
+        .map(|(_, _, b)| b.clone())
+        .expect("expected PATCH for tracked crashed ACP run");
+    assert_eq!(tracked_patch["state"], "orphaned");
+    assert_eq!(
+        tracked_patch["outcome"],
+        serde_json::json!({
+            "tokens_in": 100_000,
+            "cached_tokens": 75_000,
+            "tokens_out": 1_200,
+            "reasoning_tokens": 350,
+            "warm_cache_hit": true,
+        })
+    );
+
+    let untracked_patch = bodies
+        .iter()
+        .find(|(m, p, _)| m == "PATCH" && p == &format!("/v1/runs/{untracked_run}"))
+        .map(|(_, _, b)| b.clone())
+        .expect("expected PATCH for untracked crashed ACP run");
+    assert_eq!(untracked_patch["state"], "orphaned");
+    assert_eq!(
+        untracked_patch["outcome"],
+        serde_json::json!({
+            "tokens_in": 30_000,
+            "cached_tokens": 22_000,
+            "tokens_out": 400,
+            "reasoning_tokens": 90,
+            "warm_cache_hit": true,
+        })
+    );
+
+    // Both `local_runs` rows are marked `Orphaned` with `pid = None`.
+    for rid in [&tracked_run, &untracked_run] {
+        let row = daemon.db.get_local_run(rid.as_str()).unwrap().unwrap();
+        assert_eq!(row.state, LocalRunState::Orphaned, "{rid}: {row:?}");
+        assert_eq!(row.pid, None);
+    }
+
+    // Trail Rule records written to `daemon-drops.jsonl`.
+    let drops: Vec<serde_json::Value> =
+        std::fs::read_to_string(home.state_dir().join("daemon-drops.jsonl"))
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+    assert!(
+        drops.iter().any(|v| {
+            v["kind"] == "managed_run_interrupted" && v["subject"]["run_id"] == tracked_run.as_str()
+        }),
+        "missing managed_run_interrupted trail record: {drops:?}"
+    );
+    assert!(
+        drops.iter().any(|v| {
+            v["kind"] == "reconcile_stale_local_run"
+                && v["subject"]["run_id"] == untracked_run.as_str()
+        }),
+        "missing reconcile_stale_local_run trail record: {drops:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn daemon_stop_preempts_live_acp_child_process_and_preserves_mid_turn_tokens() {
+    let srv = UsageStubServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    let now: Timestamp = "2026-11-30T14:00:00Z".parse().unwrap();
+    let board: BoardSlug = "agent-board".parse().unwrap();
+    let run_id: RunId = "run-live-acp-stop".parse().unwrap();
+
+    let script_path = dir.path().join("slow-acp.sh");
+    let ready_file = dir.path().join("turn-started");
+    let script = format!(
+        r#"#!/bin/sh
+trap '' TERM
+while IFS= read -r line; do
+  case "$line" in
+*'"method":"initialize"'*)
+  printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true}}}}}}'
+  ;;
+*'"method":"session/new"'*)
+  printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"sess-live-stop"}}}}'
+  ;;
+*'"method":"session/prompt"'*)
+  printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sess-live-stop","update":{{"usage":{{"inputTokens":15000,"cachedReadTokens":45000,"outputTokens":800,"thoughtTokens":220}}}}}}}}'
+  printf 'ready' > "{ready}"
+  sleep 30
+  ;;
+  esac
+done
+"#,
+        ready = ready_file.display(),
+    );
+    crate::test_script::write_script(&script_path, &script);
+
+    srv.responses.lock().unwrap().insert(
+        ("PATCH".to_owned(), format!("/v1/runs/{run_id}")),
+        (
+            StatusCode::OK,
+            serde_json::json!({
+                "id": run_id,
+                "board": board,
+                "kind": "review",
+                "origin": "managed",
+                "device": "test-mac",
+                "runner": "acp",
+                "state": "preempted",
+                "cost_units": 2,
+                "created_at": now.to_rfc3339(),
+                "updated_at": now.to_rfc3339()
+            }),
+        ),
+    );
+
+    let mut daemon = srv
+        .make_daemon(
+            &home,
+            Config::default(),
+            UsageSource::Antigravity {
+                cli_bin: None,
+                snapshots: vec![],
+            },
+        )
+        .with_clock(Arc::new(move || now));
+
+    let acp_runner = Arc::new(crate::acp_runner::AcpRunner::new(
+        crate::config::AcpRunnerConfig {
+            bin: Some(script_path),
+            ..crate::config::AcpRunnerConfig::default()
+        },
+        home.clone(),
+        daemon.db.clone(),
+    ));
+    daemon
+        .runners
+        .register(Arc::clone(&acp_runner) as Arc<dyn Runner>);
+
+    let spec = crate::runner::RunSpec {
+        run_id: run_id.to_string(),
+        title: "live acp review".to_owned(),
+        prompt: "review PR".to_owned(),
+        model: None,
+        worktree: None,
+        metadata: BTreeMap::from([
+            ("board".to_owned(), board.to_string()),
+            ("kind".to_owned(), "review".to_owned()),
+        ]),
+    };
+    let handle = acp_runner.spawn(&spec, dir.path()).await.unwrap();
+
+    // Wait until the live ACP child has emitted mid-turn usage and entered sleep.
+    for _ in 0..100 {
+        if ready_file.exists() && acp_runner.token_usage(&handle).is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        acp_runner.token_usage(&handle).is_some(),
+        "expected live ACP child to report mid-turn usage before stop"
+    );
+    let child_rec = daemon.db.get_local_run(run_id.as_str()).unwrap().unwrap();
+    let child_pid = child_rec.pid;
+    let check_ctx = crate::process_identity::ProcessGuardContext {
+        home: &home,
+        now,
+        run_id: run_id.as_str(),
+        action: "test_check",
+    };
+    assert!(
+        crate::acp_runner::process_group_alive(
+            child_pid,
+            child_rec.process_identity.as_ref(),
+            &check_ctx,
+        ),
+        "expected live ACP child pid {child_pid:?} before Daemon::stop"
+    );
+
+    daemon.state.managed_runs.insert(
+        run_id.clone(),
+        ManagedRun {
+            run_id: run_id.clone(),
+            board: board.clone(),
+            kind: RunKind::Review,
+            task_id: None,
+            tasks: vec![],
+            runner: "acp".to_owned(),
+            native_id: Some(handle.native_id.clone()),
+            agent_id: handle.agent_id.clone(),
+            worktree_id: None,
+            worktree_path: Some(dir.path().to_path_buf()),
+            branch: None,
+            cost_units: 2,
+            title: "live acp review".to_owned(),
+            started_at: now - TimeDelta::seconds(30),
+            last_renewed_at: Some(now - TimeDelta::seconds(5)),
+            lease_expires_at: Some(now + TimeDelta::minutes(2)),
+            noted: false,
+            waiting_external: false,
+            last_event_seq: 0,
+        },
+    );
+
+    daemon.stop().await.unwrap();
+
+    // Child process group was torn down cleanly.
+    assert!(
+        !child_pid.is_some_and(crate::process_identity::raw_process_group_exists),
+        "expected ACP child pid {child_pid:?} to be terminated on Daemon::stop"
+    );
+
+    // Server received `preempted` with the mid-turn partial token usage.
+    let bodies = srv.bodies.lock().unwrap().clone();
+    let patch = bodies
+        .iter()
+        .find(|(m, p, _)| m == "PATCH" && p == &format!("/v1/runs/{run_id}"))
+        .map(|(_, _, b)| b.clone())
+        .expect("expected PATCH for live ACP run on stop");
+    assert_eq!(patch["state"], "preempted");
+    assert_eq!(
+        patch["outcome"],
+        serde_json::json!({
+            "tokens_in": 60_000,
+            "cached_tokens": 45_000,
+            "tokens_out": 800,
+            "reasoning_tokens": 220,
+            "warm_cache_hit": true,
+        })
+    );
+
+    // `daemon.db` row is `Orphaned` with `pid = None`.
+    let row = daemon.db.get_local_run(run_id.as_str()).unwrap().unwrap();
+    assert_eq!(row.state, LocalRunState::Orphaned);
+    assert_eq!(row.pid, None);
+
+    // Trail Rule record exists.
+    let drops = std::fs::read_to_string(home.state_dir().join("daemon-drops.jsonl")).unwrap();
+    assert!(
+        drops.contains("daemon_stop_acp_preempted") && drops.contains(run_id.as_str()),
+        "missing daemon_stop_acp_preempted trail entry: {drops}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn daemon_stop_terminates_live_acp_child_when_stop_budget_is_zero() {
+    let srv = UsageStubServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    let now: Timestamp = "2026-11-30T14:15:00Z".parse().unwrap();
+    let board: BoardSlug = "agent-board".parse().unwrap();
+    let run_id: RunId = "run-live-acp-zero-budget".parse().unwrap();
+
+    let script_path = dir.path().join("zero-budget-acp.sh");
+    let ready_file = dir.path().join("turn-started");
+    let script = format!(
+        r#"#!/bin/sh
+trap '' TERM
+while IFS= read -r line; do
+  case "$line" in
+*'"method":"initialize"'*)
+  printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true}}}}}}'
+  ;;
+*'"method":"session/new"'*)
+  printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"sess-zero-budget"}}}}'
+  ;;
+*'"method":"session/prompt"'*)
+  printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sess-zero-budget","update":{{"usage":{{"inputTokens":8000,"cachedReadTokens":12000,"outputTokens":300,"thoughtTokens":50}}}}}}}}'
+  printf 'ready' > "{ready}"
+  sleep 30
+  ;;
+  esac
+done
+"#,
+        ready = ready_file.display(),
+    );
+    crate::test_script::write_script(&script_path, &script);
+
+    let mut daemon = srv
+        .make_daemon(
+            &home,
+            Config::default(),
+            UsageSource::Antigravity {
+                cli_bin: None,
+                snapshots: vec![],
+            },
+        )
+        .with_clock(Arc::new(move || now));
+    daemon.timing.stop_budget = Duration::ZERO;
+
+    let acp_runner = Arc::new(crate::acp_runner::AcpRunner::new(
+        crate::config::AcpRunnerConfig {
+            bin: Some(script_path),
+            ..crate::config::AcpRunnerConfig::default()
+        },
+        home.clone(),
+        daemon.db.clone(),
+    ));
+    daemon
+        .runners
+        .register(Arc::clone(&acp_runner) as Arc<dyn Runner>);
+
+    let spec = crate::runner::RunSpec {
+        run_id: run_id.to_string(),
+        title: "zero budget acp review".to_owned(),
+        prompt: "review PR".to_owned(),
+        model: None,
+        worktree: None,
+        metadata: BTreeMap::from([
+            ("board".to_owned(), board.to_string()),
+            ("kind".to_owned(), "review".to_owned()),
+        ]),
+    };
+    let handle = acp_runner.spawn(&spec, dir.path()).await.unwrap();
+
+    for _ in 0..100 {
+        if ready_file.exists() && acp_runner.token_usage(&handle).is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        acp_runner.token_usage(&handle).is_some(),
+        "expected live ACP child to report mid-turn usage before stop"
+    );
+    let child_rec = daemon.db.get_local_run(run_id.as_str()).unwrap().unwrap();
+    let child_pid = child_rec.pid;
+    let check_ctx = crate::process_identity::ProcessGuardContext {
+        home: &home,
+        now,
+        run_id: run_id.as_str(),
+        action: "test_check",
+    };
+    assert!(
+        crate::acp_runner::process_group_alive(
+            child_pid,
+            child_rec.process_identity.as_ref(),
+            &check_ctx,
+        ),
+        "expected live ACP child pid {child_pid:?} before Daemon::stop"
+    );
+
+    daemon.state.managed_runs.insert(
+        run_id.clone(),
+        ManagedRun {
+            run_id: run_id.clone(),
+            board: board.clone(),
+            kind: RunKind::Review,
+            task_id: None,
+            tasks: vec![],
+            runner: "acp".to_owned(),
+            native_id: Some(handle.native_id.clone()),
+            agent_id: handle.agent_id.clone(),
+            worktree_id: None,
+            worktree_path: Some(dir.path().to_path_buf()),
+            branch: None,
+            cost_units: 2,
+            title: "zero budget acp review".to_owned(),
+            started_at: now - TimeDelta::seconds(30),
+            last_renewed_at: Some(now - TimeDelta::seconds(5)),
+            lease_expires_at: Some(now + TimeDelta::minutes(2)),
+            noted: false,
+            waiting_external: false,
+            last_event_seq: 0,
+        },
+    );
+
+    daemon.stop().await.unwrap();
+
+    // Fallback process-group termination still killed the SIGTERM-ignoring child cleanly.
+    assert!(
+        !child_pid.is_some_and(crate::process_identity::raw_process_group_exists),
+        "expected ACP child pid {child_pid:?} to be terminated even with zero stop_budget"
+    );
+
+    // Because `stop_budget == 0` exhausted `patch_budget`, `daemon.db` keeps the row
+    // non-terminal (`Running`, NOT overwritten with `Failed` by `run_supervisor`) with
+    // `pid = None` and `pending_terminal_sync` queued for `reconcile_stale_local_runs`.
+    let row = daemon.db.get_local_run(run_id.as_str()).unwrap().unwrap();
+    assert_eq!(row.state, LocalRunState::Running);
+    assert_eq!(row.pid, None);
+    let meta: serde_json::Value = serde_json::from_str(row.meta_json.as_deref().unwrap()).unwrap();
+    assert_eq!(meta["pending_terminal_sync"]["server_state"], "preempted");
+    assert_eq!(meta["pending_terminal_sync"]["local_state"], "orphaned");
+    assert_eq!(
+        meta["pending_terminal_sync"]["outcome"],
+        serde_json::json!({
+            "tokens_in": 20_000,
+            "cached_tokens": 12_000,
+            "tokens_out": 300,
+            "reasoning_tokens": 50,
+            "warm_cache_hit": true,
+        })
+    );
+
+    // Trail Rule record exists.
+    let drops = std::fs::read_to_string(home.state_dir().join("daemon-drops.jsonl")).unwrap();
+    assert!(
+        drops.contains("daemon_stop_acp_preempted") && drops.contains(run_id.as_str()),
+        "missing daemon_stop_acp_preempted trail entry: {drops}"
+    );
+}
+
+#[tokio::test]
+async fn graceful_drain_covers_active_managed_worker_and_forced_stop_records_trail_note() {
+    use crate::relay::{DrainControl, DrainRequest};
+    use crate::runner::{FakeRunner, RunnerStatus};
+
+    struct StubRestarter;
+    impl SelfRestarter for StubRestarter {
+        fn running_commit(&self) -> &str {
+            "111111111111"
+        }
+        fn installed_commit(&self) -> BoxFuture<'_, Option<String>> {
+            Box::pin(async { Some("222222222222".to_owned()) })
+        }
+        fn trigger_restart(&self, _running: &str, _installed: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    let srv = UsageStubServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    std::fs::create_dir_all(home.root()).unwrap();
+    let t0: Timestamp = "2026-12-26T04:20:00Z".parse().unwrap();
+
+    let board: BoardSlug = "agent-board".parse().unwrap();
+    let tid: TaskId = "agent-board-888".parse().unwrap();
+    let worker_run_id: RunId = "run-worker-drain-1".parse().unwrap();
+    {
+        let mut responses = srv.responses.lock().unwrap();
+        responses.insert(
+            ("PATCH".to_owned(), format!("/v1/runs/{worker_run_id}")),
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "id": worker_run_id,
+                    "task_id": tid,
+                    "board": board,
+                    "kind": "worker",
+                    "origin": "managed",
+                    "device": "test-mac",
+                    "runner": "acp",
+                    "state": "preempted",
+                    "cost_units": 2,
+                    "created_at": t0.to_rfc3339(),
+                    "updated_at": t0.to_rfc3339(),
+                }),
+            ),
+        );
+        responses.insert(
+            ("POST".to_owned(), format!("/v1/tasks/{tid}/notes")),
+            (
+                StatusCode::CREATED,
+                serde_json::json!({
+                    "id": 99,
+                    "task": tid,
+                    "agent": "dispatch:test-mac",
+                    "kind": "note",
+                    "text": "ok",
+                    "at": t0.to_rfc3339(),
+                }),
+            ),
+        );
+    }
+
+    let fake_acp = Arc::new(FakeRunner::new("acp"));
+    fake_acp.set_status(
+        "sess-worker-1",
+        RunnerStatus {
+            state: RunnerState::Running,
+            runnable: true,
+            busy: true,
+            runtime: Some(Runtime::Antigravity),
+            workdir: Some(dir.path().to_path_buf()),
+            runs: Some(1),
+        },
+    );
+    let drain = Arc::new(DrainControl::new());
+    let mut daemon = srv
+        .make_daemon(&home, Config::default(), UsageSource::Server)
+        .with_self_restarter(StubRestarter)
+        .with_drain_control(Arc::clone(&drain))
+        .with_clock(Arc::new(move || t0 + TimeDelta::seconds(300)));
+    daemon.runners.register(fake_acp);
+
+    let managed_worker = ManagedRun {
+        run_id: worker_run_id.clone(),
+        board: board.clone(),
+        kind: RunKind::Worker,
+        task_id: Some(tid.clone()),
+        tasks: vec![tid.clone()],
+        runner: "acp".to_owned(),
+        native_id: Some("sess-worker-1".to_owned()),
+        agent_id: Some("antigravity:run-worker-drain-1".parse().unwrap()),
+        worktree_id: None,
+        worktree_path: Some(dir.path().to_path_buf()),
+        branch: Some("task/agent-board-888".to_owned()),
+        cost_units: 2,
+        title: "agent-board-888 worker".to_owned(),
+        started_at: t0 - TimeDelta::minutes(5),
+        last_renewed_at: Some(t0 - TimeDelta::seconds(10)),
+        lease_expires_at: Some(t0 + TimeDelta::minutes(2)),
+        noted: true,
+        waiting_external: false,
+        last_event_seq: 0,
+    };
+    daemon
+        .db
+        .upsert_local_run(&local_run_from_managed(&managed_worker, t0))
+        .unwrap();
+    daemon
+        .state
+        .managed_runs
+        .insert(worker_run_id.clone(), managed_worker);
+
+    // 1. External drain holds restart while the managed worker is active and records
+    //    `remaining_worker_runs` in the Trail Rule drain log.
+    drain.request(
+        DrainRequest {
+            timeout_secs: Some(300),
+            target_commit: Some("222222222222".to_owned()),
+            reason: Some("upgrade".to_owned()),
+        },
+        t0,
+        SELF_RESTART_DRAIN_SECS,
+    );
+    daemon.check_external_drain(t0).await;
+    let st = drain.status(t0);
+    assert!(st.draining && !st.ready_to_restart);
+    assert_eq!(st.active_acp_runs, vec![worker_run_id.as_str().to_owned()]);
+    let drain_trail =
+        std::fs::read_to_string(home.state_dir().join("self-restart-drains.jsonl")).unwrap();
+    assert!(
+        drain_trail.contains("\"remaining_worker_runs\":[\"run-worker-drain-1\"]"),
+        "expected remaining_worker_runs in drain trail: {drain_trail}"
+    );
+
+    // 2. Drain times out -> forced shutdown (`daemon.stop()`) preempts the active worker
+    //    and records BOTH a local Trail Rule drop entry AND a board Trail Rule note on the task.
+    let t_timeout = t0 + TimeDelta::seconds(300);
+    daemon.check_external_drain(t_timeout).await;
+    assert!(drain.status(t_timeout).timed_out && drain.status(t_timeout).ready_to_restart);
+
+    daemon.stop().await.unwrap();
+    assert!(!daemon.state.managed_runs.contains_key(&worker_run_id));
+
+    let bodies = srv.bodies.lock().unwrap().clone();
+    let note_post = bodies
+        .iter()
+        .find(|(m, p, _)| m == "POST" && p == &format!("/v1/tasks/{tid}/notes"))
+        .map(|(_, _, b)| b.clone())
+        .expect("expected Trail Rule board note on task during forced shutdown");
+    let note_text = note_post["text"].as_str().unwrap_or_default();
+    assert!(
+        note_text.starts_with(FORCED_SHUTDOWN_TRAIL_PREFIX)
+            && note_text.contains(worker_run_id.as_str())
+            && note_text.contains("task/agent-board-888")
+            && note_text.contains("preempted"),
+        "unexpected forced-shutdown Trail Rule note: {note_text}"
+    );
+
+    let drops = std::fs::read_to_string(home.state_dir().join("daemon-drops.jsonl")).unwrap();
+    assert!(
+        drops.contains("daemon_stop_acp_preempted") && drops.contains(worker_run_id.as_str()),
+        "{drops}"
+    );
+}
