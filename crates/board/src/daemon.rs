@@ -7000,12 +7000,19 @@ impl<T: T3 + 'static> Daemon<T> {
     /// When a deterministic after-merge deploy or LLM review/after-merge run finishes, probes
     /// the installed `board` binary on disk and triggers a detached graceful self-restart ONLY
     /// if the installed binary commit changed from this running process's build commit, no
-    /// background deploys remain in flight, and active ACP runs have drained (or hit the
-    /// bounded [`SELF_RESTART_ACP_DRAIN_SECS`] timeout, with a Trail Rule record).
+    /// background deploys remain in flight, no external deploy drain (`POST /relay/drain`) owns
+    /// the restart (active or in its post-drain hold window), and active ACP runs have drained
+    /// (or hit the bounded [`SELF_RESTART_ACP_DRAIN_SECS`] timeout, with a Trail Rule record).
     async fn maybe_trigger_self_restart(&mut self, now: Timestamp) {
         if (!self.self_restart_needed && self.self_restart_drain_started_at.is_none())
             || !self.bg_merges.is_empty()
         {
+            return;
+        }
+        if self.drain.is_holding_claims(now, SELF_RESTART_DRAIN_SECS) {
+            tracing::debug!(
+                "deferring detached board watch self-restart while an external deploy drain owns restart"
+            );
             return;
         }
         if let Some(triggered_at) = self.self_restart_triggered_at {
@@ -7577,8 +7584,8 @@ impl<T: T3 + 'static> Daemon<T> {
                 _ => {}
             }
         }
-        self.maybe_trigger_self_restart(now).await;
         self.check_external_drain(now).await;
+        self.maybe_trigger_self_restart(now).await;
         self.sync_resource_ledger(now);
         self.cleanup_ended_worktrees(now).await;
         let _ = self.flush_telemetry_outbox(now).await;
@@ -21583,6 +21590,201 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
             "Trail Rule failure must neither hold claims nor stall restart: {st:?}"
         );
         assert!(!daemon.self_restart_draining(t0));
+    }
+
+    #[tokio::test]
+    async fn maybe_trigger_self_restart_is_suppressed_during_external_deploy_drain() {
+        use crate::relay::{DrainControl, DrainRequest};
+        use std::sync::Mutex;
+
+        struct CountingRestarter {
+            running: String,
+            installed: String,
+            triggers: Arc<Mutex<Vec<(String, String)>>>,
+        }
+        impl SelfRestarter for CountingRestarter {
+            fn running_commit(&self) -> &str {
+                &self.running
+            }
+            fn installed_commit(&self) -> BoxFuture<'_, Option<String>> {
+                let installed = self.installed.clone();
+                Box::pin(async move { Some(installed) })
+            }
+            fn trigger_restart(&self, running: &str, installed: &str) -> Result<()> {
+                self.triggers
+                    .lock()
+                    .unwrap()
+                    .push((running.to_owned(), installed.to_owned()));
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().to_path_buf());
+        let dev: DeviceName = "test-mac".parse().unwrap();
+        let ctx = Ctx {
+            home: home.clone(),
+            config: Config {
+                server: Some("http://127.0.0.1:1".into()),
+                device: Some(dev.clone()),
+                ..Config::default()
+            },
+            client: Client::new("http://127.0.0.1:1", "tok".into(), None, None).unwrap(),
+            device: dev,
+            repo: crate::identity::RepoInfo::default(),
+            known: None,
+        };
+        let triggers = Arc::new(Mutex::new(Vec::new()));
+        let drain = Arc::new(DrainControl::new());
+        let mut daemon = Daemon::new(ctx, T3Cli::locate(None))
+            .with_self_restarter(CountingRestarter {
+                running: "111111111111".into(),
+                installed: "222222222222".into(),
+                triggers: Arc::clone(&triggers),
+            })
+            .with_drain_control(Arc::clone(&drain));
+        let t0 = chrono::Utc::now();
+
+        let acp_run_id: RunId = "run-acp-race-test".parse().unwrap();
+        daemon.state.managed_runs.insert(
+            acp_run_id.clone(),
+            ManagedRun {
+                run_id: acp_run_id.clone(),
+                board: "agent-board".parse().unwrap(),
+                task_id: None,
+                tasks: vec![],
+                kind: RunKind::Review,
+                runner: "acp".into(),
+                native_id: Some("sess-race-1".into()),
+                agent_id: None,
+                worktree_id: None,
+                worktree_path: None,
+                branch: None,
+                cost_units: 2,
+                title: "review race".into(),
+                started_at: t0,
+                last_renewed_at: None,
+                lease_expires_at: None,
+                noted: false,
+                waiting_external: false,
+                last_event_seq: 0,
+            },
+        );
+
+        // 1. External deploy drain is active while an ACP run is in flight.
+        drain.request(
+            DrainRequest {
+                timeout_secs: Some(300),
+                target_commit: Some("222222222222".into()),
+                reason: Some("upgrade".into()),
+            },
+            t0,
+            SELF_RESTART_DRAIN_SECS,
+        );
+        daemon.check_external_drain(t0).await;
+        daemon.self_restart_needed = true;
+        daemon.maybe_trigger_self_restart(t0).await;
+        assert!(
+            triggers.lock().unwrap().is_empty(),
+            "must not trigger self-restart while external deploy drain is active"
+        );
+        assert!(
+            daemon.self_restart_drain_started_at.is_none(),
+            "must not open a competing self_restart drain while external drain owns restart"
+        );
+        assert!(daemon.self_restart_needed);
+
+        // 2. Active ACP run finishes (reaping a Review run sets self_restart_needed).
+        //    Even before check_external_drain transitions the drain to Drained, AND throughout
+        //    the post-drain restart hold window, detached self-restart must stay suppressed.
+        daemon.state.managed_runs.remove(&acp_run_id);
+        let t1 = t0 + TimeDelta::seconds(137);
+        daemon.maybe_trigger_self_restart(t1).await;
+        assert!(
+            triggers.lock().unwrap().is_empty(),
+            "must not fire detached self-restart right before external drain completes"
+        );
+        daemon.check_external_drain(t1).await;
+        assert!(drain.status(t1).ready_to_restart);
+        daemon.maybe_trigger_self_restart(t1).await;
+        daemon
+            .maybe_trigger_self_restart(t1 + TimeDelta::seconds(SELF_RESTART_DRAIN_SECS - 1))
+            .await;
+        assert!(
+            triggers.lock().unwrap().is_empty(),
+            "must stay suppressed throughout the post-drain restart hold window"
+        );
+        assert!(daemon.self_restart_needed);
+        let trail =
+            std::fs::read_to_string(home.state_dir().join("self-restart-drains.jsonl")).unwrap();
+        assert!(
+            !trail.contains("\"trigger\":\"self_restart\""),
+            "must not write competing self_restart trail events during external drain:\n{trail}"
+        );
+
+        // 3. If the external deployer never stops the daemon and the post-drain hold window
+        //    expires, self-restart resumes on the next check.
+        let t2 = t1 + TimeDelta::seconds(SELF_RESTART_DRAIN_SECS);
+        daemon.maybe_trigger_self_restart(t2).await;
+        assert_eq!(
+            *triggers.lock().unwrap(),
+            vec![("111111111111".into(), "222222222222".into())],
+            "self-restart should resume once external post-drain hold window expires"
+        );
+        assert!(!daemon.self_restart_needed);
+
+        // 4. External drain finishing via timeout also suppresses self-restart during its
+        //    post-drain hold window.
+        triggers.lock().unwrap().clear();
+        daemon.self_restart_triggered_at = None;
+        let stuck_id: RunId = "run-acp-race-stuck".parse().unwrap();
+        daemon.state.managed_runs.insert(
+            stuck_id.clone(),
+            ManagedRun {
+                run_id: stuck_id.clone(),
+                board: "agent-board".parse().unwrap(),
+                task_id: None,
+                tasks: vec![],
+                kind: RunKind::Review,
+                runner: "acp".into(),
+                native_id: Some("sess-race-2".into()),
+                agent_id: None,
+                worktree_id: None,
+                worktree_path: None,
+                branch: None,
+                cost_units: 2,
+                title: "review race stuck".into(),
+                started_at: t2,
+                last_renewed_at: None,
+                lease_expires_at: None,
+                noted: false,
+                waiting_external: false,
+                last_event_seq: 0,
+            },
+        );
+        let t3 = t2 + TimeDelta::seconds(SELF_RESTART_DRAIN_SECS + 1);
+        drain.request(
+            DrainRequest {
+                timeout_secs: Some(60),
+                target_commit: Some("222222222222".into()),
+                reason: Some("upgrade".into()),
+            },
+            t3,
+            SELF_RESTART_DRAIN_SECS,
+        );
+        daemon.check_external_drain(t3).await;
+        let t4 = t3 + TimeDelta::seconds(60);
+        daemon.check_external_drain(t4).await;
+        assert!(drain.status(t4).timed_out);
+        daemon.state.managed_runs.remove(&stuck_id);
+        daemon.self_restart_needed = true;
+        daemon
+            .maybe_trigger_self_restart(t4 + TimeDelta::seconds(5))
+            .await;
+        assert!(
+            triggers.lock().unwrap().is_empty(),
+            "must stay suppressed during post-timeout external drain hold window"
+        );
     }
 
     #[test]

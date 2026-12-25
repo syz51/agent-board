@@ -202,6 +202,7 @@ stage_and_install_darwin() (
 # causes AMFI to SIGKILL the newly signed board with CODESIGNING code=4,
 # "Launch Constraint Violation"). Falls back to `kickstart -k` if no plist is found.
 restart_watch_darwin() {
+    rwd_short=${1:-}
     uid=$(id -u)
     domain="gui/$uid"
     service="$domain/dev.agent-board.watch"
@@ -223,7 +224,15 @@ restart_watch_darwin() {
         done
         b=0
         while [ $b -lt 5 ]; do
+            if [ $b -gt 0 ] && [ -n "$rwd_short" ] && [ "$(watch_running_commit)" = "$rwd_short" ]; then
+                echo "upgrade: board watch is already running $rwd_short after launchctl bootstrap contention; continuing" >&2
+                return 0
+            fi
             if launchctl bootstrap "$domain" "$plist"; then
+                return 0
+            fi
+            if [ -n "$rwd_short" ] && [ "$(watch_running_commit)" = "$rwd_short" ]; then
+                echo "upgrade: board watch is already running $rwd_short after launchctl bootstrap contention; continuing" >&2
                 return 0
             fi
             b=$((b + 1))
@@ -231,7 +240,14 @@ restart_watch_darwin() {
         done
         return 1
     fi
-    launchctl kickstart -k "$service"
+    if launchctl kickstart -k "$service"; then
+        return 0
+    fi
+    if [ -n "$rwd_short" ] && [ "$(watch_running_commit)" = "$rwd_short" ]; then
+        echo "upgrade: board watch is already running $rwd_short after launchctl kickstart contention; continuing" >&2
+        return 0
+    fi
+    return 1
 }
 # Requests bounded graceful ACP drain from a running `board watch` daemon via its
 # same-user hook relay socket (`$BOARD_HOME/run/hook.sock`), then polls until all
@@ -331,8 +347,17 @@ restart_watch() {
     drain_watch "$rw_short" "$rw_drain_secs"
     [ "$(watch_running_commit)" != "$rw_short" ] || return 0
     case "$(uname -s)" in
-    Darwin) restart_watch_darwin ;;
-    *) systemctl --user restart agent-board-watch.service ;;
+    Darwin) restart_watch_darwin "$rw_short" ;;
+    *)
+        if systemctl --user restart agent-board-watch.service; then
+            return 0
+        fi
+        if [ "$(watch_running_commit)" = "$rw_short" ]; then
+            echo "upgrade: board watch is already running $rw_short after restart contention; continuing" >&2
+            return 0
+        fi
+        return 1
+        ;;
     esac
 }
 # Prints the hash of the unlocked keychain's identity; fails without one.
