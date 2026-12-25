@@ -417,6 +417,22 @@ fn is_fast_connect_error(err: &anyhow::Error) -> bool {
     })
 }
 
+/// Whether `err` is a transient `SendRequest` connection error (e.g. a stale pooled
+/// keep-alive socket reset by peer `Connection reset by peer` / `os error 54`, `EPIPE`,
+/// early EOF, or HTTP/2 connection closure before a response arrives), excluding timeouts
+/// and connect failures.
+///
+/// Safe to retry only on idempotent requests (reads and idempotent writes such as
+/// `POST /v1/leases`), because `SendRequest` can also fail after a non-idempotent
+/// request's bytes were already received by the server.
+fn is_transient_send_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|e| e.is_request() && !e.is_timeout() && !e.is_connect())
+    })
+}
+
 /// Query filters for `GET /v1/leases`.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct LeaseQuery {
@@ -656,11 +672,28 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// where safe), as it does for a few seconds while the server restarts.
 pub const READ_RETRY_DELAYS: &[Duration] = &[Duration::from_secs(1), Duration::from_secs(2)];
 
+/// The pauses before each repeat of a request whose connection failed fast before any HTTP
+/// bytes were sent (`is_connect() && !is_timeout()`, safe for reads and writes).
+pub const CONNECT_RETRY_DELAYS: &[Duration] =
+    &[Duration::from_millis(50), Duration::from_millis(200)];
+
+/// The pauses before each repeat of a safe/idempotent request that failed with a transient
+/// `SendRequest` connection error (e.g. a stale pooled keep-alive socket reset by peer).
+/// The first repeat is immediate so an evicted dead socket adds no artificial latency.
+pub const STALE_SEND_RETRY_DELAYS: &[Duration] = &[Duration::ZERO, Duration::from_millis(50)];
+
+/// How long an idle connection stays in [`Client`]'s pool before it is dropped proactively,
+/// staying under common reverse-proxy and Tailscale idle timeouts (60-75s).
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Which failed answers a request is sent again after.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Retry {
-    /// None: a write, which a lost answer may have applied.
+    /// None: a non-idempotent write, which a lost answer may have applied.
     Never,
+    /// An idempotent write (such as `POST /v1/leases`): safe to retry on transient
+    /// `SendRequest` connection resets and on proxy 502/503/504 answers.
+    Idempotent,
     /// 502 and 503, where the proxy did not reach the server: a read that moves a cursor
     /// (the snapshot's alerts), which a 504's lost answer may have moved.
     Unreached,
@@ -678,13 +711,17 @@ impl Retry {
                     StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE
                 )
             }
-            Self::Unanswered => matches!(
+            Self::Idempotent | Self::Unanswered => matches!(
                 status,
                 StatusCode::BAD_GATEWAY
                     | StatusCode::SERVICE_UNAVAILABLE
                     | StatusCode::GATEWAY_TIMEOUT
             ),
         }
+    }
+
+    fn allows_send_retry(self) -> bool {
+        !matches!(self, Self::Never)
     }
 }
 
@@ -703,6 +740,10 @@ pub struct Client {
     /// bytes were sent (`is_connect() && !is_timeout()`, safe for reads and writes); empty
     /// tries once.
     connect_retries: &'static [Duration],
+    /// The pauses before repeating a safe/idempotent request that failed with a transient
+    /// `SendRequest` connection error (e.g. stale pooled keep-alive socket reset); empty
+    /// tries once.
+    send_retries: &'static [Duration],
 }
 
 impl fmt::Debug for Client {
@@ -738,6 +779,7 @@ impl Client {
         timeout: Option<Duration>,
     ) -> Result<Self> {
         let http = http
+            .pool_idle_timeout(POOL_IDLE_TIMEOUT)
             .user_agent(concat!("agent-board/", env!("CARGO_PKG_VERSION")))
             .build()
             .context("building the HTTP client")?;
@@ -749,6 +791,7 @@ impl Client {
             timeout,
             read_retries: &[],
             connect_retries: &[],
+            send_retries: STALE_SEND_RETRY_DELAYS,
         })
     }
 
@@ -836,6 +879,17 @@ impl Client {
         }
     }
 
+    /// The same client repeating a safe/idempotent request that failed with a transient
+    /// `SendRequest` connection error (e.g. a stale pooled socket reset by peer) after each
+    /// of `delays` in turn ([`STALE_SEND_RETRY_DELAYS`] by default). Non-idempotent writes
+    /// are never repeated on `SendRequest` errors. Empty tries once.
+    pub fn with_send_retries(self, delays: &'static [Duration]) -> Self {
+        Self {
+            send_retries: delays,
+            ..self
+        }
+    }
+
     /// The relay's own status (a relayed client only).
     pub async fn relay_status(&self) -> Result<crate::relay::Status> {
         self.get(crate::relay::STATUS_PATH).await
@@ -853,7 +907,9 @@ impl Client {
     }
 
     /// Sends `req`, repeating on transient fast connect errors (`connect_retries`, safe for
-    /// all methods) and on proxy read errors (`read_retries` while `retry` covers the status).
+    /// all methods), transient `SendRequest` stale-connection errors (`send_retries` on
+    /// safe/idempotent requests), and proxy read/idempotent errors (`read_retries` while
+    /// `retry` covers the status).
     async fn send<T: DeserializeOwned>(&self, req: RequestBuilder, retry: Retry) -> Result<T> {
         let mut read_delays = if retry == Retry::Never {
             &[]
@@ -861,9 +917,14 @@ impl Client {
             self.read_retries
         };
         let mut connect_delays = self.connect_retries;
-        let mut tries = 1;
+        let mut send_delays = if retry.allows_send_retry() {
+            self.send_retries
+        } else {
+            &[]
+        };
+        let mut status_tries = 1;
         let (status, bytes) = loop {
-            if (!read_delays.is_empty() || !connect_delays.is_empty())
+            if (!read_delays.is_empty() || !connect_delays.is_empty() || !send_delays.is_empty())
                 && let Some(copy) = req.try_clone()
             {
                 match self.send_once(copy).await {
@@ -872,9 +933,11 @@ impl Client {
                             && let Some((delay, rest)) = read_delays.split_first()
                         {
                             tracing::debug!("server answered {}; repeating in {delay:?}", answer.0);
-                            tokio::time::sleep(*delay).await;
+                            if !delay.is_zero() {
+                                tokio::time::sleep(*delay).await;
+                            }
                             read_delays = rest;
-                            tries += 1;
+                            status_tries += 1;
                             continue;
                         }
                         break answer;
@@ -884,9 +947,22 @@ impl Client {
                             && let Some((delay, rest)) = connect_delays.split_first()
                         {
                             tracing::debug!("connect failed ({err:#}); repeating in {delay:?}");
-                            tokio::time::sleep(*delay).await;
+                            if !delay.is_zero() {
+                                tokio::time::sleep(*delay).await;
+                            }
                             connect_delays = rest;
-                            tries += 1;
+                            continue;
+                        }
+                        if is_transient_send_error(&err)
+                            && let Some((delay, rest)) = send_delays.split_first()
+                        {
+                            tracing::debug!(
+                                "request send failed ({err:#}); repeating on a fresh connection in {delay:?}"
+                            );
+                            if !delay.is_zero() {
+                                tokio::time::sleep(*delay).await;
+                            }
+                            send_delays = rest;
                             continue;
                         }
                         return Err(err);
@@ -913,19 +989,21 @@ impl Client {
         if !Retry::Unanswered.covers(status) {
             return Err(err);
         }
-        let times = if tries > 1 {
-            format!(" {tries} times")
+        let times = if status_tries > 1 {
+            format!(" {status_tries} times")
         } else {
             String::new()
         };
-        Err(err.context(if retry == Retry::Never {
-            format!(
+        Err(err.context(match retry {
+            Retry::Never => format!(
                 "the board server may be restarting (it answered {status}): check with a read whether this change took effect before you repeat it"
-            )
-        } else {
-            format!(
+            ),
+            Retry::Idempotent => format!(
+                "the board server may be restarting (it answered {status}{times}): this call is idempotent, so it is safe to repeat in a few seconds"
+            ),
+            Retry::Unreached | Retry::Unanswered => format!(
                 "the board server may be restarting (it answered {status}{times}): no change was sent, so it is safe to repeat in a few seconds"
-            )
+            ),
         }))
     }
 
@@ -1597,7 +1675,11 @@ impl Client {
     }
 
     pub async fn lease(&self, body: &CreateLeases) -> Result<LeaseResult> {
-        self.with_body(Method::POST, "/v1/leases", body).await
+        self.send(
+            self.request(Method::POST, "/v1/leases").json(body),
+            Retry::Idempotent,
+        )
+        .await
     }
 
     pub async fn release_lease(&self, id: i64) -> Result<()> {
@@ -2232,5 +2314,238 @@ mod tests {
             .unwrap_err()
             .into();
         assert!(!is_unreachable(&decode_err));
+    }
+
+    async fn read_http_request(
+        socket: &mut tokio::net::TcpStream,
+        first_byte: u8,
+    ) -> std::io::Result<Vec<u8>> {
+        use tokio::io::AsyncReadExt as _;
+        let mut buf = vec![first_byte];
+        let mut chunk = [0u8; 1024];
+        let header_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            let n = socket.read(&mut chunk).await?;
+            if n == 0 {
+                return Ok(buf);
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        };
+        let headers = String::from_utf8_lossy(&buf[..header_end]);
+        let content_len = headers
+            .lines()
+            .find_map(|line| {
+                let (name, val) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| val.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        let want = header_end + content_len;
+        while buf.len() < want {
+            let n = socket.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        Ok(buf)
+    }
+
+    /// Starts a tiny HTTP/1.1 server that serves `GET` with `Connection: keep-alive` (to warm
+    /// the client's connection pool) and resets the first `reset_posts` `POST` attempts by
+    /// dropping the socket with unread request bytes still in the receive buffer (sending a
+    /// TCP RST / `Connection reset by peer`), then returns `200 OK` with `post_body`.
+    async fn start_reset_post_server(
+        reset_posts: usize,
+        post_body: String,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let post_attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_bg = Arc::clone(&post_attempts);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let attempts_bg = Arc::clone(&attempts_bg);
+                let post_body = post_body.clone();
+                tokio::spawn(async move {
+                    loop {
+                        let mut first = [0u8; 1];
+                        match socket.read_exact(&mut first).await {
+                            Ok(_) => {}
+                            Err(_) => return,
+                        }
+                        if first[0] == b'G' {
+                            if read_http_request(&mut socket, first[0]).await.is_err() {
+                                return;
+                            }
+                            let resp = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: keep-alive\r\n\r\n[]";
+                            if socket.write_all(resp.as_bytes()).await.is_err() {
+                                return;
+                            }
+                            continue;
+                        }
+                        let attempt = attempts_bg.fetch_add(1, Ordering::SeqCst);
+                        if attempt < reset_posts {
+                            // Leave the rest of the HTTP request unread in the kernel buffer
+                            // and drop the socket so the OS sends TCP RST (`Connection reset
+                            // by peer`), reproducing a stale pooled socket `SendRequest` error.
+                            drop(socket);
+                            return;
+                        }
+                        if read_http_request(&mut socket, first[0]).await.is_err() {
+                            return;
+                        }
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                            post_body.len(),
+                            post_body
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                });
+            }
+        });
+        (url, post_attempts, handle)
+    }
+
+    #[tokio::test]
+    async fn send_retries_recover_stale_connection_reset_on_lease_and_skip_non_idempotent_writes_and_timeouts()
+     {
+        use std::sync::atomic::Ordering;
+
+        let agent: AgentId = "antigravity:test-lease".parse().unwrap();
+        let lease_req = CreateLeases {
+            agent: agent.clone(),
+            repo: "github.com/acme/app".into(),
+            globs: vec!["src/lib.rs".into()],
+            task: Some("acme-1".parse().unwrap()),
+            ttl_secs: None,
+        };
+        let lease_json = serde_json::to_string(&LeaseResult {
+            leases: vec![Lease {
+                id: 42,
+                agent: agent.clone(),
+                task: Some("acme-1".parse().unwrap()),
+                repo: "github.com/acme/app".into(),
+                glob: "src/lib.rs".into(),
+                expires_at: "2026-12-25T12:00:00Z".parse().unwrap(),
+                created_at: None,
+            }],
+            conflicts: vec![],
+            later_conflicts: vec![],
+            warning: None,
+        })
+        .unwrap();
+
+        // 1. Verify our harness produces a real `SendRequest` transient send error (NOT a
+        //    connect error) when send retries are disabled.
+        let (url, attempts, srv) = start_reset_post_server(1, lease_json.clone()).await;
+        let no_retry_client = Client::new(&url, "tok".into(), Some(agent.clone()), None)
+            .unwrap()
+            .with_send_retries(&[]);
+        assert!(no_retry_client.boards().await.unwrap().is_empty());
+        let err = no_retry_client.lease(&lease_req).await.unwrap_err();
+        assert!(
+            is_transient_send_error(&err),
+            "TCP reset during POST /v1/leases must classify as transient send error: {err:#}"
+        );
+        assert!(
+            format!("{err:#}").contains("SendRequest"),
+            "harness must exercise hyper SendRequest error path: {err:#}"
+        );
+        assert!(
+            !is_fast_connect_error(&err),
+            "SendRequest reset must not classify as connect error: {err:#}"
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        srv.abort();
+
+        // 2. Default client retries transient `SendRequest` resets on idempotent `lease()`
+        //    after reusing a warmed keep-alive connection, succeeding transparently on retry.
+        let (url, attempts, srv) = start_reset_post_server(1, lease_json.clone()).await;
+        let client = Client::new(&url, "tok".into(), Some(agent.clone()), None).unwrap();
+        // Warm the connection pool with a keep-alive GET.
+        assert!(client.boards().await.unwrap().is_empty());
+        let result = client.lease(&lease_req).await.unwrap();
+        assert_eq!(result.leases.len(), 1);
+        assert_eq!(result.leases[0].id, 42);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        srv.abort();
+
+        // 3. Persistent resets on `lease()` are strictly bounded to `1 + STALE_SEND_RETRY_DELAYS.len()`.
+        let (url, attempts, srv) = start_reset_post_server(10, lease_json).await;
+        let client = Client::new(&url, "tok".into(), Some(agent.clone()), None).unwrap();
+        let err = client.lease(&lease_req).await.unwrap_err();
+        assert!(is_transient_send_error(&err), "{err:#}");
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1 + STALE_SEND_RETRY_DELAYS.len()
+        );
+        srv.abort();
+
+        // 4. Non-idempotent writes (`Retry::Never`) are NEVER retried on `SendRequest` reset.
+        let (url, attempts, srv) = start_reset_post_server(1, "{}".into()).await;
+        let client = Client::new(&url, "tok".into(), Some(agent.clone()), None).unwrap();
+        assert!(client.boards().await.unwrap().is_empty());
+        let task_id: TaskId = "acme-1".parse().unwrap();
+        let err = client.task_action(&task_id, "claim").await.unwrap_err();
+        assert!(is_transient_send_error(&err), "{err:#}");
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "non-idempotent POST must not retry on SendRequest error"
+        );
+        srv.abort();
+
+        // 5. Request timeout on `lease()` is NOT a transient send error and is NOT retried.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent_url = format!("http://{}", silent.local_addr().unwrap());
+        let silent_attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let silent_bg = std::sync::Arc::clone(&silent_attempts);
+        let silent_srv = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = silent.accept().await else {
+                    break;
+                };
+                silent_bg.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let _keep = socket;
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                });
+            }
+        });
+        let timeout_client = Client::new(
+            &silent_url,
+            "tok".into(),
+            Some(agent),
+            Some(Duration::from_millis(80)),
+        )
+        .unwrap();
+        let err = timeout_client.lease(&lease_req).await.unwrap_err();
+        assert!(
+            !is_transient_send_error(&err),
+            "timeout must not classify as transient send error: {err:#}"
+        );
+        assert_eq!(
+            silent_attempts.load(Ordering::SeqCst),
+            1,
+            "timed-out lease request must not retry"
+        );
+        silent_srv.abort();
     }
 }

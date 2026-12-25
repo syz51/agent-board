@@ -208,7 +208,8 @@ pub fn build_router(cfg: &McpHttpConfig, clock: Clock) -> Result<(Router, OAuthS
         None,
         Some(Duration::from_secs(30)),
     )?
-    .with_read_retries(crate::client::READ_RETRY_DELAYS);
+    .with_read_retries(crate::client::READ_RETRY_DELAYS)
+    .with_connect_retries(crate::client::CONNECT_RETRY_DELAYS);
 
     let oauth = OAuthStore::open(
         &cfg.oauth_db,

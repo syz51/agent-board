@@ -435,3 +435,70 @@ async fn client_calls_device_registry_and_usage_bucket_endpoints() {
     assert_eq!(approved.reserve, Some(5.5));
     assert_eq!(c.list_usage_buckets().await.unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn lease_retries_proxy_errors_and_reports_idempotent_guidance_when_exhausted() {
+    use board_proto::{CreateLeases, Lease, LeaseResult};
+
+    let stub = Stub::start();
+    let agent: board_proto::AgentId = "t3:reader".parse().unwrap();
+    let req = CreateLeases {
+        agent: agent.clone(),
+        repo: "github.com/acme/web".into(),
+        globs: vec!["src/lib.rs".into()],
+        task: None,
+        ttl_secs: None,
+    };
+    let result = LeaseResult {
+        leases: vec![Lease {
+            id: 11,
+            agent,
+            task: None,
+            repo: "github.com/acme/web".into(),
+            glob: "src/lib.rs".into(),
+            expires_at: "2026-12-25T12:00:00Z".parse().unwrap(),
+            created_at: None,
+        }],
+        conflicts: vec![],
+        later_conflicts: vec![],
+        warning: None,
+    };
+
+    // 1. Transient 502 on idempotent POST /v1/leases retries and succeeds.
+    stub.on("POST /v1/leases", result).once_error(
+        "POST /v1/leases",
+        502,
+        "internal",
+        "bad gateway",
+    );
+    let got = client(&stub).lease(&req).await.unwrap();
+    assert_eq!(got.leases[0].id, 11);
+    assert_eq!(stub.requests_to("POST /v1/leases").len(), 2);
+
+    // 2. Persistent 503 exhausts read_retries and reports idempotent retry guidance.
+    stub.clear();
+    stub.on_status("POST /v1/leases", 503, "<html>Service Unavailable</html>");
+    let err = client(&stub).lease(&req).await.unwrap_err();
+    let text = format!("{err:#}");
+    assert!(
+        text.contains(
+            "the board server may be restarting (it answered 503 Service Unavailable 3 times): \
+             this call is idempotent, so it is safe to repeat in a few seconds"
+        ),
+        "{text}"
+    );
+    assert_eq!(stub.requests_to("POST /v1/leases").len(), 3);
+
+    // 3. Without read_retries, proxy 502 is sent once.
+    stub.clear();
+    stub.on_status("POST /v1/leases", 502, "<html>Bad Gateway</html>");
+    let plain = Client::new(
+        &stub.url,
+        TOKEN.into(),
+        Some("t3:reader".parse().unwrap()),
+        None,
+    )
+    .unwrap();
+    plain.lease(&req).await.unwrap_err();
+    assert_eq!(stub.requests_to("POST /v1/leases").len(), 1);
+}

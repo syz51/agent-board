@@ -1141,11 +1141,12 @@ impl BoardMcp {
                 None,
                 Some(crate::client::REQUEST_TIMEOUT),
             )?;
-            // A read the proxy fails while the server restarts is sent again, not left to
-            // the agent.
+            // Retry safe reads/idempotent calls across reverse-proxy restart blips and fast
+            // transient connect failures so the agent does not pay an extra tool call.
             ctx.client = ctx
                 .client
-                .with_read_retries(crate::client::READ_RETRY_DELAYS);
+                .with_read_retries(crate::client::READ_RETRY_DELAYS)
+                .with_connect_retries(crate::client::CONNECT_RETRY_DELAYS);
             *cached = Some(ctx);
         }
         let base = cached.as_ref().expect("set above");
