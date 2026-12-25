@@ -249,9 +249,160 @@ fn describe_json(mut cmd: clap::Command, path: &str) -> clap::Command {
 
 /// Parses the process arguments like [`Parser::parse`], with [`command`]'s help.
 pub fn parse() -> Cli {
+    try_parse_from(std::env::args_os()).unwrap_or_else(|err| err.exit())
+}
+
+/// Parses an explicit argument vector like [`Parser::try_parse_from`], with [`command`]'s help
+/// and `board add --proposal <BOOL>` space-separated normalization.
+pub fn try_parse_from<I, T>(itr: I) -> std::result::Result<Cli, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
     use clap::FromArgMatches as _;
-    let mut matches = command().get_matches();
-    Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|err| err.format(&mut command()).exit())
+    let mut cmd = command();
+    let args = normalize_add_proposal_args(&cmd, itr.into_iter().map(Into::into).collect());
+    let mut matches = cmd.try_get_matches_from_mut(args)?;
+    Cli::from_arg_matches_mut(&mut matches).map_err(|err| err.format(&mut command()))
+}
+
+fn value_taking_flags(
+    cmd: &clap::Command,
+) -> (
+    std::collections::HashSet<String>,
+    std::collections::HashSet<char>,
+) {
+    let mut longs = std::collections::HashSet::new();
+    let mut shorts = std::collections::HashSet::new();
+    for arg in cmd.get_arguments() {
+        if !arg.get_action().takes_values() || arg.is_require_equals_set() {
+            continue;
+        }
+        if let Some(long) = arg.get_long() {
+            longs.insert(long.to_owned());
+        }
+        if let Some(aliases) = arg.get_all_aliases() {
+            longs.extend(aliases.into_iter().map(str::to_owned));
+        }
+        if let Some(short) = arg.get_short() {
+            shorts.insert(short);
+        }
+        if let Some(aliases) = arg.get_all_short_aliases() {
+            shorts.extend(aliases);
+        }
+    }
+    (longs, shorts)
+}
+
+fn short_consumes_next(rest: &str, shorts: &std::collections::HashSet<char>) -> bool {
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        if shorts.contains(&c) {
+            return chars.next().is_none();
+        }
+    }
+    false
+}
+
+/// Rewrites `board add ... --proposal <BOOL>` into `--proposal=<BOOL>` when the token
+/// immediately following `--proposal` parses as a `BoolishValueParser` value. Keeps bare
+/// `--proposal <TITLE>` working without consuming non-boolean positional titles, and skips
+/// tokens after `--` or consumed as values of other options (such as `--body --proposal`).
+fn normalize_add_proposal_args(
+    cmd: &clap::Command,
+    args: Vec<std::ffi::OsString>,
+) -> Vec<std::ffi::OsString> {
+    let (root_longs, root_shorts) = value_taking_flags(cmd);
+    let mut i = 1;
+    let mut add_idx = None;
+    while i < args.len() {
+        let Some(token) = args[i].to_str() else {
+            break;
+        };
+        if token == "--" {
+            break;
+        }
+        if let Some(rest) = token.strip_prefix("--") {
+            if !rest.contains('=') && root_longs.contains(rest) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(rest) = token.strip_prefix('-')
+            && !rest.is_empty()
+        {
+            if short_consumes_next(rest, &root_shorts) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if token == "add" {
+            add_idx = Some(i);
+        }
+        break;
+    }
+
+    let Some(add_idx) = add_idx else {
+        return args;
+    };
+    let Some(add_cmd) = cmd.find_subcommand("add") else {
+        return args;
+    };
+    let (add_longs, add_shorts) = value_taking_flags(add_cmd);
+    let boolish = clap::builder::BoolishValueParser::new();
+
+    let mut out = Vec::with_capacity(args.len());
+    out.extend_from_slice(&args[..=add_idx]);
+    let mut i = add_idx + 1;
+    while i < args.len() {
+        if args[i] == "--" {
+            out.extend_from_slice(&args[i..]);
+            break;
+        }
+        if args[i] == "--proposal"
+            && let Some(next) = args.get(i + 1)
+            && boolish.parse_ref(add_cmd, None, next).is_ok()
+        {
+            let mut combined = std::ffi::OsString::from("--proposal=");
+            combined.push(next);
+            out.push(combined);
+            i += 2;
+            continue;
+        }
+        if let Some(token) = args[i].to_str() {
+            if let Some(rest) = token.strip_prefix("--") {
+                if !rest.contains('=') && add_longs.contains(rest) {
+                    out.push(args[i].clone());
+                    if let Some(val) = args.get(i + 1) {
+                        out.push(val.clone());
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+            } else if let Some(rest) = token.strip_prefix('-')
+                && !rest.is_empty()
+                && short_consumes_next(rest, &add_shorts)
+            {
+                out.push(args[i].clone());
+                if let Some(val) = args.get(i + 1) {
+                    out.push(val.clone());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        out.push(args[i].clone());
+        i += 1;
+    }
+    out
 }
 
 #[derive(Debug, Subcommand)]
@@ -1220,9 +1371,10 @@ pub struct AddArgs {
     /// are always stored not auto until another agent accepts them.
     #[arg(long, value_parser = clap::builder::BoolishValueParser::new())]
     auto: Option<bool>,
-    /// Mark as a proposal (`true` or `false`; bare `--proposal` means `true`). Proposals are
-    /// stored with `auto=false` until accepted; omitted infers `true` when title or body starts
-    /// with `Proposal:`.
+    /// Mark as a proposal (`--proposal`, `--proposal true|false`, or `--proposal=true|false`;
+    /// bare `--proposal` means `true`, `--no-proposal` means `false`). Proposals are stored with
+    /// `auto=false` until accepted; omitted infers `true` when title or body starts with
+    /// `Proposal:`.
     #[arg(
         long,
         num_args = 0..=1,
@@ -1231,6 +1383,10 @@ pub struct AddArgs {
         value_parser = clap::builder::BoolishValueParser::new()
     )]
     proposal: Option<bool>,
+    /// Create an ordinary non-proposal task (same as `--proposal false`, even if title or body
+    /// starts with `Proposal:`).
+    #[arg(long, conflicts_with = "proposal")]
+    no_proposal: bool,
     /// Not ready before this date (YYYY-MM-DD, UTC) or RFC 3339 time.
     #[arg(long)]
     not_before: Option<String>,
@@ -1360,6 +1516,14 @@ pub struct UpdateArgs {
 impl AddArgs {
     fn parsed_blockers(&self) -> Result<Vec<TaskId>> {
         parse_task_lists(&self.blockers)
+    }
+
+    fn effective_proposal(&self) -> Option<bool> {
+        if self.no_proposal {
+            Some(false)
+        } else {
+            self.proposal
+        }
     }
 }
 
@@ -2366,6 +2530,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Command::Add(a) => {
             let blockers = a.parsed_blockers()?;
             let (rank, rank_top) = ops::parse_add_rank(a.rank.as_deref())?;
+            let proposal = a.effective_proposal();
             let new = ops::NewTask {
                 board: a.board,
                 repo: a.repo,
@@ -2387,7 +2552,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 size: a.size,
                 expedited: a.expedite,
                 wait_for_device: a.wait_for_device,
-                proposal: a.proposal,
+                proposal,
             };
             ops::task_add(&ctx()?, new).await?
         }
@@ -5284,5 +5449,175 @@ mod tests {
             .to_string();
         assert!(brief_help.contains("--board <BOARD>"), "{brief_help}");
         assert!(brief_help.contains("[BOARD]"), "{brief_help}");
+    }
+
+    #[test]
+    fn add_proposal_accepts_space_separated_bool_equals_bare_and_no_proposal() {
+        let parse_add = |args: &[&str]| -> AddArgs {
+            let cli = try_parse_from([&["board"][..], args].concat())
+                .unwrap_or_else(|e| panic!("{args:?}: {e}"));
+            let Command::Add(add) = cli.command else {
+                panic!("expected Add for {args:?}");
+            };
+            add
+        };
+
+        // Space-separated `--proposal false` and `--proposal true` before and after `<TITLE>`.
+        let a = parse_add(&[
+            "add",
+            "--auto",
+            "true",
+            "--proposal",
+            "false",
+            "Wait for CI",
+        ]);
+        assert_eq!(a.title, "Wait for CI");
+        assert_eq!(a.auto, Some(true));
+        assert_eq!(a.effective_proposal(), Some(false));
+
+        let a = parse_add(&["add", "--auto", "true", "--proposal", "true", "Idea"]);
+        assert_eq!(a.title, "Idea");
+        assert_eq!(a.auto, Some(true));
+        assert_eq!(a.effective_proposal(), Some(true));
+
+        let a = parse_add(&["add", "Wait for CI", "--proposal", "false"]);
+        assert_eq!(a.title, "Wait for CI");
+        assert_eq!(a.effective_proposal(), Some(false));
+
+        let a = parse_add(&["add", "Idea", "--proposal", "yes"]);
+        assert_eq!(a.title, "Idea");
+        assert_eq!(a.effective_proposal(), Some(true));
+
+        // Global flags before `add` still normalize `--proposal <BOOL>`.
+        let a = parse_add(&[
+            "--json",
+            "--agent",
+            "antigravity:abcd",
+            "add",
+            "--proposal",
+            "false",
+            "Title",
+        ]);
+        assert_eq!(a.title, "Title");
+        assert_eq!(a.effective_proposal(), Some(false));
+
+        // Bare `--proposal` still works before or after `<TITLE>`, or before another flag.
+        let a = parse_add(&["add", "--proposal", "Fix watch drain race"]);
+        assert_eq!(a.title, "Fix watch drain race");
+        assert_eq!(a.effective_proposal(), Some(true));
+
+        let a = parse_add(&["add", "Fix watch drain race", "--proposal"]);
+        assert_eq!(a.title, "Fix watch drain race");
+        assert_eq!(a.effective_proposal(), Some(true));
+
+        let a = parse_add(&[
+            "add",
+            "--proposal",
+            "--board",
+            "factory",
+            "Fix watch drain race",
+        ]);
+        assert_eq!(a.title, "Fix watch drain race");
+        assert_eq!(a.effective_proposal(), Some(true));
+
+        // Equals syntax still works.
+        let a = parse_add(&["add", "--proposal=false", "Proposal: Register domain"]);
+        assert_eq!(a.title, "Proposal: Register domain");
+        assert_eq!(a.effective_proposal(), Some(false));
+
+        let a = parse_add(&["add", "--proposal=true", "Idea"]);
+        assert_eq!(a.title, "Idea");
+        assert_eq!(a.effective_proposal(), Some(true));
+
+        // `--no-proposal` sets `proposal = Some(false)` cleanly.
+        let a = parse_add(&["add", "--no-proposal", "Proposal: Register domain"]);
+        assert_eq!(a.title, "Proposal: Register domain");
+        assert_eq!(a.effective_proposal(), Some(false));
+
+        let a = parse_add(&["add", "Proposal: Register domain", "--no-proposal"]);
+        assert_eq!(a.title, "Proposal: Register domain");
+        assert_eq!(a.effective_proposal(), Some(false));
+
+        // `--proposal` appearing as another flag's value or before `--` is not mangled.
+        let a = parse_add(&["add", "--body", "--proposal", "false"]);
+        assert_eq!(a.body, "--proposal");
+        assert_eq!(a.title, "false");
+        assert_eq!(a.effective_proposal(), None);
+
+        let a = parse_add(&["add", "--accept", "--proposal", "false"]);
+        assert_eq!(a.acceptance, "--proposal");
+        assert_eq!(a.title, "false");
+        assert_eq!(a.effective_proposal(), None);
+
+        let a = parse_add(&["add", "--acceptance", "--proposal", "false"]);
+        assert_eq!(a.acceptance, "--proposal");
+        assert_eq!(a.title, "false");
+        assert_eq!(a.effective_proposal(), None);
+
+        let missing_agent_val =
+            try_parse_from(["board", "add", "--agent", "--proposal", "false"]).unwrap_err();
+        assert!(
+            missing_agent_val.to_string().contains("--agent"),
+            "{missing_agent_val}"
+        );
+
+        let a = parse_add(&["add", "--proposal", "--", "false"]);
+        assert_eq!(a.title, "false");
+        assert_eq!(a.effective_proposal(), Some(true));
+
+        // `--agent add` does not trick the normalizer into treating `update` as `add`.
+        let update_cli = try_parse_from([
+            "board",
+            "--agent",
+            "add",
+            "update",
+            "factory-1",
+            "--proposal",
+            "false",
+        ])
+        .unwrap();
+        let Command::Update(u) = update_cli.command else {
+            panic!("expected Update");
+        };
+        assert_eq!(u.proposal, Some(false));
+
+        // Conflicting `--proposal` and `--no-proposal` are rejected.
+        for bad in [
+            &["board", "add", "--proposal", "--no-proposal", "Title"][..],
+            &[
+                "board",
+                "add",
+                "--proposal",
+                "false",
+                "--no-proposal",
+                "Title",
+            ][..],
+            &["board", "add", "--proposal=true", "--no-proposal", "Title"][..],
+        ] {
+            let err = try_parse_from(bad).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{bad:?}: {err}"
+            );
+        }
+
+        // Missing `<TITLE>` after `--proposal false` fails as missing required `<TITLE>`.
+        let missing_title = try_parse_from(["board", "add", "--proposal", "false"]).unwrap_err();
+        assert_eq!(
+            missing_title.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument,
+            "{missing_title}"
+        );
+
+        // `board add --help` documents `--proposal true|false` and `--no-proposal`.
+        let mut cmd = command();
+        let add_help = cmd
+            .find_subcommand_mut("add")
+            .expect("add subcommand")
+            .render_long_help()
+            .to_string();
+        assert!(add_help.contains("--proposal true|false"), "{add_help}");
+        assert!(add_help.contains("--no-proposal"), "{add_help}");
     }
 }

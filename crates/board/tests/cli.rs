@@ -2398,7 +2398,7 @@ fn ls_proposals_filters_and_marks_by_the_shared_rule() {
     assert!(stdout(&out).contains("pending proposal: not ready work."));
 
     let human_task = task_fixture("factory-15", "Proposal: Register domain");
-    e.stub.on("POST /v1/tasks", human_task);
+    e.stub.on("POST /v1/tasks", human_task.clone());
     let out = e.run(&[
         "add",
         "Proposal: Register domain",
@@ -2409,6 +2409,67 @@ fn ls_proposals_filters_and_marks_by_the_shared_rule() {
     assert!(out.status.success(), "{}", stderr(&out));
     let add_req = e.stub.requests_to("POST /v1/tasks").pop().unwrap().body;
     assert_eq!(add_req["proposal"], json!(false), "{add_req}");
+
+    // Space-separated `--proposal false`, `--proposal true`, and `--no-proposal` work cleanly
+    // through the CLI binary without colliding with positional `<TITLE>`.
+    e.stub.on("POST /v1/tasks", human_task.clone());
+    let out = e.run(&[
+        "add",
+        "--auto",
+        "true",
+        "--proposal",
+        "false",
+        "Wait for CI",
+        "--board",
+        "factory",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let add_req = e.stub.requests_to("POST /v1/tasks").pop().unwrap().body;
+    assert_eq!(add_req["title"], json!("Wait for CI"), "{add_req}");
+    assert_eq!(add_req["auto"], json!(true), "{add_req}");
+    assert_eq!(add_req["proposal"], json!(false), "{add_req}");
+
+    e.stub.on("POST /v1/tasks", human_task);
+    let out = e.run(&[
+        "add",
+        "--no-proposal",
+        "Proposal: Register domain",
+        "--board",
+        "factory",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let add_req = e.stub.requests_to("POST /v1/tasks").pop().unwrap().body;
+    assert_eq!(
+        add_req["title"],
+        json!("Proposal: Register domain"),
+        "{add_req}"
+    );
+    assert_eq!(add_req["proposal"], json!(false), "{add_req}");
+
+    let mut typed_prop_space = task_fixture("factory-16", "Space-separated proposal");
+    typed_prop_space.auto = false;
+    typed_prop_space.is_proposal = Some(true);
+    typed_prop_space.proposal = true;
+    typed_prop_space.ready = false;
+    e.stub.on("POST /v1/tasks", typed_prop_space);
+    let out = e.run(&[
+        "add",
+        "--auto",
+        "false",
+        "--proposal",
+        "true",
+        "Space-separated proposal",
+        "--board",
+        "factory",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let add_req = e.stub.requests_to("POST /v1/tasks").pop().unwrap().body;
+    assert_eq!(
+        add_req["title"],
+        json!("Space-separated proposal"),
+        "{add_req}"
+    );
+    assert_eq!(add_req["proposal"], json!(true), "{add_req}");
 }
 
 #[test]
