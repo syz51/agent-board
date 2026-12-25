@@ -19150,3 +19150,571 @@ async fn stale_wip_handles_pr_none_review_edits_blocked_to_doing_and_tied_merge_
         "blocked->doing PR task must receive rework boost and 49h P1 promotion: {rw}"
     );
 }
+
+#[tokio::test]
+async fn auto_derived_path_conflict_keys_gate_concurrent_workers_and_allow_disjoint_parallel() {
+    let t = T::new();
+    let tok_a = create_device(&t, "mac-drv-a").await;
+    let tok_b = create_device(&t, "mac-drv-b").await;
+    t.register(WORKER, Some(REPO), None).await;
+    autopilot_board(&t, "drv", &[REPO], 4).await;
+
+    // Task 1 names the target file ONLY in its title (empty body/acceptance/explicit conflict_keys).
+    let t1 = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "drv",
+                "title": "Fix `crates/board-server/src/ops/dispatch.rs` admission",
+                "body": "",
+                "priority": "p1"
+            }),
+        )
+        .await;
+    // Task 2 names the same file ONLY in its acceptance criteria.
+    let t2 = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "drv",
+                "title": "Refactor scheduler scoring",
+                "body": "Tune scoring weights",
+                "acceptance": "Changes in crates/board-server/src/ops/dispatch.rs pass cargo test",
+                "priority": "p2"
+            }),
+        )
+        .await;
+    // Task 3 names a disjoint file and must dispatch in parallel alongside Task 1.
+    let t3 = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "drv",
+                "title": "Polish `crates/board/src/render.rs` output",
+                "body": "Format columns",
+                "priority": "p2"
+            }),
+        )
+        .await;
+    // Task 4 names a scoped subdir glob covering Task 1's file (tests glob overlap against
+    // active derived path conflict_locks across separate claim calls).
+    let _t4 = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "drv",
+                "title": "Audit ops directory",
+                "body": "Update modules under `crates/board-server/src/ops/`",
+                "priority": "p3"
+            }),
+        )
+        .await;
+
+    // 1. Multi-claim on Device A: claims t1 + disjoint t3 in parallel; holds t2 & t4!
+    let (s1, r1) = claim_as(
+        &t,
+        &tok_a,
+        json!({
+            "device": "mac-drv-a",
+            "free_units": 8,
+            "runners": ["acp"],
+            "repos": [REPO],
+            "supported_kinds": ["worker"],
+            "max_claims": 4
+        }),
+    )
+    .await;
+    assert_eq!(s1, 200, "{r1}");
+    let claimed1 = r1["claimed"].as_array().unwrap();
+    let ids1: Vec<&str> = claimed1
+        .iter()
+        .map(|c| c["task_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids1,
+        vec![t1.as_str(), t3.as_str()],
+        "disjoint task must claim in parallel while overlapping tasks are held: {r1}"
+    );
+    let expected_path_key = format!("repo:{REPO}:path:crates/board-server/src/ops/dispatch.rs");
+    let t1_keys = claimed1[0]["conflict_keys"].as_array().unwrap();
+    assert!(
+        t1_keys
+            .iter()
+            .any(|k| k["key"] == expected_path_key && k["max"] == 1),
+        "expected auto-derived path conflict_key on t1: {t1_keys:?}"
+    );
+    let run1_id = claimed1[0]["run"]["id"].as_str().unwrap().to_owned();
+
+    // 2. Separate claim on Device B BEFORE Worker 1 creates any file lease:
+    //    BOTH t2 (exact derived key) and t4 (scoped glob overlapping derived key) are held by
+    //    `conflict_key` against Worker 1's active derived lock!
+    let (s2, r2) = claim_as(
+        &t,
+        &tok_b,
+        json!({
+            "device": "mac-drv-b",
+            "free_units": 8,
+            "runners": ["acp"],
+            "repos": [REPO],
+            "supported_kinds": ["worker"],
+            "max_claims": 2
+        }),
+    )
+    .await;
+    assert_eq!(s2, 200, "{r2}");
+    assert!(
+        r2["claimed"].as_array().unwrap().is_empty(),
+        "overlapping workers must not boot while Worker 1 holds derived path lock: {r2}"
+    );
+    assert_eq!(r2["holds_summary"][0]["reason"], "conflict_key", "{r2}");
+    assert_eq!(r2["holds_summary"][0]["count"], 2, "{r2}");
+
+    // 3. Explicit conflict_keys disables auto-derivation of path keys on a disjoint task.
+    let t_explicit = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "drv",
+                "title": "Edit `crates/board-proto/src/lib.rs`",
+                "conflict_keys": [{ "key": "custom:proto", "max": 1 }],
+                "priority": "p1"
+            }),
+        )
+        .await;
+    let (se, re) = claim_as(
+        &t,
+        &tok_b,
+        json!({
+            "device": "mac-drv-b",
+            "free_units": 8,
+            "runners": ["acp"],
+            "repos": [REPO],
+            "supported_kinds": ["worker"],
+            "max_claims": 1
+        }),
+    )
+    .await;
+    assert_eq!(se, 200, "{re}");
+    assert_eq!(re["claimed"][0]["task_id"], t_explicit);
+    let exp_keys = re["claimed"][0]["conflict_keys"].as_array().unwrap();
+    assert!(
+        exp_keys
+            .iter()
+            .all(|k| !k["key"].as_str().unwrap().contains(":path:")),
+        "explicit conflict_keys should suppress auto-derived path keys: {exp_keys:?}"
+    );
+
+    // 4. Once Worker 1 reaches terminal state (releasing derived conflict_locks), t2 claims immediately.
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_a,
+            "PATCH",
+            &format!("/v1/runs/{run1_id}"),
+            None,
+            Some(json!({ "state": "running" })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_a,
+            "PATCH",
+            &format!("/v1/runs/{run1_id}"),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(t.claim(WORKER, &t1).await.0, 200);
+    assert_eq!(t.done(WORKER, &t1, check(0)).await.0, 200);
+
+    let (s3, r3) = claim_as(
+        &t,
+        &tok_b,
+        json!({
+            "device": "mac-drv-b",
+            "free_units": 8,
+            "runners": ["acp"],
+            "repos": [REPO],
+            "supported_kinds": ["worker"],
+            "max_claims": 1
+        }),
+    )
+    .await;
+    assert_eq!(s3, 200, "{r3}");
+    assert_eq!(r3["claimed"][0]["task_id"], t2);
+}
+
+#[tokio::test]
+async fn active_review_lease_gates_overlapping_open_worker_until_release_or_expiry() {
+    let t = T::new();
+    let tok = create_device(&t, "mac-rev-lease").await;
+    t.register(WORKER, Some(REPO), None).await;
+    autopilot_board(&t, "revl", &[REPO], 4).await;
+
+    // 1. Worker leases `dispatch.rs`, parks `rev1` in `review`, and goes idle (keeping its
+    //    unexpired lease alive while the PR awaits review/merge).
+    let rev1 = t.task(WORKER, "revl", "PR in review on dispatch.rs").await;
+    assert_eq!(t.claim(WORKER, &rev1).await.0, 200);
+    let l1 = t
+        .ok(
+            "POST",
+            "/v1/leases",
+            Some(WORKER),
+            Some(json!({
+                "agent": WORKER,
+                "task": rev1,
+                "repo": REPO,
+                "globs": ["crates/board-server/src/ops/dispatch.rs"],
+                "ttl_secs": 1800
+            })),
+        )
+        .await;
+    let l1_id = l1["leases"][0]["id"].as_i64().unwrap();
+    assert_eq!(
+        t.patch(WORKER, &rev1, json!({ "status": "review" }))
+            .await
+            .0,
+        200
+    );
+    t.ok(
+        "POST",
+        &format!("/v1/agents/{WORKER}/state"),
+        Some(WORKER),
+        Some(json!({ "state": "idle" })),
+    )
+    .await;
+
+    let overlapping = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "revl",
+                "title": "Follow-up in crates/board-server/src/ops/dispatch.rs",
+                "body": "",
+                "priority": "p1"
+            }),
+        )
+        .await;
+    let disjoint = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "revl",
+                "title": "Touch crates/board/src/render.rs",
+                "body": "",
+                "priority": "p2"
+            }),
+        )
+        .await;
+
+    // Disjoint claims in parallel; overlapping is held by the active `review` lease!
+    let (s, r) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-rev-lease",
+            "free_units": 8,
+            "runners": ["acp"],
+            "repos": [REPO],
+            "supported_kinds": ["worker"],
+            "max_claims": 2
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{r}");
+    let claimed = r["claimed"].as_array().unwrap();
+    assert_eq!(claimed.len(), 1, "{r}");
+    assert_eq!(claimed[0]["task_id"], disjoint);
+    assert_eq!(r["holds_summary"][0]["reason"], "lease_overlap", "{r}");
+
+    // Explicitly releasing the review lease immediately allows `overlapping` to dispatch!
+    t.ok("DELETE", &format!("/v1/leases/{l1_id}"), Some(WORKER), None)
+        .await;
+    let (s2, r2) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-rev-lease",
+            "free_units": 8,
+            "runners": ["acp"],
+            "repos": [REPO],
+            "supported_kinds": ["worker"],
+            "max_claims": 1
+        }),
+    )
+    .await;
+    assert_eq!(s2, 200, "{r2}");
+    assert_eq!(r2["claimed"][0]["task_id"], overlapping);
+
+    // 2. Expiry check: a short-TTL lease on a `review` task holds an overlapping worker while
+    //    unexpired and unblocks immediately once `expires_at` passes.
+    let rev2 = t.task(WORKER, "revl", "PR in review on daemon.rs").await;
+    assert_eq!(t.claim(WORKER, &rev2).await.0, 200);
+    t.ok(
+        "POST",
+        "/v1/leases",
+        Some(WORKER),
+        Some(json!({
+            "agent": WORKER,
+            "task": rev2,
+            "repo": REPO,
+            "globs": ["crates/board/src/daemon.rs"],
+            "ttl_secs": 120
+        })),
+    )
+    .await;
+    assert_eq!(
+        t.patch(WORKER, &rev2, json!({ "status": "review" }))
+            .await
+            .0,
+        200
+    );
+    let wait_exp = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "revl",
+                "title": "Edit `crates/board/src/daemon.rs`",
+                "body": "",
+                "priority": "p2"
+            }),
+        )
+        .await;
+
+    t.advance(TimeDelta::seconds(60));
+    let (s3, r3) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-rev-lease",
+            "free_units": 8,
+            "runners": ["acp"],
+            "repos": [REPO],
+            "supported_kinds": ["worker"],
+            "max_claims": 1
+        }),
+    )
+    .await;
+    assert_eq!(s3, 200, "{r3}");
+    assert!(r3["claimed"].as_array().unwrap().is_empty(), "{r3}");
+    assert_eq!(r3["holds_summary"][0]["reason"], "lease_overlap", "{r3}");
+
+    t.advance(TimeDelta::seconds(65));
+    let (s4, r4) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-rev-lease",
+            "free_units": 8,
+            "runners": ["acp"],
+            "repos": [REPO],
+            "supported_kinds": ["worker"],
+            "max_claims": 1
+        }),
+    )
+    .await;
+    assert_eq!(s4, 200, "{r4}");
+    assert_eq!(r4["claimed"][0]["task_id"], wait_exp);
+}
+
+#[tokio::test]
+async fn lease_yield_suppression_prevents_spawn_and_yield_loop_until_lease_clears() {
+    let t = T::new();
+    let tok = create_device(&t, "mac-yield-loop").await;
+    t.register(WORKER, Some(REPO), None).await;
+    t.register("t3:peer-a", Some(REPO), None).await;
+    t.register("t3:peer-b", Some(REPO), None).await;
+    autopilot_board(&t, "yloop", &[REPO], 4).await;
+
+    // --- Case A: Worker leases, gets conflict with peer lease, explicitly releases its own
+    //     lease, and reopens to `open`. Task text names NO file paths at all! ---
+    let peer_a = t
+        .task("t3:peer-a", "yloop", "Peer A holding dispatch.rs")
+        .await;
+    assert_eq!(t.claim("t3:peer-a", &peer_a).await.0, 200);
+    let peer_a_lease = t
+        .ok(
+            "POST",
+            "/v1/leases",
+            Some("t3:peer-a"),
+            Some(json!({
+                "agent": "t3:peer-a",
+                "task": peer_a,
+                "repo": REPO,
+                "globs": ["crates/board-server/src/ops/dispatch.rs"],
+                "ttl_secs": 3600
+            })),
+        )
+        .await;
+    let peer_a_lease_id = peer_a_lease["leases"][0]["id"].as_i64().unwrap();
+
+    let yielder_a = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "yloop",
+                "title": "Opaque scheduler task without paths",
+                "body": "Investigate admission ordering",
+                "priority": "p1",
+                "rank": 1
+            }),
+        )
+        .await;
+    assert_eq!(t.claim(WORKER, &yielder_a).await.0, 200);
+    let own_lease = t
+        .ok(
+            "POST",
+            "/v1/leases",
+            Some(WORKER),
+            Some(json!({
+                "agent": WORKER,
+                "task": yielder_a,
+                "repo": REPO,
+                "globs": ["crates/board-server/src/ops/dispatch.rs"]
+            })),
+        )
+        .await;
+    assert_eq!(own_lease["conflicts"].as_array().unwrap().len(), 1);
+    let own_lease_id = own_lease["leases"][0]["id"].as_i64().unwrap();
+    // Explicitly delete own lease before reopening (previously erased the conflict from prior_globs!).
+    t.ok(
+        "DELETE",
+        &format!("/v1/leases/{own_lease_id}"),
+        Some(WORKER),
+        None,
+    )
+    .await;
+    assert_eq!(
+        t.patch(WORKER, &yielder_a, json!({ "status": "open" }))
+            .await
+            .0,
+        200
+    );
+
+    let claim_body = || {
+        json!({
+            "device": "mac-yield-loop",
+            "free_units": 8,
+            "runners": ["acp"],
+            "repos": [REPO],
+            "supported_kinds": ["worker"],
+            "max_claims": 2
+        })
+    };
+
+    // Must be suppressed immediately with Trail Rule `lease_overlap` hold in `scheduler_holds`.
+    let (s1, r1) = claim_as(&t, &tok, claim_body()).await;
+    assert_eq!(s1, 200, "{r1}");
+    assert!(r1["claimed"].as_array().unwrap().is_empty(), "{r1}");
+    assert_eq!(r1["holds_summary"][0]["reason"], "lease_overlap", "{r1}");
+    assert_eq!(
+        t.count(&format!(
+            "SELECT COUNT(*) FROM scheduler_holds \
+             WHERE task_id = '{yielder_a}' AND reason = 'lease_overlap' \
+               AND detail LIKE '%suppressed after lease-overlap yield%'"
+        )),
+        1,
+        "yield suppression must record a Trail Rule scheduler_holds row"
+    );
+
+    // Even 35 minutes later (past heuristic 30m age-out), while peer_a's exact lease is still live
+    // (keep peer-a live), yielder_a must NOT re-spawn into a yield loop!
+    t.advance(TimeDelta::minutes(35));
+    t.ok(
+        "POST",
+        "/v1/agents/t3:peer-a/state",
+        Some("t3:peer-a"),
+        Some(json!({ "state": "running" })),
+    )
+    .await;
+    let (s2, r2) = claim_as(&t, &tok, claim_body()).await;
+    assert_eq!(s2, 200, "{r2}");
+    assert!(
+        r2["claimed"].as_array().unwrap().is_empty(),
+        "post-yield suppression must not age out while the exact conflicting lease is active: {r2}"
+    );
+
+    // Releasing peer_a's conflicting lease immediately unblocks yielder_a!
+    t.ok(
+        "DELETE",
+        &format!("/v1/leases/{peer_a_lease_id}"),
+        Some("t3:peer-a"),
+        None,
+    )
+    .await;
+    let (s3, r3) = claim_as(&t, &tok, claim_body()).await;
+    assert_eq!(s3, 200, "{r3}");
+    assert_eq!(r3["claimed"][0]["task_id"], yielder_a);
+
+    // --- Case B: Worker inspects `board leases`, writes a lease-yield note naming the peer task
+    //     WITHOUT creating a lease, and releases back to `open`. Unblocks immediately on expiry! ---
+    let peer_b = t
+        .task("t3:peer-b", "yloop", "Peer B holding daemon.rs")
+        .await;
+    assert_eq!(t.claim("t3:peer-b", &peer_b).await.0, 200);
+    t.ok(
+        "POST",
+        "/v1/leases",
+        Some("t3:peer-b"),
+        Some(json!({
+            "agent": "t3:peer-b",
+            "task": peer_b,
+            "repo": REPO,
+            "globs": ["crates/board/src/daemon.rs"],
+            "ttl_secs": 300
+        })),
+    )
+    .await;
+
+    let yielder_b = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "yloop",
+                "title": "Opaque daemon task without paths",
+                "body": "Fix polling behavior",
+                "priority": "p2"
+            }),
+        )
+        .await;
+    assert_eq!(t.claim(WORKER, &yielder_b).await.0, 200);
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{yielder_b}/notes"),
+        Some(WORKER),
+        Some(json!({
+            "agent": WORKER,
+            "kind": "note",
+            "text": format!("Yielding back to open: earlier lease held by {peer_b} overlaps our target file.")
+        })),
+    )
+    .await;
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{yielder_b}/release"),
+        Some(WORKER),
+        Some(json!({ "agent": WORKER })),
+    )
+    .await;
+
+    let (s4, r4) = claim_as(&t, &tok, claim_body()).await;
+    assert_eq!(s4, 200, "{r4}");
+    assert!(
+        r4["claimed"].as_array().unwrap().is_empty(),
+        "lease-yield note naming active peer task must suppress re-dispatch: {r4}"
+    );
+    assert_eq!(r4["holds_summary"][0]["reason"], "lease_overlap", "{r4}");
+
+    // Advance past peer_b's 300s lease TTL -> lease expires -> yielder_b dispatches immediately!
+    t.advance(TimeDelta::seconds(305));
+    let (s5, r5) = claim_as(&t, &tok, claim_body()).await;
+    assert_eq!(s5, 200, "{r5}");
+    assert_eq!(r5["claimed"][0]["task_id"], yielder_b);
+}

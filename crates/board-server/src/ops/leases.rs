@@ -330,17 +330,26 @@ pub(crate) fn create(cx: &mut Ctx<'_>, valid: ValidLeases) -> Result<LeaseResult
             conflicts.push(lease.clone());
         }
     }
+    let earlier_conflict_lease_ids: Vec<i64> = conflicts
+        .iter()
+        .filter(|c| !later_conflicts.contains(&c.id))
+        .map(|c| c.id)
+        .collect();
+    let mut payload = serde_json::json!({
+        "repo": req.repo,
+        "globs": req.globs,
+        "ids": leases.iter().map(|l| l.id).collect::<Vec<_>>(),
+        "conflicts": conflicts.len(),
+    });
+    if !earlier_conflict_lease_ids.is_empty() {
+        payload["conflict_lease_ids"] = serde_json::json!(earlier_conflict_lease_ids);
+    }
     cx.emit(
         board.as_ref(),
         req.agent.as_str(),
         EventType::LeaseCreated,
         req.task.as_ref(),
-        serde_json::json!({
-            "repo": req.repo,
-            "globs": req.globs,
-            "ids": leases.iter().map(|l| l.id).collect::<Vec<_>>(),
-            "conflicts": conflicts.len(),
-        }),
+        payload,
     )?;
     Ok(LeaseResult {
         leases,
