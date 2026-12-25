@@ -3372,9 +3372,65 @@ fn show_reads_several_tasks_in_one_call_in_a_compact_form() {
     let text = stdout(&out);
     assert!(text.contains("plain one"), "{text}");
     assert!(!text.contains("\"task\":"), "{text}");
-    // --detailed is for one task, more than 20 is refused, and nothing readable fails.
+    // --detailed allows up to 5 unique ids (returning full notes & history), refuses >5,
+    // compact allows up to 20, and nothing readable fails.
     let out = e.run(&["show", "factory-12", "factory-13", "--detailed"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let detailed_text = stdout(&out);
+    assert!(detailed_text.contains("plain one"), "{detailed_text}");
+    assert!(detailed_text.contains("The other body"), "{detailed_text}");
+    assert!(
+        detailed_text.contains("factory-12 open") && detailed_text.contains("\n\nfactory-13 open"),
+        "{detailed_text}"
+    );
+    let out = e.run(&[
+        "show",
+        "factory-1",
+        "factory-2",
+        "factory-3",
+        "factory-4",
+        "factory-5",
+        "factory-6",
+        "--detailed",
+    ]);
     assert!(!out.status.success());
+    assert!(stderr(&out).contains("at most 5"), "{}", stderr(&out));
+    // The 5-id detailed limit counts each unique task once.
+    let out = e.run(&[
+        "show",
+        "factory-12",
+        "factory-13",
+        "factory-99",
+        "factory-98",
+        "factory-97",
+        "factory-12",
+        "--detailed",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let detailed_partial = stdout(&out);
+    assert!(
+        detailed_partial.contains("factory-99 not shown:"),
+        "{detailed_partial}"
+    );
+    // --detailed with --since remains refused.
+    let out = e.run(&[
+        "show",
+        "factory-12",
+        "factory-13",
+        "--detailed",
+        "--since",
+        "7",
+    ]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("drop detailed"), "{}", stderr(&out));
+    // CLI help documents the 5-id detailed limit.
+    let help = e.run(&["show", "--help"]);
+    assert!(help.status.success(), "{}", stderr(&help));
+    let help_text = stdout(&help);
+    assert!(
+        help_text.contains("up to 5") && help_text.contains("at most 20"),
+        "{help_text}"
+    );
     let many: Vec<String> = (1..=21).map(|n| format!("factory-{n}")).collect();
     let mut args = vec!["show"];
     args.extend(many.iter().map(String::as_str));
