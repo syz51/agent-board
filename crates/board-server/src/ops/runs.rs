@@ -871,6 +871,91 @@ pub(crate) fn create(cx: &mut Ctx<'_>, actor: &str, req: CreateRun) -> Result<Ru
     get(cx, &id)
 }
 
+/// Result of [`update`]: either the updated run, or a committed refusal (for example when a
+/// managed worker's target task stopped being eligible before `starting`/`running`, so the
+/// server atomically cancelled the run with a Trail Rule `run_cancelled` event before
+/// returning `409 claim_refused`).
+pub(crate) enum UpdateOutcome {
+    Updated(Box<Run>),
+    Rejected(crate::error::Error),
+}
+
+struct TaskIneligible {
+    cause: String,
+    next: String,
+    task_status: Option<String>,
+    task_owner: Option<String>,
+}
+
+/// Checks whether `before` (a managed `worker` run transitioning `leased -> starting`,
+/// `leased -> running`, or `starting -> running`) still has an eligible target task.
+/// Returns `Some(TaskIneligible)` when the task is gone, no longer `open`, or owned by a
+/// different live agent — unless the task is already owned by this run's own `agent_id`.
+fn managed_worker_task_ineligible(
+    cx: &Ctx<'_>,
+    before: &Run,
+    next_state: RunState,
+    agent_id: Option<&AgentId>,
+) -> Result<Option<TaskIneligible>> {
+    let Some(ref task_id) = before.task_id else {
+        return Ok(None);
+    };
+    let task = match get_task(cx, task_id) {
+        Ok(task) => task,
+        Err(crate::error::Error::Api(ref e)) if e.code == board_proto::ErrorCode::NotFound => {
+            return Ok(Some(TaskIneligible {
+                cause: format!(
+                    "run {} cannot transition from {} to {}: task {task_id} no longer exists",
+                    before.id,
+                    state_str(before.state),
+                    state_str(next_state),
+                ),
+                next: format!(
+                    "run {} was cancelled automatically; abort worker startup and clean up its \
+                     worktree",
+                    before.id
+                ),
+                task_status: None,
+                task_owner: None,
+            }));
+        }
+        Err(err) => return Err(err),
+    };
+    let owned_by_self = agent_id.is_some() && task.owner.as_ref() == agent_id;
+    let eligible = match task.status {
+        TaskStatus::Open => task.owner.is_none() || task.owner_stale || owned_by_self,
+        TaskStatus::Doing => owned_by_self,
+        TaskStatus::Review | TaskStatus::Blocked | TaskStatus::Done | TaskStatus::Dropped => {
+            owned_by_self && before.state == RunState::Starting && next_state == RunState::Running
+        }
+    };
+    if eligible {
+        return Ok(None);
+    }
+    let status_name = crate::ops::tasks::status_str(task.status);
+    let detail = match task.owner.as_ref() {
+        Some(owner) if task.status == TaskStatus::Open => {
+            format!("task {task_id} is open but owned by live agent {owner}")
+        }
+        Some(owner) => format!("task {task_id} is {status_name} (owned by {owner})"),
+        None => format!("task {task_id} is {status_name}"),
+    };
+    Ok(Some(TaskIneligible {
+        cause: format!(
+            "run {} cannot transition from {} to {}: {detail}",
+            before.id,
+            state_str(before.state),
+            state_str(next_state),
+        ),
+        next: format!(
+            "run {} was cancelled automatically; abort worker startup and clean up its worktree",
+            before.id
+        ),
+        task_status: Some(status_name.to_owned()),
+        task_owner: task.owner.map(|o| o.to_string()),
+    }))
+}
+
 /// Updates a run's state, lease expiry, or metadata (`PATCH /v1/runs/{id}`).
 /// Enforces caller ownership via [`authorize_run_control`] (user, owning device daemon, or
 /// the run's own agent for `interactive` runs), strict Run state machine transitions,
@@ -883,7 +968,7 @@ pub(crate) fn update(
     caller_agent: Option<&AgentId>,
     by_user: bool,
     req: UpdateRun,
-) -> Result<Run> {
+) -> Result<UpdateOutcome> {
     let before = get(cx, id)?;
     authorize_run_control(&before, "update", caller_device, caller_agent, by_user)?;
 
@@ -1145,6 +1230,61 @@ pub(crate) fn update(
         None => before.transcript_sha256.clone(),
     };
 
+    if state_changed
+        && before.origin == RunOrigin::Managed
+        && before.kind == RunKind::Worker
+        && matches!(before.state, RunState::Leased | RunState::Starting)
+        && matches!(next_state, RunState::Starting | RunState::Running)
+        && let Some(ineligible) =
+            managed_worker_task_ineligible(cx, &before, next_state, agent_id.as_ref())?
+    {
+        let released_locks = release_conflict_locks(cx, id)?;
+        let expired_wakes = expire_run_wakes(cx, id, now)?;
+        cx.db.execute(
+            "UPDATE runs SET state = 'cancelled', lease_expires_at = NULL, \
+             ended_at = COALESCE(ended_at, ?2), updated_at = ?2 WHERE id = ?1",
+            params![id.as_str(), now],
+        )?;
+        record_run_outcome(cx, id)?;
+        let mut payload = serde_json::json!({
+            "run_id": id,
+            "kind": before.kind,
+            "device": before.device,
+            "fields": ["state"],
+            "from": before.state,
+            "to": RunState::Cancelled,
+            "attempted_to": next_state,
+            "cause": "task_ineligible_for_worker",
+            "reason": ineligible.cause,
+        });
+        if let Some(ref status) = ineligible.task_status {
+            payload["task_status"] = serde_json::json!(status);
+        }
+        if let Some(ref owner) = ineligible.task_owner {
+            payload["task_owner"] = serde_json::json!(owner);
+        }
+        if let Some(ref branch) = worktree_branch {
+            payload["worktree_branch"] = serde_json::json!(branch);
+        }
+        if !released_locks.is_empty() {
+            payload["released_locks"] = serde_json::json!(released_locks);
+        }
+        if !expired_wakes.is_empty() {
+            payload["expired_wakes"] = serde_json::json!(expired_wakes);
+        }
+        cx.emit(
+            before.board.as_ref(),
+            actor,
+            EventType::RunCancelled,
+            before.task_id.as_ref(),
+            payload,
+        )?;
+        return Ok(UpdateOutcome::Rejected(refused(
+            ineligible.cause,
+            ineligible.next,
+        )));
+    }
+
     let mut acquired_locks = if !next_state.is_terminal() && !req.conflict_keys.is_empty() {
         acquire_conflict_locks(cx, id, &req.conflict_keys)?
     } else {
@@ -1178,7 +1318,7 @@ pub(crate) fn update(
     }
 
     if fields.is_empty() && !lease_changed {
-        return Ok(before);
+        return Ok(UpdateOutcome::Updated(Box::new(before)));
     }
 
     let outcome_json = outcome
@@ -1300,7 +1440,7 @@ pub(crate) fn update(
         )?;
     }
 
-    get(cx, id)
+    Ok(UpdateOutcome::Updated(Box::new(get(cx, id)?)))
 }
 
 /// Sweeps managed runs whose renewable lease has expired (`lease_expires_at <= now`) while

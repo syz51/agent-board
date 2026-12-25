@@ -622,6 +622,7 @@ async fn admission_parallel_tasks_caps_workers_only_and_zero_llm_bypasses_over_q
     .await;
     assert_eq!(s, 200, "{r}");
     assert_eq!(r["claimed"][0]["task_id"], w1);
+    let w1_run_id = r["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
 
     // Worker 2 is held by `parallel_tasks` because unclaimed leased worker 1 counts!
     let (s, r) = claim_as(
@@ -674,6 +675,19 @@ async fn admission_parallel_tasks_caps_workers_only_and_zero_llm_bypasses_over_q
         )
         .await;
     assert_eq!(s.as_u16(), 200);
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_a,
+            "PATCH",
+            &format!("/v1/runs/{w1_run_id}"),
+            None,
+            Some(json!({ "agent_id": WORKER })),
+        )
+        .await
+        .0,
+        200
+    );
     assert_eq!(t.claim(WORKER, &w1).await.0, 200);
 
     // 2. Now put `("anthropic", "default")` over usage_stop_at (95% >= 90%).
@@ -6726,11 +6740,6 @@ async fn waiting_external_worker_does_not_hold_repo_write_lock_or_starve_dispatc
     // 4. Simulate a legacy pre-upgrade `waiting_external` lock row still sitting in SQLite:
     //    complete run3 and park t3 in `review` so a worker slot is free, inject a stale lock
     //    for run1, and verify `POST /v1/dispatch/claim` reconciles it automatically and claims t4!
-    assert_eq!(t.claim(WORKER, &t3).await.0, 200);
-    assert_eq!(
-        t.patch(WORKER, &t3, json!({ "status": "review" })).await.0,
-        200
-    );
     assert_eq!(
         send_as(
             &t,
@@ -6738,10 +6747,15 @@ async fn waiting_external_worker_does_not_hold_repo_write_lock_or_starve_dispatc
             "PATCH",
             &format!("/v1/runs/{run3_id}"),
             None,
-            Some(json!({ "state": "running" })),
+            Some(json!({ "state": "running", "agent_id": WORKER })),
         )
         .await
         .0,
+        200
+    );
+    assert_eq!(t.claim(WORKER, &t3).await.0, 200);
+    assert_eq!(
+        t.patch(WORKER, &t3, json!({ "status": "review" })).await.0,
         200
     );
     assert_eq!(
@@ -16694,8 +16708,22 @@ async fn reservation_hold_does_not_prematurely_age_out_rank2_behind_rank1() {
     let claimed31 = res31["claimed"].as_array().unwrap();
     assert_eq!(claimed31.len(), 1, "{res31}");
     assert_eq!(claimed31[0]["task_id"], r1);
+    let r1_run_id = claimed31[0]["run"]["id"].as_str().unwrap().to_owned();
 
-    // `r1` claims the task and leases `tests/daemon.rs`.
+    // `r1` binds its worker agent, claims the task, and leases `tests/daemon.rs`.
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{r1_run_id}"),
+            None,
+            Some(json!({ "agent_id": "t3:r1-worker" })),
+        )
+        .await
+        .0,
+        200
+    );
     assert_eq!(t.claim("t3:r1-worker", &r1).await.0, 200);
     t.ok(
         "POST",

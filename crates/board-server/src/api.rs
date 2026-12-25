@@ -1928,21 +1928,23 @@ async fn update_run(
     let device = caller.device().cloned();
     let caller_agent = caller.agent.clone();
     let by_user = caller.is_user();
-    Ok(Json(
-        state
-            .write(move |cx| {
-                runs::update(
-                    cx,
-                    &id,
-                    &actor,
-                    device.as_ref(),
-                    caller_agent.as_ref(),
-                    by_user,
-                    req,
-                )
-            })
-            .await?,
-    ))
+    match state
+        .write(move |cx| {
+            runs::update(
+                cx,
+                &id,
+                &actor,
+                device.as_ref(),
+                caller_agent.as_ref(),
+                by_user,
+                req,
+            )
+        })
+        .await?
+    {
+        runs::UpdateOutcome::Updated(run) => Ok(Json(*run)),
+        runs::UpdateOutcome::Rejected(err) => Err(err),
+    }
 }
 
 async fn push_run_events(
