@@ -1571,16 +1571,21 @@ fn shell_calls_leave_out_the_files_git_brought_in() {
 }
 
 /// Puts a `git` first on a hook's `PATH` that logs `start <command>` and `end <command>`
-/// around each run and waits before running a command named in `slow`. Returns that `PATH`
-/// and the log.
-fn logging_git(e: &Env, slow: &str) -> (String, PathBuf) {
+/// around each run. Commands matching `barrier` (a POSIX `case` pattern such as
+/// `"symbolic-ref|status"` or `"diff"`) record their start in a gate directory after logging
+/// `start`, then wait until `need` starts have arrived (with a 5 s fallback so sequential
+/// regressions fail cleanly instead of hanging) before running the real `git` and logging
+/// `end`. Returns that `PATH` and the log.
+fn logging_git(e: &Env, barrier: &str, need: usize) -> (String, PathBuf) {
     let path = std::env::var_os("PATH").unwrap();
     let real = std::env::split_paths(&path)
         .map(|dir| dir.join("git"))
         .find(|git| git.is_file())
         .expect("git on PATH");
     let bin = e.home.join("git-bin");
+    let gate = e.home.join("git-gate");
     std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&gate).unwrap();
     let log = e.home.join("git.log");
     let script = [
         "#!/bin/sh".to_owned(),
@@ -1591,8 +1596,21 @@ fn logging_git(e: &Env, slow: &str) -> (String, PathBuf) {
         "  esac".to_owned(),
         "done".to_owned(),
         format!("echo \"start $command\" >> '{}'", log.display()),
-        // Long enough to order the log lines, short enough for the scan's half second.
-        format!("[ \"$command\" = {slow} ] && sleep 0.1"),
+        "case \"$command\" in".to_owned(),
+        format!("  {barrier})"),
+        format!("    : > '{}'/\"$$\"", gate.display()),
+        "    i=0".to_owned(),
+        "    while [ \"$i\" -lt 100 ]; do".to_owned(),
+        "      n=0".to_owned(),
+        format!("      for f in '{}'/*; do", gate.display()),
+        "        [ -e \"$f\" ] && n=$((n + 1))".to_owned(),
+        "      done".to_owned(),
+        format!("      [ \"$n\" -ge {need} ] && break"),
+        "      sleep 0.05".to_owned(),
+        "      i=$((i + 1))".to_owned(),
+        "    done".to_owned(),
+        "    ;;".to_owned(),
+        "esac".to_owned(),
         format!("'{}' \"$@\"", real.display()),
         "code=$?".to_owned(),
         format!("echo \"end $command\" >> '{}'", log.display()),
@@ -1622,9 +1640,12 @@ fn a_shell_calls_scan_runs_while_the_repo_is_detected() {
     e.stub
         .on("POST /v1/touches", TouchResult { overlaps: vec![] });
     commit_files(&e.repo, &[("src/lib.rs", "a\n")]);
-    // Detecting the repo is slow; the scan must not wait for it.
-    let (path, log) = logging_git(&e, "symbolic-ref");
-    let slow_git = [("PATH", path.as_str())];
+    // Both `status` (the scan) and `symbolic-ref` (repo detection) wait at a 2-party gate so
+    // neither can finish until both have started, independent of wall-clock timing.
+    let (path, log) = logging_git(&e, "symbolic-ref|status", 2);
+    let local_share = (SHARE_ENV, "1500");
+    let pre_env = [local_share];
+    let post_env = [("PATH", path.as_str()), local_share];
     // The call runs in a directory below the work tree's top.
     let call = |event: &str| {
         e.with(
@@ -1637,11 +1658,10 @@ fn a_shell_calls_scan_runs_while_the_repo_is_detected() {
             }),
         )
     };
-    e.hook_env("pre-tool-use", "claude", call("PreToolUse"), &slow_git);
-    take_git_log(&log);
+    e.hook_env("pre-tool-use", "claude", call("PreToolUse"), &pre_env);
     std::fs::write(e.repo.join("src/lib.rs"), "b\n").unwrap();
     std::fs::write(e.repo.join("top.txt"), "x\n").unwrap();
-    e.hook_env("post-tool-use", "claude", call("PostToolUse"), &slow_git);
+    e.hook_env("post-tool-use", "claude", call("PostToolUse"), &post_env);
 
     let ran = take_git_log(&log);
     let at = |line: &str| {
@@ -1650,8 +1670,9 @@ fn a_shell_calls_scan_runs_while_the_repo_is_detected() {
             .unwrap_or_else(|| panic!("no {line:?} in {ran:?}\n{}", e.ran()))
     };
     assert!(
-        at("start status") < at("end symbolic-ref"),
-        "the scan started only after the repo was detected: {ran:?}"
+        at("start status") < at("end symbolic-ref") && at("start symbolic-ref") < at("end status"),
+        "the scan and repo detection did not overlap: {ran:?}\n{}",
+        e.ran()
     );
     // Run from a directory below the top, the scan still covers the whole work tree and
     // names each path from the top.
@@ -1685,19 +1706,22 @@ fn the_diffs_of_what_git_brought_in_run_at_once() {
     );
     commit_files(&e.repo, &[("src/a.rs", "a-mine\n")]);
 
-    let (path, log) = logging_git(&e, "diff");
-    let slow_git = [("PATH", path.as_str())];
+    let (path, log) = logging_git(&e, "diff", 2);
+    let local_share = (SHARE_ENV, "1500");
+    let pre_env = [local_share];
+    let post_env = [("PATH", path.as_str()), local_share];
     let call = |event: &str| {
         e.with(
             event,
             json!({"tool_name": "Bash", "tool_input": {"command": "git rebase other"}, "tool_use_id": "toolu_diffs"}),
         )
     };
-    e.hook_env("pre-tool-use", "claude", call("PreToolUse"), &slow_git);
-    take_git_log(&log);
+    // PreToolUse uses real git (not the wrapper) and SHARE_ENV so HEAD_BUDGET does not time
+    // out under load and drop ToolStart.head.
+    e.hook_env("pre-tool-use", "claude", call("PreToolUse"), &pre_env);
     // The stopped rebase moves HEAD and leaves the commit it applies: two ranges to diff.
     assert!(!git(&e.repo, &["rebase", "other"]).status.success());
-    e.hook_env("post-tool-use", "claude", call("PostToolUse"), &slow_git);
+    e.hook_env("post-tool-use", "claude", call("PostToolUse"), &post_env);
 
     let ran = take_git_log(&log);
     let diffs: Vec<&str> = ran
