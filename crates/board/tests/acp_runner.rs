@@ -164,6 +164,45 @@ while IFS= read -r line; do
                 printf '%s\n' "$!" > "$STATE_DIR/grandchild.pid"
                 printf '%s\n' "$$" > "$STATE_DIR/child.pid"
                 printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Working indefinitely"}}}}\n' "$current_session"
+            elif [ -n "${FAKE_ACP_STREAM_TICKS:-}" ]; then
+                ticks="$FAKE_ACP_STREAM_TICKS"
+                interval="${FAKE_ACP_STREAM_INTERVAL:-0.05}"
+                i=1
+                while [ "$i" -le "$ticks" ]; do
+                    sleep "$interval"
+                    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"tick %s"}}}}\n' "$current_session" "$i"
+                    i=$((i + 1))
+                done
+                printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+            elif [ -n "${FAKE_ACP_LOOP_FAIL_COUNT:-}" ]; then
+                (
+                    trap '' TERM
+                    sleep 30
+                ) >/dev/null 2>&1 &
+                printf '%s\n' "$!" > "$STATE_DIR/grandchild.pid"
+                printf '%s\n' "$$" > "$STATE_DIR/child.pid"
+                n="$FAKE_ACP_LOOP_FAIL_COUNT"
+                i=1
+                while [ "$i" -le "$n" ]; do
+                    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"retry %s"}}}}\n' "$current_session" "$i"
+                    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"tool_call","toolCallId":"loop-%s","name":"run_command","kind":"execute","status":"in_progress","args":{"CommandLine":"cargo test -p broken","toolSummary":"Attempt %s"}}}}\n' "$current_session" "$i" "$i"
+                    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"tool_call_update","toolCallId":"loop-%s","status":"completed","content":[{"type":"content","content":{"type":"text","text":"Command exited with code 101\\nerror[E0308]: mismatched types"}}]}}}' "$current_session" "$i"
+                    printf '\n'
+                    i=$((i + 1))
+                done
+                sleep 30
+            elif [ -n "${FAKE_ACP_EDIT_TEST_CYCLES:-}" ]; then
+                n="$FAKE_ACP_EDIT_TEST_CYCLES"
+                i=1
+                while [ "$i" -le "$n" ]; do
+                    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"tool_call","toolCallId":"edit-%s","name":"edit_file","kind":"edit","status":"in_progress","args":{"Path":"src/lib.rs"}}}}\n' "$current_session" "$i"
+                    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"tool_call_update","toolCallId":"edit-%s","status":"completed","content":[{"type":"diff","path":"src/lib.rs","oldText":"a","newText":"b"}]}}}\n' "$current_session" "$i"
+                    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"tool_call","toolCallId":"test-%s","name":"run_command","kind":"execute","status":"in_progress","args":{"CommandLine":"cargo test -p board"}}}}\n' "$current_session" "$i"
+                    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"tool_call_update","toolCallId":"test-%s","status":"completed","content":[{"type":"content","content":{"type":"text","text":"Command exited with code 101\\nstill fixing"}}]}}}' "$current_session" "$i"
+                    printf '\n'
+                    i=$((i + 1))
+                done
+                printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
             else
                 if [ -n "${FAKE_ACP_TURN_DELAY:-}" ]; then
                     sleep "$FAKE_ACP_TURN_DELAY"
@@ -249,6 +288,7 @@ async fn spawn_streams_normalized_events_writes_transcript_and_persists_session_
         env,
         model: Some("default-model".to_owned()),
         options: [("verbosity".to_owned(), "low".to_owned())].into(),
+        idle_timeout_secs: 30,
         turn_timeout_secs: 30,
         cancel_grace_secs: 1,
         permission_policy: AcpPermissionPolicy::Allow,
@@ -2088,4 +2128,355 @@ async fn acp_runner_applies_model_and_thought_level_via_session_set_config_optio
         prompt_req["id"], 4,
         "prompt rpc_id must advance past session/set_config_option"
     );
+}
+
+#[tokio::test]
+async fn active_session_emitting_periodic_updates_never_times_out_past_idle_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    let workdir = dir.path().join("workdir");
+    let fake_state = dir.path().join("fake-state");
+    std::fs::create_dir_all(&workdir).unwrap();
+    let bin = write_fake_acp_server(dir.path());
+    let db = LocalDb::open_for_home(&home).unwrap();
+
+    let mut env = BTreeMap::new();
+    env.insert(
+        "FAKE_ACP_DIR".to_owned(),
+        fake_state.to_string_lossy().into_owned(),
+    );
+    // Emit 10 updates spaced 60ms apart (~600ms total), well past the 200ms idle_timeout.
+    env.insert("FAKE_ACP_STREAM_TICKS".to_owned(), "10".to_owned());
+    env.insert("FAKE_ACP_STREAM_INTERVAL".to_owned(), "0.06".to_owned());
+
+    // Default config has turn_timeout_secs = 0 (unbounded wall-clock).
+    let cfg = AcpRunnerConfig {
+        bin: Some(bin),
+        args: vec![],
+        env,
+        ..AcpRunnerConfig::default()
+    };
+    assert_eq!(cfg.turn_timeout_secs, 0);
+
+    let runner = AcpRunner::new(cfg, home.clone(), db.clone())
+        .with_clock(fixed_clock("2026-12-26T00:00:00Z"))
+        .with_idle_timeout(Duration::from_millis(200))
+        .with_cancel_grace(Duration::from_millis(100));
+
+    let spec = RunSpec {
+        run_id: "run-active-stream".to_owned(),
+        title: "Long active stream".to_owned(),
+        prompt: "Stream updates past idle_timeout".to_owned(),
+        model: None,
+        worktree: None,
+        metadata: BTreeMap::new(),
+    };
+    let handle = runner.spawn(&spec, &workdir).await.unwrap();
+
+    wait_for(Duration::from_secs(5), || async {
+        let st = runner.status(&handle).await.unwrap();
+        st.state == RunnerState::Idle && !st.busy
+    })
+    .await;
+
+    let status = runner.status(&handle).await.unwrap();
+    assert_eq!(status.state, RunnerState::Idle);
+    assert_eq!(status.runs, Some(1));
+    assert!(
+        !home.state_dir().join("runner-cancels.jsonl").exists(),
+        "active streaming session must not write a cancel trail"
+    );
+}
+
+#[tokio::test]
+async fn idle_timeout_writes_trail_record_and_tears_down_process_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    let workdir = dir.path().join("workdir");
+    let fake_state = dir.path().join("fake-state");
+    std::fs::create_dir_all(&workdir).unwrap();
+    let bin = write_fake_acp_server(dir.path());
+    let db = LocalDb::open_for_home(&home).unwrap();
+
+    let mut env = BTreeMap::new();
+    env.insert(
+        "FAKE_ACP_DIR".to_owned(),
+        fake_state.to_string_lossy().into_owned(),
+    );
+    env.insert("FAKE_ACP_HANG_PROMPT".to_owned(), "1".to_owned());
+
+    // Default config: turn_timeout_secs = 0 (unbounded); only idle_timeout guards silent hangs.
+    let runner = AcpRunner::new(
+        AcpRunnerConfig {
+            bin: Some(bin),
+            args: vec![],
+            env,
+            ..AcpRunnerConfig::default()
+        },
+        home.clone(),
+        db.clone(),
+    )
+    .with_clock(fixed_clock("2026-12-26T00:30:00Z"))
+    .with_idle_timeout(Duration::from_millis(250))
+    .with_cancel_grace(Duration::from_millis(100));
+
+    let spec = RunSpec {
+        run_id: "run-idle-timeout-pg".to_owned(),
+        title: "Silent hung turn".to_owned(),
+        prompt: "Hang silently".to_owned(),
+        model: None,
+        worktree: None,
+        metadata: BTreeMap::new(),
+    };
+    let handle = runner.spawn(&spec, &workdir).await.unwrap();
+
+    wait_for(Duration::from_secs(5), || async {
+        runner.status(&handle).await.unwrap().state == RunnerState::Failed
+    })
+    .await;
+
+    let grandchild_pid: u32 = std::fs::read_to_string(fake_state.join("grandchild.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        !pid_alive(grandchild_pid),
+        "grandchild {grandchild_pid} leaked after idle timeout!"
+    );
+
+    let trail_path = home.state_dir().join("runner-cancels.jsonl");
+    let line: serde_json::Value =
+        serde_json::from_str(std::fs::read_to_string(&trail_path).unwrap().trim()).unwrap();
+    assert_eq!(line["outcome"], "idle_timeout");
+    assert_eq!(line["runner"], "acp");
+    assert!(
+        line["reason"].as_str().unwrap().contains("idle timeout"),
+        "reason={}",
+        line["reason"]
+    );
+
+    let transcript_path = home
+        .state_dir()
+        .join("transcripts")
+        .join("run-idle-timeout-pg.jsonl");
+    let transcript_raw = std::fs::read_to_string(&transcript_path).unwrap();
+    assert!(
+        transcript_raw.contains("\"event\":\"idle_timeout\""),
+        "transcript missing idle_timeout record: {transcript_raw}"
+    );
+
+    let row = db.get_local_run("run-idle-timeout-pg").unwrap().unwrap();
+    assert_eq!(row.state, LocalRunState::Failed);
+    assert_eq!(row.pid, None);
+}
+
+#[tokio::test]
+async fn loop_guard_cancels_runaway_failing_loop_with_trail_record_and_tears_down_process_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    let workdir = dir.path().join("workdir");
+    let fake_state = dir.path().join("fake-state");
+    std::fs::create_dir_all(&workdir).unwrap();
+    let bin = write_fake_acp_server(dir.path());
+    let db = LocalDb::open_for_home(&home).unwrap();
+
+    let mut env = BTreeMap::new();
+    env.insert(
+        "FAKE_ACP_DIR".to_owned(),
+        fake_state.to_string_lossy().into_owned(),
+    );
+    env.insert("FAKE_ACP_LOOP_FAIL_COUNT".to_owned(), "12".to_owned());
+
+    let runner = AcpRunner::new(
+        AcpRunnerConfig {
+            bin: Some(bin),
+            args: vec![],
+            env,
+            ..AcpRunnerConfig::default()
+        },
+        home.clone(),
+        db.clone(),
+    )
+    .with_clock(fixed_clock("2026-12-26T01:00:00Z"))
+    .with_cancel_grace(Duration::from_millis(100));
+
+    let spec = RunSpec {
+        run_id: "run-loop-guard".to_owned(),
+        title: "Runaway failing tool loop".to_owned(),
+        prompt: "Loop forever".to_owned(),
+        model: None,
+        worktree: None,
+        metadata: BTreeMap::new(),
+    };
+    let handle = runner.spawn(&spec, &workdir).await.unwrap();
+
+    wait_for(Duration::from_secs(5), || async {
+        runner.status(&handle).await.unwrap().state == RunnerState::Failed
+    })
+    .await;
+
+    let grandchild_pid: u32 = std::fs::read_to_string(fake_state.join("grandchild.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        !pid_alive(grandchild_pid),
+        "grandchild {grandchild_pid} leaked after loop guard trip!"
+    );
+
+    let trail_path = home.state_dir().join("runner-cancels.jsonl");
+    let line: serde_json::Value =
+        serde_json::from_str(std::fs::read_to_string(&trail_path).unwrap().trim()).unwrap();
+    assert_eq!(line["outcome"], "loop_guard");
+    assert_eq!(line["runner"], "acp");
+    assert!(
+        line["reason"].as_str().unwrap().contains("12/12"),
+        "reason={}",
+        line["reason"]
+    );
+
+    let transcript_path = home
+        .state_dir()
+        .join("transcripts")
+        .join("run-loop-guard.jsonl");
+    let transcript_raw = std::fs::read_to_string(&transcript_path).unwrap();
+    assert!(
+        transcript_raw.contains("\"event\":\"loop_guard\""),
+        "transcript missing loop_guard record: {transcript_raw}"
+    );
+    let parsed = board::transcript::parse_acp_jsonl(&transcript_raw);
+    assert!(
+        parsed
+            .entries
+            .iter()
+            .any(|e| e.title.as_deref() == Some("loop_guard") && e.is_error),
+        "parsed transcript must mark loop_guard runner event as error"
+    );
+
+    let row = db.get_local_run("run-loop-guard").unwrap().unwrap();
+    assert_eq!(row.state, LocalRunState::Failed);
+    assert_eq!(row.pid, None);
+}
+
+#[tokio::test]
+async fn loop_guard_allows_normal_edit_test_cycles_to_complete() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    let workdir = dir.path().join("workdir");
+    let fake_state = dir.path().join("fake-state");
+    std::fs::create_dir_all(&workdir).unwrap();
+    let bin = write_fake_acp_server(dir.path());
+    let db = LocalDb::open_for_home(&home).unwrap();
+
+    let mut env = BTreeMap::new();
+    env.insert(
+        "FAKE_ACP_DIR".to_owned(),
+        fake_state.to_string_lossy().into_owned(),
+    );
+    env.insert("FAKE_ACP_EDIT_TEST_CYCLES".to_owned(), "15".to_owned());
+
+    let runner = AcpRunner::new(
+        AcpRunnerConfig {
+            bin: Some(bin),
+            args: vec![],
+            env,
+            ..AcpRunnerConfig::default()
+        },
+        home.clone(),
+        db.clone(),
+    )
+    .with_clock(fixed_clock("2026-12-26T01:15:00Z"))
+    .with_cancel_grace(Duration::from_millis(100));
+
+    let spec = RunSpec {
+        run_id: "run-edit-test-cycles".to_owned(),
+        title: "Normal edit/test cycles".to_owned(),
+        prompt: "Edit and test 15 times".to_owned(),
+        model: None,
+        worktree: None,
+        metadata: BTreeMap::new(),
+    };
+    let handle = runner.spawn(&spec, &workdir).await.unwrap();
+
+    wait_for(Duration::from_secs(5), || async {
+        let st = runner.status(&handle).await.unwrap();
+        st.state == RunnerState::Idle && !st.busy
+    })
+    .await;
+
+    assert_eq!(
+        runner.status(&handle).await.unwrap().state,
+        RunnerState::Idle
+    );
+    assert!(
+        !home.state_dir().join("runner-cancels.jsonl").exists(),
+        "normal edit/test cycles must never trip loop guard"
+    );
+    let transcript_path = home
+        .state_dir()
+        .join("transcripts")
+        .join("run-edit-test-cycles.jsonl");
+    let transcript_raw = std::fs::read_to_string(&transcript_path).unwrap();
+    assert!(
+        !transcript_raw.contains("stdout_raw"),
+        "all fake ACP session/update lines must parse as valid JSON: {transcript_raw}"
+    );
+}
+
+#[tokio::test]
+async fn explicit_turn_timeout_override_still_caps_active_streaming_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    let workdir = dir.path().join("workdir");
+    let fake_state = dir.path().join("fake-state");
+    std::fs::create_dir_all(&workdir).unwrap();
+    let bin = write_fake_acp_server(dir.path());
+    let db = LocalDb::open_for_home(&home).unwrap();
+
+    let mut env = BTreeMap::new();
+    env.insert(
+        "FAKE_ACP_DIR".to_owned(),
+        fake_state.to_string_lossy().into_owned(),
+    );
+    // Stream 40 ticks * 50ms = 2s of continuous stdout activity.
+    env.insert("FAKE_ACP_STREAM_TICKS".to_owned(), "40".to_owned());
+    env.insert("FAKE_ACP_STREAM_INTERVAL".to_owned(), "0.05".to_owned());
+
+    let runner = AcpRunner::new(
+        AcpRunnerConfig {
+            bin: Some(bin),
+            args: vec![],
+            env,
+            ..AcpRunnerConfig::default()
+        },
+        home.clone(),
+        db.clone(),
+    )
+    .with_clock(fixed_clock("2026-12-26T01:30:00Z"))
+    .with_idle_timeout(Duration::from_secs(5))
+    .with_turn_timeout(Duration::from_millis(250))
+    .with_cancel_grace(Duration::from_millis(100));
+
+    let spec = RunSpec {
+        run_id: "run-explicit-turn-cap".to_owned(),
+        title: "Explicit wall-clock cap".to_owned(),
+        prompt: "Keep streaming past wall-clock cap".to_owned(),
+        model: None,
+        worktree: None,
+        metadata: BTreeMap::new(),
+    };
+    let handle = runner.spawn(&spec, &workdir).await.unwrap();
+
+    wait_for(Duration::from_secs(5), || async {
+        runner.status(&handle).await.unwrap().state == RunnerState::Failed
+    })
+    .await;
+
+    let trail_path = home.state_dir().join("runner-cancels.jsonl");
+    let line: serde_json::Value =
+        serde_json::from_str(std::fs::read_to_string(&trail_path).unwrap().trim()).unwrap();
+    assert_eq!(line["outcome"], "turn_timeout");
+    assert_eq!(line["runner"], "acp");
 }

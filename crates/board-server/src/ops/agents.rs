@@ -565,7 +565,7 @@ pub(crate) fn end_unseen(cx: &mut Ctx<'_>) -> Result<usize> {
            AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.agent_id = a.id AND {}) \
          ORDER BY a.id",
         crate::ops::judges::LIVE,
-        crate::ops::runs::LIVE_RUN_RIGHTS
+        crate::ops::runs::LIVE_MANAGED_RUN
     );
     let unseen: Vec<(AgentId, AgentState, i64)> = cx
         .db

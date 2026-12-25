@@ -57,6 +57,13 @@ pub(crate) const LIVE_RUN_RIGHTS: &str = "r.origin = 'managed' \
      AND r.lease_expires_at IS NOT NULL \
      AND r.lease_expires_at > :now";
 
+/// SQL predicate over alias `r` for any active live managed run (including `worker` and
+/// `command`) whose renewable lease has not expired. Expects named parameter `:now`.
+pub(crate) const LIVE_MANAGED_RUN: &str = "r.origin = 'managed' \
+     AND r.state IN ('leased', 'starting', 'running', 'waiting_external') \
+     AND r.lease_expires_at IS NOT NULL \
+     AND r.lease_expires_at > :now";
+
 pub(crate) const RUN_COLUMNS: &str = "r.id, r.task_id, r.board, r.kind, r.origin, r.device, r.runner, \
      r.agent_id, r.state, r.lease_expires_at, r.worktree_branch, r.cwd, r.title, \
      r.attach_hint, r.cost_units, r.policy_version, r.outcome_json, r.transcript_uri, \

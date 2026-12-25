@@ -23,27 +23,35 @@ pub(crate) struct Seen {
     pub last_seen: i64,
 }
 
-/// Whether `agent` is live: seen within the stale period, or paused/ended while waiting for
-/// a usage-limit reset still ahead.
+/// Whether `agent` is live: seen within the stale period, paused/ended while waiting for
+/// a usage-limit reset still ahead, or linked to an active live managed run whose renewable
+/// lease has not expired.
 pub(crate) fn seen(cx: &Ctx<'_>, agent: &str) -> Result<Option<Seen>> {
+    let sql = format!(
+        "SELECT a.last_seen, a.state, a.paused_until, \
+                EXISTS (SELECT 1 FROM runs r WHERE r.agent_id = a.id AND {}) \
+         FROM agents a WHERE a.id = :id",
+        crate::ops::runs::LIVE_MANAGED_RUN
+    );
+    let now = cx.now_ms();
     let row = cx
         .db
-        .query_row(
-            "SELECT last_seen, state, paused_until FROM agents WHERE id = ?1",
-            [agent],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<i64>>(2)?,
-                ))
-            },
-        )
+        .prepare_cached(&sql)?
+        .query_row(named_params! { ":id": agent, ":now": now }, |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+                r.get::<_, bool>(3)?,
+            ))
+        })
         .optional()?;
-    Ok(row.map(|(last_seen, state, paused_until)| Seen {
-        live: live(cx, last_seen, &state, paused_until),
-        last_seen,
-    }))
+    Ok(
+        row.map(|(last_seen, state, paused_until, has_live_run)| Seen {
+            live: live(cx, last_seen, &state, paused_until) || has_live_run,
+            last_seen,
+        }),
+    )
 }
 
 /// Whether an agent with these columns is live (see [`seen`]).
@@ -407,14 +415,20 @@ fn complete_tasks(cx: &Ctx<'_>, mut tasks: Vec<Task>) -> Result<Vec<Task>> {
             .filter_map(|t| t.owner.as_ref().map(AgentId::as_str)),
     );
     let mut live_owners: HashSet<String> = HashSet::new();
-    let mut stmt = cx.db.prepare_cached(
-        "SELECT id, last_seen, state, paused_until FROM agents \
-         WHERE id IN (SELECT value FROM json_each(?1))",
-    )?;
-    let mut rows = stmt.query([&owners])?;
+    let owners_sql = format!(
+        "SELECT a.id, a.last_seen, a.state, a.paused_until, \
+                EXISTS (SELECT 1 FROM runs r WHERE r.agent_id = a.id AND {}) \
+         FROM agents a \
+         WHERE a.id IN (SELECT value FROM json_each(:owners))",
+        crate::ops::runs::LIVE_MANAGED_RUN
+    );
+    let now = cx.now_ms();
+    let mut stmt = cx.db.prepare_cached(&owners_sql)?;
+    let mut rows = stmt.query(named_params! { ":owners": &owners, ":now": now })?;
     while let Some(r) = rows.next()? {
         let id: String = r.get(0)?;
-        if live(cx, r.get(1)?, &r.get::<_, String>(2)?, r.get(3)?) {
+        let has_live_run: bool = r.get(4)?;
+        if live(cx, r.get(1)?, &r.get::<_, String>(2)?, r.get(3)?) || has_live_run {
             live_owners.insert(id);
         }
     }

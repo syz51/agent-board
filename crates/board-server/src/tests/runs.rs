@@ -1893,3 +1893,69 @@ async fn cancel_requested_while_live_does_not_mask_terminal_settlement() {
     assert_eq!(t.sweep_runs(), 0);
     assert_eq!(t.state_of(worker2), "running");
 }
+
+#[tokio::test]
+async fn live_managed_worker_run_survives_unbounded_lease_renewals_past_24h() {
+    let t = T::new();
+    t.board("factory", &[REPO]).await;
+    t.register(WORKER, Some(REPO), Some("task/factory-1")).await;
+    let task_id = t.task(WORKER, "factory", "Long ACP worker task").await;
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{task_id}/claim"),
+        Some(WORKER),
+        Some(json!({ "agent": WORKER })),
+    )
+    .await;
+
+    let run = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            Some(DISPATCH_MAC),
+            Some(json!({
+                "board": "factory",
+                "task_id": task_id,
+                "kind": "worker",
+                "origin": "managed",
+                "device": "mac",
+                "runner": "acp",
+                "agent_id": WORKER,
+                "state": "running",
+                "lease_ttl_secs": 3600
+            })),
+        )
+        .await;
+    let run_id = run["id"].as_str().unwrap().to_owned();
+
+    // Renew the managed ACP worker run lease periodically across 26 hours without ever calling
+    // touch_agent (matching AGENT_BOARD_HOOKS=off): no total-duration cap, no end_unseen sweep
+    // after 1h (owner_left_secs), and no owner_stale flip after 24h (owner_stale_after_secs).
+    for _ in 0..52 {
+        t.advance(TimeDelta::minutes(30));
+        let renewed = t
+            .ok(
+                "PATCH",
+                &format!("/v1/runs/{run_id}"),
+                Some(DISPATCH_MAC),
+                Some(json!({ "lease_ttl_secs": 3600 })),
+            )
+            .await;
+        assert_eq!(renewed["state"], "running");
+        assert_eq!(t.sweep_runs(), 0);
+        assert_eq!(t.end_unseen(), 0);
+    }
+
+    assert_eq!(t.state_of(WORKER), "running");
+    let task = t.get_task(&task_id).await;
+    assert_eq!(
+        task["owner_stale"], false,
+        "26h live managed worker must never be marked owner_stale"
+    );
+
+    // Once the run lease expires and is swept, end_unseen cleans up the unseen worker.
+    t.advance(TimeDelta::minutes(61));
+    assert_eq!(t.sweep_runs(), 1);
+    assert_eq!(t.end_unseen(), 1);
+    assert_eq!(t.state_of(WORKER), "ended");
+}

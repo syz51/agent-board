@@ -336,8 +336,13 @@ impl DispatchMode {
     }
 }
 
-/// Default per-turn timeout for [`AcpRunnerConfig::turn_timeout_secs`] (30 minutes).
-pub const DEFAULT_ACP_TURN_TIMEOUT_SECS: u64 = 1800;
+/// Default stream-inactivity timeout for [`AcpRunnerConfig::idle_timeout_secs`] (30 minutes).
+/// Reset on every stdout JSON-RPC / `session/update` event so active sessions run indefinitely.
+pub const DEFAULT_ACP_IDLE_TIMEOUT_SECS: u64 = 1800;
+
+/// Default wall-clock per-turn timeout for [`AcpRunnerConfig::turn_timeout_secs`] (`0` = disabled
+/// / unbounded). Active ACP sessions are guarded by [`AcpRunnerConfig::idle_timeout_secs`] instead.
+pub const DEFAULT_ACP_TURN_TIMEOUT_SECS: u64 = 0;
 
 /// Default graceful cancel wait for [`AcpRunnerConfig::cancel_grace_secs`] (15 seconds).
 pub const DEFAULT_ACP_CANCEL_GRACE_SECS: u64 = 15;
@@ -399,11 +404,17 @@ pub struct AcpRunnerConfig {
         deserialize_with = "model_options"
     )]
     pub options: BTreeMap<String, String>,
-    /// Maximum wall-clock seconds for a single ACP turn before timeout teardown (default 1800s).
+    /// Maximum seconds of stdout JSON-RPC inactivity during an ACP turn before watchdog
+    /// teardown (default 1800s). Reset on every JSON-RPC / `session/update` event so active
+    /// sessions run indefinitely.
     #[serde(
-        default = "default_acp_turn_timeout_secs",
+        default = "default_acp_idle_timeout_secs",
         deserialize_with = "positive_u64"
     )]
+    pub idle_timeout_secs: u64,
+    /// Optional hard wall-clock cap in seconds for a single ACP turn (`0` = disabled /
+    /// unbounded, the default). Kept for backward-compatible explicit overrides.
+    #[serde(default = "default_acp_turn_timeout_secs")]
     pub turn_timeout_secs: u64,
     /// Seconds to wait after `session/cancel` before escalating to `SIGTERM` / `SIGKILL`
     /// (default 15s).
@@ -427,6 +438,7 @@ impl Default for AcpRunnerConfig {
             env: BTreeMap::new(),
             model: None,
             options: BTreeMap::new(),
+            idle_timeout_secs: DEFAULT_ACP_IDLE_TIMEOUT_SECS,
             turn_timeout_secs: DEFAULT_ACP_TURN_TIMEOUT_SECS,
             cancel_grace_secs: DEFAULT_ACP_CANCEL_GRACE_SECS,
             permission_policy: AcpPermissionPolicy::default(),
@@ -449,6 +461,7 @@ impl std::fmt::Debug for AcpRunnerConfig {
             .field("env", &redacted_env)
             .field("model", &self.model)
             .field("options", &self.options)
+            .field("idle_timeout_secs", &self.idle_timeout_secs)
             .field("turn_timeout_secs", &self.turn_timeout_secs)
             .field("cancel_grace_secs", &self.cancel_grace_secs)
             .field("permission_policy", &self.permission_policy)
@@ -526,6 +539,10 @@ impl CgroupConfig {
 
 fn default_acp_args() -> Vec<String> {
     vec!["acp".to_owned()]
+}
+
+fn default_acp_idle_timeout_secs() -> u64 {
+    DEFAULT_ACP_IDLE_TIMEOUT_SECS
 }
 
 fn default_acp_turn_timeout_secs() -> u64 {
@@ -2215,7 +2232,9 @@ protocol_features = ["v1-json", "sse-v1"]
             Some(Path::new("/usr/local/bin/official-acp"))
         );
         assert_eq!(acp.args, vec!["acp"]);
+        assert_eq!(acp.idle_timeout_secs, DEFAULT_ACP_IDLE_TIMEOUT_SECS);
         assert_eq!(acp.turn_timeout_secs, DEFAULT_ACP_TURN_TIMEOUT_SECS);
+        assert_eq!(acp.turn_timeout_secs, 0);
         assert_eq!(acp.cancel_grace_secs, DEFAULT_ACP_CANCEL_GRACE_SECS);
         assert_eq!(acp.permission_policy, AcpPermissionPolicy::Allow);
         assert!(!acp.cgroup.enabled);
@@ -2238,6 +2257,7 @@ protocol_features = ["v1-json", "sse-v1"]
 bin = "/usr/local/bin/official-acp"
 args = ["acp", "--stdio"]
 model = "gemini-4-neon"
+idle_timeout_secs = 600
 turn_timeout_secs = 900
 cancel_grace_secs = 10
 permission_policy = "deny"
@@ -2259,6 +2279,7 @@ slice = "agent-board-runs.slice"
         let acp = full.acp_runner.as_ref().unwrap();
         assert_eq!(acp.args, vec!["acp", "--stdio"]);
         assert_eq!(acp.model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(acp.idle_timeout_secs, 600);
         assert_eq!(acp.turn_timeout_secs, 900);
         assert_eq!(acp.cancel_grace_secs, 10);
         assert_eq!(acp.permission_policy, AcpPermissionPolicy::Deny);
@@ -2293,9 +2314,17 @@ slice = "agent-board-runs.slice"
             allow_cfg
         );
 
+        // Explicit turn_timeout_secs = 0 is accepted (disables wall-clock turn cap).
+        let unbounded: Config = toml::from_str("[acp_runner]\nturn_timeout_secs = 0\n").unwrap();
+        assert_eq!(unbounded.acp_runner.as_ref().unwrap().turn_timeout_secs, 0);
+        assert_eq!(
+            unbounded.acp_runner.as_ref().unwrap().idle_timeout_secs,
+            DEFAULT_ACP_IDLE_TIMEOUT_SECS
+        );
+
         // Validation rejects invalid values and unknown fields.
         for bad in [
-            "[acp_runner]\nturn_timeout_secs = 0\n",
+            "[acp_runner]\nidle_timeout_secs = 0\n",
             "[acp_runner]\nmodel = \"  \"\n",
             "[acp_runner]\npermission_policy = \"ask\"\n",
             "[acp_runner]\npermission_policy = \"Allow\"\n",

@@ -1206,7 +1206,13 @@ fn parse_runner_entry(at: Option<String>, payload: &Value) -> TranscriptEntry {
 
     let is_error = matches!(
         event,
-        "turn_timeout" | "cancelled" | "error" | "process_exit" | "protocol_error"
+        "turn_timeout"
+            | "idle_timeout"
+            | "loop_guard"
+            | "cancelled"
+            | "error"
+            | "process_exit"
+            | "protocol_error"
     ) || matches!(outcome, Some("denied" | "cancelled" | "rejected"));
 
     let body = match (reason, teardown) {

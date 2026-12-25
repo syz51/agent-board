@@ -7,15 +7,16 @@
 //! - `initialize` -> `session/new` -> `session/prompt` on [`Runner::spawn`],
 //! - live `session/prompt` (with queueing while busy) or respawn + `session/load` (recording a
 //!   Trail Rule entry before falling back to `session/new` when unsupported) on [`Runner::send`],
-//! - `session/cancel` + process-group `SIGTERM` -> `SIGKILL` teardown on [`Runner::cancel`] and
-//!   turn timeouts, always writing a Trail Rule record to `$BOARD_HOME/state/runner-cancels.jsonl`
-//!   before acting,
+//! - `session/cancel` + process-group `SIGTERM` -> `SIGKILL` teardown on [`Runner::cancel`],
+//!   stream-inactivity watchdog timeouts, optional explicit wall-clock turn timeouts, and
+//!   conservative infinite-loop guard trips, always writing a Trail Rule record to
+//!   `$BOARD_HOME/state/runner-cancels.jsonl` before acting,
 //! - optional Linux `systemd-run --user --scope` cgroup isolation (`MemoryMax`, `CPUQuota`,
 //!   `TasksMax`, `Slice`),
 //! - durable `session_id` + `pid` persistence in `$BOARD_HOME/state/daemon.db` (`local_runs`)
 //!   and raw JSONL transcript logging in `$BOARD_HOME/state/transcripts/<run-id>.jsonl`.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
@@ -27,6 +28,7 @@ use anyhow::{Context as _, Result, bail};
 use board_proto::{AgentId, BoardSlug, Runtime, Timestamp};
 use futures_util::future::BoxFuture;
 use serde_json::{Map, Value, json};
+use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot, watch};
@@ -50,6 +52,14 @@ use crate::state;
 
 /// Default handshake timeout for `initialize` and `session/new` / `session/load`.
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default consecutive identical failing tool-call threshold for the conservative
+/// infinite-loop guard.
+pub const DEFAULT_ACP_LOOP_GUARD_THRESHOLD: usize = 12;
+
+/// Maximum tracked in-flight / recently-finalized `toolCallId` entries in [`LoopGuard`]
+/// so long-running (24h+) sessions keep strictly bounded memory.
+const MAX_TRACKED_TOOL_CALLS: usize = 256;
 
 /// Maximum per-phase grace wait during [`Runner::close`] process-group teardown (stdin EOF wait
 /// and `SIGTERM` wait before `SIGKILL`), kept well below `Daemon::stop`'s per-run close budget so
@@ -366,7 +376,9 @@ struct AcpRunnerInner {
     home: Home,
     local_db: LocalDb,
     clock: Clock,
-    turn_timeout: Duration,
+    idle_timeout: Duration,
+    turn_timeout: Option<Duration>,
+    loop_guard_threshold: usize,
     cancel_grace: Duration,
     handshake_timeout: Duration,
     transcripts: Arc<TranscriptWriter>,
@@ -383,7 +395,9 @@ struct SupervisorContext {
     home: Home,
     local_db: LocalDb,
     clock: Clock,
-    turn_timeout: Duration,
+    idle_timeout: Duration,
+    turn_timeout: Option<Duration>,
+    loop_guard_threshold: usize,
     cancel_grace: Duration,
     permission_policy: AcpPermissionPolicy,
     transcripts: Arc<TranscriptWriter>,
@@ -435,8 +449,14 @@ impl AcpRunner {
     /// Creates a new headless [`AcpRunner`] backed by `config`, `$BOARD_HOME` (`home`), and
     /// `local_db` (`daemon.db`).
     pub fn new(config: AcpRunnerConfig, home: Home, local_db: LocalDb) -> Self {
-        let turn_timeout = Duration::from_secs(config.turn_timeout_secs.max(1));
+        let idle_timeout = Duration::from_secs(config.idle_timeout_secs.max(1));
+        let turn_timeout =
+            (config.turn_timeout_secs > 0).then(|| Duration::from_secs(config.turn_timeout_secs));
         let cancel_grace = Duration::from_secs(config.cancel_grace_secs);
+        let mut handshake_timeout = DEFAULT_HANDSHAKE_TIMEOUT.min(idle_timeout);
+        if let Some(turn_cap) = turn_timeout {
+            handshake_timeout = handshake_timeout.min(turn_cap);
+        }
         let transcripts = Arc::new(TranscriptWriter::new(home.clone()));
         Self {
             inner: Arc::new(AcpRunnerInner {
@@ -444,9 +464,11 @@ impl AcpRunner {
                 home,
                 local_db,
                 clock: system_clock(),
+                idle_timeout,
                 turn_timeout,
+                loop_guard_threshold: DEFAULT_ACP_LOOP_GUARD_THRESHOLD,
                 cancel_grace,
-                handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT.min(turn_timeout),
+                handshake_timeout,
                 transcripts,
                 sessions: Mutex::new(BTreeMap::new()),
             }),
@@ -463,7 +485,9 @@ impl AcpRunner {
                 home: self.inner.home.clone(),
                 local_db: self.inner.local_db.clone(),
                 clock,
+                idle_timeout: self.inner.idle_timeout,
                 turn_timeout: self.inner.turn_timeout,
+                loop_guard_threshold: self.inner.loop_guard_threshold,
                 cancel_grace: self.inner.cancel_grace,
                 handshake_timeout: self.inner.handshake_timeout,
                 transcripts: Arc::clone(&self.inner.transcripts),
@@ -472,7 +496,30 @@ impl AcpRunner {
         }
     }
 
-    /// Overrides the per-turn timeout (primarily for sub-second integration tests).
+    /// Overrides the per-turn stdout inactivity watchdog timeout (primarily for sub-second
+    /// integration tests).
+    #[must_use]
+    pub fn with_idle_timeout(self, timeout: Duration) -> Self {
+        let timeout = timeout.max(Duration::from_millis(10));
+        Self {
+            inner: Arc::new(AcpRunnerInner {
+                config: self.inner.config.clone(),
+                home: self.inner.home.clone(),
+                local_db: self.inner.local_db.clone(),
+                clock: Arc::clone(&self.inner.clock),
+                idle_timeout: timeout,
+                turn_timeout: self.inner.turn_timeout,
+                loop_guard_threshold: self.inner.loop_guard_threshold,
+                cancel_grace: self.inner.cancel_grace,
+                handshake_timeout: self.inner.handshake_timeout,
+                transcripts: Arc::clone(&self.inner.transcripts),
+                sessions: Mutex::new(BTreeMap::new()),
+            }),
+        }
+    }
+
+    /// Overrides the optional hard wall-clock per-turn timeout (primarily for sub-second
+    /// integration tests or explicit wall-clock caps).
     #[must_use]
     pub fn with_turn_timeout(self, timeout: Duration) -> Self {
         let timeout = timeout.max(Duration::from_millis(10));
@@ -482,7 +529,30 @@ impl AcpRunner {
                 home: self.inner.home.clone(),
                 local_db: self.inner.local_db.clone(),
                 clock: Arc::clone(&self.inner.clock),
-                turn_timeout: timeout,
+                idle_timeout: self.inner.idle_timeout,
+                turn_timeout: Some(timeout),
+                loop_guard_threshold: self.inner.loop_guard_threshold,
+                cancel_grace: self.inner.cancel_grace,
+                handshake_timeout: self.inner.handshake_timeout,
+                transcripts: Arc::clone(&self.inner.transcripts),
+                sessions: Mutex::new(BTreeMap::new()),
+            }),
+        }
+    }
+
+    /// Overrides the consecutive identical failing tool-call threshold for the conservative
+    /// infinite-loop guard (`0` disables the guard).
+    #[must_use]
+    pub fn with_loop_guard_threshold(self, threshold: usize) -> Self {
+        Self {
+            inner: Arc::new(AcpRunnerInner {
+                config: self.inner.config.clone(),
+                home: self.inner.home.clone(),
+                local_db: self.inner.local_db.clone(),
+                clock: Arc::clone(&self.inner.clock),
+                idle_timeout: self.inner.idle_timeout,
+                turn_timeout: self.inner.turn_timeout,
+                loop_guard_threshold: threshold,
                 cancel_grace: self.inner.cancel_grace,
                 handshake_timeout: self.inner.handshake_timeout,
                 transcripts: Arc::clone(&self.inner.transcripts),
@@ -501,7 +571,9 @@ impl AcpRunner {
                 home: self.inner.home.clone(),
                 local_db: self.inner.local_db.clone(),
                 clock: Arc::clone(&self.inner.clock),
+                idle_timeout: self.inner.idle_timeout,
                 turn_timeout: self.inner.turn_timeout,
+                loop_guard_threshold: self.inner.loop_guard_threshold,
                 cancel_grace: grace,
                 handshake_timeout: self.inner.handshake_timeout,
                 transcripts: Arc::clone(&self.inner.transcripts),
@@ -519,7 +591,9 @@ impl AcpRunner {
                 home: self.inner.home.clone(),
                 local_db: self.inner.local_db.clone(),
                 clock: Arc::clone(&self.inner.clock),
+                idle_timeout: self.inner.idle_timeout,
                 turn_timeout: self.inner.turn_timeout,
+                loop_guard_threshold: self.inner.loop_guard_threshold,
                 cancel_grace: self.inner.cancel_grace,
                 handshake_timeout: timeout.max(Duration::from_millis(50)),
                 transcripts: Arc::clone(&self.inner.transcripts),
@@ -545,7 +619,9 @@ impl AcpRunner {
             home: self.inner.home.clone(),
             local_db: self.inner.local_db.clone(),
             clock: Arc::clone(&self.inner.clock),
+            idle_timeout: self.inner.idle_timeout,
             turn_timeout: self.inner.turn_timeout,
+            loop_guard_threshold: self.inner.loop_guard_threshold,
             cancel_grace: self.inner.cancel_grace,
             permission_policy: self.inner.config.permission_policy,
             transcripts: Arc::clone(&self.inner.transcripts),
@@ -2352,6 +2428,569 @@ impl Runner for AcpRunner {
     }
 }
 
+/// Cause of a watchdog timeout trip during an active ACP turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WatchdogTrip {
+    /// No stdout JSON-RPC activity arrived for `idle_timeout`.
+    IdleTimeout {
+        idle_elapsed: Duration,
+        idle_timeout: Duration,
+    },
+    /// Optional explicit wall-clock `turn_timeout` elapsed.
+    TurnTimeout {
+        elapsed: Duration,
+        turn_timeout: Duration,
+    },
+}
+
+/// Tracks per-turn stdout inactivity (`idle_timeout`) and optional hard wall-clock cap
+/// (`turn_timeout`) against an injectable [`Timestamp`] clock.
+#[derive(Debug, Clone)]
+pub struct TurnWatchdog {
+    idle_timeout: Duration,
+    turn_timeout: Option<Duration>,
+    turn_started_at: Option<Timestamp>,
+    last_activity_at: Option<Timestamp>,
+}
+
+impl TurnWatchdog {
+    /// Creates a watchdog with an inactivity timeout and an optional wall-clock cap.
+    pub fn new(idle_timeout: Duration, turn_timeout: Option<Duration>) -> Self {
+        Self {
+            idle_timeout,
+            turn_timeout,
+            turn_started_at: None,
+            last_activity_at: None,
+        }
+    }
+
+    /// Arms the watchdog for a new turn starting at `now`.
+    pub fn start_turn(&mut self, now: Timestamp) {
+        self.turn_started_at = Some(now);
+        self.last_activity_at = Some(now);
+    }
+
+    /// Resets the inactivity timer upon receiving stdout JSON-RPC activity at `now`.
+    pub fn record_activity(&mut self, now: Timestamp) {
+        if self.turn_started_at.is_some() {
+            self.last_activity_at = Some(now);
+        }
+    }
+
+    /// Disarms the watchdog when a turn completes.
+    pub fn finish_turn(&mut self) {
+        self.turn_started_at = None;
+        self.last_activity_at = None;
+    }
+
+    /// Returns whether a turn is currently in flight.
+    pub fn is_active(&self) -> bool {
+        self.turn_started_at.is_some()
+    }
+
+    /// Returns elapsed inactivity duration since the last stdout JSON-RPC event (or turn start).
+    pub fn idle_elapsed(&self, now: Timestamp) -> Option<Duration> {
+        self.last_activity_at
+            .map(|last| non_negative_elapsed(now, last))
+    }
+
+    /// Returns total wall-clock elapsed duration since turn start.
+    pub fn turn_elapsed(&self, now: Timestamp) -> Option<Duration> {
+        self.turn_started_at
+            .map(|start| non_negative_elapsed(now, start))
+    }
+
+    /// Evaluates whether the watchdog has tripped at `now`.
+    pub fn check(&self, now: Timestamp) -> Option<WatchdogTrip> {
+        if let (Some(cap), Some(elapsed)) = (self.turn_timeout, self.turn_elapsed(now))
+            && elapsed >= cap
+        {
+            return Some(WatchdogTrip::TurnTimeout {
+                elapsed,
+                turn_timeout: cap,
+            });
+        }
+        if let Some(idle_elapsed) = self.idle_elapsed(now)
+            && idle_elapsed >= self.idle_timeout
+        {
+            return Some(WatchdogTrip::IdleTimeout {
+                idle_elapsed,
+                idle_timeout: self.idle_timeout,
+            });
+        }
+        None
+    }
+}
+
+fn non_negative_elapsed(now: Timestamp, since: Timestamp) -> Duration {
+    (now - since).to_std().unwrap_or(Duration::ZERO)
+}
+
+/// Details emitted when [`LoopGuard`] detects an unmistakable runaway failing tool loop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoopGuardTrip {
+    pub consecutive_failures: usize,
+    pub threshold: usize,
+    pub tool_name: String,
+    pub signature_summary: String,
+    pub signature_hash: String,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct PendingToolMeta {
+    tool_name: Option<String>,
+    tool_kind: Option<String>,
+    title: Option<String>,
+    input_canonical: Option<String>,
+    input_display: Option<String>,
+}
+
+/// Conservative runaway-loop guard over ACP `session/update` tool events.
+///
+/// Trips **only** after `threshold` (default [`DEFAULT_ACP_LOOP_GUARD_THRESHOLD`] = 12)
+/// consecutive identical failing tool-call signatures with zero intervening successful tool
+/// calls (such as file edits, writes, reads, or passing commands). Non-tool streaming updates
+/// (`agent_thought_chunk`, `agent_message_chunk`, `usage_update`, `plan`) do not reset the
+/// consecutive failure counter.
+#[derive(Debug, Clone)]
+pub struct LoopGuard {
+    threshold: usize,
+    pending: HashMap<String, PendingToolMeta>,
+    pending_order: VecDeque<String>,
+    finalized: HashSet<String>,
+    finalized_order: VecDeque<String>,
+    last_failure_hash: Option<String>,
+    consecutive_failures: usize,
+}
+
+impl LoopGuard {
+    /// Creates a new [`LoopGuard`] (`threshold == 0` disables the guard).
+    pub fn new(threshold: usize) -> Self {
+        Self {
+            threshold,
+            pending: HashMap::new(),
+            pending_order: VecDeque::new(),
+            finalized: HashSet::new(),
+            finalized_order: VecDeque::new(),
+            last_failure_hash: None,
+            consecutive_failures: 0,
+        }
+    }
+
+    /// Clears all state for a fresh turn.
+    pub fn reset(&mut self) {
+        self.pending.clear();
+        self.pending_order.clear();
+        self.finalized.clear();
+        self.finalized_order.clear();
+        self.last_failure_hash = None;
+        self.consecutive_failures = 0;
+    }
+
+    /// Current consecutive identical failure count (for diagnostics/tests).
+    pub fn consecutive_failures(&self) -> usize {
+        self.consecutive_failures
+    }
+
+    /// Observes one ACP `session/update` params object and returns `Some(LoopGuardTrip)` only
+    /// when consecutive identical failing tool calls reach `threshold`.
+    pub fn observe_session_update(&mut self, params: &Value) -> Option<LoopGuardTrip> {
+        if self.threshold == 0 {
+            return None;
+        }
+        let update = params.get("update").unwrap_or(params);
+        let update_type = update
+            .get("sessionUpdate")
+            .or_else(|| update.get("type"))
+            .or_else(|| update.get("kind"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !matches!(
+            update_type,
+            "tool_call" | "tool_call_update" | "tool_result"
+        ) {
+            return None;
+        }
+
+        let tool_call_id = first_non_empty_str(update, &["toolCallId", "tool_call_id"]);
+        if let Some(id) = tool_call_id
+            && self.finalized.contains(id)
+        {
+            return None;
+        }
+
+        let name = first_non_empty_str(update, &["name", "toolName", "tool_name"]);
+        let kind = first_non_empty_str(update, &["kind"]);
+        let title = first_non_empty_str(update, &["title"]);
+        let args_val = update
+            .get("args")
+            .or_else(|| update.get("rawInput"))
+            .filter(|v| !v.is_null());
+        let input_canonical = args_val.map(canonical_tool_args);
+        let input_display = args_val.and_then(display_tool_args);
+
+        let status_raw = first_non_empty_str(update, &["status"]);
+        let status_lower = status_raw.map(str::to_ascii_lowercase);
+        let output_text = extract_tool_output_for_guard(update);
+        let exit_code = update
+            .get("exitCode")
+            .or_else(|| update.get("exit_code"))
+            .and_then(Value::as_i64)
+            .or_else(|| {
+                update
+                    .get("rawOutput")
+                    .and_then(|v| v.get("exitCode").or_else(|| v.get("exit_code")))
+                    .and_then(Value::as_i64)
+            })
+            .or_else(|| {
+                output_text
+                    .as_deref()
+                    .and_then(parse_guard_command_exit_code)
+                    .map(i64::from)
+            });
+
+        let status_is_fail = matches!(status_lower.as_deref(), Some("failed" | "error" | "denied"));
+        let status_is_success = matches!(
+            status_lower.as_deref(),
+            Some("completed" | "done" | "succeeded" | "success" | "ok")
+        );
+        let status_is_cancelled = matches!(status_lower.as_deref(), Some("cancelled" | "canceled"));
+        let status_is_in_progress = matches!(
+            status_lower.as_deref(),
+            Some("in_progress" | "pending" | "running" | "started" | "queued")
+        );
+
+        let is_terminal = status_is_fail
+            || status_is_success
+            || status_is_cancelled
+            || (update_type == "tool_result" && !status_is_in_progress)
+            || (exit_code.is_some() && !status_is_in_progress);
+
+        let meta = if let Some(id) = tool_call_id {
+            if !self.pending.contains_key(id) {
+                if self.pending.len() >= MAX_TRACKED_TOOL_CALLS
+                    && let Some(oldest) = self.pending_order.pop_front()
+                {
+                    self.pending.remove(&oldest);
+                }
+                self.pending_order.push_back(id.to_owned());
+            }
+            let entry = self.pending.entry(id.to_owned()).or_default();
+            if let Some(n) = name {
+                entry.tool_name = Some(n.to_owned());
+            }
+            if let Some(k) = kind {
+                entry.tool_kind = Some(k.to_owned());
+            }
+            if let Some(t) = title {
+                entry.title = Some(t.to_owned());
+            }
+            if let Some(c) = input_canonical {
+                entry.input_canonical = Some(c);
+            }
+            if let Some(d) = input_display {
+                entry.input_display = Some(d);
+            }
+            if !is_terminal {
+                return None;
+            }
+            let removed = self.pending.remove(id).unwrap_or_default();
+            if self.finalized.len() >= MAX_TRACKED_TOOL_CALLS
+                && let Some(oldest) = self.finalized_order.pop_front()
+            {
+                self.finalized.remove(&oldest);
+            }
+            if self.finalized.insert(id.to_owned()) {
+                self.finalized_order.push_back(id.to_owned());
+            }
+            removed
+        } else {
+            if !is_terminal {
+                return None;
+            }
+            PendingToolMeta {
+                tool_name: name.map(str::to_owned),
+                tool_kind: kind.map(str::to_owned),
+                title: title.map(str::to_owned),
+                input_canonical,
+                input_display,
+            }
+        };
+
+        let is_failure = status_is_fail || exit_code.is_some_and(|c| c != 0);
+        if !is_failure {
+            // Any successful (or non-failing) completed tool call represents progress (file
+            // edits, writes, reads, passing commands) and resets the failure streak.
+            if !status_is_cancelled {
+                self.last_failure_hash = None;
+                self.consecutive_failures = 0;
+            }
+            return None;
+        }
+
+        let tool_name = meta
+            .tool_name
+            .or_else(|| meta.tool_kind.clone())
+            .or_else(|| meta.title.clone())
+            .unwrap_or_else(|| "unknown_tool".to_owned());
+        let tool_kind = meta.tool_kind.unwrap_or_default();
+        let input_part = meta
+            .input_canonical
+            .or_else(|| meta.title.clone())
+            .unwrap_or_default();
+        let failure_marker = if let Some(code) = exit_code {
+            format!("exit={code}")
+        } else if let Some(st) = status_lower.as_deref() {
+            format!("status={st}")
+        } else {
+            "failed".to_owned()
+        };
+
+        let mut hasher = Sha256::new();
+        hasher.update(tool_name.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(tool_kind.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(input_part.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(failure_marker.as_bytes());
+        let sig_hash = crate::config::hex(&hasher.finalize());
+
+        if self.last_failure_hash.as_deref() == Some(sig_hash.as_str()) {
+            self.consecutive_failures += 1;
+        } else {
+            self.last_failure_hash = Some(sig_hash.clone());
+            self.consecutive_failures = 1;
+        }
+
+        if self.consecutive_failures >= self.threshold {
+            let display_input = meta
+                .input_display
+                .or(meta.title)
+                .map(|s| clip_guard_str(&s, 140));
+            let signature_summary = match display_input {
+                Some(inp) if !inp.is_empty() => format!("{tool_name}({inp}) [{failure_marker}]"),
+                _ => format!("{tool_name} [{failure_marker}]"),
+            };
+            let last_error = output_text
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .map(|s| clip_guard_str(&s, 240));
+            return Some(LoopGuardTrip {
+                consecutive_failures: self.consecutive_failures,
+                threshold: self.threshold,
+                tool_name,
+                signature_summary,
+                signature_hash: sig_hash[..16].to_owned(),
+                last_error,
+            });
+        }
+        None
+    }
+}
+
+/// Canonicalizes tool arguments for loop-signature comparison, stripping UI-only fields like
+/// `toolSummary` so cosmetic wording tweaks on identical retries do not evade detection.
+fn canonical_tool_args(val: &Value) -> String {
+    match val {
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map
+                .iter()
+                .filter(|(k, _)| k.as_str() != "toolSummary")
+                .collect();
+            entries.sort_by_key(|(a, _)| *a);
+            let mut out = String::from("{");
+            for (idx, (k, v)) in entries.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(k).unwrap_or_default());
+                out.push(':');
+                out.push_str(&canonical_json_value(v));
+            }
+            out.push('}');
+            out
+        }
+        other => canonical_json_value(other),
+    }
+}
+
+fn canonical_json_value(val: &Value) -> String {
+    match val {
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by_key(|(a, _)| *a);
+            let mut out = String::from("{");
+            for (idx, (k, v)) in entries.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(k).unwrap_or_default());
+                out.push(':');
+                out.push_str(&canonical_json_value(v));
+            }
+            out.push('}');
+            out
+        }
+        Value::Array(arr) => {
+            let mut out = String::from("[");
+            for (idx, v) in arr.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&canonical_json_value(v));
+            }
+            out.push(']');
+            out
+        }
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+fn display_tool_args(val: &Value) -> Option<String> {
+    if let Some(cmd) = val
+        .get("CommandLine")
+        .or_else(|| val.get("command"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(cmd.to_owned());
+    }
+    if let Some(path) = val
+        .get("Path")
+        .or_else(|| val.get("path"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(path.to_owned());
+    }
+    let canon = canonical_tool_args(val);
+    (canon != "{}" && !canon.is_empty()).then_some(canon)
+}
+
+fn extract_tool_output_for_guard(update: &Value) -> Option<String> {
+    if let Some(text) = extract_content_text(update)
+        && !text.trim().is_empty()
+    {
+        return Some(text);
+    }
+    if let Some(text) = update.get("content").and_then(Value::as_str)
+        && !text.trim().is_empty()
+    {
+        return Some(text.to_owned());
+    }
+    if let Some(raw_out) = update.get("rawOutput") {
+        if let Some(s) = raw_out.as_str()
+            && !s.trim().is_empty()
+        {
+            return Some(s.to_owned());
+        }
+        if !raw_out.is_null() {
+            return Some(serde_json::to_string(raw_out).unwrap_or_default());
+        }
+    }
+    update
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn parse_guard_command_exit_code(output: &str) -> Option<i32> {
+    const PREFIX: &str = "Command exited with code ";
+    for line in output.lines().take(5) {
+        if let Some(rest) = line.trim().strip_prefix(PREFIX) {
+            let digits: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '-')
+                .collect();
+            if let Ok(code) = digits.parse::<i32>() {
+                return Some(code);
+            }
+        }
+    }
+    None
+}
+
+fn clip_guard_str(s: &str, max_chars: usize) -> String {
+    let single_line = s.replace(['\r', '\n'], " ");
+    let trimmed = single_line.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_owned()
+    } else {
+        let clipped: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{clipped}…")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn terminate_turn_on_guard(
+    ctx: &SupervisorContext,
+    slot: &SessionSlot,
+    proc: &mut SpawnedProcess,
+    run_id: &str,
+    session_id: &str,
+    handle: &RunHandle,
+    pending_prompts: &mut VecDeque<SteerMessage>,
+    now: Timestamp,
+    outcome: &str,
+    reason: &str,
+    extra_transcript: Map<String, Value>,
+    mut extra_meta: BTreeMap<String, String>,
+) {
+    // Trail Rule record BEFORE cancelling/killing on watchdog or loop guard trip.
+    let _ = record_cancel_trail(&ctx.home, now, "acp", handle, reason, outcome, true);
+    record_dropped_prompts(ctx, slot, run_id, session_id, outcome, pending_prompts);
+    let cancel_notif = json!({
+        "jsonrpc": "2.0",
+        "method": "session/cancel",
+        "params": {
+            "sessionId": session_id,
+        }
+    });
+    let _ = write_json_line(&mut proc.stdin, &cancel_notif).await;
+    let _ = proc.stdin.shutdown().await;
+    let teardown = teardown_process_group(&mut proc.child, proc.pgid, ctx.cancel_grace).await;
+    let mut transcript_record = extra_transcript;
+    transcript_record.insert("event".to_owned(), json!(outcome));
+    transcript_record.insert("reason".to_owned(), json!(reason));
+    transcript_record.insert("teardown".to_owned(), json!(teardown));
+    let _ = ctx.transcripts.append(
+        run_id,
+        now,
+        "runner",
+        Some(session_id),
+        Value::Object(transcript_record),
+        true,
+    );
+    {
+        let mut shared = slot.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        extra_meta.insert("cause".to_owned(), outcome.to_owned());
+        extra_meta.insert("teardown".to_owned(), teardown.to_owned());
+        shared.push_event(now, RunEventKind::Error, reason, extra_meta);
+        shared.state = RunnerState::Failed;
+        shared.runnable = false;
+        shared.busy = false;
+        shared.pid = None;
+        shared.pgid = None;
+        shared.process_identity = None;
+        shared.detached_from_db = false;
+    }
+    let _ = ctx.local_db.update_local_run_runtime(
+        run_id,
+        LocalRunState::Failed,
+        None,
+        None,
+        None,
+        true,
+        now,
+    );
+}
+
 async fn run_supervisor(
     ctx: SupervisorContext,
     slot: Arc<SessionSlot>,
@@ -2371,8 +3010,14 @@ async fn run_supervisor(
 
     let mut in_flight_prompt_id: Option<u64> = Some(initial_prompt_id);
     let mut pending_prompts: VecDeque<SteerMessage> = VecDeque::new();
-    let mut turn_deadline: Option<std::pin::Pin<Box<tokio::time::Sleep>>> =
-        Some(Box::pin(tokio::time::sleep(ctx.turn_timeout)));
+    let mut watchdog = TurnWatchdog::new(ctx.idle_timeout, ctx.turn_timeout);
+    watchdog.start_turn((ctx.clock)());
+    let mut loop_guard = LoopGuard::new(ctx.loop_guard_threshold);
+    let mut idle_deadline: Option<std::pin::Pin<Box<tokio::time::Sleep>>> =
+        Some(Box::pin(tokio::time::sleep(ctx.idle_timeout)));
+    let mut turn_deadline: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = ctx
+        .turn_timeout
+        .map(|cap| Box::pin(tokio::time::sleep(cap)));
     let mut line_buf = String::new();
 
     loop {
@@ -2584,6 +3229,17 @@ async fn run_supervisor(
                             false,
                         );
 
+                        // Reset the inactivity watchdog on every valid JSON-RPC object received
+                        // from the ACP child so active long-running sessions never time out.
+                        if in_flight_prompt_id.is_some() && parsed.is_object() {
+                            watchdog.record_activity(now);
+                            if let Some(sleep) = idle_deadline.as_mut() {
+                                sleep
+                                    .as_mut()
+                                    .reset(tokio::time::Instant::now() + ctx.idle_timeout);
+                            }
+                        }
+
                         let method = parsed.get("method").and_then(Value::as_str);
                         let rpc_id = parsed.get("id").and_then(Value::as_u64);
 
@@ -2634,16 +3290,78 @@ async fn run_supervisor(
                                 && let Some(params) = parsed.get("params")
                             {
                                 let (kind, summary, meta) = normalize_session_update(params);
-                                let mut shared =
-                                    slot.shared.lock().unwrap_or_else(PoisonError::into_inner);
-                                shared.record_update_usage(params);
-                                shared.push_event(now, kind, summary, meta);
+                                {
+                                    let mut shared =
+                                        slot.shared.lock().unwrap_or_else(PoisonError::into_inner);
+                                    shared.record_update_usage(params);
+                                    shared.push_event(now, kind, summary, meta);
+                                }
+                                if in_flight_prompt_id.is_some()
+                                    && let Some(trip) = loop_guard.observe_session_update(params)
+                                {
+                                    let reason = format!(
+                                        "ACP loop guard tripped after {}/{} identical consecutive failing tool calls: {}",
+                                        trip.consecutive_failures,
+                                        trip.threshold,
+                                        trip.signature_summary
+                                    );
+                                    let mut extra = Map::new();
+                                    extra.insert(
+                                        "consecutive_failures".to_owned(),
+                                        json!(trip.consecutive_failures),
+                                    );
+                                    extra.insert("threshold".to_owned(), json!(trip.threshold));
+                                    extra.insert("tool_name".to_owned(), json!(trip.tool_name));
+                                    extra.insert(
+                                        "signature".to_owned(),
+                                        json!(trip.signature_summary),
+                                    );
+                                    extra.insert(
+                                        "signature_hash".to_owned(),
+                                        json!(trip.signature_hash),
+                                    );
+                                    if let Some(ref err_text) = trip.last_error {
+                                        extra.insert("last_error".to_owned(), json!(err_text));
+                                    }
+                                    let mut ev_meta = BTreeMap::new();
+                                    ev_meta.insert(
+                                        "consecutive_failures".to_owned(),
+                                        trip.consecutive_failures.to_string(),
+                                    );
+                                    ev_meta.insert(
+                                        "threshold".to_owned(),
+                                        trip.threshold.to_string(),
+                                    );
+                                    ev_meta.insert(
+                                        "signature_hash".to_owned(),
+                                        trip.signature_hash,
+                                    );
+                                    terminate_turn_on_guard(
+                                        &ctx,
+                                        &slot,
+                                        &mut proc,
+                                        &run_id,
+                                        &session_id,
+                                        &handle,
+                                        &mut pending_prompts,
+                                        now,
+                                        "loop_guard",
+                                        &reason,
+                                        extra,
+                                        ev_meta,
+                                    )
+                                    .await;
+                                    break;
+                                }
                             }
                         } else if let Some(resp_id) = rpc_id
                             && in_flight_prompt_id == Some(resp_id)
                         {
                             in_flight_prompt_id = None;
+                            idle_deadline = None;
                             turn_deadline = None;
+                            watchdog.finish_turn();
+                            loop_guard.reset();
                             if let Some(err_obj) = parsed.get("error") {
                                 let code =
                                     err_obj.get("code").and_then(Value::as_i64).unwrap_or(-1);
@@ -2748,11 +3466,15 @@ async fn run_supervisor(
                                 .is_ok()
                                 {
                                     ctx.transcripts.flush(&run_id);
-                                    in_flight_prompt_id = Some(id);
-                                    turn_deadline = Some(Box::pin(tokio::time::sleep(
-                                        ctx.turn_timeout,
-                                    )));
                                     let sent_at = (ctx.clock)();
+                                    in_flight_prompt_id = Some(id);
+                                    watchdog.start_turn(sent_at);
+                                    loop_guard.reset();
+                                    idle_deadline =
+                                        Some(Box::pin(tokio::time::sleep(ctx.idle_timeout)));
+                                    turn_deadline = ctx
+                                        .turn_timeout
+                                        .map(|cap| Box::pin(tokio::time::sleep(cap)));
                                     let mut shared = slot
                                         .shared
                                         .lock()
@@ -2873,11 +3595,15 @@ async fn run_supervisor(
                         {
                             Ok(()) => {
                                 ctx.transcripts.flush(&run_id);
-                                in_flight_prompt_id = Some(id);
-                                turn_deadline = Some(Box::pin(tokio::time::sleep(
-                                    ctx.turn_timeout,
-                                )));
                                 let now = (ctx.clock)();
+                                in_flight_prompt_id = Some(id);
+                                watchdog.start_turn(now);
+                                loop_guard.reset();
+                                idle_deadline =
+                                    Some(Box::pin(tokio::time::sleep(ctx.idle_timeout)));
+                                turn_deadline = ctx
+                                    .turn_timeout
+                                    .map(|cap| Box::pin(tokio::time::sleep(cap)));
                                 {
                                     let mut shared = slot
                                         .shared
@@ -3007,6 +3733,46 @@ async fn run_supervisor(
             }
 
             () = async {
+                if let Some(sleep) = idle_deadline.as_mut() {
+                    sleep.await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                let now = (ctx.clock)();
+                let timeout_ms = ctx.idle_timeout.as_millis();
+                let idle_elapsed_ms = watchdog
+                    .idle_elapsed(now)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(timeout_ms)
+                    .max(timeout_ms);
+                let reason = format!(
+                    "ACP stream idle for {idle_elapsed_ms}ms (exceeded {timeout_ms}ms idle timeout)"
+                );
+                let mut extra = Map::new();
+                extra.insert("idle_timeout_ms".to_owned(), json!(timeout_ms));
+                extra.insert("idle_elapsed_ms".to_owned(), json!(idle_elapsed_ms));
+                let mut ev_meta = BTreeMap::new();
+                ev_meta.insert("idle_timeout_ms".to_owned(), timeout_ms.to_string());
+                terminate_turn_on_guard(
+                    &ctx,
+                    &slot,
+                    &mut proc,
+                    &run_id,
+                    &session_id,
+                    &handle,
+                    &mut pending_prompts,
+                    now,
+                    "idle_timeout",
+                    &reason,
+                    extra,
+                    ev_meta,
+                )
+                .await;
+                break;
+            }
+
+            () = async {
                 if let Some(sleep) = turn_deadline.as_mut() {
                     sleep.await;
                 } else {
@@ -3014,73 +3780,30 @@ async fn run_supervisor(
                 }
             } => {
                 let now = (ctx.clock)();
-                let reason = format!(
-                    "ACP turn exceeded {}ms timeout",
-                    ctx.turn_timeout.as_millis()
-                );
-                // Trail Rule record BEFORE cancelling/killing on timeout.
-                let _ = record_cancel_trail(
-                    &ctx.home,
-                    now,
-                    "acp",
-                    &handle,
-                    &reason,
-                    "turn_timeout",
-                    true,
-                );
-                record_dropped_prompts(
+                let timeout_ms = ctx
+                    .turn_timeout
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                let reason = format!("ACP turn exceeded {timeout_ms}ms timeout");
+                let mut extra = Map::new();
+                extra.insert("turn_timeout_ms".to_owned(), json!(timeout_ms));
+                let mut ev_meta = BTreeMap::new();
+                ev_meta.insert("turn_timeout_ms".to_owned(), timeout_ms.to_string());
+                terminate_turn_on_guard(
                     &ctx,
                     &slot,
+                    &mut proc,
                     &run_id,
                     &session_id,
-                    "turn_timeout",
+                    &handle,
                     &mut pending_prompts,
-                );
-                let cancel_notif = json!({
-                    "jsonrpc": "2.0",
-                    "method": "session/cancel",
-                    "params": {
-                        "sessionId": session_id,
-                    }
-                });
-                let _ = write_json_line(&mut proc.stdin, &cancel_notif).await;
-                let _ = proc.stdin.shutdown().await;
-                let outcome =
-                    teardown_process_group(&mut proc.child, proc.pgid, ctx.cancel_grace).await;
-                let _ = ctx.transcripts.append(
-                    &run_id,
                     now,
-                    "runner",
-                    Some(&session_id),
-                    json!({
-                        "event": "turn_timeout",
-                        "reason": reason,
-                        "teardown": outcome,
-                    }),
-                    true,
-                );
-                {
-                    let mut shared = slot.shared.lock().unwrap_or_else(PoisonError::into_inner);
-                    let mut meta = BTreeMap::new();
-                    meta.insert("teardown".to_owned(), outcome.to_owned());
-                    shared.push_event(now, RunEventKind::Error, &reason, meta);
-                    shared.state = RunnerState::Failed;
-                    shared.runnable = false;
-                    shared.busy = false;
-                    shared.pid = None;
-                    shared.pgid = None;
-                    shared.process_identity = None;
-                    shared.detached_from_db = false;
-                }
-                let _ = ctx.local_db.update_local_run_runtime(
-                    &run_id,
-                    LocalRunState::Failed,
-                    None,
-                    None,
-                    None,
-                    true,
-                    now,
-                );
+                    "turn_timeout",
+                    &reason,
+                    extra,
+                    ev_meta,
+                )
+                .await;
                 break;
             }
         }
@@ -5517,5 +6240,257 @@ done
                 model_id: "gemini-4-neon-low".to_owned(),
             })
         );
+    }
+
+    #[test]
+    fn turn_watchdog_with_injectable_clock_allows_unbounded_active_sessions_and_trips_on_silence() {
+        let base: Timestamp = "2026-12-26T00:00:00Z".parse().unwrap();
+        let clock_state = Arc::new(Mutex::new(base));
+        let clock_reader = Arc::clone(&clock_state);
+        let clock: Clock = Arc::new(move || *clock_reader.lock().unwrap());
+        let advance = |secs: i64| {
+            let mut guard = clock_state.lock().unwrap();
+            *guard += chrono::TimeDelta::seconds(secs);
+        };
+
+        // Default mode: idle_timeout = 1800s (30m), turn_timeout = None (unbounded).
+        let mut wd = TurnWatchdog::new(Duration::from_secs(1800), None);
+        wd.start_turn((clock)());
+
+        // Simulate a 25-hour active session emitting stdout session/update activity every 10 minutes.
+        for _ in 0..(25 * 6) {
+            advance(600);
+            assert_eq!(
+                wd.check((clock)()),
+                None,
+                "active session with periodic activity must never time out"
+            );
+            wd.record_activity((clock)());
+        }
+        assert!(
+            wd.turn_elapsed((clock)()).unwrap() >= Duration::from_secs(25 * 3600),
+            "turn ran for 25h+"
+        );
+
+        // 29m59s of silence: still alive.
+        advance(1799);
+        assert_eq!(wd.check((clock)()), None);
+
+        // 30m00s of silence: trips IdleTimeout.
+        advance(1);
+        assert_eq!(
+            wd.check((clock)()),
+            Some(WatchdogTrip::IdleTimeout {
+                idle_elapsed: Duration::from_secs(1800),
+                idle_timeout: Duration::from_secs(1800),
+            })
+        );
+
+        // Finishing the turn disarms the watchdog.
+        wd.finish_turn();
+        advance(86_400);
+        assert_eq!(wd.check((clock)()), None);
+
+        // Explicit wall-clock override still trips TurnTimeout even under continuous activity.
+        let mut capped =
+            TurnWatchdog::new(Duration::from_secs(1800), Some(Duration::from_secs(900)));
+        capped.start_turn((clock)());
+        for _ in 0..8 {
+            advance(100);
+            capped.record_activity((clock)());
+            assert_eq!(capped.check((clock)()), None);
+        }
+        advance(100);
+        assert_eq!(
+            capped.check((clock)()),
+            Some(WatchdogTrip::TurnTimeout {
+                elapsed: Duration::from_secs(900),
+                turn_timeout: Duration::from_secs(900),
+            })
+        );
+    }
+
+    #[test]
+    fn loop_guard_trips_on_identical_failing_loop_and_ignores_non_tool_chatter() {
+        let mut guard = LoopGuard::new(DEFAULT_ACP_LOOP_GUARD_THRESHOLD);
+
+        for i in 1..=DEFAULT_ACP_LOOP_GUARD_THRESHOLD {
+            // Intervening thoughts and usage updates must not reset the failure streak.
+            assert_eq!(
+                guard.observe_session_update(&json!({
+                    "update": {
+                        "sessionUpdate": "agent_thought_chunk",
+                        "content": { "type": "text", "text": format!("Retrying attempt {i}") }
+                    }
+                })),
+                None
+            );
+            assert_eq!(
+                guard.observe_session_update(&json!({
+                    "update": {
+                        "sessionUpdate": "usage_update",
+                        "used": i * 1000,
+                        "size": 1048576
+                    }
+                })),
+                None
+            );
+
+            // Start of failing tool call (cosmetic toolSummary changes every time).
+            assert_eq!(
+                guard.observe_session_update(&json!({
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": format!("tc-{i}"),
+                        "name": "run_command",
+                        "kind": "execute",
+                        "status": "in_progress",
+                        "args": {
+                            "CommandLine": "cargo test -p board",
+                            "toolSummary": format!("Run tests attempt {i}")
+                        }
+                    }
+                })),
+                None
+            );
+
+            // Antigravity-style failing command (status=completed with non-zero exit code).
+            let res = guard.observe_session_update(&json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": format!("tc-{i}"),
+                    "status": "completed",
+                    "content": [{
+                        "type": "content",
+                        "content": { "type": "text", "text": "Command exited with code 101\nerror[E0308]: mismatched types" }
+                    }]
+                }
+            }));
+
+            // Duplicate trailing update for the same toolCallId must never double-count.
+            if i < DEFAULT_ACP_LOOP_GUARD_THRESHOLD {
+                assert_eq!(res, None, "must not trip at attempt {i}");
+                assert_eq!(guard.consecutive_failures(), i);
+                assert_eq!(
+                    guard.observe_session_update(&json!({
+                        "update": {
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": format!("tc-{i}"),
+                            "status": "completed",
+                            "content": [{ "type": "text", "text": "Command exited with code 101" }]
+                        }
+                    })),
+                    None
+                );
+                assert_eq!(guard.consecutive_failures(), i);
+            } else {
+                let trip = res.expect("must trip on 12th identical consecutive failure");
+                assert_eq!(trip.consecutive_failures, DEFAULT_ACP_LOOP_GUARD_THRESHOLD);
+                assert_eq!(trip.threshold, DEFAULT_ACP_LOOP_GUARD_THRESHOLD);
+                assert_eq!(trip.tool_name, "run_command");
+                assert!(trip.signature_summary.contains("cargo test -p board"));
+                assert!(trip.signature_summary.contains("exit=101"));
+                assert!(
+                    trip.last_error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("mismatched types"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn loop_guard_never_false_triggers_on_edit_test_cycles_or_varied_failures() {
+        let mut guard = LoopGuard::new(DEFAULT_ACP_LOOP_GUARD_THRESHOLD);
+
+        // 30 normal edit -> failing test cycles: intervening successful edit resets streak every time.
+        for i in 1..=30 {
+            assert_eq!(
+                guard.observe_session_update(&json!({
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": format!("edit-{i}"),
+                        "name": "edit_file",
+                        "kind": "edit",
+                        "status": "in_progress",
+                        "args": { "Path": "src/lib.rs", "Target": "a", "Replacement": "b" }
+                    }
+                })),
+                None
+            );
+            assert_eq!(
+                guard.observe_session_update(&json!({
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": format!("edit-{i}"),
+                        "status": "completed",
+                        "content": [{ "type": "diff", "path": "src/lib.rs", "oldText": "a", "newText": "b" }]
+                    }
+                })),
+                None
+            );
+            assert_eq!(guard.consecutive_failures(), 0);
+
+            assert_eq!(
+                guard.observe_session_update(&json!({
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": format!("test-{i}"),
+                        "name": "run_command",
+                        "kind": "execute",
+                        "status": "in_progress",
+                        "args": { "CommandLine": "cargo test -p board" }
+                    }
+                })),
+                None
+            );
+            assert_eq!(
+                guard.observe_session_update(&json!({
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": format!("test-{i}"),
+                        "status": "failed",
+                        "content": [{ "type": "text", "text": "test failed" }]
+                    }
+                })),
+                None
+            );
+            assert_eq!(guard.consecutive_failures(), 1);
+        }
+
+        // 20 consecutive failures with DIFFERENT commands/args must not trip either.
+        for i in 1..=20 {
+            assert_eq!(
+                guard.observe_session_update(&json!({
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": format!("diff-{i}"),
+                        "name": "run_command",
+                        "kind": "execute",
+                        "status": "failed",
+                        "args": { "CommandLine": format!("cargo test case_{i}") }
+                    }
+                })),
+                None
+            );
+            assert_eq!(guard.consecutive_failures(), 1);
+        }
+
+        // Disabled guard (threshold = 0) never trips.
+        let mut disabled = LoopGuard::new(0);
+        for i in 1..=25 {
+            assert_eq!(
+                disabled.observe_session_update(&json!({
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": format!("dis-{i}"),
+                        "name": "run_command",
+                        "status": "failed",
+                        "args": { "CommandLine": "false" }
+                    }
+                })),
+                None
+            );
+        }
     }
 }
