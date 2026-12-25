@@ -96,11 +96,13 @@ function tryStat(path: string): Stats | null {
   }
 }
 
-function tryUnlink(path: string): void {
+function tryUnlink(path: string): boolean {
   try {
     unlinkSync(path);
+    return true;
   } catch (error) {
-    if (errnoCode(error) !== "ENOENT") throw error;
+    if (errnoCode(error) === "ENOENT") return false;
+    throw error;
   }
 }
 
@@ -124,6 +126,10 @@ export function stampFilePath(webDir: string): string {
 
 export function lockFilePath(webDir: string): string {
   return join(webDir, LOCK_FILENAME);
+}
+
+export function reapFilePath(webDir: string): string {
+  return join(webDir, REAP_FILENAME);
 }
 
 export function hashLockfile(lockPath: string): string {
@@ -235,6 +241,7 @@ function isLockStale(
 /**
  * Reap a stale lock file under a short-lived `.reap` sentinel so two waiters seeing the
  * same dead PID cannot race and delete a freshly acquired lock.
+ * Returns true if `lockPath` was unlinked.
  */
 function tryReapStaleLock(
   lockPath: string,
@@ -242,7 +249,7 @@ function tryReapStaleLock(
   observedPid: number | null,
   emptyLockGraceMs: number,
   isPidAlive: (pid: number) => boolean,
-): void {
+): boolean {
   let reapFd: number;
   try {
     reapFd = openSync(reapPath, "wx");
@@ -253,15 +260,16 @@ function tryReapStaleLock(
     if (reapStat && Date.now() - reapStat.mtimeMs >= reapGraceMs) {
       tryUnlink(reapPath);
     }
-    return;
+    return false;
   }
   closeSync(reapFd);
 
   try {
     const current = isLockStale(lockPath, emptyLockGraceMs, isPidAlive);
     if (current.stale && current.pid === observedPid) {
-      tryUnlink(lockPath);
+      return tryUnlink(lockPath);
     }
+    return false;
   } finally {
     tryUnlink(reapPath);
   }
@@ -275,7 +283,7 @@ async function acquireLock(
   isPidAlive: (pid: number) => boolean,
 ): Promise<() => void> {
   const lockPath = lockFilePath(webDir);
-  const reapPath = join(webDir, REAP_FILENAME);
+  const reapPath = reapFilePath(webDir);
   const deadline = Date.now() + lockTimeoutMs;
 
   while (true) {
@@ -300,8 +308,10 @@ async function acquireLock(
 
     const state = isLockStale(lockPath, emptyLockGraceMs, isPidAlive);
     if (state.stale) {
-      tryReapStaleLock(lockPath, reapPath, state.pid, emptyLockGraceMs, isPidAlive);
-      continue;
+      const reaped = tryReapStaleLock(lockPath, reapPath, state.pid, emptyLockGraceMs, isPidAlive);
+      if (reaped && Date.now() < deadline) {
+        continue;
+      }
     }
 
     if (Date.now() >= deadline) {
