@@ -383,13 +383,17 @@ pub enum Command {
         #[arg(long, default_value = "note", value_parser = enum_arg_hiding::<NoteKind>(&["feedback"]))]
         kind: NoteKind,
     },
-    /// Show your handoff, or replace it with --now and --next. Handoffs are per-agent, not per-task.
+    /// Show your handoff, or replace it with --now and --next. Handoffs are per-agent, not
+    /// per-board or per-task.
     Handoff {
         /// Ignored optional `set` alias and/or task id; validated by `parse_handoff_args` so
         /// `board handoff set [TASK] --now ... --next ...` works and invalid or extra positionals
         /// report a clear per-agent handoff error.
         #[arg(value_name = "ARGS", hide = true)]
         args: Vec<String>,
+        /// Ignored: handoffs are per-agent, not per-board.
+        #[arg(long, hide = true)]
+        board: Option<BoardSlug>,
         #[arg(long, requires = "next", allow_hyphen_values = true, help = at_most(
             &format!("Where the work stands. Aim for about {HANDOFF_NOW_AIM_CHARS} characters"),
             limits().handoff_now_max(),
@@ -2388,23 +2392,32 @@ async fn dispatch(cli: Cli) -> Result<()> {
         } => ops::task_note(&ctx()?, &id, kind, text).await?,
         Command::Handoff {
             args,
+            board,
             now,
             next,
             blockers,
             of,
         } => {
             let task = parse_handoff_args(&args, now.is_some() && next.is_some())?;
-            if let Some(task) = task {
-                if now.is_some() || of.is_some() {
-                    eprintln!(
-                        "board: note: handoffs are per-agent, not per-task; ignoring task id {task}"
-                    );
-                } else {
-                    eprintln!(
-                        "board: note: handoffs are per-agent, not per-task; ignoring task id {task} \
-                         (pass --of <agent> to show another agent's handoff)"
-                    );
-                }
+            let of_hint = if now.is_none() && of.is_none() {
+                " (pass --of <agent> to show another agent's handoff)"
+            } else {
+                ""
+            };
+            match (board, task) {
+                (Some(board), Some(task)) => eprintln!(
+                    "board: note: handoffs are per-agent, not per-board or per-task; \
+                     ignoring --board {board} and task id {task}{of_hint}"
+                ),
+                (Some(board), None) => eprintln!(
+                    "board: note: handoffs are per-agent, not per-board; \
+                     ignoring --board {board}{of_hint}"
+                ),
+                (None, Some(task)) => eprintln!(
+                    "board: note: handoffs are per-agent, not per-task; \
+                     ignoring task id {task}{of_hint}"
+                ),
+                (None, None) => {}
             }
             match (now, next) {
                 (Some(now), Some(next)) => ops::handoff_set(&ctx()?, now, next, blockers).await?,
@@ -3751,6 +3764,7 @@ mod tests {
         for bad in [
             &["board", "handoff", "set"][..],
             &["board", "handoff", "set", "factory-12"],
+            &["board", "handoff", "set", "--board", "factory"],
             &["board", "handoff", "set", "--of", "t3:7f3a"],
             &["board", "handoff", "not-a-task"],
             &["board", "handoff", "t3:7f3a"],
@@ -3800,6 +3814,71 @@ mod tests {
                 "{bad:?}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn handoff_parses_ignored_board_flag_without_misleading_tip() {
+        for (argv, expected_board, expected_task) in [
+            (
+                &["board", "handoff", "--board", "factory"][..],
+                "factory",
+                None,
+            ),
+            (
+                &[
+                    "board", "handoff", "--board", "factory", "--now", "editing", "--next", "test",
+                ][..],
+                "factory",
+                None,
+            ),
+            (
+                &[
+                    "board", "handoff", "set", "--board", "factory", "--now", "editing", "--next",
+                    "test",
+                ][..],
+                "factory",
+                None,
+            ),
+            (
+                &["board", "handoff", "--board", "factory", "--of", "t3:7f3a"][..],
+                "factory",
+                None,
+            ),
+            (
+                &["board", "handoff", "--board", "factory", "factory-12"][..],
+                "factory",
+                Some("factory-12"),
+            ),
+        ] {
+            let cli = Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            assert!(cli.command.check_cli_guards().is_ok(), "{argv:?}");
+            let Command::Handoff {
+                args,
+                board,
+                now,
+                next,
+                ..
+            } = cli.command
+            else {
+                panic!("expected handoff");
+            };
+            assert_eq!(
+                board.as_ref().map(BoardSlug::as_str),
+                Some(expected_board),
+                "{argv:?}"
+            );
+            let task = parse_handoff_args(&args, now.is_some() && next.is_some()).unwrap();
+            assert_eq!(task.as_ref().map(TaskId::as_str), expected_task, "{argv:?}");
+        }
+
+        // Missing value for `--board` must not emit clap's misleading `-- --board` tip.
+        let missing = Cli::try_parse_from(["board", "handoff", "--board"])
+            .unwrap_err()
+            .to_string();
+        assert!(!missing.contains("-- --board"), "{missing}");
+
+        // Invalid board slug is rejected at the CLI boundary.
+        assert!(Cli::try_parse_from(["board", "handoff", "--board", "BAD SLUG"]).is_err());
     }
 
     #[test]

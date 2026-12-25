@@ -6072,6 +6072,120 @@ fn handoff_accepts_set_alias_and_reports_per_agent_errors_for_invalid_positional
 }
 
 #[test]
+fn handoff_ignores_board_flag_with_per_agent_note() {
+    let e = env();
+    let path = format!("/v1/agents/{}/handoff", enc(ME));
+    let other_path = format!("/v1/agents/{}/handoff", enc("t3:7f3a"));
+    let handoff = Handoff {
+        agent: ME.parse().unwrap(),
+        now: "working on cli".into(),
+        next: "run tests".into(),
+        blockers: "".into(),
+        updated_at: at(),
+        last_change_at: Some(at()),
+        version: 1,
+    };
+    let other_handoff = Handoff {
+        agent: "t3:7f3a".parse().unwrap(),
+        now: "other work".into(),
+        next: "ship".into(),
+        blockers: "".into(),
+        updated_at: at(),
+        last_change_at: Some(at()),
+        version: 2,
+    };
+    e.stub.on(&format!("GET {path}"), &handoff);
+    e.stub.on(&format!("PUT {path}"), &handoff);
+    e.stub.on(&format!("GET {other_path}"), &other_handoff);
+
+    // `board handoff --board <slug>` shows the caller's handoff and prints a stderr note that
+    // handoffs are per-agent, not per-board (never clap's misleading `-- --board` tip).
+    let out = e.run(&["handoff", "--board", "agent-board"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("working on cli"), "{}", stdout(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("per-agent")
+            && err.contains("--board agent-board")
+            && err.contains("--of <agent>")
+            && !err.contains("-- --board"),
+        "{err}"
+    );
+
+    // With `--json`, stdout stays valid JSON while the note goes to stderr.
+    let out = e.run(&["handoff", "--board", "agent-board", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let parsed: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(parsed["now"], "working on cli");
+    let err = stderr(&out);
+    assert!(
+        err.contains("per-agent") && err.contains("--board agent-board"),
+        "{err}"
+    );
+
+    // With `--of <agent>`, `--board` is ignored without repeating the `--of <agent>` hint.
+    let out = e.run(&["handoff", "--board", "agent-board", "--of", "t3:7f3a"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("other work"), "{}", stdout(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("per-agent")
+            && err.contains("--board agent-board")
+            && !err.contains("--of <agent>"),
+        "{err}"
+    );
+
+    // Setting a handoff with `--board` (with or without `set`) saves the per-agent handoff and
+    // prints the stderr note.
+    let out = e.run(&[
+        "handoff",
+        "set",
+        "--board",
+        "agent-board",
+        "--now",
+        "working on cli",
+        "--next",
+        "run tests",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("handoff saved (version 1)"),
+        "{}",
+        stdout(&out)
+    );
+    let err = stderr(&out);
+    assert!(
+        err.contains("per-agent")
+            && err.contains("--board agent-board")
+            && !err.contains("--of <agent>"),
+        "{err}"
+    );
+
+    // Passing both `--board` and a positional task id combines both in one stderr note.
+    let out = e.run(&["handoff", "--board", "agent-board", "agent-board-979"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("per-agent")
+            && err.contains("--board agent-board")
+            && err.contains("agent-board-979"),
+        "{err}"
+    );
+
+    // `board handoff set --board <slug>` without `--now`/`--next` still fails locally before any
+    // request.
+    let before = e.stub.requests().len();
+    let out = e.run(&["handoff", "set", "--board", "agent-board"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("per-agent") && err.contains("--now") && err.contains("--next"),
+        "{err}"
+    );
+    assert_eq!(e.stub.requests().len(), before);
+}
+
+#[test]
 fn feedback_guards_bare_subcommand_words_and_allows_explicit_reports() {
     let e = env();
     let item = task_fixture("board-feedback-1", "list");
