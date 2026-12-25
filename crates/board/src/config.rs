@@ -612,10 +612,15 @@ fn opt_positive_u32<'de, D: serde::Deserializer<'de>>(
 /// Adaptive reasoning-effort tier selected for a `RunKind::Review` judge run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReviewEffort {
-    /// Substantive code PRs (`s`/`m`/`l`, unknown-size code PRs, or security-sensitive diffs).
+    /// Tier 3: substantive code PRs (`s`/`m`/`l`, unknown-size code PRs, or
+    /// security/hook/scheduler/migration/deploy diffs).
     High,
-    /// Lighter reviews: `after-merge` verification, docs/prompt-only diffs, or non-security `xs` PRs.
+    /// Tier 2: `after-merge` verification, or retries on `xs`/docs PRs that already have a
+    /// prior `review: fail` or open finding note.
     Medium,
+    /// Tier 1: non-security `xs` or docs/prompt-only PRs that missed a Tier 0 deterministic
+    /// gate and have no prior `review: fail` or open finding note.
+    Low,
 }
 
 /// Optional per-kind judge model overrides in `config.toml` (`[judge_models.<kind>]`).
@@ -941,18 +946,29 @@ impl Config {
     ///      `"very_high"`) to `"medium"`, without upgrading lower configured levels (`"low"`,
     ///      `"minimal"`, etc.). When running on `"acp"`, also overrides a high or omitted
     ///      `thought_level`/`effort` down to `"medium"` so ACP defaults do not stay `"high"`.
+    /// - For [`ReviewEffort::Low`] with adaptive effort enabled:
+    ///   1. Uses `[judge_models.review_light]` (with a `"low"` reasoning floor applied so a
+    ///      `"medium"`/`"high"` or omitted ACP reasoning tier downgrades to `"low"` without
+    ///      upgrading lower levels) when configured.
+    ///   2. Otherwise clones the standard review model (or ACP runner model on `"acp"`) and
+    ///      downgrades `"medium"`/`"high"`/omitted ACP reasoning options to `"low"`.
     pub fn model_for_review(&self, effort: ReviewEffort, runner_kind: &str) -> Option<ThreadModel> {
         if effort == ReviewEffort::High || !self.adaptive_review_effort() {
             return self.model_for_judge(JudgeKind::Review).cloned();
         }
         if let Some(light) = &self.judge_models.review_light {
-            return Some(light.clone());
+            return match effort {
+                ReviewEffort::Medium => Some(light.clone()),
+                ReviewEffort::Low => self.apply_lighter_tier(Some(light), "low", runner_kind),
+                ReviewEffort::High => unreachable!(),
+            };
         }
-        self.apply_lighter_tier(
-            self.model_for_judge(JudgeKind::Review),
-            "medium",
-            runner_kind,
-        )
+        let floor = match effort {
+            ReviewEffort::Low => "low",
+            ReviewEffort::Medium => "medium",
+            ReviewEffort::High => unreachable!(),
+        };
+        self.apply_lighter_tier(self.model_for_judge(JudgeKind::Review), floor, runner_kind)
     }
 
     /// Runner-aware tiered model selection for a judge of `kind`.
@@ -1909,6 +1925,156 @@ model = "gemini-4-neon"
                 .map(String::as_str),
             Some("medium")
         );
+        assert_eq!(
+            acp_unset
+                .model_for_review(ReviewEffort::Low, "acp")
+                .unwrap()
+                .options
+                .get("thought_level")
+                .map(String::as_str),
+            Some("low")
+        );
+    }
+
+    #[test]
+    fn review_effort_low_downgrades_high_and_medium_honors_opt_out_and_review_light() {
+        let cfg: Config = toml::from_str(
+            r#"
+[judge_models.review]
+provider = "antigravity"
+model = "gemini-4-neon"
+options = { thought_level = "high", verbosity = "low" }
+"#,
+        )
+        .unwrap();
+        let low = cfg.model_for_review(ReviewEffort::Low, "acp").unwrap();
+        assert_eq!(
+            low.options.get("thought_level").map(String::as_str),
+            Some("low")
+        );
+        assert_eq!(
+            low.options.get("verbosity").map(String::as_str),
+            Some("low"),
+            "sibling options must be preserved on Low"
+        );
+
+        // Medium review config also downgrades to "low" for ReviewEffort::Low, while
+        // preserving "minimal" (never upgrading).
+        let med_cfg: Config = toml::from_str(
+            r#"
+[judge_models.review]
+provider = "claude-agents"
+model = "claude-opus"
+options = { effort = "medium" }
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            med_cfg
+                .model_for_review(ReviewEffort::Low, "t3")
+                .unwrap()
+                .options
+                .get("effort")
+                .map(String::as_str),
+            Some("low")
+        );
+
+        let min_cfg: Config = toml::from_str(
+            r#"
+[judge_models.review]
+provider = "antigravity"
+model = "gemini-4-neon"
+options = { thought_level = "minimal" }
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            min_cfg
+                .model_for_review(ReviewEffort::Low, "acp")
+                .unwrap()
+                .options
+                .get("thought_level")
+                .map(String::as_str),
+            Some("minimal")
+        );
+
+        // [judge_models.review_light] with "medium" stays "medium" for ReviewEffort::Medium
+        // and downgrades to "low" for ReviewEffort::Low.
+        let light_med_cfg: Config = toml::from_str(
+            r#"
+[judge_models.review]
+provider = "antigravity"
+model = "gemini-4-neon"
+options = { thought_level = "high" }
+
+[judge_models.review_light]
+provider = "antigravity"
+model = "gemini-4-neon"
+options = { thought_level = "medium" }
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            light_med_cfg
+                .model_for_review(ReviewEffort::Medium, "acp")
+                .unwrap()
+                .options
+                .get("thought_level")
+                .map(String::as_str),
+            Some("medium")
+        );
+        assert_eq!(
+            light_med_cfg
+                .model_for_review(ReviewEffort::Low, "acp")
+                .unwrap()
+                .options
+                .get("thought_level")
+                .map(String::as_str),
+            Some("low")
+        );
+
+        // Opt-out (`adaptive_review_effort = false`) preserves [judge_models.review] even for Low.
+        let opt_out: Config = toml::from_str(
+            r#"
+adaptive_review_effort = false
+
+[judge_models.review]
+provider = "antigravity"
+model = "gemini-4-neon"
+options = { thought_level = "high" }
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            opt_out
+                .model_for_review(ReviewEffort::Low, "acp")
+                .unwrap()
+                .options
+                .get("thought_level")
+                .map(String::as_str),
+            Some("high")
+        );
+
+        // ACP-only host synthesizes thought_level = "low" on acp, never on t3.
+        let acp_only: Config = toml::from_str(
+            r#"
+[acp_runner]
+bin = "/bin/sh"
+model = "gemini-4-neon"
+options = { thought_level = "medium" }
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            acp_only
+                .model_for_review(ReviewEffort::Low, "acp")
+                .unwrap()
+                .options
+                .get("thought_level")
+                .map(String::as_str),
+            Some("low")
+        );
+        assert_eq!(acp_only.model_for_review(ReviewEffort::Low, "t3"), None);
     }
 
     #[test]

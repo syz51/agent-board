@@ -28,6 +28,10 @@ pub struct PullRequest {
     /// The commit that merged it.
     pub merge_commit: Option<String>,
     pub merge_state: MergeState,
+    /// `true` when GitHub reports an open draft PR as `mergeable == "MERGEABLE"` and
+    /// `mergeStateStatus == "DRAFT"` (not `BLOCKED`, `BEHIND`, `DIRTY`, or `UNKNOWN`),
+    /// meaning only draft status holds merge.
+    pub draft_mergeable: bool,
     pub review_decision: ReviewDecision,
     pub checks: Checks,
     /// Check names that explicitly succeeded (`SUCCESS`) on `head_oid`; empty when no
@@ -758,7 +762,9 @@ fn parse_pull_request_classified(
         other => bail!("gh pr view gave the state {other:?}"),
     };
     let draft = value["isDraft"].as_bool().unwrap_or(false);
-    let merge_state = match (text("mergeable"), text("mergeStateStatus")) {
+    let mergeable = text("mergeable");
+    let merge_state_status = text("mergeStateStatus");
+    let merge_state = match (mergeable, merge_state_status) {
         ("CONFLICTING", _) | (_, "DIRTY") => MergeState::Conflict,
         (_, "BEHIND") => MergeState::Behind,
         // UNSTABLE: mergeable, with a check that is not required failing or pending; the
@@ -769,6 +775,7 @@ fn parse_pull_request_classified(
         (_, "UNKNOWN") | ("UNKNOWN", "") if !draft => MergeState::Unknown,
         _ => MergeState::Waits,
     };
+    let draft_mergeable = draft && mergeable == "MERGEABLE" && merge_state_status == "DRAFT";
     let review_decision = match text("reviewDecision") {
         "APPROVED" => ReviewDecision::Approved,
         "REVIEW_REQUIRED" => ReviewDecision::ReviewRequired,
@@ -793,6 +800,7 @@ fn parse_pull_request_classified(
             cross_repository: value["isCrossRepository"].as_bool().unwrap_or(false),
             merge_commit: value["mergeCommit"]["oid"].as_str().map(str::to_owned),
             merge_state,
+            draft_mergeable,
             review_decision,
             checks: classified.checks,
             passed_checks: classified.passed_checks,
@@ -1285,6 +1293,28 @@ mod tests {
             state(json!({"mergeStateStatus": "UNSTABLE"})),
             MergeState::Clean
         );
+
+        let draft_mergeable = |extra| parse_pull_request(&view(extra)).unwrap().draft_mergeable;
+        assert!(draft_mergeable(json!({
+            "isDraft": true,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "DRAFT"
+        })));
+        assert!(!draft_mergeable(json!({
+            "isDraft": true,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "BLOCKED"
+        })));
+        assert!(!draft_mergeable(json!({
+            "isDraft": true,
+            "mergeable": "UNKNOWN",
+            "mergeStateStatus": "DRAFT"
+        })));
+        assert!(!draft_mergeable(json!({
+            "isDraft": false,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN"
+        })));
     }
 
     #[test]
