@@ -1502,6 +1502,48 @@ pub(super) const WORKER_NOTE_BRANCH: &str =
 /// Prefix when the dispatcher's worker-start note has no worktree branch (in-place worker).
 pub(super) const WORKER_NOTE_IN_PLACE: &str =
     "note: the dispatcher started a worker for this task: ";
+/// Prefix of the Trail Rule note written on a task when a forced daemon shutdown interrupts
+/// an in-flight managed ACP run.
+pub(super) const FORCED_SHUTDOWN_TRAIL_PREFIX: &str = "trail: forced shutdown interrupted";
+
+/// Prepared worktree spec plus any deterministically detected prior pushed branch/PR work
+/// for a resumed worker run.
+struct PreparedWorkerWorktree {
+    worktree: crate::t3::NewWorktree,
+    prior_work: Option<prepack::PriorWorkerWork>,
+}
+
+fn run_kind_label(kind: RunKind) -> &'static str {
+    match kind {
+        RunKind::Worker => "worker",
+        RunKind::Review => "review",
+        RunKind::Verdict => "verdict",
+        RunKind::Goal => "goal",
+        RunKind::Curate => "curate",
+        RunKind::Triage => "triage",
+        RunKind::Merge => "merge",
+        RunKind::Housekeeping => "housekeeping",
+        RunKind::Command => "command",
+        RunKind::Interactive => "interactive",
+        RunKind::Unknown => "unknown",
+    }
+}
+
+fn run_state_label(state: RunState) -> &'static str {
+    match state {
+        RunState::Queued => "queued",
+        RunState::Leased => "leased",
+        RunState::Starting => "starting",
+        RunState::Running => "running",
+        RunState::WaitingExternal => "waiting_external",
+        RunState::Succeeded => "succeeded",
+        RunState::Failed => "failed",
+        RunState::Preempted => "preempted",
+        RunState::Orphaned => "orphaned",
+        RunState::Cancelled => "cancelled",
+        RunState::Unknown => "unknown",
+    }
+}
 
 /// The last line of a wake-up message, before its marker. The lines above it name what
 /// changed, and the agent's prompt hook adds the board delta (alerts and changed counts) to
@@ -5379,17 +5421,22 @@ impl<T: T3 + 'static> Daemon<T> {
                     .ctx
                     .config
                     .base_branch(&board.slug, repo_key.as_deref());
-                let wt = self
+                let prepared = self
                     .prepare_worker_worktree(
                         board,
                         task_detail,
                         task_id,
+                        Some(run_id),
                         &project,
                         base_branch,
                         now,
                     )
                     .await
                     .context("preparing worker worktree")?;
+                let (wt, prior_work) = match prepared {
+                    Some(p) => (Some(p.worktree), p.prior_work),
+                    None => (None, None),
+                };
                 let title = claimed.run.title.clone().unwrap_or_else(|| {
                     task_detail
                         .as_ref()
@@ -5409,10 +5456,19 @@ impl<T: T3 + 'static> Daemon<T> {
                             &mut base,
                             board.deploy_mode,
                         );
-                        let prepacked = prepack::format_worker_context(
+                        if let Some(ref pw) = prior_work {
+                            crate::brief::append_worker_resume_assignment(
+                                &mut base,
+                                Some(&pw.branch),
+                                pw.pr_url.as_deref(),
+                                pw.worktree_based_on_prior,
+                            );
+                        }
+                        let prepacked = prepack::format_worker_context_with_prior(
                             detail,
                             wt.as_ref().map(|w| w.branch.as_str()),
                             repo_key.as_deref(),
+                            prior_work.as_ref(),
                         );
                         crate::brief::append_prepacked_context(base, &prepacked)
                     }
@@ -5432,6 +5488,14 @@ impl<T: T3 + 'static> Daemon<T> {
                             &mut base,
                             board.deploy_mode,
                         );
+                        if let Some(ref pw) = prior_work {
+                            crate::brief::append_worker_resume_assignment(
+                                &mut base,
+                                Some(&pw.branch),
+                                pw.pr_url.as_deref(),
+                                pw.worktree_based_on_prior,
+                            );
+                        }
                         base
                     }
                 };
@@ -6550,16 +6614,18 @@ impl<T: T3 + 'static> Daemon<T> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn prepare_worker_worktree(
         &self,
         board: &Board,
         detail: Option<&board_proto::TaskDetail>,
         task_id: &TaskId,
+        current_run_id: Option<&RunId>,
         project: &Path,
         base_branch: Option<&str>,
         now: Timestamp,
-    ) -> Result<Option<crate::t3::NewWorktree>> {
-        use crate::worktree::WorkerTarget;
+    ) -> Result<Option<PreparedWorkerWorktree>> {
+        use crate::worktree::{WorkerBase, WorkerTarget};
         if !crate::worktree::is_repo_top(project).await? {
             return Ok(None);
         }
@@ -6568,9 +6634,36 @@ impl<T: T3 + 'static> Daemon<T> {
             TaskBranches(Vec<String>),
             None,
         }
+        let no_code = detail.is_some_and(|d| judges::noted_pr_none(d, &board.repos));
+
+        // Only query prior managed worker runs when the task already has prior run/claim
+        // history or dispatcher notes, keeping clean first-run tasks at zero extra API calls.
+        let has_prior_activity = detail.is_some_and(|d| {
+            d.history.iter().any(|e| {
+                matches!(
+                    e.event_type,
+                    EventType::RunCreated
+                        | EventType::RunUpdated
+                        | EventType::RunOrphaned
+                        | EventType::RunCancelled
+                        | EventType::TaskClaimed
+                )
+            }) || d.notes.iter().any(|n| {
+                n.agent.source() == AgentSource::Dispatch
+                    && (n.text.starts_with(WORKER_NOTE_PREFIX)
+                        || n.text.starts_with(FORCED_SHUTDOWN_TRAIL_PREFIX))
+            })
+        });
+        let (prior_run_branches, prior_run_summary) = if !no_code && has_prior_activity {
+            self.prior_interrupted_worker_runs(task_id, current_run_id)
+                .await
+        } else {
+            (Vec::new(), None)
+        };
+
+        let mut resolved_open_pr: Option<crate::gh::PullRequest> = None;
         let owned_target = match detail {
             Some(detail) => {
-                let no_code = judges::noted_pr_none(detail, &board.repos);
                 let pr_candidates = if no_code {
                     Vec::new()
                 } else {
@@ -6590,7 +6683,9 @@ impl<T: T3 + 'static> Daemon<T> {
                             && !view.cross_repository
                             && crate::worktree::valid_branch_name(&view.head_ref)
                         {
-                            OwnedTarget::PullRequest(view.head_ref)
+                            let head_ref = view.head_ref.clone();
+                            resolved_open_pr = Some(view);
+                            OwnedTarget::PullRequest(head_ref)
                         } else {
                             tracing::debug!(
                                 "{task_id}: ignoring PR {pr_url} for worker base \
@@ -6611,17 +6706,41 @@ impl<T: T3 + 'static> Daemon<T> {
                     }
                     judges::ResolvedTaskPr::None if !no_code => {
                         let mut candidates = Vec::new();
-                        match judges::noted_worker_branch(detail) {
-                            Some(Some(branch)) => {
+                        let push_unique = |candidates: &mut Vec<String>, branch: String| {
+                            if crate::worktree::valid_branch_name(&branch)
+                                && !candidates.contains(&branch)
+                            {
                                 candidates.push(branch);
-                                let canonical = crate::worktree::worker_branch(task_id);
-                                if candidates[0] != canonical {
-                                    candidates.push(canonical);
+                            }
+                        };
+                        for b in &prior_run_branches {
+                            push_unique(&mut candidates, b.clone());
+                        }
+                        match judges::noted_worker_branches(detail) {
+                            Some(branches) if !branches.is_empty() => {
+                                for b in branches {
+                                    push_unique(&mut candidates, b);
+                                }
+                                push_unique(
+                                    &mut candidates,
+                                    crate::worktree::worker_branch(task_id),
+                                );
+                            }
+                            Some(_) => {
+                                // Newest dispatcher start note ran in-place; only probe
+                                // canonical task branch if a prior interrupted run had one.
+                                if !candidates.is_empty() {
+                                    push_unique(
+                                        &mut candidates,
+                                        crate::worktree::worker_branch(task_id),
+                                    );
                                 }
                             }
-                            Some(None) => {}
                             None => {
-                                candidates.push(crate::worktree::worker_branch(task_id));
+                                push_unique(
+                                    &mut candidates,
+                                    crate::worktree::worker_branch(task_id),
+                                );
                             }
                         }
                         if candidates.is_empty() {
@@ -6640,17 +6759,159 @@ impl<T: T3 + 'static> Daemon<T> {
             OwnedTarget::TaskBranches(branches) => WorkerTarget::TaskBranches(branches),
             OwnedTarget::None => WorkerTarget::None,
         };
-        Ok(
-            crate::worktree::worker_worktree_with_target(
-                project,
-                task_id,
-                target,
-                base_branch,
-                now,
-            )
-            .await?
-            .map(|prepared| prepared.worktree),
+        let Some(prepared) = crate::worktree::worker_worktree_with_target(
+            project,
+            task_id,
+            target,
+            base_branch,
+            now,
         )
+        .await?
+        else {
+            return Ok(None);
+        };
+
+        let prior_work = match prepared.source {
+            WorkerBase::PullRequest => {
+                let prior_branch = prepared
+                    .worktree
+                    .base
+                    .strip_prefix("origin/")
+                    .unwrap_or(&prepared.worktree.base);
+                prepack::collect_prior_worker_work(
+                    project,
+                    prior_branch,
+                    base_branch,
+                    true,
+                    resolved_open_pr.as_ref(),
+                    prior_run_summary,
+                )
+                .await
+            }
+            WorkerBase::TaskBranch => {
+                let prior_branch = prepared
+                    .worktree
+                    .base
+                    .strip_prefix("origin/")
+                    .unwrap_or(&prepared.worktree.base);
+                let discovered_pr = if resolved_open_pr.is_none() {
+                    match self.gh.find_open_pr_for_branch(project, prior_branch).await {
+                        Ok(Some(pr)) if pr.state == PrState::Open && !pr.cross_repository => {
+                            Some(pr)
+                        }
+                        Ok(_) => None,
+                        Err(err) => {
+                            tracing::debug!(
+                                "{task_id}: looking up open PR for branch {prior_branch}: {err:#}"
+                            );
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                prepack::collect_prior_worker_work(
+                    project,
+                    prior_branch,
+                    base_branch,
+                    true,
+                    resolved_open_pr.as_ref().or(discovered_pr.as_ref()),
+                    prior_run_summary,
+                )
+                .await
+            }
+            WorkerBase::DefaultBase => {
+                if let Some(ref pr) = resolved_open_pr {
+                    prepack::collect_prior_worker_work(
+                        project,
+                        &pr.head_ref,
+                        base_branch,
+                        false,
+                        Some(pr),
+                        prior_run_summary,
+                    )
+                    .await
+                } else {
+                    None
+                }
+            }
+        };
+
+        Ok(Some(PreparedWorkerWorktree {
+            worktree: prepared.worktree,
+            prior_work,
+        }))
+    }
+
+    /// Queries prior interrupted/failed managed worker runs (`orphaned`, `preempted`,
+    /// `failed`, `cancelled`) for `task_id` so a resumed worker can inspect their branch
+    /// and failure/interruption context. Best-effort: returns empty on transient API errors.
+    async fn prior_interrupted_worker_runs(
+        &self,
+        task_id: &TaskId,
+        current_run_id: Option<&RunId>,
+    ) -> (Vec<String>, Option<String>) {
+        let runs = match self
+            .client()
+            .list_runs(&board_proto::RunFilter {
+                task: Some(task_id.clone()),
+                kind: Some(RunKind::Worker),
+                origin: Some(board_proto::RunOrigin::Managed),
+                limit: Some(10),
+                ..board_proto::RunFilter::default()
+            })
+            .await
+        {
+            Ok(runs) => runs,
+            Err(err) => {
+                tracing::debug!("{task_id}: listing prior worker runs failed: {err:#}");
+                return (Vec::new(), None);
+            }
+        };
+        let mut interrupted: Vec<board_proto::Run> = runs
+            .into_iter()
+            .filter(|r| {
+                current_run_id.is_none_or(|cur| &r.id != cur)
+                    && matches!(
+                        r.state,
+                        RunState::Orphaned
+                            | RunState::Preempted
+                            | RunState::Failed
+                            | RunState::Cancelled
+                    )
+            })
+            .collect();
+        interrupted.sort_by(|a, b| {
+            b.ended_at
+                .unwrap_or(b.updated_at)
+                .cmp(&a.ended_at.unwrap_or(a.updated_at))
+                .then_with(|| b.created_at.cmp(&a.created_at))
+        });
+        let mut branches = Vec::new();
+        for run in &interrupted {
+            if let Some(b) = run
+                .worktree_branch
+                .as_deref()
+                .map(str::trim)
+                .filter(|b| crate::worktree::valid_branch_name(b))
+                && !branches.iter().any(|seen| seen == b)
+            {
+                branches.push(b.to_owned());
+            }
+        }
+        let summary = interrupted.first().map(|run| {
+            let state = run_state_label(run.state);
+            match run
+                .worktree_branch
+                .as_deref()
+                .map(str::trim)
+                .filter(|b| !b.is_empty())
+            {
+                Some(b) => format!("{} ({state}) on {}, branch `{b}`", run.id, run.device),
+                None => format!("{} ({state}) on {}", run.id, run.device),
+            }
+        });
+        (branches, summary)
     }
 
     /// Cancels a leased pre-review run on the server without starting an LLM session,
@@ -7307,6 +7568,15 @@ impl<T: T3 + 'static> Daemon<T> {
         remaining_acp_runs: &[RunId],
         now: Timestamp,
     ) -> bool {
+        let remaining_worker_runs: Vec<&RunId> = remaining_acp_runs
+            .iter()
+            .filter(|rid| {
+                self.state
+                    .managed_runs
+                    .get(*rid)
+                    .is_some_and(|r| r.kind == RunKind::Worker)
+            })
+            .collect();
         let mut entry = serde_json::json!({
             "at": now.to_rfc3339(),
             "device": self.ctx.device,
@@ -7317,6 +7587,7 @@ impl<T: T3 + 'static> Daemon<T> {
             "waited_secs": waited_secs,
             "timeout_secs": timeout_secs,
             "remaining_acp_runs": remaining_acp_runs,
+            "remaining_worker_runs": remaining_worker_runs,
         });
         if let Some(reason) = reason {
             entry["reason"] = serde_json::Value::String(reason.to_owned());
@@ -14118,11 +14389,12 @@ impl<T: T3 + 'static> Daemon<T> {
             .config
             .base_branch(&board.slug, repo_key.as_deref())
             .map(ToOwned::to_owned);
-        let worktree = match self
+        let prepared = match self
             .prepare_worker_worktree(
                 board,
                 Some(detail),
                 &task.id,
+                None,
                 &project,
                 base_branch.as_deref(),
                 now,
@@ -14130,11 +14402,11 @@ impl<T: T3 + 'static> Daemon<T> {
             .await
             .context("preparing the worker's worktree")
         {
-            Ok(worktree) => {
-                if worktree.is_some() {
+            Ok(prepared) => {
+                if prepared.is_some() {
                     self.clear_tcc_repo_backoff(&repo_keys, &project);
                 }
-                worktree
+                prepared
             }
             Err(err) => {
                 if let Some(refusal) = crate::worktree::privacy_refusal(&err) {
@@ -14155,6 +14427,10 @@ impl<T: T3 + 'static> Daemon<T> {
                 return Err(err);
             }
         };
+        let (worktree, prior_work) = match prepared {
+            Some(p) => (Some(p.worktree), p.prior_work),
+            None => (None, None),
+        };
         let title = format!("{} {}", task.id, task.title);
         let mut brief = crate::brief::worker_brief_for_task_with_base(
             &board.slug,
@@ -14164,6 +14440,21 @@ impl<T: T3 + 'static> Daemon<T> {
             base_branch.as_deref(),
         );
         crate::brief::append_worker_deploy_mode_assignment(&mut brief, board.deploy_mode);
+        if let Some(ref pw) = prior_work {
+            crate::brief::append_worker_resume_assignment(
+                &mut brief,
+                Some(&pw.branch),
+                pw.pr_url.as_deref(),
+                pw.worktree_based_on_prior,
+            );
+            let prepacked = prepack::format_worker_context_with_prior(
+                detail,
+                worktree.as_ref().map(|w| w.branch.as_str()),
+                repo_key.as_deref(),
+                Some(pw),
+            );
+            brief = crate::brief::append_prepacked_context(brief, &prepacked);
+        }
         let run_id = format!("worker-{}-{}", task.id, now.format("%Y%m%d-%H%M%S"));
         let cost_units = device::cost_units_for_task(task);
         let intended_branch = worktree.as_ref().map(|w| w.branch.clone());
@@ -18016,13 +18307,56 @@ impl<T: T3 + 'static> Daemon<T> {
                         &PendingTerminalSync {
                             server_state: target_server_state,
                             local_state: LocalRunState::Orphaned,
-                            reason: Some(reason),
+                            reason: Some(reason.clone()),
                             outcome: outcome_val,
                         },
                         true,
                         Some(local_run_from_managed(&run, now)),
                         now,
                     );
+                }
+            }
+            if let Some(ref task_id) = run.task_id {
+                let note_budget = deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .min(Duration::from_secs(1));
+                if !note_budget.is_zero() {
+                    let kind_label = run_kind_label(run.kind);
+                    let branch_part = run
+                        .branch
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|b| !b.is_empty())
+                        .map(|b| format!(" on branch `{b}`"))
+                        .unwrap_or_default();
+                    let note_text = format!(
+                        "{FORCED_SHUTDOWN_TRAIL_PREFIX} in-flight managed {kind_label} run {run_id}{branch_part} -> {} on {} at {} (trail: state/daemon-drops.jsonl): {reason}",
+                        run_state_label(target_server_state),
+                        self.ctx.device,
+                        now.to_rfc3339(),
+                    );
+                    let dispatch_agent = self.dispatch_agent();
+                    let agent_client = self.client().with_agent(Some(dispatch_agent.clone()));
+                    match tokio::time::timeout(
+                        note_budget,
+                        add_note(
+                            &agent_client,
+                            task_id,
+                            &dispatch_agent,
+                            NoteKind::Note,
+                            note_text,
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => tracing::warn!(
+                            "recording forced-shutdown Trail Rule note on {task_id} for {run_id}: {err:#}"
+                        ),
+                        Err(_) => tracing::warn!(
+                            "timed out recording forced-shutdown Trail Rule note on {task_id} for {run_id}"
+                        ),
+                    }
                 }
             }
             let _ = self.db.remove_resource(&format!("run:{run_id}"));
@@ -29346,6 +29680,7 @@ done
                 &board,
                 Some(&detail_no_pr),
                 &t_no_pr,
+                None,
                 &repo_dir,
                 None,
                 t_after_wait,
@@ -29354,8 +29689,13 @@ done
             .unwrap()
             .expect("worker worktree");
         assert_eq!(
-            worker_wt.base, "origin/main",
+            worker_wt.worktree.base, "origin/main",
             "worker worktree must not base on another task's PR branch"
+        );
+        assert!(
+            worker_wt.prior_work.is_none(),
+            "unrelated provenance PR must not inject prior work: {:?}",
+            worker_wt.prior_work
         );
 
         // Path 2: `judge_and_close` -> `start_judge` (legacy push-dispatch review path).
@@ -29892,5 +30232,518 @@ done
         let (follow500_res, ()) = tokio::join!(follow500_fut, driver500_fut);
         follow500_res.unwrap();
         srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn worker_redispatch_resumes_orphaned_branch_and_unnoted_draft_pr_while_clean_task_unchanged()
+     {
+        use crate::gh::{Checks, Gh, MergeState, PrState, PullRequest, ReviewDecision, Updated};
+
+        struct BranchLookupGh {
+            by_branch: BTreeMap<String, PullRequest>,
+        }
+        impl Gh for BranchLookupGh {
+            fn view<'a>(
+                &'a self,
+                _project: &'a Path,
+                _pr: &'a str,
+            ) -> BoxFuture<'a, Result<PullRequest>> {
+                Box::pin(async { anyhow::bail!("unexpected view") })
+            }
+            fn ready<'a>(&'a self, _project: &'a Path, _pr: &'a str) -> BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn update_branch<'a>(
+                &'a self,
+                _project: &'a Path,
+                _pr: &'a str,
+            ) -> BoxFuture<'a, Result<Updated>> {
+                Box::pin(async { Ok(Updated::Done) })
+            }
+            fn merge<'a>(
+                &'a self,
+                _project: &'a Path,
+                _pr: &'a str,
+                _head: &'a str,
+            ) -> BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn find_open_pr_for_branch<'a>(
+                &'a self,
+                _project: &'a Path,
+                head_branch: &'a str,
+            ) -> BoxFuture<'a, Result<Option<PullRequest>>> {
+                let pr = self.by_branch.get(head_branch).cloned();
+                Box::pin(async move { Ok(pr) })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        std::fs::create_dir_all(home.root()).unwrap();
+        let bare = dir.path().join("origin.git");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        run_git(&bare, &["init", "--bare", "--initial-branch=main"]);
+        run_git(&repo, &["init", "--initial-branch=main"]);
+        run_git(&repo, &["config", "user.email", "test@example.com"]);
+        run_git(&repo, &["config", "user.name", "Test"]);
+        std::fs::write(repo.join("README.md"), "base\n").unwrap();
+        run_git(&repo, &["add", "README.md"]);
+        run_git(&repo, &["commit", "-m", "init"]);
+        run_git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        run_git(&repo, &["push", "-u", "origin", "main"]);
+        run_git(&repo, &["remote", "set-head", "origin", "main"]);
+
+        // Simulate an orphaned worker that pushed a commit on task/agent-board-777 and opened
+        // a draft PR without writing a PR note on the board before dying.
+        run_git(&repo, &["checkout", "-b", "task/agent-board-777"]);
+        std::fs::create_dir_all(repo.join("crates/board/src")).unwrap();
+        std::fs::write(
+            repo.join("crates/board/src/resume_demo.rs"),
+            "pub fn resumed() -> bool { true }\n",
+        )
+        .unwrap();
+        run_git(&repo, &["add", "crates/board/src/resume_demo.rs"]);
+        run_git(
+            &repo,
+            &["commit", "-m", "feat: partial orphaned worker progress"],
+        );
+        let prior_sha = run_git(&repo, &["rev-parse", "HEAD"]);
+        run_git(&repo, &["push", "origin", "task/agent-board-777"]);
+        run_git(&repo, &["checkout", "main"]);
+        run_git(&repo, &["branch", "-D", "task/agent-board-777"]);
+        run_git(
+            &repo,
+            &[
+                "update-ref",
+                "-d",
+                "refs/remotes/origin/task/agent-board-777",
+            ],
+        );
+
+        let srv = UsageStubServer::start().await;
+        let now: Timestamp = "2026-12-26T04:20:00Z".parse().unwrap();
+        let board_slug: BoardSlug = "agent-board".parse().unwrap();
+        let orphaned_tid: TaskId = "agent-board-777".parse().unwrap();
+        let clean_tid: TaskId = "agent-board-778".parse().unwrap();
+
+        srv.responses.lock().unwrap().insert(
+            ("GET".to_owned(), "/v1/runs".to_owned()),
+            (
+                StatusCode::OK,
+                serde_json::json!([{
+                    "id": "run-orphaned-777",
+                    "task_id": orphaned_tid,
+                    "board": board_slug,
+                    "kind": "worker",
+                    "origin": "managed",
+                    "device": "yizhemacbook-pro",
+                    "runner": "acp",
+                    "state": "orphaned",
+                    "worktree_branch": "task/agent-board-777",
+                    "cost_units": 2,
+                    "created_at": (now - TimeDelta::minutes(20)).to_rfc3339(),
+                    "updated_at": (now - TimeDelta::minutes(5)).to_rfc3339(),
+                    "ended_at": (now - TimeDelta::minutes(5)).to_rfc3339(),
+                }]),
+            ),
+        );
+
+        let draft_pr = PullRequest {
+            url: "https://github.com/syz51/agent-board/pull/777".to_owned(),
+            state: PrState::Open,
+            draft: true,
+            base_ref: "main".to_owned(),
+            head_ref: "task/agent-board-777".to_owned(),
+            head_oid: prior_sha.clone(),
+            cross_repository: false,
+            merge_commit: None,
+            merge_state: MergeState::Waits,
+            draft_mergeable: true,
+            review_decision: ReviewDecision::None,
+            checks: Checks::Pending,
+            passed_checks: Vec::new(),
+        };
+        let gh = BranchLookupGh {
+            by_branch: BTreeMap::from([("task/agent-board-777".to_owned(), draft_pr)]),
+        };
+        let daemon = srv
+            .make_daemon(&home, Config::default(), UsageSource::Server)
+            .with_gh(gh);
+
+        let board = Board {
+            slug: board_slug.clone(),
+            title: "Agent Board".to_owned(),
+            goal: String::new(),
+            status: BoardStatus::Active,
+            autopilot: true,
+            temporary: false,
+            repos: vec!["github.com/syz51/agent-board".to_owned()],
+            home_devices: vec!["test-mac".parse().unwrap()],
+            coordinator: None,
+            parallel_tasks: 1,
+            parallel_tasks_until: None,
+            parallel_tasks_prev: None,
+            usage_stop_at: 90,
+            usage_stop_at_until: None,
+            usage_stop_at_prev: None,
+            reserve_exempt: false,
+            verdict_judges: true,
+            goal_review_every_secs: None,
+            kind: board_proto::BoardKind::Project,
+            curate_every_secs: None,
+            deploy_mode: board_proto::DeployMode::Auto,
+            dispatch: board_proto::Dispatch::Daemon,
+            counts: board_proto::StatusCounts::default(),
+            open_asks: 0,
+            paused_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let make_detail = |id: &TaskId, title: &str, with_orphan_event: bool| {
+            let task: Task = serde_json::from_value(serde_json::json!({
+                "id": id,
+                "board": board_slug,
+                "title": title,
+                "body": "Body text",
+                "acceptance": "Tests pass",
+                "status": "open",
+                "priority": "p2",
+                "size": "s",
+                "auto": true,
+                "proposal": false,
+                "created_by": "t3:user",
+                "owner_stale": false,
+                "blockers": [],
+                "blockers_closed": true,
+                "ready": true,
+                "version": 1,
+                "created_at": now.to_rfc3339(),
+                "updated_at": now.to_rfc3339(),
+            }))
+            .unwrap();
+            let history = if with_orphan_event {
+                vec![Event {
+                    seq: 10,
+                    at: now - TimeDelta::minutes(5),
+                    board: Some(board_slug.clone()),
+                    task: Some(id.clone()),
+                    actor: "yizhemacbook-pro".to_owned(),
+                    event_type: EventType::RunOrphaned,
+                    payload: serde_json::json!({"run_id": "run-orphaned-777"}),
+                }]
+            } else {
+                Vec::new()
+            };
+            board_proto::TaskDetail {
+                task,
+                children: Vec::new(),
+                child_tasks: Vec::new(),
+                blocks: Vec::new(),
+                notes: Vec::new(),
+                asks: Vec::new(),
+                evidence: Vec::new(),
+                history,
+                handles: BTreeMap::new(),
+            }
+        };
+
+        // 1. Re-dispatched task after orphaned worker: worktree bases on origin/task/agent-board-777
+        //    and pre-packed context receives branch, HEAD SHA, diff-stat, draft PR URL, and prior run.
+        let orphaned_detail = make_detail(&orphaned_tid, "Resumed task", true);
+        let current_run_id: RunId = "run-fresh-777".parse().unwrap();
+        let prepared = daemon
+            .prepare_worker_worktree(
+                &board,
+                Some(&orphaned_detail),
+                &orphaned_tid,
+                Some(&current_run_id),
+                &repo,
+                None,
+                now,
+            )
+            .await
+            .unwrap()
+            .expect("resumed worktree");
+        assert_eq!(prepared.worktree.base, "origin/task/agent-board-777");
+        let pw = prepared
+            .prior_work
+            .as_ref()
+            .expect("expected PriorWorkerWork for orphaned branch + draft PR");
+        assert_eq!(pw.branch, "task/agent-board-777");
+        assert!(pw.worktree_based_on_prior);
+        assert_eq!(pw.head_sha.as_deref(), Some(prior_sha.as_str()));
+        assert_eq!(pw.ahead_commits, Some(1));
+        assert!(
+            pw.diff_stat
+                .as_deref()
+                .is_some_and(|s| s.contains("resume_demo.rs")),
+            "{pw:?}"
+        );
+        assert_eq!(
+            pw.pr_url.as_deref(),
+            Some("https://github.com/syz51/agent-board/pull/777")
+        );
+        assert!(pw.pr_draft);
+        assert!(
+            pw.prior_run_summary
+                .as_deref()
+                .is_some_and(|s| s.contains("run-orphaned-777") && s.contains("orphaned")),
+            "{pw:?}"
+        );
+
+        let mut resumed_brief = crate::brief::worker_brief_for_task_with_base(
+            &board.slug,
+            &orphaned_detail.task,
+            crate::brief::WORKER_CLOSER,
+            false,
+            None,
+        );
+        let clean_prefix = resumed_brief.clone();
+        crate::brief::append_worker_resume_assignment(
+            &mut resumed_brief,
+            Some(&pw.branch),
+            pw.pr_url.as_deref(),
+            pw.worktree_based_on_prior,
+        );
+        let resumed_prepack = prepack::format_worker_context_with_prior(
+            &orphaned_detail,
+            Some(&prepared.worktree.branch),
+            Some("github.com/syz51/agent-board"),
+            Some(pw),
+        );
+        let resumed_full = crate::brief::append_prepacked_context(resumed_brief, &resumed_prepack);
+        assert!(resumed_full.starts_with(&clean_prefix));
+        for needle in [
+            "Resume prior work:",
+            "#### Prior work to resume",
+            "task/agent-board-777",
+            prior_sha.as_str(),
+            "resume_demo.rs",
+            "https://github.com/syz51/agent-board/pull/777",
+        ] {
+            assert!(
+                resumed_full.contains(needle),
+                "missing {needle:?} in resumed worker brief"
+            );
+        }
+
+        // 2. Clean task with no prior branch/PR: defaults to origin/main, prior_work is None,
+        //    and brief/prepack stay identical to the clean baseline.
+        let clean_detail = make_detail(&clean_tid, "Clean task", false);
+        let clean_prepared = daemon
+            .prepare_worker_worktree(
+                &board,
+                Some(&clean_detail),
+                &clean_tid,
+                None,
+                &repo,
+                None,
+                now,
+            )
+            .await
+            .unwrap()
+            .expect("clean worktree");
+        assert_eq!(clean_prepared.worktree.base, "origin/main");
+        assert!(clean_prepared.prior_work.is_none());
+        let clean_prepack = prepack::format_worker_context_with_prior(
+            &clean_detail,
+            Some(&clean_prepared.worktree.branch),
+            Some("github.com/syz51/agent-board"),
+            clean_prepared.prior_work.as_ref(),
+        );
+        assert_eq!(
+            clean_prepack,
+            prepack::format_worker_context(
+                &clean_detail,
+                Some(&clean_prepared.worktree.branch),
+                Some("github.com/syz51/agent-board"),
+            )
+        );
+        assert!(!clean_prepack.contains("Prior work to resume"));
+    }
+
+    #[tokio::test]
+    async fn graceful_drain_covers_active_managed_worker_and_forced_stop_records_trail_note() {
+        use crate::relay::{DrainControl, DrainRequest};
+        use crate::runner::{FakeRunner, RunnerStatus};
+
+        struct StubRestarter;
+        impl SelfRestarter for StubRestarter {
+            fn running_commit(&self) -> &str {
+                "111111111111"
+            }
+            fn installed_commit(&self) -> BoxFuture<'_, Option<String>> {
+                Box::pin(async { Some("222222222222".to_owned()) })
+            }
+            fn trigger_restart(&self, _running: &str, _installed: &str) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let srv = UsageStubServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        std::fs::create_dir_all(home.root()).unwrap();
+        let t0: Timestamp = "2026-12-26T04:20:00Z".parse().unwrap();
+
+        let board: BoardSlug = "agent-board".parse().unwrap();
+        let tid: TaskId = "agent-board-888".parse().unwrap();
+        let worker_run_id: RunId = "run-worker-drain-1".parse().unwrap();
+        {
+            let mut responses = srv.responses.lock().unwrap();
+            responses.insert(
+                ("PATCH".to_owned(), format!("/v1/runs/{worker_run_id}")),
+                (
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "id": worker_run_id,
+                        "task_id": tid,
+                        "board": board,
+                        "kind": "worker",
+                        "origin": "managed",
+                        "device": "test-mac",
+                        "runner": "acp",
+                        "state": "preempted",
+                        "cost_units": 2,
+                        "created_at": t0.to_rfc3339(),
+                        "updated_at": t0.to_rfc3339(),
+                    }),
+                ),
+            );
+            responses.insert(
+                ("POST".to_owned(), format!("/v1/tasks/{tid}/notes")),
+                (
+                    StatusCode::CREATED,
+                    serde_json::json!({
+                        "id": 99,
+                        "task": tid,
+                        "agent": "dispatch:test-mac",
+                        "kind": "note",
+                        "text": "ok",
+                        "at": t0.to_rfc3339(),
+                    }),
+                ),
+            );
+        }
+
+        let fake_acp = Arc::new(FakeRunner::new("acp"));
+        fake_acp.set_status(
+            "sess-worker-1",
+            RunnerStatus {
+                state: RunnerState::Running,
+                runnable: true,
+                busy: true,
+                runtime: Some(Runtime::Antigravity),
+                workdir: Some(dir.path().to_path_buf()),
+                runs: Some(1),
+            },
+        );
+        let drain = Arc::new(DrainControl::new());
+        let mut daemon = srv
+            .make_daemon(&home, Config::default(), UsageSource::Server)
+            .with_self_restarter(StubRestarter)
+            .with_drain_control(Arc::clone(&drain))
+            .with_clock(Arc::new(move || t0 + TimeDelta::seconds(300)));
+        daemon.runners.register(fake_acp);
+
+        let managed_worker = ManagedRun {
+            run_id: worker_run_id.clone(),
+            board: board.clone(),
+            kind: RunKind::Worker,
+            task_id: Some(tid.clone()),
+            tasks: vec![tid.clone()],
+            runner: "acp".to_owned(),
+            native_id: Some("sess-worker-1".to_owned()),
+            agent_id: Some("antigravity:run-worker-drain-1".parse().unwrap()),
+            worktree_id: None,
+            worktree_path: Some(dir.path().to_path_buf()),
+            branch: Some("task/agent-board-888".to_owned()),
+            cost_units: 2,
+            title: "agent-board-888 worker".to_owned(),
+            started_at: t0 - TimeDelta::minutes(5),
+            last_renewed_at: Some(t0 - TimeDelta::seconds(10)),
+            lease_expires_at: Some(t0 + TimeDelta::minutes(2)),
+            noted: true,
+            waiting_external: false,
+            last_event_seq: 0,
+        };
+        daemon
+            .db
+            .upsert_local_run(&local_run_from_managed(&managed_worker, t0))
+            .unwrap();
+        daemon
+            .state
+            .managed_runs
+            .insert(worker_run_id.clone(), managed_worker);
+
+        // 1. External drain holds restart while the managed worker is active and records
+        //    `remaining_worker_runs` in the Trail Rule drain log.
+        drain.request(
+            DrainRequest {
+                timeout_secs: Some(300),
+                target_commit: Some("222222222222".to_owned()),
+                reason: Some("upgrade".to_owned()),
+            },
+            t0,
+            SELF_RESTART_DRAIN_SECS,
+        );
+        daemon.check_external_drain(t0).await;
+        let st = drain.status(t0);
+        assert!(st.draining && !st.ready_to_restart);
+        assert_eq!(st.active_acp_runs, vec![worker_run_id.as_str().to_owned()]);
+        let drain_trail =
+            std::fs::read_to_string(home.state_dir().join("self-restart-drains.jsonl")).unwrap();
+        assert!(
+            drain_trail.contains("\"remaining_worker_runs\":[\"run-worker-drain-1\"]"),
+            "expected remaining_worker_runs in drain trail: {drain_trail}"
+        );
+
+        // 2. Drain times out -> forced shutdown (`daemon.stop()`) preempts the active worker
+        //    and records BOTH a local Trail Rule drop entry AND a board Trail Rule note on the task.
+        let t_timeout = t0 + TimeDelta::seconds(300);
+        daemon.check_external_drain(t_timeout).await;
+        assert!(drain.status(t_timeout).timed_out && drain.status(t_timeout).ready_to_restart);
+
+        daemon.stop().await.unwrap();
+        assert!(!daemon.state.managed_runs.contains_key(&worker_run_id));
+
+        let bodies = srv.bodies.lock().unwrap().clone();
+        let note_post = bodies
+            .iter()
+            .find(|(m, p, _)| m == "POST" && p == &format!("/v1/tasks/{tid}/notes"))
+            .map(|(_, _, b)| b.clone())
+            .expect("expected Trail Rule board note on task during forced shutdown");
+        let note_text = note_post["text"].as_str().unwrap_or_default();
+        assert!(
+            note_text.starts_with(FORCED_SHUTDOWN_TRAIL_PREFIX)
+                && note_text.contains(worker_run_id.as_str())
+                && note_text.contains("task/agent-board-888")
+                && note_text.contains("preempted"),
+            "unexpected forced-shutdown Trail Rule note: {note_text}"
+        );
+
+        let drops = std::fs::read_to_string(home.state_dir().join("daemon-drops.jsonl")).unwrap();
+        assert!(
+            drops.contains("daemon_stop_acp_preempted") && drops.contains(worker_run_id.as_str()),
+            "{drops}"
+        );
     }
 }
