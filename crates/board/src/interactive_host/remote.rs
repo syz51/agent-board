@@ -1,7 +1,8 @@
-//! Remote interactive-host RPC client used by `mcp_http/tools.rs`.
+//! Remote interactive-host RPC client used by `mcp_http/tools.rs` and `board host --device`.
 //!
-//! Decouples the 5 remote thread/session MCP tools from concrete T3 RPC method strings and
-//! raw JSON payload indexing, routing over `POST /v1/devices/{device}/rpc` with clean
+//! Decouples remote host CLI and MCP tools from concrete T3 RPC method strings and raw JSON
+//! payload indexing, routing over `POST /v1/devices/{device}/rpc` via `host.*` methods (with
+//! transparent fallback to legacy `t3.*` methods when talking to an older daemon) and clean
 //! fallback across online devices (including skipping pure-ACP hosts where
 //! `InteractiveHost = None`).
 
@@ -12,17 +13,19 @@ use futures_util::stream::{FuturesOrdered, FuturesUnordered};
 use serde_json::{Value, json};
 
 use crate::client::Client;
-use crate::interactive_host::NO_INTERACTIVE_HOST_MARKER;
+use crate::interactive_host::{HostCapabilities, HostInfo, NO_INTERACTIVE_HOST_MARKER};
 
 pub const DEVICE_RPC_FEATURE: &str = "device-rpc-v1";
 
 /// One project entry returned by remote interactive host project listing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteProject {
+    pub id: String,
     pub name: String,
     pub key: String,
     pub path: String,
     pub exists: bool,
+    pub default_branch: Option<String>,
 }
 
 /// Result of listing projects on one remote interactive host.
@@ -38,6 +41,7 @@ pub struct RemoteSessionsRequest {
     pub device: Option<DeviceName>,
     pub project: Option<String>,
     pub status: Option<String>,
+    pub active: bool,
     pub limit: Option<u32>,
 }
 
@@ -45,10 +49,15 @@ pub struct RemoteSessionsRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteSessionItem {
     pub session_id: String,
+    pub agent_id: Option<String>,
+    pub host_kind: Option<String>,
     pub title: String,
     pub status: String,
     pub project: String,
+    pub cwd: Option<String>,
     pub updated_at: String,
+    pub deep_link: Option<String>,
+    pub last_message: Option<String>,
     pub settled: bool,
     pub open_prs: u64,
 }
@@ -76,10 +85,17 @@ pub struct RemoteSessionReadRequest {
 pub struct RemoteSessionRead {
     pub device: DeviceName,
     pub session_id: String,
+    pub agent_id: Option<String>,
+    pub host_kind: Option<String>,
+    pub project: Option<String>,
+    pub cwd: Option<String>,
     pub status: String,
     pub title: String,
     pub run_count: Option<u64>,
     pub branch: Option<String>,
+    pub deep_link: Option<String>,
+    pub updated_at: Option<String>,
+    pub last_message: Option<String>,
     pub settled: bool,
     pub archived: bool,
     pub messages: Vec<Value>,
@@ -93,6 +109,7 @@ pub struct RemoteSessionLaunchRequest {
     pub prompt: String,
     pub device: Option<DeviceName>,
     pub title: Option<String>,
+    pub worktree: Option<String>,
     pub worktree_base: Option<String>,
     pub branch: Option<String>,
     pub local: bool,
@@ -104,7 +121,13 @@ pub struct RemoteSessionLaunchRequest {
 pub struct RemoteSessionLaunch {
     pub device: DeviceName,
     pub session_id: String,
+    pub agent_id: Option<String>,
+    pub host_kind: Option<String>,
     pub project: String,
+    pub cwd: Option<String>,
+    pub title: Option<String>,
+    pub deep_link: Option<String>,
+    pub updated_at: Option<String>,
     pub status: String,
     pub reply: Option<String>,
 }
@@ -115,6 +138,7 @@ pub struct RemoteSessionSendRequest {
     pub session_id: String,
     pub message: String,
     pub device: Option<DeviceName>,
+    pub steer: bool,
     pub wait_secs: Option<u64>,
 }
 
@@ -123,8 +147,30 @@ pub struct RemoteSessionSendRequest {
 pub struct RemoteSessionSend {
     pub device: DeviceName,
     pub session_id: String,
+    pub host_kind: Option<String>,
+    pub delivered: bool,
     pub status: String,
+    pub title: Option<String>,
+    pub last_message: Option<String>,
     pub reply: Option<String>,
+}
+
+/// Request options for [`RemoteInteractiveHost::interrupt_session`].
+#[derive(Debug, Clone)]
+pub struct RemoteSessionInterruptRequest {
+    pub session_id: String,
+    pub device: Option<DeviceName>,
+}
+
+/// Result of interrupting a session on a remote interactive host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteSessionInterrupt {
+    pub device: DeviceName,
+    pub session_id: String,
+    pub host_kind: Option<String>,
+    pub interrupted: bool,
+    pub status: String,
+    pub title: Option<String>,
 }
 
 /// Typed client for remote interactive-host RPCs routed through the board server's
@@ -216,20 +262,47 @@ impl RemoteInteractiveHost {
         Ok(resp.result.unwrap_or(Value::Null))
     }
 
+    async fn call_device_rpc_with_legacy(
+        &self,
+        device: &DeviceName,
+        method: &str,
+        params: Value,
+        legacy: Option<(&str, Value)>,
+        timeout_secs: u64,
+    ) -> Result<Value> {
+        match self
+            .call_device_rpc_ok(device, method, params, timeout_secs)
+            .await
+        {
+            Ok(val) => Ok(val),
+            Err(err) if is_unknown_rpc_method(&err) => {
+                if let Some((legacy_method, legacy_params)) = legacy {
+                    self.call_device_rpc_ok(device, legacy_method, legacy_params, timeout_secs)
+                        .await
+                } else {
+                    Err(err)
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     /// Parallel fallback for read-only device RPCs. Mutating RPCs stay on sequential
     /// [`Self::call_device_rpc_with_fallback`].
+    #[allow(clippy::too_many_arguments)]
     async fn call_readonly_with_fallback(
         &self,
         explicit_device: Option<DeviceName>,
         project_hint: Option<&str>,
         method: &str,
         params: Value,
+        legacy: Option<(&str, Value)>,
         timeout_secs: u64,
         prefer_order: bool,
     ) -> Result<(DeviceName, Value)> {
         if let Some(device) = explicit_device {
             let val = self
-                .call_device_rpc_ok(&device, method, params, timeout_secs)
+                .call_device_rpc_with_legacy(&device, method, params, legacy, timeout_secs)
                 .await?;
             return Ok((device, val));
         }
@@ -239,7 +312,7 @@ impl RemoteInteractiveHost {
                 bail!("target not found on any online device");
             };
             let val = self
-                .call_device_rpc_ok(&device, method, params, timeout_secs)
+                .call_device_rpc_with_legacy(&device, method, params, legacy, timeout_secs)
                 .await?;
             return Ok((device, val));
         }
@@ -249,9 +322,16 @@ impl RemoteInteractiveHost {
                 .into_iter()
                 .map(|device| {
                     let params = params.clone();
+                    let legacy = legacy.clone();
                     async move {
                         let res = self
-                            .call_device_rpc_ok(&device, method, params, timeout_secs)
+                            .call_device_rpc_with_legacy(
+                                &device,
+                                method,
+                                params,
+                                legacy,
+                                timeout_secs,
+                            )
                             .await;
                         (device, res)
                     }
@@ -273,9 +353,10 @@ impl RemoteInteractiveHost {
             .into_iter()
             .map(|device| {
                 let params = params.clone();
+                let legacy = legacy.clone();
                 async move {
                     let res = self
-                        .call_device_rpc_ok(&device, method, params, timeout_secs)
+                        .call_device_rpc_with_legacy(&device, method, params, legacy, timeout_secs)
                         .await;
                     (device, res)
                 }
@@ -305,11 +386,12 @@ impl RemoteInteractiveHost {
         project_hint: Option<&str>,
         method: &str,
         params: Value,
+        legacy: Option<(&str, Value)>,
         timeout_secs: u64,
     ) -> Result<(DeviceName, Value)> {
         if let Some(device) = explicit_device {
             let val = self
-                .call_device_rpc_ok(&device, method, params, timeout_secs)
+                .call_device_rpc_with_legacy(&device, method, params, legacy, timeout_secs)
                 .await?;
             return Ok((device, val));
         }
@@ -317,7 +399,13 @@ impl RemoteInteractiveHost {
         let mut last_err = None;
         for device in candidates {
             match self
-                .call_device_rpc_ok(&device, method, params.clone(), timeout_secs)
+                .call_device_rpc_with_legacy(
+                    &device,
+                    method,
+                    params.clone(),
+                    legacy.clone(),
+                    timeout_secs,
+                )
                 .await
             {
                 Ok(val) => return Ok((device, val)),
@@ -331,19 +419,76 @@ impl RemoteInteractiveHost {
         Err(last_err.unwrap_or_else(|| anyhow::anyhow!("target not found on any online device")))
     }
 
+    pub async fn info(&self, device: Option<DeviceName>) -> Result<(DeviceName, HostInfo)> {
+        let (device, val) = self
+            .call_readonly_with_fallback(device, None, "host.info", json!({}), None, 15, true)
+            .await?;
+        let caps = &val["capabilities"];
+        let info = HostInfo {
+            kind: val["kind"].as_str().unwrap_or("none").to_owned(),
+            device: val["device"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| Some(device.to_string())),
+            available: val["available"].as_bool().unwrap_or(false),
+            capabilities: HostCapabilities {
+                supports_steer: caps["supports_steer"].as_bool().unwrap_or(false),
+                supports_interrupt: caps["supports_interrupt"].as_bool().unwrap_or(false),
+                supports_pr_link: caps["supports_pr_link"].as_bool().unwrap_or(false),
+                supports_worktree_create: caps["supports_worktree_create"]
+                    .as_bool()
+                    .unwrap_or(false),
+            },
+        };
+        Ok((device, info))
+    }
+
     pub async fn list_projects(&self, device: Option<DeviceName>) -> Result<RemoteProjectsList> {
         let (device, val) = self
-            .call_readonly_with_fallback(device, None, "t3.projects.list", json!({}), 15, true)
+            .call_readonly_with_fallback(
+                device,
+                None,
+                "host.projects.list",
+                json!({}),
+                Some(("t3.projects.list", json!({}))),
+                15,
+                true,
+            )
             .await?;
         let projects = val["projects"]
             .as_array()
             .into_iter()
             .flatten()
-            .map(|p| RemoteProject {
-                name: p["name"].as_str().unwrap_or("?").to_owned(),
-                key: p["key"].as_str().unwrap_or("").to_owned(),
-                path: p["path"].as_str().unwrap_or("?").to_owned(),
-                exists: p["exists"].as_bool() != Some(false),
+            .map(|p| {
+                let name = p["name"].as_str().unwrap_or("?").to_owned();
+                let key = p["key"].as_str().unwrap_or("").to_owned();
+                let id = p["id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        if key.is_empty() {
+                            name.clone()
+                        } else {
+                            key.clone()
+                        }
+                    });
+                let path = p["root_path"]
+                    .as_str()
+                    .or_else(|| p["path"].as_str())
+                    .unwrap_or("?")
+                    .to_owned();
+                RemoteProject {
+                    id,
+                    name,
+                    key,
+                    path,
+                    exists: p["exists"].as_bool() != Some(false),
+                    default_branch: p["default_branch"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                }
             })
             .collect();
         Ok(RemoteProjectsList { device, projects })
@@ -352,37 +497,71 @@ impl RemoteInteractiveHost {
     pub async fn list_sessions(&self, req: RemoteSessionsRequest) -> Result<RemoteSessionsList> {
         let project_hint = req.project.clone();
         let mut params = json!({});
+        let mut legacy_params = json!({});
         if let Some(proj) = req.project {
             params["project"] = json!(proj);
+            legacy_params["project"] = json!(proj);
         }
         if let Some(status) = req.status {
             params["status"] = json!(status);
+            legacy_params["status"] = json!(status);
+        } else if req.active {
+            params["active"] = json!(true);
+            legacy_params["status"] = json!("running");
         }
         if let Some(limit) = req.limit {
             params["limit"] = json!(limit);
+            legacy_params["limit"] = json!(limit);
         }
         let prefer_order = project_hint.is_none();
         let (device, val) = self
             .call_readonly_with_fallback(
                 req.device,
                 project_hint.as_deref(),
-                "t3.threads.list",
+                "host.sessions.list",
                 params,
+                Some(("t3.threads.list", legacy_params)),
                 20,
                 prefer_order,
             )
             .await?;
         let unread_projects = val["unread_projects"].as_u64().unwrap_or(0);
-        let sessions: Vec<RemoteSessionItem> = val["threads"]
+        let raw_items = val["sessions"]
             .as_array()
+            .or_else(|| val["threads"].as_array());
+        let sessions: Vec<RemoteSessionItem> = raw_items
             .into_iter()
             .flatten()
             .map(|t| RemoteSessionItem {
-                session_id: t["thread_id"].as_str().unwrap_or("?").to_owned(),
+                session_id: t["session_id"]
+                    .as_str()
+                    .or_else(|| t["thread_id"].as_str())
+                    .unwrap_or("?")
+                    .to_owned(),
+                agent_id: t["agent_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                host_kind: t["host_kind"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
                 title: t["title"].as_str().unwrap_or("").to_owned(),
                 status: t["status"].as_str().unwrap_or("?").to_owned(),
                 project: t["project"].as_str().unwrap_or("?").to_owned(),
+                cwd: t["cwd"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
                 updated_at: t["updated_at"].as_str().unwrap_or("").to_owned(),
+                deep_link: t["deep_link"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                last_message: t["last_message"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
                 settled: t["settled"].as_bool() == Some(true),
                 open_prs: t["open_prs"].as_u64().unwrap_or(0),
             })
@@ -397,26 +576,79 @@ impl RemoteInteractiveHost {
     }
 
     pub async fn read_session(&self, req: RemoteSessionReadRequest) -> Result<RemoteSessionRead> {
-        let mut params = json!({ "thread_id": req.session_id });
+        let mut params = json!({ "session_id": req.session_id });
+        let mut legacy_params = json!({ "thread_id": req.session_id });
         if let Some(m) = req.messages {
             params["messages"] = json!(m);
+            legacy_params["messages"] = json!(m);
         }
         if let Some(c) = req.max_chars {
             params["max_chars"] = json!(c);
+            legacy_params["max_chars"] = json!(c);
         }
         let (device, val) = self
-            .call_readonly_with_fallback(req.device, None, "t3.thread.read", params, 20, false)
+            .call_readonly_with_fallback(
+                req.device,
+                None,
+                "host.session.read",
+                params,
+                Some(("t3.thread.read", legacy_params)),
+                20,
+                false,
+            )
             .await?;
+        let messages = val["messages"].as_array().cloned().unwrap_or_default();
+        let last_message = val["last_message"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                messages
+                    .last()
+                    .and_then(|m| m["text"].as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
         Ok(RemoteSessionRead {
             device,
-            session_id: val["thread_id"].as_str().unwrap_or("?").to_owned(),
+            session_id: val["session_id"]
+                .as_str()
+                .or_else(|| val["thread_id"].as_str())
+                .unwrap_or("?")
+                .to_owned(),
+            agent_id: val["agent_id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            host_kind: val["host_kind"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            project: val["project"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            cwd: val["cwd"]
+                .as_str()
+                .or_else(|| val["worktree"].as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
             status: val["status"].as_str().unwrap_or("?").to_owned(),
             title: val["title"].as_str().unwrap_or("").to_owned(),
             run_count: val["run_count"].as_u64(),
             branch: val["branch"].as_str().map(str::to_owned),
+            deep_link: val["deep_link"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            updated_at: val["updated_at"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            last_message,
             settled: val["settled"].as_bool() == Some(true),
             archived: val["archived"].as_bool() == Some(true),
-            messages: val["messages"].as_array().cloned().unwrap_or_default(),
+            messages,
             omitted_messages: val["omitted_messages"].as_u64().unwrap_or(0),
         })
     }
@@ -432,34 +664,83 @@ impl RemoteInteractiveHost {
             "project": req.project,
             "prompt": req.prompt,
         });
+        let mut legacy_params = params.clone();
         if let Some(title) = req.title {
             params["title"] = json!(title);
+            legacy_params["title"] = json!(title);
+        }
+        if let Some(worktree) = req.worktree {
+            params["worktree"] = json!(worktree);
+            if matches!(
+                worktree.trim().to_ascii_lowercase().as_str(),
+                "none" | "local" | "false"
+            ) {
+                legacy_params["local"] = json!(true);
+            } else if !matches!(
+                worktree.trim().to_ascii_lowercase().as_str(),
+                "auto" | "new" | "true"
+            ) {
+                legacy_params["worktree_base"] = json!(worktree);
+            }
         }
         if let Some(base) = req.worktree_base {
             params["worktree_base"] = json!(base);
+            legacy_params["worktree_base"] = json!(base);
         }
         if let Some(branch) = req.branch {
             params["branch"] = json!(branch);
+            legacy_params["branch"] = json!(branch);
         }
         if req.local {
             params["local"] = json!(true);
+            legacy_params["local"] = json!(true);
         }
         if wait_secs > 0 {
             params["wait_secs"] = json!(wait_secs);
+            legacy_params["wait_secs"] = json!(wait_secs);
         }
         let (device, val) = self
             .call_device_rpc_with_fallback(
                 req.device,
                 Some(&project_hint),
-                "t3.thread.launch",
+                "host.session.launch",
                 params,
+                Some(("t3.thread.launch", legacy_params)),
                 timeout_secs,
             )
             .await?;
         Ok(RemoteSessionLaunch {
             device,
-            session_id: val["thread_id"].as_str().unwrap_or("?").to_owned(),
+            session_id: val["session_id"]
+                .as_str()
+                .or_else(|| val["thread_id"].as_str())
+                .unwrap_or("?")
+                .to_owned(),
+            agent_id: val["agent_id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            host_kind: val["host_kind"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
             project: val["project"].as_str().unwrap_or("?").to_owned(),
+            cwd: val["cwd"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            title: val["title"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            deep_link: val["deep_link"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            updated_at: val["updated_at"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
             status: val["status"].as_str().unwrap_or("starting").to_owned(),
             reply: val["reply"]
                 .as_str()
@@ -472,25 +753,104 @@ impl RemoteInteractiveHost {
         let wait_secs = req.wait_secs.unwrap_or(0).min(25);
         let timeout_secs = (wait_secs + 25).min(60);
         let mut params = json!({
+            "session_id": req.session_id,
+            "message": req.message,
+        });
+        let mut legacy_params = json!({
             "thread_id": req.session_id,
             "message": req.message,
         });
+        if req.steer {
+            params["steer"] = json!(true);
+        }
         if wait_secs > 0 {
             params["wait_secs"] = json!(wait_secs);
+            legacy_params["wait_secs"] = json!(wait_secs);
         }
+        let legacy = (!req.steer).then_some(("t3.thread.send", legacy_params));
         let (device, val) = self
-            .call_device_rpc_with_fallback(req.device, None, "t3.thread.send", params, timeout_secs)
+            .call_device_rpc_with_fallback(
+                req.device,
+                None,
+                "host.session.send",
+                params,
+                legacy,
+                timeout_secs,
+            )
             .await?;
+        let reply = val["reply"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let last_message = val["last_message"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| reply.clone());
         Ok(RemoteSessionSend {
             device,
-            session_id: val["thread_id"].as_str().unwrap_or("?").to_owned(),
+            session_id: val["session_id"]
+                .as_str()
+                .or_else(|| val["thread_id"].as_str())
+                .unwrap_or("?")
+                .to_owned(),
+            host_kind: val["host_kind"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            delivered: val["delivered"]
+                .as_bool()
+                .or_else(|| val["sent"].as_bool())
+                .unwrap_or(true),
             status: val["status"].as_str().unwrap_or("queued").to_owned(),
-            reply: val["reply"]
+            title: val["title"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            last_message,
+            reply,
+        })
+    }
+
+    pub async fn interrupt_session(
+        &self,
+        req: RemoteSessionInterruptRequest,
+    ) -> Result<RemoteSessionInterrupt> {
+        let params = json!({ "session_id": req.session_id });
+        let (device, val) = self
+            .call_device_rpc_with_fallback(
+                req.device,
+                None,
+                "host.session.interrupt",
+                params,
+                None,
+                20,
+            )
+            .await?;
+        Ok(RemoteSessionInterrupt {
+            device,
+            session_id: val["session_id"]
+                .as_str()
+                .unwrap_or(&req.session_id)
+                .to_owned(),
+            host_kind: val["host_kind"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            interrupted: val["interrupted"].as_bool().unwrap_or(true),
+            status: val["status"].as_str().unwrap_or("interrupted").to_owned(),
+            title: val["title"]
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
         })
     }
+}
+
+fn is_unknown_rpc_method(err: &anyhow::Error) -> bool {
+    format!("{err:#}")
+        .to_ascii_lowercase()
+        .contains("unknown device rpc method")
 }
 
 fn is_fallback_err(err: &anyhow::Error) -> bool {

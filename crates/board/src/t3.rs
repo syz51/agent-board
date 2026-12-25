@@ -302,6 +302,11 @@ impl RunningBatch {
 }
 
 pub trait T3: Send + Sync {
+    /// Whether this T3 implementation is currently reachable/available on the host.
+    fn is_available(&self) -> impl Future<Output = bool> + Send {
+        async { true }
+    }
+
     /// Starts a thread in the project containing `project`, in a new `worktree` when one is
     /// given, else in the project folder, with `model` when one is given, else the project's
     /// defaults, and returns its id.
@@ -405,6 +410,10 @@ pub trait T3Rpc: T3 {
 }
 
 impl<T: T3> T3 for Arc<T> {
+    fn is_available(&self) -> impl Future<Output = bool> + Send {
+        (**self).is_available()
+    }
+
     fn start_thread(
         &self,
         project: &Path,
@@ -690,6 +699,17 @@ impl T3Cli {
 }
 
 impl T3 for T3Cli {
+    async fn is_available(&self) -> bool {
+        if self.bin.components().count() > 1 {
+            self.bin.is_file()
+        } else {
+            let name = self.bin.to_string_lossy();
+            std::env::var_os("PATH").is_some_and(|paths| {
+                std::env::split_paths(&paths).any(|dir| dir.join(&*name).is_file())
+            })
+        }
+    }
+
     async fn start_thread(
         &self,
         project: &Path,

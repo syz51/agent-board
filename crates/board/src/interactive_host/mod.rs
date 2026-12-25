@@ -10,12 +10,14 @@ pub mod t3;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::Result;
 use board_proto::{AgentSource, Runtime, T3ListHold, Timestamp};
 use futures_util::future::BoxFuture;
+use serde::{Deserialize, Serialize};
 
-use crate::config::ThreadModel;
+use crate::config::{Config, InteractiveHostKind, ThreadModel};
 use crate::runner::RunTokenUsage;
 use crate::t3::{
     ListedThread, RecentMessages as T3RecentMessages, RunningBatch as T3RunningBatch, SendMode,
@@ -30,6 +32,30 @@ pub const NO_INTERACTIVE_HOST_MARKER: &str = "no interactive host";
 /// Actionable device-RPC error returned when an interactive-host RPC hits a device running
 /// with `InteractiveHost = None`.
 pub const NO_INTERACTIVE_HOST_ERROR: &str = "no interactive host is configured on this device; enable [interactive_host] or target a device with an interactive host";
+
+/// Feature flags reported by an [`InteractiveHost`] (`board host info`, `host.info`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostCapabilities {
+    #[serde(default)]
+    pub supports_steer: bool,
+    #[serde(default)]
+    pub supports_interrupt: bool,
+    #[serde(default)]
+    pub supports_pr_link: bool,
+    #[serde(default)]
+    pub supports_worktree_create: bool,
+}
+
+/// Capability and availability snapshot for an interactive host (`board host info`, `host.info`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostInfo {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    pub available: bool,
+    #[serde(default)]
+    pub capabilities: HostCapabilities,
+}
 
 /// Point-in-time state of one interactive host session (such as a T3 thread).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,6 +179,8 @@ pub struct SessionSummary {
     pub settled: bool,
     pub open_prs: u64,
     pub parent_session_id: Option<String>,
+    pub cwd: Option<String>,
+    pub deep_link: Option<String>,
 }
 
 /// One unwrapped, display-ready message returned by [`InteractiveHost::read_session`].
@@ -176,6 +204,7 @@ pub struct SessionDetail {
     pub worktree: Option<String>,
     pub branch: Option<String>,
     pub updated_at: Option<String>,
+    pub deep_link: Option<String>,
     pub messages: Vec<SessionMessage>,
 }
 
@@ -204,6 +233,16 @@ pub trait InteractiveHost: Send + Sync {
     /// Key in `Agent.native_ids` proving the agent is backed by a host session (e.g.
     /// `"t3_thread"`), used when detecting deleted sessions during reconciliation.
     fn native_id_key(&self) -> &'static str;
+
+    /// Feature capabilities supported by this host.
+    fn capabilities(&self) -> HostCapabilities {
+        HostCapabilities::default()
+    }
+
+    /// Whether the underlying host runtime/binary is currently reachable/available.
+    fn is_available(&self) -> BoxFuture<'_, bool> {
+        Box::pin(async { true })
+    }
 
     /// Point-in-time session state, or `None` when the host does not know `session_id`.
     fn session_info<'a>(
@@ -332,8 +371,161 @@ pub trait InteractiveHost: Send + Sync {
         })
     }
 
+    /// Delivers a message to `session_id` using an explicit [`SendMode`], returning `Ok(true)`
+    /// when delivered or `Ok(false)` when `session_id` does not exist on this host.
+    fn send_remote_message_with_mode<'a>(
+        &'a self,
+        session_id: &'a str,
+        message: &'a str,
+        mode: SendMode,
+    ) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            match mode {
+                SendMode::Queue => self.send_remote_message(session_id, message).await,
+                other => {
+                    self.send(session_id, message, other).await?;
+                    Ok(true)
+                }
+            }
+        })
+    }
+
     /// Graceful shutdown hook called when `board watch` exits.
     fn shutdown(&self) -> BoxFuture<'_, ()> {
         Box::pin(async {})
     }
+}
+
+/// No-op [`InteractiveHost`] used when `[interactive_host] kind = "none"` or no interactive
+/// host plugin is attached. Reports `kind = "none"`, `available = false`, and fails session
+/// operations with [`NO_INTERACTIVE_HOST_ERROR`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopHost;
+
+impl InteractiveHost for NoopHost {
+    fn kind(&self) -> &'static str {
+        "none"
+    }
+
+    fn agent_source(&self) -> AgentSource {
+        AgentSource::Acp
+    }
+
+    fn native_id_key(&self) -> &'static str {
+        "none"
+    }
+
+    fn capabilities(&self) -> HostCapabilities {
+        HostCapabilities::default()
+    }
+
+    fn is_available(&self) -> BoxFuture<'_, bool> {
+        Box::pin(async { false })
+    }
+
+    fn session_info<'a>(
+        &'a self,
+        _session_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<SessionInfo>>> {
+        Box::pin(async { anyhow::bail!(NO_INTERACTIVE_HOST_ERROR) })
+    }
+
+    fn send<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _message: &'a str,
+        _mode: SendMode,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { anyhow::bail!(NO_INTERACTIVE_HOST_ERROR) })
+    }
+
+    fn interrupt<'a>(&'a self, _session_id: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { anyhow::bail!(NO_INTERACTIVE_HOST_ERROR) })
+    }
+
+    fn recent_messages<'a>(
+        &'a self,
+        _session_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<RecentMessages>>> {
+        Box::pin(async { anyhow::bail!(NO_INTERACTIVE_HOST_ERROR) })
+    }
+
+    fn list_project_sessions<'a>(
+        &'a self,
+        _project: &'a Path,
+    ) -> BoxFuture<'a, Result<Option<Vec<SessionSummary>>>> {
+        Box::pin(async { anyhow::bail!(NO_INTERACTIVE_HOST_ERROR) })
+    }
+
+    fn read_session<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _messages: usize,
+    ) -> BoxFuture<'a, Result<Option<SessionDetail>>> {
+        Box::pin(async { anyhow::bail!(NO_INTERACTIVE_HOST_ERROR) })
+    }
+
+    fn launch_session<'a>(
+        &'a self,
+        _project: &'a Path,
+        _prompt: &'a str,
+        _options: &'a LaunchOptions<'a>,
+    ) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async { anyhow::bail!(NO_INTERACTIVE_HOST_ERROR) })
+    }
+
+    fn send_remote_message<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _message: &'a str,
+    ) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(async { anyhow::bail!(NO_INTERACTIVE_HOST_ERROR) })
+    }
+
+    fn send_remote_message_with_mode<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _message: &'a str,
+        _mode: SendMode,
+    ) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(async { anyhow::bail!(NO_INTERACTIVE_HOST_ERROR) })
+    }
+}
+
+/// Formats the canonical board `agent_id` (`<source>:<session_id>`) for a host session.
+pub fn format_agent_id(host: &dyn InteractiveHost, session_id: &str) -> String {
+    format!("{}:{session_id}", host.agent_source().as_str())
+}
+
+/// Builds a normalized [`HostInfo`] snapshot for an optional active [`InteractiveHost`] and
+/// local [`Config`].
+pub async fn host_info(host: Option<&dyn InteractiveHost>, config: &Config) -> HostInfo {
+    let device = config.device.as_ref().map(ToString::to_string);
+    match host {
+        Some(h) => HostInfo {
+            kind: h.kind().to_owned(),
+            device,
+            available: h.is_available().await,
+            capabilities: h.capabilities(),
+        },
+        None => {
+            let kind = match config.interactive_host_kind() {
+                InteractiveHostKind::Auto | InteractiveHostKind::None => "none",
+                other => other.as_str(),
+            };
+            HostInfo {
+                kind: kind.to_owned(),
+                device,
+                available: false,
+                capabilities: HostCapabilities::default(),
+            }
+        }
+    }
+}
+
+/// Resolves the local one-shot [`InteractiveHost`] for `board host` CLI commands from `config`,
+/// or `None` when `[interactive_host]` is `"none"`, an unattached adapter (`"orca"` / `"herdr"`),
+/// or `"auto"` with no installed/active host.
+pub fn resolve_local_host(config: &Config) -> Option<Arc<dyn InteractiveHost>> {
+    t3::resolve_t3_cli_host(config)
 }
