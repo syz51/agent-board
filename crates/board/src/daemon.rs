@@ -18424,6 +18424,52 @@ mod tests {
         assert!(!backoff.has_active_wait(until));
     }
 
+    /// Hermetic no-op `T3` double for pull-dispatch unit tests that register `FakeRunner`s
+    /// (avoids probing the host's real `t3` binary, which is absent on CI runners).
+    #[derive(Clone, Default)]
+    struct NoopT3;
+
+    impl T3 for NoopT3 {
+        async fn start_thread(
+            &self,
+            _: &Path,
+            _: &str,
+            _: &str,
+            _: Option<&crate::t3::NewWorktree>,
+            _: Option<&crate::config::ThreadModel>,
+        ) -> Result<String> {
+            anyhow::bail!("unexpected T3 start_thread call in NoopT3 unit test")
+        }
+
+        async fn send(&self, _: &str, _: &str) -> Result<()> {
+            anyhow::bail!("unexpected T3 send call in NoopT3 unit test")
+        }
+
+        async fn interrupt(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+
+        async fn thread_info(&self, _: &str) -> Result<Option<crate::t3::ThreadInfo>> {
+            Ok(None)
+        }
+
+        async fn recent_messages(&self, _: &str) -> Result<Option<crate::t3::RecentMessages>> {
+            Ok(None)
+        }
+
+        async fn thread_link(&self, _: &str) -> Result<Option<String>> {
+            Ok(None)
+        }
+
+        async fn threads_titled(&self, _: &Path, _: &str) -> Result<Vec<crate::t3::ListedThread>> {
+            Ok(Vec::new())
+        }
+
+        async fn running_threads(&self, _: &Path) -> Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+    }
+
     type UsageStubResponses = BTreeMap<(String, String), (StatusCode, serde_json::Value)>;
 
     struct UsageStubServer {
@@ -18494,7 +18540,17 @@ mod tests {
             }
         }
 
-        fn make_daemon(&self, home: &Home, mut cfg: Config, source: UsageSource) -> Daemon<T3Cli> {
+        fn make_daemon(&self, home: &Home, cfg: Config, source: UsageSource) -> Daemon<T3Cli> {
+            self.make_daemon_with_t3(home, cfg, source, T3Cli::locate(None))
+        }
+
+        fn make_daemon_with_t3<T: T3 + 'static>(
+            &self,
+            home: &Home,
+            mut cfg: Config,
+            source: UsageSource,
+            t3: T,
+        ) -> Daemon<T> {
             cfg.server = Some(format!("http://{}", self.addr));
             cfg.device = Some("test-mac".parse().unwrap());
             let client = Client::new(
@@ -18512,7 +18568,7 @@ mod tests {
                 known: None,
                 client,
             };
-            let mut daemon = Daemon::new(ctx, T3Cli::locate(None));
+            let mut daemon = Daemon::new(ctx, t3);
             daemon.usage_source = source;
             daemon
         }
@@ -22389,7 +22445,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
         ));
         let fake_t3 = Arc::new(FakeRunner::new("t3"));
 
-        let mut daemon = srv.make_daemon(&home, cfg, UsageSource::Server);
+        let mut daemon = srv.make_daemon_with_t3(&home, cfg, UsageSource::Server, NoopT3);
         daemon.runners = RunnerRegistry::new()
             .with_runner(Arc::clone(&fake_t3) as Arc<dyn Runner>)
             .with_runner(Arc::clone(&fake_acp) as Arc<dyn Runner>);
@@ -22646,7 +22702,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
 
         let fake_acp = Arc::new(FakeRunner::new("acp"));
         let fake_t3 = Arc::new(FakeRunner::new("t3"));
-        let mut daemon = srv.make_daemon(&home, cfg.clone(), UsageSource::Server);
+        let mut daemon = srv.make_daemon_with_t3(&home, cfg.clone(), UsageSource::Server, NoopT3);
         daemon.runners = RunnerRegistry::new()
             .with_runner(Arc::clone(&fake_t3) as Arc<dyn Runner>)
             .with_runner(Arc::clone(&fake_acp) as Arc<dyn Runner>);
@@ -22793,7 +22849,8 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
         //    judges (both when `acp` is unregistered and when `config.runners` omits `acp`).
         let t3_only_dir = tempfile::tempdir().unwrap();
         let t3_only_home = Home::at(t3_only_dir.path().join("home"));
-        let mut t3_only_daemon = srv.make_daemon(&t3_only_home, cfg.clone(), UsageSource::Server);
+        let mut t3_only_daemon =
+            srv.make_daemon_with_t3(&t3_only_home, cfg.clone(), UsageSource::Server, NoopT3);
         t3_only_daemon.runners =
             RunnerRegistry::new().with_runner(Arc::clone(&fake_t3) as Arc<dyn Runner>);
         t3_only_daemon.set_dispatch_claim_supported(true);
@@ -22811,7 +22868,8 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
         // non-ACP and retains `t3` judge fallback.
         let mut no_acp_cfg = cfg;
         no_acp_cfg.runners = vec!["t3".to_owned(), "deterministic".to_owned()];
-        let mut no_acp_daemon = srv.make_daemon(&t3_only_home, no_acp_cfg, UsageSource::Server);
+        let mut no_acp_daemon =
+            srv.make_daemon_with_t3(&t3_only_home, no_acp_cfg, UsageSource::Server, NoopT3);
         no_acp_daemon.runners = RunnerRegistry::new()
             .with_runner(Arc::clone(&fake_t3) as Arc<dyn Runner>)
             .with_runner(Arc::clone(&fake_acp) as Arc<dyn Runner>);
