@@ -5404,12 +5404,12 @@ async fn pull_review_does_not_bounce_clean_unknown_merged_or_gh_error_prs() {
     let pr_missing_url = format!("https://{REPO}/pull/8435");
 
     let shared_gh = FakeGh::default();
-    // 1. Transient UNKNOWN right after a push (`MergeState::Waits`, draft): MUST NOT bounce.
+    // 1. Draft PR (`MergeState::Waits`, checks passed): MUST NOT bounce.
     let mut unknown_pr = open_pr(
         &pr_unknown_url,
         "aaaa1111aaaa1111",
         MergeState::Waits,
-        Checks::Pending,
+        Checks::Passed,
     );
     unknown_pr.draft = true;
     shared_gh.put(unknown_pr);
@@ -6284,4 +6284,593 @@ async fn t3_list_hold_alerts_telegram_once_across_daemon_and_server_restarts() {
     state2.shutdown();
     srv_task2.abort();
     tg_task.abort();
+}
+
+#[tokio::test]
+async fn pull_review_bounces_failed_checks_at_zero_llm_cost_with_trail_rule_note() {
+    let server = TestServer::start().await;
+    let board = server.create_autopilot_board("factory", 2).await;
+
+    let pr_url = format!("https://{REPO}/pull/10361");
+    let head_oid = "deadbeef0123456789abcdef0123456789abcdef";
+    let shared_gh = FakeGh::default();
+    let mut failed_pr = open_pr(
+        &pr_url,
+        head_oid,
+        MergeState::Waits,
+        Checks::Failed(vec!["rust".to_owned(), "CodeQL".to_owned()]),
+    );
+    failed_pr.draft = true;
+    failed_pr.head_ref = "task/ci-fail-1036".to_owned();
+    shared_gh.put(failed_pr);
+
+    let mut mac_pro = spawn_device_node(&server, "mac-pro", 12, 0, Some(shared_gh));
+    assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
+
+    let worker_agent: AgentId = "claude:worker-1036-fail".parse().unwrap();
+    let worker_client = server.device_client(&mac_pro.token, Some(worker_agent.clone()));
+    worker_client
+        .register(&RegisterAgent {
+            id: worker_agent.clone(),
+            device: "mac-pro".parse().unwrap(),
+            runtime: Runtime::Claude,
+            role: AgentRole::Worker,
+            repo: Some(REPO.to_owned()),
+            branch: Some("task/ci-fail-1036".to_owned()),
+            cwd: None,
+            title: None,
+            forked_from: None,
+            native_ids: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+
+    let task_id = server
+        .add_ready_task(&board, "Task with failing CI on draft PR")
+        .await;
+    let claimed = worker_client.task_action(&task_id, "claim").await.unwrap();
+    worker_client
+        .add_note(
+            &task_id,
+            &AddNote {
+                agent: worker_agent.clone(),
+                kind: NoteKind::Note,
+                text: format!("Opened draft PR: {pr_url}"),
+            },
+        )
+        .await
+        .unwrap();
+    worker_client
+        .update_task(
+            &task_id,
+            &UpdateTask {
+                status: Some(TaskStatus::Review),
+                ..update_task_base(worker_agent.clone(), claimed.version)
+            },
+        )
+        .await
+        .unwrap();
+    worker_client
+        .set_state(
+            &worker_agent,
+            &AgentStateUpdate {
+                state: AgentState::Ended,
+                paused_until: None,
+                said: None,
+                token_usage: None,
+                stop: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    mac_pro.daemon.reconcile(server.now()).await.unwrap();
+
+    let review_runs = server
+        .user_client()
+        .list_runs(&RunFilter {
+            task: Some(task_id.clone()),
+            kind: Some(RunKind::Review),
+            ..RunFilter::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(review_runs.len(), 1, "{review_runs:?}");
+    assert_eq!(review_runs[0].state, RunState::Cancelled);
+    assert!(
+        review_runs[0].started_at.is_none(),
+        "bounced review must never start an LLM session"
+    );
+    let outcome = review_runs[0].outcome.as_ref().unwrap();
+    assert_eq!(outcome["status"], "failed_checks_bounced");
+    assert_eq!(outcome["skipped_llm"], true);
+    assert_eq!(outcome["pr_url"], pr_url);
+    assert_eq!(outcome["head_oid"], head_oid);
+    assert_eq!(
+        outcome["failed_checks"],
+        serde_json::json!(["rust", "CodeQL"])
+    );
+
+    let detail = server.user_client().task(&task_id).await.unwrap();
+    assert_eq!(detail.task.status, TaskStatus::Open);
+    assert!(detail.task.owner.is_none());
+    let fail_note = detail
+        .notes
+        .iter()
+        .find(|n| {
+            n.kind == NoteKind::Decision
+                && n.agent.as_str() == "dispatch:mac-pro"
+                && n.text
+                    .starts_with("decision: review: fail (failed CI checks)")
+        })
+        .unwrap_or_else(|| panic!("expected Trail Rule failed CI note: {:?}", detail.notes));
+    assert!(fail_note.text.contains(&pr_url), "{}", fail_note.text);
+    assert!(fail_note.text.contains(head_oid), "{}", fail_note.text);
+    assert!(
+        fail_note.text.contains("rust, CodeQL"),
+        "{}",
+        fail_note.text
+    );
+
+    // Zero Review LLM spawns occurred; the reopened task routed straight to a Worker rework run.
+    let spawns = mac_pro.runner.spawns();
+    assert_eq!(spawns.len(), 1, "{spawns:?}");
+    assert!(
+        !spawns[0].spec.title.starts_with("review "),
+        "must not spawn LLM review on red CI: {:?}",
+        spawns[0]
+    );
+}
+
+#[tokio::test]
+async fn pull_review_defers_pending_ci_without_starving_siblings_and_respects_wait_cap() {
+    let server = TestServer::start().await;
+    let board = server.create_autopilot_board("factory", 4).await;
+
+    let pr_pending_url = format!("https://{REPO}/pull/10362");
+    let pr_green_url = format!("https://{REPO}/pull/10363");
+    let pr_stuck_url = format!("https://{REPO}/pull/10364");
+    let pending_oid = "1111222233334444555566667777888899990000";
+    let green_oid = "aaaa222233334444555566667777888899990000";
+    let stuck_oid = "bbbb222233334444555566667777888899990000";
+
+    let shared_gh = FakeGh::default();
+    let mut pr_pending = open_pr(
+        &pr_pending_url,
+        pending_oid,
+        MergeState::Waits,
+        Checks::Pending,
+    );
+    pr_pending.draft = true;
+    shared_gh.put(pr_pending);
+
+    let mut pr_green = open_pr(&pr_green_url, green_oid, MergeState::Clean, Checks::Passed);
+    pr_green.passed_checks = vec!["rust".to_owned(), "web".to_owned()];
+    shared_gh.put(pr_green);
+
+    let mut mac_pro = spawn_device_node(&server, "mac-pro", 16, 0, Some(shared_gh.clone()));
+    assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
+
+    let worker_agent: AgentId = "claude:worker-1036-pend".parse().unwrap();
+    let worker_client = server.device_client(&mac_pro.token, Some(worker_agent.clone()));
+    worker_client
+        .register(&RegisterAgent {
+            id: worker_agent.clone(),
+            device: "mac-pro".parse().unwrap(),
+            runtime: Runtime::Claude,
+            role: AgentRole::Worker,
+            repo: Some(REPO.to_owned()),
+            branch: Some("task/ci-pending".to_owned()),
+            cwd: None,
+            title: None,
+            forked_from: None,
+            native_ids: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+
+    let park_task = |title: &str, url: &str| {
+        let server_ref = &server;
+        let board_ref = &board;
+        let wc = worker_client.clone();
+        let wa = worker_agent.clone();
+        let title = title.to_owned();
+        let url = url.to_owned();
+        async move {
+            let tid = server_ref.add_ready_task(board_ref, &title).await;
+            let claimed = wc.task_action(&tid, "claim").await.unwrap();
+            wc.add_note(
+                &tid,
+                &AddNote {
+                    agent: wa.clone(),
+                    kind: NoteKind::Note,
+                    text: format!("pr: {url}"),
+                },
+            )
+            .await
+            .unwrap();
+            wc.update_task(
+                &tid,
+                &UpdateTask {
+                    status: Some(TaskStatus::Review),
+                    ..update_task_base(wa, claimed.version)
+                },
+            )
+            .await
+            .unwrap();
+            tid
+        }
+    };
+
+    let t_pending = park_task("Pending CI PR", &pr_pending_url).await;
+    let t_green = park_task("Green CI sibling PR", &pr_green_url).await;
+    worker_client
+        .set_state(
+            &worker_agent,
+            &AgentStateUpdate {
+                state: AgentState::Ended,
+                paused_until: None,
+                said: None,
+                token_usage: None,
+                stop: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Tick 1 (t0): t_pending defers at $0 (`review_ci_pending`), while sibling t_green STILL
+    // spawns its LLM review in the same tick with `ci_verified_head` in pre-packed context!
+    mac_pro.daemon.reconcile(server.now()).await.unwrap();
+
+    let pending_runs = server
+        .user_client()
+        .list_runs(&RunFilter {
+            task: Some(t_pending.clone()),
+            kind: Some(RunKind::Review),
+            ..RunFilter::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(pending_runs.len(), 1, "{pending_runs:?}");
+    assert_eq!(pending_runs[0].state, RunState::Cancelled);
+    assert_eq!(
+        pending_runs[0].outcome.as_ref().unwrap()["status"],
+        "review_ci_pending"
+    );
+
+    let spawns_t1 = mac_pro.runner.spawns();
+    assert_eq!(
+        spawns_t1.len(),
+        1,
+        "only green sibling should spawn Review: {spawns_t1:?}"
+    );
+    assert!(
+        spawns_t1[0].spec.title.contains(t_green.as_str()),
+        "{:?}",
+        spawns_t1[0]
+    );
+    assert!(
+        spawns_t1[0].spec.prompt.contains(&format!(
+            "ci_verified_head: {green_oid} | passed_checks: rust, web"
+        )),
+        "pre-packed review prompt must clearly surface green CI on exact headRefOid: {}",
+        spawns_t1[0].spec.prompt
+    );
+
+    // Tick 2 (t0 + 30s): inside 60s deferral cooldown -> server does NOT re-offer t_pending.
+    server.advance(TimeDelta::seconds(30));
+    assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
+    mac_pro.daemon.reconcile(server.now()).await.unwrap();
+    let pending_runs_t2 = server
+        .user_client()
+        .list_runs(&RunFilter {
+            task: Some(t_pending.clone()),
+            kind: Some(RunKind::Review),
+            ..RunFilter::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        pending_runs_t2.len(),
+        1,
+        "t_pending must stay in server deferral cooldown at +30s"
+    );
+
+    // Tick 3 (t0 + 65s): checks settle to Passed -> t_pending spawns Review with green CI!
+    let mut pr_settled = open_pr(
+        &pr_pending_url,
+        pending_oid,
+        MergeState::Clean,
+        Checks::Passed,
+    );
+    pr_settled.passed_checks = vec!["rust".to_owned(), "web".to_owned(), "docker".to_owned()];
+    shared_gh.put(pr_settled);
+    server.advance(TimeDelta::seconds(35));
+    assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
+    mac_pro.daemon.reconcile(server.now()).await.unwrap();
+
+    let spawns_t3 = mac_pro.runner.spawns();
+    assert_eq!(
+        spawns_t3.len(),
+        2,
+        "t_pending should spawn once CI settles: {spawns_t3:?}"
+    );
+    assert!(
+        spawns_t3[1].spec.title.contains(t_pending.as_str()),
+        "{:?}",
+        spawns_t3[1]
+    );
+    assert!(
+        spawns_t3[1].spec.prompt.contains(&format!(
+            "ci_verified_head: {pending_oid} | passed_checks: rust, web, docker"
+        )),
+        "{}",
+        spawns_t3[1].spec.prompt
+    );
+
+    // Bounded cap expiry: a PR with permanently pending CI spawns Review once 15m cap expires.
+    let board_b = server.create_autopilot_board("factory-b", 2).await;
+    let mut pr_stuck = open_pr(&pr_stuck_url, stuck_oid, MergeState::Waits, Checks::Pending);
+    pr_stuck.draft = true;
+    shared_gh.put(pr_stuck);
+    let t_stuck = server.add_ready_task(&board_b, "Stuck CI PR").await;
+    let claimed_s = worker_client.task_action(&t_stuck, "claim").await.unwrap();
+    worker_client
+        .add_note(
+            &t_stuck,
+            &AddNote {
+                agent: worker_agent.clone(),
+                kind: NoteKind::Note,
+                text: format!("pr: {pr_stuck_url}"),
+            },
+        )
+        .await
+        .unwrap();
+    worker_client
+        .update_task(
+            &t_stuck,
+            &UpdateTask {
+                status: Some(TaskStatus::Review),
+                ..update_task_base(worker_agent.clone(), claimed_s.version)
+            },
+        )
+        .await
+        .unwrap();
+    worker_client
+        .set_state(
+            &worker_agent,
+            &AgentStateUpdate {
+                state: AgentState::Ended,
+                paused_until: None,
+                said: None,
+                token_usage: None,
+                stop: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Immediately -> deferred at $0.
+    mac_pro.daemon.reconcile(server.now()).await.unwrap();
+    assert_eq!(mac_pro.runner.spawns().len(), 2);
+
+    // Advance past 15-minute wait cap -> cap expires -> spawns Review so stuck CI never deadlocks!
+    server.advance(TimeDelta::minutes(15) + TimeDelta::seconds(1));
+    assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
+    mac_pro.daemon.reconcile(server.now()).await.unwrap();
+    let spawns_stuck = mac_pro.runner.spawns();
+    assert_eq!(
+        spawns_stuck.len(),
+        3,
+        "stuck pending CI must spawn Review once wait cap expires: {spawns_stuck:?}"
+    );
+    assert!(spawns_stuck[2].spec.title.contains(t_stuck.as_str()));
+    assert!(
+        !spawns_stuck[2].spec.prompt.contains("ci_verified_head:"),
+        "pending CI must not claim ci_verified_head"
+    );
+}
+
+#[tokio::test]
+async fn pull_review_updates_behind_branch_before_review_and_bounces_on_conflict() {
+    let server = TestServer::start().await;
+    let board = server.create_autopilot_board("factory", 4).await;
+
+    let pr_behind_url = format!("https://{REPO}/pull/10365");
+    let pr_behind_conflict_url = format!("https://{REPO}/pull/10366");
+    let shared_gh = FakeGh::default();
+    shared_gh.put(open_pr(
+        &pr_behind_url,
+        "aaaa1111bbbb2222cccc3333dddd4444eeee5555",
+        MergeState::Behind,
+        Checks::Passed,
+    ));
+
+    let mut mac_pro = spawn_device_node(&server, "mac-pro", 16, 0, Some(shared_gh.clone()));
+    assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
+
+    let worker_agent: AgentId = "claude:worker-1036-beh".parse().unwrap();
+    let worker_client = server.device_client(&mac_pro.token, Some(worker_agent.clone()));
+    worker_client
+        .register(&RegisterAgent {
+            id: worker_agent.clone(),
+            device: "mac-pro".parse().unwrap(),
+            runtime: Runtime::Claude,
+            role: AgentRole::Worker,
+            repo: Some(REPO.to_owned()),
+            branch: Some("task/behind-1036".to_owned()),
+            cwd: None,
+            title: None,
+            forked_from: None,
+            native_ids: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+
+    let t_behind = server.add_ready_task(&board, "Behind PR").await;
+    let claimed = worker_client.task_action(&t_behind, "claim").await.unwrap();
+    worker_client
+        .add_note(
+            &t_behind,
+            &AddNote {
+                agent: worker_agent.clone(),
+                kind: NoteKind::Note,
+                text: format!("pr: {pr_behind_url}"),
+            },
+        )
+        .await
+        .unwrap();
+    worker_client
+        .update_task(
+            &t_behind,
+            &UpdateTask {
+                status: Some(TaskStatus::Review),
+                ..update_task_base(worker_agent.clone(), claimed.version)
+            },
+        )
+        .await
+        .unwrap();
+    worker_client
+        .set_state(
+            &worker_agent,
+            &AgentStateUpdate {
+                state: AgentState::Ended,
+                paused_until: None,
+                said: None,
+                token_usage: None,
+                stop: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // 1. Behind PR calls `gh pr update-branch` deterministically at $0 and defers Review.
+    mac_pro.daemon.reconcile(server.now()).await.unwrap();
+    assert!(
+        shared_gh
+            .calls()
+            .iter()
+            .any(|c| c == &format!("update-branch {pr_behind_url}")),
+        "expected gh pr update-branch call: {:?}",
+        shared_gh.calls()
+    );
+    assert!(
+        mac_pro.runner.spawns().is_empty(),
+        "must not spawn LLM review right after update-branch"
+    );
+    let runs = server
+        .user_client()
+        .list_runs(&RunFilter {
+            task: Some(t_behind.clone()),
+            kind: Some(RunKind::Review),
+            ..RunFilter::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].state, RunState::Cancelled);
+    assert_eq!(
+        runs[0].outcome.as_ref().unwrap()["status"],
+        "review_branch_updated"
+    );
+
+    // 2. Once fresh checks settle after 60s cooldown, Review spawns normally!
+    let mut updated_pr = open_pr(
+        &pr_behind_url,
+        "ffff1111bbbb2222cccc3333dddd4444eeee5555",
+        MergeState::Clean,
+        Checks::Passed,
+    );
+    updated_pr.passed_checks = vec!["rust".to_owned()];
+    shared_gh.put(updated_pr);
+    server.advance(TimeDelta::seconds(61));
+    assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
+    mac_pro.daemon.reconcile(server.now()).await.unwrap();
+    assert_eq!(mac_pro.runner.spawns().len(), 1);
+    assert!(
+        mac_pro.runner.spawns()[0]
+            .spec
+            .title
+            .contains(t_behind.as_str())
+    );
+
+    // 3. Behind PR whose `gh pr update-branch` hits a conflict bounces directly at $0 to `open`.
+    shared_gh.conflicts.store(true, Ordering::SeqCst);
+    let mut conflict_pr = open_pr(
+        &pr_behind_conflict_url,
+        "99991111bbbb2222cccc3333dddd4444eeee5555",
+        MergeState::Behind,
+        Checks::Passed,
+    );
+    conflict_pr.head_ref = "task/behind-conflict".to_owned();
+    shared_gh.put(conflict_pr);
+
+    let board_b = server.create_autopilot_board("factory-b", 2).await;
+    let t_conflict = server
+        .add_ready_task(&board_b, "Behind PR that conflicts")
+        .await;
+    let claimed_c = worker_client
+        .task_action(&t_conflict, "claim")
+        .await
+        .unwrap();
+    worker_client
+        .add_note(
+            &t_conflict,
+            &AddNote {
+                agent: worker_agent.clone(),
+                kind: NoteKind::Note,
+                text: format!("pr: {pr_behind_conflict_url}"),
+            },
+        )
+        .await
+        .unwrap();
+    worker_client
+        .update_task(
+            &t_conflict,
+            &UpdateTask {
+                status: Some(TaskStatus::Review),
+                ..update_task_base(worker_agent.clone(), claimed_c.version)
+            },
+        )
+        .await
+        .unwrap();
+    worker_client
+        .set_state(
+            &worker_agent,
+            &AgentStateUpdate {
+                state: AgentState::Ended,
+                paused_until: None,
+                said: None,
+                token_usage: None,
+                stop: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    mac_pro.daemon.reconcile(server.now()).await.unwrap();
+    let detail_c = server.user_client().task(&t_conflict).await.unwrap();
+    assert_eq!(detail_c.task.status, TaskStatus::Open);
+    assert!(
+        detail_c.notes.iter().any(|n| n
+            .text
+            .starts_with("decision: review: fail (conflict rework)")),
+        "expected conflict rework bounce note: {:?}",
+        detail_c.notes
+    );
+    let conflict_review_runs = server
+        .user_client()
+        .list_runs(&RunFilter {
+            task: Some(t_conflict.clone()),
+            kind: Some(RunKind::Review),
+            ..RunFilter::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(conflict_review_runs.len(), 1);
+    assert_eq!(conflict_review_runs[0].state, RunState::Cancelled);
+    assert_eq!(
+        conflict_review_runs[0].outcome.as_ref().unwrap()["status"],
+        "conflict_rework_bounced"
+    );
 }

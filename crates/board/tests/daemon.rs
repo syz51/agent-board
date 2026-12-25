@@ -5335,7 +5335,7 @@ async fn a_task_moved_to_review_gets_one_review_judge() {
         &format!("note: parked in review, PR {PR}"),
     );
     review_detail(&e, &task, vec![parked]);
-    e.t3.gh.put(open_pr(MergeState::Clean, Checks::Pending));
+    e.t3.gh.put(open_pr(MergeState::Clean, Checks::Passed));
     e.daemon.reconcile(at()).await.unwrap();
 
     // One judge thread with the review brief, registered as a judge of the board.
@@ -7955,7 +7955,7 @@ async fn a_review_judge_of_a_board_switched_off_autopilot_keeps_no_slot() {
         &format!("note: parked in review, PR {PR}"),
     );
     review_detail(&e, &task, vec![parked]);
-    e.t3.gh.put(open_pr(MergeState::Clean, Checks::Pending));
+    e.t3.gh.put(open_pr(MergeState::Clean, Checks::Passed));
     e.daemon.reconcile(at()).await.unwrap();
     assert_eq!(titles(&e.t3).len(), 1);
 
@@ -8431,7 +8431,7 @@ async fn a_review_without_pr_or_pushed_branch_waits_then_uses_the_recorded_pr() 
         &format!("note: parked in review, PR {PR}"),
     );
     review_detail(&e, &task, vec![started, parked]);
-    let mut pr = open_pr(MergeState::Clean, Checks::Pending);
+    let mut pr = open_pr(MergeState::Clean, Checks::Passed);
     pr.head_ref = "feat/custom".into();
     e.t3.gh.put(pr);
 
@@ -8470,7 +8470,7 @@ async fn a_review_with_a_recorded_same_repo_pr_starts_on_the_pr_head() {
         &format!("note: parked in review, PR {PR}"),
     );
     review_detail(&e, &task, vec![parked]);
-    e.t3.gh.put(open_pr(MergeState::Clean, Checks::Pending));
+    e.t3.gh.put(open_pr(MergeState::Clean, Checks::Passed));
 
     e.daemon.reconcile(at()).await.unwrap();
     let starts = started_reviews(&e.t3);
@@ -8977,7 +8977,7 @@ async fn daemon_with_non_t3_runner_creates_and_cleans_up_review_judge_worktree()
         &format!("note: parked in review, PR {PR}"),
     );
     review_detail(&e, &task, vec![parked]);
-    e.t3.gh.put(open_pr(MergeState::Clean, Checks::Pending));
+    e.t3.gh.put(open_pr(MergeState::Clean, Checks::Passed));
     e.stub.on(
         "POST /v1/boards/factory/judges",
         json!({

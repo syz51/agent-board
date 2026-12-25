@@ -1844,8 +1844,14 @@ pub struct Daemon<T: T3 + 'static> {
     /// failed merge task is re-offered within a single reconcile tick.
     merge_backoffs: MergeBackoff,
     /// Per-task review-wait deadlines (`parked_at + REVIEW_PR_WAIT`) preventing tight
-    /// spin-claim-cancel loops when a task enters `review` before its PR or branch is pushed.
+    /// spin-claim-cancel loops when talking to an older server without server-side per-task
+    /// review deferral cooldowns.
     review_waits: ReviewWaitBackoff,
+    /// Per-tick map of tasks whose pre-merge `Review` run was already deferred at $0 during
+    /// the current `reconcile_pull` tick (`task -> (defer_until, observed_at)`), used solely
+    /// as a fallback guard if an older server immediately re-offers the exact same unchanged
+    /// task inside the same tick.
+    review_deferred_this_tick: BTreeMap<TaskId, (Timestamp, Timestamp)>,
     /// Per-(kind, subject, runner) fast spawn-failure fallback backoff for talking to older
     /// servers that lack server-side `SpawnBackoff` (`agent-board-818`).
     llm_spawn_backoffs: LlmSpawnBackoff,
@@ -2027,6 +2033,7 @@ impl<T: T3 + 'static> Daemon<T> {
             last_local_prune: None,
             merge_backoffs: MergeBackoff::default(),
             review_waits: ReviewWaitBackoff::default(),
+            review_deferred_this_tick: BTreeMap::new(),
             llm_spawn_backoffs: LlmSpawnBackoff::default(),
             tcc_repo_backoffs: TccRepoBackoff::default(),
             missing_project_backoffs: MissingProjectBackoff::default(),
@@ -3831,6 +3838,7 @@ impl<T: T3 + 'static> Daemon<T> {
         let mut deferred_merge = self.merge_backoffs.has_active_wait(now);
         let mut merge_deferred_this_tick: BTreeMap<TaskId, Option<(Timestamp, i64)>> =
             BTreeMap::new();
+        self.review_deferred_this_tick.clear();
         let mut deferred_review = self.review_waits.has_active_wait(now);
         let mut deferred_housekeeping = false;
         let mut claimed_any = false;
@@ -5615,6 +5623,39 @@ impl<T: T3 + 'static> Daemon<T> {
                         .chain(std::iter::once(detail.task.updated_at))
                         .max()
                         .unwrap_or(detail.task.updated_at);
+                    // Older-server fallback: if a server without per-task review deferral
+                    // cooldown immediately re-offers the exact same unchanged task in the
+                    // same reconcile tick, cancel and engage device-side `review_waits`.
+                    if let Some(&(prev_until, prev_observed)) =
+                        self.review_deferred_this_tick.get(&detail.task.id)
+                        && observed_at <= prev_observed
+                    {
+                        let reason = format!(
+                            "review for {} already deferred until {}; engaging fallback backoff",
+                            detail.task.id,
+                            prev_until.to_rfc3339()
+                        );
+                        self.cancel_pre_review_run(
+                            claimed,
+                            &reason,
+                            Some(serde_json::json!({
+                                "status": "review_ci_pending",
+                                "skipped_llm": true,
+                                "defer_secs": (prev_until - now).num_seconds().clamp(1, 300),
+                            })),
+                            now,
+                        )
+                        .await;
+                        self.review_waits
+                            .record(detail.task.id.clone(), prev_until, observed_at);
+                        return Ok((
+                            ClaimedExecution {
+                                deferred_review: true,
+                                ..ClaimedExecution::default()
+                            },
+                            false,
+                        ));
+                    }
                     let (wt, mut worktree_note, pr_view) = match self
                         .prepare_claimed_review_worktree(
                             board,
@@ -5679,127 +5720,155 @@ impl<T: T3 + 'static> Daemon<T> {
                                 "base_ref": pr.base_ref,
                                 "skipped_llm": true,
                             });
-                            match self
-                                .client()
+                            self.cancel_pre_review_run(claimed, &reason, Some(outcome), now)
+                                .await;
+                            return Ok((ClaimedExecution::default(), false));
+                        }
+                        ReviewPrep::FailedChecks {
+                            url,
+                            pr,
+                            failed_checks,
+                        } => {
+                            let dispatch_agent = self.ensure_dispatch_registered().await?;
+                            self.client()
                                 .update_run(
                                     run_id,
                                     &UpdateRun {
-                                        state: Some(RunState::Cancelled),
-                                        reason: Some(reason.clone()),
-                                        outcome: Some(Some(outcome.clone())),
+                                        agent_id: Some(Some(dispatch_agent.clone())),
                                         ..UpdateRun::default()
                                     },
                                 )
                                 .await
-                            {
-                                Ok(_) => {
-                                    let _ = self.db.update_local_run_state(
-                                        run_id.as_str(),
-                                        LocalRunState::Cancelled,
-                                        None,
-                                        now,
-                                    );
-                                }
-                                Err(err) if is_terminal_patch_settled(&err) => {
-                                    let _ = self.db.update_local_run_state(
-                                        run_id.as_str(),
-                                        LocalRunState::Cancelled,
-                                        None,
-                                        now,
-                                    );
-                                }
-                                Err(err) => {
-                                    tracing::warn!(
-                                        "cancelling conflict-bounced review run {run_id} on server: {err:#}; keeping local_runs row active for retry"
-                                    );
-                                    self.defer_local_run_terminal_sync(
-                                        run_id,
-                                        &PendingTerminalSync {
-                                            server_state: RunState::Cancelled,
-                                            local_state: LocalRunState::Cancelled,
-                                            reason: Some(reason),
-                                            outcome: Some(outcome),
-                                        },
-                                        true,
-                                        Some(local_run_from_claimed(
-                                            claimed,
-                                            LocalRunState::Intent,
-                                            now,
-                                        )),
-                                        now,
-                                    );
-                                }
+                                .with_context(|| {
+                                    format!(
+                                        "attaching {dispatch_agent} to review run {run_id} for failed-CI bounce"
+                                    )
+                                })?;
+                            let agent_client =
+                                self.client().with_agent(Some(dispatch_agent.clone()));
+                            let bounced = judges::reopen_failed_checks_review_task(
+                                &dispatch_agent,
+                                &agent_client,
+                                detail,
+                                &url,
+                                &pr,
+                                &failed_checks,
+                                Some(run_id),
+                            )
+                            .await?;
+                            if bounced {
+                                self.state.merges.remove(&detail.task.id);
                             }
-                            let _ = self.db.remove_resource(&format!("run:{run_id}"));
+                            let checks_list = if failed_checks.is_empty() {
+                                "required CI checks".to_owned()
+                            } else {
+                                failed_checks.join(", ")
+                            };
+                            let reason = clip_run_reason(&format!(
+                                "skipped LLM review judge: {url} has failing checks ({checks_list}); {}",
+                                if bounced {
+                                    format!("reopened {} for CI rework", detail.task.id)
+                                } else {
+                                    format!("{} was no longer in review", detail.task.id)
+                                }
+                            ));
+                            let outcome = serde_json::json!({
+                                "status": if bounced {
+                                    "failed_checks_bounced"
+                                } else {
+                                    "noop"
+                                },
+                                "pr_url": url,
+                                "head_oid": pr.head_oid,
+                                "head_ref": pr.head_ref,
+                                "base_ref": pr.base_ref,
+                                "failed_checks": failed_checks,
+                                "skipped_llm": true,
+                            });
+                            self.cancel_pre_review_run(claimed, &reason, Some(outcome), now)
+                                .await;
+                            return Ok((ClaimedExecution::default(), false));
+                        }
+                        ReviewPrep::BranchUpdated { url, pr } => {
+                            let defer_secs = judges::REVIEW_CI_POLL.num_seconds();
+                            let reason = clip_run_reason(&format!(
+                                "{} {url} from `{}`; deferring LLM review until fresh checks settle",
+                                judges::REVIEW_BRANCH_UPDATED_REASON_PREFIX,
+                                pr.base_ref
+                            ));
+                            tracing::info!("{}: {reason}", detail.task.id);
+                            let outcome = serde_json::json!({
+                                "status": "review_branch_updated",
+                                "pr_url": url,
+                                "head_oid": pr.head_oid,
+                                "head_ref": pr.head_ref,
+                                "base_ref": pr.base_ref,
+                                "defer_secs": defer_secs,
+                                "skipped_llm": true,
+                            });
+                            self.cancel_pre_review_run(claimed, &reason, Some(outcome), now)
+                                .await;
+                            self.review_deferred_this_tick.insert(
+                                detail.task.id.clone(),
+                                (now + judges::REVIEW_CI_POLL, observed_at),
+                            );
+                            return Ok((ClaimedExecution::default(), false));
+                        }
+                        ReviewPrep::WaitForCi {
+                            url,
+                            pr,
+                            wait_until,
+                        } => {
+                            let remaining_secs = (wait_until - now).num_seconds().max(1);
+                            let defer_secs =
+                                remaining_secs.min(judges::REVIEW_CI_POLL.num_seconds());
+                            let reason = clip_run_reason(&format!(
+                                "deferring LLM review for {} while PR {url} checks are pending (cap until {})",
+                                detail.task.id,
+                                wait_until.to_rfc3339()
+                            ));
+                            tracing::info!("{}: {reason}", detail.task.id);
+                            let outcome = serde_json::json!({
+                                "status": "review_ci_pending",
+                                "pr_url": url,
+                                "head_oid": pr.head_oid,
+                                "head_ref": pr.head_ref,
+                                "base_ref": pr.base_ref,
+                                "wait_until": wait_until.to_rfc3339(),
+                                "defer_secs": defer_secs,
+                                "skipped_llm": true,
+                            });
+                            self.cancel_pre_review_run(claimed, &reason, Some(outcome), now)
+                                .await;
+                            self.review_deferred_this_tick.insert(
+                                detail.task.id.clone(),
+                                (now + TimeDelta::seconds(defer_secs), observed_at),
+                            );
                             return Ok((ClaimedExecution::default(), false));
                         }
                         ReviewPrep::WaitForPr(until) => {
+                            let remaining_secs = (until - now).num_seconds().max(1);
+                            let defer_secs =
+                                remaining_secs.min(judges::REVIEW_CI_POLL.num_seconds());
                             let reason = format!(
                                 "waiting for PR or branch push for {} until {}",
                                 detail.task.id,
                                 until.to_rfc3339()
                             );
                             tracing::info!("{}: {reason}", detail.task.id);
-                            match self
-                                .client()
-                                .update_run(
-                                    run_id,
-                                    &UpdateRun {
-                                        state: Some(RunState::Cancelled),
-                                        reason: Some(reason.clone()),
-                                        ..UpdateRun::default()
-                                    },
-                                )
-                                .await
-                            {
-                                Ok(_) => {
-                                    let _ = self.db.update_local_run_state(
-                                        run_id.as_str(),
-                                        LocalRunState::Cancelled,
-                                        None,
-                                        now,
-                                    );
-                                }
-                                Err(err) if is_terminal_patch_settled(&err) => {
-                                    let _ = self.db.update_local_run_state(
-                                        run_id.as_str(),
-                                        LocalRunState::Cancelled,
-                                        None,
-                                        now,
-                                    );
-                                }
-                                Err(err) => {
-                                    tracing::warn!(
-                                        "cancelling deferred review run {run_id} on server: {err:#}; keeping local_runs row active for retry"
-                                    );
-                                    self.defer_local_run_terminal_sync(
-                                        run_id,
-                                        &PendingTerminalSync {
-                                            server_state: RunState::Cancelled,
-                                            local_state: LocalRunState::Cancelled,
-                                            reason: Some(reason),
-                                            outcome: None,
-                                        },
-                                        true,
-                                        Some(local_run_from_claimed(
-                                            claimed,
-                                            LocalRunState::Intent,
-                                            now,
-                                        )),
-                                        now,
-                                    );
-                                }
-                            }
-                            let _ = self.db.remove_resource(&format!("run:{run_id}"));
-                            self.review_waits
-                                .record(detail.task.id.clone(), until, observed_at);
-                            return Ok((
-                                ClaimedExecution {
-                                    deferred_review: true,
-                                    ..ClaimedExecution::default()
-                                },
-                                true,
-                            ));
+                            let outcome = serde_json::json!({
+                                "status": "review_pr_wait",
+                                "wait_until": until.to_rfc3339(),
+                                "defer_secs": defer_secs,
+                                "skipped_llm": true,
+                            });
+                            self.cancel_pre_review_run(claimed, &reason, Some(outcome), now)
+                                .await;
+                            self.review_deferred_this_tick.insert(
+                                detail.task.id.clone(),
+                                (now + TimeDelta::seconds(defer_secs), observed_at),
+                            );
+                            return Ok((ClaimedExecution::default(), true));
                         }
                     };
                     if runner_kind == "t3"
@@ -6418,6 +6487,66 @@ impl<T: T3 + 'static> Daemon<T> {
         )
     }
 
+    /// Cancels a leased pre-review run on the server without starting an LLM session,
+    /// persisting a `pending_terminal_sync` retry row if the PATCH fails transiently.
+    async fn cancel_pre_review_run(
+        &self,
+        claimed: &ClaimedRun,
+        reason: &str,
+        outcome: Option<serde_json::Value>,
+        now: Timestamp,
+    ) {
+        let run_id = &claimed.run.id;
+        match self
+            .client()
+            .update_run(
+                run_id,
+                &UpdateRun {
+                    state: Some(RunState::Cancelled),
+                    reason: Some(reason.to_owned()),
+                    outcome: outcome.clone().map(Some),
+                    ..UpdateRun::default()
+                },
+            )
+            .await
+        {
+            Ok(_) => {
+                let _ = self.db.update_local_run_state(
+                    run_id.as_str(),
+                    LocalRunState::Cancelled,
+                    None,
+                    now,
+                );
+            }
+            Err(err) if is_terminal_patch_settled(&err) => {
+                let _ = self.db.update_local_run_state(
+                    run_id.as_str(),
+                    LocalRunState::Cancelled,
+                    None,
+                    now,
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "cancelling pre-review run {run_id} on server: {err:#}; keeping local_runs row active for retry"
+                );
+                self.defer_local_run_terminal_sync(
+                    run_id,
+                    &PendingTerminalSync {
+                        server_state: RunState::Cancelled,
+                        local_state: LocalRunState::Cancelled,
+                        reason: Some(reason.to_owned()),
+                        outcome,
+                    },
+                    true,
+                    Some(local_run_from_claimed(claimed, LocalRunState::Intent, now)),
+                    now,
+                );
+            }
+        }
+        let _ = self.db.remove_resource(&format!("run:{run_id}"));
+    }
+
     async fn prepare_claimed_review_worktree(
         &self,
         board: &Board,
@@ -6434,33 +6563,93 @@ impl<T: T3 + 'static> Daemon<T> {
         } else {
             judges::noted_pr_candidates(detail, &board.repos)
         };
-        let (has_pr, pr_ref, pr_view) =
-            match judges::resolve_task_pr(&*self.gh, project, task, &pr_candidates).await {
-                // Only short-circuit when GitHub explicitly reports CONFLICTING/DIRTY on an
-                // open PR; transient UNKNOWN (`MergeState::Waits`), BEHIND, CLEAN, or `gh`
-                // errors fall through to normal review-judge dispatch.
-                judges::ResolvedTaskPr::Found { url, pr }
-                    if pr.state == PrState::Open
-                        && pr.merge_state == crate::gh::MergeState::Conflict =>
-                {
+        let (has_pr, pr_ref, pr_view) = match judges::resolve_task_pr(
+            &*self.gh,
+            project,
+            task,
+            &pr_candidates,
+        )
+        .await
+        {
+            // Deterministic $0 pre-review gate on open PRs:
+            // 1. Explicit CONFLICTING/DIRTY -> bounce to open for conflict rework.
+            // 2. Explicit BEHIND -> call `gh pr update-branch` deterministically
+            //    (bouncing on conflict, else deferring for fresh CI).
+            // 3. Checks::Failed -> bounce to open with Trail Rule note naming failed
+            //    checks and headRefOid.
+            // 4. Checks::Pending within bounded CI wait cap -> defer without LLM.
+            judges::ResolvedTaskPr::Found { url, pr } if pr.state == PrState::Open => {
+                if pr.merge_state == crate::gh::MergeState::Conflict {
                     return Ok(ReviewPrep::ConflictingPr {
                         url,
                         pr: Box::new(pr),
                     });
                 }
-                judges::ResolvedTaskPr::Found { pr, .. } => {
-                    let ref_name = if pr.state == PrState::Merged && !pr.base_ref.is_empty() {
-                        Some(pr.base_ref.clone())
-                    } else if !pr.cross_repository && !pr.head_ref.is_empty() {
-                        Some(pr.head_ref.clone())
-                    } else {
-                        None
-                    };
-                    (true, ref_name, Some(pr))
+                if pr.merge_state == crate::gh::MergeState::Behind {
+                    match self.gh.update_branch(project, &url).await {
+                        Ok(crate::gh::Updated::Done) => {
+                            return Ok(ReviewPrep::BranchUpdated {
+                                url,
+                                pr: Box::new(pr),
+                            });
+                        }
+                        Ok(crate::gh::Updated::Conflict) => {
+                            return Ok(ReviewPrep::ConflictingPr {
+                                url,
+                                pr: Box::new(pr),
+                            });
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "{task}: gh pr update-branch failed for behind PR {url}: {err:#}; continuing pre-review checks"
+                            );
+                        }
+                    }
                 }
-                judges::ResolvedTaskPr::ReadError { .. } => (true, None, None),
-                judges::ResolvedTaskPr::None => (false, None, None),
-            };
+                if let crate::gh::Checks::Failed(ref failed_checks) = pr.checks {
+                    let failed_checks = failed_checks.clone();
+                    return Ok(ReviewPrep::FailedChecks {
+                        url,
+                        pr: Box::new(pr),
+                        failed_checks,
+                    });
+                }
+                if pr.checks == crate::gh::Checks::Pending {
+                    let cap = self.ctx.config.review_ci_wait();
+                    let anchor = judges::review_ci_wait_anchor(detail, cap);
+                    if judges::within_ci_wait(anchor, now, cap) {
+                        return Ok(ReviewPrep::WaitForCi {
+                            url,
+                            pr: Box::new(pr),
+                            wait_until: anchor + cap,
+                        });
+                    }
+                    tracing::info!(
+                        "{task}: pending CI wait cap ({}s from {}) expired for {url}; proceeding with LLM review",
+                        cap.num_seconds(),
+                        anchor.to_rfc3339()
+                    );
+                }
+                let ref_name = if !pr.cross_repository && !pr.head_ref.is_empty() {
+                    Some(pr.head_ref.clone())
+                } else {
+                    None
+                };
+                (true, ref_name, Some(pr))
+            }
+            judges::ResolvedTaskPr::Found { pr, .. } => {
+                let ref_name = if pr.state == PrState::Merged && !pr.base_ref.is_empty() {
+                    Some(pr.base_ref.clone())
+                } else if !pr.cross_repository && !pr.head_ref.is_empty() {
+                    Some(pr.head_ref.clone())
+                } else {
+                    None
+                };
+                (true, ref_name, Some(pr))
+            }
+            judges::ResolvedTaskPr::ReadError { .. } => (true, None, None),
+            judges::ResolvedTaskPr::None => (false, None, None),
+        };
         let worker_branch = if !has_pr && !no_code {
             match judges::noted_worker_branch(detail) {
                 Some(branch) => branch,
@@ -17677,9 +17866,23 @@ enum ReviewPrep {
         Option<Box<crate::gh::PullRequest>>,
     ),
     WaitForPr(Timestamp),
+    WaitForCi {
+        url: String,
+        pr: Box<crate::gh::PullRequest>,
+        wait_until: Timestamp,
+    },
+    BranchUpdated {
+        url: String,
+        pr: Box<crate::gh::PullRequest>,
+    },
     ConflictingPr {
         url: String,
         pr: Box<crate::gh::PullRequest>,
+    },
+    FailedChecks {
+        url: String,
+        pr: Box<crate::gh::PullRequest>,
+        failed_checks: Vec<String>,
     },
 }
 

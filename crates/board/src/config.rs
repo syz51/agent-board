@@ -158,6 +158,11 @@ pub struct Config {
     /// `"low"`. Set `false` to disable automatic tiering and keep configured models unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adaptive_review_effort: Option<bool>,
+    /// Maximum seconds `board watch` defers spawning a pre-merge `Review` judge while an
+    /// open pull request's CI checks are still `Checks::Pending` (default 900s / 15m from
+    /// when the task entered `review`; `0` disables pending-CI deferral; clamped to 3600s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_ci_wait_secs: Option<u64>,
     /// Optional headless ACP runner configuration (`[acp_runner]`) for invoking an official,
     /// unmodified ACP-compliant vendor binary over stdio JSON-RPC.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -835,6 +840,16 @@ impl Config {
                 .parse()
                 .expect("default feedback board is a valid slug")
         })
+    }
+
+    /// Bounded wait window for an open PR's pending CI checks before spawning a pre-merge
+    /// `Review` judge (default 15 minutes; `0` disables waiting; clamped to at most 1 hour).
+    pub fn review_ci_wait(&self) -> chrono::TimeDelta {
+        let secs = self
+            .review_ci_wait_secs
+            .unwrap_or(crate::daemon::judges::REVIEW_CI_WAIT_DEFAULT_SECS)
+            .min(3600);
+        chrono::TimeDelta::seconds(secs as i64)
     }
 
     /// Configured base branch override for `board` / `repo_key`, checking `repo_key` first
@@ -2813,5 +2828,20 @@ uri_prefix = "s3://archive-bucket/runs/"
 "#,
         );
         assert!(bad.is_err());
+    }
+
+    #[test]
+    fn review_ci_wait_defaults_overrides_disables_and_clamps() {
+        let default_cfg = Config::default();
+        assert_eq!(default_cfg.review_ci_wait(), chrono::TimeDelta::minutes(15));
+
+        let custom: Config = toml::from_str("review_ci_wait_secs = 720\n").unwrap();
+        assert_eq!(custom.review_ci_wait(), chrono::TimeDelta::minutes(12));
+
+        let disabled: Config = toml::from_str("review_ci_wait_secs = 0\n").unwrap();
+        assert_eq!(disabled.review_ci_wait(), chrono::TimeDelta::zero());
+
+        let clamped: Config = toml::from_str("review_ci_wait_secs = 99999\n").unwrap();
+        assert_eq!(clamped.review_ci_wait(), chrono::TimeDelta::hours(1));
     }
 }
