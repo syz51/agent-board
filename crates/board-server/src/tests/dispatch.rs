@@ -5979,6 +5979,310 @@ async fn curate_idle_board_overflow_proposals_follow_up_and_anti_loop() {
 }
 
 #[tokio::test]
+async fn curate_idle_board_defers_fast_lane_to_verdict_catches_mid_run_proposals_and_ignores_unrelated_overflow_churn()
+ {
+    let t = T::new();
+    let tok = create_device(&t, "mac-curate-edge").await;
+    let curate_agent = "antigravity:curate-edge";
+    t.register(WORKER, Some(REPO), None).await;
+    t.register(REVIEWER, Some(REPO), None).await;
+    t.register(curate_agent, Some(REPO), None).await;
+    autopilot_board(&t, "edge-proj", &[REPO], 2).await;
+
+    let claim_curate = || {
+        json!({
+            "device": "mac-curate-edge",
+            "free_units": 8,
+            "runners": ["acp"],
+            "repos": [REPO],
+            "supported_kinds": ["curate"],
+            "max_claims": 1
+        })
+    };
+
+    // 1. Mid-run proposal arrival vs Curate's own edit during execution:
+    //    Seed 1 proposal, start Curate Run 1 at T0, have Curate itself tweak `prop1` at T0+10s,
+    //    finish at T0+60s -> must NOT loop hourly.
+    let prop1 = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "edge-proj",
+                "title": "Proposal: initial item",
+                "body": "Proposal: stays pending",
+                "priority": "p2"
+            }),
+        )
+        .await;
+    let (s, r1) = claim_as(&t, &tok, claim_curate()).await;
+    assert_eq!(s, 200, "{r1}");
+    let run1 = r1["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{run1}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": curate_agent })),
+        )
+        .await
+        .0,
+        200
+    );
+    t.advance(TimeDelta::seconds(10));
+    let (s, self_edit) = t
+        .patch(curate_agent, &prop1, json!({ "priority": "p3" }))
+        .await;
+    assert_eq!(s, 200, "{self_edit}");
+    t.advance(TimeDelta::seconds(50));
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{run1}"),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await
+        .0,
+        200
+    );
+    t.advance(TimeDelta::minutes(65));
+    let (s, r_no_self_loop) = claim_as(&t, &tok, claim_curate()).await;
+    assert_eq!(s, 200, "{r_no_self_loop}");
+    assert!(
+        r_no_self_loop["claimed"].as_array().unwrap().is_empty(),
+        "Curate's own edit to a pending proposal during its run must not loop hourly: {r_no_self_loop}"
+    );
+
+    // 2. Fast-lane P1 proposal on an idle board (`verdict_judges = true`) past 1h cooldown:
+    //    claiming `["verdict", "curate"]` with `max_claims = 2` must dispatch ONLY `verdict`
+    //    (not `curate` concurrently on the same fast-lane proposal).
+    let p1_prop = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "edge-proj",
+                "title": "Proposal: urgent P1 fix",
+                "body": "Proposal: fast-lane P1 for verdict",
+                "priority": "p1"
+            }),
+        )
+        .await;
+    let (s, r_both) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-curate-edge",
+            "free_units": 8,
+            "runners": ["acp"],
+            "repos": [REPO],
+            "supported_kinds": ["verdict", "curate"],
+            "max_claims": 2
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{r_both}");
+    let claimed = r_both["claimed"].as_array().unwrap();
+    assert_eq!(
+        claimed.len(),
+        1,
+        "fast-lane P1 proposal must dispatch only Verdict, not concurrent Curate: {r_both}"
+    );
+    assert_eq!(claimed[0]["run"]["kind"], "verdict");
+    assert_eq!(claimed[0]["tasks"], json!([p1_prop]));
+    let v_run = claimed[0]["run"]["id"].as_str().unwrap().to_owned();
+    // Drop the P1 proposal inside Verdict and finish Verdict so the board stays clean for step 3.
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{v_run}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": REVIEWER })),
+        )
+        .await
+        .0,
+        200
+    );
+    let (s, dropped_p1) = t
+        .patch(
+            REVIEWER,
+            &p1_prop,
+            json!({ "status": "dropped", "reason": "handled in verdict" }),
+        )
+        .await;
+    assert_eq!(s, 200, "{dropped_p1}");
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{v_run}"),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // 3. A new lazy P2 proposal filed WHILE a Curate run is already executing (between
+    //    `started_at` and `ended_at`) must still wake Curate after the 1h cooldown instead of
+    //    being hidden by `ended_at` for 24h.
+    let _trigger_prop = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "edge-proj",
+                "title": "Proposal: trigger run 2",
+                "body": "Proposal: triggers run 2",
+                "priority": "p2"
+            }),
+        )
+        .await;
+    let (s, r2) = claim_as(&t, &tok, claim_curate()).await;
+    assert_eq!(s, 200, "{r2}");
+    let run2 = r2["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{run2}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": curate_agent })),
+        )
+        .await
+        .0,
+        200
+    );
+    t.advance(TimeDelta::seconds(15));
+    let _mid_run_prop = t
+        .task_with(
+            WORKER,
+            json!({
+                "board": "edge-proj",
+                "title": "Proposal: arrived during Curate run 2",
+                "body": "Proposal: missed by run 2 prepack snapshot",
+                "priority": "p2"
+            }),
+        )
+        .await;
+    t.advance(TimeDelta::seconds(45));
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{run2}"),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await
+        .0,
+        200
+    );
+    t.advance(TimeDelta::minutes(65));
+    let (s, r3) = claim_as(&t, &tok, claim_curate()).await;
+    assert_eq!(s, 200, "{r3}");
+    assert_eq!(
+        r3["claimed"].as_array().unwrap().len(),
+        1,
+        "proposal filed while Curate was running must wake Curate after 1h cooldown: {r3}"
+    );
+    let run3 = r3["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    for state in ["running", "succeeded"] {
+        assert_eq!(
+            send_as(
+                &t,
+                &tok,
+                "PATCH",
+                &format!("/v1/runs/{run3}"),
+                None,
+                Some(json!({ "state": state })),
+            )
+            .await
+            .0,
+            200
+        );
+    }
+
+    // 4. Overflow board (>15 proposals) where Curate leaves all proposals untouched and only
+    //    unrelated non-proposal tasks are created/completed or rank-updated must NOT spuriously
+    //    trigger Curate.
+    autopilot_board(&t, "overflow-quiet", &[REPO], 2).await;
+    let mut overflow_props = Vec::new();
+    for i in 1..=17 {
+        let id = t
+            .task_with(
+                WORKER,
+                json!({
+                    "board": "overflow-quiet",
+                    "title": format!("Proposal: quiet overflow {i}"),
+                    "body": format!("Proposal: untouched item {i}"),
+                    "priority": "p2"
+                }),
+            )
+            .await;
+        overflow_props.push(id);
+    }
+    let (s, rq1) = claim_as(&t, &tok, claim_curate()).await;
+    assert_eq!(s, 200, "{rq1}");
+    assert_eq!(rq1["claimed"][0]["run"]["board"], "overflow-quiet");
+    let run_q1 = rq1["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{run_q1}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": curate_agent })),
+        )
+        .await
+        .0,
+        200
+    );
+    // Rank-only update during Curate without resolving any proposal must NOT count as overflow
+    // progress.
+    let (s, ranked) = t
+        .patch(curate_agent, &overflow_props[0], json!({ "rank": 1 }))
+        .await;
+    assert_eq!(s, 200, "{ranked}");
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{run_q1}"),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await
+        .0,
+        200
+    );
+    // Unrelated non-proposal task created and completed after Curate also must NOT count as
+    // overflow proposal progress.
+    let unrelated = t
+        .task(WORKER, "overflow-quiet", "Unrelated completed task")
+        .await;
+    assert_eq!(t.claim(WORKER, &unrelated).await.0, 200);
+    assert_eq!(t.done(WORKER, &unrelated, check(0)).await.0.as_u16(), 200);
+    t.advance(TimeDelta::minutes(65));
+    let (s, rq_none) = claim_as(&t, &tok, claim_curate()).await;
+    assert_eq!(s, 200, "{rq_none}");
+    assert!(
+        rq_none["claimed"].as_array().unwrap().is_empty(),
+        "rank-only and unrelated task churn must not re-trigger untouched overflow board: {rq_none}"
+    );
+}
+
+#[tokio::test]
 async fn after_merge_standard_upgrade_sh_routes_to_deterministic_merge_and_falls_back_to_llm_review()
  {
     let t = T::new();
