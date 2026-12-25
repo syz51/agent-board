@@ -15733,3 +15733,702 @@ async fn gone_asks_exempts_ended_quota_paused_agent_past_stale_cutoff() {
         ]
     );
 }
+
+#[tokio::test]
+async fn triage_noop_backoff_cap_cross_device_trail_note_and_rearm() {
+    let t = T::new();
+    let tok_pro = create_device(&t, "mac-pro").await;
+    let tok_air = create_device(&t, "mac-air").await;
+    t.register(WORKER, Some(REPO), None).await;
+    t.register(REVIEWER, Some(REPO), None).await;
+
+    let fb_resp = t
+        .ok(
+            "POST",
+            "/v1/feedback",
+            Some(WORKER),
+            Some(json!({
+                "about": "skills:sync",
+                "signature": "schedule:agent-skills-sync:pro",
+                "text": "Scheduled job failing (2x): com.syz51.agent-skills.sync\ndetails"
+            })),
+        )
+        .await;
+    let fb_id = fb_resp["task"]["id"].as_str().unwrap().to_owned();
+
+    let (s, _) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/board-feedback",
+            Some(json!({ "autopilot": true })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+
+    let claim_body = |device: &str| {
+        json!({
+            "device": device,
+            "free_units": 8,
+            "runners": ["acp", "t3"],
+            "supported_kinds": ["triage"],
+            "max_claims": 2,
+        })
+    };
+
+    // Advance past the 90s single-item triage debounce window.
+    t.advance(TimeDelta::seconds(95));
+
+    // 1. Walk through exponential backoff: 5m -> 15m -> 60m -> capped after 4th no-op run,
+    //    alternating across `mac-pro` and `mac-air` to verify central cross-device enforcement.
+    let mut latest_run_id = String::new();
+    let steps: [(&str, &str, i64); 3] = [
+        ("mac-pro", tok_pro.as_str(), 5 * 60),
+        ("mac-air", tok_air.as_str(), 15 * 60),
+        ("mac-pro", tok_pro.as_str(), 60 * 60),
+    ];
+    for (idx, (claimer, claimer_tok, backoff_secs)) in steps.iter().enumerate() {
+        let (s, c) = claim_as(&t, claimer_tok, claim_body(claimer)).await;
+        assert_eq!(s, 200, "{c}");
+        let claimed = c["claimed"].as_array().unwrap();
+        assert_eq!(claimed.len(), 1, "attempt {} must claim: {c}", idx + 1);
+        assert_eq!(claimed[0]["run"]["kind"], "triage");
+        assert_eq!(claimed[0]["tasks"], json!([fb_id]));
+        let run_id = claimed[0]["run"]["id"].as_str().unwrap().to_owned();
+        latest_run_id = run_id.clone();
+
+        assert_eq!(
+            send_as(
+                &t,
+                claimer_tok,
+                "PATCH",
+                &format!("/v1/runs/{run_id}"),
+                None,
+                Some(json!({ "state": "running", "agent_id": REVIEWER })),
+            )
+            .await
+            .0,
+            200
+        );
+        assert_eq!(
+            send_as(
+                &t,
+                claimer_tok,
+                "PATCH",
+                &format!("/v1/runs/{run_id}"),
+                None,
+                Some(json!({ "state": "succeeded" })),
+            )
+            .await
+            .0,
+            200
+        );
+
+        // Immediately after no-op, neither device may re-dispatch.
+        for (dev, tok) in [("mac-pro", &tok_pro), ("mac-air", &tok_air)] {
+            let (s, r) = claim_as(&t, tok, claim_body(dev)).await;
+            assert_eq!(s, 200, "{r}");
+            assert!(
+                r["claimed"].as_array().unwrap().is_empty(),
+                "attempt {} immediate cross-device poll on {dev} must be backed off: {r}",
+                idx + 1
+            );
+        }
+
+        // Pure rank update must NOT clear the backoff.
+        if idx == 0 {
+            assert_eq!(
+                t.patch(WORKER, &fb_id, json!({ "rank": 2 }))
+                    .await
+                    .0
+                    .as_u16(),
+                200
+            );
+        }
+
+        // Still backed off 1 second before the backoff expires on both Macs.
+        t.advance(TimeDelta::seconds(backoff_secs - 1));
+        for (dev, tok) in [("mac-pro", &tok_pro), ("mac-air", &tok_air)] {
+            let (s, r) = claim_as(&t, tok, claim_body(dev)).await;
+            assert_eq!(s, 200, "{r}");
+            assert!(
+                r["claimed"].as_array().unwrap().is_empty(),
+                "attempt {} poll at -1s on {dev} must still be backed off: {r}",
+                idx + 1
+            );
+        }
+
+        // Advance the final second so the next attempt becomes eligible.
+        t.advance(TimeDelta::seconds(1));
+    }
+
+    // 4th consecutive no-op run on `mac-air` hits the cap.
+    let (s, c4) = claim_as(&t, &tok_air, claim_body("mac-air")).await;
+    assert_eq!(s, 200, "{c4}");
+    assert_eq!(c4["claimed"].as_array().unwrap().len(), 1, "{c4}");
+    let run4 = c4["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_ne!(run4, latest_run_id);
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_air,
+            "PATCH",
+            &format!("/v1/runs/{run4}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": REVIEWER })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_air,
+            "PATCH",
+            &format!("/v1/runs/{run4}"),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // 2. Held indefinitely across both Macs (immediately, +2h, +24h), with exactly one Trail
+    //    Rule hold note naming the no-op count, latest run id, and reason.
+    for step_hours in [0, 2, 24] {
+        if step_hours > 0 {
+            t.advance(TimeDelta::hours(step_hours));
+        }
+        for (dev, tok) in [("mac-pro", &tok_pro), ("mac-air", &tok_air)] {
+            let (s, r) = claim_as(&t, tok, claim_body(dev)).await;
+            assert_eq!(s, 200, "{r}");
+            assert!(
+                r["claimed"].as_array().unwrap().is_empty(),
+                "capped feedback item must stay held at +{step_hours}h on {dev}: {r}"
+            );
+        }
+    }
+
+    // Pure rank update must NOT wake the capped feedback item.
+    assert_eq!(
+        t.patch(WORKER, &fb_id, json!({ "rank": 1 }))
+            .await
+            .0
+            .as_u16(),
+        200
+    );
+    let (s, r_rank) = claim_as(&t, &tok_pro, claim_body("mac-pro")).await;
+    assert_eq!(s, 200, "{r_rank}");
+    assert!(
+        r_rank["claimed"].as_array().unwrap().is_empty(),
+        "rank-only update must not wake held feedback item: {r_rank}"
+    );
+
+    let detail = t
+        .ok("GET", &format!("/v1/tasks/{fb_id}"), Some(WORKER), None)
+        .await;
+    let notes = detail["notes"].as_array().unwrap();
+    assert_eq!(
+        notes.len(),
+        1,
+        "capped feedback item must receive exactly one Trail Rule hold note across all polls: {notes:?}"
+    );
+    let hold_text = notes[0]["text"].as_str().unwrap();
+    assert!(
+        hold_text.contains("4 consecutive succeeded managed triage runs"),
+        "hold note must record no-op count: {hold_text}"
+    );
+    assert!(
+        hold_text.contains(&run4),
+        "hold note must record latest run id {run4}: {hold_text}"
+    );
+    assert!(
+        hold_text.contains("exited without resolving or mutating"),
+        "hold note must record reason: {hold_text}"
+    );
+
+    // 3. Re-arming on a new note (even when followed by a post-terminal transcript PATCH on
+    //    `run4`) resets the streak so the task dispatches immediately and a fresh no-op starts
+    //    back at 5m backoff rather than re-capping immediately.
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{fb_id}/notes"),
+        Some(WORKER),
+        Some(json!({
+            "agent": WORKER,
+            "kind": "note",
+            "text": "Added diagnostic context from launchd log."
+        })),
+    )
+    .await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_air,
+            "PATCH",
+            &format!("/v1/runs/{run4}"),
+            None,
+            Some(json!({
+                "transcript_uri": "s3://bucket/run4.jsonl",
+                "transcript_sha256": "deadbeef0123456789"
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    let (s, c5) = claim_as(&t, &tok_pro, claim_body("mac-pro")).await;
+    assert_eq!(s, 200, "{c5}");
+    assert_eq!(c5["claimed"][0]["tasks"], json!([fb_id]), "{c5}");
+    let run5 = c5["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_pro,
+            "PATCH",
+            &format!("/v1/runs/{run5}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": REVIEWER })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_pro,
+            "PATCH",
+            &format!("/v1/runs/{run5}"),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // Fresh no-op enters 5m backoff (NOT immediate cap): blocked at +4m59s, eligible at +5m.
+    t.advance(TimeDelta::seconds(5 * 60 - 1));
+    let (s, r_b5) = claim_as(&t, &tok_air, claim_body("mac-air")).await;
+    assert_eq!(s, 200, "{r_b5}");
+    assert!(r_b5["claimed"].as_array().unwrap().is_empty(), "{r_b5}");
+
+    // 4. Re-arming on task edit (`PATCH /v1/tasks/{fb_id}`) clears the active 5m backoff
+    //    immediately without waiting for the remaining second.
+    assert_eq!(
+        t.patch(WORKER, &fb_id, json!({ "priority": "p1" }))
+            .await
+            .0
+            .as_u16(),
+        200
+    );
+    let (s, c6) = claim_as(&t, &tok_air, claim_body("mac-air")).await;
+    assert_eq!(s, 200, "{c6}");
+    assert_eq!(c6["claimed"][0]["tasks"], json!([fb_id]), "{c6}");
+    let run6 = c6["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_air,
+            "PATCH",
+            &format!("/v1/runs/{run6}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": REVIEWER })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_air,
+            "PATCH",
+            &format!("/v1/runs/{run6}"),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // 5. Re-arming on a new duplicate feedback report (both unthrottled 2nd report and
+    //    sub-hour throttled 3rd report that updates `last_reported_at` without an event).
+    let (s, r_b6) = claim_as(&t, &tok_pro, claim_body("mac-pro")).await;
+    assert_eq!(s, 200, "{r_b6}");
+    assert!(r_b6["claimed"].as_array().unwrap().is_empty(), "{r_b6}");
+
+    t.ok(
+        "POST",
+        "/v1/feedback",
+        Some(WORKER),
+        Some(json!({
+            "about": "skills:sync",
+            "signature": "schedule:agent-skills-sync:pro",
+            "text": "Scheduled job failing (3x): com.syz51.agent-skills.sync\nnew failure"
+        })),
+    )
+    .await;
+    let (s, c7) = claim_as(&t, &tok_pro, claim_body("mac-pro")).await;
+    assert_eq!(s, 200, "{c7}");
+    assert_eq!(c7["claimed"][0]["tasks"], json!([fb_id]), "{c7}");
+    let run7 = c7["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_pro,
+            "PATCH",
+            &format!("/v1/runs/{run7}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": REVIEWER })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok_pro,
+            "PATCH",
+            &format!("/v1/runs/{run7}"),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // Advance 10s (well within both the 5m backoff and 1h `note_reports` throttle) and send a
+    // 3rd report; `last_reported_at` advances and immediately re-arms triage.
+    t.advance(TimeDelta::seconds(10));
+    let (s, r_b7) = claim_as(&t, &tok_air, claim_body("mac-air")).await;
+    assert_eq!(s, 200, "{r_b7}");
+    assert!(r_b7["claimed"].as_array().unwrap().is_empty(), "{r_b7}");
+
+    t.ok(
+        "POST",
+        "/v1/feedback",
+        Some(WORKER),
+        Some(json!({
+            "about": "skills:sync",
+            "signature": "schedule:agent-skills-sync:pro",
+            "text": "Scheduled job failing (4x): com.syz51.agent-skills.sync\nstill failing"
+        })),
+    )
+    .await;
+    let (s, c8) = claim_as(&t, &tok_air, claim_body("mac-air")).await;
+    assert_eq!(s, 200, "{c8}");
+    assert_eq!(
+        c8["claimed"][0]["tasks"],
+        json!([fb_id]),
+        "throttled repeat feedback report must still re-arm triage via last_reported_at: {c8}"
+    );
+}
+
+#[tokio::test]
+async fn triage_noop_batch_partial_resolution_mutating_cancelled_and_goal_not_starved() {
+    let t = T::new();
+    let tok = create_device(&t, "mac-pro").await;
+    t.register(WORKER, Some(REPO), None).await;
+    t.register(REVIEWER, Some(REPO), None).await;
+
+    let fb1 = t
+        .ok(
+            "POST",
+            "/v1/feedback",
+            Some(WORKER),
+            Some(json!({ "about": "board", "text": "Batch item one\ndetails" })),
+        )
+        .await["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let fb2 = t
+        .ok(
+            "POST",
+            "/v1/feedback",
+            Some(WORKER),
+            Some(json!({ "about": "skills:rust", "text": "Batch item two\ndetails" })),
+        )
+        .await["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (s, _) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/board-feedback",
+            Some(json!({ "autopilot": true })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+
+    let claim_triage = || {
+        json!({
+            "device": "mac-pro",
+            "free_units": 8,
+            "runners": ["acp", "t3"],
+            "supported_kinds": ["triage"],
+            "max_claims": 2,
+        })
+    };
+
+    t.advance(TimeDelta::seconds(95));
+    let (s, c1) = claim_as(&t, &tok, claim_triage()).await;
+    assert_eq!(s, 200, "{c1}");
+    assert_eq!(c1["claimed"][0]["tasks"], json!([fb1, fb2]), "{c1}");
+    let run1 = c1["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+
+    // Triage run resolves `fb1` (the primary `runs.task_id`) and ignores `fb2` (only in
+    // `run_created.payload.tasks`), then exits `succeeded`.
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{run1}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": REVIEWER })),
+        )
+        .await
+        .0,
+        200
+    );
+    let (s, _) = t
+        .as_user(
+            "POST",
+            &format!("/v1/feedback/{fb1}/resolve"),
+            Some(json!({ "kind": "declined", "reason": "expected behavior" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{run1}"),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // `fb2` was covered by the batch run and left untouched -> enters 5m backoff!
+    let (s, r_fb2) = claim_as(&t, &tok, claim_triage()).await;
+    assert_eq!(s, 200, "{r_fb2}");
+    assert!(
+        r_fb2["claimed"].as_array().unwrap().is_empty(),
+        "batched secondary item fb2 must enter backoff after no-op batch run: {r_fb2}"
+    );
+
+    // A brand-new `fb3` dispatches independently without `fb2`.
+    let fb3 = t
+        .ok(
+            "POST",
+            "/v1/feedback",
+            Some(WORKER),
+            Some(json!({ "about": "t3", "text": "Fresh third item\ndetails" })),
+        )
+        .await["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    t.advance(TimeDelta::seconds(95));
+    let (s, c3) = claim_as(&t, &tok, claim_triage()).await;
+    assert_eq!(s, 200, "{c3}");
+    assert_eq!(
+        c3["claimed"][0]["tasks"],
+        json!([fb3]),
+        "fresh fb3 must dispatch while fb2 stays backed off: {c3}"
+    );
+    let run3 = c3["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+
+    // Cancelled triage run on `fb3` must NOT trigger no-op backoff.
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{run3}"),
+            None,
+            Some(json!({ "state": "cancelled" })),
+        )
+        .await
+        .0,
+        200
+    );
+    let (s, c3_retry) = claim_as(&t, &tok, claim_triage()).await;
+    assert_eq!(s, 200, "{c3_retry}");
+    assert_eq!(
+        c3_retry["claimed"][0]["tasks"],
+        json!([fb3]),
+        "cancelled triage run must retry immediately: {c3_retry}"
+    );
+    let run3b = c3_retry["claimed"][0]["run"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Mutating triage run (writes a note during the run before exiting `succeeded`) must NOT
+    // count as a no-op run.
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{run3b}"),
+            None,
+            Some(json!({ "state": "running", "agent_id": REVIEWER })),
+        )
+        .await
+        .0,
+        200
+    );
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{fb3}/notes"),
+        Some(REVIEWER),
+        Some(json!({
+            "agent": REVIEWER,
+            "kind": "note",
+            "text": "Investigated initial context; routing next."
+        })),
+    )
+    .await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{run3b}"),
+            None,
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await
+        .0,
+        200
+    );
+    let (s, c3_after_mut) = claim_as(&t, &tok, claim_triage()).await;
+    assert_eq!(s, 200, "{c3_after_mut}");
+    assert_eq!(
+        c3_after_mut["claimed"][0]["tasks"],
+        json!([fb3]),
+        "mutating triage run must not trigger no-op backoff: {c3_after_mut}"
+    );
+    let run3c = c3_after_mut["claimed"][0]["run"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{run3c}"),
+            None,
+            Some(json!({ "state": "cancelled" })),
+        )
+        .await
+        .0,
+        200
+    );
+    let (s, _) = t
+        .as_user(
+            "POST",
+            &format!("/v1/feedback/{fb3}/resolve"),
+            Some(json!({ "kind": "declined", "reason": "cleanup fb3" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+
+    // Exhaust `fb2`'s remaining 3 no-op runs (already has 1 from `run1`) until capped, then
+    // verify `Goal` review on `board-feedback` is NOT starved by the held item.
+    for wait_mins in [5, 15, 60] {
+        t.advance(TimeDelta::minutes(wait_mins));
+        let (s, c) = claim_as(&t, &tok, claim_triage()).await;
+        assert_eq!(s, 200, "{c}");
+        assert_eq!(c["claimed"][0]["tasks"], json!([fb2]), "{c}");
+        let rid = c["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            send_as(
+                &t,
+                &tok,
+                "PATCH",
+                &format!("/v1/runs/{rid}"),
+                None,
+                Some(json!({ "state": "running", "agent_id": REVIEWER })),
+            )
+            .await
+            .0,
+            200
+        );
+        assert_eq!(
+            send_as(
+                &t,
+                &tok,
+                "PATCH",
+                &format!("/v1/runs/{rid}"),
+                None,
+                Some(json!({ "state": "succeeded" })),
+            )
+            .await
+            .0,
+            200
+        );
+    }
+
+    let (s, _) = t
+        .as_user(
+            "PATCH",
+            "/v1/boards/board-feedback",
+            Some(json!({ "kind": "project", "goal_review_every_secs": null })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+
+    let (s, cg) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-pro",
+            "free_units": 8,
+            "runners": ["acp", "t3"],
+            "supported_kinds": ["triage", "goal"],
+            "max_claims": 2,
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{cg}");
+    let claimed = cg["claimed"].as_array().unwrap();
+    assert_eq!(claimed.len(), 1, "{cg}");
+    assert_eq!(
+        claimed[0]["run"]["kind"], "goal",
+        "capped feedback item must neither re-dispatch triage nor starve goal review: {cg}"
+    );
+    let fb2_detail = t
+        .ok("GET", &format!("/v1/tasks/{fb2}"), Some(WORKER), None)
+        .await;
+    let fb2_notes = fb2_detail["notes"].as_array().unwrap();
+    assert_eq!(
+        fb2_notes.len(),
+        1,
+        "capped batched feedback item must receive exactly one Trail Rule hold note: {fb2_notes:?}"
+    );
+    assert!(
+        fb2_notes[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("4 consecutive succeeded managed triage runs"),
+        "{fb2_notes:?}"
+    );
+}
