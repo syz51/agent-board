@@ -28,8 +28,10 @@ use crate::config::Config;
 use crate::daemon::Shutdown;
 use crate::daemon::reachability::{ReachabilityLoop, ServerReachability};
 use crate::interactive_host::{
-    InteractiveHost, LaunchOptions, NO_INTERACTIVE_HOST_ERROR, SessionDetail, SessionSummary,
+    InteractiveHost, LaunchOptions, NO_INTERACTIVE_HOST_ERROR, SessionDetail, format_agent_id,
+    host_info,
 };
+use crate::t3::SendMode;
 
 /// Maximum concurrent RPC handlers running on one device so bursts do not spawn excessive
 /// `t3` subprocesses.
@@ -229,7 +231,8 @@ pub async fn handle_call(
 }
 
 fn require_host(host: Option<&dyn InteractiveHost>) -> Result<&dyn InteractiveHost> {
-    host.ok_or_else(|| anyhow::anyhow!(NO_INTERACTIVE_HOST_ERROR))
+    host.filter(|h| h.kind() != "none")
+        .ok_or_else(|| anyhow::anyhow!(NO_INTERACTIVE_HOST_ERROR))
 }
 
 async fn handle_call_with_client(
@@ -239,21 +242,32 @@ async fn handle_call_with_client(
     report_target: Option<(&Client, &DeviceName)>,
 ) -> DeviceRpcReply {
     let outcome = match call.method.as_str() {
-        "t3.projects.list" => require_host(host).and_then(|_| handle_projects_list(config)),
+        "host.info" => handle_host_info(host, config).await,
+        "host.projects.list" | "t3.projects.list" => {
+            require_host(host).and_then(|_| handle_projects_list(config))
+        }
+        "host.sessions.list" => match require_host(host) {
+            Ok(h) => handle_sessions_list(h, config, call.params.clone(), true).await,
+            Err(err) => Err(err),
+        },
         "t3.threads.list" => match require_host(host) {
-            Ok(h) => handle_threads_list(h, config, call.params.clone()).await,
+            Ok(h) => handle_sessions_list(h, config, call.params.clone(), false).await,
             Err(err) => Err(err),
         },
-        "t3.thread.read" => match require_host(host) {
-            Ok(h) => handle_thread_read(h, call.params.clone()).await,
+        "host.session.read" | "t3.thread.read" => match require_host(host) {
+            Ok(h) => handle_session_read(h, call.params.clone()).await,
             Err(err) => Err(err),
         },
-        "t3.thread.launch" => match require_host(host) {
-            Ok(h) => handle_thread_launch(h, config, call.params.clone()).await,
+        "host.session.launch" | "t3.thread.launch" => match require_host(host) {
+            Ok(h) => handle_session_launch(h, config, call.params.clone()).await,
             Err(err) => Err(err),
         },
-        "t3.thread.send" => match require_host(host) {
-            Ok(h) => handle_thread_send(h, call.params.clone()).await,
+        "host.session.send" | "t3.thread.send" => match require_host(host) {
+            Ok(h) => handle_session_send(h, call.params.clone()).await,
+            Err(err) => Err(err),
+        },
+        "host.session.interrupt" => match require_host(host) {
+            Ok(h) => handle_session_interrupt(h, call.params.clone()).await,
             Err(err) => Err(err),
         },
         "host.report_now" => handle_host_report_now(config, report_target).await,
@@ -267,6 +281,11 @@ async fn handle_call_with_client(
         },
         Err(err) => error_reply(format!("{err:#}")),
     }
+}
+
+async fn handle_host_info(host: Option<&dyn InteractiveHost>, config: &Config) -> Result<Value> {
+    let info = host_info(host, config).await;
+    Ok(serde_json::to_value(info)?)
 }
 
 async fn handle_host_report_now(
@@ -314,38 +333,95 @@ fn validate_cli_token<'a>(field: &str, raw: &'a str) -> Result<&'a str> {
 }
 
 #[derive(Debug, Clone)]
-struct ProjectEntry {
-    name: String,
-    key: String,
-    path: PathBuf,
-    kind: &'static str,
-    exists: bool,
+pub(crate) struct ProjectEntry {
+    pub(crate) name: String,
+    pub(crate) key: String,
+    pub(crate) path: PathBuf,
+    pub(crate) kind: &'static str,
+    pub(crate) exists: bool,
+    pub(crate) default_branch: Option<String>,
 }
 
-fn configured_projects(config: &Config) -> Vec<ProjectEntry> {
+pub(crate) fn configured_projects(config: &Config) -> Vec<ProjectEntry> {
     let mut by_path: BTreeMap<PathBuf, ProjectEntry> = BTreeMap::new();
     for (repo_key, path) in &config.projects {
         let name = short_project_name(repo_key, path);
+        let default_branch = detect_default_branch(config, repo_key, &name, path);
         by_path.entry(path.clone()).or_insert_with(|| ProjectEntry {
             name,
             key: repo_key.clone(),
             path: path.clone(),
             kind: "repo",
             exists: path.is_dir(),
+            default_branch,
         });
     }
     for (slug, path) in &config.board_projects {
+        let slug_str = slug.to_string();
+        let default_branch = detect_default_branch(config, &slug_str, &slug_str, path);
         by_path.entry(path.clone()).or_insert_with(|| ProjectEntry {
-            name: slug.to_string(),
-            key: slug.to_string(),
+            name: slug_str.clone(),
+            key: slug_str,
             path: path.clone(),
             kind: "board",
             exists: path.is_dir(),
+            default_branch,
         });
     }
     let mut list: Vec<ProjectEntry> = by_path.into_values().collect();
     list.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
     list
+}
+
+fn detect_default_branch(config: &Config, key: &str, name: &str, path: &Path) -> Option<String> {
+    for candidate in [key, name] {
+        if let Some((_, branch)) = config
+            .project_base_branches
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(candidate))
+        {
+            return Some(branch.clone());
+        }
+    }
+    let git_dir = resolve_git_dir(path)?;
+    if let Ok(raw) = std::fs::read_to_string(git_dir.join("refs/remotes/origin/HEAD"))
+        && let Some(branch) = raw
+            .trim()
+            .strip_prefix("ref: refs/remotes/origin/")
+            .filter(|s| !s.is_empty())
+    {
+        return Some(branch.to_owned());
+    }
+    if let Ok(raw) = std::fs::read_to_string(git_dir.join("HEAD"))
+        && let Some(branch) = raw
+            .trim()
+            .strip_prefix("ref: refs/heads/")
+            .filter(|s| !s.is_empty())
+    {
+        return Some(branch.to_owned());
+    }
+    None
+}
+
+fn resolve_git_dir(path: &Path) -> Option<PathBuf> {
+    let dot_git = path.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    if dot_git.is_file() {
+        let raw = std::fs::read_to_string(&dot_git).ok()?;
+        let rel = raw.trim().strip_prefix("gitdir:")?.trim();
+        if rel.is_empty() {
+            return None;
+        }
+        let target = PathBuf::from(rel);
+        return Some(if target.is_absolute() {
+            target
+        } else {
+            path.join(target)
+        });
+    }
+    None
 }
 
 fn short_project_name(key: &str, path: &Path) -> String {
@@ -357,7 +433,7 @@ fn short_project_name(key: &str, path: &Path) -> String {
         .to_owned()
 }
 
-fn resolve_project(config: &Config, query: &str) -> Result<(String, PathBuf)> {
+pub(crate) fn resolve_project(config: &Config, query: &str) -> Result<(String, PathBuf)> {
     let q = query.trim();
     if q.is_empty() || q.starts_with('-') {
         bail!("invalid project {q:?}");
@@ -414,16 +490,22 @@ fn resolve_project(config: &Config, query: &str) -> Result<(String, PathBuf)> {
     )
 }
 
-fn handle_projects_list(config: &Config) -> Result<Value> {
+pub(crate) fn handle_projects_list(config: &Config) -> Result<Value> {
     let projects: Vec<Value> = configured_projects(config)
         .into_iter()
         .map(|p| {
+            let path_str = p.path.display().to_string();
             let mut obj = json!({
+                "id": p.key,
                 "name": p.name,
                 "key": p.key,
-                "path": p.path.display().to_string(),
+                "path": path_str,
+                "root_path": path_str,
                 "kind": p.kind,
             });
+            if let Some(branch) = p.default_branch {
+                obj["default_branch"] = json!(branch);
+            }
             if !p.exists {
                 obj["exists"] = json!(false);
             }
@@ -435,23 +517,30 @@ fn handle_projects_list(config: &Config) -> Result<Value> {
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
-struct ThreadsListParams {
+struct SessionsListParams {
     project: Option<String>,
     status: Option<String>,
+    #[serde(default)]
+    active: bool,
     limit: Option<u32>,
 }
 
-async fn handle_threads_list(
+pub(crate) async fn handle_sessions_list(
     host: &dyn InteractiveHost,
     config: &Config,
     params: Value,
+    host_envelope: bool,
 ) -> Result<Value> {
-    let p: ThreadsListParams = if params.is_null() {
-        ThreadsListParams::default()
+    let p: SessionsListParams = if params.is_null() {
+        SessionsListParams::default()
     } else {
         serde_json::from_value(params)?
     };
-    let status_filter = p.status.as_deref().unwrap_or("all");
+    let status_filter = match p.status.as_deref() {
+        Some(s) => s,
+        None if p.active => "running",
+        None => "all",
+    };
     if !matches!(status_filter, "all" | "running" | "idle") {
         bail!("invalid status filter {status_filter:?}; use all, running, or idle");
     }
@@ -466,10 +555,10 @@ async fn handle_threads_list(
             .collect(),
     };
 
-    let results: Vec<(String, Result<Option<Vec<SessionSummary>>>)> = stream::iter(targets)
+    let results: Vec<_> = stream::iter(targets)
         .map(|(label, path)| async move {
             let res = host.list_project_sessions(&path).await;
-            (label, res)
+            (label, path, res)
         })
         .buffer_unordered(LIST_CONCURRENCY)
         .collect()
@@ -479,11 +568,13 @@ async fn handle_threads_list(
     let mut rows: Vec<(String, Value)> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     let mut listed_ok = 0usize;
+    let host_kind = host.kind();
 
-    for (label, res) in results {
+    for (label, path, res) in results {
         match res {
             Ok(Some(sessions)) => {
                 listed_ok += 1;
+                let project_path = path.display().to_string();
                 for item in sessions {
                     if !seen.insert(item.session_id.clone()) {
                         continue;
@@ -494,13 +585,22 @@ async fn handle_threads_list(
                         continue;
                     }
                     let title = compact_one_line(&item.title, 80);
+                    let agent_id = format_agent_id(host, &item.session_id);
+                    let cwd = item.cwd.unwrap_or_else(|| project_path.clone());
                     let mut entry = json!({
+                        "session_id": item.session_id,
                         "thread_id": item.session_id,
+                        "agent_id": agent_id,
+                        "host_kind": host_kind,
                         "title": title,
                         "status": item.status,
                         "project": label,
+                        "cwd": cwd,
                         "updated_at": item.updated_at,
                     });
+                    if let Some(link) = item.deep_link {
+                        entry["deep_link"] = json!(link);
+                    }
                     if item.settled {
                         entry["settled"] = json!(true);
                     }
@@ -508,6 +608,7 @@ async fn handle_threads_list(
                         entry["open_prs"] = json!(item.open_prs);
                     }
                     if let Some(parent) = item.parent_session_id {
+                        entry["parent_session_id"] = json!(parent);
                         entry["parent_thread_id"] = json!(parent);
                     }
                     rows.push((item.updated_at, entry));
@@ -526,11 +627,18 @@ async fn handle_threads_list(
 
     rows.sort_by(|a, b| b.0.cmp(&a.0));
     let total = rows.len();
-    let threads: Vec<Value> = rows.into_iter().take(limit).map(|(_, v)| v).collect();
-    let mut out = json!({
-        "threads": threads,
-        "total": total,
-    });
+    let items: Vec<Value> = rows.into_iter().take(limit).map(|(_, v)| v).collect();
+    let mut out = if host_envelope {
+        json!({
+            "sessions": items,
+            "total": total,
+        })
+    } else {
+        json!({
+            "threads": items,
+            "total": total,
+        })
+    };
     if !errors.is_empty() {
         out["unread_projects"] = json!(errors.len());
     }
@@ -539,20 +647,24 @@ async fn handle_threads_list(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ThreadReadParams {
-    thread_id: String,
+struct SessionReadParams {
+    #[serde(alias = "thread_id")]
+    session_id: String,
     messages: Option<u32>,
     max_chars: Option<u32>,
 }
 
-async fn handle_thread_read(host: &dyn InteractiveHost, params: Value) -> Result<Value> {
-    let p: ThreadReadParams = serde_json::from_value(params)?;
-    let thread_id = validate_cli_token("thread_id", &p.thread_id)?;
+pub(crate) async fn handle_session_read(
+    host: &dyn InteractiveHost,
+    params: Value,
+) -> Result<Value> {
+    let p: SessionReadParams = serde_json::from_value(params)?;
+    let session_id = validate_cli_token("session_id", &p.session_id)?;
     let msg_count = p.messages.unwrap_or(6).clamp(1, 30) as usize;
     let max_chars = p.max_chars.unwrap_or(6_000).clamp(500, 20_000) as usize;
 
-    let Some(detail) = host.read_session(thread_id, msg_count).await? else {
-        bail!("thread {thread_id} not found");
+    let Some(detail) = host.read_session(session_id, msg_count).await? else {
+        bail!("session_not_found: session {session_id} not found");
     };
 
     let title = compact_one_line(&detail.title, 100);
@@ -587,14 +699,25 @@ async fn handle_thread_read(host: &dyn InteractiveHost, params: Value) -> Result
     }
     let omitted = total_cleaned.saturating_sub(kept_rev.len());
     kept_rev.reverse();
+    let last_message = kept_rev
+        .last()
+        .and_then(|m| m["text"].as_str())
+        .map(str::to_owned);
 
+    let agent_id = format_agent_id(host, &detail.session_id);
     let mut out = json!({
+        "session_id": detail.session_id,
         "thread_id": detail.session_id,
+        "agent_id": agent_id,
+        "host_kind": host.kind(),
         "title": title,
         "status": detail.status,
         "busy": detail.busy,
         "messages": kept_rev,
     });
+    if let Some(last) = last_message {
+        out["last_message"] = json!(last);
+    }
     if detail.archived {
         out["archived"] = json!(true);
     }
@@ -605,10 +728,14 @@ async fn handle_thread_read(host: &dyn InteractiveHost, params: Value) -> Result
         out["run_count"] = json!(runs);
     }
     if let Some(wt) = detail.worktree {
+        out["cwd"] = json!(wt);
         out["worktree"] = json!(wt);
     }
     if let Some(br) = detail.branch {
         out["branch"] = json!(br);
+    }
+    if let Some(link) = detail.deep_link {
+        out["deep_link"] = json!(link);
     }
     if let Some(updated) = detail.updated_at {
         out["updated_at"] = json!(updated);
@@ -621,10 +748,11 @@ async fn handle_thread_read(host: &dyn InteractiveHost, params: Value) -> Result
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ThreadLaunchParams {
+struct SessionLaunchParams {
     project: String,
     prompt: String,
     title: Option<String>,
+    worktree: Option<String>,
     worktree_base: Option<String>,
     branch: Option<String>,
     #[serde(default)]
@@ -632,12 +760,31 @@ struct ThreadLaunchParams {
     wait_secs: Option<u64>,
 }
 
-async fn handle_thread_launch(
+/// Parses `--worktree <mode>` into `(local, worktree_base)`.
+/// - `"none" | "local" | "false"` -> `(true, None)`
+/// - `"auto" | "new" | "true"` -> `(false, None)`
+/// - `<base-ref>` -> `(false, Some(base_ref))`
+pub(crate) fn parse_worktree_mode(raw: &str) -> Result<(bool, Option<&str>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("invalid worktree mode: must not be empty");
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "none" | "local" | "false" => Ok((true, None)),
+        "auto" | "new" | "true" => Ok((false, None)),
+        _ => {
+            let base = validate_cli_token("worktree", trimmed)?;
+            Ok((false, Some(base)))
+        }
+    }
+}
+
+pub(crate) async fn handle_session_launch(
     host: &dyn InteractiveHost,
     config: &Config,
     params: Value,
 ) -> Result<Value> {
-    let p: ThreadLaunchParams = serde_json::from_value(params)?;
+    let p: SessionLaunchParams = serde_json::from_value(params)?;
     let prompt = p.prompt.trim();
     if prompt.is_empty() {
         bail!("prompt must not be empty");
@@ -645,14 +792,26 @@ async fn handle_thread_launch(
     if prompt.chars().count() > MAX_PROMPT_CHARS {
         bail!("prompt exceeds {MAX_PROMPT_CHARS} characters");
     }
-    if p.local && (p.worktree_base.is_some() || p.branch.is_some()) {
+    let (mut local, mut worktree_base_owned) = (p.local, p.worktree_base);
+    if let Some(mode) = p.worktree.as_deref() {
+        if worktree_base_owned.is_some() {
+            bail!("worktree cannot be combined with worktree_base");
+        }
+        let (mode_local, mode_base) = parse_worktree_mode(mode)?;
+        if mode_local {
+            local = true;
+        }
+        if let Some(base) = mode_base {
+            worktree_base_owned = Some(base.to_owned());
+        }
+    }
+    if local && (worktree_base_owned.is_some() || p.branch.is_some()) {
         bail!("local=true cannot be combined with worktree_base or branch");
     }
-    if p.branch.is_some() && p.worktree_base.is_none() {
+    if p.branch.is_some() && worktree_base_owned.is_none() {
         bail!("worktree_base is required when branch is set");
     }
-    let worktree_base = p
-        .worktree_base
+    let worktree_base = worktree_base_owned
         .as_deref()
         .map(|v| validate_cli_token("worktree_base", v))
         .transpose()?;
@@ -675,25 +834,36 @@ async fn handle_thread_launch(
         title: title.as_deref(),
         worktree_base,
         branch,
-        local: p.local,
+        local,
         model: config.thread_model.as_ref(),
     };
-    let thread_id = host.launch_session(&path, prompt, &options).await?;
+    let session_id = host.launch_session(&path, prompt, &options).await?;
 
     let wait_secs = p.wait_secs.unwrap_or(0).min(MAX_WAIT_SECS);
+    let agent_id = format_agent_id(host, &session_id);
     let mut out = json!({
-        "thread_id": thread_id,
+        "session_id": session_id,
+        "thread_id": session_id,
+        "agent_id": agent_id,
+        "host_kind": host.kind(),
         "project": label,
+        "cwd": path.display().to_string(),
         "status": "starting",
         "busy": true,
     });
+    if let Some(t) = title {
+        out["title"] = json!(t);
+    }
     if wait_secs > 0
-        && let Some(snap) = wait_for_reply(host, &thread_id, 0, 0, None, wait_secs).await
+        && let Some(snap) = wait_for_reply(host, &session_id, 0, 0, None, wait_secs).await
     {
         out["status"] = json!(snap.status);
         out["busy"] = json!(snap.busy);
         if let Some(reply) = snap.reply {
             out["reply"] = json!(reply);
+        }
+        if let Some(link) = snap.deep_link {
+            out["deep_link"] = json!(link);
         }
     }
     Ok(out)
@@ -701,15 +871,21 @@ async fn handle_thread_launch(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ThreadSendParams {
-    thread_id: String,
+struct SessionSendParams {
+    #[serde(alias = "thread_id")]
+    session_id: String,
     message: String,
+    #[serde(default)]
+    steer: bool,
     wait_secs: Option<u64>,
 }
 
-async fn handle_thread_send(host: &dyn InteractiveHost, params: Value) -> Result<Value> {
-    let p: ThreadSendParams = serde_json::from_value(params)?;
-    let thread_id = validate_cli_token("thread_id", &p.thread_id)?;
+pub(crate) async fn handle_session_send(
+    host: &dyn InteractiveHost,
+    params: Value,
+) -> Result<Value> {
+    let p: SessionSendParams = serde_json::from_value(params)?;
+    let session_id = validate_cli_token("session_id", &p.session_id)?;
     let message = p.message.trim();
     if message.is_empty() {
         bail!("message must not be empty");
@@ -718,10 +894,16 @@ async fn handle_thread_send(host: &dyn InteractiveHost, params: Value) -> Result
         bail!("message exceeds {MAX_PROMPT_CHARS} characters");
     }
 
+    let mode = if p.steer {
+        SendMode::Steer
+    } else {
+        SendMode::Queue
+    };
+
     let wait_secs = p.wait_secs.unwrap_or(0).min(MAX_WAIT_SECS);
     let (before_runs, before_asst_count, before_asst_run) = if wait_secs > 0 {
-        let Some(before) = host.read_session(thread_id, 8).await? else {
-            bail!("thread {thread_id} not found");
+        let Some(before) = host.read_session(session_id, 8).await? else {
+            bail!("session_not_found: session {session_id} not found");
         };
         let runs = before.run_count.unwrap_or(0);
         let (asst_count, latest_asst) = assistant_message_state(&before);
@@ -731,20 +913,27 @@ async fn handle_thread_send(host: &dyn InteractiveHost, params: Value) -> Result
         (0, 0, None)
     };
 
-    if !host.send_remote_message(thread_id, message).await? {
-        bail!("thread {thread_id} not found");
+    if !host
+        .send_remote_message_with_mode(session_id, message, mode)
+        .await?
+    {
+        bail!("session_not_found: session {session_id} not found");
     }
 
+    let initial_status = if p.steer { "steered" } else { "queued" };
     let mut out = json!({
-        "thread_id": thread_id,
+        "session_id": session_id,
+        "thread_id": session_id,
+        "host_kind": host.kind(),
+        "delivered": true,
         "sent": true,
-        "status": "queued",
+        "status": initial_status,
         "busy": true,
     });
     if wait_secs > 0
         && let Some(snap) = wait_for_reply(
             host,
-            thread_id,
+            session_id,
             before_runs,
             before_asst_count,
             before_asst_run.as_deref(),
@@ -755,8 +944,49 @@ async fn handle_thread_send(host: &dyn InteractiveHost, params: Value) -> Result
         out["status"] = json!(snap.status);
         out["busy"] = json!(snap.busy);
         if let Some(reply) = snap.reply {
+            out["last_message"] = json!(reply);
             out["reply"] = json!(reply);
         }
+        if let Some(title) = snap.title {
+            out["title"] = json!(title);
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionInterruptParams {
+    #[serde(alias = "thread_id")]
+    session_id: String,
+}
+
+pub(crate) async fn handle_session_interrupt(
+    host: &dyn InteractiveHost,
+    params: Value,
+) -> Result<Value> {
+    let p: SessionInterruptParams = serde_json::from_value(params)?;
+    let session_id = validate_cli_token("session_id", &p.session_id)?;
+
+    let title = match host.read_session(session_id, 1).await {
+        Ok(Some(detail)) => {
+            let t = compact_one_line(&detail.title, 100);
+            (!t.is_empty()).then_some(t)
+        }
+        Ok(None) => bail!("session_not_found: session {session_id} not found"),
+        Err(err) if format!("{err:#}").contains("does not support reading sessions") => None,
+        Err(err) => return Err(err),
+    };
+
+    host.interrupt(session_id).await?;
+    let mut out = json!({
+        "session_id": session_id,
+        "host_kind": host.kind(),
+        "interrupted": true,
+        "status": "interrupted",
+    });
+    if let Some(t) = title {
+        out["title"] = json!(t);
     }
     Ok(out)
 }
@@ -765,6 +995,8 @@ struct WaitSnapshot {
     status: String,
     busy: bool,
     reply: Option<String>,
+    title: Option<String>,
+    deep_link: Option<String>,
 }
 
 async fn wait_for_reply(
@@ -800,10 +1032,16 @@ async fn wait_for_reply(
                 None
             };
             let done = !busy && (has_new_reply || runs > before_runs);
+            let title = {
+                let t = compact_one_line(&detail.title, 100);
+                (!t.is_empty()).then_some(t)
+            };
             last = Some(WaitSnapshot {
                 status,
                 busy,
                 reply,
+                title,
+                deep_link: detail.deep_link,
             });
             if done {
                 return last;
@@ -1180,7 +1418,7 @@ fi
     #[tokio::test]
     async fn device_rpc_handles_none_interactive_host_and_custom_mock_host() {
         use crate::interactive_host::{
-            NO_INTERACTIVE_HOST_MARKER, RecentMessages, SessionInfo, SessionMessage,
+            NO_INTERACTIVE_HOST_MARKER, RecentMessages, SessionInfo, SessionMessage, SessionSummary,
         };
         use board_proto::AgentSource;
         use futures_util::future::BoxFuture;
@@ -1286,6 +1524,8 @@ fi
                         settled: false,
                         open_prs: 0,
                         parent_session_id: None,
+                        cwd: Some("/tmp/demo-repo".into()),
+                        deep_link: Some("herdr://session/hs-1".into()),
                     }]))
                 })
             }
@@ -1310,6 +1550,7 @@ fi
                         worktree: None,
                         branch: Some("main".into()),
                         updated_at: Some("2026-12-25T10:00:00Z".into()),
+                        deep_link: Some("herdr://session/hs-1".into()),
                         messages: vec![SessionMessage {
                             role: "assistant".into(),
                             text: "Herder ready.".into(),
@@ -1417,5 +1658,195 @@ fi
         .await;
         assert!(!missing_send.ok);
         assert!(missing_send.error.unwrap().contains("not found"));
+
+        // 3. Generic `host.*` device_rpc methods route to the same InteractiveHost with
+        //    normalized Contract A fields (info, projects.list, sessions.list, session.read,
+        //    session.launch, session.send, session.interrupt).
+        let info = handle_call(
+            Some(&host),
+            &cfg,
+            &DeviceRpcCall {
+                id: "h-info".into(),
+                method: "host.info".into(),
+                params: json!({}),
+                timeout_secs: 5,
+            },
+        )
+        .await;
+        assert!(info.ok, "{info:?}");
+        let info_val = info.result.unwrap();
+        assert_eq!(info_val["kind"], "herder");
+        assert_eq!(info_val["available"], true);
+
+        let none_info = handle_call(
+            None,
+            &cfg,
+            &DeviceRpcCall {
+                id: "h-none-info".into(),
+                method: "host.info".into(),
+                params: json!({}),
+                timeout_secs: 5,
+            },
+        )
+        .await;
+        assert!(none_info.ok, "{none_info:?}");
+        let none_val = none_info.result.unwrap();
+        assert_eq!(none_val["kind"], "none");
+        assert_eq!(none_val["available"], false);
+
+        let noop = crate::interactive_host::NoopHost;
+        let noop_info = handle_call(
+            Some(&noop),
+            &cfg,
+            &DeviceRpcCall {
+                id: "h-noop-info".into(),
+                method: "host.info".into(),
+                params: json!({}),
+                timeout_secs: 5,
+            },
+        )
+        .await;
+        assert!(noop_info.ok, "{noop_info:?}");
+        assert_eq!(noop_info.result.unwrap()["available"], false);
+
+        let noop_sessions = handle_call(
+            Some(&noop),
+            &cfg,
+            &DeviceRpcCall {
+                id: "h-noop-sessions".into(),
+                method: "host.sessions.list".into(),
+                params: json!({}),
+                timeout_secs: 5,
+            },
+        )
+        .await;
+        assert!(!noop_sessions.ok);
+        assert!(
+            noop_sessions
+                .error
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains(NO_INTERACTIVE_HOST_MARKER)
+        );
+
+        let host_projects = handle_call(
+            Some(&host),
+            &cfg,
+            &DeviceRpcCall {
+                id: "h-projs".into(),
+                method: "host.projects.list".into(),
+                params: json!({}),
+                timeout_secs: 5,
+            },
+        )
+        .await;
+        assert!(host_projects.ok, "{host_projects:?}");
+        let proj = &host_projects.result.unwrap()["projects"][0];
+        assert_eq!(proj["id"], "github.com/acme/demo-repo");
+        assert_eq!(proj["name"], "demo-repo");
+        assert_eq!(proj["root_path"], repo.display().to_string());
+
+        let host_sessions = handle_call(
+            Some(&host),
+            &cfg,
+            &DeviceRpcCall {
+                id: "h-sessions".into(),
+                method: "host.sessions.list".into(),
+                params: json!({}),
+                timeout_secs: 5,
+            },
+        )
+        .await;
+        assert!(host_sessions.ok, "{host_sessions:?}");
+        let s0 = &host_sessions.result.unwrap()["sessions"][0];
+        assert_eq!(s0["session_id"], "hs-1");
+        assert_eq!(s0["agent_id"], "herder:hs-1");
+        assert_eq!(s0["host_kind"], "herder");
+        assert_eq!(s0["cwd"], "/tmp/demo-repo");
+        assert_eq!(s0["deep_link"], "herdr://session/hs-1");
+
+        let host_read = handle_call(
+            Some(&host),
+            &cfg,
+            &DeviceRpcCall {
+                id: "h-sread".into(),
+                method: "host.session.read".into(),
+                params: json!({"session_id": "hs-1"}),
+                timeout_secs: 5,
+            },
+        )
+        .await;
+        assert!(host_read.ok, "{host_read:?}");
+        let rval = host_read.result.unwrap();
+        assert_eq!(rval["session_id"], "hs-1");
+        assert_eq!(rval["agent_id"], "herder:hs-1");
+        assert_eq!(rval["host_kind"], "herder");
+        assert_eq!(rval["last_message"], "Herder ready.");
+
+        let host_launch = handle_call(
+            Some(&host),
+            &cfg,
+            &DeviceRpcCall {
+                id: "h-slaunch".into(),
+                method: "host.session.launch".into(),
+                params: json!({"project": "demo-repo", "prompt": "Start via host.*", "worktree": "none"}),
+                timeout_secs: 5,
+            },
+        )
+        .await;
+        assert!(host_launch.ok, "{host_launch:?}");
+        let lval = host_launch.result.unwrap();
+        assert_eq!(lval["session_id"], "hs-2");
+        assert_eq!(lval["agent_id"], "herder:hs-2");
+        assert_eq!(lval["host_kind"], "herder");
+
+        let host_send = handle_call(
+            Some(&host),
+            &cfg,
+            &DeviceRpcCall {
+                id: "h-ssend".into(),
+                method: "host.session.send".into(),
+                params: json!({"session_id": "hs-1", "message": "Steer this", "steer": true}),
+                timeout_secs: 5,
+            },
+        )
+        .await;
+        assert!(host_send.ok, "{host_send:?}");
+        let sval = host_send.result.unwrap();
+        assert_eq!(sval["session_id"], "hs-1");
+        assert_eq!(sval["delivered"], true);
+        assert_eq!(sval["status"], "steered");
+
+        let host_int = handle_call(
+            Some(&host),
+            &cfg,
+            &DeviceRpcCall {
+                id: "h-sint".into(),
+                method: "host.session.interrupt".into(),
+                params: json!({"session_id": "hs-1"}),
+                timeout_secs: 5,
+            },
+        )
+        .await;
+        assert!(host_int.ok, "{host_int:?}");
+        let ival = host_int.result.unwrap();
+        assert_eq!(ival["session_id"], "hs-1");
+        assert_eq!(ival["interrupted"], true);
+        assert_eq!(ival["status"], "interrupted");
+        assert_eq!(ival["title"], "Herder session");
+
+        let missing_int = handle_call(
+            Some(&host),
+            &cfg,
+            &DeviceRpcCall {
+                id: "h-sint-miss".into(),
+                method: "host.session.interrupt".into(),
+                params: json!({"session_id": "hs-missing"}),
+                timeout_secs: 5,
+            },
+        )
+        .await;
+        assert!(!missing_int.ok);
+        assert!(missing_int.error.unwrap().contains("session_not_found"));
     }
 }

@@ -1799,6 +1799,10 @@ impl T3Mcp {
 }
 
 impl T3 for T3Mcp {
+    async fn is_available(&self) -> bool {
+        self.read_runtime_state().is_ok() || self.inner.cli.is_available().await
+    }
+
     async fn start_thread(
         &self,
         project: &Path,

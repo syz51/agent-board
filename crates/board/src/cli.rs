@@ -181,6 +181,35 @@ const JSON_SHAPES: &[(&str, &str)] = &[
         "report-host",
         "{host, collector, health_pushed, schedule_sources, total_jobs} (or {health, schedules} with --dry-run)",
     ),
+    ("host", "see each subcommand's --help"),
+    (
+        "host info",
+        "{kind, device?, available, capabilities: {supports_steer, supports_interrupt, supports_pr_link, supports_worktree_create}}",
+    ),
+    (
+        "host projects",
+        "a JSON array of project objects [{id, name, root_path, default_branch?}]",
+    ),
+    (
+        "host sessions",
+        "a JSON array of normalized session objects [{session_id, agent_id?, host_kind?, project, cwd?, title, status, updated_at, deep_link?}]",
+    ),
+    (
+        "host launch",
+        "{session_id, agent_id?, host_kind?, project?, cwd?, title?, status, deep_link?, device?, reply?}",
+    ),
+    (
+        "host send",
+        "{session_id, delivered, status, host_kind?, title?, last_message?, reply?, device?}",
+    ),
+    (
+        "host read",
+        "{session_id, agent_id?, host_kind?, status, title, cwd?, branch?, deep_link?, updated_at?, last_message?, messages: [{role, text}], device?}",
+    ),
+    (
+        "host interrupt",
+        "{session_id, interrupted, status, title?, host_kind?, device?}",
+    ),
 ];
 
 /// Commands that print no JSON and ignore `--json`, with their subcommands.
@@ -726,6 +755,8 @@ pub enum Command {
     /// Device-level turn limit commands.
     #[command(subcommand)]
     Device(DeviceCommand),
+    /// Layer-3-agnostic interactive host commands (local or remote via --device).
+    Host(crate::host_cli::HostArgs),
     /// List active devices in the fleet registry with live status, capacity, role, and taints.
     Devices,
     /// List unified runs (managed and interactive) across all devices.
@@ -2293,6 +2324,9 @@ pub async fn run(cli: Cli) -> i32 {
         Command::Admin(cmd) if !matches!(cmd, AdminCommand::DeviceUpdate { .. }) => {
             return report(admin(cmd, cli.json));
         }
+        Command::Host(args) => {
+            return crate::host_cli::run_cli(args, cli.json).await;
+        }
         _ => {}
     }
     let code = match dispatch(cli).await {
@@ -3039,7 +3073,8 @@ async fn dispatch(cli: Cli) -> Result<()> {
         | Command::ReadThread { .. }
         | Command::McpHttp { .. }
         | Command::Serve { .. }
-        | Command::Admin(_) => {
+        | Command::Admin(_)
+        | Command::Host(_) => {
             unreachable!("handled in run")
         }
     };

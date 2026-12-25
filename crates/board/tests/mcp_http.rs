@@ -735,12 +735,15 @@ async fn streamable_http_mcp_fleet_tools_end_to_end() {
         )
         .await;
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 31);
+    assert_eq!(tools.len(), 36);
 
-    // Check annotations on read-only vs write vs destructive tools (including T3 bridge tools).
+    // Check annotations on read-only vs write vs destructive tools (including generic host_* and legacy t3_* aliases).
     let find_tool = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap();
     for ro in [
         "fleet_overview",
+        "host_projects_list",
+        "host_sessions_list",
+        "host_session_read",
         "t3_projects_list",
         "t3_threads_list",
         "t3_thread_read",
@@ -752,7 +755,13 @@ async fn streamable_http_mcp_fleet_tools_end_to_end() {
             "{ro}"
         );
     }
-    for wr in ["task_add", "t3_thread_launch", "t3_thread_send"] {
+    for wr in [
+        "task_add",
+        "host_session_launch",
+        "host_session_send",
+        "t3_thread_launch",
+        "t3_thread_send",
+    ] {
         assert_eq!(find_tool(wr)["annotations"]["readOnlyHint"], false, "{wr}");
         assert_eq!(
             find_tool(wr)["annotations"]["destructiveHint"],
@@ -1556,6 +1565,125 @@ esac
         "{pro_threads}"
     );
     assert!(pro_threads_txt.contains("mac-backup"), "{pro_threads_txt}");
+
+    // 8. Generic `host_*` MCP tools route through the same InteractiveHost handlers as `t3_*`.
+    let host_projs = h
+        .mcp_call(
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 108,
+                "method": "tools/call",
+                "params": { "name": "host_projects_list", "arguments": {} }
+            }),
+        )
+        .await;
+    let host_projs_txt = host_projs["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        !host_projs["result"]["isError"].as_bool().unwrap_or(false),
+        "{host_projs}"
+    );
+    assert!(host_projs_txt.contains("agent-board"), "{host_projs_txt}");
+
+    let host_sessions = h
+        .mcp_call(
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 109,
+                "method": "tools/call",
+                "params": { "name": "host_sessions_list", "arguments": { "project": "agent-board" } }
+            }),
+        )
+        .await;
+    let host_sessions_txt = host_sessions["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        !host_sessions["result"]["isError"]
+            .as_bool()
+            .unwrap_or(false),
+        "{host_sessions}"
+    );
+    assert!(
+        host_sessions_txt.contains("thr-air-1"),
+        "{host_sessions_txt}"
+    );
+
+    let host_read = h
+        .mcp_call(
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 110,
+                "method": "tools/call",
+                "params": { "name": "host_session_read", "arguments": { "session_id": "thr-pro-only" } }
+            }),
+        )
+        .await;
+    let host_read_txt = host_read["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        !host_read["result"]["isError"].as_bool().unwrap_or(false),
+        "{host_read}"
+    );
+    assert!(host_read_txt.contains("12ms p99 on Pro"), "{host_read_txt}");
+
+    let host_launch = h
+        .mcp_call(
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 111,
+                "method": "tools/call",
+                "params": {
+                    "name": "host_session_launch",
+                    "arguments": {
+                        "project": "agent-board",
+                        "prompt": "Launch via host_session_launch",
+                        "worktree": "none"
+                    }
+                }
+            }),
+        )
+        .await;
+    let host_launch_txt = host_launch["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        !host_launch["result"]["isError"].as_bool().unwrap_or(false),
+        "{host_launch}"
+    );
+    assert!(
+        host_launch_txt.contains("launched thr-launched-1 on mac-runner"),
+        "{host_launch_txt}"
+    );
+
+    let host_send = h
+        .mcp_call(
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 112,
+                "method": "tools/call",
+                "params": {
+                    "name": "host_session_send",
+                    "arguments": {
+                        "session_id": "thr-pro-only",
+                        "message": "Follow-up via host_session_send"
+                    }
+                }
+            }),
+        )
+        .await;
+    let host_send_txt = host_send["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        !host_send["result"]["isError"].as_bool().unwrap_or(false),
+        "{host_send}"
+    );
+    assert!(
+        host_send_txt.contains("sent to thr-pro-only on mac-backup"),
+        "{host_send_txt}"
+    );
 
     stopper.stop();
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), rpc1).await;

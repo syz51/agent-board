@@ -214,8 +214,26 @@ pub enum InteractiveHostKind {
     Auto,
     /// Attach the local T3 Code interactive host plugin.
     T3,
+    /// Attach the local Orca interactive host plugin.
+    Orca,
+    /// Attach the local Herdr interactive host plugin.
+    #[serde(alias = "herder")]
+    Herdr,
     /// Disable any interactive host plugin (pure ACP / headless mode).
     None,
+}
+
+impl InteractiveHostKind {
+    /// Canonical lowercase wire/config string for this host kind.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::T3 => "t3",
+            Self::Orca => "orca",
+            Self::Herdr => "herdr",
+            Self::None => "none",
+        }
+    }
 }
 
 /// Optional `[interactive_host]` configuration in `config.toml`.
@@ -3065,6 +3083,24 @@ uri_prefix = "s3://archive-bucket/runs/"
 
         let t3_cfg: Config = toml::from_str("[interactive_host]\nkind = \"t3\"\n").unwrap();
         assert_eq!(t3_cfg.interactive_host_kind(), InteractiveHostKind::T3);
+
+        let orca_cfg: Config = toml::from_str("[interactive_host]\nkind = \"orca\"\n").unwrap();
+        assert_eq!(orca_cfg.interactive_host_kind(), InteractiveHostKind::Orca);
+        assert_eq!(orca_cfg.interactive_host_kind().as_str(), "orca");
+
+        let herdr_cfg: Config = toml::from_str("[interactive_host]\nkind = \"herdr\"\n").unwrap();
+        assert_eq!(
+            herdr_cfg.interactive_host_kind(),
+            InteractiveHostKind::Herdr
+        );
+        assert_eq!(herdr_cfg.interactive_host_kind().as_str(), "herdr");
+
+        let herder_alias_cfg: Config =
+            toml::from_str("[interactive_host]\nkind = \"herder\"\n").unwrap();
+        assert_eq!(
+            herder_alias_cfg.interactive_host_kind(),
+            InteractiveHostKind::Herdr
+        );
 
         let auto_cfg: Config = toml::from_str("[interactive_host]\n").unwrap();
         assert_eq!(auto_cfg.interactive_host_kind(), InteractiveHostKind::Auto);

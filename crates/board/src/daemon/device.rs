@@ -507,7 +507,10 @@ fn t3_fallback_active_with(
     t3_base_dir: Option<&Path>,
     pid_alive: &(dyn Fn(u32) -> bool + Send + Sync),
 ) -> bool {
-    if config.interactive_host_kind() == crate::config::InteractiveHostKind::None {
+    if !matches!(
+        config.interactive_host_kind(),
+        crate::config::InteractiveHostKind::Auto | crate::config::InteractiveHostKind::T3
+    ) {
         return false;
     }
     let explicit_excludes_t3 =

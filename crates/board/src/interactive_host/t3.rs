@@ -14,8 +14,8 @@ use rusqlite::{Connection, OpenFlags};
 
 use crate::config::{Config, InteractiveHostKind};
 use crate::interactive_host::{
-    InteractiveHost, LaunchOptions, ListedSession, RecentMessages, RunningBatch, SessionDetail,
-    SessionInfo, SessionMessage, SessionSummary,
+    HostCapabilities, InteractiveHost, LaunchOptions, ListedSession, RecentMessages, RunningBatch,
+    SessionDetail, SessionInfo, SessionMessage, SessionSummary,
 };
 use crate::runner::{
     RunTokenUsage, find_antigravity_conversation_db, read_antigravity_conversation_token_usage,
@@ -70,6 +70,19 @@ impl<T: T3 + 'static> InteractiveHost for T3Host<T> {
 
     fn native_id_key(&self) -> &'static str {
         "t3_thread"
+    }
+
+    fn capabilities(&self) -> HostCapabilities {
+        HostCapabilities {
+            supports_steer: true,
+            supports_interrupt: true,
+            supports_pr_link: true,
+            supports_worktree_create: true,
+        }
+    }
+
+    fn is_available(&self) -> BoxFuture<'_, bool> {
+        Box::pin(async move { self.t3.is_available().await })
     }
 
     fn session_info<'a>(
@@ -245,6 +258,14 @@ impl<T: T3Rpc + 'static> InteractiveHost for T3RpcHost<T> {
         self.inner.native_id_key()
     }
 
+    fn capabilities(&self) -> HostCapabilities {
+        self.inner.capabilities()
+    }
+
+    fn is_available(&self) -> BoxFuture<'_, bool> {
+        self.inner.is_available()
+    }
+
     fn session_info<'a>(
         &'a self,
         session_id: &'a str,
@@ -344,6 +365,14 @@ impl<T: T3Rpc + 'static> InteractiveHost for T3RpcHost<T> {
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
+                let cwd = item["worktreePath"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let deep_link = item["link"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
                 out.push(SessionSummary {
                     session_id: id.to_owned(),
                     title,
@@ -353,6 +382,8 @@ impl<T: T3Rpc + 'static> InteractiveHost for T3RpcHost<T> {
                     settled,
                     open_prs,
                     parent_session_id,
+                    cwd,
+                    deep_link,
                 });
             }
             Ok(Some(out))
@@ -403,6 +434,10 @@ impl<T: T3Rpc + 'static> InteractiveHost for T3RpcHost<T> {
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned),
                 updated_at: thread["updatedAt"].as_str().map(str::to_owned),
+                deep_link: thread["link"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
                 messages,
             }))
         })
@@ -435,8 +470,22 @@ impl<T: T3Rpc + 'static> InteractiveHost for T3RpcHost<T> {
         session_id: &'a str,
         message: &'a str,
     ) -> BoxFuture<'a, Result<bool>> {
+        self.send_remote_message_with_mode(session_id, message, SendMode::Queue)
+    }
+
+    fn send_remote_message_with_mode<'a>(
+        &'a self,
+        session_id: &'a str,
+        message: &'a str,
+        mode: SendMode,
+    ) -> BoxFuture<'a, Result<bool>> {
         Box::pin(async move {
-            match self.inner.t3.send(session_id, message).await {
+            match self
+                .inner
+                .t3
+                .send_with_mode(session_id, message, mode)
+                .await
+            {
                 Ok(()) => Ok(true),
                 Err(err) => {
                     let msg = format!("{err:#}");
@@ -502,7 +551,9 @@ pub(crate) fn should_attach_t3_with(
     pid_alive: &(dyn Fn(u32) -> bool + Send + Sync),
 ) -> bool {
     match config.interactive_host_kind() {
-        InteractiveHostKind::None => return false,
+        InteractiveHostKind::None | InteractiveHostKind::Orca | InteractiveHostKind::Herdr => {
+            return false;
+        }
         InteractiveHostKind::T3 => return true,
         InteractiveHostKind::Auto => {}
     }
@@ -537,6 +588,16 @@ pub fn resolve_t3_for_watch(config: &Config) -> Option<(T3Mcp, Arc<dyn Interacti
     );
     let host: Arc<dyn InteractiveHost> = Arc::new(T3RpcHost::from_mcp(t3.clone()));
     Some((t3, host))
+}
+
+/// Builds a lightweight one-shot [`T3RpcHost<T3Cli>`] for `board host` CLI commands when
+/// [`should_attach_t3`] is true, without spawning a persistent `/mcp` background session.
+pub fn resolve_t3_cli_host(config: &Config) -> Option<Arc<dyn InteractiveHost>> {
+    if !should_attach_t3(config) {
+        return None;
+    }
+    let t3_cli = T3Cli::locate(config.t3_bin.as_deref());
+    Some(Arc::new(T3RpcHost::new(Arc::new(t3_cli))))
 }
 
 // -----------------------------------------------------------------------------
