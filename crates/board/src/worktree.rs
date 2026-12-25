@@ -103,6 +103,10 @@ pub const WORKTREES_STATE_NAME: &str = "worktrees";
 /// build caches preserved across worker -> review -> re-review worktree cleanups.
 pub const BUILD_CACHE_DIR_NAME: &str = ".build-cache";
 
+/// Reserved slot name under `$BOARD_HOME/worktrees/.build-cache/<repo>/` holding the rolling
+/// per-repo baseline `target/` cache used to warm fresh worker worktrees.
+pub const BUILD_CACHE_BASELINE_SLOT: &str = "_baseline";
+
 /// Maximum age of an untouched per-task build-cache entry before pruning.
 pub const BUILD_CACHE_TTL: TimeDelta = TimeDelta::hours(12);
 
@@ -175,12 +179,13 @@ pub enum BuildCacheSeedOutcome {
     },
 }
 
-/// Outcome of stashing a worktree's `target/` directory into the per-task CoW build cache via
-/// [`WorktreeManager::stash_build_cache`].
+/// Outcome of stashing a worktree's `target/` directory into the CoW build cache via
+/// [`WorktreeManager::stash_build_cache`] or [`WorktreeManager::refresh_baseline_build_cache`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BuildCacheStashOutcome {
     Stashed { cache_target: PathBuf },
     NoTarget,
+    Skipped { reason: String },
     Unsupported { reason: String },
     Failed { error: String },
 }
@@ -198,7 +203,8 @@ pub enum BunDepsSeedOutcome {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct BuildCacheMeta {
-    task_id: TaskId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task_id: Option<TaskId>,
     repo_slug: String,
     source_kind: String,
     source_run_id: String,
@@ -585,6 +591,7 @@ pub struct WorktreeManager {
     home: Home,
     root: PathBuf,
     store: Arc<dyn WorktreeStore>,
+    build_cache_lock: Arc<tokio::sync::RwLock<()>>,
     #[cfg(test)]
     cloner: BuildCacheCloner,
     #[cfg(test)]
@@ -618,6 +625,7 @@ impl WorktreeManager {
             home,
             root,
             store,
+            build_cache_lock: Arc::new(tokio::sync::RwLock::new(())),
             #[cfg(test)]
             cloner: BuildCacheCloner::CowOnly,
             #[cfg(test)]
@@ -1759,7 +1767,8 @@ impl WorktreeManager {
         Ok(trail_path)
     }
 
-    /// Root directory for per-task CoW build caches (`$BOARD_HOME/worktrees/.build-cache`).
+    /// Root directory for per-task and per-repo baseline CoW build caches
+    /// (`$BOARD_HOME/worktrees/.build-cache`).
     pub fn build_cache_root(&self) -> PathBuf {
         self.root.join(BUILD_CACHE_DIR_NAME)
     }
@@ -1768,6 +1777,36 @@ impl WorktreeManager {
         self.build_cache_root()
             .join(safe_segment(repo_slug))
             .join(safe_segment(task_id.as_str()))
+    }
+
+    /// Rolling per-repo baseline cache slot
+    /// (`$BOARD_HOME/worktrees/.build-cache/<repo>/_baseline`).
+    pub fn baseline_build_cache_slot(&self, repo_slug: &str) -> PathBuf {
+        self.build_cache_root()
+            .join(safe_segment(repo_slug))
+            .join(BUILD_CACHE_BASELINE_SLOT)
+    }
+
+    fn is_inside_build_cache(&self, path: &Path) -> bool {
+        let root = self.build_cache_root();
+        if path.starts_with(&root) {
+            return true;
+        }
+        if let (Ok(canon_root), Ok(canon_path)) =
+            (std::fs::canonicalize(&root), std::fs::canonicalize(path))
+        {
+            return canon_path.starts_with(&canon_root);
+        }
+        false
+    }
+
+    /// Returns `true` when `worktree_path` has an empty `git status --porcelain` (clean
+    /// working tree with no uncommitted, staged, or untracked non-ignored files).
+    pub async fn worktree_is_git_clean(&self, worktree_path: &Path) -> bool {
+        matches!(
+            git(worktree_path, &["status", "--porcelain"], LOCAL).await,
+            Ok(out) if out.ok && out.stdout.trim().is_empty()
+        )
     }
 
     /// Returns a [`BuildCacheCandidate`] pointing to a task's stashed `target/` build cache
@@ -1795,12 +1834,87 @@ impl WorktreeManager {
         })
     }
 
+    /// Returns a [`BuildCacheCandidate`] pointing to the rolling per-repo `_baseline/target`
+    /// build cache when present and readable.
+    pub fn baseline_build_cache_candidate(&self, repo_slug: &str) -> Option<BuildCacheCandidate> {
+        let slot = self.baseline_build_cache_slot(repo_slug);
+        let target_dir = slot.join("target");
+        let meta_raw = std::fs::read_to_string(slot.join("meta.json")).ok()?;
+        let meta: BuildCacheMeta = serde_json::from_str(&meta_raw).ok()?;
+        let target_meta = std::fs::symlink_metadata(&target_dir).ok()?;
+        if !target_meta.file_type().is_dir() {
+            return None;
+        }
+        Some(BuildCacheCandidate {
+            target_dir,
+            source_label: format!(
+                "baseline {} cache ({})",
+                meta.source_kind, meta.source_run_id
+            ),
+            updated_at: meta.updated_at,
+        })
+    }
+
+    /// Returns the newest non-expired per-task stashed [`BuildCacheCandidate`] under
+    /// `.build-cache/<repo>/` (excluding `_baseline`), if any exists.
+    pub fn newest_stashed_build_cache_candidate(
+        &self,
+        repo_slug: &str,
+        now: Timestamp,
+    ) -> Option<BuildCacheCandidate> {
+        let repo_dir = self.build_cache_root().join(safe_segment(repo_slug));
+        let rd = std::fs::read_dir(&repo_dir).ok()?;
+        let mut best: Option<BuildCacheCandidate> = None;
+        for entry in rd.flatten() {
+            if entry.file_name() == OsStr::new(BUILD_CACHE_BASELINE_SLOT) {
+                continue;
+            }
+            let slot = entry.path();
+            if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                continue;
+            }
+            let target_dir = slot.join("target");
+            let Ok(meta_raw) = std::fs::read_to_string(slot.join("meta.json")) else {
+                continue;
+            };
+            let Ok(meta) = serde_json::from_str::<BuildCacheMeta>(&meta_raw) else {
+                continue;
+            };
+            if now - meta.updated_at >= BUILD_CACHE_TTL {
+                continue;
+            }
+            let Ok(target_meta) = std::fs::symlink_metadata(&target_dir) else {
+                continue;
+            };
+            if !target_meta.file_type().is_dir() {
+                continue;
+            }
+            let cand = BuildCacheCandidate {
+                target_dir,
+                source_label: format!(
+                    "stashed {} cache ({})",
+                    meta.source_kind, meta.source_run_id
+                ),
+                updated_at: meta.updated_at,
+            };
+            let replace = best.as_ref().is_none_or(|cur| {
+                cand.updated_at > cur.updated_at
+                    || (cand.updated_at == cur.updated_at && cand.target_dir > cur.target_dir)
+            });
+            if replace {
+                best = Some(cand);
+            }
+        }
+        best
+    }
+
     /// CoW-clones `<worktree_path>/target` into `$BOARD_HOME/worktrees/.build-cache/<repo>/<task>/target`
     /// before an ended worker or review worktree is removed, so a subsequent review or re-review
     /// can still seed its own isolated CoW clone even after worktree cleanup.
     ///
-    /// Never copies source files (only `target/`), never shares a mutable `target/`, and
-    /// refuses to perform a physical byte copy when the filesystem does not support CoW.
+    /// Never copies source files (only `target/`), never shares a mutable `target/`, skips
+    /// actively locked Cargo builds, and refuses to perform a physical byte copy when the
+    /// filesystem does not support CoW.
     pub async fn stash_build_cache(
         &self,
         repo_slug: &str,
@@ -1826,6 +1940,25 @@ impl WorktreeManager {
         if !dir_is_non_empty(&src_target).await {
             return Ok(BuildCacheStashOutcome::NoTarget);
         }
+        let _cargo_lock = match try_lock_cargo_target(&src_target) {
+            Ok(guard) => guard,
+            Err(reason) => {
+                let _ = state::append_worktree_event(
+                    &self.home,
+                    &serde_json::json!({
+                        "at": now,
+                        "action": "build_cache_stash_skipped",
+                        "task_id": task_id,
+                        "repo_slug": repo_slug,
+                        "source_kind": source_kind,
+                        "source_run_id": source_run_id,
+                        "source_target": src_target,
+                        "reason": reason,
+                    }),
+                );
+                return Ok(BuildCacheStashOutcome::Skipped { reason });
+            }
+        };
 
         let slot = self.task_build_cache_slot(repo_slug, task_id);
         tokio::fs::create_dir_all(&slot)
@@ -1836,6 +1969,7 @@ impl WorktreeManager {
         let pid = std::process::id();
         let staged = slot.join(format!(".target.stash-{pid}-{seq}"));
         let outcome = self.clone_dir(&src_target, &staged).await;
+        drop(_cargo_lock);
         match outcome {
             CowCloneOutcome::Cloned => {}
             CowCloneOutcome::SourceMissing | CowCloneOutcome::SourceEmpty => {
@@ -1890,36 +2024,8 @@ impl WorktreeManager {
 
         let live_target = slot.join("target");
         let old_target = slot.join(format!(".target.old-{pid}-{seq}"));
-        let moved_old = if tokio::fs::symlink_metadata(&live_target).await.is_ok() {
-            match tokio::fs::rename(&live_target, &old_target).await {
-                Ok(()) => true,
-                Err(err) => {
-                    let _ = tokio::fs::remove_dir_all(&staged).await;
-                    let error = format!(
-                        "moving previous cache {} aside: {err}",
-                        live_target.display()
-                    );
-                    return Ok(BuildCacheStashOutcome::Failed { error });
-                }
-            }
-        } else {
-            false
-        };
-
-        if let Err(err) = tokio::fs::rename(&staged, &live_target).await {
-            let _ = tokio::fs::remove_dir_all(&staged).await;
-            if moved_old {
-                let _ = tokio::fs::rename(&old_target, &live_target).await;
-            }
-            let error = format!("activating stashed cache {}: {err}", live_target.display());
-            return Ok(BuildCacheStashOutcome::Failed { error });
-        }
-        if moved_old {
-            let _ = tokio::fs::remove_dir_all(&old_target).await;
-        }
-
         let meta = BuildCacheMeta {
-            task_id: task_id.clone(),
+            task_id: Some(task_id.clone()),
             repo_slug: repo_slug.to_owned(),
             source_kind: source_kind.to_owned(),
             source_run_id: source_run_id.to_owned(),
@@ -1930,9 +2036,47 @@ impl WorktreeManager {
         tokio::fs::write(&meta_tmp, meta_bytes)
             .await
             .with_context(|| format!("writing {}", meta_tmp.display()))?;
-        tokio::fs::rename(&meta_tmp, slot.join("meta.json"))
-            .await
-            .with_context(|| format!("activating {}", slot.join("meta.json").display()))?;
+
+        {
+            let _write_guard = self.build_cache_lock.write().await;
+            let moved_old = if tokio::fs::symlink_metadata(&live_target).await.is_ok() {
+                match tokio::fs::rename(&live_target, &old_target).await {
+                    Ok(()) => true,
+                    Err(err) => {
+                        let _ = tokio::fs::remove_dir_all(&staged).await;
+                        let _ = tokio::fs::remove_file(&meta_tmp).await;
+                        let error = format!(
+                            "moving previous cache {} aside: {err}",
+                            live_target.display()
+                        );
+                        return Ok(BuildCacheStashOutcome::Failed { error });
+                    }
+                }
+            } else {
+                false
+            };
+
+            if let Err(err) = tokio::fs::rename(&staged, &live_target).await {
+                let _ = tokio::fs::remove_dir_all(&staged).await;
+                let _ = tokio::fs::remove_file(&meta_tmp).await;
+                if moved_old {
+                    let _ = tokio::fs::rename(&old_target, &live_target).await;
+                }
+                let error = format!("activating stashed cache {}: {err}", live_target.display());
+                return Ok(BuildCacheStashOutcome::Failed { error });
+            }
+            if let Err(err) = tokio::fs::rename(&meta_tmp, slot.join("meta.json")).await {
+                let _ = tokio::fs::remove_file(&meta_tmp).await;
+                if moved_old {
+                    let _ = tokio::fs::remove_dir_all(&old_target).await;
+                }
+                return Err(err)
+                    .with_context(|| format!("activating {}", slot.join("meta.json").display()));
+            }
+            if moved_old {
+                let _ = tokio::fs::remove_dir_all(&old_target).await;
+            }
+        }
 
         let _ = state::append_worktree_event(
             &self.home,
@@ -1950,6 +2094,432 @@ impl WorktreeManager {
         let _ = self.prune_build_cache(now).await;
         Ok(BuildCacheStashOutcome::Stashed {
             cache_target: live_target,
+        })
+    }
+
+    /// Refreshes the rolling per-repo baseline cache at
+    /// `$BOARD_HOME/worktrees/.build-cache/<repo>/_baseline/target` by CoW-cloning `src_target`
+    /// into a hidden staging sibling and swapping it in atomically.
+    ///
+    /// Guarantees:
+    /// - Only clones a real non-empty directory literally named `target`.
+    /// - Skips cleanly when `src_target/.cargo-lock` is exclusively held by an active Cargo
+    ///   build so active builds are never corrupted or snapshotted mid-compile.
+    /// - Holds `build_cache_lock` during the atomic swap and old-directory cleanup so
+    ///   concurrent seeders reading `_baseline/target` never observe a vanished directory.
+    /// - Never falls back to a physical byte copy when CoW is unsupported.
+    /// - Records a Trail Rule entry in `$BOARD_HOME/state/worktree-events.jsonl`.
+    pub async fn refresh_baseline_build_cache(
+        &self,
+        repo_slug: &str,
+        src_target: &Path,
+        source_kind: &str,
+        source_run_id: &str,
+        task_id: Option<&TaskId>,
+        now: Timestamp,
+    ) -> Result<BuildCacheStashOutcome> {
+        if src_target.file_name() != Some(OsStr::new("target")) {
+            return Ok(BuildCacheStashOutcome::Skipped {
+                reason: format!("source {} is not named target", src_target.display()),
+            });
+        }
+        match tokio::fs::symlink_metadata(src_target).await {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => return Ok(BuildCacheStashOutcome::NoTarget),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(BuildCacheStashOutcome::NoTarget);
+            }
+            Err(err) => {
+                return Ok(BuildCacheStashOutcome::Failed {
+                    error: format!("inspecting {}: {err}", src_target.display()),
+                });
+            }
+        }
+        if !dir_is_non_empty(src_target).await {
+            return Ok(BuildCacheStashOutcome::NoTarget);
+        }
+
+        let slot = self.baseline_build_cache_slot(repo_slug);
+        let live_target = slot.join("target");
+        if same_path_paths(src_target, &live_target) {
+            return Ok(BuildCacheStashOutcome::Skipped {
+                reason: "source is already the baseline target".to_owned(),
+            });
+        }
+
+        let _cargo_lock = match try_lock_cargo_target(src_target) {
+            Ok(guard) => guard,
+            Err(reason) => {
+                let _ = state::append_worktree_event(
+                    &self.home,
+                    &serde_json::json!({
+                        "at": now,
+                        "action": "build_cache_baseline_skipped",
+                        "repo_slug": repo_slug,
+                        "task_id": task_id,
+                        "source_kind": source_kind,
+                        "source_run_id": source_run_id,
+                        "source_target": src_target,
+                        "reason": reason,
+                    }),
+                );
+                return Ok(BuildCacheStashOutcome::Skipped { reason });
+            }
+        };
+
+        tokio::fs::create_dir_all(&slot)
+            .await
+            .with_context(|| format!("creating baseline build cache slot {}", slot.display()))?;
+
+        let seq = COW_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let staged = slot.join(format!(".target.baseline-{pid}-{seq}"));
+        let outcome = {
+            let _read_guard = if self.is_inside_build_cache(src_target) {
+                Some(self.build_cache_lock.read().await)
+            } else {
+                None
+            };
+            self.clone_dir(src_target, &staged).await
+        };
+        drop(_cargo_lock);
+
+        match outcome {
+            CowCloneOutcome::Cloned => {}
+            CowCloneOutcome::SourceMissing | CowCloneOutcome::SourceEmpty => {
+                let _ = tokio::fs::remove_dir_all(&staged).await;
+                return Ok(BuildCacheStashOutcome::NoTarget);
+            }
+            CowCloneOutcome::Unsupported { reason } => {
+                let _ = tokio::fs::remove_dir_all(&staged).await;
+                let _ = state::append_worktree_event(
+                    &self.home,
+                    &serde_json::json!({
+                        "at": now,
+                        "action": "build_cache_baseline_skipped",
+                        "repo_slug": repo_slug,
+                        "task_id": task_id,
+                        "source_kind": source_kind,
+                        "source_run_id": source_run_id,
+                        "source_target": src_target,
+                        "reason": reason,
+                    }),
+                );
+                return Ok(BuildCacheStashOutcome::Unsupported { reason });
+            }
+            CowCloneOutcome::SkippedInvalidSource { reason } => {
+                let _ = tokio::fs::remove_dir_all(&staged).await;
+                let _ = state::append_worktree_event(
+                    &self.home,
+                    &serde_json::json!({
+                        "at": now,
+                        "action": "build_cache_baseline_skipped",
+                        "repo_slug": repo_slug,
+                        "task_id": task_id,
+                        "source_kind": source_kind,
+                        "source_run_id": source_run_id,
+                        "source_target": src_target,
+                        "reason": reason,
+                    }),
+                );
+                return Ok(BuildCacheStashOutcome::Skipped { reason });
+            }
+            CowCloneOutcome::DestinationExists => {
+                let _ = tokio::fs::remove_dir_all(&staged).await;
+                let error = format!("staging path {} unexpectedly existed", staged.display());
+                let _ = state::append_worktree_event(
+                    &self.home,
+                    &serde_json::json!({
+                        "at": now,
+                        "action": "build_cache_baseline_failed",
+                        "repo_slug": repo_slug,
+                        "task_id": task_id,
+                        "source_kind": source_kind,
+                        "source_run_id": source_run_id,
+                        "source_target": src_target,
+                        "error": error,
+                    }),
+                );
+                return Ok(BuildCacheStashOutcome::Failed { error });
+            }
+            CowCloneOutcome::Failed { error } => {
+                let _ = tokio::fs::remove_dir_all(&staged).await;
+                let _ = state::append_worktree_event(
+                    &self.home,
+                    &serde_json::json!({
+                        "at": now,
+                        "action": "build_cache_baseline_failed",
+                        "repo_slug": repo_slug,
+                        "task_id": task_id,
+                        "source_kind": source_kind,
+                        "source_run_id": source_run_id,
+                        "source_target": src_target,
+                        "error": error,
+                    }),
+                );
+                return Ok(BuildCacheStashOutcome::Failed { error });
+            }
+        }
+
+        let old_target = slot.join(format!(".target.old-{pid}-{seq}"));
+        let meta = BuildCacheMeta {
+            task_id: task_id.cloned(),
+            repo_slug: repo_slug.to_owned(),
+            source_kind: source_kind.to_owned(),
+            source_run_id: source_run_id.to_owned(),
+            updated_at: now,
+        };
+        let meta_tmp = slot.join(format!(".meta.json.tmp-{pid}-{seq}"));
+        let meta_bytes = serde_json::to_vec_pretty(&meta)?;
+        tokio::fs::write(&meta_tmp, meta_bytes)
+            .await
+            .with_context(|| format!("writing {}", meta_tmp.display()))?;
+
+        {
+            let _write_guard = self.build_cache_lock.write().await;
+            let moved_old = if tokio::fs::symlink_metadata(&live_target).await.is_ok() {
+                match tokio::fs::rename(&live_target, &old_target).await {
+                    Ok(()) => true,
+                    Err(err) => {
+                        let _ = tokio::fs::remove_dir_all(&staged).await;
+                        let _ = tokio::fs::remove_file(&meta_tmp).await;
+                        let error = format!(
+                            "moving previous baseline {} aside: {err}",
+                            live_target.display()
+                        );
+                        let _ = state::append_worktree_event(
+                            &self.home,
+                            &serde_json::json!({
+                                "at": now,
+                                "action": "build_cache_baseline_failed",
+                                "repo_slug": repo_slug,
+                                "task_id": task_id,
+                                "source_kind": source_kind,
+                                "source_run_id": source_run_id,
+                                "source_target": src_target,
+                                "error": error,
+                            }),
+                        );
+                        return Ok(BuildCacheStashOutcome::Failed { error });
+                    }
+                }
+            } else {
+                false
+            };
+
+            if let Err(err) = tokio::fs::rename(&staged, &live_target).await {
+                let _ = tokio::fs::remove_dir_all(&staged).await;
+                let _ = tokio::fs::remove_file(&meta_tmp).await;
+                if moved_old {
+                    let _ = tokio::fs::rename(&old_target, &live_target).await;
+                }
+                let error = format!("activating baseline cache {}: {err}", live_target.display());
+                let _ = state::append_worktree_event(
+                    &self.home,
+                    &serde_json::json!({
+                        "at": now,
+                        "action": "build_cache_baseline_failed",
+                        "repo_slug": repo_slug,
+                        "task_id": task_id,
+                        "source_kind": source_kind,
+                        "source_run_id": source_run_id,
+                        "source_target": src_target,
+                        "error": error,
+                    }),
+                );
+                return Ok(BuildCacheStashOutcome::Failed { error });
+            }
+            if let Err(err) = tokio::fs::rename(&meta_tmp, slot.join("meta.json")).await {
+                let _ = tokio::fs::remove_file(&meta_tmp).await;
+                if moved_old {
+                    let _ = tokio::fs::remove_dir_all(&old_target).await;
+                }
+                return Err(err)
+                    .with_context(|| format!("activating {}", slot.join("meta.json").display()));
+            }
+            if moved_old {
+                let _ = tokio::fs::remove_dir_all(&old_target).await;
+            }
+        }
+
+        let _ = state::append_worktree_event(
+            &self.home,
+            &serde_json::json!({
+                "at": now,
+                "action": "build_cache_baseline_refreshed",
+                "repo_slug": repo_slug,
+                "task_id": task_id,
+                "source_kind": source_kind,
+                "source_run_id": source_run_id,
+                "source_target": src_target,
+                "cache_target": live_target,
+            }),
+        );
+        let _ = self.prune_build_cache(now).await;
+        Ok(BuildCacheStashOutcome::Stashed {
+            cache_target: live_target,
+        })
+    }
+
+    /// Seeds `<dst_worktree>/target` for a fresh worker worktree by CoW-cloning the first valid
+    /// candidate `target/` directory in `candidates` (typically the task's own stashed cache on
+    /// retry or the rolling per-repo `_baseline/target` cache).
+    ///
+    /// Guarantees:
+    /// - Only seeds when `<dst_worktree>/target` is absent and ignored by git (`git check-ignore`),
+    ///   so fresh worker worktrees stay clean.
+    /// - Only clones a directory literally named `target` (never source files) and skips
+    ///   sources currently locked by an active Cargo build (`.cargo-lock`).
+    /// - Never clones from `dst_worktree` itself and never shares a mutable `target/`.
+    /// - Never falls back to a physical byte copy when CoW is unsupported.
+    /// - Records Trail Rule events in `$BOARD_HOME/state/worktree-events.jsonl`.
+    pub async fn seed_worker_target(
+        &self,
+        dst_worktree: &Path,
+        candidates: &[BuildCacheCandidate],
+        now: Timestamp,
+    ) -> Result<BuildCacheSeedOutcome> {
+        let dst_target = dst_worktree.join("target");
+        if tokio::fs::symlink_metadata(&dst_target).await.is_ok() {
+            return Ok(BuildCacheSeedOutcome::NotSeeded {
+                reason: format!("destination {} already exists", dst_target.display()),
+            });
+        }
+        let ignored = matches!(
+            git(dst_worktree, &["check-ignore", "-q", "--", "target/"], LOCAL).await,
+            Ok(out) if out.ok
+        );
+        if !ignored {
+            let reason = "target/ is not ignored by git".to_owned();
+            let _ = state::append_worktree_event(
+                &self.home,
+                &serde_json::json!({
+                    "at": now,
+                    "action": "build_cache_seed_skipped",
+                    "role": "worker",
+                    "dst_worktree": dst_worktree,
+                    "reason": reason,
+                }),
+            );
+            return Ok(BuildCacheSeedOutcome::NotSeeded { reason });
+        }
+
+        let canon_dst = std::fs::canonicalize(dst_worktree).ok();
+        let mut last_reason = "no baseline or prior target/ directory available".to_owned();
+
+        for candidate in candidates {
+            if candidate.target_dir.file_name() != Some(OsStr::new("target")) {
+                continue;
+            }
+            let Some(parent) = candidate.target_dir.parent() else {
+                continue;
+            };
+            let canon_parent = std::fs::canonicalize(parent).ok();
+            if same_path(
+                parent,
+                dst_worktree,
+                canon_parent.as_deref(),
+                canon_dst.as_deref(),
+            ) {
+                continue;
+            }
+            let _cargo_lock = match try_lock_cargo_target(&candidate.target_dir) {
+                Ok(guard) => guard,
+                Err(reason) => {
+                    let _ = state::append_worktree_event(
+                        &self.home,
+                        &serde_json::json!({
+                            "at": now,
+                            "action": "build_cache_seed_skipped",
+                            "role": "worker",
+                            "dst_worktree": dst_worktree,
+                            "source_target": candidate.target_dir,
+                            "source_label": candidate.source_label,
+                            "reason": reason,
+                        }),
+                    );
+                    last_reason = reason;
+                    continue;
+                }
+            };
+            let outcome = {
+                let _read_guard = if self.is_inside_build_cache(&candidate.target_dir) {
+                    Some(self.build_cache_lock.read().await)
+                } else {
+                    None
+                };
+                self.clone_dir(&candidate.target_dir, &dst_target).await
+            };
+            drop(_cargo_lock);
+            match outcome {
+                CowCloneOutcome::Cloned => {
+                    let _ = state::append_worktree_event(
+                        &self.home,
+                        &serde_json::json!({
+                            "at": now,
+                            "action": "build_cache_seeded",
+                            "role": "worker",
+                            "dst_worktree": dst_worktree,
+                            "dst_target": dst_target,
+                            "source_target": candidate.target_dir,
+                            "source_label": candidate.source_label,
+                            "source_updated_at": candidate.updated_at,
+                        }),
+                    );
+                    return Ok(BuildCacheSeedOutcome::Seeded {
+                        source_target: candidate.target_dir.clone(),
+                        source_label: candidate.source_label.clone(),
+                    });
+                }
+                CowCloneOutcome::SourceMissing | CowCloneOutcome::SourceEmpty => {
+                    continue;
+                }
+                CowCloneOutcome::DestinationExists => {
+                    return Ok(BuildCacheSeedOutcome::NotSeeded {
+                        reason: format!("destination {} already exists", dst_target.display()),
+                    });
+                }
+                CowCloneOutcome::SkippedInvalidSource { reason } => {
+                    last_reason = reason;
+                    continue;
+                }
+                CowCloneOutcome::Unsupported { reason } => {
+                    let _ = state::append_worktree_event(
+                        &self.home,
+                        &serde_json::json!({
+                            "at": now,
+                            "action": "build_cache_seed_skipped",
+                            "role": "worker",
+                            "dst_worktree": dst_worktree,
+                            "source_target": candidate.target_dir,
+                            "source_label": candidate.source_label,
+                            "reason": reason,
+                        }),
+                    );
+                    last_reason = reason;
+                    continue;
+                }
+                CowCloneOutcome::Failed { error } => {
+                    let _ = state::append_worktree_event(
+                        &self.home,
+                        &serde_json::json!({
+                            "at": now,
+                            "action": "build_cache_seed_failed",
+                            "role": "worker",
+                            "dst_worktree": dst_worktree,
+                            "source_target": candidate.target_dir,
+                            "source_label": candidate.source_label,
+                            "error": error,
+                        }),
+                    );
+                    last_reason = error;
+                    continue;
+                }
+            }
+        }
+
+        Ok(BuildCacheSeedOutcome::NotSeeded {
+            reason: last_reason,
         })
     }
 
@@ -2000,13 +2570,42 @@ impl WorktreeManager {
             ) {
                 continue;
             }
-            match self.clone_dir(&candidate.target_dir, &dst_target).await {
+            let _cargo_lock = match try_lock_cargo_target(&candidate.target_dir) {
+                Ok(guard) => guard,
+                Err(reason) => {
+                    let _ = state::append_worktree_event(
+                        &self.home,
+                        &serde_json::json!({
+                            "at": now,
+                            "action": "build_cache_seed_skipped",
+                            "role": "review",
+                            "dst_worktree": dst_worktree,
+                            "source_target": candidate.target_dir,
+                            "source_label": candidate.source_label,
+                            "reason": reason,
+                        }),
+                    );
+                    last_reason = reason;
+                    continue;
+                }
+            };
+            let outcome = {
+                let _read_guard = if self.is_inside_build_cache(&candidate.target_dir) {
+                    Some(self.build_cache_lock.read().await)
+                } else {
+                    None
+                };
+                self.clone_dir(&candidate.target_dir, &dst_target).await
+            };
+            drop(_cargo_lock);
+            match outcome {
                 CowCloneOutcome::Cloned => {
                     let _ = state::append_worktree_event(
                         &self.home,
                         &serde_json::json!({
                             "at": now,
                             "action": "build_cache_seeded",
+                            "role": "review",
                             "dst_worktree": dst_worktree,
                             "dst_target": dst_target,
                             "source_target": candidate.target_dir,
@@ -2037,6 +2636,7 @@ impl WorktreeManager {
                         &serde_json::json!({
                             "at": now,
                             "action": "build_cache_seed_skipped",
+                            "role": "review",
                             "dst_worktree": dst_worktree,
                             "source_target": candidate.target_dir,
                             "source_label": candidate.source_label,
@@ -2052,6 +2652,7 @@ impl WorktreeManager {
                         &serde_json::json!({
                             "at": now,
                             "action": "build_cache_seed_failed",
+                            "role": "review",
                             "dst_worktree": dst_worktree,
                             "source_target": candidate.target_dir,
                             "source_label": candidate.source_label,
@@ -2069,8 +2670,10 @@ impl WorktreeManager {
         })
     }
 
-    /// Removes a task's stashed build-cache slot (e.g. once the task finishes).
+    /// Removes a task's stashed build-cache slot (e.g. once the task finishes), leaving the
+    /// per-repo `_baseline` slot intact.
     pub async fn remove_task_build_cache(&self, repo_slug: &str, task_id: &TaskId) -> Result<bool> {
+        let _write_guard = self.build_cache_lock.write().await;
         let slot = self.task_build_cache_slot(repo_slug, task_id);
         match tokio::fs::remove_dir_all(&slot).await {
             Ok(()) => Ok(true),
@@ -2079,9 +2682,11 @@ impl WorktreeManager {
         }
     }
 
-    /// Evicts expired build-cache entries (older than [`BUILD_CACHE_TTL`]) and enforces
-    /// [`BUILD_CACHE_MAX_PER_REPO`] newest entries per repository slug.
+    /// Evicts expired build-cache entries (older than [`BUILD_CACHE_TTL`], including expired or
+    /// malformed `_baseline` slots) and enforces [`BUILD_CACHE_MAX_PER_REPO`] newest per-task
+    /// entries per repository slug (in addition to at most one `_baseline` slot per repo).
     pub async fn prune_build_cache(&self, now: Timestamp) -> Result<usize> {
+        let _write_guard = self.build_cache_lock.write().await;
         let root = self.build_cache_root();
         let mut repos = match tokio::fs::read_dir(&root).await {
             Ok(rd) => rd,
@@ -2094,6 +2699,7 @@ impl WorktreeManager {
             if !repo_entry.file_type().await?.is_dir() {
                 continue;
             }
+            let repo_slug = repo_entry.file_name().to_string_lossy().into_owned();
             let mut entries = tokio::fs::read_dir(&repo_dir).await?;
             let mut live: Vec<(Timestamp, PathBuf)> = Vec::new();
             while let Some(slot_entry) = entries.next_entry().await? {
@@ -2101,22 +2707,54 @@ impl WorktreeManager {
                 if !slot_entry.file_type().await?.is_dir() {
                     continue;
                 }
+                let is_baseline = slot_entry.file_name() == OsStr::new(BUILD_CACHE_BASELINE_SLOT);
                 let meta_path = slot_path.join("meta.json");
-                let parsed = tokio::fs::read_to_string(&meta_path)
+                let target_ok = tokio::fs::symlink_metadata(slot_path.join("target"))
                     .await
-                    .ok()
-                    .and_then(|raw| serde_json::from_str::<BuildCacheMeta>(&raw).ok());
+                    .is_ok_and(|m| m.file_type().is_dir());
+                let parsed = if target_ok {
+                    tokio::fs::read_to_string(&meta_path)
+                        .await
+                        .ok()
+                        .and_then(|raw| serde_json::from_str::<BuildCacheMeta>(&raw).ok())
+                } else {
+                    None
+                };
                 let Some(meta) = parsed else {
                     if tokio::fs::remove_dir_all(&slot_path).await.is_ok() {
                         removed += 1;
+                        if is_baseline {
+                            let _ = state::append_worktree_event(
+                                &self.home,
+                                &serde_json::json!({
+                                    "at": now,
+                                    "action": "build_cache_baseline_pruned",
+                                    "repo_slug": repo_slug,
+                                    "slot": slot_path,
+                                    "reason": "invalid_or_missing_target",
+                                }),
+                            );
+                        }
                     }
                     continue;
                 };
                 if now - meta.updated_at >= BUILD_CACHE_TTL {
                     if tokio::fs::remove_dir_all(&slot_path).await.is_ok() {
                         removed += 1;
+                        if is_baseline {
+                            let _ = state::append_worktree_event(
+                                &self.home,
+                                &serde_json::json!({
+                                    "at": now,
+                                    "action": "build_cache_baseline_pruned",
+                                    "repo_slug": repo_slug,
+                                    "slot": slot_path,
+                                    "reason": "ttl_expired",
+                                }),
+                            );
+                        }
                     }
-                } else {
+                } else if !is_baseline {
                     live.push((meta.updated_at, slot_path));
                 }
             }
@@ -2708,6 +3346,10 @@ pub async fn cow_clone_dir(src: &Path, dst: &Path) -> CowCloneOutcome {
                 },
             };
         }
+        if tokio::fs::symlink_metadata(dst).await.is_ok() {
+            let _ = tokio::fs::remove_dir_all(&staging).await;
+            return CowCloneOutcome::DestinationExists;
+        }
         if let Err(err) = tokio::fs::rename(&staging, dst).await {
             let _ = tokio::fs::remove_dir_all(&staging).await;
             return CowCloneOutcome::Failed {
@@ -2715,6 +3357,31 @@ pub async fn cow_clone_dir(src: &Path, dst: &Path) -> CowCloneOutcome {
             };
         }
         CowCloneOutcome::Cloned
+    }
+}
+
+/// Acquires a non-blocking shared lock on `<target_dir>/.cargo-lock` when present,
+/// ensuring no active Cargo build holds the exclusive lock while we CoW-clone `target/`.
+/// Returns `Ok(None)` when `.cargo-lock` does not exist yet.
+/// Returns `Err(reason)` when an active build holds an exclusive lock (`WouldBlock`).
+fn try_lock_cargo_target(target_dir: &Path) -> std::result::Result<Option<std::fs::File>, String> {
+    let lock_path = target_dir.join(".cargo-lock");
+    let file = match std::fs::File::open(&lock_path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(format!("opening {}: {err}", lock_path.display()));
+        }
+    };
+    match file.try_lock_shared() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Err(format!(
+            "{} is exclusively locked by an active cargo build",
+            lock_path.display()
+        )),
+        Err(std::fs::TryLockError::Error(err)) => {
+            Err(format!("locking {}: {err}", lock_path.display()))
+        }
     }
 }
 
@@ -7090,6 +7757,244 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(wt_b.path.join("web/node_modules/sentinel")).unwrap(),
             "keep"
+        );
+    }
+
+    #[tokio::test]
+    async fn worktree_manager_baseline_refresh_worker_seeding_active_lock_and_prune() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let repo = clone(dir.path(), "main");
+        let origin = dir.path().join("origin");
+        let manager = WorktreeManager::for_home(home.clone()).with_test_copy_fallback();
+        let slug = "github.com-org-agent-board";
+        let task_a: TaskId = "agent-board-1043".parse().unwrap();
+        let task_b: TaskId = "agent-board-1044".parse().unwrap();
+        let t1: Timestamp = "2026-12-25T10:00:00Z".parse().unwrap();
+        let t2: Timestamp = "2026-12-25T10:05:00Z".parse().unwrap();
+        let t3: Timestamp = "2026-12-25T10:10:00Z".parse().unwrap();
+
+        std::fs::write(origin.join(".gitignore"), "/target\n").unwrap();
+        std::fs::write(origin.join("src.rs"), "pub fn v1() {}\n").unwrap();
+        run(&origin, &["add", ".gitignore", "src.rs"]);
+        run(&origin, &["commit", "-m", "add gitignore and src"]);
+        run(&repo, &["fetch", "origin"]);
+
+        // 1. Seed `_baseline` from a completed worker worktree's `target/`.
+        let worker_a = manager
+            .prepare_worker(&repo, Some(slug), &task_a, "run-worker-a", t1)
+            .await
+            .unwrap()
+            .expect("worker a worktree");
+        let dep_a = worker_a
+            .path
+            .join("target")
+            .join("debug")
+            .join("deps")
+            .join("libbase.rlib");
+        std::fs::create_dir_all(dep_a.parent().unwrap()).unwrap();
+        std::fs::write(&dep_a, b"baseline-v1").unwrap();
+        // Worker A is clean (only gitignored `target/`).
+        assert!(manager.worktree_is_git_clean(&worker_a.path).await);
+
+        let refreshed = manager
+            .refresh_baseline_build_cache(
+                slug,
+                &worker_a.path.join("target"),
+                "worker",
+                "run-worker-a",
+                Some(&task_a),
+                t1,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(refreshed, BuildCacheStashOutcome::Stashed { .. }));
+        let baseline = manager
+            .baseline_build_cache_candidate(slug)
+            .expect("baseline candidate must exist");
+        assert_eq!(
+            baseline.target_dir,
+            manager.baseline_build_cache_slot(slug).join("target")
+        );
+
+        // 2. Fresh worker worktree for a different task seeds `target/` from `_baseline` and
+        //    stays completely git-clean.
+        let worker_b = manager
+            .prepare_worker(&repo, Some(slug), &task_b, "run-worker-b", t2)
+            .await
+            .unwrap()
+            .expect("worker b worktree");
+        let seeded = manager
+            .seed_worker_target(&worker_b.path, std::slice::from_ref(&baseline), t2)
+            .await
+            .unwrap();
+        assert!(matches!(seeded, BuildCacheSeedOutcome::Seeded { .. }));
+        assert_eq!(
+            std::fs::read(
+                worker_b
+                    .path
+                    .join("target")
+                    .join("debug")
+                    .join("deps")
+                    .join("libbase.rlib")
+            )
+            .unwrap(),
+            b"baseline-v1"
+        );
+        assert!(manager.worktree_is_git_clean(&worker_b.path).await);
+
+        // 3. Active Cargo build protection: an exclusive lock on `.cargo-lock` causes both
+        //    baseline refresh and worker seeding to skip cleanly without corrupting `_baseline`.
+        let lock_file_path = worker_b.path.join("target").join(".cargo-lock");
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_file_path)
+            .unwrap();
+        lock_file.try_lock().unwrap();
+        std::fs::write(
+            worker_b
+                .path
+                .join("target")
+                .join("debug")
+                .join("deps")
+                .join("libbase.rlib"),
+            b"active-half-written",
+        )
+        .unwrap();
+
+        let locked_refresh = manager
+            .refresh_baseline_build_cache(
+                slug,
+                &worker_b.path.join("target"),
+                "worker",
+                "run-worker-b-active",
+                Some(&task_b),
+                t2,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(locked_refresh, BuildCacheStashOutcome::Skipped { .. }),
+            "active cargo lock must skip baseline refresh, got {locked_refresh:?}"
+        );
+        // Existing `_baseline` was NOT corrupted or replaced.
+        assert_eq!(
+            std::fs::read(
+                manager
+                    .baseline_build_cache_slot(slug)
+                    .join("target/debug/deps/libbase.rlib")
+            )
+            .unwrap(),
+            b"baseline-v1"
+        );
+
+        // Releasing the lock allows atomic refresh to succeed cleanly.
+        drop(lock_file);
+        std::fs::write(
+            worker_b
+                .path
+                .join("target")
+                .join("debug")
+                .join("deps")
+                .join("libbase.rlib"),
+            b"baseline-v2",
+        )
+        .unwrap();
+        let unlocked_refresh = manager
+            .refresh_baseline_build_cache(
+                slug,
+                &worker_b.path.join("target"),
+                "worker",
+                "run-worker-b-done",
+                Some(&task_b),
+                t3,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            unlocked_refresh,
+            BuildCacheStashOutcome::Stashed { .. }
+        ));
+        assert_eq!(
+            std::fs::read(
+                manager
+                    .baseline_build_cache_slot(slug)
+                    .join("target/debug/deps/libbase.rlib")
+            )
+            .unwrap(),
+            b"baseline-v2"
+        );
+
+        // 4. Unignored `target/` is never seeded (keeps non-Rust / unignored repos clean).
+        let unignored_dir = tempfile::tempdir().unwrap();
+        let unignored_repo = clone(unignored_dir.path(), "main");
+        let task_u: TaskId = "agent-board-1045".parse().unwrap();
+        let wt_u = manager
+            .prepare_worker(&unignored_repo, Some("org/unignored"), &task_u, "run-u", t3)
+            .await
+            .unwrap()
+            .expect("unignored repo worker");
+        let baseline_v2 = manager
+            .baseline_build_cache_candidate(slug)
+            .expect("baseline v2");
+        let skipped_u = manager
+            .seed_worker_target(&wt_u.path, &[baseline_v2], t3)
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                skipped_u,
+                BuildCacheSeedOutcome::NotSeeded { ref reason }
+                    if reason.contains("not ignored by git")
+            ),
+            "expected unignored target/ to skip seeding, got {skipped_u:?}"
+        );
+        assert!(!wt_u.path.join("target").exists());
+
+        // 5. Pruning bounds: filling > BUILD_CACHE_MAX_PER_REPO per-task slots caps task slots
+        //    at BUILD_CACHE_MAX_PER_REPO while keeping the single fresh `_baseline`, and TTL
+        //    expiry evicts `_baseline` too with a Trail Rule record.
+        for i in 0..(BUILD_CACHE_MAX_PER_REPO + 2) {
+            let tid: TaskId = format!("agent-board-{}", 2000 + i).parse().unwrap();
+            let stamp = t3 + TimeDelta::minutes(i as i64);
+            let out = manager
+                .stash_build_cache(slug, &tid, &worker_b.path, "worker", "run-cap", stamp)
+                .await
+                .unwrap();
+            assert!(matches!(out, BuildCacheStashOutcome::Stashed { .. }));
+        }
+        let surviving_tasks = (0..(BUILD_CACHE_MAX_PER_REPO + 2))
+            .filter(|i| {
+                let tid: TaskId = format!("agent-board-{}", 2000 + i).parse().unwrap();
+                manager.task_build_cache_candidate(slug, &tid).is_some()
+            })
+            .count();
+        assert_eq!(surviving_tasks, BUILD_CACHE_MAX_PER_REPO);
+        assert!(
+            manager.baseline_build_cache_candidate(slug).is_some(),
+            "fresh _baseline must survive per-task slot cap eviction"
+        );
+
+        let expired_at = t3 + BUILD_CACHE_TTL + TimeDelta::seconds(1);
+        let pruned = manager.prune_build_cache(expired_at).await.unwrap();
+        assert!(pruned >= 1, "expected _baseline to be pruned past TTL");
+        assert!(
+            manager.baseline_build_cache_candidate(slug).is_none(),
+            "_baseline must be evicted once older than BUILD_CACHE_TTL"
+        );
+
+        let events =
+            std::fs::read_to_string(home.state_dir().join("worktree-events.jsonl")).unwrap();
+        assert!(
+            events.contains("\"action\":\"build_cache_baseline_refreshed\"")
+                && events.contains("\"action\":\"build_cache_baseline_skipped\"")
+                && events.contains("\"action\":\"build_cache_seeded\"")
+                && events.contains("\"role\":\"worker\"")
+                && events.contains("\"action\":\"build_cache_baseline_pruned\""),
+            "expected baseline + worker Trail Rule events in worktree-events.jsonl: {events}"
         );
     }
 }
