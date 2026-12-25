@@ -4705,6 +4705,26 @@ impl<T: T3 + 'static> Daemon<T> {
                     let slug = project_for_task_config(&config_snapshot, &board, None)
                         .map(|(rk, p)| crate::worktree::repo_slug(rk.as_deref(), &p))
                         .unwrap_or_else(|| crate::worktree::repo_slug(None, &home_root));
+                    if let Some(stashed) = self.worktrees.task_build_cache_candidate(&slug, task_id)
+                    {
+                        let baseline_stale = self
+                            .worktrees
+                            .baseline_build_cache_candidate(&slug)
+                            .is_none_or(|base| base.updated_at < stashed.updated_at);
+                        if baseline_stale {
+                            let _ = self
+                                .worktrees
+                                .refresh_baseline_build_cache(
+                                    &slug,
+                                    &stashed.target_dir,
+                                    "merged_task",
+                                    task_id.as_str(),
+                                    Some(task_id),
+                                    now,
+                                )
+                                .await;
+                        }
+                    }
                     let _ = self.worktrees.remove_task_build_cache(&slug, task_id).await;
                 }
                 if let Some(pending) = finish_claimed_merge_run(
@@ -5963,6 +5983,16 @@ impl<T: T3 + 'static> Daemon<T> {
                     now,
                 )
                 .await;
+            } else if claimed.run.kind == RunKind::Worker {
+                self.seed_worker_worktree_build_cache(
+                    &project,
+                    repo_key.as_deref(),
+                    claimed.task_id.as_ref(),
+                    run_id.as_str(),
+                    &managed.path,
+                    now,
+                )
+                .await;
             }
             worktree_id = Some(managed.id);
             worktree_path = Some(managed.path.clone());
@@ -6141,6 +6171,32 @@ impl<T: T3 + 'static> Daemon<T> {
             )
             .await;
             return Err(err);
+        }
+
+        if claimed.run.kind == RunKind::Worker
+            && handle.runner == "t3"
+            && worktree_id.is_none()
+            && git_verified
+            && let Some(t3_wt) = self
+                .seed_t3_worker_worktree(
+                    &project,
+                    repo_key.as_deref(),
+                    claimed.task_id.as_ref(),
+                    run_id.as_str(),
+                    &handle,
+                    branch.as_deref(),
+                    now,
+                )
+                .await
+        {
+            if let Some(entry) = self.state.managed_runs.get_mut(run_id) {
+                entry.worktree_path = Some(t3_wt.clone());
+                local_run.meta_json = serde_json::to_string(entry).ok();
+            }
+            local_run.worktree_path = Some(t3_wt);
+            local_run.updated_at = now;
+            let _ = self.db.upsert_local_run(local_run);
+            let _ = self.save_at(now);
         }
 
         // Best-effort start note on every assigned task for human, cross-tool, and multi-task
@@ -11032,6 +11088,10 @@ impl<T: T3 + 'static> Daemon<T> {
             }
         }
 
+        let clean_completion = !matches!(
+            final_server_state,
+            Some(RunState::Failed | RunState::Cancelled | RunState::Orphaned)
+        );
         if let Some(wt_id) = run.worktree_id.as_deref() {
             if matches!(run.kind, RunKind::Worker | RunKind::Review) {
                 let stash_tasks: Vec<TaskId> = if run.tasks.is_empty() {
@@ -11039,16 +11099,54 @@ impl<T: T3 + 'static> Daemon<T> {
                 } else {
                     run.tasks.clone()
                 };
-                self.stash_build_cache_before_cleanup(
+                self.stash_build_cache_before_cleanup_with_baseline(
                     wt_id,
                     &stash_tasks,
                     run_kind_str(run.kind),
                     run.run_id.as_str(),
+                    clean_completion,
                     now,
                 )
                 .await;
             }
             self.cleanup_worktree(wt_id, now).await;
+        } else if clean_completion
+            && matches!(run.kind, RunKind::Worker | RunKind::Review)
+            && let Some(project) = self
+                .resolve_project_for_empty_worker(&run.board, None, None)
+                .await
+        {
+            let t3_wt = observed_workdir
+                .filter(|p| !crate::worktree::same_path_paths(p, &project))
+                .map(Path::to_path_buf)
+                .or_else(|| {
+                    run.worktree_path
+                        .as_deref()
+                        .filter(|p| !crate::worktree::same_path_paths(p, &project))
+                        .map(Path::to_path_buf)
+                });
+            if let Some(wt_path) = t3_wt {
+                let target_dir = wt_path.join("target");
+                if target_dir.is_dir() && self.worktrees.worktree_is_git_clean(&wt_path).await {
+                    let repo_key = self
+                        .boards
+                        .get(&run.board)
+                        .and_then(|b| self.project_for_run(b, None))
+                        .and_then(|(rk, _)| rk);
+                    let slug = crate::worktree::repo_slug(repo_key.as_deref(), &project);
+                    let _ = self
+                        .worktrees
+                        .refresh_baseline_build_cache(
+                            &slug,
+                            &target_dir,
+                            run_kind_str(run.kind),
+                            run.run_id.as_str(),
+                            run.task_id.as_ref(),
+                            now,
+                        )
+                        .await;
+                }
+            }
         }
     }
 
@@ -11411,13 +11509,14 @@ impl<T: T3 + 'static> Daemon<T> {
         }
 
         // Preserve any compiled `target/` into the per-task CoW build cache before removing a
-        // daemon-managed worktree.
+        // daemon-managed worktree (without overwriting the repo baseline from an empty stop).
         if let Some(wt_id) = entry.worktree_id.as_deref() {
-            self.stash_build_cache_before_cleanup(
+            self.stash_build_cache_before_cleanup_with_baseline(
                 wt_id,
                 std::slice::from_ref(&entry.task),
                 "worker",
                 wt_id,
+                false,
                 now,
             )
             .await;
@@ -11668,11 +11767,12 @@ impl<T: T3 + 'static> Daemon<T> {
                     && matches!(local_run.kind.as_str(), "worker" | "review" | "after-merge")
                     && let Some(task_id) = local_run.task_id.as_ref()
                 {
-                    self.stash_build_cache_before_cleanup(
+                    self.stash_build_cache_before_cleanup_with_baseline(
                         &record.id,
                         std::slice::from_ref(task_id),
                         &local_run.kind,
                         &local_run.run_id,
+                        local_run.state == LocalRunState::Finished,
                         now,
                     )
                     .await;
@@ -11923,15 +12023,315 @@ impl<T: T3 + 'static> Daemon<T> {
         None
     }
 
+    /// Ensures `$BOARD_HOME/worktrees/.build-cache/<repo>/_baseline/target` is populated when
+    /// currently absent or expired, bootstrapping via CoW clone from:
+    /// 1. The newest non-expired stashed per-task build cache for this repo;
+    /// 2. The newest clean ended worker/review worktree still on disk for this repo;
+    /// 3. The shared `project/target` (skipped cleanly if locked by an active Cargo build).
+    pub(super) async fn ensure_repo_baseline_build_cache(
+        &self,
+        project: &Path,
+        repo_key: Option<&str>,
+        exclude_worktree: Option<&Path>,
+        now: Timestamp,
+    ) -> Option<crate::worktree::BuildCacheCandidate> {
+        let slug = crate::worktree::repo_slug(repo_key, project);
+        if let Some(existing) = self.worktrees.baseline_build_cache_candidate(&slug)
+            && now - existing.updated_at < crate::worktree::BUILD_CACHE_TTL
+        {
+            return Some(existing);
+        }
+
+        // 1. Bootstrap from the newest warm per-task stashed cache for this repo.
+        if let Some(stashed) = self
+            .worktrees
+            .newest_stashed_build_cache_candidate(&slug, now)
+            && matches!(
+                self.worktrees
+                    .refresh_baseline_build_cache(
+                        &slug,
+                        &stashed.target_dir,
+                        "stashed_cache",
+                        &stashed.source_label,
+                        None,
+                        now,
+                    )
+                    .await,
+                Ok(crate::worktree::BuildCacheStashOutcome::Stashed { .. })
+            )
+            && let Some(fresh) = self.worktrees.baseline_build_cache_candidate(&slug)
+        {
+            return Some(fresh);
+        }
+
+        // 2. Bootstrap from the newest clean ended worker/review worktree still on disk.
+        let active: BTreeSet<String> = self
+            .state
+            .workers
+            .values()
+            .filter_map(|w| w.worktree_id.clone())
+            .chain(
+                self.state
+                    .judges
+                    .iter()
+                    .filter_map(|j| j.worktree_id.clone()),
+            )
+            .chain(
+                self.state
+                    .managed_runs
+                    .values()
+                    .filter_map(|r| r.worktree_id.clone()),
+            )
+            .collect();
+        if let Ok(mut records) = self.worktrees.records() {
+            records.retain(|r| {
+                r.repo_slug == slug
+                    && !active.contains(&r.id)
+                    && !crate::worktree::same_path_paths(&r.path, project)
+                    && exclude_worktree
+                        .is_none_or(|ex| !crate::worktree::same_path_paths(&r.path, ex))
+            });
+            records.sort_by(|a, b| {
+                b.last_used_at
+                    .cmp(&a.last_used_at)
+                    .then_with(|| b.id.cmp(&a.id))
+            });
+            for rec in records {
+                let target_dir = rec.path.join("target");
+                if !target_dir.is_dir() {
+                    continue;
+                }
+                if !self.worktrees.worktree_is_git_clean(&rec.path).await {
+                    continue;
+                }
+                if matches!(
+                    self.worktrees
+                        .refresh_baseline_build_cache(
+                            &slug,
+                            &target_dir,
+                            "worktree",
+                            &rec.id,
+                            None,
+                            now,
+                        )
+                        .await,
+                    Ok(crate::worktree::BuildCacheStashOutcome::Stashed { .. })
+                ) && let Some(fresh) = self.worktrees.baseline_build_cache_candidate(&slug)
+                {
+                    return Some(fresh);
+                }
+            }
+        }
+
+        // 3. Fallback: bootstrap from shared `project/target` when idle (not Cargo-locked).
+        let repo_target = project.join("target");
+        if repo_target.is_dir()
+            && matches!(
+                self.worktrees
+                    .refresh_baseline_build_cache(
+                        &slug,
+                        &repo_target,
+                        "repo_root",
+                        "repo-root",
+                        None,
+                        now,
+                    )
+                    .await,
+                Ok(crate::worktree::BuildCacheStashOutcome::Stashed { .. })
+            )
+        {
+            return self.worktrees.baseline_build_cache_candidate(&slug);
+        }
+
+        None
+    }
+
+    /// Seeds a fresh worker worktree's `target/` directory via CoW clone from the task's own
+    /// stashed cache (when newer, e.g. retries) or the rolling per-repo `_baseline` cache.
+    /// Best-effort: never blocks or fails the worker launch when no cache exists or CoW cloning
+    /// is unsupported.
+    pub(super) async fn seed_worker_worktree_build_cache(
+        &self,
+        project: &Path,
+        repo_key: Option<&str>,
+        task_id: Option<&TaskId>,
+        run_id: &str,
+        dst_worktree: &Path,
+        now: Timestamp,
+    ) -> Option<crate::worktree::BuildCacheSeedOutcome> {
+        let slug = crate::worktree::repo_slug(repo_key, project);
+        let baseline = self
+            .ensure_repo_baseline_build_cache(project, repo_key, Some(dst_worktree), now)
+            .await;
+
+        let mut candidates: Vec<(bool, crate::worktree::BuildCacheCandidate)> = Vec::new();
+        if let Some(tid) = task_id
+            && let Some(task_cand) = self.worktrees.task_build_cache_candidate(&slug, tid)
+            && now - task_cand.updated_at < crate::worktree::BUILD_CACHE_TTL
+        {
+            candidates.push((true, task_cand));
+        }
+        if let Some(base_cand) = baseline {
+            candidates.push((false, base_cand));
+        }
+        if candidates.is_empty()
+            && let Some(stashed) = self
+                .worktrees
+                .newest_stashed_build_cache_candidate(&slug, now)
+        {
+            candidates.push((false, stashed));
+        }
+        if candidates.is_empty() {
+            return None;
+        }
+        // Prefer newest candidate; break timestamp ties in favor of the task's own cache.
+        candidates.sort_by(|a, b| {
+            b.1.updated_at
+                .cmp(&a.1.updated_at)
+                .then_with(|| b.0.cmp(&a.0))
+                .then_with(|| a.1.target_dir.cmp(&b.1.target_dir))
+        });
+        let mut seen = BTreeSet::new();
+        let ordered: Vec<crate::worktree::BuildCacheCandidate> = candidates
+            .into_iter()
+            .map(|(_, c)| c)
+            .filter(|c| {
+                let key =
+                    std::fs::canonicalize(&c.target_dir).unwrap_or_else(|_| c.target_dir.clone());
+                seen.insert(key)
+            })
+            .collect();
+
+        match self
+            .worktrees
+            .seed_worker_target(dst_worktree, &ordered, now)
+            .await
+        {
+            Ok(outcome) => {
+                match &outcome {
+                    crate::worktree::BuildCacheSeedOutcome::Seeded {
+                        source_target,
+                        source_label,
+                    } => {
+                        tracing::info!(
+                            "worker run {run_id}: seeded {}/target via CoW clone from {source_label} ({})",
+                            dst_worktree.display(),
+                            source_target.display()
+                        );
+                    }
+                    crate::worktree::BuildCacheSeedOutcome::NotSeeded { reason } => {
+                        tracing::debug!(
+                            "worker run {run_id}: build cache not seeded into {} ({reason})",
+                            dst_worktree.display()
+                        );
+                    }
+                }
+                Some(outcome)
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "worker run {run_id}: build cache seeding failed for {}: {err:#}; proceeding with empty target/",
+                    dst_worktree.display()
+                );
+                None
+            }
+        }
+    }
+
+    /// Best-effort post-create seeding for a freshly spawned T3 worker worktree: locates the
+    /// T3-created worktree path, CoW-seeds `target/` when absent, and pre-installs git-ignored
+    /// Bun dependencies when absent. Returns the resolved worktree path (never `project`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn seed_t3_worker_worktree(
+        &self,
+        project: &Path,
+        repo_key: Option<&str>,
+        task_id: Option<&TaskId>,
+        run_id: &str,
+        handle: &RunHandle,
+        branch: Option<&str>,
+        now: Timestamp,
+    ) -> Option<PathBuf> {
+        let mut resolved: Option<PathBuf> = None;
+        if let Ok(Ok(Some(info))) = tokio::time::timeout(
+            self.timing.thread_check,
+            self.t3.thread_info(&handle.native_id),
+        )
+        .await
+        {
+            resolved = info.worktree.filter(|p| {
+                !p.as_os_str().is_empty()
+                    && !crate::worktree::same_path_paths(p, project)
+                    && p.is_dir()
+            });
+        }
+        if resolved.is_none()
+            && let Some(br) = branch
+            && let Ok(Some(wt)) = crate::worktree::find_worktree_for_branch(project, br).await
+            && !crate::worktree::same_path_paths(&wt, project)
+            && wt.is_dir()
+        {
+            resolved = Some(wt);
+        }
+        if resolved.is_none()
+            && let Some(wd) = handle.workdir.as_deref()
+            && !crate::worktree::same_path_paths(wd, project)
+            && wd.is_dir()
+        {
+            resolved = Some(wd.to_path_buf());
+        }
+
+        let Some(wt_path) = resolved else {
+            let _ = state::append_worktree_event(
+                &self.ctx.home,
+                &serde_json::json!({
+                    "at": now,
+                    "action": "t3_worker_worktree_seed_skipped",
+                    "run_id": run_id,
+                    "task_id": task_id,
+                    "thread": handle.native_id,
+                    "branch": branch,
+                    "reason": "could not locate T3 worker worktree path",
+                }),
+            );
+            return None;
+        };
+
+        self.seed_worker_worktree_build_cache(project, repo_key, task_id, run_id, &wt_path, now)
+            .await;
+        self.worktrees.seed_bun_deps(&wt_path, now).await;
+        Some(wt_path)
+    }
+
     /// Preserves a worker or review worktree's `target/` directory in the per-task CoW build
-    /// cache right before [`Self::cleanup_worktree`] removes the worktree, so a following
-    /// review or re-review can still seed from it.
+    /// cache right before [`Self::cleanup_worktree`] removes the worktree, and promotes clean
+    /// completed worker/review caches to the rolling per-repo `_baseline` slot.
     pub(super) async fn stash_build_cache_before_cleanup(
         &self,
         worktree_id: &str,
         tasks: &[TaskId],
         source_kind: &str,
         source_run_id: &str,
+        now: Timestamp,
+    ) {
+        self.stash_build_cache_before_cleanup_with_baseline(
+            worktree_id,
+            tasks,
+            source_kind,
+            source_run_id,
+            true,
+            now,
+        )
+        .await;
+    }
+
+    async fn stash_build_cache_before_cleanup_with_baseline(
+        &self,
+        worktree_id: &str,
+        tasks: &[TaskId],
+        source_kind: &str,
+        source_run_id: &str,
+        promote_baseline: bool,
         now: Timestamp,
     ) {
         if tasks.is_empty() {
@@ -11941,7 +12341,8 @@ impl<T: T3 + 'static> Daemon<T> {
             Ok(Some(rec)) => rec,
             _ => return,
         };
-        if !record.path.join("target").exists() {
+        let src_target = record.path.join("target");
+        if !src_target.exists() {
             return;
         }
         for task_id in tasks {
@@ -11965,6 +12366,7 @@ impl<T: T3 + 'static> Daemon<T> {
                 }
                 Ok(
                     crate::worktree::BuildCacheStashOutcome::NoTarget
+                    | crate::worktree::BuildCacheStashOutcome::Skipped { .. }
                     | crate::worktree::BuildCacheStashOutcome::Unsupported { .. },
                 ) => {}
                 Ok(crate::worktree::BuildCacheStashOutcome::Failed { error }) => {
@@ -11977,6 +12379,62 @@ impl<T: T3 + 'static> Daemon<T> {
                         "stashing build cache for {task_id} from {worktree_id} failed: {err:#}"
                     );
                 }
+            }
+        }
+
+        if promote_baseline && matches!(source_kind, "worker" | "review" | "after-merge") {
+            if self.worktrees.worktree_is_git_clean(&record.path).await {
+                match self
+                    .worktrees
+                    .refresh_baseline_build_cache(
+                        &record.repo_slug,
+                        &src_target,
+                        source_kind,
+                        source_run_id,
+                        tasks.first(),
+                        now,
+                    )
+                    .await
+                {
+                    Ok(crate::worktree::BuildCacheStashOutcome::Stashed { cache_target }) => {
+                        tracing::debug!(
+                            "refreshed baseline build cache for {} from {source_kind} {source_run_id} at {}",
+                            record.repo_slug,
+                            cache_target.display()
+                        );
+                    }
+                    Ok(
+                        crate::worktree::BuildCacheStashOutcome::NoTarget
+                        | crate::worktree::BuildCacheStashOutcome::Skipped { .. }
+                        | crate::worktree::BuildCacheStashOutcome::Unsupported { .. },
+                    ) => {}
+                    Ok(crate::worktree::BuildCacheStashOutcome::Failed { error }) => {
+                        tracing::warn!(
+                            "refreshing baseline build cache for {} from {worktree_id} failed: {error}",
+                            record.repo_slug
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "refreshing baseline build cache for {} from {worktree_id} failed: {err:#}",
+                            record.repo_slug
+                        );
+                    }
+                }
+            } else {
+                let _ = state::append_worktree_event(
+                    &self.ctx.home,
+                    &serde_json::json!({
+                        "at": now,
+                        "action": "build_cache_baseline_skipped",
+                        "repo_slug": record.repo_slug,
+                        "task_id": tasks.first(),
+                        "source_kind": source_kind,
+                        "source_run_id": source_run_id,
+                        "source_target": src_target,
+                        "reason": "worktree is dirty",
+                    }),
+                );
             }
         }
     }
@@ -13280,6 +13738,15 @@ impl<T: T3 + 'static> Daemon<T> {
                 .await
             {
                 Ok(managed) => {
+                    self.seed_worker_worktree_build_cache(
+                        &project,
+                        repo_key.as_deref(),
+                        Some(&task.id),
+                        &run_id,
+                        &managed.path,
+                        now,
+                    )
+                    .await;
                     worker.branch = Some(managed.branch.clone());
                     worker.worktree_id = Some(managed.id);
                     worker.worktree_path = Some(managed.path.clone());
@@ -13394,7 +13861,7 @@ impl<T: T3 + 'static> Daemon<T> {
         worker.runner = Some(handle.runner.clone());
         worker.agent_id = Some(resolved_agent);
         local_run.session_id = Some(thread.clone());
-        local_run.runner = handle.runner;
+        local_run.runner = handle.runner.clone();
         local_run.state = LocalRunState::Running;
         local_run.updated_at = now;
         local_run.meta_json = serde_json::to_string(&worker).ok();
@@ -13402,6 +13869,29 @@ impl<T: T3 + 'static> Daemon<T> {
         self.state.workers.insert(task.id.clone(), worker.clone());
         self.sync_resource_ledger(now);
         self.db.save_kv_json("workers", &self.state.workers, now)?;
+        if handle.runner == "t3"
+            && worker.worktree_id.is_none()
+            && worktree.is_some()
+            && let Some(t3_wt) = self
+                .seed_t3_worker_worktree(
+                    &project,
+                    repo_key.as_deref(),
+                    Some(&task.id),
+                    &run_id,
+                    &handle,
+                    worker.branch.as_deref(),
+                    now,
+                )
+                .await
+        {
+            worker.worktree_path = Some(t3_wt.clone());
+            local_run.worktree_path = Some(t3_wt);
+            local_run.updated_at = now;
+            local_run.meta_json = serde_json::to_string(&worker).ok();
+            let _ = self.db.upsert_local_run(&local_run);
+            self.state.workers.insert(task.id.clone(), worker.clone());
+            let _ = self.db.save_kv_json("workers", &self.state.workers, now);
+        }
         match self.note_worker(&task.id, &thread, &worker, agent).await {
             Ok(()) => {
                 worker.noted = true;
@@ -26445,6 +26935,521 @@ done
             .unwrap(),
             b"pull-review1-v2",
             "Re-review #2 worktree must reuse Review #1's build output"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn daemon_worker_build_cache_baseline_seeding_and_bun_deps_for_acp_and_t3() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use crate::runner::{FakeRunner, RunnerState, RunnerStatus};
+
+        let srv = UsageStubServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let origin = dir.path().join("origin.git");
+        let repo = dir.path().join("project");
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        std::fs::create_dir_all(&origin).unwrap();
+        run_git(&origin, &["init", "--bare", "--initial-branch=main"]);
+        run_git(
+            dir.path(),
+            &["clone", origin.to_str().unwrap(), repo.to_str().unwrap()],
+        );
+        std::fs::create_dir_all(repo.join("web")).unwrap();
+        std::fs::write(repo.join(".gitignore"), "/target\nweb/node_modules/\n").unwrap();
+        std::fs::write(repo.join("src.txt"), "main-v0\n").unwrap();
+        std::fs::write(repo.join("web/package.json"), "{\"name\":\"web\"}\n").unwrap();
+        std::fs::write(repo.join("web/bun.lock"), "{}\n").unwrap();
+        run_git(&repo, &["add", ".gitignore", "src.txt", "web"]);
+        run_git(&repo, &["commit", "-m", "init"]);
+        run_git(&repo, &["push", "-u", "origin", "main"]);
+
+        // Warm repo root `target/` to exercise initial `_baseline` bootstrap from repo root.
+        let repo_dep = repo
+            .join("target")
+            .join("debug")
+            .join("deps")
+            .join("libroot.rlib");
+        std::fs::create_dir_all(repo_dep.parent().unwrap()).unwrap();
+        std::fs::write(&repo_dep, b"repo-root-warm-v0").unwrap();
+
+        // Fake offline `bun` binary that creates `node_modules/.bin/vp`.
+        let fake_bun = dir.path().join("fake-bun");
+        std::fs::write(
+            &fake_bun,
+            "#!/bin/sh\nmkdir -p node_modules/.bin\nprintf '#!/bin/sh\\n' > node_modules/.bin/vp\nchmod +x node_modules/.bin/vp\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_bun, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let t0: Timestamp = "2026-12-25T12:00:00Z".parse().unwrap();
+        let t1 = t0 + TimeDelta::minutes(1);
+        let t2 = t0 + TimeDelta::minutes(2);
+        let t3 = t0 + TimeDelta::minutes(3);
+        let t4 = t0 + TimeDelta::minutes(4);
+        let board_slug: BoardSlug = "agent-board".parse().unwrap();
+        let task_a: TaskId = "agent-board-1043".parse().unwrap();
+        let task_b: TaskId = "agent-board-1044".parse().unwrap();
+        let task_c: TaskId = "agent-board-1045".parse().unwrap();
+        let repo_key = "github.com/org/agent-board".to_owned();
+        let slug = crate::worktree::repo_slug(Some(&repo_key), &repo);
+
+        let board_json = serde_json::json!({
+            "slug": board_slug,
+            "title": "Agent Board",
+            "goal": "",
+            "repos": [repo_key],
+            "status": "active",
+            "autopilot": true,
+            "coordinator": null,
+            "home_devices": ["test-mac"],
+            "counts": {
+                "open": 3,
+                "doing": 0,
+                "blocked": 0,
+                "review": 0,
+                "done": 0,
+                "dropped": 0,
+                "ready": 3,
+                "ready_auto": 3,
+            },
+            "open_asks": 0,
+            "created_at": t0.to_rfc3339(),
+            "updated_at": t0.to_rfc3339(),
+        });
+        srv.responses.lock().unwrap().insert(
+            ("GET".to_owned(), format!("/v1/boards/{board_slug}")),
+            (StatusCode::OK, board_json.clone()),
+        );
+        srv.responses.lock().unwrap().insert(
+            ("GET".to_owned(), "/v1/boards".to_owned()),
+            (StatusCode::OK, serde_json::json!([board_json])),
+        );
+        srv.responses.lock().unwrap().insert(
+            ("GET".to_owned(), "/v1/runs".to_owned()),
+            (StatusCode::OK, serde_json::json!([])),
+        );
+        srv.responses.lock().unwrap().insert(
+            ("POST".to_owned(), "/v1/agents/register".to_owned()),
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "id": "dispatch:test-mac",
+                    "device": "test-mac",
+                    "runtime": "antigravity",
+                    "role": "coordinator",
+                    "state": "running",
+                    "created_at": t0.to_rfc3339(),
+                    "updated_at": t0.to_rfc3339(),
+                }),
+            ),
+        );
+
+        let stub_task = |tid: &TaskId, status: &str| {
+            srv.responses.lock().unwrap().insert(
+                ("POST".to_owned(), format!("/v1/tasks/{tid}/notes")),
+                (
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "id": 1,
+                        "task": tid,
+                        "agent": "dispatch:test-mac",
+                        "kind": "note",
+                        "text": "started",
+                        "at": t0.to_rfc3339(),
+                    }),
+                ),
+            );
+            srv.responses.lock().unwrap().insert(
+                ("GET".to_owned(), format!("/v1/tasks/{tid}")),
+                (
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "task": {
+                            "id": tid,
+                            "board": board_slug,
+                            "parent": null,
+                            "title": format!("Task {tid}"),
+                            "body": "",
+                            "acceptance": "",
+                            "priority": "p1",
+                            "status": status,
+                            "blocked_reason": null,
+                            "owner": null,
+                            "owner_stale": false,
+                            "blockers": [],
+                            "ready": true,
+                            "auto": true,
+                            "repo": repo_key,
+                            "version": 1,
+                            "created_by": "t3:user",
+                            "created_at": t0.to_rfc3339(),
+                            "updated_at": t0.to_rfc3339(),
+                        },
+                        "notes": [],
+                        "evidence": [],
+                        "blocks": [],
+                        "children": [],
+                        "history": [],
+                    }),
+                ),
+            );
+        };
+
+        let stub_run_patch = |rid: &RunId, tid: &TaskId, runner: &str, at: Timestamp| {
+            srv.responses.lock().unwrap().insert(
+                ("PATCH".to_owned(), format!("/v1/runs/{rid}")),
+                (
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "id": rid,
+                        "board": board_slug,
+                        "task_id": tid,
+                        "device": "test-mac",
+                        "kind": "worker",
+                        "origin": "managed",
+                        "runner": runner,
+                        "state": "running",
+                        "cost_units": 2,
+                        "lease_expires_at": (at + TimeDelta::minutes(3)).to_rfc3339(),
+                        "created_at": at.to_rfc3339(),
+                        "updated_at": at.to_rfc3339(),
+                    }),
+                ),
+            );
+        };
+
+        let make_claimed = |rid: &RunId, tid: &TaskId, runner: &str, at: Timestamp| ClaimedRun {
+            run: board_proto::Run {
+                id: rid.clone(),
+                board: Some(board_slug.clone()),
+                task_id: Some(tid.clone()),
+                agent_id: None,
+                device: "test-mac".parse().unwrap(),
+                kind: RunKind::Worker,
+                origin: board_proto::RunOrigin::Managed,
+                runner: runner.to_owned(),
+                state: RunState::Leased,
+                cost_units: 2,
+                policy_version: None,
+                title: Some(format!("{rid} test")),
+                worktree_branch: None,
+                cwd: None,
+                attach_hint: None,
+                transcript_uri: None,
+                transcript_sha256: None,
+                conflict_locks: vec![],
+                outcome: None,
+                lease_expires_at: Some(at + TimeDelta::minutes(3)),
+                started_at: None,
+                ended_at: None,
+                created_at: at,
+                updated_at: at,
+            },
+            board: board_slug.clone(),
+            task_id: Some(tid.clone()),
+            tasks: vec![tid.clone()],
+            score: 1.0,
+            score_breakdown: board_proto::ScoreBreakdown::default(),
+            conflict_keys: vec![],
+            housekeeping_action: None,
+        };
+
+        let fake_acp = Arc::new(FakeRunner::new("acp"));
+        let mut cfg = Config {
+            dispatch_mode: DispatchMode::Pull,
+            ..Config::default()
+        };
+        cfg.projects.insert(repo_key.clone(), repo.clone());
+        let mut daemon = srv
+            .make_daemon(&home, cfg, UsageSource::Server)
+            .with_clock(Arc::new(move || t0));
+        daemon.t3 = Arc::new(T3Cli::locate(Some(Path::new("/nonexistent/t3-missing"))));
+        daemon.runners =
+            RunnerRegistry::new().with_runner(Arc::clone(&fake_acp) as Arc<dyn Runner>);
+        daemon.worktrees = daemon
+            .worktrees
+            .clone()
+            .with_test_copy_fallback()
+            .with_bun_bin(Some(fake_bun));
+
+        let mut merge_deferred = BTreeMap::new();
+
+        // Phase A: First ACP worker bootstraps `_baseline` from `repo/target` and receives BOTH
+        // CoW-seeded `target/` and pre-seeded `web/node_modules/.bin/vp` BEFORE spawn.
+        let run_a: RunId = "run-worker-a".parse().unwrap();
+        stub_task(&task_a, "open");
+        stub_run_patch(&run_a, &task_a, "acp", t0);
+        daemon
+            .execute_claimed_run(
+                make_claimed(&run_a, &task_a, "acp", t0),
+                t0,
+                &mut merge_deferred,
+            )
+            .await;
+        let spawn_a = fake_acp.spawns().pop().expect("worker A spawned");
+        assert_eq!(
+            std::fs::read(spawn_a.workdir.join("target/debug/deps/libroot.rlib")).unwrap(),
+            b"repo-root-warm-v0",
+            "ACP worker A must receive CoW-seeded target/ bootstrapped from repo root"
+        );
+        assert!(
+            spawn_a.workdir.join("web/node_modules/.bin/vp").is_file(),
+            "ACP worker A must receive pre-seeded web/node_modules"
+        );
+        assert!(
+            daemon
+                .worktrees
+                .worktree_is_git_clean(&spawn_a.workdir)
+                .await
+        );
+
+        // Phase B: Worker A writes a newer build artifact and finishes cleanly -> `_baseline`
+        // refreshes atomically before Worker A's worktree is removed.
+        std::fs::write(
+            spawn_a.workdir.join("target/debug/deps/libworker_a.rlib"),
+            b"worker-a-warm-v1",
+        )
+        .unwrap();
+        stub_task(&task_a, "review");
+        fake_acp.set_status(
+            &spawn_a.handle.native_id,
+            RunnerStatus {
+                state: RunnerState::Succeeded,
+                runnable: false,
+                busy: false,
+                runtime: Some(Runtime::Antigravity),
+                workdir: Some(spawn_a.workdir.clone()),
+                runs: Some(1),
+            },
+        );
+        daemon.renew_runs(t1).await.unwrap();
+        assert!(!spawn_a.workdir.exists());
+        assert_eq!(
+            std::fs::read(
+                daemon
+                    .worktrees
+                    .baseline_build_cache_slot(&slug)
+                    .join("target/debug/deps/libworker_a.rlib")
+            )
+            .unwrap(),
+            b"worker-a-warm-v1",
+            "clean completed worker must refresh rolling per-repo _baseline"
+        );
+
+        // Next ACP worker for a DIFFERENT task starts warm from the refreshed `_baseline`.
+        let run_b: RunId = "run-worker-b".parse().unwrap();
+        stub_task(&task_b, "open");
+        stub_run_patch(&run_b, &task_b, "acp", t2);
+        daemon
+            .execute_claimed_run(
+                make_claimed(&run_b, &task_b, "acp", t2),
+                t2,
+                &mut merge_deferred,
+            )
+            .await;
+        let spawn_b = fake_acp.spawns().pop().expect("worker B spawned");
+        assert_eq!(
+            std::fs::read(spawn_b.workdir.join("target/debug/deps/libworker_a.rlib")).unwrap(),
+            b"worker-a-warm-v1",
+            "ACP worker B for a different task must receive updated _baseline target/"
+        );
+
+        // Phase C: Dirty worker B finishes -> must NOT overwrite `_baseline`.
+        std::fs::write(
+            spawn_b.workdir.join("target/debug/deps/libdirty_b.rlib"),
+            b"dirty-should-not-promote",
+        )
+        .unwrap();
+        std::fs::write(spawn_b.workdir.join("src.txt"), "uncommitted-dirty-edit\n").unwrap();
+        stub_task(&task_b, "review");
+        fake_acp.set_status(
+            &spawn_b.handle.native_id,
+            RunnerStatus {
+                state: RunnerState::Succeeded,
+                runnable: false,
+                busy: false,
+                runtime: Some(Runtime::Antigravity),
+                workdir: Some(spawn_b.workdir.clone()),
+                runs: Some(1),
+            },
+        );
+        daemon.renew_runs(t3).await.unwrap();
+        assert!(
+            !daemon
+                .worktrees
+                .baseline_build_cache_slot(&slug)
+                .join("target/debug/deps/libdirty_b.rlib")
+                .exists(),
+            "dirty worker worktree must NOT overwrite _baseline"
+        );
+
+        // Phase D: Fresh T3 worker spawned via `execute_claimed_run` creates a real T3 git
+        // worktree (with no `target/` and no `web/node_modules`); the daemon discovers it via
+        // branch lookup, seeds both `target/` (CoW from `_baseline`) and `web/node_modules`,
+        // and records the resolved T3 worktree path in `managed_runs` and `local_runs`.
+        struct T3WorktreeSpawningRunner {
+            wt_path: PathBuf,
+        }
+        impl Runner for T3WorktreeSpawningRunner {
+            fn kind(&self) -> &'static str {
+                "t3"
+            }
+
+            fn spawn<'a>(
+                &'a self,
+                spec: &'a RunSpec,
+                workdir: &'a Path,
+            ) -> futures_util::future::BoxFuture<'a, Result<RunHandle>> {
+                let wt_path = self.wt_path.clone();
+                let wt = spec.worktree.clone();
+                Box::pin(async move {
+                    let wt = wt.expect("T3 worker spawn must pass NewWorktree");
+                    let out = std::process::Command::new("git")
+                        .args([
+                            "worktree",
+                            "add",
+                            "-b",
+                            &wt.branch,
+                            wt_path.to_str().unwrap(),
+                            &wt.base,
+                        ])
+                        .current_dir(workdir)
+                        .output()
+                        .unwrap();
+                    assert!(
+                        out.status.success(),
+                        "simulated T3 git worktree add failed: {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    Ok(RunHandle::new("t3", "thread-c").with_workdir(workdir))
+                })
+            }
+
+            fn send<'a>(
+                &'a self,
+                _handle: &'a RunHandle,
+                _msg: &'a crate::runner::SteerMessage,
+            ) -> futures_util::future::BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn status<'a>(
+                &'a self,
+                _handle: &'a RunHandle,
+            ) -> futures_util::future::BoxFuture<'a, Result<RunnerStatus>> {
+                Box::pin(async {
+                    Ok(RunnerStatus {
+                        state: RunnerState::Running,
+                        runnable: true,
+                        busy: true,
+                        runtime: Some(Runtime::Antigravity),
+                        workdir: None,
+                        runs: Some(1),
+                    })
+                })
+            }
+
+            fn cancel<'a>(
+                &'a self,
+                _handle: &'a RunHandle,
+                _reason: &'a str,
+            ) -> futures_util::future::BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn poll_events<'a>(
+                &'a self,
+                _handle: &'a RunHandle,
+                _after_seq: u64,
+            ) -> futures_util::future::BoxFuture<'a, Result<Vec<crate::runner::RunEvent>>>
+            {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+        }
+
+        let t3_wt = dir.path().join("t3-worker-c-wt");
+        daemon.runners = RunnerRegistry::new()
+            .with_runner(Arc::clone(&fake_acp) as Arc<dyn Runner>)
+            .with_runner(Arc::new(T3WorktreeSpawningRunner {
+                wt_path: t3_wt.clone(),
+            }) as Arc<dyn Runner>);
+
+        let run_c: RunId = "run-worker-c-t3".parse().unwrap();
+        stub_task(&task_c, "open");
+        stub_run_patch(&run_c, &task_c, "t3", t4);
+        daemon
+            .execute_claimed_run(
+                make_claimed(&run_c, &task_c, "t3", t4),
+                t4,
+                &mut merge_deferred,
+            )
+            .await;
+
+        assert_eq!(
+            std::fs::read(t3_wt.join("target/debug/deps/libworker_a.rlib")).unwrap(),
+            b"worker-a-warm-v1",
+            "T3 worker worktree must receive CoW-seeded target/ from _baseline"
+        );
+        assert!(
+            t3_wt.join("web/node_modules/.bin/vp").is_file(),
+            "T3 worker worktree must receive pre-seeded web/node_modules"
+        );
+        assert!(daemon.worktrees.worktree_is_git_clean(&t3_wt).await);
+        let managed_c = daemon
+            .state
+            .managed_runs
+            .get(&run_c)
+            .expect("T3 worker managed run persisted");
+        assert!(
+            managed_c
+                .worktree_path
+                .as_deref()
+                .is_some_and(|p| crate::worktree::same_path_paths(p, &t3_wt)),
+            "managed run should record resolved T3 worktree path, got {:?}",
+            managed_c.worktree_path
+        );
+        let local_c = daemon
+            .db
+            .get_local_run(run_c.as_str())
+            .unwrap()
+            .expect("T3 worker local_run persisted");
+        assert!(
+            local_c
+                .worktree_path
+                .as_deref()
+                .is_some_and(|p| crate::worktree::same_path_paths(p, &t3_wt)),
+            "local_run should record resolved T3 worktree path, got {:?}",
+            local_c.worktree_path
+        );
+
+        let events =
+            std::fs::read_to_string(home.state_dir().join("worktree-events.jsonl")).unwrap();
+        assert!(
+            events.contains("\"action\":\"build_cache_baseline_refreshed\"")
+                && events.contains("\"action\":\"build_cache_baseline_skipped\"")
+                && events.contains("\"action\":\"build_cache_seeded\"")
+                && events.contains("\"role\":\"worker\"")
+                && events.contains("\"action\":\"bun_deps_seeded\""),
+            "expected baseline + worker + bun Trail Rule events: {events}"
         );
     }
 
