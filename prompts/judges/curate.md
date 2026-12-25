@@ -19,8 +19,10 @@ Execute ALL FOUR steps in one run via `board` CLI (chain independent calls with 
    bar, and 14d `λ/μ`. First record a `decision` note starting `verdict:` (`accept`,
    `merge <id>`, or `decline` + concise reason; also note linked feedback items).
    - **Accept** (1 accept for routine `xs`/`s`/`m`; `size l`, security, irreversible, or
-     cross-repo need 2 accepts—note your first and leave `--auto false`):
-     `board update <id> --auto true --priority <p1|p2|p3> --size <xs|s|m|l>`.
+     cross-repo need 2 accepts—note your first and leave pending):
+     `board update <id> --auto true --priority <p1|p2|p3> --size <xs|s|m|l>`, or
+     `board update <id> --proposal false --priority <p1|p2|p3> --size <xs|s|m|l>` for
+     user-owned `auto=false` work.
    - **Cool to Icebox** when valid but low-ROI / overloaded (`λ > μ`): accept and cool
      instead of dropping so it stays searchable and auto-revives on recurrence:
      `board update <id> --auto true --priority p3 --cool`.

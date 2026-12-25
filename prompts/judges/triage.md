@@ -23,8 +23,8 @@ re-call `task_show` unless omitted), choose one resolution, act, then resolve.
     acceptance checks ending with "the fix is deployed or installed where agents use it".
     Resolve `--routed <new id>`.
   - **Proposal (ONLY for `size l`, security, irreversible, or cross-repo changes)**:
-    `board add` with `--origin feedback --size <size> --auto false` and body starting
-    `Proposal:` (gated for `Verdict`/`Curate`), same citations and checks. Resolve
+    `board add` with `--origin feedback --size <size> --auto false --proposal=true` and body
+    starting `Proposal:` (gated for `Verdict`/`Curate`), same citations and checks. Resolve
     `--routed <new id>`.
 - **forwarded**: setup has its own channel (e.g. a skill's `references/feedback.md`). File
   there; `--forwarded` names where.

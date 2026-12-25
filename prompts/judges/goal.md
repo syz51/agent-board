@@ -26,9 +26,10 @@ dispatcher starts you when nothing ready is marked `auto` and nothing is in prog
    (one independent defect/change per proposal), cites exact verified evidence (`file:line`,
    DDL, or targeted command), has observable acceptance checks, and duplicates no open or
    done task (check the pre-packed lists first; use `board ls --board <slug> --search` only
-   when unsure). File each as a proposal (`board add` / `task_add` with `auto=false`, a body
-   starting `Proposal:` with the problem, the evidence, the change and its size S, M or L,
-   and a priority). Verdict judges review them; only accepted ones become `auto`.
+   when unsure). File each as a proposal (`board add --proposal=true --auto false` /
+   `task_add` with `proposal=true`, `auto=false`, a body starting `Proposal:` with the
+   problem, the evidence, the change and its size S, M or L, and a priority). Verdict judges
+   review them; only accepted ones become `auto`.
 5. Work that needs a decision only the user can make is filed too: a change of goal or
    product direction, spending, anything outside the goal. Ask about it and set it
    `blocked` until the answer.
