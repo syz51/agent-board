@@ -7911,3 +7911,72 @@ fn task_id_commands_accept_matching_board_and_reject_mismatch_locally() {
         e.stub.requests()
     );
 }
+
+#[test]
+fn add_and_update_accept_hyphen_prefixed_free_text_option_values() {
+    let e = env();
+    let updated = task_fixture("factory-12", "- Updated title");
+    let detail = TaskDetail {
+        task: task_fixture("factory-12", "Add bullets"),
+        notes: vec![],
+        evidence: vec![],
+        blocks: vec![],
+        children: vec![],
+        child_tasks: vec![],
+        history: vec![],
+        handles: std::collections::BTreeMap::new(),
+        asks: vec![],
+    };
+    e.stub
+        .on("POST /v1/tasks", task_fixture("factory-12", "Add bullets"));
+    e.stub.on("GET /v1/tasks/factory-12", &detail);
+    e.stub.on("PATCH /v1/tasks/factory-12", &updated);
+
+    let body = "- first bullet\n- second bullet";
+    let accept = "- check 1\n- check 2";
+    let out = e.run(&[
+        "add",
+        "Add bullets",
+        "--board",
+        "factory",
+        "--body",
+        body,
+        "--accept",
+        accept,
+        "--priority",
+        "p2",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    let reqs = e.stub.requests_to("POST /v1/tasks");
+    assert_eq!(reqs.len(), 1);
+    let sent = &reqs[0].body;
+    assert_eq!(sent["title"], "Add bullets");
+    assert_eq!(sent["body"], body);
+    assert_eq!(sent["acceptance"], accept);
+
+    let reason = "- waiting on upstream\n- revisit after merge";
+    let out = e.run(&[
+        "update",
+        "factory-12",
+        "--title",
+        "- Updated title",
+        "--body",
+        "--flag-like body",
+        "--accept",
+        "- updated check",
+        "--status",
+        "blocked",
+        "--reason",
+        reason,
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    let reqs = e.stub.requests_to("PATCH /v1/tasks/factory-12");
+    assert_eq!(reqs.len(), 1);
+    let sent = &reqs[0].body;
+    assert_eq!(sent["title"], "- Updated title");
+    assert_eq!(sent["body"], "--flag-like body");
+    assert_eq!(sent["acceptance"], "- updated check");
+    assert_eq!(sent["blocked_reason"], reason);
+}
