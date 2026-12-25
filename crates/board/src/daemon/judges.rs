@@ -1808,6 +1808,7 @@ pub(crate) fn noted_pr_none(detail: &TaskDetail, repos: &[String]) -> bool {
 /// The branch the dispatcher last gave a worker for `detail`'s task, from its worker-start
 /// note. Returns `Some(None)` when the newest dispatcher start note ran in-place without a
 /// branch, and `None` when no dispatcher start note exists.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn noted_worker_branch(detail: &TaskDetail) -> Option<Option<String>> {
     for note in detail.notes.iter().rev() {
         if note.agent.source() != AgentSource::Dispatch {
@@ -1825,6 +1826,60 @@ pub(crate) fn noted_worker_branch(detail: &TaskDetail) -> Option<Option<String>>
         }
     }
     None
+}
+
+/// All distinct valid branches the dispatcher previously gave workers for `detail`'s task,
+/// newest first. Returns `Some(vec![])` when the newest dispatcher start note ran in-place
+/// (no branch), and `None` when no dispatcher start note exists.
+///
+/// Collecting every noted branch (not only the single newest note) ensures that if an earlier
+/// orphaned worker pushed commits on a timestamped branch `task/<id>-<ts1>` and a later retry
+/// died before pushing `task/<id>-<ts2>`, resuming still discovers `task/<id>-<ts1>`.
+pub(crate) fn noted_worker_branches(detail: &TaskDetail) -> Option<Vec<String>> {
+    let mut found_any_start_note = false;
+    let mut branches = Vec::new();
+    let mut seen = BTreeSet::new();
+    for note in detail.notes.iter().rev() {
+        if note.agent.source() != AgentSource::Dispatch {
+            continue;
+        }
+        if let Some(rest) = note.text.strip_prefix(WORKER_NOTE_BRANCH) {
+            found_any_start_note = true;
+            if let Some((b, _)) = rest.split_once(": ") {
+                let branch = b.trim();
+                if crate::worktree::valid_branch_name(branch) && seen.insert(branch.to_owned()) {
+                    branches.push(branch.to_owned());
+                }
+            }
+            continue;
+        }
+        if let Some(rest) = note.text.strip_prefix(super::FORCED_SHUTDOWN_TRAIL_PREFIX) {
+            if let Some(after_worker) = rest.strip_prefix(" in-flight managed worker run ") {
+                let header = after_worker
+                    .split_once(" -> ")
+                    .map_or(after_worker, |(head, _)| head);
+                if let Some((_, after)) = header.split_once(" on branch `")
+                    && let Some((b, _)) = after.split_once('`')
+                {
+                    let branch = b.trim();
+                    if crate::worktree::valid_branch_name(branch) {
+                        found_any_start_note = true;
+                        if seen.insert(branch.to_owned()) {
+                            branches.push(branch.to_owned());
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if note.text.starts_with(WORKER_NOTE_IN_PLACE) {
+            if !found_any_start_note {
+                return Some(Vec::new());
+            }
+            found_any_start_note = true;
+        }
+    }
+    found_any_start_note.then_some(branches)
 }
 
 /// When `detail`'s task last moved into `review`: its newest `task_updated` event moving to
@@ -5901,21 +5956,132 @@ mod tests {
             noted_worker_branch(&d),
             Some(Some("task/factory-7-20261113-083000".to_owned()))
         );
+        assert_eq!(
+            noted_worker_branches(&d),
+            Some(vec![
+                "task/factory-7-20261113-083000".to_owned(),
+                "task/factory-7".to_owned(),
+            ])
+        );
 
-        // An in-place dispatcher start stops scanning so an older branch is not reused.
-        let in_place = note(
+        // Forced-shutdown Trail Rule notes naming a branch are also recovered newest-first.
+        let trail = note(
             4,
             "dispatch:mac",
             NoteKind::Note,
-            "note: the dispatcher started a worker for this task: https://t3.example.test/threads/4",
+            "trail: forced shutdown interrupted in-flight managed worker run run-1 on branch `task/factory-7-20261113-090000` -> preempted on mac",
             "2026-11-13T09:00:00Z",
         );
-        let d = detail(vec![first, second, in_place], serde_json::json!([]));
-        assert_eq!(noted_worker_branch(&d), Some(None));
+        let d_trail = detail(
+            vec![first.clone(), second.clone(), trail],
+            serde_json::json!([]),
+        );
+        assert_eq!(
+            noted_worker_branches(&d_trail),
+            Some(vec![
+                "task/factory-7-20261113-090000".to_owned(),
+                "task/factory-7-20261113-083000".to_owned(),
+                "task/factory-7".to_owned(),
+            ])
+        );
+
+        // Non-worker forced-shutdown notes (e.g. review runs on review/* branches) are ignored
+        // so they neither pollute worker resume candidates nor suppress origin/task/<id> fallback.
+        let review_trail = note(
+            5,
+            "dispatch:mac",
+            NoteKind::Note,
+            "trail: forced shutdown interrupted in-flight managed review run run-2 on branch `review/factory-7` -> preempted on mac",
+            "2026-11-13T09:05:00Z",
+        );
+        let d_review_trail = detail(
+            vec![first.clone(), second.clone(), review_trail.clone()],
+            serde_json::json!([]),
+        );
+        assert_eq!(
+            noted_worker_branches(&d_review_trail),
+            Some(vec![
+                "task/factory-7-20261113-083000".to_owned(),
+                "task/factory-7".to_owned(),
+            ])
+        );
+        assert_eq!(
+            noted_worker_branches(&detail(vec![review_trail], serde_json::json!([]))),
+            None
+        );
+
+        // Non-worker forced-shutdown notes without a branch (verdict/merge/in-place review)
+        // must return None rather than Some(vec![]) so canonical origin/task/<id> fallback runs.
+        let verdict_trail = note(
+            6,
+            "dispatch:mac",
+            NoteKind::Note,
+            "trail: forced shutdown interrupted in-flight managed verdict run run-3 -> preempted on mac",
+            "2026-11-13T09:10:00Z",
+        );
+        let merge_trail = note(
+            7,
+            "dispatch:mac",
+            NoteKind::Note,
+            "trail: forced shutdown interrupted in-flight managed merge run run-4 -> preempted on mac",
+            "2026-11-13T09:11:00Z",
+        );
+        let in_place_review_trail = note(
+            8,
+            "dispatch:mac",
+            NoteKind::Note,
+            "trail: forced shutdown interrupted in-flight managed review run run-5 -> preempted on mac",
+            "2026-11-13T09:12:00Z",
+        );
+        assert_eq!(
+            noted_worker_branches(&detail(
+                vec![verdict_trail, merge_trail, in_place_review_trail],
+                serde_json::json!([]),
+            )),
+            None
+        );
+
+        // An in-place dispatcher start stops scanning so an older branch is not reused,
+        // even when followed by a branchless forced-shutdown worker trail note (and ignoring
+        // any `on branch ...` text in the trailing reason after ` -> `).
+        let in_place = note(
+            9,
+            "dispatch:mac",
+            NoteKind::Note,
+            "note: the dispatcher started a worker for this task: https://t3.example.test/threads/4",
+            "2026-11-13T09:15:00Z",
+        );
+        let branchless_worker_trail = note(
+            10,
+            "dispatch:mac",
+            NoteKind::Note,
+            "trail: forced shutdown interrupted in-flight managed worker run run-6 -> preempted on mac: saw on branch `task/bogus`",
+            "2026-11-13T09:20:00Z",
+        );
+        let d_in_place = detail(
+            vec![first.clone(), second.clone(), in_place.clone()],
+            serde_json::json!([]),
+        );
+        assert_eq!(noted_worker_branch(&d_in_place), Some(None));
+        assert_eq!(noted_worker_branches(&d_in_place), Some(vec![]));
+
+        let d_in_place_interrupted = detail(
+            vec![first, second, in_place, branchless_worker_trail.clone()],
+            serde_json::json!([]),
+        );
+        assert_eq!(noted_worker_branches(&d_in_place_interrupted), Some(vec![]));
+        assert_eq!(
+            noted_worker_branches(&detail(
+                vec![branchless_worker_trail],
+                serde_json::json!([])
+            )),
+            None
+        );
 
         // Without any dispatcher start note: None.
         let d = detail(vec![], serde_json::json!([]));
         assert_eq!(noted_worker_branch(&d), None);
+        assert_eq!(noted_worker_branches(&d), None);
     }
 
     #[test]

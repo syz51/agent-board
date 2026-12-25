@@ -160,6 +160,18 @@ pub trait Gh: Send + Sync {
     ) -> BoxFuture<'a, Result<Vec<String>>> {
         Box::pin(async { Ok(Vec::new()) })
     }
+
+    /// Finds the newest open pull request in `project`'s repository whose head branch is
+    /// `head_branch` (`gh pr list --head <branch> --state open --limit 1 --json ...`), if any.
+    /// Used when resuming a worker on an existing remote task branch whose draft/open PR was
+    /// not yet noted on the board.
+    fn find_open_pr_for_branch<'a>(
+        &'a self,
+        _project: &'a Path,
+        _head_branch: &'a str,
+    ) -> BoxFuture<'a, Result<Option<PullRequest>>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 /// The fields [`parse_pull_request`] reads.
@@ -575,6 +587,48 @@ impl Gh for GhCli {
             Ok(parse_workflow_run_shas(&value))
         })
     }
+
+    fn find_open_pr_for_branch<'a>(
+        &'a self,
+        project: &'a Path,
+        head_branch: &'a str,
+    ) -> BoxFuture<'a, Result<Option<PullRequest>>> {
+        Box::pin(async move {
+            let head_branch = head_branch.trim();
+            if head_branch.is_empty() {
+                return Ok(None);
+            }
+            let args = [
+                "pr",
+                "list",
+                "--head",
+                head_branch,
+                "--state",
+                "open",
+                "--limit",
+                "1",
+                "--json",
+                VIEW_FIELDS,
+            ];
+            let (ok, stdout, stderr) = self.run(project, &args).await?;
+            if !ok {
+                bail!("gh pr list --head {head_branch} failed: {}", stderr.trim());
+            }
+            let value: Value = serde_json::from_str(&stdout).context("gh pr list JSON")?;
+            parse_pull_request_list(&value)
+        })
+    }
+}
+
+/// Parses `gh pr list --json <VIEW_FIELDS>` JSON array, returning the first pull request if any.
+pub fn parse_pull_request_list(value: &Value) -> Result<Option<PullRequest>> {
+    let arr = value
+        .as_array()
+        .context("gh pr list JSON must be an array")?;
+    let Some(first) = arr.first() else {
+        return Ok(None);
+    };
+    parse_pull_request(first).map(Some)
 }
 
 /// Parses GitHub REST `GET /repos/{owner}/{repo}/actions/workflows/{file}/runs` JSON into
@@ -3319,5 +3373,31 @@ exit 1
         }));
         assert_eq!(parsed, vec![sha1.to_owned(), sha2.to_owned()]);
         assert!(parse_workflow_run_shas(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn parse_pull_request_list_parses_draft_pr_and_handles_empty_array() {
+        assert_eq!(parse_pull_request_list(&json!([])).unwrap(), None);
+        let pr = parse_pull_request_list(&json!([{
+            "url": "https://github.com/syz51/agent-board/pull/555",
+            "state": "OPEN",
+            "isDraft": true,
+            "baseRefName": "main",
+            "headRefName": "task/agent-board-1040",
+            "headRefOid": "1111111111111111111111111111111111111111",
+            "isCrossRepository": false,
+            "mergeCommit": null,
+            "mergeStateStatus": "DRAFT",
+            "mergeable": "MERGEABLE",
+            "reviewDecision": "",
+            "statusCheckRollup": []
+        }]))
+        .unwrap()
+        .expect("expected draft PR");
+        assert_eq!(pr.url, "https://github.com/syz51/agent-board/pull/555");
+        assert_eq!(pr.state, PrState::Open);
+        assert!(pr.draft);
+        assert_eq!(pr.head_ref, "task/agent-board-1040");
+        assert_eq!(pr.head_oid, "1111111111111111111111111111111111111111");
     }
 }
