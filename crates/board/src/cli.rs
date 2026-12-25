@@ -1088,7 +1088,8 @@ pub struct LsArgs {
     #[arg(long)]
     board: Option<BoardSlug>,
     /// Only tasks with one of these statuses. Accepts comma-separated lists or repeated
-    /// flags (`--status open,doing,blocked`); use `--open` to list all non-closed statuses.
+    /// flags (`--status open,doing,blocked`); use `--open` to list all non-closed statuses
+    /// or `--done` for done tasks.
     #[arg(long, value_delimiter = ',', value_parser = enum_arg::<TaskStatus>())]
     status: Vec<TaskStatus>,
     #[arg(long)]
@@ -1099,6 +1100,9 @@ pub struct LsArgs {
     /// Leave out the done and dropped tasks.
     #[arg(long, conflicts_with = "status")]
     open: bool,
+    /// Only done tasks (shorthand for `--status done`).
+    #[arg(long, conflicts_with_all = ["open", "status"])]
+    done: bool,
     /// List Icebox (cooled) tasks instead of active ones.
     #[arg(long)]
     icebox: bool,
@@ -2236,10 +2240,15 @@ async fn dispatch(cli: Cli) -> Result<()> {
             ops::status(&ctx()?, board, detailed, chrono::Utc::now()).await?
         }
         Command::Ls(a) => {
+            let statuses = if a.done {
+                vec![TaskStatus::Done]
+            } else {
+                a.status
+            };
             let query = TaskQuery {
                 board: a.board,
                 status: None,
-                statuses: a.status,
+                statuses,
                 owner: a.owner,
                 ready: a.ready.then_some(true),
                 proposal: a.proposals.then_some(true),
@@ -4704,6 +4713,65 @@ mod tests {
         // `--board` stays off the top-level options (not every subcommand uses it).
         assert!(
             Cli::try_parse_from(["board", "--board", "factory", "show", "factory-12"]).is_err()
+        );
+    }
+
+    #[test]
+    fn ls_done_parses_and_conflicts_with_open_and_status() {
+        for argv in [
+            &["board", "ls", "--done"][..],
+            &["board", "list", "--done", "--board", "factory"],
+        ] {
+            let cli = Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            let Command::Ls(ls) = cli.command else {
+                panic!("expected ls");
+            };
+            assert!(ls.done, "{argv:?}");
+            assert!(!ls.open, "{argv:?}");
+            assert!(ls.status.is_empty(), "{argv:?}");
+        }
+
+        for (bad, expected_a, expected_b) in [
+            (&["board", "ls", "--done", "--open"][..], "--done", "--open"),
+            (&["board", "ls", "--open", "--done"], "--open", "--done"),
+            (
+                &["board", "ls", "--done", "--status", "done"],
+                "--done",
+                "--status",
+            ),
+            (
+                &["board", "ls", "--status", "done", "--done"],
+                "--status",
+                "--done",
+            ),
+            (
+                &["board", "ls", "--done", "--status", "open,doing"],
+                "--done",
+                "--status",
+            ),
+            (
+                &["board", "ls", "--status", "open,doing", "--done"],
+                "--status",
+                "--done",
+            ),
+        ] {
+            let err = Cli::try_parse_from(bad).unwrap_err().to_string();
+            assert!(
+                err.contains("cannot be used with")
+                    && err.contains(expected_a)
+                    && err.contains(expected_b),
+                "{bad:?}: {err}"
+            );
+        }
+
+        let mut cmd = command();
+        let help = cmd
+            .try_get_matches_from_mut(["board", "ls", "--help"])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            help.contains("--done") && help.contains("--status done"),
+            "{help}"
         );
     }
 
