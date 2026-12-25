@@ -471,11 +471,30 @@ pub(crate) fn format_compact_duration(d: Duration) -> String {
 
 #[cfg(test)]
 pub(crate) mod test_capture {
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, OnceLock};
 
     use tracing::Level;
     use tracing::field::{Field, Visit};
     use tracing_subscriber::layer::{Context, Layer, SubscriberExt as _};
+
+    /// Keeps two inert `tracing::Dispatch` handles alive for the lifetime of the test process so
+    /// `tracing-core` never enables its `DISPATCHERS.has_just_one` single-dispatcher fast path.
+    ///
+    /// When `has_just_one` is `true` and the sole live dispatcher is a thread-local scoped
+    /// subscriber (`.with_subscriber(...)` or `tracing::subscriber::with_default(...)`), a
+    /// parallel test thread with no subscriber that hits an unregistered callsite evaluates
+    /// `Rebuilder::JustOne` against its own `NoSubscriber` and caches `Interest::never()`
+    /// globally on that callsite — silently dropping events on the capturing thread until some
+    /// later `Dispatch::new` happens to rebuild the callsite interest cache.
+    fn disable_single_dispatcher_fast_path() {
+        static ANCHORS: OnceLock<[tracing::Dispatch; 2]> = OnceLock::new();
+        let _ = ANCHORS.get_or_init(|| {
+            [
+                tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()),
+                tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()),
+            ]
+        });
+    }
 
     #[derive(Debug, Clone)]
     pub struct CapturedEvent {
@@ -490,6 +509,7 @@ pub(crate) mod test_capture {
 
     impl LogCapture {
         pub fn new() -> (Self, impl tracing::Subscriber + Send + Sync) {
+            disable_single_dispatcher_fast_path();
             let capture = Self::default();
             let subscriber = tracing_subscriber::registry().with(CaptureLayer {
                 events: Arc::clone(&capture.events),
@@ -748,5 +768,25 @@ mod tests {
         assert_eq!(format_compact_duration(Duration::from_secs(7200)), "2h");
         assert_eq!(format_compact_duration(Duration::from_secs(7500)), "2h5m");
         assert_eq!(format_compact_duration(Duration::from_secs(7505)), "2h5m5s");
+    }
+
+    #[test]
+    fn log_capture_receives_events_from_callsite_first_registered_on_unsubscribed_thread() {
+        fn emit_unique_warn() {
+            tracing::warn!("reachability log_capture concurrent callsite registration probe");
+        }
+
+        let (capture, subscriber) = test_capture::LogCapture::new();
+        tracing::subscriber::with_default(subscriber, || {
+            // Simulate another parallel test thread with no subscriber hitting a fresh
+            // tracing callsite before this thread reaches it.
+            std::thread::spawn(emit_unique_warn).join().unwrap();
+            emit_unique_warn();
+        });
+
+        assert_eq!(
+            capture.messages_at(Level::WARN),
+            vec!["reachability log_capture concurrent callsite registration probe".to_owned()]
+        );
     }
 }

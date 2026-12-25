@@ -28,13 +28,31 @@ use tracing::instrument::WithSubscriber as _;
 use crate::client::{Client, is_endpoint_unsupported, is_unreachable};
 use crate::config::{Config, Home, SchedulesConfig, TelemetryConfig};
 use crate::daemon::Shutdown;
-use crate::daemon::reachability::{ReachabilityLoop, ServerReachability};
+use crate::daemon::reachability::{ReachabilityLoop, ServerReachability, format_compact_duration};
+use crate::runner::Clock;
 
 /// Default per-command timeout for external host probes (`docker`, `tailscale`, `systemctl`,
 /// `launchctl`, `plutil`, `df`, `sysctl`, `vm_stat`, `crontab`, `journalctl`, and
 /// user-configured `version_probes`). Leaves comfortable headroom inside the 8s
 /// `host.report_now` (`POST /v1/health/refresh`) RPC deadline.
 const PROBE_CMD_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Default initial backoff after the first periodic `tailscale status --json` timeout (1 minute).
+const TAILSCALE_TIMEOUT_INITIAL_BACKOFF: Duration = Duration::from_secs(60);
+
+/// Default maximum backoff for consecutive periodic `tailscale status --json` timeouts (15 minutes).
+const TAILSCALE_TIMEOUT_MAX_BACKOFF: Duration = Duration::from_secs(15 * 60);
+
+/// Default minimum interval between periodic `tailscale status --json` timeout summary `WARN` logs
+/// (15 minutes), matching `UNREACHABLE_SUMMARY_EVERY`.
+const TAILSCALE_TIMEOUT_SUMMARY_EVERY: Duration = Duration::from_secs(15 * 60);
+
+const TAILSCALE_PROBE_ARGS: &[&str] = &["status", "--json"];
+const TAILSCALE_MACOS_APP_BIN: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
+const DEFAULT_TAILSCALE_CANDIDATES: &[(&str, &[&str])] = &[
+    ("tailscale", TAILSCALE_PROBE_ARGS),
+    (TAILSCALE_MACOS_APP_BIN, TAILSCALE_PROBE_ARGS),
+];
 
 /// Maximum time to wait for a `SIGKILL`'d probe child to be reaped before falling back to
 /// Tokio's background `kill_on_drop` reaper.
@@ -126,6 +144,16 @@ async fn collect_with_timeout(
     now: Timestamp,
     cmd_timeout: Duration,
 ) -> CollectedHostReport {
+    collect_with_options(telemetry, schedules, now, cmd_timeout, None).await
+}
+
+async fn collect_with_options(
+    telemetry: Option<&TelemetryConfig>,
+    schedules: Option<&SchedulesConfig>,
+    now: Timestamp,
+    cmd_timeout: Duration,
+    tailscale_runtime: Option<TailscaleProbeRuntime<'_>>,
+) -> CollectedHostReport {
     let tel = telemetry.cloned().unwrap_or_default();
     let active_schedules = schedules.filter(|sc| sc.enabled);
 
@@ -139,7 +167,7 @@ async fn collect_with_timeout(
     };
     let network_fut = async {
         if tel.tailscale {
-            collect_tailscale_status(cmd_timeout).await
+            collect_tailscale_status_with_runtime(cmd_timeout, tailscale_runtime).await
         } else {
             None
         }
@@ -292,7 +320,16 @@ pub async fn collect_and_push(
     schedules: Option<&SchedulesConfig>,
 ) -> Result<ReportPushSummary> {
     let collected = collect(telemetry, schedules, Utc::now()).await;
+    push_collected_report(client, host, telemetry, schedules, collected).await
+}
 
+async fn push_collected_report(
+    client: &Client,
+    host: &DeviceName,
+    telemetry: Option<&TelemetryConfig>,
+    schedules: Option<&SchedulesConfig>,
+    collected: CollectedHostReport,
+) -> Result<ReportPushSummary> {
     let push_health = telemetry.is_some_and(|t| t.enabled) || schedules.is_none_or(|s| !s.enabled);
     let health_fut = async {
         if push_health {
@@ -327,6 +364,308 @@ pub async fn collect_and_push(
     })
 }
 
+/// Configurable timing parameters for periodic `tailscale status --json` timeout backoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TailscaleBackoffPolicy {
+    initial_backoff: Duration,
+    max_backoff: Duration,
+    summary_every: Duration,
+}
+
+impl Default for TailscaleBackoffPolicy {
+    fn default() -> Self {
+        Self {
+            initial_backoff: TAILSCALE_TIMEOUT_INITIAL_BACKOFF,
+            max_backoff: TAILSCALE_TIMEOUT_MAX_BACKOFF,
+            summary_every: TAILSCALE_TIMEOUT_SUMMARY_EVERY,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TailscaleTimeoutLogAction {
+    /// First consecutive timeout: emit the initial `WARN`.
+    InitialWarn,
+    /// Periodic summary window elapsed while still timing out: emit a summary `WARN`.
+    SummaryWarn {
+        outage_for: Duration,
+        consecutive_timeouts: u64,
+        suppressed_since_last_warn: u64,
+        total_suppressed: u64,
+        skipped_ticks: u64,
+    },
+    /// Suppressed repeat timeout: emit `DEBUG` only.
+    SuppressedDebug {
+        consecutive_timeouts: u64,
+        suppressed_since_last_warn: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TailscaleTimeoutDecision {
+    action: TailscaleTimeoutLogAction,
+    wait: Duration,
+}
+
+#[derive(Debug, Clone)]
+struct TailscaleTimeoutState {
+    since: Timestamp,
+    last_warn_at: Timestamp,
+    recorded_at: Timestamp,
+    next_attempt_at: Timestamp,
+    delay: Duration,
+    consecutive_timeouts: u64,
+    suppressed_since_last_warn: u64,
+    total_suppressed: u64,
+    skipped_ticks: u64,
+}
+
+/// Per-loop backoff and WARN-rate-limit state for periodic `tailscale status --json` probes.
+#[derive(Debug, Clone)]
+struct TailscaleProbeBackoff {
+    policy: TailscaleBackoffPolicy,
+    state: Option<TailscaleTimeoutState>,
+}
+
+impl TailscaleProbeBackoff {
+    fn new(policy: TailscaleBackoffPolicy) -> Self {
+        Self {
+            policy,
+            state: None,
+        }
+    }
+
+    fn should_attempt(&self, now: Timestamp) -> bool {
+        match &self.state {
+            None => true,
+            // If the clock steps backward before `recorded_at`, do not stall probing.
+            Some(st) => now >= st.next_attempt_at || now < st.recorded_at,
+        }
+    }
+
+    fn record_skipped(&mut self) -> (u64, u64) {
+        if let Some(st) = self.state.as_mut() {
+            st.skipped_ticks = st.skipped_ticks.saturating_add(1);
+            (st.skipped_ticks, st.consecutive_timeouts)
+        } else {
+            (0, 0)
+        }
+    }
+
+    fn clear(&mut self) {
+        self.state = None;
+    }
+
+    fn record_timeout(&mut self, now: Timestamp) -> TailscaleTimeoutDecision {
+        let max = self.policy.max_backoff.max(self.policy.initial_backoff);
+        let summary_delta = TimeDelta::from_std(self.policy.summary_every)
+            .unwrap_or_else(|_| TimeDelta::minutes(15));
+
+        match self.state.as_mut() {
+            None => {
+                let wait = self.policy.initial_backoff.min(max);
+                let wait_delta =
+                    TimeDelta::from_std(wait).unwrap_or_else(|_| TimeDelta::seconds(60));
+                self.state = Some(TailscaleTimeoutState {
+                    since: now,
+                    last_warn_at: now,
+                    recorded_at: now,
+                    next_attempt_at: now + wait_delta,
+                    delay: wait,
+                    consecutive_timeouts: 1,
+                    suppressed_since_last_warn: 0,
+                    total_suppressed: 0,
+                    skipped_ticks: 0,
+                });
+                TailscaleTimeoutDecision {
+                    action: TailscaleTimeoutLogAction::InitialWarn,
+                    wait,
+                }
+            }
+            Some(st) => {
+                if now < st.since {
+                    st.since = now;
+                }
+                let wait = st.delay.saturating_mul(2).min(max);
+                let wait_delta =
+                    TimeDelta::from_std(wait).unwrap_or_else(|_| TimeDelta::minutes(15));
+                st.delay = wait;
+                st.recorded_at = now;
+                st.next_attempt_at = now + wait_delta;
+                st.consecutive_timeouts = st.consecutive_timeouts.saturating_add(1);
+
+                let summary_due = now >= st.last_warn_at + summary_delta || now < st.last_warn_at;
+                let action = if summary_due {
+                    let outage_for = (now - st.since).to_std().unwrap_or(Duration::ZERO);
+                    let suppressed_since_last_warn = st.suppressed_since_last_warn;
+                    let total_suppressed = st.total_suppressed;
+                    let consecutive_timeouts = st.consecutive_timeouts;
+                    let skipped_ticks = st.skipped_ticks;
+                    st.suppressed_since_last_warn = 0;
+                    st.last_warn_at = now;
+                    TailscaleTimeoutLogAction::SummaryWarn {
+                        outage_for,
+                        consecutive_timeouts,
+                        suppressed_since_last_warn,
+                        total_suppressed,
+                        skipped_ticks,
+                    }
+                } else {
+                    st.suppressed_since_last_warn = st.suppressed_since_last_warn.saturating_add(1);
+                    st.total_suppressed = st.total_suppressed.saturating_add(1);
+                    TailscaleTimeoutLogAction::SuppressedDebug {
+                        consecutive_timeouts: st.consecutive_timeouts,
+                        suppressed_since_last_warn: st.suppressed_since_last_warn,
+                    }
+                };
+                TailscaleTimeoutDecision { action, wait }
+            }
+        }
+    }
+
+    fn record_timeout_and_log(
+        &mut self,
+        bin: &str,
+        args: &[&str],
+        timeout: Duration,
+        now: Timestamp,
+    ) -> TailscaleTimeoutDecision {
+        let decision = self.record_timeout(now);
+        let redacted_args = redact_secrets(&args.join(" "));
+        let timeout_ms = timeout.as_millis() as u64;
+        match &decision.action {
+            TailscaleTimeoutLogAction::InitialWarn => {
+                tracing::warn!(
+                    bin,
+                    args = %redacted_args,
+                    timeout_ms,
+                    "host probe subprocess timed out; killing and reaping process (backing off periodic tailscale probes for {}; suppressing repeated timeout warnings with {} periodic summaries)",
+                    format_compact_duration(decision.wait),
+                    format_compact_duration(self.policy.summary_every),
+                );
+            }
+            TailscaleTimeoutLogAction::SummaryWarn {
+                outage_for,
+                consecutive_timeouts,
+                suppressed_since_last_warn,
+                total_suppressed,
+                skipped_ticks,
+            } => {
+                tracing::warn!(
+                    bin,
+                    args = %redacted_args,
+                    timeout_ms,
+                    "periodic tailscale probe still timing out for {} ({consecutive_timeouts} consecutive timeouts, {suppressed_since_last_warn} warnings suppressed since last summary, {total_suppressed} total suppressed, {skipped_ticks} ticks skipped; next retry in {})",
+                    format_compact_duration(*outage_for),
+                    format_compact_duration(decision.wait),
+                );
+            }
+            TailscaleTimeoutLogAction::SuppressedDebug {
+                consecutive_timeouts,
+                suppressed_since_last_warn,
+            } => {
+                tracing::debug!(
+                    bin,
+                    args = %redacted_args,
+                    timeout_ms,
+                    "host probe subprocess timed out; killing and reaping process (tailscale timeout warning suppressed #{suppressed_since_last_warn}, consecutive={consecutive_timeouts}; next retry in {})",
+                    format_compact_duration(decision.wait),
+                );
+            }
+        }
+        decision
+    }
+
+    fn record_success_and_log(&mut self, now: Timestamp) -> bool {
+        let Some(prev) = self.state.take() else {
+            return false;
+        };
+        let outage_for = (now - prev.since).to_std().unwrap_or(Duration::ZERO);
+        tracing::info!(
+            "periodic tailscale probe recovered after {} ({} consecutive timeouts, {} warnings suppressed, {} ticks skipped); resetting timeout backoff",
+            format_compact_duration(outage_for),
+            prev.consecutive_timeouts,
+            prev.total_suppressed,
+            prev.skipped_ticks,
+        );
+        true
+    }
+
+    fn record_non_timeout_and_log(&mut self, now: Timestamp) -> bool {
+        let Some(prev) = self.state.take() else {
+            return false;
+        };
+        let outage_for = (now - prev.since).to_std().unwrap_or(Duration::ZERO);
+        tracing::debug!(
+            "periodic tailscale probe exited without timing out after {} ({} consecutive timeouts, {} warnings suppressed, {} ticks skipped); clearing timeout backoff",
+            format_compact_duration(outage_for),
+            prev.consecutive_timeouts,
+            prev.total_suppressed,
+            prev.skipped_ticks,
+        );
+        true
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+enum TailscaleProbeCandidates {
+    #[default]
+    Default,
+    #[cfg(test)]
+    Custom(Vec<(String, Vec<String>)>),
+}
+
+impl TailscaleProbeCandidates {
+    async fn probe(&self, timeout: Duration, log_timeout_warn: bool) -> TailscaleProbeOutcome {
+        match self {
+            Self::Default => {
+                probe_tailscale_candidates(DEFAULT_TAILSCALE_CANDIDATES, timeout, log_timeout_warn)
+                    .await
+            }
+            #[cfg(test)]
+            Self::Custom(items) => {
+                let arg_slices: Vec<Vec<&str>> = items
+                    .iter()
+                    .map(|(_, args)| args.iter().map(String::as_str).collect())
+                    .collect();
+                let borrowed: Vec<(&str, &[&str])> = items
+                    .iter()
+                    .zip(arg_slices.iter())
+                    .map(|((bin, _), args)| (bin.as_str(), args.as_slice()))
+                    .collect();
+                probe_tailscale_candidates(&borrowed, timeout, log_timeout_warn).await
+            }
+        }
+    }
+}
+
+struct TailscaleProbeRuntime<'a> {
+    backoff: &'a mut TailscaleProbeBackoff,
+    clock: &'a Clock,
+    candidates: &'a TailscaleProbeCandidates,
+}
+
+#[derive(Debug, Clone)]
+struct PeriodicReportOptions {
+    initial_jitter: Duration,
+    interval_override: Option<Duration>,
+    cmd_timeout: Duration,
+    tailscale_backoff_policy: TailscaleBackoffPolicy,
+    tailscale_candidates: TailscaleProbeCandidates,
+}
+
+impl Default for PeriodicReportOptions {
+    fn default() -> Self {
+        Self {
+            initial_jitter: Duration::from_secs(3),
+            interval_override: None,
+            cmd_timeout: PROBE_CMD_TIMEOUT,
+            tailscale_backoff_policy: TailscaleBackoffPolicy::default(),
+            tailscale_candidates: TailscaleProbeCandidates::Default,
+        }
+    }
+}
+
 /// Spawns the periodic host telemetry & schedule reporter inside `board watch`.
 /// Stays idle whenever neither `[telemetry]` nor `[schedules]` is enabled in `config_rx`.
 pub fn spawn_periodic(
@@ -359,8 +698,7 @@ pub(crate) fn spawn_periodic_with_reachability(
         config_rx,
         shutdown,
         reachability,
-        Duration::from_secs(3),
-        None,
+        PeriodicReportOptions::default(),
     )
 }
 
@@ -370,22 +708,24 @@ fn spawn_periodic_with_options(
     config_rx: watch::Receiver<Config>,
     mut shutdown: Shutdown,
     reachability: Arc<ServerReachability>,
-    initial_jitter: Duration,
-    interval_override: Option<Duration>,
+    options: PeriodicReportOptions,
 ) -> JoinHandle<()> {
     tokio::spawn(
         async move {
         let mut logged_unsupported = false;
+        let mut tailscale_backoff = TailscaleProbeBackoff::new(options.tailscale_backoff_policy);
+        let reach_for_clock = Arc::clone(&reachability);
+        let clock: Clock = Arc::new(move || reach_for_clock.now());
         // Brief initial jitter so startup heartbeats/sync run first.
-        if !initial_jitter.is_zero() {
+        if !options.initial_jitter.is_zero() {
             tokio::select! {
                 () = shutdown.wait() => return,
-                () = tokio::time::sleep(initial_jitter) => {}
+                () = tokio::time::sleep(options.initial_jitter) => {}
             }
         }
         loop {
             let cfg = config_rx.borrow().clone();
-            let base_interval = interval_override.unwrap_or_else(|| {
+            let base_interval = options.interval_override.unwrap_or_else(|| {
                 let secs = cfg
                     .telemetry
                     .as_ref()
@@ -395,14 +735,33 @@ fn spawn_periodic_with_options(
             });
             let mut unreachable_wait: Option<(Duration, u64)> = None;
             if is_enabled(&cfg) {
+                if !cfg.telemetry.as_ref().is_some_and(|t| t.tailscale) {
+                    tailscale_backoff.clear();
+                }
                 let outcome = tokio::select! {
                     () = shutdown.wait() => break,
-                    res = collect_and_push(
-                        &client,
-                        &device,
-                        cfg.telemetry.as_ref(),
-                        cfg.schedules.as_ref(),
-                    ) => res,
+                    res = async {
+                        let collected = collect_with_options(
+                            cfg.telemetry.as_ref(),
+                            cfg.schedules.as_ref(),
+                            reachability.now(),
+                            options.cmd_timeout,
+                            Some(TailscaleProbeRuntime {
+                                backoff: &mut tailscale_backoff,
+                                clock: &clock,
+                                candidates: &options.tailscale_candidates,
+                            }),
+                        )
+                        .await;
+                        push_collected_report(
+                            &client,
+                            &device,
+                            cfg.telemetry.as_ref(),
+                            cfg.schedules.as_ref(),
+                            collected,
+                        )
+                        .await
+                    } => res,
                 };
                 match outcome {
                     Ok(summary) => {
@@ -441,6 +800,8 @@ fn spawn_periodic_with_options(
                         tracing::warn!("periodic host report failed: {err:#}");
                     }
                 }
+            } else {
+                tailscale_backoff.clear();
             }
             if let Some((wait, recovery_gen)) = unreachable_wait {
                 tokio::select! {
@@ -591,6 +952,15 @@ async fn run_cmd_with_timeout(bin: &str, args: &[&str], timeout: Duration) -> Op
 }
 
 async fn run_cmd_outcome(bin: &str, args: &[&str], timeout: Duration) -> CmdOutcome {
+    run_cmd_outcome_with_log(bin, args, timeout, true).await
+}
+
+async fn run_cmd_outcome_with_log(
+    bin: &str,
+    args: &[&str],
+    timeout: Duration,
+    log_timeout_warn: bool,
+) -> CmdOutcome {
     use tokio::io::AsyncReadExt as _;
 
     let mut cmd = tokio::process::Command::new(bin);
@@ -670,13 +1040,15 @@ async fn run_cmd_outcome(bin: &str, args: &[&str], timeout: Duration) -> CmdOutc
         }
         Err(_) => {
             drop(stdout_pipe);
-            let redacted_args = redact_secrets(&args.join(" "));
-            tracing::warn!(
-                bin,
-                args = %redacted_args,
-                timeout_ms = timeout.as_millis() as u64,
-                "host probe subprocess timed out; killing and reaping process"
-            );
+            if log_timeout_warn {
+                let redacted_args = redact_secrets(&args.join(" "));
+                tracing::warn!(
+                    bin,
+                    args = %redacted_args,
+                    timeout_ms = timeout.as_millis() as u64,
+                    "host probe subprocess timed out; killing and reaping process"
+                );
+            }
             #[cfg(unix)]
             pg_guard.kill_now();
             let _ = child.start_kill();
@@ -973,21 +1345,78 @@ pub fn parse_macos_vm_stat_used_gib(raw: &str) -> Option<f64> {
     (used_bytes > 0).then_some(used_bytes as f64 / (1024.0 * 1024.0 * 1024.0))
 }
 
-async fn collect_tailscale_status(timeout: Duration) -> Option<HostNetworkStatus> {
-    let raw = match run_cmd_outcome("tailscale", &["status", "--json"], timeout).await {
-        CmdOutcome::Output(raw) => raw,
-        // Do not spend a second timeout budget against the same hung tailscaled daemon.
-        CmdOutcome::TimedOut => return None,
-        CmdOutcome::Failed => {
-            run_cmd_with_timeout(
-                "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
-                &["status", "--json"],
-                timeout,
-            )
-            .await?
+enum TailscaleProbeOutcome {
+    Ok(HostNetworkStatus),
+    TimedOut { bin: String, args: Vec<String> },
+    Unavailable,
+}
+
+async fn probe_tailscale_candidates(
+    candidates: &[(&str, &[&str])],
+    timeout: Duration,
+    log_timeout_warn: bool,
+) -> TailscaleProbeOutcome {
+    for &(bin, args) in candidates {
+        match run_cmd_outcome_with_log(bin, args, timeout, log_timeout_warn).await {
+            CmdOutcome::Output(raw) => {
+                return match parse_tailscale_status_json(&raw) {
+                    Some(status) => TailscaleProbeOutcome::Ok(status),
+                    None => TailscaleProbeOutcome::Unavailable,
+                };
+            }
+            // Do not spend a second timeout budget against the same hung tailscaled daemon.
+            CmdOutcome::TimedOut => {
+                return TailscaleProbeOutcome::TimedOut {
+                    bin: bin.to_owned(),
+                    args: args.iter().map(|s| (*s).to_owned()).collect(),
+                };
+            }
+            CmdOutcome::Failed => continue,
         }
+    }
+    TailscaleProbeOutcome::Unavailable
+}
+
+async fn collect_tailscale_status_with_runtime(
+    timeout: Duration,
+    runtime: Option<TailscaleProbeRuntime<'_>>,
+) -> Option<HostNetworkStatus> {
+    let Some(rt) = runtime else {
+        return match probe_tailscale_candidates(DEFAULT_TAILSCALE_CANDIDATES, timeout, true).await {
+            TailscaleProbeOutcome::Ok(status) => Some(status),
+            TailscaleProbeOutcome::TimedOut { .. } | TailscaleProbeOutcome::Unavailable => None,
+        };
     };
-    parse_tailscale_status_json(&raw)
+
+    let now_before = (rt.clock)();
+    if !rt.backoff.should_attempt(now_before) {
+        let (skipped_ticks, consecutive_timeouts) = rt.backoff.record_skipped();
+        tracing::debug!(
+            skipped_ticks,
+            consecutive_timeouts,
+            "skipping periodic tailscale status probe during timeout backoff"
+        );
+        return None;
+    }
+
+    let outcome = rt.candidates.probe(timeout, false).await;
+    let now_after = (rt.clock)();
+    match outcome {
+        TailscaleProbeOutcome::Ok(status) => {
+            rt.backoff.record_success_and_log(now_after);
+            Some(status)
+        }
+        TailscaleProbeOutcome::TimedOut { bin, args } => {
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            rt.backoff
+                .record_timeout_and_log(&bin, &arg_refs, timeout, now_after);
+            None
+        }
+        TailscaleProbeOutcome::Unavailable => {
+            rt.backoff.record_non_timeout_and_log(now_after);
+            None
+        }
+    }
 }
 
 pub fn parse_tailscale_status_json(raw: &str) -> Option<HostNetworkStatus> {
@@ -3400,8 +3829,11 @@ wait
                 cfg_rx.clone(),
                 shutdown,
                 Arc::clone(&reach),
-                Duration::ZERO,
-                Some(Duration::from_millis(10)),
+                PeriodicReportOptions {
+                    initial_jitter: Duration::ZERO,
+                    interval_override: Some(Duration::from_millis(10)),
+                    ..PeriodicReportOptions::default()
+                },
             )
         });
 
@@ -3478,8 +3910,11 @@ wait
                 cfg_rx,
                 shutdown500,
                 Arc::clone(&reach500),
-                Duration::ZERO,
-                Some(Duration::from_millis(10)),
+                PeriodicReportOptions {
+                    initial_jitter: Duration::ZERO,
+                    interval_override: Some(Duration::from_millis(10)),
+                    ..PeriodicReportOptions::default()
+                },
             )
         });
         let deadline500 = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -3495,6 +3930,568 @@ wait
         assert!(!reach500.is_unreachable());
         stopper500.stop();
         let _ = handle500.await;
+        server_task.abort();
+    }
+
+    #[test]
+    fn tailscale_probe_backoff_applies_exponential_schedule_caps_warns_and_recovers() {
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 24, 0, 0, 0).unwrap();
+        let mut backoff = TailscaleProbeBackoff::new(TailscaleBackoffPolicy::default());
+        assert_eq!(backoff.policy.initial_backoff, Duration::from_secs(60));
+        assert_eq!(backoff.policy.max_backoff, Duration::from_secs(15 * 60));
+        assert_eq!(backoff.policy.summary_every, Duration::from_secs(15 * 60));
+        assert!(backoff.should_attempt(t0));
+
+        // 1st timeout -> InitialWarn, backoff = 1m.
+        let d1 = backoff.record_timeout(t0);
+        assert_eq!(
+            d1,
+            TailscaleTimeoutDecision {
+                action: TailscaleTimeoutLogAction::InitialWarn,
+                wait: Duration::from_secs(60),
+            }
+        );
+        assert!(!backoff.should_attempt(t0 + TimeDelta::seconds(30)));
+        assert_eq!(backoff.record_skipped(), (1, 1));
+        // Clock stepping backward before recorded_at must never stall probing.
+        assert!(backoff.should_attempt(t0 - TimeDelta::seconds(5)));
+        assert!(backoff.should_attempt(t0 + TimeDelta::seconds(60)));
+
+        // 2nd timeout at +1m -> SuppressedDebug, backoff = 2m.
+        let t1 = t0 + TimeDelta::minutes(1);
+        let d2 = backoff.record_timeout(t1);
+        assert_eq!(
+            d2,
+            TailscaleTimeoutDecision {
+                action: TailscaleTimeoutLogAction::SuppressedDebug {
+                    consecutive_timeouts: 2,
+                    suppressed_since_last_warn: 1,
+                },
+                wait: Duration::from_secs(2 * 60),
+            }
+        );
+        assert!(!backoff.should_attempt(t1 + TimeDelta::seconds(119)));
+        assert!(backoff.should_attempt(t1 + TimeDelta::minutes(2)));
+
+        // 3rd timeout at +3m -> SuppressedDebug, backoff = 4m.
+        let t2 = t1 + TimeDelta::minutes(2);
+        let d3 = backoff.record_timeout(t2);
+        assert_eq!(
+            d3,
+            TailscaleTimeoutDecision {
+                action: TailscaleTimeoutLogAction::SuppressedDebug {
+                    consecutive_timeouts: 3,
+                    suppressed_since_last_warn: 2,
+                },
+                wait: Duration::from_secs(4 * 60),
+            }
+        );
+
+        // 4th timeout at +7m -> SuppressedDebug, backoff = 8m.
+        let t3 = t2 + TimeDelta::minutes(4);
+        let d4 = backoff.record_timeout(t3);
+        assert_eq!(
+            d4,
+            TailscaleTimeoutDecision {
+                action: TailscaleTimeoutLogAction::SuppressedDebug {
+                    consecutive_timeouts: 4,
+                    suppressed_since_last_warn: 3,
+                },
+                wait: Duration::from_secs(8 * 60),
+            }
+        );
+        for _ in 0..5 {
+            backoff.record_skipped();
+        }
+
+        // 5th timeout at +15m -> SummaryWarn (summary window elapsed), backoff capped at 15m.
+        let t4 = t3 + TimeDelta::minutes(8);
+        let d5 = backoff.record_timeout(t4);
+        assert_eq!(
+            d5,
+            TailscaleTimeoutDecision {
+                action: TailscaleTimeoutLogAction::SummaryWarn {
+                    outage_for: Duration::from_secs(15 * 60),
+                    consecutive_timeouts: 5,
+                    suppressed_since_last_warn: 3,
+                    total_suppressed: 3,
+                    skipped_ticks: 6,
+                },
+                wait: Duration::from_secs(15 * 60),
+            }
+        );
+
+        // 6th timeout at +30m -> stays capped at 15m and emits the next periodic SummaryWarn.
+        let t5 = t4 + TimeDelta::minutes(15);
+        let d6 = backoff.record_timeout(t5);
+        assert_eq!(
+            d6,
+            TailscaleTimeoutDecision {
+                action: TailscaleTimeoutLogAction::SummaryWarn {
+                    outage_for: Duration::from_secs(30 * 60),
+                    consecutive_timeouts: 6,
+                    suppressed_since_last_warn: 0,
+                    total_suppressed: 3,
+                    skipped_ticks: 6,
+                },
+                wait: Duration::from_secs(15 * 60),
+            }
+        );
+
+        // Immediate recovery clears all timeout state; subsequent timeout starts fresh at 1m.
+        assert!(backoff.record_success_and_log(t5 + TimeDelta::minutes(15)));
+        assert!(!backoff.record_success_and_log(t5 + TimeDelta::minutes(16)));
+        assert!(backoff.should_attempt(t5 + TimeDelta::minutes(16)));
+        let fresh = backoff.record_timeout(t5 + TimeDelta::minutes(17));
+        assert_eq!(
+            fresh,
+            TailscaleTimeoutDecision {
+                action: TailscaleTimeoutLogAction::InitialWarn,
+                wait: Duration::from_secs(60),
+            }
+        );
+
+        // Non-timeout failure breaks the consecutive timeout streak so future timeouts start fresh.
+        assert!(backoff.record_non_timeout_and_log(t5 + TimeDelta::minutes(18)));
+        assert!(backoff.should_attempt(t5 + TimeDelta::minutes(18)));
+        let after_non_timeout = backoff.record_timeout(t5 + TimeDelta::minutes(19));
+        assert_eq!(
+            after_non_timeout,
+            TailscaleTimeoutDecision {
+                action: TailscaleTimeoutLogAction::InitialWarn,
+                wait: Duration::from_secs(60),
+            }
+        );
+
+        // Verify suppression resumes after a SummaryWarn when summary_every > max_backoff.
+        let mut custom = TailscaleProbeBackoff::new(TailscaleBackoffPolicy {
+            initial_backoff: Duration::from_secs(60),
+            max_backoff: Duration::from_secs(5 * 60),
+            summary_every: Duration::from_secs(15 * 60),
+        });
+        assert_eq!(
+            custom.record_timeout(t0).action,
+            TailscaleTimeoutLogAction::InitialWarn
+        );
+        assert!(matches!(
+            custom.record_timeout(t0 + TimeDelta::minutes(15)).action,
+            TailscaleTimeoutLogAction::SummaryWarn {
+                consecutive_timeouts: 2,
+                suppressed_since_last_warn: 0,
+                ..
+            }
+        ));
+        assert_eq!(
+            custom.record_timeout(t0 + TimeDelta::minutes(20)).action,
+            TailscaleTimeoutLogAction::SuppressedDebug {
+                consecutive_timeouts: 3,
+                suppressed_since_last_warn: 1,
+            }
+        );
+        assert!(matches!(
+            custom.record_timeout(t0 + TimeDelta::minutes(30)).action,
+            TailscaleTimeoutLogAction::SummaryWarn {
+                consecutive_timeouts: 4,
+                suppressed_since_last_warn: 1,
+                total_suppressed: 1,
+                ..
+            }
+        ));
+    }
+
+    #[cfg(unix)]
+    fn write_fake_tailscale_script(dir: &Path) -> (PathBuf, PathBuf, TailscaleProbeCandidates) {
+        let calls_file = dir.join("tailscale.calls");
+        let mode_file = dir.join("tailscale.mode");
+        std::fs::write(&mode_file, "hang").unwrap();
+        let script = r#"
+printf 'x\n' >> "$1"
+mode=$(cat "$2" 2>/dev/null || printf 'hang')
+if [ "$mode" = "ok" ]; then
+    printf '{"Self":{"Online":true},"Peer":{"p1":{"Active":true,"CurAddr":"100.64.0.2:41641"}}}\n'
+    exit 0
+fi
+exec sleep 30
+"#;
+        let candidates = TailscaleProbeCandidates::Custom(vec![
+            (
+                "/nonexistent-tailscale-primary-probe".to_owned(),
+                vec!["status".to_owned(), "--json".to_owned()],
+            ),
+            (
+                "/bin/sh".to_owned(),
+                vec![
+                    "-c".to_owned(),
+                    script.to_owned(),
+                    "tailscale".to_owned(),
+                    calls_file.to_string_lossy().into_owned(),
+                    mode_file.to_string_lossy().into_owned(),
+                ],
+            ),
+        ]);
+        (calls_file, mode_file, candidates)
+    }
+
+    #[cfg(unix)]
+    fn count_lines(path: &Path) -> usize {
+        std::fs::read_to_string(path)
+            .map(|text| text.lines().count())
+            .unwrap_or(0)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn collect_tailscale_status_backs_off_caps_warns_and_recovers_on_response() {
+        use crate::daemon::reachability::test_capture::LogCapture;
+        use std::sync::Mutex;
+        use tracing::Level;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (calls_file, mode_file, candidates) = write_fake_tailscale_script(dir.path());
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 24, 1, 0, 0).unwrap();
+        let now_cell = Arc::new(Mutex::new(t0));
+        let clock: Clock = {
+            let now_cell = Arc::clone(&now_cell);
+            Arc::new(move || *now_cell.lock().unwrap())
+        };
+        let mut backoff = TailscaleProbeBackoff::new(TailscaleBackoffPolicy::default());
+        let (capture, subscriber) = LogCapture::new();
+        let probe_timeout = Duration::from_millis(120);
+
+        async {
+            // Tick 0 (t0): fallback binary times out -> initial WARN, backoff = 1m.
+            let res0 = collect_tailscale_status_with_runtime(
+                probe_timeout,
+                Some(TailscaleProbeRuntime {
+                    backoff: &mut backoff,
+                    clock: &clock,
+                    candidates: &candidates,
+                }),
+            )
+            .await;
+            assert!(res0.is_none());
+            assert_eq!(count_lines(&calls_file), 1);
+            assert_eq!(capture.count_level(Level::WARN), 1);
+
+            // Tick 1 (+30s, inside 1m backoff): skips subprocess completely, no new WARN.
+            *now_cell.lock().unwrap() = t0 + TimeDelta::seconds(30);
+            let res1 = collect_tailscale_status_with_runtime(
+                probe_timeout,
+                Some(TailscaleProbeRuntime {
+                    backoff: &mut backoff,
+                    clock: &clock,
+                    candidates: &candidates,
+                }),
+            )
+            .await;
+            assert!(res1.is_none());
+            assert_eq!(count_lines(&calls_file), 1);
+            assert_eq!(capture.count_level(Level::WARN), 1);
+
+            // Tick 2 (+1m): probes again, times out -> suppressed DEBUG, backoff = 2m.
+            *now_cell.lock().unwrap() = t0 + TimeDelta::minutes(1);
+            let res2 = collect_tailscale_status_with_runtime(
+                probe_timeout,
+                Some(TailscaleProbeRuntime {
+                    backoff: &mut backoff,
+                    clock: &clock,
+                    candidates: &candidates,
+                }),
+            )
+            .await;
+            assert!(res2.is_none());
+            assert_eq!(count_lines(&calls_file), 2);
+            assert_eq!(capture.count_level(Level::WARN), 1);
+
+            // Tick 3 (+2m, inside 2m backoff): skips subprocess.
+            *now_cell.lock().unwrap() = t0 + TimeDelta::minutes(2);
+            assert!(
+                collect_tailscale_status_with_runtime(
+                    probe_timeout,
+                    Some(TailscaleProbeRuntime {
+                        backoff: &mut backoff,
+                        clock: &clock,
+                        candidates: &candidates,
+                    }),
+                )
+                .await
+                .is_none()
+            );
+            assert_eq!(count_lines(&calls_file), 2);
+
+            // Tick 4 (+3m): probes again, times out -> suppressed DEBUG, backoff = 4m.
+            *now_cell.lock().unwrap() = t0 + TimeDelta::minutes(3);
+            assert!(
+                collect_tailscale_status_with_runtime(
+                    probe_timeout,
+                    Some(TailscaleProbeRuntime {
+                        backoff: &mut backoff,
+                        clock: &clock,
+                        candidates: &candidates,
+                    }),
+                )
+                .await
+                .is_none()
+            );
+            assert_eq!(count_lines(&calls_file), 3);
+            assert_eq!(capture.count_level(Level::WARN), 1);
+
+            // Tick 5 (+15m, summary window elapsed): probes again, emits 1 periodic summary WARN.
+            *now_cell.lock().unwrap() = t0 + TimeDelta::minutes(15);
+            assert!(
+                collect_tailscale_status_with_runtime(
+                    probe_timeout,
+                    Some(TailscaleProbeRuntime {
+                        backoff: &mut backoff,
+                        clock: &clock,
+                        candidates: &candidates,
+                    }),
+                )
+                .await
+                .is_none()
+            );
+            assert_eq!(count_lines(&calls_file), 4);
+            let warns = capture.messages_at(Level::WARN);
+            assert_eq!(warns.len(), 2, "expected initial + summary WARN: {warns:?}");
+            assert!(
+                warns[1].contains("4 consecutive timeouts")
+                    && warns[1].contains("2 warnings suppressed since last summary")
+                    && warns[1].contains("2 ticks skipped"),
+                "unexpected summary WARN: {}",
+                warns[1]
+            );
+
+            // Recovery: Tailscale responds again at next allowed probe (+23m -> >= +15m + 8m).
+            std::fs::write(&mode_file, "ok").unwrap();
+            *now_cell.lock().unwrap() = t0 + TimeDelta::minutes(23);
+            let recovered = collect_tailscale_status_with_runtime(
+                probe_timeout,
+                Some(TailscaleProbeRuntime {
+                    backoff: &mut backoff,
+                    clock: &clock,
+                    candidates: &candidates,
+                }),
+            )
+            .await
+            .expect("tailscale status should parse on recovery");
+            assert_eq!(recovered.tailscale_online, Some(true));
+            assert_eq!(recovered.tailscale_mode.as_deref(), Some("direct"));
+            assert_eq!(count_lines(&calls_file), 5);
+            let infos = capture.messages_at(Level::INFO);
+            assert!(
+                infos
+                    .iter()
+                    .any(|m| m.contains("periodic tailscale probe recovered")),
+                "expected INFO recovery log, got: {infos:?}"
+            );
+
+            // Immediate follow-up tick (+23m01s): backoff is cleared, so probe runs immediately.
+            *now_cell.lock().unwrap() = t0 + TimeDelta::minutes(23) + TimeDelta::seconds(1);
+            let follow_up = collect_tailscale_status_with_runtime(
+                probe_timeout,
+                Some(TailscaleProbeRuntime {
+                    backoff: &mut backoff,
+                    clock: &clock,
+                    candidates: &candidates,
+                }),
+            )
+            .await
+            .expect("follow-up probe should run immediately after recovery");
+            assert_eq!(follow_up.tailscale_online, Some(true));
+            assert_eq!(count_lines(&calls_file), 6);
+
+            // On-demand probes (no backoff runtime, log_timeout_warn = true) remain unsuppressed
+            // and functional even when Tailscale hangs consecutively.
+            std::fs::write(&mode_file, "hang").unwrap();
+            let warns_before = capture.count_level(Level::WARN);
+            assert!(matches!(
+                candidates.probe(probe_timeout, true).await,
+                TailscaleProbeOutcome::TimedOut { .. }
+            ));
+            assert!(matches!(
+                candidates.probe(probe_timeout, true).await,
+                TailscaleProbeOutcome::TimedOut { .. }
+            ));
+            assert_eq!(count_lines(&calls_file), 8);
+            assert_eq!(capture.count_level(Level::WARN), warns_before + 2);
+        }
+        .with_subscriber(subscriber)
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_periodic_backs_off_tailscale_probe_timeouts_and_recovers() {
+        use crate::daemon::reachability::test_capture::LogCapture;
+        use axum::{Json, Router, http::StatusCode, routing::post};
+        use std::sync::Mutex;
+        use tracing::Level;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (calls_file, mode_file, candidates) = write_fake_tailscale_script(dir.path());
+
+        let device: DeviceName = "test-mac".parse().unwrap();
+        let reports: Arc<Mutex<Vec<HostHealthReport>>> = Arc::new(Mutex::new(Vec::new()));
+        let reports_srv = Arc::clone(&reports);
+        let ack_host = device.clone();
+        let app = Router::new().route(
+            "/v1/hosts/{host}/health",
+            post(move |Json(payload): Json<HostHealthReport>| {
+                let reports_srv = Arc::clone(&reports_srv);
+                let ack_host = ack_host.clone();
+                async move {
+                    let ack = board_proto::HostHealthAck {
+                        host: ack_host,
+                        collector: payload.collector.clone(),
+                        reported_at: payload.reported_at.unwrap_or_else(|| {
+                            Utc.with_ymd_and_hms(2026, 12, 24, 0, 0, 0).unwrap()
+                        }),
+                        ttl_secs: payload.ttl_secs,
+                        recorded_sample: true,
+                    };
+                    reports_srv.lock().unwrap().push(payload);
+                    (StatusCode::OK, Json(ack))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg = Config {
+            telemetry: Some(TelemetryConfig {
+                enabled: true,
+                resources: false,
+                tailscale: true,
+                docker: false,
+                ..TelemetryConfig::default()
+            }),
+            ..Config::default()
+        };
+        let (_cfg_tx, cfg_rx) = watch::channel(cfg);
+        let reach = Arc::new(ServerReachability::new());
+        let (capture, subscriber) = LogCapture::new();
+        let (stopper, shutdown) = Shutdown::manual();
+        let client = Client::new(
+            &format!("http://{addr}"),
+            "tok".into(),
+            None,
+            Some(Duration::from_secs(2)),
+        )
+        .unwrap();
+
+        let handle = tracing::subscriber::with_default(subscriber, || {
+            spawn_periodic_with_options(
+                client,
+                device,
+                cfg_rx,
+                shutdown,
+                Arc::clone(&reach),
+                PeriodicReportOptions {
+                    initial_jitter: Duration::ZERO,
+                    interval_override: Some(Duration::from_millis(20)),
+                    cmd_timeout: Duration::from_millis(120),
+                    tailscale_backoff_policy: TailscaleBackoffPolicy {
+                        initial_backoff: Duration::from_millis(200),
+                        max_backoff: Duration::from_millis(800),
+                        summary_every: Duration::from_secs(60),
+                    },
+                    tailscale_candidates: candidates,
+                },
+            )
+        });
+
+        // Phase 1: while Tailscale hangs, periodic ticks keep pushing health reports, skip
+        // spawning the probe during backoff, and cap WARN emissions to 1 initial warning.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !capture
+            .messages_at(Level::DEBUG)
+            .iter()
+            .any(|m| m.contains("tailscale timeout warning suppressed"))
+            || reports.lock().unwrap().len() < 6
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for periodic tailscale backoff: calls={}, reports={}, events={:?}",
+                count_lines(&calls_file),
+                reports.lock().unwrap().len(),
+                capture.events()
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let phase1_calls = count_lines(&calls_file);
+        let phase1_reports = reports.lock().unwrap().clone();
+        assert!(
+            phase1_calls >= 2,
+            "expected at least 2 probe attempts before suppressed timeout log (calls={phase1_calls})"
+        );
+        assert!(
+            phase1_reports.len() > phase1_calls,
+            "expected backoff to skip tailscale subprocess on intermediate ticks (reports={}, calls={phase1_calls})",
+            phase1_reports.len()
+        );
+        assert!(phase1_reports.iter().all(|r| r.network.is_none()));
+        assert_eq!(
+            capture.count_level(Level::WARN),
+            1,
+            "repeated periodic tailscale timeouts must emit only 1 WARN before summary_every: {:?}",
+            capture.messages_at(Level::WARN)
+        );
+        let debugs = capture.messages_at(Level::DEBUG);
+        assert!(
+            debugs
+                .iter()
+                .any(|m| m
+                    .contains("skipping periodic tailscale status probe during timeout backoff")),
+            "expected skipped-tick DEBUG log, got: {debugs:?}"
+        );
+
+        // Phase 2: Tailscale starts responding -> periodic loop recovers, clears backoff, and
+        // resumes probing on every tick.
+        std::fs::write(&mode_file, "ok").unwrap();
+        let recover_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let recovered = reports.lock().unwrap().iter().any(|r| {
+                r.network.as_ref().is_some_and(|n| {
+                    n.tailscale_online == Some(true)
+                        && n.tailscale_mode.as_deref() == Some("direct")
+                })
+            });
+            if recovered {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < recover_deadline,
+                "timed out waiting for periodic tailscale recovery: calls={}, reports={}, events={:?}",
+                count_lines(&calls_file),
+                reports.lock().unwrap().len(),
+                capture.events()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let infos = capture.messages_at(Level::INFO);
+        assert!(
+            infos
+                .iter()
+                .any(|m| m.contains("periodic tailscale probe recovered")),
+            "expected recovery INFO log, got: {infos:?}"
+        );
+        let calls_after_recovery = count_lines(&calls_file);
+        let follow_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while count_lines(&calls_file) < calls_after_recovery + 2 {
+            assert!(
+                tokio::time::Instant::now() < follow_deadline,
+                "expected normal probe cadence immediately after recovery: calls={}, baseline={calls_after_recovery}",
+                count_lines(&calls_file)
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        stopper.stop();
+        let _ = handle.await;
         server_task.abort();
     }
 }
