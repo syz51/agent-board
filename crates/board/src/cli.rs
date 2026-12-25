@@ -3146,9 +3146,8 @@ async fn device_wait(home: &Home, args: DeviceWaitArgs) -> Result<Output> {
     use crate::daemon::device;
     let config = Config::load(home)?;
     let limit = device::effective_run_limit(&config);
-    let t3 = device::t3_cli(&config);
-    let ready = device::wait_for_slot(
-        &t3,
+    let ready = device::wait_for_slot_in_home(
+        home,
         &config,
         limit,
         device::WaitOptions {
@@ -3156,6 +3155,10 @@ async fn device_wait(home: &Home, args: DeviceWaitArgs) -> Result<Output> {
             timeout: args.timeout,
             poll: device_wait_poll(),
             count_budget: device::COUNT_BUDGET,
+        },
+        || {
+            #[allow(clippy::disallowed_methods)] // CLI wall-clock boundary
+            chrono::Utc::now()
         },
     )
     .await?;
