@@ -5365,12 +5365,16 @@ impl<T: T3 + 'static> Daemon<T> {
                 });
                 let brief = match task_detail.as_ref() {
                     Some(detail) => {
-                        let base = crate::brief::worker_brief_for_task_with_base(
+                        let mut base = crate::brief::worker_brief_for_task_with_base(
                             &board.slug,
                             &detail.task,
                             crate::brief::WORKER_CLOSER,
                             include_t3_settle,
                             base_branch,
+                        );
+                        crate::brief::append_worker_deploy_mode_assignment(
+                            &mut base,
+                            board.deploy_mode,
                         );
                         let prepacked = prepack::format_worker_context(
                             detail,
@@ -5391,6 +5395,10 @@ impl<T: T3 + 'static> Daemon<T> {
                             },
                         );
                         crate::brief::append_base_branch_assignment(&mut base, base_branch);
+                        crate::brief::append_worker_deploy_mode_assignment(
+                            &mut base,
+                            board.deploy_mode,
+                        );
                         base
                     }
                 };
@@ -5419,7 +5427,9 @@ impl<T: T3 + 'static> Daemon<T> {
                         );
                     }
                 };
-                let after_merge_pass = {
+                let after_merge_pass = if board.deploy_mode == board_proto::DeployMode::Manual {
+                    None
+                } else {
                     let from_standing =
                         match crate::deterministic_runner::standing_review(detail, &review_runs) {
                             crate::deterministic_runner::StandingReview::Passed(pass)
@@ -5725,12 +5735,16 @@ impl<T: T3 + 'static> Daemon<T> {
                     {
                         worktree_note = Some(append_worktree_note(worktree_note, &cache_note));
                     }
-                    let brief = crate::brief::judge_brief_with_options(
+                    let mut brief = crate::brief::judge_brief_with_options(
                         crate::brief::JudgeKind::Review,
                         &board.slug,
                         &tasks,
                         worktree_note.as_deref(),
                         include_t3_settle,
+                    );
+                    crate::brief::append_review_deploy_mode_assignment(
+                        &mut brief,
+                        board.deploy_mode,
                     );
                     let prepacked = prepack::build_review_context_with_files(
                         detail,

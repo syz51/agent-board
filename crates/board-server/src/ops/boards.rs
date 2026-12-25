@@ -1,6 +1,7 @@
 use board_proto::{
     AgentId, ApprovedBoardChange, Board, BoardChange, BoardKind, BoardSlug, BoardStatus,
-    ClaimCoordinator, ConflictKeySpec, CreateBoard, DeviceName, EventType, TaskId, UpdateBoard,
+    ClaimCoordinator, ConflictKeySpec, CreateBoard, DeployMode, DeviceName, EventType, TaskId,
+    UpdateBoard,
 };
 use rusqlite::{OptionalExtension, params};
 use std::collections::BTreeMap;
@@ -155,6 +156,12 @@ pub(crate) fn validate_update(mut req: UpdateBoard, s: &Settings) -> Result<Upda
         return Err(invalid(
             "unknown board kind",
             "send kind as project or inbox",
+        ));
+    }
+    if req.deploy_mode == Some(DeployMode::Unknown) {
+        return Err(invalid(
+            "unknown deploy_mode",
+            "send deploy_mode as auto or manual",
         ));
     }
     if let Some(Some(secs)) = req.curate_every_secs
@@ -539,6 +546,10 @@ fn apply(
         req.curate_every_secs
             .is_some_and(|v| v != before.curate_every_secs),
     );
+    set(
+        "deploy_mode",
+        req.deploy_mode.is_some_and(|v| v != before.deploy_mode),
+    );
     if fields.is_empty() && approval.is_none() {
         return Ok(before);
     }
@@ -566,6 +577,9 @@ fn apply(
     }
     if let Some(exempt) = req.reserve_exempt.filter(|&v| v != before.reserve_exempt) {
         payload["reserve_exempt"] = serde_json::Value::from(exempt);
+    }
+    if let Some(mode) = req.deploy_mode.filter(|&v| v != before.deploy_mode) {
+        payload["deploy_mode"] = serde_json::Value::from(enum_str(&mode));
     }
     if let Some(approval) = approval {
         // The values and who approved them, so the event alone shows what was granted.
@@ -631,6 +645,7 @@ fn apply(
             .curate_every_secs
             .unwrap_or(before.curate_every_secs)
             .map(|v| i64::try_from(v).expect("validated curate_every_secs fits i64"));
+        let next_deploy_mode = req.deploy_mode.unwrap_or(before.deploy_mode);
         // `paused_at` keeps the time of the pause while the board stays paused; the hooks halt
         // only turns that began before it.
         cx.db.execute(
@@ -640,7 +655,7 @@ fn apply(
          goal_review_every_secs = ?14, \
          parallel_tasks_prev = ?15, parallel_tasks_until = ?16, \
          usage_stop_at_prev = ?17, usage_stop_at_until = ?18, \
-         kind = ?19, curate_every_secs = ?20, reserve_exempt = ?21, \
+         kind = ?19, curate_every_secs = ?20, reserve_exempt = ?21, deploy_mode = ?22, \
          paused_at = CASE WHEN ?4 != 'paused' THEN NULL \
                           WHEN status = 'paused' THEN paused_at ELSE ?8 END \
          WHERE slug = ?1",
@@ -667,6 +682,7 @@ fn apply(
                 enum_str(&next_kind),
                 next_curate_every,
                 req.reserve_exempt.unwrap_or(before.reserve_exempt),
+                enum_str(&next_deploy_mode),
             ],
         )?;
         if new_parallel != before.parallel_tasks {

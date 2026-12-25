@@ -1722,11 +1722,11 @@ fn cancel_waiting_merge_run_row(
 }
 
 fn sweep_obsolete_waiting_merge_runs(cx: &mut Ctx<'_>) -> Result<usize> {
-    type ObsoleteWaitingRow = (Run, Option<String>, Option<String>);
+    type ObsoleteWaitingRow = (Run, Option<String>, Option<String>, Option<String>);
     let waiting: Vec<ObsoleteWaitingRow> = cx
         .db
         .prepare_cached(&format!(
-            "SELECT {RUN_COLUMNS}, t.status, b.status FROM runs r \
+            "SELECT {RUN_COLUMNS}, t.status, b.status, b.deploy_mode FROM runs r \
              LEFT JOIN tasks t ON t.id = r.task_id \
              LEFT JOIN boards b ON b.slug = COALESCE(t.board, r.board) \
              WHERE r.origin = 'managed' \
@@ -1734,11 +1734,13 @@ fn sweep_obsolete_waiting_merge_runs(cx: &mut Ctx<'_>) -> Result<usize> {
                AND r.state = 'waiting_external' \
              ORDER BY r.created_at, r.id"
         ))?
-        .query_map([], |r| Ok((run_row(r)?, r.get(23)?, r.get(24)?)))?
+        .query_map([], |r| {
+            Ok((run_row(r)?, r.get(23)?, r.get(24)?, r.get(25)?))
+        })?
         .collect::<rusqlite::Result<_>>()?;
     let now = cx.now_ms();
     let mut cancelled = 0usize;
-    for (run, task_status, board_status) in waiting {
+    for (run, task_status, board_status, board_deploy_mode) in waiting {
         let obsolete_reason: Option<String> = match (&run.task_id, task_status.as_deref()) {
             (None, _) => Some("waiting merge run has no task_id".to_owned()),
             (Some(tid), None) => Some(format!("task {tid} no longer exists")),
@@ -1751,7 +1753,9 @@ fn sweep_obsolete_waiting_merge_runs(cx: &mut Ctx<'_>) -> Result<usize> {
             (Some(tid), Some(_)) => match standing_review_pass(cx, tid)? {
                 None => Some(format!("task {tid} no longer has a standing review: pass")),
                 Some(pass_note) => {
-                    let handed_off_to_llm_after_merge = has_after_merge_checks(&pass_note.text)
+                    let handed_off_to_llm_after_merge = board_deploy_mode.as_deref()
+                        != Some("manual")
+                        && has_after_merge_checks(&pass_note.text)
                         && after_merge_ready_at(cx, tid, pass_note.id)?.is_some()
                         && (!is_standard_upgrade_deploy_pass(&pass_note.text)
                             || has_det_after_merge_fallback_note(cx, tid, pass_note.id)?);

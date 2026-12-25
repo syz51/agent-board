@@ -21,6 +21,7 @@ import {
 export const TASK_STATUSES = ["open", "doing", "blocked", "review", "done", "dropped"] as const;
 export const PRIORITIES = ["p1", "p2", "p3"] as const;
 export const BOARD_KINDS = ["project", "inbox"] as const;
+export const DEPLOY_MODES = ["auto", "manual"] as const;
 export const TASK_ORIGINS = ["user", "feedback", "agent"] as const;
 export const TASK_SIZES = ["xs", "s", "m", "l"] as const;
 export const DISPATCH_HOLD_REASONS = [
@@ -68,6 +69,7 @@ export const board = object({
   repos: array(string),
   autopilot: boolean,
   kind: nullable(boardKind),
+  deploy_mode: withDefault(oneOfOrUnknown(...DEPLOY_MODES), "auto"),
   goal_review_every_secs: nullable(integer),
   curate_every_secs: nullable(integer),
   coordinator: nullable(string),

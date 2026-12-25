@@ -2755,6 +2755,99 @@ async fn dispatch_claim_holds_llm_on_stale_measured_weekly_pace_breach_until_nex
 }
 
 #[tokio::test]
+async fn dispatch_claim_suppresses_after_merge_train_when_board_deploy_mode_is_manual() {
+    let t = T::new();
+    let tok = create_device(&t, "mac-manual").await;
+    t.register(WORKER, Some(REPO), None).await;
+    t.register(REVIEWER, Some(REPO), None).await;
+    autopilot_board(&t, "manual-board", &[REPO], 2).await;
+
+    let task_id = make_reviewed_task(
+        &t,
+        "manual-board",
+        "Merge-only change",
+        Some(
+            "review: pass. Code looks good.\ncheck: cargo test => 0\nafter merge: build and swap desktop app\npr: https://github.com/example/repo/pull/301",
+        ),
+    )
+    .await;
+
+    // Even if an earlier `AFTER_MERGE_READY_NOTE` was recorded before switching deploy_mode,
+    // switching the board to `manual` suppresses after-merge review trains and routes the task
+    // to `merge` so the deterministic runner closes it on merge.
+    let dispatch_agent = "dispatch:mac-manual";
+    let (s, _) = send_as(
+        &t,
+        &tok,
+        "POST",
+        "/v1/agents",
+        Some(dispatch_agent),
+        Some(json!({
+            "id": dispatch_agent,
+            "device": "mac-manual",
+            "runtime": "claude",
+            "role": "coordinator",
+        })),
+    )
+    .await;
+    assert_eq!(s, 200);
+    let (s, _) = send_as(
+        &t,
+        &tok,
+        "POST",
+        &format!("/v1/tasks/{task_id}/notes"),
+        Some(dispatch_agent),
+        Some(json!({
+            "agent": dispatch_agent,
+            "kind": "note",
+            "text": "note: merged; waiting for after-merge checks (pass #1):\npr: https://github.com/example/repo/pull/301\nbase: main\nleft: build and swap desktop app",
+        })),
+    )
+    .await;
+    assert_eq!(s, 200);
+
+    t.ok(
+        "PATCH",
+        "/v1/boards/manual-board",
+        None,
+        Some(json!({ "deploy_mode": "manual" })),
+    )
+    .await;
+
+    let claim_body = json!({
+        "device": "mac-manual",
+        "free_units": 4,
+        "runners": ["acp", "deterministic"],
+        "capabilities": ["git:cloneable"],
+        "repos": [REPO],
+        "supported_kinds": ["review", "merge"],
+    });
+    let (s, resp) = claim_as(&t, &tok, claim_body).await;
+    assert_eq!(s, 200, "{resp}");
+    assert_eq!(resp["claimed"].as_array().unwrap().len(), 1, "{resp}");
+    assert_eq!(resp["claimed"][0]["run"]["kind"], "merge", "{resp}");
+
+    // Deploy backlog accounting excludes manual-deploy boards.
+    let loaded = t
+        .state
+        .db()
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::store::load_tasks(cx, "t.status = 'review'", &Vec::new())
+        })
+        .unwrap();
+    let (pre_merge, post_merge) = t
+        .state
+        .db()
+        .read(t.state.now(), t.state.settings(), |cx| {
+            crate::ops::dispatch::count_review_and_deploy_backlogs(cx, &loaded)
+        })
+        .unwrap();
+    let slug: board_proto::BoardSlug = "manual-board".parse().unwrap();
+    assert_eq!(pre_merge.get(&slug).copied().unwrap_or(0), 1);
+    assert_eq!(post_merge.get(&slug).copied().unwrap_or(0), 0);
+}
+
+#[tokio::test]
 async fn dispatch_claim_routes_after_merge_checks_from_merge_to_review_and_back_to_merge() {
     let t = T::new();
     let tok = create_device(&t, "mac-after").await;

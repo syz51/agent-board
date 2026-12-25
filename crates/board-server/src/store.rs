@@ -4,9 +4,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use board_proto::{
-    Agent, AgentId, Ask, Board, BoardKind, BoardSlug, ChildTask, Event, EventType, Evidence,
-    Handoff, Lease, Note, Priority, StatusCounts, Task, TaskDetail, TaskId, TaskOrigin, TaskSize,
-    TaskStatus, Timestamp,
+    Agent, AgentId, Ask, Board, BoardKind, BoardSlug, ChildTask, DeployMode, Event, EventType,
+    Evidence, Handoff, Lease, Note, Priority, StatusCounts, Task, TaskDetail, TaskId, TaskOrigin,
+    TaskSize, TaskStatus, Timestamp,
 };
 use rusqlite::types::ToSql;
 use rusqlite::{OptionalExtension, Row, named_params, params};
@@ -686,7 +686,7 @@ const BOARD_COLUMNS: &str = "slug, title, goal, status, repos, autopilot, home_d
      coordinator, coordinator_expires_at, created_at, updated_at, temporary, parallel_tasks, \
      dispatch, usage_stop_at, verdict_judges, goal_review_every_secs, parallel_tasks_prev, \
      parallel_tasks_until, usage_stop_at_prev, usage_stop_at_until, kind, curate_every_secs, \
-     reserve_exempt, paused_at";
+     reserve_exempt, paused_at, deploy_mode";
 
 /// A board's stored columns and its live coordinator, with nothing counted yet.
 fn board_row(r: &Row<'_>, now_ms: i64) -> rusqlite::Result<Board> {
@@ -719,6 +719,7 @@ fn board_row(r: &Row<'_>, now_ms: i64) -> rusqlite::Result<Board> {
         curate_every_secs: r
             .get::<_, Option<i64>>(22)?
             .and_then(|v| u64::try_from(v).ok()),
+        deploy_mode: parse_enum::<DeployMode>(&r.get::<_, String>(25)?)?,
         coordinator: match (coordinator, expires) {
             (Some(c), Some(e)) if e > now_ms => Some(parse_id(&c)?),
             _ => None,

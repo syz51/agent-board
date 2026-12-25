@@ -1508,3 +1508,69 @@ async fn goal_review_every_secs_validates_persists_audits_and_defaults_feedback_
         json!(["goal_review_every_secs"])
     );
 }
+
+#[tokio::test]
+async fn board_deploy_mode_defaults_updates_audits_and_rejects_unknown() {
+    let t = T::new();
+    let created = t.board("factory", &[]).await;
+    assert_eq!(created["deploy_mode"], "auto");
+
+    // Reject unknown values with 400 invalid and an actionable hint.
+    let (status, code, err) = t
+        .fail(
+            "PATCH",
+            "/v1/boards/factory",
+            None,
+            Some(json!({ "deploy_mode": "future_mode" })),
+        )
+        .await;
+    assert_eq!((status, code.as_str()), (400, "invalid"), "{err}");
+    assert!(
+        err["next"]
+            .as_str()
+            .unwrap_or("")
+            .contains("auto or manual"),
+        "{err}"
+    );
+
+    // Switch to manual deploy mode and verify audit trail.
+    let manual = t
+        .ok(
+            "PATCH",
+            "/v1/boards/factory",
+            None,
+            Some(json!({ "deploy_mode": "manual" })),
+        )
+        .await;
+    assert_eq!(manual["deploy_mode"], "manual");
+    let events = board_updates(&t).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["payload"]["fields"], json!(["deploy_mode"]));
+    assert_eq!(events[0]["payload"]["deploy_mode"], "manual");
+
+    // Restating the same value emits no duplicate audit event.
+    let same = t
+        .ok(
+            "PATCH",
+            "/v1/boards/factory",
+            None,
+            Some(json!({ "deploy_mode": "manual" })),
+        )
+        .await;
+    assert_eq!(same["deploy_mode"], "manual");
+    assert_eq!(board_updates(&t).await.len(), 1);
+
+    // Switch back to auto.
+    let back = t
+        .ok(
+            "PATCH",
+            "/v1/boards/factory",
+            None,
+            Some(json!({ "deploy_mode": "auto" })),
+        )
+        .await;
+    assert_eq!(back["deploy_mode"], "auto");
+    let events = board_updates(&t).await;
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1]["payload"]["deploy_mode"], "auto");
+}

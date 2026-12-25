@@ -2179,6 +2179,9 @@ fn build_deploy_trains(cx: &Ctx<'_>, active_boards: &[&Board]) -> Result<Vec<Dep
         let Some(board) = boards_map.get(&task.board) else {
             continue;
         };
+        if board.deploy_mode == board_proto::DeployMode::Manual {
+            continue;
+        }
         let Some(pass_note) = standing_review_pass_for_task(cx, task)? else {
             continue;
         };

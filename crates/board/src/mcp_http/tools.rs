@@ -1024,6 +1024,14 @@ const TOOLS: &[ToolSpec] = &[
                     ),
                     false,
                 ),
+                (
+                    "deploy_mode",
+                    one_of(
+                        &["auto", "manual"],
+                        "Post-merge deploy handling (auto: run after-merge checks/deploy train; manual: close tasks on PR merge without deploying).",
+                    ),
+                    false,
+                ),
             ]
         },
     },
@@ -1668,6 +1676,7 @@ impl FleetMcp {
                     goal_review_every_secs: None,
                     kind: None,
                     curate_every_secs: None,
+                    deploy_mode: a.deploy_mode,
                 };
                 let board = self.user_client.update_board(&a.board, &body).await?;
                 let mut out = format!("updated {}", render::board_line(&board));
@@ -2878,6 +2887,7 @@ struct BoardUpdateArgs {
     parallel_tasks: Option<u32>,
     usage_stop_at: Option<u32>,
     reserve_exempt: Option<bool>,
+    deploy_mode: Option<board_proto::DeployMode>,
 }
 
 #[derive(Deserialize)]

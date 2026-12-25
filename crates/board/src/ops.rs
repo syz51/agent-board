@@ -3025,6 +3025,16 @@ pub async fn board_update(ctx: &Ctx, slug: &BoardSlug, body: UpdateBoard) -> Res
              {slug} --curate-every {flag}"
         );
     }
+    if let Some(wanted) = body.deploy_mode
+        && board.deploy_mode != wanted
+    {
+        let flag = render::enum_str(&wanted);
+        bail!(
+            "updated board {slug}, but the server ignored deploy_mode={flag}: it predates \
+             per-board deploy_mode. Upgrade the server, then run board board update {slug} \
+             --deploy-mode {flag}"
+        );
+    }
     let mut text = format!("updated {}", render::board_line(&board));
     if body.status == Some(BoardStatus::Paused) && board.status != BoardStatus::Paused {
         text.push_str(&format!(
@@ -3128,6 +3138,16 @@ pub fn parse_curate_every(raw: Option<&str>) -> Result<Option<Option<u64>>> {
 pub fn parse_board_kind(raw: Option<BoardKind>) -> Result<Option<BoardKind>> {
     if raw == Some(BoardKind::Unknown) {
         bail!("unknown board kind; pass project or inbox");
+    }
+    Ok(raw)
+}
+
+/// Validates `--deploy-mode <auto|manual>` for `board board create`/`update`.
+pub fn parse_deploy_mode(
+    raw: Option<board_proto::DeployMode>,
+) -> Result<Option<board_proto::DeployMode>> {
+    if raw == Some(board_proto::DeployMode::Unknown) {
+        bail!("unknown deploy_mode; pass auto or manual");
     }
     Ok(raw)
 }

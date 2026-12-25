@@ -1485,6 +1485,10 @@ pub enum BoardCommand {
         /// Minimum gap between curate judge passes (e.g. 1d, 24h; 1h to 30d), "0" to disable, or "none" to clear.
         #[arg(long)]
         curate_every: Option<String>,
+        /// Post-merge deploy handling: auto (default: run after-merge checks/deploy train)
+        /// or manual (merge PRs and close tasks immediately; skip per-PR deploys).
+        #[arg(long, value_parser = enum_arg_hiding::<board_proto::DeployMode>(&["unknown"]))]
+        deploy_mode: Option<board_proto::DeployMode>,
     },
     /// Delete a closed board without open asks, with its tasks, notes, asks and history.
     /// User tokens only; it cannot be undone.
@@ -2577,6 +2581,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             goal_review_every,
             kind,
             curate_every,
+            deploy_mode,
         }) => {
             let ctx = ctx()?;
             let until =
@@ -2598,6 +2603,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 goal_review_every_secs: ops::parse_goal_review_every(goal_review_every.as_deref())?,
                 kind: ops::parse_board_kind(kind)?,
                 curate_every_secs: ops::parse_curate_every(curate_every.as_deref())?,
+                deploy_mode: ops::parse_deploy_mode(deploy_mode)?,
             };
             ops::board_update(&ctx, &slug, body).await?
         }

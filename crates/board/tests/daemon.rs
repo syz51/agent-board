@@ -6679,6 +6679,76 @@ async fn a_passed_pull_request_is_merged_at_the_head_read_and_not_while_its_work
 }
 
 #[tokio::test]
+async fn manual_deploy_mode_merges_and_finishes_without_after_merge_judge() {
+    let task = review_task("factory-4", 0);
+    let mut e = judges_env(std::slice::from_ref(&task));
+    let mut manual_board = autopilot(Some(DISPATCH), &[DEVICE]);
+    manual_board.deploy_mode = board_proto::DeployMode::Manual;
+    e.stub.on("GET /v1/boards", [manual_board]);
+
+    let pre_pass = task_note(
+        2,
+        &task,
+        JUDGE,
+        "decision",
+        &format!(
+            "decision: review: pass. Fixed the limit.\ncheck: cargo test --workspace => 0\nafter merge: deploy/upgrade.sh --yes and check /healthz\npr: {PR}"
+        ),
+    );
+    review_detail(&e, &task, vec![judge_note(&task), pre_pass]);
+    e.stub.on(
+        &format!("GET {}", agent_path(WORKER)),
+        agent_fixture(WORKER, DEVICE, AgentState::Idle),
+    );
+    let mut handed = task.clone();
+    handed.owner = Some(DISPATCH.parse().unwrap());
+    handed.version = 4;
+    e.stub.on("PATCH /v1/tasks/factory-4", &handed);
+    let mut done = handed;
+    done.status = TaskStatus::Done;
+    e.stub.on("POST /v1/tasks/factory-4/done", &done);
+    e.t3.gh.put(open_pr(MergeState::Clean, Checks::Passed));
+
+    e.daemon.reconcile(at()).await.unwrap();
+    assert!(
+        e.t3.gh
+            .calls()
+            .contains(&format!("merge {PR} at 9c1e44d0a7b2c3")),
+        "{:?}",
+        e.t3.gh.calls()
+    );
+    assert!(
+        worker_starts(&e.t3).is_empty(),
+        "manual deploy mode must not launch an after-merge judge: {:?}",
+        worker_starts(&e.t3)
+    );
+    let posted_notes = e.stub.requests_to("POST /v1/tasks/factory-4/notes");
+    assert!(
+        posted_notes.iter().any(|r| {
+            r.body["text"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("note: board deploy_mode=manual; skipped post-merge checks")
+        }),
+        "expected Trail Rule manual-deploy skip note: {posted_notes:?}"
+    );
+    assert!(
+        !posted_notes.iter().any(|r| {
+            r.body["text"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("note: merged; waiting for after-merge checks")
+        }),
+        "must not write AFTER_MERGE_READY_NOTE in manual deploy mode: {posted_notes:?}"
+    );
+    assert_eq!(
+        finishes(&e).len(),
+        1,
+        "task should close immediately on merge in manual deploy mode"
+    );
+}
+
+#[tokio::test]
 async fn a_passed_task_with_after_merge_checks_runs_after_merge_judge_before_finishing() {
     let task = review_task("factory-4", 0);
     let mut e = judges_env(std::slice::from_ref(&task));

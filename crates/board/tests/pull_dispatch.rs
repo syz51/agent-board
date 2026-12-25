@@ -5568,6 +5568,7 @@ async fn legacy_review_skips_judge_on_conflicting_pr_and_reopens_for_rework() {
                 goal_review_every_secs: None,
                 kind: None,
                 curate_every_secs: None,
+                deploy_mode: None,
                 dispatch: None,
             },
         )

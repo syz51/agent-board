@@ -28,6 +28,24 @@ pub enum BoardKind {
     Unknown,
 }
 
+/// How post-merge deploys and `after merge:` checks are handled for a board.
+/// Open enum: unknown values from a newer server deserialize as `Unknown`, which the server
+/// refuses in requests.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeployMode {
+    /// Normal behavior: PRs merge and any `after merge:` checks emitted by the review
+    /// judge run through the deploy train / after-merge judge.
+    #[default]
+    Auto,
+    /// Merge-only mode: workers and review judges do not build, install, or deploy per PR;
+    /// PRs merge into the base branch and tasks close immediately on merge, deferring
+    /// rollouts to manual or scheduled batches.
+    Manual,
+    #[serde(other)]
+    Unknown,
+}
+
 /// Who originated a task: the user directly, a feedback report, or an agent.
 /// Open enum for `/v1` forward compatibility.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -134,6 +152,10 @@ pub struct Board {
     /// unset or from older servers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub curate_every_secs: Option<u64>,
+    /// How post-merge deploys and `after merge:` checks are handled on this board. Absent
+    /// from older servers, defaulting to [`DeployMode::Auto`].
+    #[serde(default)]
+    pub deploy_mode: DeployMode,
     /// The agent that holds the board's coordinator lease, if any: the dispatch agent of the
     /// device whose daemon runs the board.
     pub coordinator: Option<AgentId>,

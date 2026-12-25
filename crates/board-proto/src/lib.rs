@@ -258,11 +258,16 @@ mod tests {
         let board: Board = serde_json::from_value(legacy_board).unwrap();
         assert_eq!(board.kind, BoardKind::Project);
         assert_eq!(board.curate_every_secs, None);
+        assert_eq!(board.deploy_mode, DeployMode::Auto);
 
         // Open enums decode unknown values cleanly and TaskSize weights match WSJF spec.
         assert_eq!(
             serde_json::from_str::<BoardKind>("\"future_kind\"").unwrap(),
             BoardKind::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<DeployMode>("\"future_mode\"").unwrap(),
+            DeployMode::Unknown
         );
         assert_eq!(
             serde_json::from_str::<TaskOrigin>("\"future_origin\"").unwrap(),
