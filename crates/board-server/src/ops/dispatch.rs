@@ -30,9 +30,10 @@ use crate::ops::devices::{
 use crate::ops::expires;
 use crate::ops::judges::LIVE as LIVE_JUDGE;
 use crate::ops::runs::{
-    RUN_COLUMNS, ReviewVerdict, acquire_conflict_locks, after_merge_ready_at, get as get_run,
-    has_after_merge_checks, has_det_after_merge_fallback_note, is_standard_upgrade_deploy_pass,
-    new_run_id, review_verdict, run_row, standing_review_pass_for_task,
+    RUN_COLUMNS, ReviewVerdict, acquire_conflict_locks, after_merge_ready_at,
+    extract_after_merge_checks, get as get_run, has_after_merge_checks,
+    has_det_after_merge_fallback_note, is_standard_upgrade_deploy_pass, new_run_id, review_verdict,
+    run_row, standing_review_pass_for_task,
 };
 use crate::ops::tasks::{ENTERED_DOING, LAST_RUN, delegate_at_work};
 use crate::ops::usage::{get_bucket, validate_bucket_key};
@@ -86,6 +87,13 @@ const LLM_SPAWN_FAIL_STREAK_GAP_MS: i64 = 3_600_000;
 /// Grace window before dispatching a pre-merge `Review` on a task with no PR URL or `pr: none`
 /// note yet (15 minutes).
 const REVIEW_PR_FALLBACK_GRACE_MS: i64 = 15 * 60 * 1000;
+/// Default per-task poll cooldown (60 seconds) after a pull-dispatched pre-merge `Review`
+/// run was deterministically deferred at $0 (`review_ci_pending`, `review_branch_updated`,
+/// or `review_pr_wait`).
+const REVIEW_DEFER_DEFAULT_COOLDOWN_MS: i64 = 60 * 1000;
+/// Bounds (1s..=300s) on the `defer_secs` hint carried by a deferred pre-review `outcome`.
+const REVIEW_DEFER_COOLDOWN_MIN_MS: i64 = 1_000;
+const REVIEW_DEFER_COOLDOWN_MAX_MS: i64 = 300 * 1000;
 /// Maximum number of extracted likely paths tracked per worker candidate.
 const MAX_LIKELY_PATHS_PER_TASK: usize = 50;
 /// Maximum number of auto-derived repo-relative path `conflict_keys` attached to an open
@@ -375,6 +383,7 @@ struct Candidate {
     is_after_merge: bool,
     verdict_fast_lane: bool,
     wip_age_promotion: Option<WipAgePromotion>,
+    required_online_devices: Vec<DeviceName>,
 }
 
 /// Precomputed Stage 3b (`llm_spawn_fail_backoff`) result for a specific runner on `req.device`.
@@ -395,6 +404,7 @@ struct PreparedReady {
     candidates: Vec<PreparedCandidate>,
     verdict_holds: Vec<VerdictHold>,
     triage_holds: Vec<TriageHold>,
+    after_merge_device_holds: Vec<HoldRecord>,
     recent_board_units: HashMap<BoardSlug, u64>,
     total_recent_units: u64,
     read_req_active_managed_units: u32,
@@ -597,6 +607,7 @@ pub(crate) fn prepare_claim(cx: &Ctx<'_>, req: ValidatedClaim) -> Result<Prepare
         HashMap::with_capacity(review_tasks.len());
     let mut verdict_holds: Vec<VerdictHold> = Vec::new();
     let mut triage_holds: Vec<TriageHold> = Vec::new();
+    let mut after_merge_device_holds: Vec<HoldRecord> = Vec::new();
 
     // Stage 1: Candidate Enumeration across all active boards (read-only).
     let raw_candidates = enumerate_candidates(
@@ -608,10 +619,12 @@ pub(crate) fn prepare_claim(cx: &Ctx<'_>, req: ValidatedClaim) -> Result<Prepare
         &conflict_locks,
         &doing_tasks,
         &review_tasks,
+        &all_devices,
         &blocked_by_in_progress,
         &mut read_review_tasks,
         &mut verdict_holds,
         &mut triage_holds,
+        &mut after_merge_device_holds,
     )?;
 
     let checked_peers: HashSet<DeviceName> =
@@ -683,6 +696,7 @@ pub(crate) fn prepare_claim(cx: &Ctx<'_>, req: ValidatedClaim) -> Result<Prepare
             candidates,
             verdict_holds,
             triage_holds,
+            after_merge_device_holds,
             recent_board_units,
             total_recent_units,
             read_req_active_managed_units,
@@ -754,6 +768,10 @@ pub(crate) fn commit_claim(
     let conflict_locks = load_conflict_locks(cx)?;
     let active_task_leases = load_active_task_leases(cx)?;
     let all_devices = list_device_entries_with_free_updated(cx)?;
+    let device_status_map: HashMap<DeviceName, DeviceStatus> = all_devices
+        .iter()
+        .map(|(d, _)| (d.name.clone(), d.status))
+        .collect();
     let req_free_updated_at = all_devices
         .iter()
         .find(|(d, _)| d.name == req.device)
@@ -1069,6 +1087,27 @@ pub(crate) fn commit_claim(
                     continue;
                 }
             };
+
+            // Stage 2b: Device-targeted after-merge review requires every explicitly targeted
+            // fleet device to be online right now (re-checked atomically inside commit_claim).
+            if !cand.required_online_devices.is_empty() {
+                let offline_desc =
+                    offline_device_descriptions(&cand.required_online_devices, &device_status_map);
+                if !offline_desc.is_empty() {
+                    round_holds.push(HoldRecord {
+                        key: cand.key.clone(),
+                        board: cand.board.clone(),
+                        task_id: cand.task_id.clone(),
+                        reason: DispatchHoldReason::Requires,
+                        detail: format!(
+                            "after-merge review targets offline/asleep device(s): {}",
+                            offline_desc.join(", ")
+                        ),
+                        conflict_key: None,
+                    });
+                    continue;
+                }
+            }
 
             // Stage 3: Filter (re-checked in memory against fresh device state).
             let chosen_runner = match filter_candidate(
@@ -1418,6 +1457,11 @@ pub(crate) fn commit_claim(
             }
             ensure_triage_hold_note(cx, &device.name, hold)?;
         }
+    }
+
+    if req.supported_kinds.contains(&RunKind::Review) && !ready.after_merge_device_holds.is_empty()
+    {
+        first_pass_holds.extend(ready.after_merge_device_holds);
     }
 
     // Persist deduplicated rolling telemetry holds for unclaimed candidates, then summarize.
@@ -2830,6 +2874,11 @@ fn revalidate_candidate_db(
                 && let Some(ref tid) = cand.task_id
             {
                 if crate::ops::runs::standing_review_pass(cx, tid)?.is_some() {
+                    return Ok(false);
+                }
+                if let Some(latest_review) = load_latest_terminal_review_run_for(cx, tid)?
+                    && is_review_in_deferral_cooldown(cx, tid, &latest_review)?
+                {
                     return Ok(false);
                 }
                 let owner: Option<String> = cx
@@ -4500,10 +4549,12 @@ fn enumerate_candidates(
     conflict_locks: &HashMap<String, (u32, u32)>,
     doing_tasks: &[Task],
     review_tasks: &[Task],
+    all_devices: &[(DeviceEntry, Option<i64>)],
     blocked_by_in_progress: &HashSet<TaskId>,
     read_review_tasks: &mut HashMap<TaskId, (BoardSlug, i64, DeployMode, bool)>,
     verdict_holds: &mut Vec<VerdictHold>,
     triage_holds: &mut Vec<TriageHold>,
+    after_merge_device_holds: &mut Vec<HoldRecord>,
 ) -> Result<Vec<Candidate>> {
     let mut out: Vec<Candidate> = Vec::new();
     let now_ms = cx.now_ms();
@@ -4656,6 +4707,7 @@ fn enumerate_candidates(
             is_after_merge: false,
             verdict_fast_lane: false,
             wip_age_promotion,
+            required_online_devices: Vec::new(),
         });
     }
 
@@ -4668,8 +4720,16 @@ fn enumerate_candidates(
         eff_prio: Priority,
         blocker_fanout: u32,
         ready_at_ms: i64,
+        required_online_devices: Vec<DeviceName>,
     }
+    let registered_device_names: Vec<DeviceName> =
+        all_devices.iter().map(|(d, _)| d.name.clone()).collect();
+    let device_status_map: HashMap<DeviceName, DeviceStatus> = all_devices
+        .iter()
+        .map(|(d, _)| (d.name.clone(), d.status))
+        .collect();
     let latest_merge_runs = load_latest_terminal_merge_runs(cx, review_tasks)?;
+    let latest_review_runs = load_latest_terminal_review_runs(cx, review_tasks)?;
     let review_blocker_fanout = load_blocker_fanout(cx, review_tasks)?;
     let review_wip_since = load_review_wip_since(cx, review_tasks)?;
     let mut boards_with_inflight_pre_merge: HashSet<BoardSlug> = HashSet::new();
@@ -4760,12 +4820,34 @@ fn enumerate_candidates(
                             eff_prio,
                             blocker_fanout,
                             ready_at_ms,
+                            required_online_devices: Vec::new(),
                         });
                 } else {
                     if active_task_kinds.contains(&(task.id.clone(), RunKind::Review))
                         || conflict_locks.contains_key(&task_deploy_lock)
                         || legacy_judge_tasks.contains(&(JudgeKind::Review, task.id.clone()))
                     {
+                        continue;
+                    }
+                    let targeted_devices = after_merge_targeted_devices(
+                        &pass_note.text,
+                        &task.requires,
+                        &registered_device_names,
+                    );
+                    let offline_desc =
+                        offline_device_descriptions(&targeted_devices, &device_status_map);
+                    if !offline_desc.is_empty() {
+                        after_merge_device_holds.push(HoldRecord {
+                            key: format!("review:{}", task.id),
+                            board: task.board.clone(),
+                            task_id: Some(task.id.clone()),
+                            reason: DispatchHoldReason::Requires,
+                            detail: format!(
+                                "after-merge review targets offline/asleep device(s): {}",
+                                offline_desc.join(", ")
+                            ),
+                            conflict_key: None,
+                        });
                         continue;
                     }
                     llm_after_merge_groups
@@ -4776,6 +4858,7 @@ fn enumerate_candidates(
                             eff_prio,
                             blocker_fanout,
                             ready_at_ms,
+                            required_online_devices: targeted_devices,
                         });
                 }
             } else {
@@ -4811,10 +4894,16 @@ fn enumerate_candidates(
                 ),
             );
             boards_with_inflight_pre_merge.insert(task.board.clone());
-            // Pre-merge Review candidate (LLM, standard cost 2), gated on owner/PR readiness.
+            // Pre-merge Review candidate (LLM, standard cost 2), gated on owner/PR readiness
+            // and any per-task deterministic pre-review deferral cooldown.
             if active_task_kinds.contains(&(task.id.clone(), RunKind::Review))
                 || legacy_judge_tasks.contains(&(JudgeKind::Review, task.id.clone()))
                 || !is_review_ready(cx, task, &active_task_kinds)?
+            {
+                continue;
+            }
+            if let Some(latest_review) = latest_review_runs.get(&task.id)
+                && is_review_in_deferral_cooldown(cx, &task.id, latest_review)?
             {
                 continue;
             }
@@ -4858,6 +4947,7 @@ fn enumerate_candidates(
                 is_after_merge: false,
                 verdict_fast_lane: false,
                 wip_age_promotion,
+                required_online_devices: Vec::new(),
             });
         }
     }
@@ -4992,6 +5082,7 @@ fn enumerate_candidates(
             is_after_merge: false,
             verdict_fast_lane: false,
             wip_age_promotion: entry.wip_age_promotion,
+            required_online_devices: Vec::new(),
         });
     }
 
@@ -5127,6 +5218,7 @@ fn enumerate_candidates(
             is_after_merge: true,
             verdict_fast_lane: false,
             wip_age_promotion: None,
+            required_online_devices: Vec::new(),
         });
     }
 
@@ -5163,6 +5255,7 @@ fn enumerate_candidates(
         let train_expedited = entries.iter().any(|e| e.task.expedited);
         let mut extra_keys: Vec<ConflictKeySpec> = Vec::new();
         let mut requires: Vec<String> = Vec::new();
+        let mut required_online_devices: Vec<DeviceName> = Vec::new();
         for e in &entries {
             extra_keys.push(ConflictKeySpec {
                 key: format!("deploy:{}", e.task.id),
@@ -5172,6 +5265,11 @@ fn enumerate_candidates(
             for req in &e.task.requires {
                 if !requires.contains(req) {
                     requires.push(req.clone());
+                }
+            }
+            for dev in &e.required_online_devices {
+                if !required_online_devices.contains(dev) {
+                    required_online_devices.push(dev.clone());
                 }
             }
         }
@@ -5232,6 +5330,7 @@ fn enumerate_candidates(
             is_after_merge: true,
             verdict_fast_lane: false,
             wip_age_promotion: None,
+            required_online_devices,
         });
     }
 
@@ -5429,6 +5528,7 @@ fn enumerate_candidates(
                 is_after_merge: false,
                 verdict_fast_lane,
                 wip_age_promotion: None,
+                required_online_devices: Vec::new(),
             });
         }
     }
@@ -5540,6 +5640,7 @@ fn enumerate_candidates(
                 is_after_merge: false,
                 verdict_fast_lane: false,
                 wip_age_promotion: None,
+                required_online_devices: Vec::new(),
             });
         }
 
@@ -5616,6 +5717,7 @@ fn enumerate_candidates(
                 is_after_merge: false,
                 verdict_fast_lane: false,
                 wip_age_promotion: None,
+                required_online_devices: Vec::new(),
             });
         }
     }
@@ -5710,6 +5812,7 @@ fn enumerate_candidates(
             is_after_merge: false,
             verdict_fast_lane: false,
             wip_age_promotion: None,
+            required_online_devices: Vec::new(),
         });
     }
 
@@ -5880,6 +5983,7 @@ fn enumerate_candidates(
             is_after_merge: false,
             verdict_fast_lane: false,
             wip_age_promotion: None,
+            required_online_devices: Vec::new(),
         });
     }
 
@@ -5988,6 +6092,7 @@ fn enumerate_candidates(
             is_after_merge: false,
             verdict_fast_lane: false,
             wip_age_promotion: None,
+            required_online_devices: Vec::new(),
         });
     }
 
@@ -6138,6 +6243,7 @@ fn enumerate_housekeeping(
             is_after_merge: false,
             verdict_fast_lane: false,
             wip_age_promotion: None,
+            required_online_devices: Vec::new(),
         });
     }
 
@@ -6285,6 +6391,7 @@ fn enumerate_housekeeping(
             is_after_merge: false,
             verdict_fast_lane: false,
             wip_age_promotion: None,
+            required_online_devices: Vec::new(),
         });
     }
 
@@ -7592,6 +7699,203 @@ fn load_latest_terminal_merge_runs(
     Ok(out)
 }
 
+struct LatestReviewRun {
+    id: String,
+    state: RunState,
+    outcome: Option<serde_json::Value>,
+    ended_at_ms: i64,
+}
+
+fn load_latest_terminal_review_runs(
+    cx: &Ctx<'_>,
+    tasks: &[Task],
+) -> Result<HashMap<TaskId, LatestReviewRun>> {
+    if tasks.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let json_ids = crate::store::json_ids(tasks.iter().map(|t| t.id.as_str()));
+    let mut stmt = cx.db.prepare_cached(
+        "SELECT task_id, id, state, outcome_json, COALESCE(ended_at, updated_at) AS ended_at \
+         FROM runs \
+         WHERE origin = 'managed' AND kind = 'review' \
+           AND task_id IN (SELECT value FROM json_each(?1)) \
+           AND state IN ('succeeded', 'failed', 'preempted', 'orphaned', 'cancelled') \
+         ORDER BY task_id, COALESCE(ended_at, updated_at) DESC, created_at DESC, rowid DESC",
+    )?;
+    let mut rows = stmt.query([&json_ids])?;
+    let mut out = HashMap::new();
+    while let Some(r) = rows.next()? {
+        let task_id: TaskId = parse_id(&r.get::<_, String>(0)?)?;
+        if out.contains_key(&task_id) {
+            continue;
+        }
+        let outcome = r
+            .get::<_, Option<String>>(3)?
+            .map(|s| parse_json(&s))
+            .transpose()?;
+        out.insert(
+            task_id,
+            LatestReviewRun {
+                id: r.get(1)?,
+                state: parse_enum(&r.get::<_, String>(2)?)?,
+                outcome,
+                ended_at_ms: r.get(4)?,
+            },
+        );
+    }
+    Ok(out)
+}
+
+fn load_latest_terminal_review_run_for(
+    cx: &Ctx<'_>,
+    task_id: &TaskId,
+) -> Result<Option<LatestReviewRun>> {
+    cx.db
+        .prepare_cached(
+            "SELECT id, state, outcome_json, COALESCE(ended_at, updated_at) AS ended_at \
+             FROM runs \
+             WHERE origin = 'managed' AND kind = 'review' AND task_id = ?1 \
+               AND state IN ('succeeded', 'failed', 'preempted', 'orphaned', 'cancelled') \
+             ORDER BY COALESCE(ended_at, updated_at) DESC, created_at DESC, rowid DESC \
+             LIMIT 1",
+        )?
+        .query_row([task_id.as_str()], |r| {
+            let outcome = r
+                .get::<_, Option<String>>(2)?
+                .map(|s| parse_json(&s))
+                .transpose()?;
+            Ok(LatestReviewRun {
+                id: r.get(0)?,
+                state: parse_enum(&r.get::<_, String>(1)?)?,
+                outcome,
+                ended_at_ms: r.get(3)?,
+            })
+        })
+        .optional()
+        .map_err(Into::into)
+}
+
+/// Returns `true` when `latest_review` places `task_id` in per-task pre-review deferral
+/// cooldown (after a $0 deterministic pre-review check deferred on `review_ci_pending`,
+/// `review_branch_updated`, or `review_pr_wait`). Cleared early by any newer note or task
+/// mutation on `task_id`.
+fn is_review_in_deferral_cooldown(
+    cx: &Ctx<'_>,
+    task_id: &TaskId,
+    latest_review: &LatestReviewRun,
+) -> Result<bool> {
+    if latest_review.state != RunState::Cancelled {
+        return Ok(false);
+    }
+    let status = latest_review
+        .outcome
+        .as_ref()
+        .and_then(|v| v.get("status"))
+        .and_then(serde_json::Value::as_str);
+    if !matches!(
+        status,
+        Some("review_ci_pending" | "review_branch_updated" | "review_pr_wait")
+    ) {
+        return Ok(false);
+    }
+    let defer_ms = latest_review
+        .outcome
+        .as_ref()
+        .and_then(|v| v.get("defer_secs"))
+        .and_then(serde_json::Value::as_i64)
+        .map(|s| s.saturating_mul(1_000))
+        .unwrap_or(REVIEW_DEFER_DEFAULT_COOLDOWN_MS)
+        .clamp(REVIEW_DEFER_COOLDOWN_MIN_MS, REVIEW_DEFER_COOLDOWN_MAX_MS);
+    let mut until_ms = latest_review.ended_at_ms.saturating_add(defer_ms);
+    if let Some(wait_until) = latest_review
+        .outcome
+        .as_ref()
+        .and_then(|v| v.get("wait_until"))
+        .and_then(serde_json::Value::as_str)
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+    {
+        until_ms = until_ms.min(wait_until.timestamp_millis());
+    }
+    if cx.now_ms() >= until_ms {
+        return Ok(false);
+    }
+    let run_seq = run_latest_event_seq(cx, None, Some(task_id), &latest_review.id)?;
+    let latest_act: Option<(i64, i64)> = cx
+        .db
+        .prepare_cached(
+            "SELECT seq, at FROM events \
+             WHERE task = ?1 \
+               AND ( \
+                   type IN ('note_added', 'task_claimed', 'task_taken', 'task_released') \
+                   OR ( \
+                       type = 'task_updated' \
+                       AND NOT ( \
+                           actor = 'server' \
+                           AND COALESCE(json_array_length(json_extract(payload, '$.fields')), 0) = 0 \
+                       ) \
+                       AND COALESCE(json_extract(payload, '$.fields'), '') != '[\"rank\"]' \
+                   ) \
+               ) \
+             ORDER BY seq DESC LIMIT 1",
+        )?
+        .query_row([task_id.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    if let Some((act_seq, act_at)) = latest_act {
+        let cleared = match run_seq {
+            Some(rseq) => act_seq > rseq,
+            None => act_at > latest_review.ended_at_ms,
+        };
+        if cleared {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Extracts registered fleet devices explicitly targeted by an after-merge `review: pass`
+/// note's `after merge:` checks or explicit `device:<name>` entries in `task.requires`.
+fn after_merge_targeted_devices(
+    pass_text: &str,
+    task_requires: &[String],
+    registered_devices: &[DeviceName],
+) -> Vec<DeviceName> {
+    let checks = extract_after_merge_checks(pass_text);
+    let mut targeted = board_proto::targeted_devices_in_checks(&checks, registered_devices);
+    for req in task_requires {
+        if let Some(target_name) = req.strip_prefix(board_proto::DEVICE_CAPABILITY_PREFIX)
+            && let Some(dev) = registered_devices
+                .iter()
+                .find(|d| d.as_str().eq_ignore_ascii_case(target_name))
+            && !targeted.contains(dev)
+        {
+            targeted.push(dev.clone());
+        }
+    }
+    targeted
+}
+
+fn offline_device_descriptions(
+    targeted: &[DeviceName],
+    device_status_map: &HashMap<DeviceName, DeviceStatus>,
+) -> Vec<String> {
+    let mut offline = Vec::new();
+    for dev in targeted {
+        let status = device_status_map
+            .get(dev)
+            .copied()
+            .unwrap_or(DeviceStatus::Offline);
+        if status != DeviceStatus::Online {
+            let label = match status {
+                DeviceStatus::Stale => "stale/asleep",
+                DeviceStatus::Offline => "offline",
+                DeviceStatus::Online | DeviceStatus::Unknown => "offline",
+            };
+            offline.push(format!("{dev} ({label})"));
+        }
+    }
+    offline
+}
+
 /// SQL predicate matching real task activity (`note_added` or `task_updated` excluding
 /// empty-field server notices and pure `["rank"]` shifts from sibling task ranking).
 const REAL_MERGE_ACTIVITY_SQL: &str = "( \
@@ -7977,7 +8281,8 @@ fn run_latest_event_seq(
             .db
             .prepare_cached(
                 "SELECT MAX(seq) FROM events \
-                 WHERE task = ?1 AND type IN ('run_created', 'run_updated') \
+                 WHERE task = ?1 \
+                   AND type IN ('run_created', 'run_updated', 'run_cancelled', 'run_orphaned') \
                    AND json_extract(payload, '$.run_id') = ?2",
             )?
             .query_row(params![tid.as_str(), run_id], |r| r.get(0))?;
@@ -7990,7 +8295,8 @@ fn run_latest_event_seq(
             .db
             .prepare_cached(
                 "SELECT MAX(seq) FROM events \
-                 WHERE board = ?1 AND type IN ('run_created', 'run_updated') \
+                 WHERE board = ?1 \
+                   AND type IN ('run_created', 'run_updated', 'run_cancelled', 'run_orphaned') \
                    AND json_extract(payload, '$.run_id') = ?2",
             )?
             .query_row(params![b.as_str(), run_id], |r| r.get(0))?);

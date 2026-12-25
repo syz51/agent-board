@@ -80,6 +80,176 @@ pub fn device_has_capability(device: &DeviceName, capabilities: &[String], requi
     capabilities.iter().any(|c| c == required)
 }
 
+/// Extracts registered fleet devices explicitly targeted by `after merge:` check lines
+/// (for example `yizhemacbook-pro`, `sunmacbook-air`, `device:yizhemacbook-pro`, or unique
+/// trailing-segment aliases such as `Pro` / `Air` / `MacBook Pro` / `MacBook Air`).
+///
+/// Pure and deterministic so both `board-server` pull dispatch and `board` legacy dispatch
+/// defer device-targeted after-merge reviews while a required device heartbeat is offline or
+/// asleep without spawning a doomed LLM review.
+pub fn targeted_devices_in_checks(checks: &[&str], devices: &[DeviceName]) -> Vec<DeviceName> {
+    if checks.is_empty() || devices.is_empty() {
+        return Vec::new();
+    }
+
+    // Build unique trailing hyphen-segment aliases (e.g. `yizhemacbook-pro` -> `pro`,
+    // `sunmacbook-air` -> `air`), excluding segments shorter than 3 chars, generic words,
+    // segments colliding with another device's full name, or ambiguous shared segments.
+    const GENERIC_ALIASES: &[&str] = &[
+        "all", "any", "api", "app", "bot", "box", "cli", "dev", "git", "host", "mac", "main",
+        "new", "node", "old", "one", "ops", "prod", "run", "ssh", "test", "two", "vps", "web",
+    ];
+    let mut alias_counts: std::collections::BTreeMap<String, (usize, usize)> =
+        std::collections::BTreeMap::new();
+    for (idx, dev) in devices.iter().enumerate() {
+        if let Some((_, tail)) = dev.as_str().rsplit_once('-') {
+            let tail_lower = tail.to_ascii_lowercase();
+            if tail_lower.len() >= 3
+                && !GENERIC_ALIASES.contains(&tail_lower.as_str())
+                && !devices
+                    .iter()
+                    .any(|other| other.as_str().eq_ignore_ascii_case(&tail_lower))
+            {
+                alias_counts
+                    .entry(tail_lower)
+                    .and_modify(|(count, _)| *count += 1)
+                    .or_insert((1, idx));
+            }
+        }
+    }
+    let unique_aliases: Vec<(String, &DeviceName)> = alias_counts
+        .into_iter()
+        .filter_map(|(alias, (count, idx))| (count == 1).then_some((alias, &devices[idx])))
+        .collect();
+
+    fn is_cue_word(lower: &str) -> bool {
+        matches!(
+            lower,
+            "on" | "ssh"
+                | "host"
+                | "hosts"
+                | "device"
+                | "devices"
+                | "machine"
+                | "machines"
+                | "mac"
+                | "macs"
+                | "macbook"
+                | "both"
+                | "target"
+                | "targeting"
+                | "via"
+                | "from"
+                | "to"
+                | "for"
+        )
+    }
+
+    fn is_connector_word(lower: &str) -> bool {
+        matches!(lower, "and" | "or" | "the" | "both")
+    }
+
+    fn is_title_cased(tok: &str) -> bool {
+        let mut chars = tok.chars();
+        let Some(first) = chars.next() else {
+            return false;
+        };
+        first.is_ascii_uppercase() && chars.any(|c| c.is_ascii_lowercase())
+    }
+
+    let mut matched: Vec<DeviceName> = Vec::new();
+    let mut push_unique = |dev: &DeviceName| {
+        if !matched.iter().any(|existing| existing == dev) {
+            matched.push(dev.clone());
+        }
+    };
+
+    for check in checks {
+        let mut cue_active = false;
+        let bytes = check.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            // Scan delimiters between tokens and reset cue state on hard sentence boundaries.
+            while i < bytes.len()
+                && !(bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_' | b':'))
+            {
+                if matches!(bytes[i], b'.' | b';' | b'\n' | b'\r') {
+                    cue_active = false;
+                }
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_' | b':'))
+            {
+                i += 1;
+            }
+            let raw = &check[start..i];
+            let followed_by_colon = raw.ends_with(':');
+            let trimmed = raw.trim_matches(':');
+            if trimmed.is_empty() {
+                continue;
+            }
+
+            // Explicit `device:<name>` prefix matches strictly against full registered device names.
+            if let Some((prefix, rest)) = trimmed.split_once(':') {
+                if prefix.eq_ignore_ascii_case("device") {
+                    if let Some(dev) = devices
+                        .iter()
+                        .find(|d| d.as_str().eq_ignore_ascii_case(rest))
+                    {
+                        push_unique(dev);
+                        cue_active = true;
+                        continue;
+                    }
+                    cue_active = false;
+                    continue;
+                }
+                // Other colon-delimited tokens (e.g. `https://...`, `user:group`) are not device targets.
+                cue_active = false;
+                continue;
+            }
+
+            let lower = trimmed.to_ascii_lowercase();
+            let title_cased = is_title_cased(trimmed);
+
+            // 1. Exact full registered device name match.
+            if let Some(dev) = devices
+                .iter()
+                .find(|d| d.as_str().eq_ignore_ascii_case(&lower))
+            {
+                let long_or_structured =
+                    dev.as_str().len() >= 4 || dev.as_str().contains(['-', '_']);
+                if long_or_structured || cue_active || title_cased || followed_by_colon {
+                    push_unique(dev);
+                    cue_active = true;
+                    continue;
+                }
+            }
+
+            // 2. Unique trailing hyphen-segment alias (e.g. `Pro` -> `yizhemacbook-pro`).
+            if let Some((_, dev)) = unique_aliases.iter().find(|(alias, _)| alias == &lower)
+                && (cue_active || title_cased || followed_by_colon)
+            {
+                push_unique(dev);
+                cue_active = true;
+                continue;
+            }
+
+            if is_cue_word(&lower) {
+                cue_active = true;
+            } else if !is_connector_word(&lower) {
+                cue_active = false;
+            }
+        }
+    }
+
+    matched
+}
+
 /// Legacy `/v1/usage`, `/v1/usage/reserve` and `/v1/usage/approved` alias this provider in `usage_buckets`.
 pub const LEGACY_USAGE_PROVIDER: &str = "anthropic";
 
@@ -322,5 +492,74 @@ mod tests {
         ));
         assert!(device_has_capability(&other, &spoofed, "os:linux"));
         assert!(!device_has_capability(&other, &spoofed, "os:macos"));
+    }
+
+    #[test]
+    fn targeted_devices_in_checks_matches_names_aliases_and_avoids_false_positives() {
+        let pro: DeviceName = "yizhemacbook-pro".parse().unwrap();
+        let air: DeviceName = "sunmacbook-air".parse().unwrap();
+        let sai: DeviceName = "sai".parse().unwrap();
+        let svps: DeviceName = "svps".parse().unwrap();
+        let fleet = vec![pro.clone(), air.clone(), sai.clone(), svps.clone()];
+
+        // Full registered device names (with punctuation/backticks/device: prefix).
+        assert_eq!(
+            targeted_devices_in_checks(
+                &["reload LaunchAgent on `yizhemacbook-pro` and verify"],
+                &fleet
+            ),
+            vec![pro.clone()]
+        );
+        assert_eq!(
+            targeted_devices_in_checks(&["run device:sunmacbook-air setup check"], &fleet),
+            vec![air.clone()]
+        );
+
+        // Unique trailing hyphen-segment aliases (Pro / Air / MacBook Pro / Pro/Air).
+        assert_eq!(
+            targeted_devices_in_checks(&["verify LaunchAgent loaded on Pro"], &fleet),
+            vec![pro.clone()]
+        );
+        assert_eq!(
+            targeted_devices_in_checks(&["Pro/Air: reload launchd plist"], &fleet),
+            vec![pro.clone(), air.clone()]
+        );
+        assert_eq!(
+            targeted_devices_in_checks(&["verify on MacBook Pro and MacBook Air"], &fleet),
+            vec![pro.clone(), air.clone()]
+        );
+        assert_eq!(
+            targeted_devices_in_checks(&["run setup on pro and air"], &fleet),
+            vec![pro.clone(), air.clone()]
+        );
+
+        // Short exact device name (`sai`) with cue or colon.
+        assert_eq!(
+            targeted_devices_in_checks(&["check systemd timer on sai"], &fleet),
+            vec![sai.clone()]
+        );
+
+        // Non-device prose must NOT falsely trigger device targeting.
+        assert!(
+            targeted_devices_in_checks(
+                &[
+                    "deploy/upgrade.sh --yes and verify /healthz",
+                    "verify production endpoint and air-gap fallback",
+                    "on main verify pro features work",
+                ],
+                &fleet
+            )
+            .is_empty()
+        );
+
+        // Ambiguous trailing alias (`-pro` shared by two devices) is ignored as an alias,
+        // while full names still match.
+        let other_pro: DeviceName = "laptop-pro".parse().unwrap();
+        let ambiguous_fleet = vec![pro.clone(), other_pro.clone()];
+        assert!(targeted_devices_in_checks(&["verify on Pro"], &ambiguous_fleet).is_empty());
+        assert_eq!(
+            targeted_devices_in_checks(&["verify on laptop-pro"], &ambiguous_fleet),
+            vec![other_pro]
+        );
     }
 }

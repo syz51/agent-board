@@ -19828,3 +19828,518 @@ async fn lease_yield_suppression_prevents_spawn_and_yield_loop_until_lease_clear
     assert_eq!(s5, 200, "{r5}");
     assert_eq!(r5["claimed"][0]["task_id"], yielder_b);
 }
+
+#[tokio::test]
+async fn dispatch_claim_defers_device_targeted_after_merge_review_while_device_offline_or_stale() {
+    let t = T::new();
+    const DOTS_REPO: &str = "github.com/example/dotfiles";
+    t.register(WORKER, Some(DOTS_REPO), None).await;
+    t.register(REVIEWER, Some(DOTS_REPO), None).await;
+    t.register(DISPATCH_MAC, Some(DOTS_REPO), None).await;
+    autopilot_board(&t, "dots", &[DOTS_REPO], 4).await;
+
+    let sai_tok = create_device(&t, "sai").await;
+    let pro_tok = create_device(&t, "yizhemacbook-pro").await;
+    let air_tok = create_device(&t, "sunmacbook-air").await;
+
+    let hb_body = |sleepable: bool| {
+        json!({
+            "role": "runner",
+            "sleepable": sleepable,
+            "os": "linux",
+            "arch": "x86_64",
+            "capacity": { "weight_units": 8 },
+            "free_units": 8,
+            "runners": ["acp", "deterministic"],
+            "capabilities": ["os:linux"],
+            "repos": [DOTS_REPO],
+            "protocol_features": ["v1-json", "dispatch-claim-v1"]
+        })
+    };
+    let send_hb = |tok: &str, name: &str, sleepable: bool| {
+        let t_ref = &t;
+        let tok = tok.to_owned();
+        let path = format!("/v1/devices/{name}/heartbeat");
+        let body = hb_body(sleepable);
+        async move {
+            let (s, v) = send_as(t_ref, &tok, "PUT", &path, None, Some(body)).await;
+            assert_eq!(s, 200, "{v}");
+        }
+    };
+
+    // Pro heartbeats once, then goes stale/asleep (past 90s stale threshold).
+    send_hb(&pro_tok, "yizhemacbook-pro", true).await;
+    t.advance(TimeDelta::seconds(120));
+    // Air never heartbeats yet -> Offline.
+    // Sai heartbeats now -> Online!
+    send_hb(&sai_tok, "sai", false).await;
+
+    let mk_after_merge_task = |title: &str, pass_note: &str, pr_num: u32| {
+        let t_ref = &t;
+        let title = title.to_owned();
+        let pass_note = pass_note.to_owned();
+        async move {
+            let tid = make_reviewed_task(t_ref, "dots", &title, Some(&pass_note)).await;
+            let detail = t_ref
+                .ok("GET", &format!("/v1/tasks/{tid}"), None, None)
+                .await;
+            let pass_id = detail["notes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|n| n["kind"] == "decision")
+                .unwrap()["id"]
+                .as_i64()
+                .unwrap();
+            // Mark PR as already merged so after-merge review is ready.
+            t_ref
+                .ok(
+                    "POST",
+                    &format!("/v1/tasks/{tid}/notes"),
+                    Some(DISPATCH_MAC),
+                    Some(json!({
+                        "agent": DISPATCH_MAC,
+                        "kind": "note",
+                        "text": format!(
+                            "note: merged; waiting for after-merge checks. PR: https://{DOTS_REPO}/pull/{pr_num} (pass #{pass_id}) base: main merge_commit: abc123def456"
+                        )
+                    })),
+                )
+                .await;
+            tid
+        }
+    };
+
+    let t_pro = mk_after_merge_task(
+        "Reload LaunchAgent on Pro",
+        "review: pass. LGTM.\ncheck: true => 0\nafter merge: reload LaunchAgent on Pro\npr: https://github.com/example/dotfiles/pull/101",
+        101,
+    )
+    .await;
+    let t_both = mk_after_merge_task(
+        "Reload LaunchAgent on Pro and Air",
+        "review: pass. LGTM.\ncheck: true => 0\nafter merge: verify LaunchAgent on yizhemacbook-pro and Air\npr: https://github.com/example/dotfiles/pull/102",
+        102,
+    )
+    .await;
+    let t_generic = mk_after_merge_task(
+        "Verify service health",
+        "review: pass. LGTM.\ncheck: true => 0\nafter merge: verify /healthz returns 200\npr: https://github.com/example/dotfiles/pull/103",
+        103,
+    )
+    .await;
+
+    let claim_review = |dev: &str| {
+        json!({
+            "device": dev,
+            "free_units": 8,
+            "runners": ["acp"],
+            "capabilities": ["os:linux"],
+            "repos": [DOTS_REPO],
+            "supported_kinds": ["review"],
+            "max_claims": 2
+        })
+    };
+
+    // 1. While Pro is stale/asleep and Air is offline, sai claims ONLY the generic after-merge
+    //    task (`t_generic`); both device-targeted tasks (`t_pro`, `t_both`) are deferred with
+    //    a `requires` hold naming the offline/asleep devices.
+    let (s1, r1) = claim_as(&t, &sai_tok, claim_review("sai")).await;
+    assert_eq!(s1, 200, "{r1}");
+    let claimed1 = r1["claimed"].as_array().unwrap();
+    assert_eq!(claimed1.len(), 1, "only generic task should claim: {r1}");
+    assert_eq!(claimed1[0]["tasks"], json!([t_generic]));
+    let holds1 = r1["holds_summary"].as_array().unwrap();
+    assert!(
+        holds1.iter().any(|h| {
+            h["reason"] == "requires"
+                && h["detail"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("yizhemacbook-pro"))
+        }),
+        "expected requires hold naming offline/asleep Pro: {r1}"
+    );
+    // Finish t_generic's review run so the repo deploy lock is free.
+    let r_gen_id = claimed1[0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &sai_tok,
+            "PATCH",
+            &format!("/v1/runs/{r_gen_id}"),
+            None,
+            Some(json!({ "state": "cancelled", "reason": "done" })),
+        )
+        .await
+        .0,
+        200
+    );
+    let gen_ver = t
+        .ok("GET", &format!("/v1/tasks/{t_generic}"), None, None)
+        .await["task"]["version"]
+        .as_i64()
+        .unwrap();
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{t_generic}/done"),
+        Some(WORKER),
+        Some(json!({ "agent": WORKER, "version": gen_ver, "summary": "verified", "evidence": check(0) })),
+    )
+    .await;
+
+    // 2. With only t_pro and t_both remaining, sai claims NOTHING while Pro & Air are offline.
+    let (s2, r2) = claim_as(&t, &sai_tok, claim_review("sai")).await;
+    assert_eq!(s2, 200, "{r2}");
+    assert!(
+        r2["claimed"].as_array().unwrap().is_empty(),
+        "offline/asleep targeted devices must defer both tasks: {r2}"
+    );
+
+    // 3. Pro wakes up (heartbeat -> Online): t_pro claims immediately, while t_both STILL waits
+    //    because Air is still offline!
+    send_hb(&pro_tok, "yizhemacbook-pro", true).await;
+    let (s3, r3) = claim_as(&t, &sai_tok, claim_review("sai")).await;
+    assert_eq!(s3, 200, "{r3}");
+    let claimed3 = r3["claimed"].as_array().unwrap();
+    assert_eq!(
+        claimed3.len(),
+        1,
+        "t_pro should claim once Pro is online: {r3}"
+    );
+    assert_eq!(claimed3[0]["tasks"], json!([t_pro]));
+    let r_pro_id = claimed3[0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &sai_tok,
+            "PATCH",
+            &format!("/v1/runs/{r_pro_id}"),
+            None,
+            Some(json!({ "state": "cancelled", "reason": "done" })),
+        )
+        .await
+        .0,
+        200
+    );
+    let pro_ver = t.ok("GET", &format!("/v1/tasks/{t_pro}"), None, None).await["task"]["version"]
+        .as_i64()
+        .unwrap();
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{t_pro}/done"),
+        Some(WORKER),
+        Some(json!({ "agent": WORKER, "version": pro_ver, "summary": "verified on Pro", "evidence": check(0) })),
+    )
+    .await;
+
+    let (s3b, r3b) = claim_as(&t, &sai_tok, claim_review("sai")).await;
+    assert_eq!(s3b, 200, "{r3b}");
+    assert!(
+        r3b["claimed"].as_array().unwrap().is_empty(),
+        "t_both must still defer while sunmacbook-air is offline: {r3b}"
+    );
+
+    // 4. Air wakes up (heartbeat -> Online): now both Pro and Air are online, so t_both claims!
+    send_hb(&air_tok, "sunmacbook-air", true).await;
+    let (s4, r4) = claim_as(&t, &sai_tok, claim_review("sai")).await;
+    assert_eq!(s4, 200, "{r4}");
+    let claimed4 = r4["claimed"].as_array().unwrap();
+    assert_eq!(
+        claimed4.len(),
+        1,
+        "t_both should claim once Air is online: {r4}"
+    );
+    assert_eq!(claimed4[0]["tasks"], json!([t_both]));
+}
+
+#[tokio::test]
+async fn dispatch_claim_honors_review_deferral_cooldown_and_clears_on_expiry_or_activity() {
+    let t = T::new();
+    const CI_REPO: &str = "github.com/example/ci-gate";
+    t.register(WORKER, Some(CI_REPO), None).await;
+    autopilot_board(&t, "cigate", &[CI_REPO], 4).await;
+
+    let tok = create_device(&t, "mac-ci").await;
+    let (hs, hv) = send_as(
+        &t,
+        &tok,
+        "PUT",
+        "/v1/devices/mac-ci/heartbeat",
+        None,
+        Some(json!({
+            "role": "runner",
+            "os": "macos",
+            "arch": "aarch64",
+            "capacity": { "weight_units": 8 },
+            "free_units": 8,
+            "runners": ["acp"],
+            "capabilities": ["os:macos"],
+            "repos": [CI_REPO],
+            "protocol_features": ["v1-json", "dispatch-claim-v1"]
+        })),
+    )
+    .await;
+    assert_eq!(hs, 200, "{hv}");
+
+    let t1 = make_reviewed_task(&t, "cigate", "Pending CI task", None).await;
+    let t2 = make_reviewed_task(&t, "cigate", "Green CI sibling", None).await;
+
+    let claim_review = || {
+        json!({
+            "device": "mac-ci",
+            "free_units": 8,
+            "runners": ["acp"],
+            "capabilities": ["os:macos"],
+            "repos": [CI_REPO],
+            "supported_kinds": ["review"],
+            "max_claims": 1
+        })
+    };
+
+    // 1. Claim t1 and cancel with `review_ci_pending` (60s poll cooldown).
+    let (s1, r1) = claim_as(&t, &tok, claim_review()).await;
+    assert_eq!(s1, 200, "{r1}");
+    assert_eq!(r1["claimed"][0]["task_id"], t1);
+    let run1 = r1["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    let wait_until = (t.state.now() + TimeDelta::minutes(15)).to_rfc3339();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{run1}"),
+            None,
+            Some(json!({
+                "state": "cancelled",
+                "reason": "deferring LLM review while PR checks are pending",
+                "outcome": {
+                    "status": "review_ci_pending",
+                    "defer_secs": 60,
+                    "wait_until": wait_until,
+                    "skipped_llm": true
+                }
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // 2. Immediately claiming again skips t1 (in 60s cooldown) and claims sibling t2!
+    let (s2, r2) = claim_as(&t, &tok, claim_review()).await;
+    assert_eq!(s2, 200, "{r2}");
+    assert_eq!(
+        r2["claimed"][0]["task_id"], t2,
+        "sibling review task must not be starved while t1 waits on pending CI: {r2}"
+    );
+    let run2 = r2["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{run2}"),
+            None,
+            Some(json!({ "state": "cancelled", "reason": "test cleanup" })),
+        )
+        .await
+        .0,
+        200
+    );
+    let t2_ver = t.ok("GET", &format!("/v1/tasks/{t2}"), None, None).await["task"]["version"]
+        .as_i64()
+        .unwrap();
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{t2}/done"),
+        Some(WORKER),
+        Some(
+            json!({ "agent": WORKER, "version": t2_ver, "summary": "done", "evidence": check(0) }),
+        ),
+    )
+    .await;
+
+    // 3. At +59s, t1 is still in cooldown; at +60s, t1 becomes claimable again.
+    t.advance(TimeDelta::seconds(59));
+    let (s3, r3) = claim_as(&t, &tok, claim_review()).await;
+    assert_eq!(s3, 200, "{r3}");
+    assert!(
+        r3["claimed"].as_array().unwrap().is_empty(),
+        "t1 must remain in deferral cooldown at +59s: {r3}"
+    );
+    t.advance(TimeDelta::seconds(1));
+    let (s4, r4) = claim_as(&t, &tok, claim_review()).await;
+    assert_eq!(s4, 200, "{r4}");
+    assert_eq!(r4["claimed"][0]["task_id"], t1);
+    let run3 = r4["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+
+    // 4. Cancel with `review_branch_updated` (60s cooldown), then post a newer note on t1 ->
+    //    activity clears the deferral cooldown immediately without waiting 60s.
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{run3}"),
+            None,
+            Some(json!({
+                "state": "cancelled",
+                "reason": "updated behind PR branch; waiting for fresh checks",
+                "outcome": {
+                    "status": "review_branch_updated",
+                    "defer_secs": 60,
+                    "skipped_llm": true
+                }
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+    let (s5, r5) = claim_as(&t, &tok, claim_review()).await;
+    assert_eq!(s5, 200, "{r5}");
+    assert!(r5["claimed"].as_array().unwrap().is_empty());
+
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{t1}/notes"),
+        Some(WORKER),
+        Some(json!({
+            "agent": WORKER,
+            "kind": "note",
+            "text": "pushed follow-up fix"
+        })),
+    )
+    .await;
+    let (s6, r6) = claim_as(&t, &tok, claim_review()).await;
+    assert_eq!(s6, 200, "{r6}");
+    assert_eq!(
+        r6["claimed"][0]["task_id"], t1,
+        "new note on t1 must clear review deferral cooldown immediately: {r6}"
+    );
+}
+
+#[tokio::test]
+async fn dispatch_claim_review_deferral_cooldown_ignores_pre_cancel_activity_and_clears_on_post_cancel_activity()
+ {
+    let t = T::new();
+    const CI_REPO: &str = "github.com/example/ci-gate-seq";
+    t.register(WORKER, Some(CI_REPO), None).await;
+    autopilot_board(&t, "ciseq", &[CI_REPO], 4).await;
+
+    let tok = create_device(&t, "mac-ciseq").await;
+    let (hs, hv) = send_as(
+        &t,
+        &tok,
+        "PUT",
+        "/v1/devices/mac-ciseq/heartbeat",
+        None,
+        Some(json!({
+            "role": "runner",
+            "os": "macos",
+            "arch": "aarch64",
+            "capacity": { "weight_units": 8 },
+            "free_units": 8,
+            "runners": ["acp"],
+            "capabilities": ["os:macos"],
+            "repos": [CI_REPO],
+            "protocol_features": ["v1-json", "dispatch-claim-v1"]
+        })),
+    )
+    .await;
+    assert_eq!(hs, 200, "{hv}");
+
+    let t1 = make_reviewed_task(&t, "ciseq", "Pre-cancel activity task", None).await;
+    let claim_review = || {
+        json!({
+            "device": "mac-ciseq",
+            "free_units": 8,
+            "runners": ["acp"],
+            "capabilities": ["os:macos"],
+            "repos": [CI_REPO],
+            "supported_kinds": ["review"],
+            "max_claims": 1
+        })
+    };
+
+    // 1. Claim the review run (emits `run_created`), then record a task note WHILE the run is
+    //    still leased (e.g., a sibling lease-overlap note while `gh pr view` is in flight),
+    //    then cancel the run with `review_ci_pending` (emits `run_cancelled` at a higher seq).
+    let (s1, r1) = claim_as(&t, &tok, claim_review()).await;
+    assert_eq!(s1, 200, "{r1}");
+    assert_eq!(r1["claimed"][0]["task_id"], t1);
+    let run1 = r1["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{t1}/notes"),
+        Some(WORKER),
+        Some(json!({
+            "agent": WORKER,
+            "kind": "note",
+            "text": "sibling lease-overlap note posted while pre-review run was leased"
+        })),
+    )
+    .await;
+
+    let wait_until = (t.state.now() + TimeDelta::minutes(15)).to_rfc3339();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{run1}"),
+            None,
+            Some(json!({
+                "state": "cancelled",
+                "reason": "deferring LLM review while PR checks are pending",
+                "outcome": {
+                    "status": "review_ci_pending",
+                    "defer_secs": 60,
+                    "wait_until": wait_until,
+                    "skipped_llm": true
+                }
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // 2. The note recorded BEFORE `run_cancelled` must NOT clear the deferral cooldown
+    //    immediately or at +59s.
+    let (s2, r2) = claim_as(&t, &tok, claim_review()).await;
+    assert_eq!(s2, 200, "{r2}");
+    assert!(
+        r2["claimed"].as_array().unwrap().is_empty(),
+        "activity between run_created and run_cancelled must not bypass review deferral cooldown: {r2}"
+    );
+    t.advance(TimeDelta::seconds(59));
+    let (s3, r3) = claim_as(&t, &tok, claim_review()).await;
+    assert_eq!(s3, 200, "{r3}");
+    assert!(
+        r3["claimed"].as_array().unwrap().is_empty(),
+        "cooldown must still hold at +59s despite pre-cancel note: {r3}"
+    );
+
+    // 3. A note posted AFTER `run_cancelled` has seq > run_cancelled seq and clears cooldown
+    //    immediately!
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{t1}/notes"),
+        Some(WORKER),
+        Some(json!({
+            "agent": WORKER,
+            "kind": "note",
+            "text": "new commit pushed after deferral"
+        })),
+    )
+    .await;
+    let (s4, r4) = claim_as(&t, &tok, claim_review()).await;
+    assert_eq!(s4, 200, "{r4}");
+    assert_eq!(
+        r4["claimed"][0]["task_id"], t1,
+        "post-cancel activity must still clear review deferral cooldown immediately: {r4}"
+    );
+}
