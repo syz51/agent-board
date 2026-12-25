@@ -45,6 +45,12 @@ const JUDGES_AT_ONCE: usize = 2;
 const HOME_VERDICTS_AT_ONCE: usize = 2;
 /// Maximum proposals in one verdict batch or feedback items in one triage batch.
 const JUDGE_TASKS_AT_ONCE: usize = 5;
+/// Exponential backoff (5m -> 15m -> 60m) after consecutive no-op managed `RunKind::Triage`
+/// runs that exit `succeeded` without resolving or mutating the feedback task.
+const TRIAGE_NOOP_BACKOFF_MS: [i64; 3] = [5 * 60 * 1000, 15 * 60 * 1000, 60 * 60 * 1000];
+/// Consecutive no-op succeeded managed `RunKind::Triage` runs after which the server holds
+/// the feedback task and writes a single Trail Rule note (initial run + 3 backoff retries).
+const TRIAGE_NOOP_MAX_CONSECUTIVE: usize = TRIAGE_NOOP_BACKOFF_MS.len() + 1;
 /// Grace period after the server's repeat `idle_doing` notice before housekeeping releases.
 const RELEASE_GRACE_MS: i64 = 5 * 60 * 1000;
 /// Per-task merge cooldown after a deferred merge run whose checks failed (5 minutes).
@@ -298,6 +304,7 @@ struct PreparedCandidate {
 struct PreparedReady {
     candidates: Vec<PreparedCandidate>,
     verdict_holds: Vec<VerdictHold>,
+    triage_holds: Vec<TriageHold>,
     recent_board_units: HashMap<BoardSlug, u64>,
     total_recent_units: u64,
     read_req_active_managed_units: u32,
@@ -497,6 +504,7 @@ pub(crate) fn prepare_claim(cx: &Ctx<'_>, req: ValidatedClaim) -> Result<Prepare
     let mut read_review_tasks: HashMap<TaskId, (BoardSlug, i64, bool)> =
         HashMap::with_capacity(review_tasks.len());
     let mut verdict_holds: Vec<VerdictHold> = Vec::new();
+    let mut triage_holds: Vec<TriageHold> = Vec::new();
 
     // Stage 1: Candidate Enumeration across all active boards (read-only).
     let raw_candidates = enumerate_candidates(
@@ -511,6 +519,7 @@ pub(crate) fn prepare_claim(cx: &Ctx<'_>, req: ValidatedClaim) -> Result<Prepare
         &blocked_by_in_progress,
         &mut read_review_tasks,
         &mut verdict_holds,
+        &mut triage_holds,
     )?;
 
     let checked_peers: HashSet<DeviceName> =
@@ -581,6 +590,7 @@ pub(crate) fn prepare_claim(cx: &Ctx<'_>, req: ValidatedClaim) -> Result<Prepare
         plan: PreparedPlan::Ready(Box::new(PreparedReady {
             candidates,
             verdict_holds,
+            triage_holds,
             recent_board_units,
             total_recent_units,
             read_req_active_managed_units,
@@ -1251,6 +1261,54 @@ pub(crate) fn commit_claim(
                 }
             }
             ensure_verdict_hold_note(cx, &device.name, hold)?;
+        }
+    }
+
+    if req.supported_kinds.contains(&RunKind::Triage) && !ready.triage_holds.is_empty() {
+        let events_changed = write_max_event_seq != ready.read_max_event_seq;
+        let now = cx.now_ms();
+        let cutoff = cx.stale_cutoff();
+        let still_ready_sql = events_changed.then(|| {
+            format!(
+                "SELECT EXISTS (SELECT 1 FROM tasks t \
+                 WHERE t.id = :id AND {} \
+                   AND EXISTS (SELECT 1 FROM feedback ff WHERE ff.task = t.id))",
+                ready_sql("t")
+            )
+        });
+        for hold in &ready.triage_holds {
+            if let Some(ref sql) = still_ready_sql {
+                let still_ready: bool = cx.db.prepare_cached(sql)?.query_row(
+                    named_params! {
+                        ":id": hold.task_id.as_str(),
+                        ":now": now,
+                        ":cutoff": cutoff,
+                    },
+                    |r| r.get(0),
+                )?;
+                let task_mutated = cx.exists(
+                    "SELECT 1 FROM events WHERE task = ?1 AND seq > ?2",
+                    params![hold.task_id.as_str(), ready.read_max_event_seq],
+                )?;
+                if !still_ready || task_mutated {
+                    continue;
+                }
+            }
+            let reported_after: bool = cx
+                .db
+                .prepare_cached(
+                    "SELECT EXISTS ( \
+                         SELECT 1 FROM feedback \
+                         WHERE task = ?1 AND last_reported_at > ?2 \
+                     )",
+                )?
+                .query_row(params![hold.task_id.as_str(), hold.ended_at_ms], |r| {
+                    r.get(0)
+                })?;
+            if reported_after {
+                continue;
+            }
+            ensure_triage_hold_note(cx, &device.name, hold)?;
         }
     }
 
@@ -2590,6 +2648,17 @@ fn revalidate_candidate_db(
             Ok(true)
         }
         RunKind::Triage => {
+            if fresh.write_max_event_seq != fresh.read_max_event_seq
+                && cx.exists(
+                    "SELECT 1 FROM events \
+                     WHERE board = ?1 AND seq > ?2 \
+                       AND type IN ('run_created', 'run_updated') \
+                       AND json_extract(payload, '$.kind') = 'triage'",
+                    params![cand.board.as_str(), fresh.read_max_event_seq],
+                )?
+            {
+                return Ok(false);
+            }
             let sql = format!(
                 "SELECT 1 FROM tasks t \
                  WHERE t.id = :id AND t.board = :board \
@@ -3486,6 +3555,7 @@ fn enumerate_candidates(
     blocked_by_in_progress: &HashSet<TaskId>,
     read_review_tasks: &mut HashMap<TaskId, (BoardSlug, i64, bool)>,
     verdict_holds: &mut Vec<VerdictHold>,
+    triage_holds: &mut Vec<TriageHold>,
 ) -> Result<Vec<Candidate>> {
     let mut out: Vec<Candidate> = Vec::new();
 
@@ -4356,15 +4426,38 @@ fn enumerate_candidates(
             "t.board = :board AND {} AND EXISTS (SELECT 1 FROM feedback ff WHERE ff.task = t.id)",
             ready_sql("t")
         );
-        let mut fb_items = load_tasks(cx, &fb_filter, &vec![(":board", &fb_slug)])?;
-        if !fb_items.is_empty() {
-            feedback_board_has_ready = true;
+        let loaded_fb_items = load_tasks(cx, &fb_filter, &vec![(":board", &fb_slug)])?;
+        let mut inactive_fb_items: Vec<Task> = Vec::with_capacity(loaded_fb_items.len());
+        for item in loaded_fb_items {
+            if active_triage_tasks.contains(&item.id)
+                || conflict_locks.contains_key(&format!("triage:{}", item.id))
+                || legacy_judge_tasks.contains(&(JudgeKind::Triage, item.id.clone()))
+            {
+                feedback_board_has_ready = true;
+                continue;
+            }
+            inactive_fb_items.push(item);
         }
-        fb_items.retain(|t| {
-            !active_triage_tasks.contains(&t.id)
-                && !conflict_locks.contains_key(&format!("triage:{}", t.id))
-                && !legacy_judge_tasks.contains(&(JudgeKind::Triage, t.id.clone()))
-        });
+        let recent_triage_runs =
+            load_recent_succeeded_triage_runs(cx, &fb_board.slug, &inactive_fb_items)?;
+        let mut fb_items: Vec<Task> = Vec::with_capacity(inactive_fb_items.len());
+        for item in inactive_fb_items {
+            if let Some(runs) = recent_triage_runs.get(&item.id) {
+                match check_triage_noop_state(cx, &item, runs)? {
+                    TriageNoopState::Ready => {}
+                    TriageNoopState::Backoff => {
+                        feedback_board_has_ready = true;
+                        continue;
+                    }
+                    TriageNoopState::Capped(hold) => {
+                        triage_holds.push(hold);
+                        continue;
+                    }
+                }
+            }
+            feedback_board_has_ready = true;
+            fb_items.push(item);
+        }
         let sort_fb = |items: &mut Vec<Task>| {
             items.sort_by(|a, b| {
                 let pa = a.effective_priority.unwrap_or(a.priority);
@@ -5773,6 +5866,268 @@ fn ensure_verdict_hold_note(
             "note": note_id,
             "kind": NoteKind::Note,
             "verdict_hold_run": hold.run_id,
+        }),
+    )?;
+    Ok(())
+}
+
+/// Prefix for the one-time Trail Rule note written when a feedback item is held after
+/// hitting the consecutive no-op managed `RunKind::Triage` run cap.
+const TRIAGE_HOLD_NOTE_PREFIX: &str = "note: holding triage judges for ";
+
+/// Feedback item held from `RunKind::Triage` dispatch after hitting the consecutive no-op
+/// succeeded managed triage run cap.
+struct TriageHold {
+    board: BoardSlug,
+    task_id: TaskId,
+    run_id: String,
+    ended_at_ms: i64,
+    noop_count: usize,
+}
+
+/// Recent succeeded managed `RunKind::Triage` run covering a ready feedback item.
+struct SucceededTriageRun {
+    id: String,
+    created_at_ms: i64,
+    ended_at_ms: i64,
+    start_seq: Option<i64>,
+    end_seq: Option<i64>,
+}
+
+enum TriageNoopState {
+    Ready,
+    Backoff,
+    Capped(TriageHold),
+}
+
+/// Loads up to [`TRIAGE_NOOP_MAX_CONSECUTIVE`] newest succeeded managed `RunKind::Triage` runs
+/// covering each feedback item in `items` (matching both `runs.task_id` and batched
+/// `run_created` `payload.tasks` entries).
+fn load_recent_succeeded_triage_runs(
+    cx: &Ctx<'_>,
+    board: &BoardSlug,
+    items: &[Task],
+) -> Result<HashMap<TaskId, Vec<SucceededTriageRun>>> {
+    if items.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut remaining: HashSet<TaskId> = HashSet::with_capacity(items.len());
+    let mut min_created_ms = i64::MAX;
+    for item in items {
+        remaining.insert(item.id.clone());
+        min_created_ms = min_created_ms.min(item.created_at.timestamp_millis());
+    }
+
+    let mut out: HashMap<TaskId, Vec<SucceededTriageRun>> = HashMap::new();
+    let mut stmt = cx.db.prepare_cached(
+        "SELECT r.id, r.task_id, r.created_at, COALESCE(r.ended_at, r.updated_at), \
+                (SELECT json_extract(e.payload, '$.tasks') \
+                 FROM events e \
+                 WHERE json_extract(e.payload, '$.run_id') = r.id \
+                   AND e.type = 'run_created' \
+                 ORDER BY e.seq DESC LIMIT 1) \
+         FROM runs r \
+         WHERE r.board = ?1 AND r.kind = 'triage' AND r.origin = 'managed' \
+           AND r.state = 'succeeded' AND r.ended_at >= ?2 \
+         ORDER BY r.ended_at DESC, r.rowid DESC",
+    )?;
+    let mut seq_stmt = cx.db.prepare_cached(
+        "SELECT MIN(e.seq), \
+                COALESCE( \
+                    MAX(CASE \
+                        WHEN e.type = 'run_updated' \
+                             AND json_extract(e.payload, '$.to') = 'succeeded' THEN e.seq \
+                        WHEN e.type = 'run_created' \
+                             AND json_extract(e.payload, '$.state') = 'succeeded' THEN e.seq \
+                    END), \
+                    MAX(e.seq) \
+                ) \
+         FROM events e \
+         WHERE json_extract(e.payload, '$.run_id') = ?1 \
+           AND e.type IN ('run_created', 'run_updated')",
+    )?;
+    let mut rows = stmt.query(params![board.as_str(), min_created_ms])?;
+    while let Some(r) = rows.next()? {
+        let run_id: String = r.get(0)?;
+        let primary_task: Option<TaskId> = r
+            .get::<_, Option<String>>(1)?
+            .as_deref()
+            .map(parse_id)
+            .transpose()?;
+        let created_at_ms: i64 = r.get(2)?;
+        let ended_at_ms: i64 = r.get(3)?;
+        let tasks_json: Option<String> = r.get(4)?;
+
+        let mut covered: Vec<TaskId> = Vec::new();
+        if let Some(tid) = primary_task {
+            covered.push(tid);
+        }
+        if let Some(raw) = tasks_json
+            && let Ok(batch) = serde_json::from_str::<Vec<TaskId>>(&raw)
+        {
+            for tid in batch {
+                if !covered.contains(&tid) {
+                    covered.push(tid);
+                }
+            }
+        }
+        let matched: Vec<TaskId> = covered
+            .into_iter()
+            .filter(|tid| remaining.contains(tid))
+            .collect();
+        if !matched.is_empty() {
+            let (start_seq, end_seq): (Option<i64>, Option<i64>) =
+                seq_stmt.query_row([run_id.as_str()], |sr| Ok((sr.get(0)?, sr.get(1)?)))?;
+            for tid in matched {
+                let list = out.entry(tid.clone()).or_default();
+                list.push(SucceededTriageRun {
+                    id: run_id.clone(),
+                    created_at_ms,
+                    ended_at_ms,
+                    start_seq,
+                    end_seq,
+                });
+                if list.len() >= TRIAGE_NOOP_MAX_CONSECUTIVE {
+                    remaining.remove(&tid);
+                }
+            }
+        }
+        if remaining.is_empty() {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Evaluates the consecutive no-op managed `RunKind::Triage` streak for `task`.
+///
+/// `runs` must be ordered newest-first (`ended_at DESC`). Any real mutation on `task`
+/// (`note_added` excluding dispatcher triage hold notes, `evidence_added`, `ask_answered`,
+/// non-rank/non-empty `task_updated`, or a newer feedback report) at or after a run started
+/// breaks the no-op tail and re-arms triage.
+fn check_triage_noop_state(
+    cx: &Ctx<'_>,
+    task: &Task,
+    runs: &[SucceededTriageRun],
+) -> Result<TriageNoopState> {
+    let Some(latest) = runs.first() else {
+        return Ok(TriageNoopState::Ready);
+    };
+
+    let latest_mutation: Option<(i64, i64)> = cx
+        .db
+        .prepare_cached(
+            "SELECT seq, at FROM events \
+             WHERE task = ?1 \
+               AND ( \
+                   (type = 'note_added' \
+                    AND json_extract(payload, '$.triage_hold_run') IS NULL) \
+                   OR type IN ('evidence_added', 'ask_answered') \
+                   OR ( \
+                       type = 'task_updated' \
+                       AND NOT ( \
+                           actor = 'server' \
+                           AND COALESCE(json_array_length(json_extract(payload, '$.fields')), 0) = 0 \
+                       ) \
+                       AND COALESCE(json_extract(payload, '$.fields'), '') != '[\"rank\"]' \
+                   ) \
+               ) \
+             ORDER BY seq DESC LIMIT 1",
+        )?
+        .query_row([task.id.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+
+    let task_created_ms = task.created_at.timestamp_millis();
+    let last_report_ms = task.feedback.as_ref().and_then(|fb| {
+        let rep_ms = fb.last_reported_at.timestamp_millis();
+        (fb.reports > 1 || rep_ms > task_created_ms).then_some(rep_ms)
+    });
+
+    let mut streak: usize = 0;
+    for run in runs {
+        if run.end_seq.is_none() && task.updated_at.timestamp_millis() > run.ended_at_ms {
+            break;
+        }
+        if let Some((mut_seq, mut_at)) = latest_mutation {
+            let mutated_during_or_after = match run.start_seq {
+                Some(start_seq) => mut_seq >= start_seq,
+                None => mut_at >= run.created_at_ms,
+            };
+            if mutated_during_or_after {
+                break;
+            }
+        }
+        if last_report_ms.is_some_and(|rep_ms| rep_ms > run.created_at_ms) {
+            break;
+        }
+        streak += 1;
+        if streak >= TRIAGE_NOOP_MAX_CONSECUTIVE {
+            break;
+        }
+    }
+
+    if streak == 0 {
+        return Ok(TriageNoopState::Ready);
+    }
+    if streak >= TRIAGE_NOOP_MAX_CONSECUTIVE {
+        return Ok(TriageNoopState::Capped(TriageHold {
+            board: task.board.clone(),
+            task_id: task.id.clone(),
+            run_id: latest.id.clone(),
+            ended_at_ms: latest.ended_at_ms,
+            noop_count: streak,
+        }));
+    }
+
+    let backoff_ms = TRIAGE_NOOP_BACKOFF_MS[streak - 1];
+    if cx.now_ms() < latest.ended_at_ms.saturating_add(backoff_ms) {
+        return Ok(TriageNoopState::Backoff);
+    }
+    Ok(TriageNoopState::Ready)
+}
+
+/// Writes one Trail Rule note on a held feedback item when consecutive no-op succeeded
+/// managed triage runs hit [`TRIAGE_NOOP_MAX_CONSECUTIVE`], so the task always carries a
+/// durable board record of why triage stopped dispatching.
+fn ensure_triage_hold_note(cx: &mut Ctx<'_>, device: &DeviceName, hold: &TriageHold) -> Result<()> {
+    let already: bool = cx
+        .db
+        .prepare_cached(
+            "SELECT EXISTS ( \
+                 SELECT 1 FROM events \
+                 WHERE task = ?1 AND type = 'note_added' \
+                   AND json_extract(payload, '$.triage_hold_run') = ?2 \
+             )",
+        )?
+        .query_row(params![hold.task_id.as_str(), hold.run_id.as_str()], |r| {
+            r.get(0)
+        })?;
+    if already {
+        return Ok(());
+    }
+    let dispatch_agent = format!("dispatch:{device}");
+    let ended = ts(hold.ended_at_ms).format("%Y-%m-%d %H:%MZ");
+    let text = format!(
+        "{TRIAGE_HOLD_NOTE_PREFIX}{}: {} consecutive succeeded managed triage runs \
+         (latest run {} ended at {}) exited without resolving or mutating this feedback item; \
+         holding triage until a new report, note, or task update arrives",
+        hold.task_id, hold.noop_count, hold.run_id, ended
+    );
+    cx.db.execute(
+        "INSERT INTO notes (task, agent, kind, text, at) VALUES (?1, ?2, 'note', ?3, ?4)",
+        params![hold.task_id.as_str(), &dispatch_agent, &text, cx.now_ms()],
+    )?;
+    let note_id = cx.db.last_insert_rowid();
+    cx.emit(
+        Some(&hold.board),
+        &dispatch_agent,
+        EventType::NoteAdded,
+        Some(&hold.task_id),
+        serde_json::json!({
+            "note": note_id,
+            "kind": NoteKind::Note,
+            "triage_hold_run": hold.run_id,
+            "triage_noop_count": hold.noop_count,
         }),
     )?;
     Ok(())
