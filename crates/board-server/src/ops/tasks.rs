@@ -5028,6 +5028,7 @@ fn check_claimable_for_done(cx: &Ctx<'_>, task: &Task, agent: &AgentId) -> Resul
         check_blockers_done(cx, task, agent)?;
     }
     check_not_before(cx, task)?;
+    check_wait_for_device(task)?;
     Ok(())
 }
 

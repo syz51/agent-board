@@ -1403,3 +1403,119 @@ async fn take_refuses_review_task_parked_on_wait_for_device() {
         "{taken_review}"
     );
 }
+
+#[tokio::test]
+async fn done_refuses_unowned_tasks_parked_on_wait_for_device() {
+    const OTHER: &str = "t3:other";
+
+    let t = T::new();
+    t.register(ME, Some(REPO), None).await;
+    t.register(OTHER, Some(REPO), None).await;
+    t.board("dev-done", &[REPO]).await;
+
+    let created = t
+        .as_user(
+            "POST",
+            "/v1/admin/devices",
+            Some(json!({ "name": "sleep-mac" })),
+        )
+        .await
+        .1;
+    let sleep_mac_auth = format!("Bearer {}", created["token"].as_str().unwrap());
+
+    // 1. Unowned open task parked on `wait_for_device`.
+    let open_id = t
+        .task_with(
+            ME,
+            json!({
+                "board": "dev-done",
+                "title": "Open parked on device",
+                "wait_for_device": "sleep-mac",
+            }),
+        )
+        .await;
+
+    // 2. Unowned blocked task parked on `wait_for_device` (no blocked_reason, no blockers).
+    let blocked_id = t.task(ME, "dev-done", "Blocked parked on device").await;
+    let (s, parked_blocked) = t
+        .patch(
+            ME,
+            &blocked_id,
+            json!({ "status": "blocked", "wait_for_device": "sleep-mac" }),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{parked_blocked}");
+    assert_eq!(parked_blocked["status"], "blocked");
+    assert!(parked_blocked["owner"].is_null());
+    assert_eq!(parked_blocked["wait_for_device"], "sleep-mac");
+
+    // `done` must reject both while `sleep-mac` is still offline, preserving status,
+    // null owner, and `wait_for_device` without emitting `task_claimed` or `task_done`.
+    for (tid, expected_status) in [(&open_id, "open"), (&blocked_id, "blocked")] {
+        let (s, v) = t.done(OTHER, tid, super::check(0)).await;
+        assert_eq!(
+            (s.as_u16(), v["code"].as_str()),
+            (400, Some("invalid_transition")),
+            "{tid}: {v}"
+        );
+        assert!(
+            v["message"].as_str().unwrap().contains("sleep-mac"),
+            "{tid}: refusal should name waiting device: {v}"
+        );
+        assert!(
+            v["next"].as_str().unwrap().contains("wait_for_device=none"),
+            "{tid}: refusal hint should show how to clear wait_for_device: {v}"
+        );
+
+        let after = t.get_task(tid).await;
+        assert_eq!(after["status"], expected_status, "{tid}: {after}");
+        assert!(after["owner"].is_null(), "{tid}: {after}");
+        assert_eq!(after["wait_for_device"], "sleep-mac", "{tid}: {after}");
+    }
+
+    let events = t
+        .ok(
+            "GET",
+            "/v1/events?board=dev-done&since=0&limit=200",
+            None,
+            None,
+        )
+        .await["events"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(
+        !events
+            .iter()
+            .any(|e| e["type"] == "task_claimed" || e["type"] == "task_done"),
+        "refused done must not emit task_claimed or task_done: {events:?}"
+    );
+
+    // Once `sleep-mac` heartbeats online and clears `wait_for_device`, unowned `done` succeeds.
+    let (s, _) = t
+        .send(
+            "PUT",
+            "/v1/devices/sleep-mac/heartbeat",
+            &[("authorization", sleep_mac_auth.as_str())],
+            Some(json!({ "os": "macos", "arch": "arm64" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+
+    for tid in [&open_id, &blocked_id] {
+        let unparked = t.get_task(tid).await;
+        assert!(
+            unparked.get("wait_for_device").is_none(),
+            "{tid}: {unparked}"
+        );
+
+        let (s, done_task) = t.done(OTHER, tid, super::check(0)).await;
+        assert_eq!(s.as_u16(), 200, "{tid}: {done_task}");
+        assert_eq!(done_task["status"], "done", "{tid}: {done_task}");
+        assert_eq!(done_task["owner"], OTHER, "{tid}: {done_task}");
+        assert!(
+            done_task.get("wait_for_device").is_none(),
+            "{tid}: {done_task}"
+        );
+    }
+}
