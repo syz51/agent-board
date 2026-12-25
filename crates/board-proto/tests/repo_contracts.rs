@@ -4,8 +4,8 @@
 //! 2. Workspace vs. crate dependency placement (external deps in `[workspace.dependencies]` are
 //!    shared across >=2 crates, and crates reference workspace deps via `.workspace = true`).
 //! 3. Public-repository placeholder & secret hygiene (no private keys, real API tokens, real
-//!    tailnet hostnames, personal `com.syz51.*` job IDs, or non-`agent-board` `syz51/*` repos
-//!    in tracked files).
+//!    tailnet hostnames, personal `com.syz51.*` job IDs, non-`agent-board` `syz51/*` repos,
+//!    personal home paths, or personal device hostnames in tracked files).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -236,6 +236,31 @@ fn scan_for_secrets(rel: &str, content: &str, findings: &mut Vec<String>) {
                 from = repo_start;
             }
         }
+
+        // 6. Personal home directory paths and personal device hostnames.
+        let lower = line.to_ascii_lowercase();
+        for marker in [
+            "users/roy",
+            "users\\roy",
+            "users\\\\roy",
+            "users/sunyizhe",
+            "users\\sunyizhe",
+            "users\\\\sunyizhe",
+        ] {
+            if lower.contains(marker) {
+                findings.push(format!(
+                    "{rel}:{lineno}: personal home path `{marker}` detected (use `/Users/alice/project`)"
+                ));
+                break;
+            }
+        }
+        for device in ["sunmacbook-", "yizhemacbook-"] {
+            if lower.contains(device) {
+                findings.push(format!(
+                    "{rel}:{lineno}: personal device name `{device}*` detected (use `laptop-a`/`laptop-b` or `laptop-pro`/`laptop-air`)"
+                ));
+            }
+        }
     }
 }
 
@@ -254,10 +279,17 @@ fn secret_scanner_catches_real_leaks_and_allows_placeholders() {
         "git@github.com:syz51/private-repo.git",
         "com.example.disk-space-alert",
         "com.syz51.disk-space-alert",
+        "/Users/alice/project",
+        "/Users/roy/masters",
+        "C:\\Users\\roy\\masters",
+        "\"local://C:\\\\Users\\\\roy\\\\masters\"",
+        "laptop-a laptop-b laptop-pro laptop-air",
+        "sunmacbook-air",
+        "yizhemacbook-pro",
     ]
     .join("\n");
     scan_for_secrets("docs/sample.md", &sample, &mut findings);
-    assert_eq!(findings.len(), 6, "expected 6 findings, got {findings:?}");
+    assert_eq!(findings.len(), 11, "expected 11 findings, got {findings:?}");
 }
 
 #[test]
