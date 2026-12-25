@@ -2410,3 +2410,172 @@ async fn non_resumable_non_t3_managed_runs_settle_agents_to_ended_while_t3_settl
         assert_eq!(agent["state"], expected_state, "swept runner={runner}");
     }
 }
+
+#[tokio::test]
+async fn managed_terminal_state_honors_device_runner_capability_overrides() {
+    let t = T::new();
+    t.board("factory", &[REPO]).await;
+
+    let cap_dev = "cap-runner";
+    let cap_tok = create_device(&t, cap_dev).await;
+    let dispatch_cap = format!("dispatch:{cap_dev}");
+    let (hs, hv) = send_as_device(
+        &t,
+        &cap_tok,
+        "PUT",
+        &format!("/v1/devices/{cap_dev}/heartbeat"),
+        None,
+        Some(json!({
+            "role": "runner",
+            "os": "macos",
+            "arch": "aarch64",
+            "capacity": { "weight_units": 8 },
+            "free_units": 8,
+            "runners": ["pi", "t3", "custom-harness"],
+            "capabilities": [
+                "runner:pi:resumable",
+                "runner:custom-harness:resumable",
+                "runner:t3:oneshot"
+            ],
+            "repos": [REPO],
+            "protocol_features": ["v1-json"]
+        })),
+    )
+    .await;
+    assert_eq!(hs, 200, "{hv}");
+
+    // Direct settle via `PATCH /v1/runs/{id}` honors `runner:<name>:resumable` -> `idle`
+    // and `runner:t3:oneshot` -> `ended`.
+    for (agent_id, runtime, runner, expected_state) in [
+        ("pi:resumable-1", "pi", "pi", "idle"),
+        ("acp:custom-1", "acp", "custom-harness", "idle"),
+        ("t3:oneshot-1", "claude", "t3", "ended"),
+    ] {
+        let (rs, rv) = send_as_device(
+            &t,
+            &cap_tok,
+            "POST",
+            "/v1/agents",
+            Some(agent_id),
+            Some(json!({
+                "id": agent_id,
+                "runtime": runtime,
+                "device": cap_dev,
+                "repo": REPO,
+            })),
+        )
+        .await;
+        assert_eq!(rs, 200, "{rv}");
+
+        let (cs, run) = send_as_device(
+            &t,
+            &cap_tok,
+            "POST",
+            "/v1/runs",
+            Some(&dispatch_cap),
+            Some(json!({
+                "board": "factory",
+                "kind": "goal",
+                "origin": "managed",
+                "device": cap_dev,
+                "runner": runner,
+                "state": "running",
+                "agent_id": agent_id,
+            })),
+        )
+        .await;
+        assert_eq!(cs, 200, "{run}");
+        let run_id = run["id"].as_str().unwrap();
+
+        let (ps, pv) = send_as_device(
+            &t,
+            &cap_tok,
+            "PATCH",
+            &format!("/v1/runs/{run_id}"),
+            Some(&dispatch_cap),
+            Some(json!({ "state": "succeeded" })),
+        )
+        .await;
+        assert_eq!(ps, 200, "{pv}");
+
+        let agent = t
+            .ok("GET", &format!("/v1/agents/{agent_id}"), None, None)
+            .await;
+        assert_eq!(
+            agent["state"], expected_state,
+            "PATCH settle runner={runner} agent={agent_id}: expected {expected_state}, got {agent}"
+        );
+    }
+
+    // Background sweeper also reads `devices.capabilities_json` and honors the overrides.
+    for (agent_id, runtime, runner, expected_state) in [
+        ("pi:resumable-swept", "pi", "pi", "idle"),
+        ("t3:oneshot-swept", "claude", "t3", "ended"),
+    ] {
+        let (rs, rv) = send_as_device(
+            &t,
+            &cap_tok,
+            "POST",
+            "/v1/agents",
+            Some(agent_id),
+            Some(json!({
+                "id": agent_id,
+                "runtime": runtime,
+                "device": cap_dev,
+                "repo": REPO,
+            })),
+        )
+        .await;
+        assert_eq!(rs, 200, "{rv}");
+
+        let (cs, run) = send_as_device(
+            &t,
+            &cap_tok,
+            "POST",
+            "/v1/runs",
+            Some(&dispatch_cap),
+            Some(json!({
+                "board": "factory",
+                "kind": "goal",
+                "origin": "managed",
+                "device": cap_dev,
+                "runner": runner,
+                "state": "running",
+                "agent_id": agent_id,
+            })),
+        )
+        .await;
+        assert_eq!(cs, 200, "{run}");
+        let run_id = run["id"].as_str().unwrap().to_owned();
+        let agent_id_owned = agent_id.to_owned();
+        t.state
+            .write(move |cx| {
+                let now = cx.now_ms();
+                cx.db.execute(
+                    "UPDATE runs SET state = 'succeeded', ended_at = ?2, updated_at = ?2 WHERE id = ?1",
+                    rusqlite::params![run_id, now],
+                )?;
+                cx.db.execute(
+                    "UPDATE agents SET state = 'running', last_seen = ?2 WHERE id = ?1",
+                    rusqlite::params![agent_id_owned, now - 5_000],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let settled = t
+            .state
+            .write(crate::ops::runs::sweep_finished_managed_agents)
+            .await
+            .unwrap();
+        assert_eq!(settled, 1, "swept runner={runner}");
+        let agent = t
+            .ok("GET", &format!("/v1/agents/{agent_id}"), None, None)
+            .await;
+        assert_eq!(
+            agent["state"], expected_state,
+            "sweep settle runner={runner} agent={agent_id}: expected {expected_state}, got {agent}"
+        );
+    }
+}

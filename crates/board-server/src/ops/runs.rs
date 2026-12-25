@@ -1385,7 +1385,14 @@ pub(crate) fn update(
         && before.origin == RunOrigin::Managed
         && let Some(ref agent) = agent_id
     {
-        settle_finished_managed_agent(cx, agent, id, next_state, &before.runner)?;
+        settle_finished_managed_agent(
+            cx,
+            agent,
+            id,
+            next_state,
+            &before.runner,
+            before.device.as_str(),
+        )?;
     }
 
     // Trail Rule: emit a durable event for state transitions and meaningful metadata changes,
@@ -1933,10 +1940,12 @@ fn sweep_obsolete_waiting_merge_runs(cx: &mut Ctx<'_>) -> Result<usize> {
 }
 
 /// Target terminal [`AgentState`] when a managed run finishes without a `Stop` hook:
-/// non-resumable runners (such as `acp`, `pi`, `opencode`, `herder`, and standalone CLI
-/// subprocesses) exit and cannot be resumed (`Ended`), whereas resumable runners (such as
-/// `t3`) keep a resumable thread alive (`Idle`) so `review: changes` wakes still resume it
-/// while deterministic merges and `done --take` no longer stall for `owner_left_secs`.
+/// non-resumable runners (such as `acp`, `pi`, `opencode`, `herder`, standalone CLI
+/// subprocesses, or `t3` on a device advertising `runner:t3:oneshot`) exit and cannot be
+/// resumed (`Ended`), whereas resumable runners (such as `t3` by default, or any non-T3
+/// runner whose device advertises `runner:<name>:resumable`) keep a resumable thread alive
+/// (`Idle`) so `review: changes` wakes still resume it while deterministic merges and
+/// `done --take` no longer stall for `owner_left_secs`.
 #[derive(Clone, Copy)]
 enum ManagedTerminalState {
     Ended,
@@ -1944,8 +1953,8 @@ enum ManagedTerminalState {
 }
 
 impl ManagedTerminalState {
-    fn for_runner(runner: &str) -> Self {
-        if board_proto::is_resumable_runner(runner, &[]) {
+    fn for_runner(runner: &str, device_capabilities: &[String]) -> Self {
+        if board_proto::is_resumable_runner(runner, device_capabilities) {
             Self::Idle
         } else {
             Self::Ended
@@ -1965,6 +1974,28 @@ impl ManagedTerminalState {
             Self::Idle => AgentState::Idle,
         }
     }
+}
+
+/// Reads `devices.capabilities_json` for `device`, defaulting to empty when the device row
+/// is absent or its JSON cannot be decoded as a string list.
+fn device_capabilities(cx: &Ctx<'_>, device: &str) -> Result<Vec<String>> {
+    let json: Option<String> = cx
+        .db
+        .prepare_cached("SELECT capabilities_json FROM devices WHERE name = ?1")?
+        .query_row([device], |r| r.get(0))
+        .optional()?;
+    Ok(json
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+        .unwrap_or_default())
+}
+
+struct FinishedManagedRun {
+    run_id: RunId,
+    run_state: RunState,
+    runner: String,
+    device: String,
+    ended_at: i64,
 }
 
 /// Latest terminal event sequence for a managed run, excluding live `cancel_requested`
@@ -2016,17 +2047,17 @@ pub(crate) fn resumed_after_terminal_run(
     Ok(restarted)
 }
 
-/// Returns the latest started terminal managed run `(run_id, run_state, runner, ended_at)`
-/// for `agent` when `agent` is still `running` (not paused for a future reset), has no active
-/// run, live coordinator lease, live judge registration, or delegated child still at work,
-/// and its latest started terminal managed run is non-orphan (`succeeded`, `failed`,
-/// `preempted`, or `cancelled`). When `check_resumed` is `true`, also returns `None` if
-/// `agent` was interactively resumed after that run ended.
+/// Returns the latest started terminal managed run for `agent` when `agent` is still
+/// `running` (not paused for a future reset), has no active run, live coordinator lease,
+/// live judge registration, or delegated child still at work, and its latest started
+/// terminal managed run is non-orphan (`succeeded`, `failed`, `preempted`, or `cancelled`).
+/// When `check_resumed` is `true`, also returns `None` if `agent` was interactively resumed
+/// after that run ended.
 fn latest_finished_managed_run(
     cx: &Ctx<'_>,
     agent: &AgentId,
     check_resumed: bool,
-) -> Result<Option<(RunId, RunState, String, i64)>> {
+) -> Result<Option<FinishedManagedRun>> {
     if agent.as_str().starts_with("dispatch:") {
         return Ok(None);
     }
@@ -2054,38 +2085,41 @@ fn latest_finished_managed_run(
     else {
         return Ok(None);
     };
-    let latest: Option<(RunId, RunState, String, i64)> = cx
+    let latest: Option<FinishedManagedRun> = cx
         .db
         .prepare_cached(
-            "SELECT id, state, runner, COALESCE(ended_at, updated_at) FROM runs \
+            "SELECT id, state, runner, device, COALESCE(ended_at, updated_at) FROM runs \
              WHERE agent_id = ?1 AND origin = 'managed' \
                AND state IN ('succeeded', 'failed', 'preempted', 'cancelled', 'orphaned') \
                AND (state != 'cancelled' OR started_at IS NOT NULL) \
              ORDER BY COALESCE(ended_at, updated_at) DESC, id DESC LIMIT 1",
         )?
         .query_row([agent.as_str()], |r| {
-            Ok((
-                parse_id(&r.get::<_, String>(0)?)?,
-                parse_enum(&r.get::<_, String>(1)?)?,
-                r.get(2)?,
-                r.get(3)?,
-            ))
+            Ok(FinishedManagedRun {
+                run_id: parse_id(&r.get::<_, String>(0)?)?,
+                run_state: parse_enum(&r.get::<_, String>(1)?)?,
+                runner: r.get(2)?,
+                device: r.get(3)?,
+                ended_at: r.get(4)?,
+            })
         })
         .optional()?;
-    let Some((run_id, run_state, runner, ended_at)) = latest else {
+    let Some(finished) = latest else {
         return Ok(None);
     };
     // Leave orphaned latest runs to `end_unseen` rather than matching an older clean run.
-    if run_state == RunState::Orphaned {
+    if finished.run_state == RunState::Orphaned {
         return Ok(None);
     }
     if crate::ops::tasks::delegate_at_work(cx, agent)? {
         return Ok(None);
     }
-    if check_resumed && resumed_after_terminal_run(cx, agent, &run_id, last_seen, ended_at)? {
+    if check_resumed
+        && resumed_after_terminal_run(cx, agent, &finished.run_id, last_seen, finished.ended_at)?
+    {
         return Ok(None);
     }
-    Ok(Some((run_id, run_state, runner, ended_at)))
+    Ok(Some(finished))
 }
 
 /// Returns `true` when `agent` is still marked `running` (not paused for a future reset),
@@ -2096,28 +2130,31 @@ pub(crate) fn is_finished_managed_agent(cx: &Ctx<'_>, agent: &AgentId) -> Result
     Ok(latest_finished_managed_run(cx, agent, true)?.is_some())
 }
 
-/// Transitions a managed run's registered `agent_id` out of `running` (`ended` for `acp`,
-/// `idle` for non-ACP runners such as `t3`) once its run reaches a started non-orphan terminal
-/// state (`succeeded`, `failed`, `preempted`, `cancelled`), provided no active run, live
-/// coordinator lease, live judge registration, or delegated child still uses that agent.
-/// Managed sessions suppress `Stop` hooks to save tokens, so the server settles the agent
-/// authoritatively on clean exit while leaving `orphaned` runs to `end_unseen`.
+/// Transitions a managed run's registered `agent_id` out of `running` (`ended` for
+/// non-resumable runners or `t3` with `runner:t3:oneshot`, `idle` for resumable runners such
+/// as `t3` or runners advertising `runner:<name>:resumable`) once its run reaches a started
+/// non-orphan terminal state (`succeeded`, `failed`, `preempted`, `cancelled`), provided no
+/// active run, live coordinator lease, live judge registration, or delegated child still uses
+/// that agent. Managed sessions suppress `Stop` hooks to save tokens, so the server settles
+/// the agent authoritatively on clean exit while leaving `orphaned` runs to `end_unseen`.
 fn settle_finished_managed_agent(
     cx: &mut Ctx<'_>,
     agent: &AgentId,
     run_id: &RunId,
     run_state: RunState,
     runner: &str,
+    device: &str,
 ) -> Result<bool> {
     if latest_finished_managed_run(cx, agent, false)?.is_none() {
         return Ok(false);
     }
+    let capabilities = device_capabilities(cx, device)?;
     mark_managed_agent_terminal(
         cx,
         agent,
         run_id,
         run_state,
-        ManagedTerminalState::for_runner(runner),
+        ManagedTerminalState::for_runner(runner, &capabilities),
     )
 }
 
@@ -2187,16 +2224,17 @@ pub(crate) fn sweep_finished_managed_agents(cx: &mut Ctx<'_>) -> Result<usize> {
         .collect::<rusqlite::Result<_>>()?;
     let mut settled = 0;
     for agent in candidates {
-        if let Some((run_id, run_state, runner, _)) = latest_finished_managed_run(cx, &agent, true)?
-            && mark_managed_agent_terminal(
+        if let Some(finished) = latest_finished_managed_run(cx, &agent, true)? {
+            let capabilities = device_capabilities(cx, &finished.device)?;
+            if mark_managed_agent_terminal(
                 cx,
                 &agent,
-                &run_id,
-                run_state,
-                ManagedTerminalState::for_runner(&runner),
-            )?
-        {
-            settled += 1;
+                &finished.run_id,
+                finished.run_state,
+                ManagedTerminalState::for_runner(&finished.runner, &capabilities),
+            )? {
+                settled += 1;
+            }
         }
     }
     Ok(settled)

@@ -40,18 +40,66 @@ pub fn resolve_parent_agent(env: impl Fn(&str) -> Option<String>) -> Option<Agen
     parent_agent_raw(&env).and_then(|s| s.parse().ok())
 }
 
+/// Resolves the highest-precedence proven harness identity candidate from the environment:
+/// `T3CODE_THREAD_ID` (`t3:<id>`, skipped under a non-T3 `BOARD_PARENT_AGENT`), then
+/// `BOARD_AGENT` (`<source>:<id>`), `ACP_SESSION_ID` (`acp:<id>`), `HERDER_SESSION_ID`
+/// (`herder:<id>`), `PI_SESSION_ID` (`pi:<id>`), and `OPENCODE_SESSION_ID`
+/// (`opencode:<id>`). Any candidate matching `BOARD_PARENT_AGENT` is skipped as inherited
+/// from the parent session.
+///
+/// Shared by [`resolve_agent`] and [`proven_identity_in`] so a proven identity always
+/// matches what `resolve_agent(None, env, None, nested)` resolves.
+fn proven_harness_candidate(env: &impl Fn(&str) -> Option<String>, nested: bool) -> Option<String> {
+    if nested {
+        return None;
+    }
+    let non_empty = |name: &str| env(name).filter(|v| !v.trim().is_empty());
+    let parent = parent_agent_raw(env);
+    let is_parent = |candidate: &str| parent.as_deref() == Some(candidate);
+    non_empty(T3_THREAD_ENV)
+        .map(|s| format!("t3:{}", s.trim()))
+        .filter(|candidate| {
+            !is_parent(candidate) && parent.as_deref().is_none_or(|p| p.starts_with("t3:"))
+        })
+        .or_else(|| {
+            non_empty(BOARD_AGENT_ENV)
+                .map(|s| s.trim().to_owned())
+                .filter(|c| !is_parent(c))
+        })
+        .or_else(|| {
+            non_empty(ACP_SESSION_ENV)
+                .map(|s| format!("acp:{}", s.trim()))
+                .filter(|c| !is_parent(c))
+        })
+        .or_else(|| {
+            non_empty(HERDER_SESSION_ENV)
+                .map(|s| format!("herder:{}", s.trim()))
+                .filter(|c| !is_parent(c))
+        })
+        .or_else(|| {
+            non_empty(PI_SESSION_ENV)
+                .map(|s| format!("pi:{}", s.trim()))
+                .filter(|c| !is_parent(c))
+        })
+        .or_else(|| {
+            non_empty(OPENCODE_SESSION_ENV)
+                .map(|s| format!("opencode:{}", s.trim()))
+                .filter(|c| !is_parent(c))
+        })
+}
+
 /// Resolves the calling agent's id.
 ///
-/// An explicit id wins; then `T3CODE_THREAD_ID` (`t3:<id>`) unless `nested` (or inherited
-/// from `BOARD_PARENT_AGENT` / a non-T3 `BOARD_PARENT_AGENT`), then `BOARD_AGENT`
-/// (`<source>:<id>`), `CLAUDE_CODE_SESSION_ID` (`claude:<id>`), `OPENCODE_SESSION_ID`
-/// (`opencode:<id>`), `ANTIGRAVITY_CONVERSATION_ID` (`antigravity:<id>`), `ACP_SESSION_ID`
-/// (`acp:<id>`), `PI_SESSION_ID` (`pi:<id>`), `HERDER_SESSION_ID` (`herder:<id>`), and last
-/// the session id from a hook's input (`<runtime>:<id>` by the hook's runtime). Any env
-/// identity equal to `BOARD_PARENT_AGENT` is skipped as inherited from the parent session.
-/// A `nested` session (see [`is_nested`]) inherited the enclosing runtime's env from the
-/// session it runs inside, so the hook's own session id comes before inherited session env
-/// vars.
+/// An explicit id wins; then outside a `nested` session, proven harness env vars in strict
+/// precedence (`T3CODE_THREAD_ID` unless under a non-T3 `BOARD_PARENT_AGENT`, then
+/// `BOARD_AGENT`, `ACP_SESSION_ID`, `HERDER_SESSION_ID`, `PI_SESSION_ID`,
+/// `OPENCODE_SESSION_ID`), then unproven CLI session env vars (`CLAUDE_CODE_SESSION_ID`,
+/// `ANTIGRAVITY_CONVERSATION_ID`), and last the session id from a hook's input
+/// (`<runtime>:<id>` by the hook's runtime). Any env identity equal to `BOARD_PARENT_AGENT`
+/// is skipped as inherited from the parent session. A `nested` session (see [`is_nested`])
+/// inherited the enclosing harness's env from the session it runs inside, so enclosing
+/// harness session env vars are skipped and the hook's own session id comes before fallback
+/// env vars (`BOARD_AGENT`, `CLAUDE_CODE_SESSION_ID`, `ANTIGRAVITY_CONVERSATION_ID`).
 pub fn resolve_agent(
     explicit: Option<&str>,
     env: impl Fn(&str) -> Option<String>,
@@ -64,56 +112,33 @@ pub fn resolve_agent(
     let non_empty = |name: &str| env(name).filter(|v| !v.trim().is_empty());
     let parent = parent_agent_raw(&env);
     let is_parent = |candidate: &str| parent.as_deref() == Some(candidate);
-    let env_session = || {
-        non_empty(BOARD_AGENT_ENV)
-            .map(|s| s.trim().to_owned())
+    let cli_session = || {
+        non_empty(CLAUDE_SESSION_ENV)
+            .map(|s| format!("claude:{}", s.trim()))
             .filter(|c| !is_parent(c))
-            .or_else(|| {
-                non_empty(CLAUDE_SESSION_ENV)
-                    .map(|s| format!("claude:{}", s.trim()))
-                    .filter(|c| !is_parent(c))
-            })
-            .or_else(|| {
-                non_empty(OPENCODE_SESSION_ENV)
-                    .map(|s| format!("opencode:{}", s.trim()))
-                    .filter(|c| !is_parent(c))
-            })
             .or_else(|| {
                 non_empty(ANTIGRAVITY_CONVERSATION_ENV)
                     .map(|s| format!("antigravity:{}", s.trim()))
                     .filter(|c| !is_parent(c))
             })
-            .or_else(|| {
-                non_empty(ACP_SESSION_ENV)
-                    .map(|s| format!("acp:{}", s.trim()))
-                    .filter(|c| !is_parent(c))
-            })
-            .or_else(|| {
-                non_empty(PI_SESSION_ENV)
-                    .map(|s| format!("pi:{}", s.trim()))
-                    .filter(|c| !is_parent(c))
-            })
-            .or_else(|| {
-                non_empty(HERDER_SESSION_ENV)
-                    .map(|s| format!("herder:{}", s.trim()))
-                    .filter(|c| !is_parent(c))
-            })
+    };
+    let nested_fallback_env = || {
+        non_empty(BOARD_AGENT_ENV)
+            .map(|s| s.trim().to_owned())
+            .filter(|c| !is_parent(c))
+            .or_else(cli_session)
     };
     let hook = || {
         hook_session
             .filter(|(runtime, s)| !s.is_empty() && *runtime != Runtime::Unknown)
             .map(|(runtime, session)| format!("{}:{session}", runtime.as_str()))
     };
-    let t3 = non_empty(T3_THREAD_ENV)
-        .filter(|_| !nested)
-        .map(|thread| format!("t3:{}", thread.trim()))
-        .filter(|candidate| {
-            !is_parent(candidate) && parent.as_deref().is_none_or(|p| p.starts_with("t3:"))
-        });
-    let raw = match t3 {
-        Some(thread) => Some(thread),
-        None if nested => hook().or_else(env_session),
-        None => env_session().or_else(hook),
+    let raw = if nested {
+        hook().or_else(nested_fallback_env)
+    } else {
+        proven_harness_candidate(&env, false)
+            .or_else(cli_session)
+            .or_else(hook)
     };
     let Some(raw) = raw else {
         return Ok(None);
@@ -269,51 +294,14 @@ pub fn is_nested(table: &impl ProcessTable, pid: u32) -> bool {
 /// runs nested inside another agent runtime ([`is_nested`]).
 ///
 /// Recognizes T3 (`T3CODE_THREAD_ID`), generic runner-assigned (`BOARD_AGENT`), and non-T3
-/// harness session env vars (`ACP_SESSION_ID`, `PI_SESSION_ID`, `OPENCODE_SESSION_ID`,
-/// `HERDER_SESSION_ID`), outside a nested session. Any candidate matching
-/// `BOARD_PARENT_AGENT` (or `T3CODE_THREAD_ID` under a non-T3 `BOARD_PARENT_AGENT`) is
-/// treated as inherited from the parent and skipped. A Claude Code or Antigravity session id
-/// may be inherited from a parent session of another runtime, and an unreadable value proves
-/// nothing, so both give `None`.
+/// harness session env vars (`ACP_SESSION_ID`, `HERDER_SESSION_ID`, `PI_SESSION_ID`,
+/// `OPENCODE_SESSION_ID`) in the exact same precedence as [`resolve_agent`], outside a
+/// nested session. Any candidate matching `BOARD_PARENT_AGENT` (or `T3CODE_THREAD_ID` under
+/// a non-T3 `BOARD_PARENT_AGENT`) is treated as inherited from the parent and skipped. A
+/// Claude Code or Antigravity session id may be inherited from a parent session of another
+/// runtime, and an unreadable value proves nothing, so both give `None`.
 pub fn proven_identity_in(env: impl Fn(&str) -> Option<String>, nested: bool) -> Option<AgentId> {
-    if nested {
-        return None;
-    }
-    let non_empty = |name: &str| env(name).filter(|v| !v.trim().is_empty());
-    let parent = parent_agent_raw(&env);
-    let is_parent = |candidate: &str| parent.as_deref() == Some(candidate);
-    let t3 = non_empty(T3_THREAD_ENV)
-        .map(|s| format!("t3:{}", s.trim()))
-        .filter(|candidate| {
-            !is_parent(candidate) && parent.as_deref().is_none_or(|p| p.starts_with("t3:"))
-        });
-    let raw = t3
-        .or_else(|| {
-            non_empty(BOARD_AGENT_ENV)
-                .map(|s| s.trim().to_owned())
-                .filter(|c| !is_parent(c))
-        })
-        .or_else(|| {
-            non_empty(ACP_SESSION_ENV)
-                .map(|s| format!("acp:{}", s.trim()))
-                .filter(|c| !is_parent(c))
-        })
-        .or_else(|| {
-            non_empty(PI_SESSION_ENV)
-                .map(|s| format!("pi:{}", s.trim()))
-                .filter(|c| !is_parent(c))
-        })
-        .or_else(|| {
-            non_empty(OPENCODE_SESSION_ENV)
-                .map(|s| format!("opencode:{}", s.trim()))
-                .filter(|c| !is_parent(c))
-        })
-        .or_else(|| {
-            non_empty(HERDER_SESSION_ENV)
-                .map(|s| format!("herder:{}", s.trim()))
-                .filter(|c| !is_parent(c))
-        })?;
-    raw.parse().ok()
+    proven_harness_candidate(&env, nested).and_then(|raw| raw.parse().ok())
 }
 
 /// True when `pid` runs nested inside another agent session, either by process ancestry
@@ -674,16 +662,24 @@ mod tests {
     }
 
     #[test]
-    fn opencode_session_comes_after_claude_and_before_the_hook_session() {
+    fn opencode_session_beats_unproven_cli_vars_and_hook_session() {
         let hook = Some((Runtime::Opencode, "hook-sess"));
         let open = (OPENCODE_SESSION_ENV, " ses_1 ");
         assert_eq!(
             agent(None, &[open], hook).as_deref(),
             Some("opencode:ses_1")
         );
+        // `OPENCODE_SESSION_ID` is a proven harness env var, so it beats unproven CLI
+        // session vars (`CLAUDE_CODE_SESSION_ID`) and matches `proven_identity_in`.
         assert_eq!(
             agent(None, &[(CLAUDE_SESSION_ENV, "c"), open], hook).as_deref(),
-            Some("claude:c")
+            Some("opencode:ses_1")
+        );
+        assert_eq!(
+            proven_identity_in(env(&[(CLAUDE_SESSION_ENV, "c"), open]), false)
+                .map(String::from)
+                .as_deref(),
+            Some("opencode:ses_1")
         );
         assert_eq!(
             agent(None, &[(T3_THREAD_ENV, "t"), open], hook).as_deref(),
@@ -1120,6 +1116,116 @@ mod tests {
             6,
             env(&child_under_pi_with_leaked_t3)
         ));
+    }
+
+    #[test]
+    fn resolve_agent_and_proven_identity_agree_for_mixed_harness_and_cli_envs() {
+        // Non-nested supervisor/harness topologies hosting CLI runtimes must resolve and
+        // prove the exact same harness identity so `refuse_borrowed` never rejects the
+        // agent's own resolved id.
+        let cases: &[(&[(&str, &str)], &str)] = &[
+            (
+                &[(HERDER_SESSION_ENV, "w-1"), (CLAUDE_SESSION_ENV, "c-1")],
+                "herder:w-1",
+            ),
+            (
+                &[
+                    (ACP_SESSION_ENV, "r-1"),
+                    (ANTIGRAVITY_CONVERSATION_ENV, "ag-1"),
+                ],
+                "acp:r-1",
+            ),
+            (
+                &[(ACP_SESSION_ENV, "r-2"), (OPENCODE_SESSION_ENV, "oc-2")],
+                "acp:r-2",
+            ),
+            (
+                &[(HERDER_SESSION_ENV, "h-3"), (PI_SESSION_ENV, "p-3")],
+                "herder:h-3",
+            ),
+            (
+                &[(HERDER_SESSION_ENV, "h-4"), (OPENCODE_SESSION_ENV, "oc-4")],
+                "herder:h-4",
+            ),
+            (
+                &[(PI_SESSION_ENV, "p-5"), (CLAUDE_SESSION_ENV, "c-5")],
+                "pi:p-5",
+            ),
+            (
+                &[
+                    (PI_SESSION_ENV, "p-6"),
+                    (ANTIGRAVITY_CONVERSATION_ENV, "ag-6"),
+                ],
+                "pi:p-6",
+            ),
+            (
+                &[(OPENCODE_SESSION_ENV, "oc-7"), (CLAUDE_SESSION_ENV, "c-7")],
+                "opencode:oc-7",
+            ),
+            (
+                &[
+                    (OPENCODE_SESSION_ENV, "oc-8"),
+                    (ANTIGRAVITY_CONVERSATION_ENV, "ag-8"),
+                ],
+                "opencode:oc-8",
+            ),
+            (
+                &[
+                    (BOARD_AGENT_ENV, "herder:assigned-9"),
+                    (ACP_SESSION_ENV, "r-9"),
+                    (CLAUDE_SESSION_ENV, "c-9"),
+                ],
+                "herder:assigned-9",
+            ),
+            (
+                &[
+                    (T3_THREAD_ENV, "t-10"),
+                    (HERDER_SESSION_ENV, "h-10"),
+                    (CLAUDE_SESSION_ENV, "c-10"),
+                ],
+                "t3:t-10",
+            ),
+        ];
+
+        for &(pairs, expected) in cases {
+            let resolved = resolve_agent(None, env(pairs), None, false)
+                .unwrap()
+                .expect("resolved agent");
+            let proven = proven_identity_in(env(pairs), false).expect("proven identity");
+            assert_eq!(resolved.as_str(), expected, "resolve_agent for {pairs:?}");
+            assert_eq!(proven.as_str(), expected, "proven_identity for {pairs:?}");
+            assert_eq!(resolved, proven, "mismatch for {pairs:?}");
+            refuse_borrowed(Some(&proven), &resolved, "--agent").unwrap();
+        }
+
+        // When nested, outer harness session env vars (`HERDER_SESSION_ID`, `ACP_SESSION_ID`,
+        // `PI_SESSION_ID`, `OPENCODE_SESSION_ID`) are skipped just like `T3CODE_THREAD_ID`,
+        // and `proven_identity_in` returns `None`.
+        let nested_herder_claude = [(HERDER_SESSION_ENV, "w-1"), (CLAUDE_SESSION_ENV, "c-sub")];
+        assert_eq!(proven_identity_in(env(&nested_herder_claude), true), None);
+        assert_eq!(
+            resolve_agent(None, env(&nested_herder_claude), None, true)
+                .unwrap()
+                .map(String::from)
+                .as_deref(),
+            Some("claude:c-sub")
+        );
+        assert_eq!(
+            resolve_agent(
+                None,
+                env(&nested_herder_claude),
+                Some((Runtime::Codex, "codex-sub")),
+                true
+            )
+            .unwrap()
+            .map(String::from)
+            .as_deref(),
+            Some("codex:codex-sub")
+        );
+        assert_eq!(
+            resolve_agent(None, env(&[(HERDER_SESSION_ENV, "w-1")]), None, true).unwrap(),
+            None
+        );
     }
 
     #[test]
