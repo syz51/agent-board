@@ -5838,14 +5838,14 @@ mod tests {
     #[test]
     fn task_branch_id_extracts_owner_task_and_ignores_non_task_branches() {
         let id = |s: &str| Some(s.parse::<TaskId>().unwrap());
-        assert_eq!(task_branch_id("task/vps-305"), id("vps-305"));
+        assert_eq!(task_branch_id("task/acme-105"), id("acme-105"));
         assert_eq!(
-            task_branch_id("task/vps-305-20261124-120000"),
-            id("vps-305")
+            task_branch_id("task/acme-105-20261124-120000"),
+            id("acme-105")
         );
         assert_eq!(
-            task_branch_id("task/vps-305-20261124-120000-2"),
-            id("vps-305")
+            task_branch_id("task/acme-105-20261124-120000-2"),
+            id("acme-105")
         );
         assert_eq!(
             task_branch_id("task/agent-board-717"),
@@ -5855,11 +5855,11 @@ mod tests {
             task_branch_id("task/agent-board-717-rework"),
             id("agent-board-717")
         );
-        assert_eq!(task_branch_id("task/vps-305/part2"), id("vps-305"));
+        assert_eq!(task_branch_id("task/acme-105/part2"), id("acme-105"));
         assert_eq!(task_branch_id("task/deploy"), None);
         assert_eq!(task_branch_id("task/fix-bug"), None);
-        assert_eq!(task_branch_id("feat/vps-305"), None);
-        assert_eq!(task_branch_id("review/vps-305"), None);
+        assert_eq!(task_branch_id("feat/acme-105"), None);
+        assert_eq!(task_branch_id("review/acme-105"), None);
         assert_eq!(task_branch_id("main"), None);
     }
 

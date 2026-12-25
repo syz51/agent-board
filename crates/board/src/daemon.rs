@@ -24692,9 +24692,9 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
     fn missing_project_backoff_schedule_hold_and_clear() {
         let mut backoff = MissingProjectBackoff::default();
         let t0: Timestamp = "2026-12-22T09:00:00Z".parse().unwrap();
-        let board: BoardSlug = "kb-rag-2".parse().unwrap();
-        let repos = vec!["github.com/syz51/kb-rag".to_owned()];
-        let gone_path = PathBuf::from("/tmp/missing-kb-rag");
+        let board: BoardSlug = "docs-2".parse().unwrap();
+        let repos = vec!["github.com/acme/docs".to_owned()];
+        let gone_path = PathBuf::from("/tmp/missing-docs");
 
         // 1. First hold starts at MISSING_PROJECT_BACKOFF_FIRST (5m) and doubles up to 30m.
         let (d1, u1, a1) = backoff.next_schedule(&board, &repos, Some(&gone_path), t0);
@@ -24764,10 +24764,10 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
         let t0: Timestamp = "2026-12-22T09:05:00Z".parse().unwrap();
 
         let healthy_repo = "github.com/syz51/agent-board".to_owned();
-        let unconfigured_repo = "github.com/syz51/kb-rag".to_owned();
-        let gone_repo = "github.com/syz51/gone-repo".to_owned();
+        let unconfigured_repo = "github.com/acme/docs".to_owned();
+        let gone_repo = "github.com/acme/gone-repo".to_owned();
 
-        let kb_board: BoardSlug = "kb-rag-2".parse().unwrap();
+        let docs_board: BoardSlug = "docs-2".parse().unwrap();
         let gone_board: BoardSlug = "gone-board".parse().unwrap();
         let run_unconf: RunId = "run-missing-unconf".parse().unwrap();
         let run_gone: RunId = "run-missing-gone".parse().unwrap();
@@ -24795,10 +24795,10 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
         {
             let mut responses = srv.responses.lock().unwrap();
             responses.insert(
-                ("GET".to_owned(), format!("/v1/boards/{kb_board}")),
+                ("GET".to_owned(), format!("/v1/boards/{docs_board}")),
                 (
                     StatusCode::OK,
-                    make_board_json(&kb_board, &unconfigured_repo, false),
+                    make_board_json(&docs_board, &unconfigured_repo, false),
                 ),
             );
             responses.insert(
@@ -24809,7 +24809,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                 ),
             );
             for (rid, bslug, kind) in [
-                (&run_unconf, &kb_board, "verdict"),
+                (&run_unconf, &docs_board, "verdict"),
                 (&run_gone, &gone_board, "worker"),
             ] {
                 responses.insert(
@@ -24874,14 +24874,14 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
         // both configured repos before the missing folder is observed.
         let hb0 = daemon.build_heartbeat_at(t0);
         assert!(!hb0.capabilities.contains(&"git:cloneable".to_owned()));
-        assert_eq!(hb0.repos, vec![healthy_repo.clone(), gone_repo.clone()]);
+        assert_eq!(hb0.repos, vec![gone_repo.clone(), healthy_repo.clone()]);
 
-        // Case 1: Unconfigured repo (`kb-rag-2`, `RunKind::Verdict`): cancels run with
+        // Case 1: Unconfigured repo (`docs-2`, `RunKind::Verdict`): cancels run with
         // Trail Rule drop, never invokes runner, never marks `Failed`, and holds locally.
         let claimed_unconf = ClaimedRun {
             run: board_proto::Run {
                 id: run_unconf.clone(),
-                board: Some(kb_board.clone()),
+                board: Some(docs_board.clone()),
                 task_id: None,
                 agent_id: None,
                 device: "test-mac".parse().unwrap(),
@@ -24891,7 +24891,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                 state: RunState::Leased,
                 cost_units: 1,
                 policy_version: None,
-                title: Some("kb-rag-2 verdict".to_owned()),
+                title: Some("docs-2 verdict".to_owned()),
                 worktree_branch: None,
                 cwd: None,
                 attach_hint: None,
@@ -24905,7 +24905,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                 created_at: t0,
                 updated_at: t0,
             },
-            board: kb_board.clone(),
+            board: docs_board.clone(),
             task_id: None,
             tasks: vec![],
             score: 1.0,
@@ -24920,7 +24920,11 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
         assert!(exec1.stop_pull_tick);
         assert!(exec1.missing_project_held);
         assert!(runner.spawns().is_empty(), "runner must not be spawned");
-        assert!(daemon.missing_project_backoffs.is_board_held(&kb_board, t0));
+        assert!(
+            daemon
+                .missing_project_backoffs
+                .is_board_held(&docs_board, t0)
+        );
         assert!(
             daemon
                 .missing_project_backoffs
@@ -24985,7 +24989,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
         // Both runs were PATCHed to `cancelled` (never `failed`)!
         let bodies = srv.bodies.lock().unwrap();
         for (rid, expected_snippet) in [
-            (&run_unconf, "no T3 project for github.com/syz51/kb-rag"),
+            (&run_unconf, "no T3 project for github.com/acme/docs"),
             (&run_gone, "is missing on this device"),
         ] {
             let patches: Vec<_> = bodies
@@ -25016,7 +25020,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
         assert!(
             drops.iter().any(|v| {
                 v["kind"] == "missing_local_project"
-                    && v["board"] == kb_board.as_str()
+                    && v["board"] == docs_board.as_str()
                     && v["subject"]["run_id"] == run_unconf.as_str()
                     && v["subject"]["missing_kind"] == "unconfigured"
             }),
@@ -25035,20 +25039,20 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
         // Active per-board dispatcher warnings persisted for `board status --board <slug>`.
         let warnings = state::load_dispatcher_warnings(&home);
         let config_path = home.config_path().display().to_string();
-        let kb_warn = warnings
+        let docs_warn = warnings
             .boards
-            .get(&kb_board)
-            .expect("kb-rag-2 dispatcher warning persisted");
-        assert_eq!(kb_warn.kind, "missing_project");
+            .get(&docs_board)
+            .expect("docs-2 dispatcher warning persisted");
+        assert_eq!(docs_warn.kind, "missing_project");
         assert_eq!(
-            kb_warn.trail_file.as_deref(),
+            docs_warn.trail_file.as_deref(),
             Some("state/daemon-drops.jsonl")
         );
         assert!(
-            kb_warn.message.contains("github.com/syz51/kb-rag")
-                && kb_warn.message.contains(&config_path),
-            "unexpected kb-rag-2 warning: {}",
-            kb_warn.message
+            docs_warn.message.contains("github.com/acme/docs")
+                && docs_warn.message.contains(&config_path),
+            "unexpected docs-2 warning: {}",
+            docs_warn.message
         );
         let gone_warn = warnings
             .boards
@@ -25075,11 +25079,11 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
         std::fs::create_dir_all(home.root()).unwrap();
         let t0: Timestamp = "2026-12-22T10:00:00Z".parse().unwrap();
 
-        let guwen: BoardSlug = "guwen".parse().unwrap();
-        let repo = "github.com/syz51/guwen";
+        let handbook: BoardSlug = "handbook".parse().unwrap();
+        let repo = "github.com/acme/handbook";
         let board_json = serde_json::json!({
-            "slug": guwen,
-            "title": "Guwen",
+            "slug": handbook,
+            "title": "Handbook",
             "goal": "",
             "repos": [repo],
             "status": "active",
@@ -25101,7 +25105,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                 (StatusCode::OK, serde_json::json!([board_json])),
             );
             responses.insert(
-                ("GET".to_owned(), "/v1/boards/guwen".to_owned()),
+                ("GET".to_owned(), "/v1/boards/handbook".to_owned()),
                 (StatusCode::OK, board_json.clone()),
             );
             responses.insert(
@@ -25132,11 +25136,14 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                 ),
             );
             responses.insert(
-                ("POST".to_owned(), "/v1/boards/guwen/coordinator".to_owned()),
+                (
+                    "POST".to_owned(),
+                    "/v1/boards/handbook/coordinator".to_owned(),
+                ),
                 (StatusCode::OK, board_json.clone()),
             );
             responses.insert(
-                ("GET".to_owned(), "/v1/boards/guwen/judges".to_owned()),
+                ("GET".to_owned(), "/v1/boards/handbook/judges".to_owned()),
                 (StatusCode::OK, serde_json::json!([])),
             );
             responses.insert(
@@ -25154,7 +25161,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
         cfg.save(&home).unwrap();
         let mut daemon = srv.make_daemon(&home, cfg, UsageSource::Server);
 
-        // 1. First reconcile holds dispatch for `guwen`, writing a Trail Rule record and active warning.
+        // 1. First reconcile holds dispatch for `handbook`, writing a Trail Rule record and active warning.
         daemon.reconcile(t0).await.unwrap();
         let config_path = home.config_path().display().to_string();
         let holds_path = home.state_dir().join("device-holds.jsonl");
@@ -25165,7 +25172,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
             .collect();
         assert_eq!(holds.len(), 1, "expected 1 Trail Rule hold: {holds:?}");
         assert_eq!(holds[0]["kind"], "missing_project");
-        assert_eq!(holds[0]["board"], "guwen");
+        assert_eq!(holds[0]["board"], "handbook");
         assert_eq!(holds[0]["device"], "test-mac");
         let cause = holds[0]["cause"].as_str().unwrap();
         assert!(
@@ -25176,14 +25183,14 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
         let warnings = state::load_dispatcher_warnings(&home);
         let warn = warnings
             .boards
-            .get(&guwen)
-            .expect("active warning persisted for guwen");
+            .get(&handbook)
+            .expect("active warning persisted for handbook");
         assert_eq!(warn.kind, "missing_project");
         assert_eq!(warn.trail_file.as_deref(), Some("state/device-holds.jsonl"));
         assert!(warn.message.contains(repo) && warn.message.contains(&config_path));
 
-        // `board status --board guwen` surfaces that warning.
-        let status_out = crate::ops::status(&daemon.ctx, Some(guwen.clone()), false, t0)
+        // `board status --board handbook` surfaces that warning.
+        let status_out = crate::ops::status(&daemon.ctx, Some(handbook.clone()), false, t0)
             .await
             .unwrap();
         assert!(
@@ -25204,7 +25211,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
         assert_eq!(hold_lines, 1, "hold must be recorded once per spell");
 
         // 3. Adding `[projects]` to config.toml clears the hold and warning on next reconcile.
-        let proj_dir = dir.path().join("guwen-src");
+        let proj_dir = dir.path().join("handbook-src");
         std::fs::create_dir_all(&proj_dir).unwrap();
         let mut updated_cfg = Config::load(&home).unwrap();
         updated_cfg.projects.insert(repo.to_owned(), proj_dir);
@@ -25213,13 +25220,17 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
         daemon.reconcile(t0 + TimeDelta::minutes(2)).await.unwrap();
         let warnings_after = state::load_dispatcher_warnings(&home);
         assert!(
-            !warnings_after.boards.contains_key(&guwen),
+            !warnings_after.boards.contains_key(&handbook),
             "warning must clear once project path is configured: {warnings_after:?}"
         );
-        let status_after =
-            crate::ops::status(&daemon.ctx, Some(guwen), false, t0 + TimeDelta::minutes(2))
-                .await
-                .unwrap();
+        let status_after = crate::ops::status(
+            &daemon.ctx,
+            Some(handbook),
+            false,
+            t0 + TimeDelta::minutes(2),
+        )
+        .await
+        .unwrap();
         assert!(
             !status_after.text.contains("dispatcher warning"),
             "{}",
@@ -25237,11 +25248,11 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
         std::fs::create_dir_all(home.root()).unwrap();
         let t0: Timestamp = "2026-12-22T11:00:00Z".parse().unwrap();
 
-        let guwen: BoardSlug = "guwen".parse().unwrap();
-        let repo = "github.com/syz51/guwen";
+        let handbook: BoardSlug = "handbook".parse().unwrap();
+        let repo = "github.com/acme/handbook";
         let board_json = serde_json::json!({
-            "slug": guwen,
-            "title": "Guwen",
+            "slug": handbook,
+            "title": "Handbook",
             "goal": "",
             "repos": [repo],
             "status": "active",
@@ -25278,7 +25289,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                         "holds_summary": [{
                             "reason": "repo",
                             "count": 1,
-                            "detail": "device lacks repo \"github.com/syz51/guwen\""
+                            "detail": "device lacks repo \"github.com/acme/handbook\""
                         }]
                     }),
                 ),
@@ -25307,7 +25318,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
         daemon.set_dispatch_claim_supported(true);
 
         // 1. Pull reconcile returns 0 claims (server filtered unmapped repo), yet proactive
-        //    check writes a Trail Rule hold and active warning for `guwen`.
+        //    check writes a Trail Rule hold and active warning for `handbook`.
         daemon.reconcile(t0).await.unwrap();
         let config_path = home.config_path().display().to_string();
         let holds_path = home.state_dir().join("device-holds.jsonl");
@@ -25318,7 +25329,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
             .collect();
         assert_eq!(holds.len(), 1, "expected 1 Trail Rule hold: {holds:?}");
         assert_eq!(holds[0]["kind"], "missing_project");
-        assert_eq!(holds[0]["board"], "guwen");
+        assert_eq!(holds[0]["board"], "handbook");
         let cause = holds[0]["cause"].as_str().unwrap();
         assert!(
             cause.contains(repo) && cause.contains(&config_path),
@@ -25326,7 +25337,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
         );
 
         let warnings = state::load_dispatcher_warnings(&home);
-        assert!(warnings.boards.contains_key(&guwen));
+        assert!(warnings.boards.contains_key(&handbook));
 
         // 2. Second pull reconcile does not duplicate the Trail Rule line.
         daemon.reconcile(t0 + TimeDelta::minutes(1)).await.unwrap();
@@ -25339,16 +25350,18 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
         );
 
         // 3. Adding `[board_projects]` resolves the hold and clears the active warning.
-        let proj_dir = dir.path().join("guwen-board-src");
+        let proj_dir = dir.path().join("handbook-board-src");
         std::fs::create_dir_all(&proj_dir).unwrap();
         let mut updated_cfg = Config::load(&home).unwrap();
-        updated_cfg.board_projects.insert(guwen.clone(), proj_dir);
+        updated_cfg
+            .board_projects
+            .insert(handbook.clone(), proj_dir);
         updated_cfg.save(&home).unwrap();
 
         daemon.reconcile(t0 + TimeDelta::minutes(2)).await.unwrap();
         let warnings_after = state::load_dispatcher_warnings(&home);
         assert!(
-            !warnings_after.boards.contains_key(&guwen),
+            !warnings_after.boards.contains_key(&handbook),
             "warning must clear once [board_projects] is configured: {warnings_after:?}"
         );
     }

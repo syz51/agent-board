@@ -5372,11 +5372,11 @@ mod tests {
         let pr_custom = "https://github.com/example/infra/pull/142";
         let pr_non_board_task_branch = "https://github.com/example/infra/pull/143";
         let gh = MapGh(Mutex::new(HashMap::from([
-            (pr_other.to_owned(), make_pr(pr_other, "task/vps-305")),
-            (pr_own.to_owned(), make_pr(pr_own, "task/vps-181")),
+            (pr_other.to_owned(), make_pr(pr_other, "task/infra-205")),
+            (pr_own.to_owned(), make_pr(pr_own, "task/infra-101")),
             (
                 pr_own_ts.to_owned(),
-                make_pr(pr_own_ts, "task/vps-181-20261124-120000"),
+                make_pr(pr_own_ts, "task/infra-101-20261124-120000"),
             ),
             (pr_custom.to_owned(), make_pr(pr_custom, "feat/reboot-fix")),
             (
@@ -5385,13 +5385,13 @@ mod tests {
             ),
         ])));
         let repos = ["github.com/example/infra".to_owned()];
-        let task_id: TaskId = "vps-181".parse().unwrap();
+        let task_id: TaskId = "infra-101".parse().unwrap();
         let project = Path::new(".");
 
         let make_detail = |notes: Vec<Note>, evidence: Vec<board_proto::Evidence>| {
             let mut d = detail(notes, serde_json::json!([]));
             d.task.id = task_id.clone();
-            d.task.board = "vps".parse().unwrap();
+            d.task.board = "infra".parse().unwrap();
             d.evidence = evidence;
             d
         };
@@ -5402,7 +5402,7 @@ mod tests {
             1,
             "t3:worker",
             NoteKind::Note,
-            "Reboot verified on board-host (6.12.118+deb13-amd64, vps-305 note #12420, PR https://github.com/example/infra/pull/138).",
+            "Reboot verified on board-host (6.12.118+deb13-amd64, infra-205 note #12420, PR https://github.com/example/infra/pull/138).",
             "2026-11-24T10:00:00Z",
         );
         let d_prov = make_detail(vec![provenance.clone()], Vec::new());
@@ -5420,7 +5420,7 @@ mod tests {
         ));
 
         // 2. Task has its own PR in an earlier free-form note and a later note citing another
-        //    task's PR -> skips vps-305's PR and selects vps-181's own PR.
+        //    task's PR -> skips infra-205's PR and selects infra-101's own PR.
         let own_note = note(
             1,
             "t3:worker",
@@ -5433,7 +5433,7 @@ mod tests {
         match resolve_task_pr(&gh, project, &task_id, &cands).await {
             ResolvedTaskPr::Found { url, pr } => {
                 assert_eq!(url, pr_own);
-                assert_eq!(pr.head_ref, "task/vps-181");
+                assert_eq!(pr.head_ref, "task/infra-101");
             }
             other => panic!("expected own PR, got {other:?}"),
         }
@@ -5444,7 +5444,7 @@ mod tests {
             2,
             "t3:worker",
             NoteKind::Note,
-            "Opened https://github.com/example/infra/pull/141 (after vps-305 PR https://github.com/example/infra/pull/138).",
+            "Opened https://github.com/example/infra/pull/141 (after infra-205 PR https://github.com/example/infra/pull/138).",
             "2026-11-24T10:05:00Z",
         );
         let d_combined = make_detail(vec![combined], Vec::new());
@@ -5460,7 +5460,7 @@ mod tests {
             3,
             "t3:worker",
             NoteKind::Note,
-            "Shared with vps-305.\nPR: https://github.com/example/infra/pull/138\nSee also https://github.com/example/infra/pull/142",
+            "Shared with infra-205.\nPR: https://github.com/example/infra/pull/138\nSee also https://github.com/example/infra/pull/142",
             "2026-11-24T10:10:00Z",
         );
         let d_explicit = make_detail(vec![explicit_note], Vec::new());
