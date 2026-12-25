@@ -117,6 +117,11 @@ const CURATE_FRONTIER_MIN: usize = 10;
 const CURATE_OPEN_TASKS_MIN: usize = 10;
 /// Minimum cooldown between frontier-refill (or retry) `Curate` runs on one board (1 hour).
 const CURATE_REFILL_COOLDOWN_MS: i64 = 3_600_000;
+/// Maximum pending proposals pre-packed into a single `Curate` pass (matches
+/// `crates/board/src/daemon/prepack.rs::MAX_CURATE_PROPOSALS`). When an idle board still
+/// exceeds this count after a productive `Curate` pass, an early follow-up pass is allowed
+/// after [`CURATE_REFILL_COOLDOWN_MS`].
+const MAX_CURATE_PROPOSALS: usize = 15;
 /// Report count threshold that fast-lanes a pending proposal to immediate `Verdict`.
 const VERDICT_FAST_LANE_REPORTS: u32 = 3;
 /// Required device capability for deterministic `deploy/upgrade.sh --yes` after-merge runs
@@ -5080,8 +5085,12 @@ fn enumerate_candidates(
     //     when work exists (at least 1 pending proposal OR >= 10 open uncooled tasks OR
     //     ranked Up Next Frontier < 10 with unranked ready tasks available) AND either:
     //     (a) no `Curate` run succeeded in the last `curate_every_secs.unwrap_or(86_400)`s, OR
-    //     (b) the ranked Up Next Frontier dropped below 10 tasks with unranked ready tasks or
-    //         pending proposals waiting (with a minimum 1h cooldown so it never loops).
+    //     (b) the ranked Up Next Frontier dropped below 10 tasks with unranked ready tasks
+    //         available and board tasks changed since the last succeeded `Curate`, OR
+    //     (c) the board is idle (`ready_auto == 0`) with `pending_proposals >= 1`, past the 1h
+    //         cooldown, and either a pending proposal was created/updated after the last
+    //         succeeded `Curate` or `pending_proposals > MAX_CURATE_PROPOSALS` after a
+    //         productive pass (never looping hourly when proposals are left untouched).
     let active_curate_boards: HashSet<BoardSlug> = active_runs
         .iter()
         .filter(|r| r.kind == RunKind::Curate && r.state.is_live())
@@ -5121,12 +5130,43 @@ fn enumerate_candidates(
         // Frontier refill runs early (past the 1h cooldown) ONLY when ranked frontier < 10 with
         // unranked ready tasks available AND board tasks actually changed since the last
         // succeeded Curate run (so a Curate that intentionally ranked <10 tasks never loops
-        // hourly, and routine p2/p3 proposals wait for the daily cadence).
+        // hourly).
         let board_changed_since_curate = last_succeeded_ms
             .is_none_or(|t| metrics.latest_task_activity_ms.is_some_and(|a| a > t));
         let frontier_refill_due =
             can_refill_frontier && past_attempt_cooldown && board_changed_since_curate;
-        if !daily_due && !frontier_refill_due {
+        // Idle-board proposal wake-up: when `ready_auto == 0` and pending proposals are waiting,
+        // run early (past the 1h cooldown) if a pending proposal was created/updated after the
+        // last succeeded Curate run, or if pending proposals overflowed `MAX_CURATE_PROPOSALS`
+        // after a pass that actually mutated board tasks (preventing hourly loops when Curate
+        // intentionally leaves pending proposals untouched).
+        let ready_auto = metrics.ranked_frontier + metrics.unranked_ready;
+        let idle_proposals_due = if !daily_due
+            && !frontier_refill_due
+            && ready_auto == 0
+            && metrics.pending_proposals >= 1
+            && past_attempt_cooldown
+        {
+            let proposal_changed_since_curate =
+                match (last_succeeded_ms, metrics.latest_proposal_activity_ms) {
+                    (None, _) => true,
+                    (Some(t), Some(a)) if a > t => true,
+                    (Some(t), Some(a)) if a == t => {
+                        curate_proposal_changed_after_same_ms(cx, slug)?
+                    }
+                    _ => false,
+                };
+            if proposal_changed_since_curate {
+                true
+            } else if metrics.pending_proposals > MAX_CURATE_PROPOSALS {
+                curate_overflow_has_progress(cx, slug, metrics.latest_task_activity_ms)?
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !daily_due && !frontier_refill_due && !idle_proposals_due {
             continue;
         }
         let created_at = ts(last_succeeded_ms.unwrap_or(now_ms));
@@ -5581,6 +5621,7 @@ struct BoardCurateMetrics {
     ranked_frontier: usize,
     unranked_ready: usize,
     latest_task_activity_ms: Option<i64>,
+    latest_proposal_activity_ms: Option<i64>,
 }
 
 fn board_curate_metrics(cx: &Ctx<'_>, board: &BoardSlug) -> Result<BoardCurateMetrics> {
@@ -5600,22 +5641,133 @@ fn board_curate_metrics(cx: &Ctx<'_>, board: &BoardSlug) -> Result<BoardCurateMe
                       AND r.origin = 'managed' AND r.kind = 'worker' \
                       AND r.state IN ('queued', 'leased', 'starting', 'running', 'waiting_external')) \
                   THEN 1 ELSE 0 END), 0), \
-             MAX(t.updated_at) \
+             MAX(t.updated_at), \
+             MAX(CASE WHEN {prop_sql} AND t.cooled_at IS NULL \
+                  THEN MAX(t.created_at, t.updated_at) END) \
          FROM tasks t WHERE t.board = :board"
     );
     let board_str = board.as_str();
-    let (pending, open, ranked, unranked, latest_activity): (i64, i64, i64, i64, Option<i64>) =
-        cx.db.prepare_cached(&sql)?.query_row(
-            named_params! { ":board": board_str, ":now": now, ":cutoff": cutoff },
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )?;
+    let (pending, open, ranked, unranked, latest_activity, latest_proposal_activity): (
+        i64,
+        i64,
+        i64,
+        i64,
+        Option<i64>,
+        Option<i64>,
+    ) = cx.db.prepare_cached(&sql)?.query_row(
+        named_params! { ":board": board_str, ":now": now, ":cutoff": cutoff },
+        |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        },
+    )?;
     Ok(BoardCurateMetrics {
         pending_proposals: usize::try_from(pending.max(0)).unwrap_or(0),
         open_uncooled: usize::try_from(open.max(0)).unwrap_or(0),
         ranked_frontier: usize::try_from(ranked.max(0)).unwrap_or(0),
         unranked_ready: usize::try_from(unranked.max(0)).unwrap_or(0),
         latest_task_activity_ms: latest_activity,
+        latest_proposal_activity_ms: latest_proposal_activity,
     })
+}
+
+/// Query for a board's latest succeeded `curate` run (`runs_board_kind_state_ended`).
+pub(crate) const LATEST_SUCCEEDED_CURATE_RUN_SQL: &str = "\
+    SELECT id, COALESCE(started_at, created_at) \
+    FROM runs \
+    WHERE board = ?1 AND kind = 'curate' AND state = 'succeeded' \
+    ORDER BY ended_at DESC, rowid DESC \
+    LIMIT 1";
+
+/// Returns `true` when at least one real task mutation happened during or after the board's
+/// latest succeeded `Curate` run, meaning an overflow pass (`pending_proposals >
+/// MAX_CURATE_PROPOSALS`) has shifted or new proposals to inspect rather than looping on an
+/// untouched queue.
+fn curate_overflow_has_progress(
+    cx: &Ctx<'_>,
+    board: &BoardSlug,
+    latest_task_activity_ms: Option<i64>,
+) -> Result<bool> {
+    let latest: Option<(String, i64)> = cx
+        .db
+        .prepare_cached(LATEST_SUCCEEDED_CURATE_RUN_SQL)?
+        .query_row([board.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((run_id, started_at_ms)) = latest else {
+        return Ok(true);
+    };
+    let start_seq: Option<i64> = cx
+        .db
+        .prepare_cached(
+            "SELECT MIN(seq) FROM events \
+             WHERE json_extract(payload, '$.run_id') = ?1 \
+               AND type IN ('run_created', 'run_updated')",
+        )?
+        .query_row([run_id.as_str()], |r| r.get(0))?;
+    if let Some(seq) = start_seq {
+        return cx.exists(
+            "SELECT 1 FROM events \
+             WHERE board = ?1 AND seq > ?2 \
+               AND ( \
+                   type IN ('task_created', 'task_done') \
+                   OR ( \
+                       type = 'task_updated' \
+                       AND NOT ( \
+                           actor = 'server' \
+                           AND COALESCE(json_array_length(json_extract(payload, '$.fields')), 0) = 0 \
+                       ) \
+                   ) \
+               )",
+            params![board.as_str(), seq],
+        );
+    }
+    Ok(latest_task_activity_ms.is_some_and(|a| a >= started_at_ms))
+}
+
+/// Same-millisecond tie-breaker for `latest_proposal_activity_ms == last_succeeded_ms`:
+/// returns `true` only when a currently pending uncooled proposal has a `task_created` or
+/// non-heartbeat `task_updated` event strictly after the latest succeeded `Curate` run's
+/// terminal event `seq`.
+fn curate_proposal_changed_after_same_ms(cx: &Ctx<'_>, board: &BoardSlug) -> Result<bool> {
+    let latest: Option<(String, i64)> = cx
+        .db
+        .prepare_cached(LATEST_SUCCEEDED_CURATE_RUN_SQL)?
+        .query_row([board.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((run_id, _)) = latest else {
+        return Ok(true);
+    };
+    let terminal_seq: Option<i64> = cx
+        .db
+        .prepare_cached(crate::ops::runs::TERMINAL_RUN_EVENT_SEQ_SQL)?
+        .query_row([run_id.as_str()], |r| r.get(0))?;
+    let Some(seq) = terminal_seq else {
+        return Ok(false);
+    };
+    let prop_sql = proposal_sql("t");
+    let sql = format!(
+        "SELECT 1 FROM events e \
+         JOIN tasks t ON t.id = e.task \
+         WHERE e.board = ?1 AND e.seq > ?2 \
+           AND {prop_sql} AND t.cooled_at IS NULL \
+           AND ( \
+               e.type = 'task_created' \
+               OR ( \
+                   e.type = 'task_updated' \
+                   AND NOT ( \
+                       e.actor = 'server' \
+                       AND COALESCE(json_array_length(json_extract(e.payload, '$.fields')), 0) = 0 \
+                   ) \
+               ) \
+           )"
+    );
+    cx.exists(&sql, params![board.as_str(), seq])
 }
 
 /// Query for a board's latest `curate` run timestamps (`runs_board_kind_state_ended`).
