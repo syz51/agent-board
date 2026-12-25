@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
 use board_proto::{
@@ -1075,11 +1076,20 @@ impl TokenStore {
     }
 }
 
+/// Whether [`load_token_from`] may read `BOARD_TOKEN` (device commands) or only the
+/// token stored for a specific `$BOARD_HOME` (`board approved`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokenSourcePolicy {
+    Device,
+    StoredHome,
+}
+
 /// The device token: `BOARD_TOKEN`, else the Keychain, else `$BOARD_HOME/token`.
 pub fn load_token(home: &Home) -> Result<Option<String>> {
     load_token_from(
         home,
         std::env::var("BOARD_TOKEN").ok(),
+        TokenSourcePolicy::Device,
         TokenStore::for_platform(),
         &SecurityCli,
     )
@@ -1088,12 +1098,19 @@ pub fn load_token(home: &Home) -> Result<Option<String>> {
 /// The token stored for `home` itself: the Keychain, else `home`'s token file. Never
 /// `BOARD_TOKEN`, which names the session's device token whatever the home.
 pub fn load_stored_token(home: &Home) -> Result<Option<String>> {
-    load_token_from(home, None, TokenStore::for_platform(), &SecurityCli)
+    load_token_from(
+        home,
+        None,
+        TokenSourcePolicy::StoredHome,
+        TokenStore::for_platform(),
+        &SecurityCli,
+    )
 }
 
 fn load_token_from(
     home: &Home,
     env_token: Option<String>,
+    policy: TokenSourcePolicy,
     store: TokenStore,
     keychain: &dyn Keychain,
 ) -> Result<Option<String>> {
@@ -1103,18 +1120,85 @@ fn load_token_from(
     {
         return Ok(Some(token));
     }
+    let mut keychain_err = None;
     if store == TokenStore::Keychain {
         match keychain.read(&keychain_account_for(home)) {
-            Ok(Some(token)) => return Ok(Some(token)),
+            Ok(Some(token)) => {
+                sync_token_file_if_missing(home, &token);
+                return Ok(Some(token));
+            }
             Ok(None) => {}
             // Locked, or no user interaction (SSH, launchd): the file may hold the token.
-            Err(err) => tracing::debug!("reading the Keychain: {err:#}"),
+            Err(err) => {
+                tracing::debug!("reading the Keychain: {err:#}");
+                keychain_err = Some(err);
+            }
         }
     }
     match std::fs::read_to_string(home.token_path()) {
-        Ok(text) => Ok(Some(text.trim().to_owned()).filter(|t| !t.is_empty())),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err).with_context(|| format!("reading {}", home.token_path().display())),
+        Ok(text) => {
+            if let Some(token) = Some(text.trim().to_owned()).filter(|t| !t.is_empty()) {
+                return Ok(Some(token));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| format!("reading {}", home.token_path().display()));
+        }
+    }
+    if let Some(err) = keychain_err {
+        match policy {
+            TokenSourcePolicy::Device => bail!(
+                "could not read the device token from the macOS Keychain ({err:#}), and no \
+                 fallback token file exists at {} (mode 0600): over SSH, unlock the Keychain \
+                 (`security unlock-keychain`), run `board status` once in a desktop session \
+                 to sync the 0600 fallback file, re-run `board login` with BOARD_KEYCHAIN=0, \
+                 or set BOARD_TOKEN",
+                home.token_path().display()
+            ),
+            TokenSourcePolicy::StoredHome => bail!(
+                "could not read the stored token from the macOS Keychain ({err:#}), and no \
+                 fallback token file exists at {} (mode 0600): over SSH, unlock the Keychain \
+                 (`security unlock-keychain`), run a command using this home once in a \
+                 desktop session to sync the 0600 fallback file, or re-run \
+                 `BOARD_HOME={} BOARD_KEYCHAIN=0 board login`",
+                home.token_path().display(),
+                home.root().display()
+            ),
+        }
+    }
+    Ok(None)
+}
+
+/// Best-effort backfill of `$BOARD_HOME/token` (0600) after a successful Keychain read so
+/// later non-GUI SSH sessions can load the token when the macOS Keychain is locked.
+///
+/// Only writes when `home.root()` already exists and `$BOARD_HOME/token` is absent or
+/// blank, so an existing token file written during an SSH `board login` is never clobbered
+/// by a stale Keychain item and read-only homes never fail token lookup.
+fn sync_token_file_if_missing(home: &Home, token: &str) {
+    if !home.root().is_dir() {
+        return;
+    }
+    let path = home.token_path();
+    let missing_or_blank = match std::fs::symlink_metadata(&path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Ok(meta) if meta.file_type().is_file() => {
+            meta.len() == 0
+                || std::fs::read_to_string(&path)
+                    .ok()
+                    .is_some_and(|text| text.trim().is_empty())
+        }
+        _ => false,
+    };
+    if !missing_or_blank {
+        return;
+    }
+    if let Err(err) = write_private(&path, token.as_bytes()) {
+        tracing::debug!(
+            "could not backfill fallback token file {}: {err:#}",
+            path.display()
+        );
     }
 }
 
@@ -1128,7 +1212,9 @@ pub struct StoredToken {
 
 /// Stores the token and returns where it went. Never prints the token.
 ///
-/// When the Keychain refuses it (locked, or no user interaction as over SSH or under
+/// On macOS, a successful Keychain write also mirrors the token to `$BOARD_HOME/token`
+/// (0600) so non-GUI SSH sessions can load it when the Keychain refuses interaction. When
+/// the Keychain refuses the write (locked, or no user interaction as over SSH or under
 /// launchd), the token goes to `$BOARD_HOME/token` (0600) instead, so a token the server
 /// has already issued is not lost.
 pub fn store_token(home: &Home, token: &str) -> Result<StoredToken> {
@@ -1148,8 +1234,12 @@ fn store_token_in(
     if store == TokenStore::Keychain {
         let account = keychain_account_for(home);
         let Err(err) = keychain.write(&account, token) else {
-            // A token file from an earlier fallback would be read when the Keychain is not.
-            remove_if_present(&home.token_path())?;
+            // Keep a synchronized 0600 fallback file so non-GUI SSH sessions can still load
+            // the token when the macOS Keychain refuses interaction, and replace any stale
+            // file left by an earlier login.
+            std::fs::create_dir_all(home.root())
+                .with_context(|| format!("creating {}", home.root().display()))?;
+            write_private(&home.token_path(), token.as_bytes())?;
             return Ok(StoredToken { store, note });
         };
         // An older token for this home would still be read before the file.
@@ -1184,15 +1274,6 @@ fn store_token_in(
         store: TokenStore::File,
         note,
     })
-}
-
-fn remove_if_present(path: &Path) -> Result<()> {
-    match std::fs::remove_file(path) {
-        Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
-            Err(err).with_context(|| format!("removing {}", path.display()))
-        }
-        _ => Ok(()),
-    }
 }
 
 /// The Keychain operations the token store needs; tests use a fake.
@@ -1282,7 +1363,6 @@ fn keychain_read(account: &str) -> Result<Option<String>> {
     let output = Command::new("security")
         .args(["find-generic-password", "-s", KEYCHAIN_SERVICE])
         .args(["-a", account, "-w"])
-        .stderr(Stdio::null())
         .output();
     let out = output.context("running `security`")?;
     if out.status.success() {
@@ -1293,7 +1373,21 @@ fn keychain_read(account: &str) -> Result<Option<String>> {
     if out.status.code() == Some(44) {
         return Ok(None);
     }
-    bail!("`security find-generic-password` failed: {}", out.status)
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+    let detail = match out.status.code() {
+        Some(36) if stderr.is_empty() => {
+            "User interaction is not allowed (Keychain locked or non-GUI session)".to_owned()
+        }
+        Some(51) if stderr.is_empty() => "Keychain authorization failed".to_owned(),
+        _ => stderr,
+    };
+    if detail.is_empty() {
+        bail!("`security find-generic-password` failed: {}", out.status);
+    }
+    bail!(
+        "`security find-generic-password` failed ({}): {detail}",
+        out.status
+    )
 }
 
 /// Writes through `security -i` so the token never appears in a process's arguments.
@@ -1333,7 +1427,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = tmp_path(path);
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
@@ -1342,9 +1436,17 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = options
         .open(&tmp)
         .with_context(|| format!("writing {}", tmp.display()))?;
-    file.write_all(bytes)?;
+    if let Err(err) = file.write_all(bytes) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("writing {}", tmp.display()));
+    }
     drop(file);
-    std::fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("writing {}", path.display()));
+    }
+    Ok(())
 }
 
 fn is_private_file(path: &Path) -> bool {
@@ -1361,8 +1463,10 @@ fn is_private_file(path: &Path) -> bool {
 }
 
 fn tmp_path(path: &Path) -> PathBuf {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".tmp{}", std::process::id()));
+    name.push(format!(".tmp{}.{seq}", std::process::id()));
     path.with_file_name(name)
 }
 
@@ -2105,11 +2209,12 @@ protocol_features = ["v1-json", "sse-v1"]
     }
 
     #[test]
-    fn tokens_go_to_the_keychain_and_load_from_it() {
+    fn tokens_go_to_the_keychain_and_mirror_to_private_file() {
         let dir = tempfile::tempdir().unwrap();
         let home = Home::at(dir.path().join("home"));
         let keychain = FakeKeychain::default();
-        // A token file left by an earlier fallback goes once the Keychain has the token.
+        // A stale token file left by an earlier login is replaced with the new token (0600)
+        // so non-GUI SSH sessions still work when the Keychain refuses interaction.
         std::fs::create_dir_all(home.root()).unwrap();
         std::fs::write(home.token_path(), "revoked").unwrap();
         let stored = store_token_in(&home, "tok-1", TokenStore::Keychain, &keychain).unwrap();
@@ -2120,11 +2225,21 @@ protocol_features = ["v1-json", "sse-v1"]
                 note: None
             }
         );
-        assert!(!home.token_path().exists());
+        assert_eq!(std::fs::read_to_string(home.token_path()).unwrap(), "tok-1");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(home.token_path())
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
         let load = |env: Option<&str>| {
             load_token_from(
                 &home,
                 env.map(str::to_owned),
+                TokenSourcePolicy::Device,
                 TokenStore::Keychain,
                 &keychain,
             )
@@ -2133,6 +2248,185 @@ protocol_features = ["v1-json", "sse-v1"]
         assert_eq!(load(None).as_deref(), Some("tok-1"));
         // BOARD_TOKEN still comes first.
         assert_eq!(load(Some(" env-tok ")).as_deref(), Some("env-tok"));
+
+        // Over SSH, when Keychain reads are refused, the mirrored 0600 file still serves it.
+        let ssh_keychain = FakeKeychain {
+            refuse_read: true,
+            ..FakeKeychain::default()
+        };
+        assert_eq!(
+            load_token_from(
+                &home,
+                None,
+                TokenSourcePolicy::Device,
+                TokenStore::Keychain,
+                &ssh_keychain,
+            )
+            .unwrap()
+            .as_deref(),
+            Some("tok-1")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn successful_keychain_read_backfills_missing_private_token_file_without_clobbering() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        std::fs::create_dir_all(home.root()).unwrap();
+        let account = keychain_account_for(&home);
+        let keychain = FakeKeychain::default();
+        keychain
+            .items
+            .borrow_mut()
+            .insert(account.clone(), "existing-tok".into());
+
+        // Existing Keychain-only install: reading from Keychain backfills $BOARD_HOME/token (0600).
+        assert!(!home.token_path().exists());
+        assert_eq!(
+            load_token_from(
+                &home,
+                None,
+                TokenSourcePolicy::Device,
+                TokenStore::Keychain,
+                &keychain,
+            )
+            .unwrap()
+            .as_deref(),
+            Some("existing-tok")
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.token_path()).unwrap(),
+            "existing-tok"
+        );
+        let mode = std::fs::metadata(home.token_path())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        // Subsequent SSH session with locked Keychain loads the backfilled token cleanly.
+        let locked = FakeKeychain {
+            refuse_read: true,
+            ..FakeKeychain::default()
+        };
+        assert_eq!(
+            load_token_from(
+                &home,
+                None,
+                TokenSourcePolicy::Device,
+                TokenStore::Keychain,
+                &locked,
+            )
+            .unwrap()
+            .as_deref(),
+            Some("existing-tok")
+        );
+
+        // A non-empty token file (e.g. rotated over SSH while an older token remained stuck
+        // in Keychain) is never overwritten by a Keychain read.
+        write_private(&home.token_path(), b"ssh-newer-tok").unwrap();
+        assert_eq!(
+            load_token_from(
+                &home,
+                None,
+                TokenSourcePolicy::Device,
+                TokenStore::Keychain,
+                &keychain,
+            )
+            .unwrap()
+            .as_deref(),
+            Some("existing-tok")
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.token_path()).unwrap(),
+            "ssh-newer-tok"
+        );
+
+        // A blank token file IS repaired on a successful Keychain read.
+        write_private(&home.token_path(), b"  \n").unwrap();
+        assert_eq!(
+            load_token_from(
+                &home,
+                None,
+                TokenSourcePolicy::Device,
+                TokenStore::Keychain,
+                &keychain,
+            )
+            .unwrap()
+            .as_deref(),
+            Some("existing-tok")
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.token_path()).unwrap(),
+            "existing-tok"
+        );
+    }
+
+    #[test]
+    fn inaccessible_keychain_without_fallback_file_returns_actionable_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        std::fs::create_dir_all(home.root()).unwrap();
+        let locked = FakeKeychain {
+            refuse_read: true,
+            ..FakeKeychain::default()
+        };
+
+        let dev_err = load_token_from(
+            &home,
+            None,
+            TokenSourcePolicy::Device,
+            TokenStore::Keychain,
+            &locked,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(dev_err.contains("macOS Keychain"), "{dev_err}");
+        assert!(
+            dev_err.contains("User interaction is not allowed"),
+            "{dev_err}"
+        );
+        assert!(
+            dev_err.contains(&home.token_path().display().to_string()),
+            "{dev_err}"
+        );
+        assert!(dev_err.contains("security unlock-keychain"), "{dev_err}");
+        assert!(dev_err.contains("BOARD_KEYCHAIN=0"), "{dev_err}");
+        assert!(dev_err.contains("BOARD_TOKEN"), "{dev_err}");
+
+        let stored_err = load_token_from(
+            &home,
+            None,
+            TokenSourcePolicy::StoredHome,
+            TokenStore::Keychain,
+            &locked,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(stored_err.contains("macOS Keychain"), "{stored_err}");
+        assert!(
+            stored_err.contains(&home.token_path().display().to_string()),
+            "{stored_err}"
+        );
+        assert!(stored_err.contains("BOARD_HOME="), "{stored_err}");
+        assert!(!stored_err.contains("BOARD_TOKEN"), "{stored_err}");
+
+        // When the Keychain simply has no item (errSecItemNotFound -> Ok(None)) and no file
+        // exists, load_token_from still returns Ok(None).
+        let empty = FakeKeychain::default();
+        assert_eq!(
+            load_token_from(
+                &home,
+                None,
+                TokenSourcePolicy::Device,
+                TokenStore::Keychain,
+                &empty,
+            )
+            .unwrap(),
+            None
+        );
     }
 
     #[cfg(unix)]
@@ -2168,9 +2462,15 @@ protocol_features = ["v1-json", "sse-v1"]
         assert_eq!(mode & 0o777, 0o600);
         // The usual order (BOARD_TOKEN, Keychain, file) finds it.
         assert_eq!(
-            load_token_from(&home, None, TokenStore::Keychain, &keychain)
-                .unwrap()
-                .as_deref(),
+            load_token_from(
+                &home,
+                None,
+                TokenSourcePolicy::Device,
+                TokenStore::Keychain,
+                &keychain,
+            )
+            .unwrap()
+            .as_deref(),
             Some("new-tok")
         );
 
@@ -2205,9 +2505,15 @@ protocol_features = ["v1-json", "sse-v1"]
             .unwrap();
         assert!(note.contains("could not be checked"), "{note}");
         assert_eq!(
-            load_token_from(&home, None, TokenStore::Keychain, &locked)
-                .unwrap()
-                .as_deref(),
+            load_token_from(
+                &home,
+                None,
+                TokenSourcePolicy::Device,
+                TokenStore::Keychain,
+                &locked,
+            )
+            .unwrap()
+            .as_deref(),
             Some("locked-tok")
         );
     }

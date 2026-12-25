@@ -106,11 +106,8 @@ impl Ctx {
     pub fn load_user_login(agent: Option<AgentId>) -> Result<Self> {
         let home = Home::user_from_env()?;
         let config = Config::load(&home)?;
-        let token = load_stored_token(&home)?;
-        let (Some(server), Some(device), Some(token)) =
-            (config.server.as_deref(), config.device.clone(), token)
-        else {
-            bail!(
+        let missing = || {
+            anyhow!(
                 "no user login on this device: {} holds no login. The user sets it up once \
                  with a token created with --approver (or --user) (BOARD_HOME={} board login \
                  --server <url> --device <name>; BOARD_USER_HOME names another home). Without \
@@ -118,7 +115,13 @@ impl Ctx {
                  ask --set-...), which the server applies when they approve",
                 home.root().display(),
                 home.root().display(),
-            );
+            )
+        };
+        let (Some(server), Some(device)) = (config.server.as_deref(), config.device.clone()) else {
+            return Err(missing());
+        };
+        let Some(token) = load_stored_token(&home)? else {
+            return Err(missing());
         };
         let client = Client::new(server, token, agent, None)?;
         let cwd = std::env::current_dir().unwrap_or_default();
