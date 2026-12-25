@@ -1,6 +1,7 @@
 use board_proto::{
     Agent, AgentId, AgentRole, AgentSource, AgentState, AgentStateUpdate, AgentStopRecord,
-    BoardSlug, DeviceName, EventType, Handoff, NoteKind, PutHandoff, RegisterAgent, TaskId,
+    BoardSlug, DeviceName, EventType, Handoff, NoteKind, PutHandoff, RegisterAgent, Runtime,
+    TaskId,
 };
 use rusqlite::{OptionalExtension, params};
 use sha2::{Digest, Sha256};
@@ -19,6 +20,12 @@ pub(crate) struct Registration {
 }
 
 pub(crate) fn validate_register(req: RegisterAgent) -> Result<Registration> {
+    if req.runtime == Runtime::Unknown {
+        return Err(invalid(
+            "unknown runtime",
+            "send a supported runtime (claude, codex, opencode, antigravity, acp, pi, herder)",
+        ));
+    }
     if let Some(title) = &req.title {
         // A thread's title: there is no body to move detail to.
         check_line_or("title", title, board_proto::AGENT_TITLE_CHARS_MAX, None)?;
@@ -78,11 +85,6 @@ pub(crate) fn validate_register(req: RegisterAgent) -> Result<Registration> {
 /// handle otherwise. Stored, so it never changes.
 fn new_handle(cx: &Ctx<'_>, id: &AgentId) -> Result<String> {
     let prefix = match id.source() {
-        AgentSource::T3 => "t3",
-        AgentSource::Claude => "claude",
-        AgentSource::Codex => "codex",
-        AgentSource::Opencode => "opencode",
-        AgentSource::Antigravity => "antigravity",
         AgentSource::Dispatch => return Ok(id.to_string()),
         AgentSource::Script => {
             if id.native().len() <= 40
@@ -92,6 +94,7 @@ fn new_handle(cx: &Ctx<'_>, id: &AgentId) -> Result<String> {
             }
             "script"
         }
+        other => other.as_str(),
     };
     let digest = hex(&Sha256::digest(id.as_str().as_bytes()));
     for len in 4..=digest.len() {

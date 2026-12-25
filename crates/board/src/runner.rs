@@ -91,7 +91,8 @@ pub struct RunHandle {
 }
 
 /// Maps a [`Runner::kind`] identifier to the board [`AgentSource`] prefix used for its
-/// handles (`"t3"` -> `T3`, `"acp"` / `"antigravity"` -> `Antigravity`, etc.).
+/// handles (`"t3"` -> `T3`, `"acp"` / `"antigravity"` -> `Antigravity`, `"pi"` -> `Pi`,
+/// `"herder"` -> `Herder`, etc.).
 pub fn runner_agent_source(runner_kind: &str) -> AgentSource {
     match runner_kind {
         "t3" => AgentSource::T3,
@@ -99,20 +100,14 @@ pub fn runner_agent_source(runner_kind: &str) -> AgentSource {
         "codex" => AgentSource::Codex,
         "opencode" => AgentSource::Opencode,
         "antigravity" | "acp" => AgentSource::Antigravity,
+        "pi" => AgentSource::Pi,
+        "herder" => AgentSource::Herder,
         _ => AgentSource::T3,
     }
 }
 
 fn runner_source_prefix(runner_kind: &str) -> &'static str {
-    match runner_agent_source(runner_kind) {
-        AgentSource::T3 => "t3",
-        AgentSource::Claude => "claude",
-        AgentSource::Codex => "codex",
-        AgentSource::Opencode => "opencode",
-        AgentSource::Antigravity => "antigravity",
-        AgentSource::Dispatch => "dispatch",
-        AgentSource::Script => "script",
-    }
+    runner_agent_source(runner_kind).as_str()
 }
 
 impl RunHandle {

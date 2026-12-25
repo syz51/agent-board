@@ -440,7 +440,9 @@ pub(crate) fn latest_for_runtime(cx: &Ctx<'_>, runtime: Runtime) -> Result<Optio
         Runtime::Claude => LEGACY_USAGE_PROVIDER,
         Runtime::Antigravity => "antigravity",
         Runtime::Codex => "openai",
-        Runtime::Opencode => return Ok(None),
+        Runtime::Opencode | Runtime::Acp | Runtime::Pi | Runtime::Herder | Runtime::Unknown => {
+            return Ok(None);
+        }
     };
     Ok(get_bucket(cx, provider, LEGACY_USAGE_ACCOUNT)?.and_then(|b| b.as_usage()))
 }

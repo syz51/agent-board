@@ -19830,6 +19830,153 @@ async fn lease_yield_suppression_prevents_spawn_and_yield_loop_until_lease_clear
 }
 
 #[tokio::test]
+async fn non_t3_llm_runners_dispatch_replay_and_pathology_use_capability_classification() {
+    let t = T::new();
+    let pi_tok = create_device(&t, "mac-pi").await;
+    let oc_tok = create_device(&t, "mac-opencode").await;
+    let herder_tok = create_device(&t, "mac-herder").await;
+    let custom_tok = create_device(&t, "mac-custom").await;
+    t.register(WORKER, Some(REPO), None).await;
+    autopilot_board(&t, "non-t3", &[REPO], 4).await;
+
+    // 1. Known non-T3 LLM harnesses (`pi`, `opencode`, `herder`) dispatch cleanly without
+    //    advertising `acp` or `t3`.
+    for (label, tok, device, runner) in [
+        ("Pi task", &pi_tok, "mac-pi", "pi"),
+        ("OpenCode task", &oc_tok, "mac-opencode", "opencode"),
+        ("Herder task", &herder_tok, "mac-herder", "herder"),
+    ] {
+        let tid = t.task(WORKER, "non-t3", label).await;
+        let (s, resp) = claim_as(
+            &t,
+            tok,
+            json!({
+                "device": device,
+                "free_units": 6,
+                "runners": ["deterministic", runner],
+                "capabilities": ["git:cloneable"],
+                "repos": [REPO],
+            }),
+        )
+        .await;
+        assert_eq!(s, 200, "{runner}: {resp}");
+        assert_eq!(
+            resp["claimed"].as_array().unwrap().len(),
+            1,
+            "{runner}: {resp}"
+        );
+        assert_eq!(resp["claimed"][0]["task_id"], tid);
+        assert_eq!(resp["claimed"][0]["run"]["runner"], runner);
+    }
+
+    // 2. Unknown custom runner is NOT classified as LLM unless it advertises
+    //    `runner:<name>:llm` in capabilities.
+    let custom_tid = t.task(WORKER, "non-t3", "Custom LLM harness task").await;
+    let (s, held) = claim_as(
+        &t,
+        &custom_tok,
+        json!({
+            "device": "mac-custom",
+            "free_units": 6,
+            "runners": ["custom-llm", "deterministic"],
+            "capabilities": [],
+            "repos": [REPO],
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{held}");
+    assert!(
+        held["claimed"].as_array().unwrap().is_empty(),
+        "untagged custom runner must not claim LLM runs: {held}"
+    );
+    assert_eq!(held["holds_summary"][0]["reason"], "runner", "{held}");
+
+    let (s, claimed) = claim_as(
+        &t,
+        &custom_tok,
+        json!({
+            "device": "mac-custom",
+            "free_units": 6,
+            "runners": ["custom-llm", "deterministic"],
+            "capabilities": ["runner:custom-llm:llm"],
+            "repos": [REPO],
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{claimed}");
+    assert_eq!(claimed["claimed"].as_array().unwrap().len(), 1, "{claimed}");
+    assert_eq!(claimed["claimed"][0]["task_id"], custom_tid);
+    assert_eq!(claimed["claimed"][0]["run"]["runner"], "custom-llm");
+
+    // 3. Pathology unschedulable detection recognizes non-T3 LLM runners (`pi`) on online
+    //    devices as schedulable, while a device with only an untagged custom runner is not.
+    autopilot_board(&t, "path-pi", &[REPO], 2).await;
+    let _pi_ready = t.task(WORKER, "path-pi", "Ready on pi-only fleet").await;
+    // Heartbeat `mac-pi` with `["pi", "deterministic"]` and make sure it stays online.
+    let (s, v) = send_as(
+        &t,
+        &pi_tok,
+        "PUT",
+        "/v1/devices/mac-pi/heartbeat",
+        None,
+        Some(json!({
+            "runners": ["pi", "deterministic"],
+            "repos": [REPO],
+            "capacity": { "weight_units": 6, "max_runs": 4 }
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    t.advance(TimeDelta::minutes(35));
+    // Re-heartbeat `mac-pi` so it stays online after advancing past unschedulable_after_secs.
+    let (s, v) = send_as(
+        &t,
+        &pi_tok,
+        "PUT",
+        "/v1/devices/mac-pi/heartbeat",
+        None,
+        Some(json!({
+            "runners": ["pi", "deterministic"],
+            "repos": [REPO],
+            "capacity": { "weight_units": 6, "max_runs": 4 }
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    let summary = t
+        .state
+        .write(crate::ops::pathology::sweep_pathologies)
+        .await
+        .unwrap();
+    assert!(
+        summary.filed.is_empty(),
+        "online pi device must satisfy worker task runner check in pathology: {summary:?}"
+    );
+
+    // 4. Offline replay recognizes `pi` and capability-tagged `custom-llm` devices as eligible
+    //    for LLM work.
+    let report = t
+        .state
+        .read(|cx| {
+            crate::ops::replay::replay_schedule_on_conn(
+                cx.db,
+                crate::ops::replay::ReplayOptions {
+                    days: 1,
+                    since: None,
+                    until: cx.now,
+                    candidate: None,
+                },
+            )
+        })
+        .await
+        .unwrap();
+    assert!(
+        report.baseline.tasks_scheduled > 0,
+        "replay must simulate runs on non-T3 LLM runners: {report:?}"
+    );
+}
+
+#[tokio::test]
 async fn dispatch_claim_defers_device_targeted_after_merge_review_while_device_offline_or_stale() {
     let t = T::new();
     const DOTS_REPO: &str = "github.com/example/dotfiles";

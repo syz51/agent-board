@@ -85,10 +85,11 @@ string_id!(
     /// An agent (thread) id: `<source>:<native id>`, where the source is `t3` (a T3 Code
     /// thread), `claude` (a standalone Claude Code session), `codex` (a standalone Codex
     /// session), `opencode` (an OpenCode session), `antigravity` (an Antigravity session),
-    /// `dispatch` (a device daemon that dispatches a board's work, named after its device:
-    /// `dispatch:<device name>`), or `script` (a deterministic non-LLM script or scheduled
-    /// job, such as `script:config-sync`). The native id is 1–256 characters of
-    /// `A-Z a-z 0-9 . _ - : %`; a `dispatch` one is a [`DeviceName`].
+    /// `acp` (an ACP harness session), `pi` (a Pi harness session), `herder` (a Herder
+    /// harness session), `dispatch` (a device daemon that dispatches a board's work, named
+    /// after its device: `dispatch:<device name>`), or `script` (a deterministic non-LLM
+    /// script or scheduled job, such as `script:config-sync`). The native id is 1–256
+    /// characters of `A-Z a-z 0-9 . _ - : %`; a `dispatch` one is a [`DeviceName`].
     AgentId,
     "agent id",
     check_agent_id
@@ -117,6 +118,9 @@ pub enum AgentSource {
     Codex,
     Opencode,
     Antigravity,
+    Acp,
+    Pi,
+    Herder,
     /// A device daemon dispatching a board's work (`docs/API.md`, "Daemon dispatch").
     Dispatch,
     /// A deterministic non-LLM script or scheduled/cron job (`script:<name>`).
@@ -124,6 +128,22 @@ pub enum AgentSource {
 }
 
 impl AgentSource {
+    /// Wire source prefix before `:` in an [`AgentId`].
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::T3 => "t3",
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Opencode => "opencode",
+            Self::Antigravity => "antigravity",
+            Self::Acp => "acp",
+            Self::Pi => "pi",
+            Self::Herder => "herder",
+            Self::Dispatch => "dispatch",
+            Self::Script => "script",
+        }
+    }
+
     /// True for interactive LLM session sources that track an `origin = 'interactive'` run
     /// and local relay resource-ledger capacity; false for non-LLM sources (`dispatch:<device>`
     /// and `script:<name>`).
@@ -209,6 +229,9 @@ impl AgentId {
             Some("dispatch") => AgentSource::Dispatch,
             Some("opencode") => AgentSource::Opencode,
             Some("antigravity") => AgentSource::Antigravity,
+            Some("acp") => AgentSource::Acp,
+            Some("pi") => AgentSource::Pi,
+            Some("herder") => AgentSource::Herder,
             Some("script") => AgentSource::Script,
             _ => AgentSource::Codex,
         }
@@ -303,9 +326,19 @@ fn check_agent_id(value: &str) -> Result<(), &'static str> {
         .ok_or("must be <source>:<native id>")?;
     if !matches!(
         source,
-        "t3" | "claude" | "codex" | "opencode" | "antigravity" | "dispatch" | "script"
+        "t3" | "claude"
+            | "codex"
+            | "opencode"
+            | "antigravity"
+            | "acp"
+            | "pi"
+            | "herder"
+            | "dispatch"
+            | "script"
     ) {
-        return Err("source must be t3, claude, codex, opencode, antigravity, dispatch or script");
+        return Err(
+            "source must be t3, claude, codex, opencode, antigravity, acp, pi, herder, dispatch or script",
+        );
     }
     if source == "dispatch" {
         return check_slug(native)
@@ -377,8 +410,34 @@ mod tests {
     fn antigravity_agent_ids_have_their_own_source() {
         let id: AgentId = "antigravity:conv-123".parse().unwrap();
         assert_eq!(id.source(), AgentSource::Antigravity);
+        assert_eq!(id.source().as_str(), "antigravity");
         assert_eq!(id.native(), "conv-123");
         assert!(id.source().tracks_interactive_run());
+    }
+
+    #[test]
+    fn non_t3_harness_agent_ids_parse_and_round_trip() {
+        for (raw, expected_source, expected_prefix, expected_native) in [
+            ("acp:run-123", AgentSource::Acp, "acp", "run-123"),
+            ("pi:sess_42", AgentSource::Pi, "pi", "sess_42"),
+            (
+                "opencode:ses_abc",
+                AgentSource::Opencode,
+                "opencode",
+                "ses_abc",
+            ),
+            ("herder:worker-7", AgentSource::Herder, "herder", "worker-7"),
+        ] {
+            let id: AgentId = raw.parse().unwrap();
+            assert_eq!(id.source(), expected_source, "{raw}");
+            assert_eq!(id.source().as_str(), expected_prefix, "{raw}");
+            assert_eq!(id.native(), expected_native, "{raw}");
+            assert!(id.source().tracks_interactive_run(), "{raw}");
+            assert_eq!(id.dispatch_device(), None, "{raw}");
+        }
+        for bad in ["acp:", "pi:", "herder:", "pi:a b", "herder:a/b"] {
+            assert!(bad.parse::<AgentId>().is_err(), "{bad}");
+        }
     }
 
     #[test]

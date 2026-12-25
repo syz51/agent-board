@@ -258,6 +258,9 @@ fn resolve_registration_runtime(config: &Config, agent: &AgentId) -> Runtime {
         AgentSource::Codex => Runtime::Codex,
         AgentSource::Opencode => Runtime::Opencode,
         AgentSource::Antigravity => Runtime::Antigravity,
+        AgentSource::Acp => Runtime::Acp,
+        AgentSource::Pi => Runtime::Pi,
+        AgentSource::Herder => Runtime::Herder,
         AgentSource::T3 => crate::hook::t3_state_db_path(config)
             .and_then(|db_path| {
                 match crate::runner::read_t3_thread_status(&db_path, agent.native()) {

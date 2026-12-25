@@ -239,6 +239,21 @@ async fn open_enum_unknown_values_are_rejected_on_write_endpoints() {
         .await;
     assert_rejected("POST /v1/hosts/mac/health alert.severity", s, &v);
 
+    // POST /v1/agents with unknown Runtime
+    let (s, v) = t
+        .call(
+            "POST",
+            "/v1/agents",
+            Some("pi:contract-unknown-runtime"),
+            Some(json!({
+                "id": "pi:contract-unknown-runtime",
+                "runtime": "future_runtime",
+                "device": "mac",
+            })),
+        )
+        .await;
+    assert_rejected("POST /v1/agents runtime", s, &v);
+
     // POST /v1/hosts/{host}/schedules with unknown ScheduleSource
     let (s, v) = t
         .call(

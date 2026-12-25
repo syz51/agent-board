@@ -1814,6 +1814,9 @@ pub struct ChildTask {
     pub owner_stale: bool,
 }
 
+/// Agent runtime/harness backing an [`Agent`].
+/// Open enum: unknown values from a newer server deserialize as `Unknown`, which write
+/// endpoints reject with `400 invalid`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Runtime {
@@ -1821,6 +1824,27 @@ pub enum Runtime {
     Codex,
     Opencode,
     Antigravity,
+    Acp,
+    Pi,
+    Herder,
+    #[serde(other)]
+    Unknown,
+}
+
+impl Runtime {
+    /// Wire spelling of this runtime.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Opencode => "opencode",
+            Self::Antigravity => "antigravity",
+            Self::Acp => "acp",
+            Self::Pi => "pi",
+            Self::Herder => "herder",
+            Self::Unknown => "unknown",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

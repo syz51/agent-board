@@ -80,6 +80,75 @@ pub fn device_has_capability(device: &DeviceName, capabilities: &[String], requi
     capabilities.iter().any(|c| c == required)
 }
 
+/// Non-LLM deterministic runner identifier used for merge, housekeeping, and default command
+/// runs.
+pub const DETERMINISTIC_RUNNER: &str = "deterministic";
+
+/// Capability tag prefix for per-runner overrides (`runner:<name>:llm`,
+/// `runner:<name>:resumable`, `runner:<name>:oneshot`).
+pub const RUNNER_CAPABILITY_PREFIX: &str = "runner:";
+
+/// Capability classification of a device runner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunnerCapabilities {
+    /// Whether this runner executes LLM agent runs (`Worker`, `Review`, `Verdict`, `Triage`,
+    /// `Goal`, `Curate`).
+    pub llm: bool,
+    /// Whether a finished managed run on this runner leaves a resumable interactive thread
+    /// alive (`AgentState::Idle`) instead of terminating permanently (`AgentState::Ended`).
+    pub resumable: bool,
+}
+
+fn has_runner_capability(capabilities: &[String], runner: &str, flag: &str) -> bool {
+    capabilities.iter().any(|cap| {
+        cap.strip_prefix(RUNNER_CAPABILITY_PREFIX)
+            .and_then(|rest| rest.strip_prefix(runner))
+            .and_then(|rest| rest.strip_prefix(':'))
+            == Some(flag)
+    })
+}
+
+/// Classifies `runner` using built-in harness defaults plus optional `runner:<name>:*`
+/// capability tags advertised by the device:
+/// - `"deterministic"` is never an LLM runner and never resumable.
+/// - `"t3"` is an LLM runner and resumable by default (unless `runner:t3:oneshot` is set).
+/// - Known non-T3 LLM harnesses (`"acp"`, `"pi"`, `"opencode"`, `"herder"`, `"claude"`,
+///   `"codex"`, `"antigravity"`) are LLM runners and non-resumable by default (resumable only
+///   when `runner:<name>:resumable` is advertised).
+/// - Any other runner is non-LLM and non-resumable unless the device advertises
+///   `runner:<name>:llm` / `runner:<name>:resumable`.
+pub fn runner_capabilities(runner: &str, device_capabilities: &[String]) -> RunnerCapabilities {
+    if runner == DETERMINISTIC_RUNNER {
+        return RunnerCapabilities {
+            llm: false,
+            resumable: false,
+        };
+    }
+    let known_llm = matches!(
+        runner,
+        "t3" | "acp" | "pi" | "opencode" | "herder" | "claude" | "codex" | "antigravity"
+    );
+    let llm = known_llm || has_runner_capability(device_capabilities, runner, "llm");
+    let resumable = if runner == "t3" {
+        !has_runner_capability(device_capabilities, runner, "oneshot")
+    } else {
+        has_runner_capability(device_capabilities, runner, "resumable")
+    };
+    RunnerCapabilities { llm, resumable }
+}
+
+/// Returns `true` when `runner` can execute managed LLM runs on a device advertising
+/// `device_capabilities`.
+pub fn is_llm_runner(runner: &str, device_capabilities: &[String]) -> bool {
+    runner_capabilities(runner, device_capabilities).llm
+}
+
+/// Returns `true` when a finished managed run on `runner` leaves a resumable thread alive
+/// (`AgentState::Idle`) rather than terminating permanently (`AgentState::Ended`).
+pub fn is_resumable_runner(runner: &str, device_capabilities: &[String]) -> bool {
+    runner_capabilities(runner, device_capabilities).resumable
+}
+
 /// Extracts registered fleet devices explicitly targeted by `after merge:` check lines
 /// (for example `yizhemacbook-pro`, `sunmacbook-air`, `device:yizhemacbook-pro`, or unique
 /// trailing-segment aliases such as `Pro` / `Air` / `MacBook Pro` / `MacBook Air`).
@@ -492,6 +561,64 @@ mod tests {
         ));
         assert!(device_has_capability(&other, &spoofed, "os:linux"));
         assert!(!device_has_capability(&other, &spoofed, "os:macos"));
+    }
+
+    #[test]
+    fn runner_capabilities_classify_known_and_capability_tagged_runners() {
+        let none: &[String] = &[];
+        assert_eq!(
+            runner_capabilities("deterministic", none),
+            RunnerCapabilities {
+                llm: false,
+                resumable: false
+            }
+        );
+        assert_eq!(
+            runner_capabilities("t3", none),
+            RunnerCapabilities {
+                llm: true,
+                resumable: true
+            }
+        );
+        for non_t3_llm in [
+            "acp",
+            "pi",
+            "opencode",
+            "herder",
+            "claude",
+            "codex",
+            "antigravity",
+        ] {
+            assert_eq!(
+                runner_capabilities(non_t3_llm, none),
+                RunnerCapabilities {
+                    llm: true,
+                    resumable: false
+                },
+                "{non_t3_llm}"
+            );
+        }
+        // Unknown/custom command runner is non-LLM without capability opt-in.
+        assert_eq!(
+            runner_capabilities("custom-cmd", none),
+            RunnerCapabilities {
+                llm: false,
+                resumable: false
+            }
+        );
+        // Custom runner opts into LLM (and optional resumability) via capability tags.
+        let custom_caps = vec![
+            "runner:my-harness:llm".to_owned(),
+            "runner:my-harness:resumable".to_owned(),
+            "runner:t3:oneshot".to_owned(),
+            // Deterministic can never be elevated to an LLM runner via capabilities.
+            "runner:deterministic:llm".to_owned(),
+        ];
+        assert!(is_llm_runner("my-harness", &custom_caps));
+        assert!(is_resumable_runner("my-harness", &custom_caps));
+        assert!(!is_resumable_runner("t3", &custom_caps));
+        assert!(!is_llm_runner("deterministic", &custom_caps));
+        assert!(!is_llm_runner("other-cmd", &custom_caps));
     }
 
     #[test]

@@ -4253,7 +4253,13 @@ impl Hook<'_> {
                 )
             }
             // None has `ToolSearch`: all load every tool schema themselves.
-            Runtime::Codex | Runtime::Opencode | Runtime::Antigravity => context,
+            Runtime::Codex
+            | Runtime::Opencode
+            | Runtime::Antigravity
+            | Runtime::Acp
+            | Runtime::Pi
+            | Runtime::Herder
+            | Runtime::Unknown => context,
         }
     }
 
@@ -4691,6 +4697,10 @@ impl Hook<'_> {
                 Runtime::Codex => "codex_session",
                 Runtime::Opencode => "opencode_session",
                 Runtime::Antigravity => "antigravity_session",
+                Runtime::Acp => "acp_session",
+                Runtime::Pi => "pi_session",
+                Runtime::Herder => "herder_session",
+                Runtime::Unknown => "unknown_session",
             };
             native.insert(key.to_owned(), session.to_owned());
         }

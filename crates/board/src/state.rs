@@ -575,12 +575,7 @@ pub struct ThreadRead {
 
 /// The runtime as its state file names and `board hook --runtime` spell it.
 pub fn runtime_name(runtime: Runtime) -> &'static str {
-    match runtime {
-        Runtime::Claude => "claude",
-        Runtime::Codex => "codex",
-        Runtime::Opencode => "opencode",
-        Runtime::Antigravity => "antigravity",
-    }
+    runtime.as_str()
 }
 
 fn session_path(home: &Home, runtime: Runtime, session: &str) -> PathBuf {
