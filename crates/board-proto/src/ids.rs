@@ -84,8 +84,10 @@ string_id!(
 string_id!(
     /// An agent (thread) id: `<source>:<native id>`, where the source is `t3` (a T3 Code
     /// thread), `claude` (a standalone Claude Code session), `codex` (a standalone Codex
-    /// session) or `dispatch` (a device daemon that dispatches a board's work, named after
-    /// its device: `dispatch:<device name>`). The native id is 1–256 characters of
+    /// session), `opencode` (an OpenCode session), `antigravity` (an Antigravity session),
+    /// `dispatch` (a device daemon that dispatches a board's work, named after its device:
+    /// `dispatch:<device name>`), or `script` (a deterministic non-LLM script or scheduled
+    /// job, such as `script:config-sync`). The native id is 1–256 characters of
     /// `A-Z a-z 0-9 . _ - : %`; a `dispatch` one is a [`DeviceName`].
     AgentId,
     "agent id",
@@ -117,6 +119,17 @@ pub enum AgentSource {
     Antigravity,
     /// A device daemon dispatching a board's work (`docs/API.md`, "Daemon dispatch").
     Dispatch,
+    /// A deterministic non-LLM script or scheduled/cron job (`script:<name>`).
+    Script,
+}
+
+impl AgentSource {
+    /// True for interactive LLM session sources that track an `origin = 'interactive'` run
+    /// and local relay resource-ledger capacity; false for non-LLM sources (`dispatch:<device>`
+    /// and `script:<name>`).
+    pub fn tracks_interactive_run(self) -> bool {
+        !matches!(self, Self::Dispatch | Self::Script)
+    }
 }
 
 /// Who initiates a request that accepts either a registered agent (`<source>:<native id>`)
@@ -196,6 +209,7 @@ impl AgentId {
             Some("dispatch") => AgentSource::Dispatch,
             Some("opencode") => AgentSource::Opencode,
             Some("antigravity") => AgentSource::Antigravity,
+            Some("script") => AgentSource::Script,
             _ => AgentSource::Codex,
         }
     }
@@ -289,9 +303,9 @@ fn check_agent_id(value: &str) -> Result<(), &'static str> {
         .ok_or("must be <source>:<native id>")?;
     if !matches!(
         source,
-        "t3" | "claude" | "codex" | "opencode" | "antigravity" | "dispatch"
+        "t3" | "claude" | "codex" | "opencode" | "antigravity" | "dispatch" | "script"
     ) {
-        return Err("source must be t3, claude, codex, opencode, antigravity or dispatch");
+        return Err("source must be t3, claude, codex, opencode, antigravity, dispatch or script");
     }
     if source == "dispatch" {
         return check_slug(native)
@@ -364,6 +378,30 @@ mod tests {
         let id: AgentId = "antigravity:conv-123".parse().unwrap();
         assert_eq!(id.source(), AgentSource::Antigravity);
         assert_eq!(id.native(), "conv-123");
+        assert!(id.source().tracks_interactive_run());
+    }
+
+    #[test]
+    fn script_agent_ids_are_non_llm_and_skip_interactive_runs() {
+        for raw in [
+            "script:config-sync",
+            "script:factory-friction-yizhemacbook-pro",
+            "script:factory-weekly-review",
+            "script:job_1.v2:host",
+        ] {
+            let id: AgentId = raw.parse().unwrap();
+            assert_eq!(id.source(), AgentSource::Script, "{raw}");
+            assert_eq!(id.dispatch_device(), None, "{raw}");
+            assert!(!id.source().tracks_interactive_run(), "{raw}");
+        }
+        assert!(!AgentSource::Dispatch.tracks_interactive_run());
+        assert!(AgentSource::T3.tracks_interactive_run());
+        assert!(AgentSource::Claude.tracks_interactive_run());
+        assert!(AgentSource::Codex.tracks_interactive_run());
+        assert!(AgentSource::Opencode.tracks_interactive_run());
+        for bad in ["script:", "script:a b", "script:a/b", "cron:job"] {
+            assert!(bad.parse::<AgentId>().is_err(), "{bad}");
+        }
     }
 
     #[test]

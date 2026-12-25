@@ -49,7 +49,8 @@ impl NamedAgent {
         match self {
             Self::CliFlag => anyhow::anyhow!(
                 "--agent names {agent}, {what}: drop --agent to act as yourself. {hooks}; a \
-                 script that acts under its own fixed id passes --register with --agent."
+                 script that acts under its own fixed id (such as script:<name>) passes \
+                 --register with --agent."
             ),
             Self::McpStart => anyhow::anyhow!(
                 "this MCP server was started with --agent {agent}, {what}. Ask the user to \
@@ -183,11 +184,12 @@ impl Ctx {
                     AgentSource::Codex => Runtime::Codex,
                     AgentSource::Opencode => Runtime::Opencode,
                     AgentSource::Antigravity => Runtime::Antigravity,
-                    // A dispatch agent runs no model: it names the runtime of the threads
-                    // it starts, or Claude by default.
-                    AgentSource::T3 | AgentSource::Claude | AgentSource::Dispatch => {
-                        Runtime::Claude
-                    }
+                    // Non-LLM agents (`dispatch:<device>`, `script:<name>`) run no model;
+                    // `T3` and `Claude` default to `Runtime::Claude`.
+                    AgentSource::T3
+                    | AgentSource::Claude
+                    | AgentSource::Dispatch
+                    | AgentSource::Script => Runtime::Claude,
                 };
                 self.register(runtime, Vec::new()).await?;
                 Ok(None)

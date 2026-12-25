@@ -866,7 +866,7 @@ fn classify_ledger_action(
     agent: &AgentId,
     body: &[u8],
 ) -> Option<LedgerAction> {
-    if agent.source() == AgentSource::Dispatch || *method != Method::POST {
+    if !agent.source().tracks_interactive_run() || *method != Method::POST {
         return None;
     }
     let rest = path.strip_prefix("/v1/")?;
@@ -1304,7 +1304,9 @@ mod tests {
     fn ledger_actions_classify_interactive_hook_transitions() {
         let me: AgentId = "claude:sess-1".parse().unwrap();
         let dispatch: AgentId = "dispatch:mac".parse().unwrap();
+        let script: AgentId = "script:config-sync".parse().unwrap();
         let state_path = format!("/v1/agents/{}/state", crate::client::enc(me.as_str()));
+        let script_state_path = format!("/v1/agents/{}/state", crate::client::enc(script.as_str()));
 
         assert_eq!(
             classify_ledger_action(&Method::POST, "/v1/agents", &me, b"{}"),
@@ -1326,6 +1328,21 @@ mod tests {
             classify_ledger_action(&Method::POST, "/v1/agents", &dispatch, b"{}"),
             None,
             "dispatch agents are never counted as interactive sessions"
+        );
+        assert_eq!(
+            classify_ledger_action(&Method::POST, "/v1/agents", &script, b"{}"),
+            None,
+            "script agents are never counted as interactive sessions"
+        );
+        assert_eq!(
+            classify_ledger_action(
+                &Method::POST,
+                &script_state_path,
+                &script,
+                br#"{"state":"running"}"#
+            ),
+            None,
+            "script state transitions are never counted as interactive sessions"
         );
         assert_eq!(
             classify_ledger_action(&Method::GET, "/v1/runs", &me, b""),
