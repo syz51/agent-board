@@ -867,7 +867,8 @@ pub(crate) fn format_worker_context(
         let _ = writeln!(out, "blocked_reason: {}", one_line(reason, 200));
     }
 
-    let children_section = format_children_section(detail, WORKER_CHILDREN_BUDGET);
+    let (children_section, children_truncated) =
+        format_children_section(detail, WORKER_CHILDREN_BUDGET);
 
     let mut body_truncated = false;
     if !task.body.trim().is_empty() {
@@ -884,8 +885,8 @@ pub(crate) fn format_worker_context(
     let remaining_for_notes = SOFT_TOTAL_BUDGET
         .saturating_sub(out.chars().count())
         .saturating_sub(children_section.chars().count())
-        .saturating_sub(120);
-    write_notes_preserving_key_kinds(
+        .saturating_sub(140);
+    let notes_truncated = write_notes_preserving_key_kinds(
         &mut out,
         &task.id,
         &detail.notes,
@@ -900,6 +901,17 @@ pub(crate) fn format_worker_context(
             "(body/acceptance truncated; run `board show {} --detailed` if full text is needed)",
             task.id
         );
+    } else if !notes_truncated && !children_truncated && detail.asks.is_empty() {
+        let complete_line = format!(
+            "prepack: complete (full body, acceptance, and all {} note(s) included — do not run `board show {}`)\n",
+            detail.notes.len(),
+            task.id
+        );
+        if out.chars().count() + children_section.chars().count() + complete_line.chars().count()
+            <= SOFT_TOTAL_BUDGET
+        {
+            out.push_str(&complete_line);
+        }
     }
     if !children_section.is_empty() {
         out.push_str(&children_section);
@@ -1007,7 +1019,7 @@ pub(crate) fn format_review_context_with_pr(
     }
 
     // Build trailing children section first so we know its exact size.
-    let children_section = format_children_section(detail, REVIEW_CHILDREN_BUDGET);
+    let (children_section, _) = format_children_section(detail, REVIEW_CHILDREN_BUDGET);
 
     let mut body_truncated = false;
     if !task.body.trim().is_empty() {
@@ -1310,8 +1322,9 @@ fn truncate_bytes_utf8(text: &str, max_bytes: usize) -> (&str, bool) {
     (&text[..end], true)
 }
 
-fn format_children_section(detail: &TaskDetail, budget: usize) -> String {
+fn format_children_section(detail: &TaskDetail, budget: usize) -> (String, bool) {
     let mut section = String::new();
+    let mut truncated = false;
     if !detail.child_tasks.is_empty() {
         let _ = writeln!(section, "\n#### Children ({})", detail.child_tasks.len());
         for (shown, child) in detail.child_tasks.iter().enumerate() {
@@ -1324,16 +1337,18 @@ fn format_children_section(detail: &TaskDetail, budget: usize) -> String {
             if section.chars().count() + line.chars().count() + 48 > budget {
                 let omitted = detail.child_tasks.len() - shown;
                 let _ = writeln!(section, "... ({omitted} more children)");
+                truncated = true;
                 break;
             }
             section.push_str(&line);
         }
     } else if !detail.children.is_empty() {
         let list: Vec<&str> = detail.children.iter().map(TaskId::as_str).collect();
-        let (joined, _) = truncate_chars_flag(&list.join(", "), budget.saturating_sub(24));
+        let (joined, cut) = truncate_chars_flag(&list.join(", "), budget.saturating_sub(24));
+        truncated = cut;
         let _ = writeln!(section, "\n#### Children\n{joined}");
     }
-    section
+    (section, truncated)
 }
 
 async fn fetch_triage_candidates(client: &Client, board: &BoardSlug) -> Vec<Task> {
@@ -1828,9 +1843,9 @@ fn write_notes_preserving_key_kinds(
     handles: &BTreeMap<String, String>,
     max_plain_notes: usize,
     budget: usize,
-) {
+) -> bool {
     if notes.is_empty() {
-        return;
+        return false;
     }
 
     let is_key = |k: NoteKind| matches!(k, NoteKind::Decision | NoteKind::Finding);
@@ -1913,7 +1928,9 @@ fn write_notes_preserving_key_kinds(
             out,
             "(truncated: {omitted} older plain note(s) omitted; run `board show {task_id} --detailed` if needed)"
         );
+        return true;
     }
+    false
 }
 
 fn resolve_handle<'a>(handles: &'a BTreeMap<String, String>, agent: &'a str) -> &'a str {
@@ -2409,6 +2426,73 @@ channel = "board"
         );
         assert!(text.contains("cargo test --workspace passes"), "{text}");
         assert!(text.contains("Must keep halt semantics intact"), "{text}");
+        assert!(
+            text.contains("prepack: complete (full body, acceptance, and all 1 note(s) included — do not run `board show factory-42`)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn worker_context_omits_complete_marker_when_body_or_notes_truncated() {
+        let mut task = make_task("factory-43", "Long task", TaskStatus::Open);
+        task.body = "x".repeat(WORKER_BODY_BUDGET + 50);
+        let text = format_worker_context(&make_detail(task, Vec::new(), Vec::new()), None, None);
+        assert!(!text.contains("prepack: complete"), "{text}");
+        assert!(text.contains("body/acceptance truncated"), "{text}");
+
+        let task2 = make_task("factory-44", "Many notes", TaskStatus::Open);
+        let notes: Vec<Note> = (1..=(MAX_PLAIN_NOTES_REVIEW as i64 + 2))
+            .map(|i| Note {
+                id: i,
+                task: task2.id.clone(),
+                agent: "t3:worker".parse().unwrap(),
+                kind: NoteKind::Note,
+                text: format!("plain note {i}"),
+                at: ts("2026-11-24T10:00:00Z"),
+            })
+            .collect();
+        let text2 = format_worker_context(&make_detail(task2, notes, Vec::new()), None, None);
+        assert!(!text2.contains("prepack: complete"), "{text2}");
+        assert!(text2.contains("older plain note(s) omitted"), "{text2}");
+
+        // Non-empty asks (e.g. answered user ask) must suppress `prepack: complete` so the
+        // worker still fetches full ask/answer history via `board show`.
+        let task3 = make_task("factory-45", "Task with ask", TaskStatus::Open);
+        let mut detail3 = make_detail(task3, Vec::new(), Vec::new());
+        detail3.asks.push(board_proto::Ask {
+            id: 1,
+            board: "factory".parse().unwrap(),
+            task: Some(detail3.task.id.clone()),
+            agent: "t3:worker".parse().unwrap(),
+            kind: board_proto::AskKind::Decision,
+            question: "Which option?".to_owned(),
+            options: vec!["A".to_owned(), "B".to_owned()],
+            status: board_proto::AskStatus::Answered,
+            answer: Some("A".to_owned()),
+            answered_via: Some("cli".to_owned()),
+            created_at: ts("2026-11-24T10:00:00Z"),
+            answered_at: Some(ts("2026-11-24T10:05:00Z")),
+            change: None,
+        });
+        let text3 = format_worker_context(&detail3, None, None);
+        assert!(!text3.contains("prepack: complete"), "{text3}");
+
+        // Truncated children list must also suppress `prepack: complete`.
+        let task4 = make_task("factory-46", "Parent with many children", TaskStatus::Open);
+        let mut detail4 = make_detail(task4, Vec::new(), Vec::new());
+        detail4.child_tasks = (1..=30)
+            .map(|i| board_proto::ChildTask {
+                id: format!("factory-{}", 100 + i).parse().unwrap(),
+                title: format!("Child task with a moderately descriptive title number {i}"),
+                status: TaskStatus::Open,
+                ready: true,
+                owner: None,
+                owner_stale: false,
+            })
+            .collect();
+        let text4 = format_worker_context(&detail4, None, None);
+        assert!(!text4.contains("prepack: complete"), "{text4}");
+        assert!(text4.contains("more children"), "{text4}");
     }
 
     #[test]
