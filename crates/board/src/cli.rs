@@ -1511,6 +1511,11 @@ pub struct UpdateArgs {
     /// Set or clear proposal status (`true` or `false`; clearing an unaccepted proposal requires a user session or a non-proposer `verdict: accept` decision note).
     #[arg(long, value_parser = clap::builder::BoolishValueParser::new())]
     proposal: Option<bool>,
+    /// Skip the pre-review git checks (`git diff --check` and `git merge-tree --write-tree`
+    /// against `origin/<base>`) when setting `--status review`, for non-code or offline edge
+    /// cases.
+    #[arg(long)]
+    skip_git_check: bool,
 }
 
 impl AddArgs {
@@ -2588,6 +2593,9 @@ async fn dispatch(cli: Cli) -> Result<()> {
             } else {
                 None
             };
+            if a.status == Some(TaskStatus::Review) && !a.skip_git_check {
+                crate::review_guard::check_before_review(&ctx()?, &a.id).await?;
+            }
             let changes = ops::TaskChanges {
                 status: a.status,
                 title: a.title,
@@ -5622,5 +5630,37 @@ mod tests {
             .to_string();
         assert!(add_help.contains("--proposal true|false"), "{add_help}");
         assert!(add_help.contains("--no-proposal"), "{add_help}");
+    }
+
+    #[test]
+    fn update_parses_skip_git_check_flag_and_documents_it_in_help() {
+        let default_cli =
+            try_parse_from(["board", "update", "factory-1", "--status", "review"]).unwrap();
+        let Command::Update(default_upd) = default_cli.command else {
+            panic!("expected Update");
+        };
+        assert!(!default_upd.skip_git_check);
+
+        let skipped_cli = try_parse_from([
+            "board",
+            "update",
+            "factory-1",
+            "--status",
+            "review",
+            "--skip-git-check",
+        ])
+        .unwrap();
+        let Command::Update(skipped_upd) = skipped_cli.command else {
+            panic!("expected Update");
+        };
+        assert!(skipped_upd.skip_git_check);
+
+        let mut cmd = command();
+        let update_help = cmd
+            .find_subcommand_mut("update")
+            .expect("update subcommand")
+            .render_long_help()
+            .to_string();
+        assert!(update_help.contains("--skip-git-check"), "{update_help}");
     }
 }
