@@ -2648,9 +2648,9 @@ pub(crate) fn take(cx: &mut Ctx<'_>, id: &TaskId, agent: &AgentId, by_user: bool
     if task.status == TaskStatus::Open {
         check_blockers_done(cx, &task, agent)?;
         check_not_before(cx, &task)?;
-        check_wait_for_device(&task)?;
     }
     if status == TaskStatus::Doing {
+        check_wait_for_device(&task)?;
         let board = get_board_uncounted(cx, &task.board)?;
         if let Some((cause, next)) = board_paused_hold(&board) {
             return Err(refused(cause, next));
