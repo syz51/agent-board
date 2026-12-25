@@ -2609,6 +2609,7 @@ channel = "board"
             review_decision: ReviewDecision::None,
             checks: Checks::Passed,
             passed_checks: vec!["rust".to_owned(), "web".to_owned()],
+            billing_refused_checks: Vec::new(),
         };
         let stat = " src/lib.rs | 10 +++++-----\n".repeat(120);
         let huge_diff = "diff --git a/a.rs b/a.rs\n".to_owned() + &"+🔥line\n".repeat(6_000);
@@ -2860,6 +2861,7 @@ channel = "board"
             review_decision: ReviewDecision::None,
             checks: Checks::Passed,
             passed_checks: vec!["rust".to_owned()],
+            billing_refused_checks: Vec::new(),
         };
         let (stat, diff) =
             collect_review_git_diff(&work, Some(&pr), Some("origin/task/factory-9")).await;

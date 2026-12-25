@@ -5296,6 +5296,7 @@ fn open_pr(merge_state: MergeState, checks: Checks) -> PullRequest {
         review_decision: ReviewDecision::None,
         checks,
         passed_checks: Vec::new(),
+        billing_refused_checks: Vec::new(),
     }
 }
 
