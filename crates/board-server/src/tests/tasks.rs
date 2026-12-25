@@ -8563,6 +8563,161 @@ async fn approved_accept_handles_already_accepted_and_title_proposals_and_reject
 }
 
 #[tokio::test]
+async fn approved_accept_leaves_ready_at_unset_while_wait_for_device_is_set() {
+    let t = setup().await;
+    let user_bearer = format!("Bearer {}", t.user_token);
+    let headers_a = [
+        ("authorization", user_bearer.as_str()),
+        ("x-board-agent", A),
+    ];
+
+    let created = t
+        .as_user(
+            "POST",
+            "/v1/admin/devices",
+            Some(json!({ "name": "sleep-mac" })),
+        )
+        .await
+        .1;
+    let sleep_mac_auth = format!("Bearer {}", created["token"].as_str().unwrap());
+
+    let prop = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Proposal: run when sleep-mac wakes",
+                "body": "Proposal: defer execution until sleep-mac is online",
+                "wait_for_device": "sleep-mac",
+            }),
+        )
+        .await;
+    let before = t.get_task(&prop).await;
+    assert_eq!(before["auto"], false, "{before}");
+    assert_eq!(before["proposal"], true, "{before}");
+    assert_eq!(before["wait_for_device"], "sleep-mac", "{before}");
+    assert_eq!(before["ready"], false, "{before}");
+    assert!(before.get("ready_at").is_none(), "{before}");
+
+    // Accepting with claim=false promotes auto=true but must keep ready_at unset while
+    // wait_for_device is still set.
+    let (s, accepted) = t
+        .send(
+            "POST",
+            &format!("/v1/tasks/{prop}/approved-accept"),
+            &headers_a,
+            Some(json!({ "said": "accept and wait for sleep-mac", "claim": false })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{accepted}");
+    assert_eq!(accepted["auto"], true, "{accepted}");
+    assert_eq!(accepted["proposal"], false, "{accepted}");
+    assert_eq!(accepted["status"], "open", "{accepted}");
+    assert_eq!(accepted["wait_for_device"], "sleep-mac", "{accepted}");
+    assert_eq!(accepted["ready"], false, "{accepted}");
+    assert!(
+        accepted.get("ready_at").is_none(),
+        "approved-accept with claim=false must not stamp ready_at while wait_for_device is set: {accepted}"
+    );
+
+    let persisted = t.get_task(&prop).await;
+    assert_eq!(persisted["ready"], false, "{persisted}");
+    assert!(persisted.get("ready_at").is_none(), "{persisted}");
+
+    let ready_list = t
+        .ok("GET", "/v1/tasks?board=factory&ready=true", None, None)
+        .await;
+    let ready_ids: Vec<&str> = ready_list
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["id"].as_str())
+        .collect();
+    assert!(
+        !ready_ids.contains(&prop.as_str()),
+        "wait_for_device task must stay out of ready list after approved-accept: {ready_list}"
+    );
+
+    // Accepting with claim=true while wait_for_device is set is refused atomically without
+    // flipping auto or stamping ready_at.
+    let prop_claim = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Proposal: claim refused while waiting on sleep-mac",
+                "body": "Proposal: requires sleep-mac before claiming",
+                "wait_for_device": "sleep-mac",
+            }),
+        )
+        .await;
+    let (s, refused) = t
+        .send(
+            "POST",
+            &format!("/v1/tasks/{prop_claim}/approved-accept"),
+            &headers_a,
+            Some(json!({ "said": "accept and claim now", "claim": true })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), refused["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{refused}"
+    );
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("sleep-mac"),
+        "{refused}"
+    );
+    assert!(
+        refused["next"]
+            .as_str()
+            .unwrap_or("")
+            .contains("wait_for_device=none"),
+        "{refused}"
+    );
+    let after_refusal = t.get_task(&prop_claim).await;
+    assert_eq!(after_refusal["auto"], false, "{after_refusal}");
+    assert_eq!(after_refusal["status"], "open", "{after_refusal}");
+    assert_eq!(
+        after_refusal["wait_for_device"], "sleep-mac",
+        "{after_refusal}"
+    );
+    assert!(after_refusal.get("ready_at").is_none(), "{after_refusal}");
+
+    // Once sleep-mac heartbeats online later, the accepted task is unparked and stamps ready_at
+    // at the unpark timestamp (not the earlier accept timestamp), while the unaccepted proposal
+    // stays unready with ready_at unset.
+    t.advance(TimeDelta::minutes(15));
+    let unpark_at = t.state.now();
+    let (s, _) = t
+        .send(
+            "PUT",
+            "/v1/devices/sleep-mac/heartbeat",
+            &[("authorization", sleep_mac_auth.as_str())],
+            Some(json!({ "os": "macos", "arch": "arm64" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+
+    let unparked = t.get_task(&prop).await;
+    assert!(unparked.get("wait_for_device").is_none(), "{unparked}");
+    assert_eq!(unparked["ready"], true, "{unparked}");
+    assert_eq!(unparked["ready_at"], super::iso(unpark_at), "{unparked}");
+
+    let still_proposal = t.get_task(&prop_claim).await;
+    assert!(
+        still_proposal.get("wait_for_device").is_none(),
+        "{still_proposal}"
+    );
+    assert_eq!(still_proposal["proposal"], true, "{still_proposal}");
+    assert_eq!(still_proposal["ready"], false, "{still_proposal}");
+    assert!(still_proposal.get("ready_at").is_none(), "{still_proposal}");
+}
+
+#[tokio::test]
 async fn expedited_is_user_only_audited_and_auto_cleared_on_close() {
     let t = setup().await;
     let id = t.task(A, "factory", "Normal task").await;
