@@ -2474,7 +2474,8 @@ fn revalidate_candidate_db(
             };
             let sql = format!(
                 "SELECT t.board, t.version, t.repo, t.requires_json, t.tolerations_json, \
-                        t.conflict_keys_json \
+                        t.conflict_keys_json, t.expedited, t.weight, t.resource_units, \
+                        t.preferred_runner, t.affinity_json \
                  FROM tasks t \
                  WHERE t.id = :id \
                    AND {} \
@@ -2482,66 +2483,81 @@ fn revalidate_candidate_db(
                    AND NOT EXISTS (SELECT 1 FROM feedback rf WHERE rf.task = t.id)",
                 ready_sql("t")
             );
-            type WorkerCheckRow = (
-                String,
-                i64,
-                Option<String>,
-                Option<String>,
-                Option<String>,
-                Option<String>,
-            );
+            struct WorkerCheckRow {
+                board: String,
+                version: i64,
+                repo: Option<String>,
+                requires_json: Option<String>,
+                tolerations_json: Option<String>,
+                conflict_keys_json: Option<String>,
+                expedited: bool,
+                weight: Option<String>,
+                resource_units: Option<u32>,
+                preferred_runner: Option<String>,
+                affinity_json: Option<String>,
+            }
             let row: Option<WorkerCheckRow> = cx
                 .db
                 .prepare_cached(&sql)?
                 .query_row(
                     named_params! { ":id": tid.as_str(), ":now": now, ":cutoff": cutoff },
                     |r| {
-                        Ok((
-                            r.get(0)?,
-                            r.get(1)?,
-                            r.get(2)?,
-                            r.get(3)?,
-                            r.get(4)?,
-                            r.get(5)?,
-                        ))
+                        Ok(WorkerCheckRow {
+                            board: r.get(0)?,
+                            version: r.get(1)?,
+                            repo: r.get(2)?,
+                            requires_json: r.get(3)?,
+                            tolerations_json: r.get(4)?,
+                            conflict_keys_json: r.get(5)?,
+                            expedited: r.get(6)?,
+                            weight: r.get(7)?,
+                            resource_units: r.get(8)?,
+                            preferred_runner: r.get(9)?,
+                            affinity_json: r.get(10)?,
+                        })
                     },
                 )
                 .optional()?;
-            let Some((
-                row_board,
-                row_version,
-                row_repo,
-                row_requires,
-                row_tolerations,
-                row_conflict_keys,
-            )) = row
-            else {
+            let Some(row) = row else {
                 return Ok(false);
             };
-            if row_board != cand.board.as_str() {
+            if row.board != cand.board.as_str() {
                 return Ok(false);
             }
-            if cand.task_version.is_some_and(|v| v != row_version) {
-                let eff_repo = row_repo.or_else(|| board.repos.first().cloned());
-                let requires: Vec<String> = row_requires
+            if cand.task_version.is_some_and(|v| v != row.version) {
+                let eff_repo = row.repo.or_else(|| board.repos.first().cloned());
+                let requires: Vec<String> = row
+                    .requires_json
                     .as_deref()
                     .map(parse_json)
                     .transpose()?
                     .unwrap_or_default();
-                let tolerations: Vec<TaintToleration> = row_tolerations
+                let tolerations: Vec<TaintToleration> = row
+                    .tolerations_json
                     .as_deref()
                     .map(parse_json)
                     .transpose()?
                     .unwrap_or_default();
-                let explicit_keys: Vec<ConflictKeySpec> = row_conflict_keys
+                let explicit_keys: Vec<ConflictKeySpec> = row
+                    .conflict_keys_json
                     .as_deref()
                     .map(parse_json)
                     .transpose()?
                     .unwrap_or_default();
+                let weight: Option<ResourceWeight> =
+                    row.weight.as_deref().map(parse_enum).transpose()?;
+                let (weight_tier, cost_units) = weight_and_units(weight, row.resource_units);
+                let affinity: Option<TaskAffinity> =
+                    row.affinity_json.as_deref().map(parse_json).transpose()?;
                 if eff_repo != cand.repo
                     || requires != cand.requires
                     || tolerations != cand.tolerations
                     || explicit_keys != cand.explicit_conflict_keys
+                    || row.expedited != cand.expedited
+                    || weight_tier != cand.weight_tier
+                    || cost_units != cand.cost_units
+                    || row.preferred_runner != cand.preferred_runner
+                    || affinity != cand.affinity
                 {
                     return Ok(false);
                 }
@@ -3515,12 +3531,14 @@ pub(crate) fn merge_conflict_keys(
     out
 }
 
-pub(crate) fn task_weight_and_units(task: &Task) -> (ResourceWeight, u32) {
-    let units = task
-        .resource_units
-        .or_else(|| task.weight.and_then(ResourceWeight::default_units))
+fn weight_and_units(
+    weight: Option<ResourceWeight>,
+    resource_units: Option<u32>,
+) -> (ResourceWeight, u32) {
+    let units = resource_units
+        .or_else(|| weight.and_then(ResourceWeight::default_units))
         .unwrap_or(2);
-    let tier = match task.weight {
+    let tier = match weight {
         Some(w) if w != ResourceWeight::Unknown => w,
         _ => {
             if units >= 4 {
@@ -3533,6 +3551,10 @@ pub(crate) fn task_weight_and_units(task: &Task) -> (ResourceWeight, u32) {
         }
     };
     (tier, units)
+}
+
+pub(crate) fn task_weight_and_units(task: &Task) -> (ResourceWeight, u32) {
+    weight_and_units(task.weight, task.resource_units)
 }
 
 fn verdict_lock_key(board: &BoardSlug, parent: Option<&TaskId>) -> String {
