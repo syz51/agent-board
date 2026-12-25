@@ -30079,6 +30079,7 @@ done
                         review_decision: crate::gh::ReviewDecision::Approved,
                         checks: crate::gh::Checks::Passed,
                         passed_checks: vec!["rust".to_owned()],
+                        billing_refused_checks: Vec::new(),
                     })
                 })
             }
@@ -31923,7 +31924,7 @@ done
                     "board": board_slug,
                     "kind": "worker",
                     "origin": "managed",
-                    "device": "yizhemacbook-pro",
+                    "device": "laptop-pro",
                     "runner": "acp",
                     "state": "orphaned",
                     "worktree_branch": "task/agent-board-777",
@@ -31949,6 +31950,7 @@ done
             review_decision: ReviewDecision::None,
             checks: Checks::Pending,
             passed_checks: Vec::new(),
+            billing_refused_checks: Vec::new(),
         };
         let gh = BranchLookupGh {
             by_branch: BTreeMap::from([("task/agent-board-777".to_owned(), draft_pr)]),
@@ -32014,7 +32016,7 @@ done
                     at: now - TimeDelta::minutes(5),
                     board: Some(board_slug.clone()),
                     task: Some(id.clone()),
-                    actor: "yizhemacbook-pro".to_owned(),
+                    actor: "laptop-pro".to_owned(),
                     event_type: EventType::RunOrphaned,
                     payload: serde_json::json!({"run_id": "run-orphaned-777"}),
                 }]
