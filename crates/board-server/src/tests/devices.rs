@@ -7,7 +7,7 @@ use chrono::TimeDelta;
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
 
-use super::{REPO, T, USER};
+use super::{REPO, T, USER, stale_after};
 
 const ME: &str = "t3:me";
 
@@ -1268,4 +1268,138 @@ async fn wait_for_device_parks_excludes_ready_and_auto_unparks_on_heartbeat_onli
     let stale_after = t.get_task(&t_stale).await;
     assert_eq!(stale_after["status"], "open", "{stale_after}");
     assert!(stale_after.get("wait_for_device").is_none());
+}
+
+#[tokio::test]
+async fn take_refuses_review_task_parked_on_wait_for_device() {
+    const OTHER: &str = "t3:other";
+
+    let t = T::new();
+    t.register(ME, Some(REPO), None).await;
+    t.board("dev-take", &[REPO]).await;
+
+    let created = t
+        .as_user(
+            "POST",
+            "/v1/admin/devices",
+            Some(json!({ "name": "sleep-mac" })),
+        )
+        .await
+        .1;
+    let sleep_mac_auth = format!("Bearer {}", created["token"].as_str().unwrap());
+
+    // Review task parked on `wait_for_device` owned by ME.
+    let review_id = t.task(ME, "dev-take", "Review parked on device").await;
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{review_id}/claim"),
+        Some(ME),
+        Some(json!({ "agent": ME })),
+    )
+    .await;
+    t.patch(ME, &review_id, json!({ "status": "review" })).await;
+    let (s, parked_review) = t
+        .patch(ME, &review_id, json!({ "wait_for_device": "sleep-mac" }))
+        .await;
+    assert_eq!(s.as_u16(), 200, "{parked_review}");
+    assert_eq!(parked_review["status"], "review");
+    assert_eq!(parked_review["wait_for_device"], "sleep-mac");
+
+    // Blocked task parked on `wait_for_device` owned by ME (take keeps it blocked).
+    let blocked_id = t.task(ME, "dev-take", "Blocked parked on device").await;
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{blocked_id}/claim"),
+        Some(ME),
+        Some(json!({ "agent": ME })),
+    )
+    .await;
+    let (s, parked_blocked) = t
+        .patch(
+            ME,
+            &blocked_id,
+            json!({ "status": "blocked", "wait_for_device": "sleep-mac" }),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{parked_blocked}");
+    assert_eq!(parked_blocked["status"], "blocked");
+    assert_eq!(parked_blocked["wait_for_device"], "sleep-mac");
+
+    // Make ME stale so OTHER is eligible to take both tasks.
+    t.advance(stale_after() + TimeDelta::minutes(1));
+    t.register(OTHER, Some(REPO), None).await;
+
+    // Taking the review task would move it to `doing`; must be refused while `wait_for_device`
+    // is set so a `doing` task never retains a stale `wait_for_device`/`wait_resume_status`.
+    let (code, err, v) = t
+        .fail(
+            "POST",
+            &format!("/v1/tasks/{review_id}/take"),
+            Some(OTHER),
+            Some(json!({ "agent": OTHER })),
+        )
+        .await;
+    assert_eq!((code, err.as_str()), (400, "invalid_transition"), "{v}");
+    assert!(
+        v["message"].as_str().unwrap().contains("sleep-mac"),
+        "refusal should name waiting device: {v}"
+    );
+    assert!(
+        v["next"].as_str().unwrap().contains("wait_for_device=none"),
+        "refusal hint should show how to clear wait_for_device: {v}"
+    );
+
+    let after_refusal = t.get_task(&review_id).await;
+    assert_eq!(after_refusal["status"], "review", "{after_refusal}");
+    assert_eq!(after_refusal["owner"], ME, "{after_refusal}");
+    assert_eq!(
+        after_refusal["wait_for_device"], "sleep-mac",
+        "{after_refusal}"
+    );
+
+    // Taking a blocked task keeps it `blocked`, so `wait_for_device` remains intact.
+    let taken_blocked = t
+        .ok(
+            "POST",
+            &format!("/v1/tasks/{blocked_id}/take"),
+            Some(OTHER),
+            Some(json!({ "agent": OTHER })),
+        )
+        .await;
+    assert_eq!(taken_blocked["status"], "blocked", "{taken_blocked}");
+    assert_eq!(taken_blocked["owner"], OTHER, "{taken_blocked}");
+    assert_eq!(
+        taken_blocked["wait_for_device"], "sleep-mac",
+        "{taken_blocked}"
+    );
+
+    // Once `sleep-mac` heartbeats online, `review_id` is unparked and OTHER can take it into
+    // `doing` cleanly with no stale `wait_for_device`.
+    let (s, _) = t
+        .send(
+            "PUT",
+            "/v1/devices/sleep-mac/heartbeat",
+            &[("authorization", sleep_mac_auth.as_str())],
+            Some(json!({ "os": "macos", "arch": "arm64" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+    let unparked = t.get_task(&review_id).await;
+    assert_eq!(unparked["status"], "review", "{unparked}");
+    assert!(unparked.get("wait_for_device").is_none(), "{unparked}");
+
+    let taken_review = t
+        .ok(
+            "POST",
+            &format!("/v1/tasks/{review_id}/take"),
+            Some(OTHER),
+            Some(json!({ "agent": OTHER })),
+        )
+        .await;
+    assert_eq!(taken_review["status"], "doing", "{taken_review}");
+    assert_eq!(taken_review["owner"], OTHER, "{taken_review}");
+    assert!(
+        taken_review.get("wait_for_device").is_none(),
+        "{taken_review}"
+    );
 }
