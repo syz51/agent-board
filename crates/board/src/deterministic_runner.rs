@@ -21,12 +21,12 @@ use serde_json::{Value, json};
 
 use crate::client::{Client, error_code};
 use crate::daemon::judges::{
-    AFTER_MERGE_READY_NOTE, AdvanceOutcome, DispatchAskOutcome, JUDGE_NOTE, Merge, PassedPr,
-    ReviewVerdict, advance_pr, after_merge_checks, after_merge_loop_detected,
-    after_merge_ready_info, check_shared_pr_merge_gate, collect_pass_checks,
-    decision_review_verdict, format_after_merge_ready_note, handle_dispatch_ask_answer,
-    has_after_merge_ready_note_after, invalidates_review_pass, parked_in_review_at, passed_pr,
-    passed_summary, reopen_passed_task,
+    AFTER_MERGE_READY_NOTE, AdvanceOutcome, DispatchAskOutcome, JUDGE_NOTE,
+    MERGE_REASON_COMPUTING_MERGEABILITY, Merge, PassedPr, ReviewVerdict, advance_pr,
+    after_merge_checks, after_merge_loop_detected, after_merge_ready_info,
+    check_shared_pr_merge_gate, collect_pass_checks, decision_review_verdict,
+    format_after_merge_ready_note, handle_dispatch_ask_answer, has_after_merge_ready_note_after,
+    invalidates_review_pass, parked_in_review_at, passed_pr, passed_summary, reopen_passed_task,
 };
 use crate::daemon::{Worker, add_note, clip_note, reopen_held_task};
 use crate::gh::{Checks, Gh, PrState, PullRequest};
@@ -1402,6 +1402,10 @@ impl MergeOutcome {
             .and_then(|v| v.get("poll_count"))
             .and_then(Value::as_u64)
             .unwrap_or(0);
+        let prev_unknown_polls = prev_outcome
+            .and_then(|v| v.get("unknown_polls"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         let prev_sha = prev_outcome
             .and_then(|v| v.get("pr_head_sha"))
             .and_then(Value::as_str);
@@ -1415,6 +1419,7 @@ impl MergeOutcome {
         } = self
         {
             let just_updated_branch = reason == "updated PR branch from base; waiting for checks";
+            let computing_mergeability = reason == MERGE_REASON_COMPUTING_MERGEABILITY;
             let prev_branch_updated = prev_outcome
                 .and_then(|v| v.get("branch_updated"))
                 .and_then(Value::as_bool)
@@ -1429,6 +1434,7 @@ impl MergeOutcome {
                         reason.as_str(),
                         "checks still pending"
                             | "merge submitted; waiting for GitHub to report merged state"
+                            | MERGE_REASON_COMPUTING_MERGEABILITY
                     ));
             let sha_changed = match (prev_sha, pr_head_sha.as_deref()) {
                 (Some(old), Some(new)) => old != new,
@@ -1437,10 +1443,14 @@ impl MergeOutcome {
             // Reset `poll_count` and `first_deferred_at` when `pr_head_sha` advances OR when
             // `gh pr update-branch` just ran (which returns the pre-update `head_oid` before
             // GitHub's merge commit is read), so the 25m active-head serialization window and
-            // fast 60s poll start cleanly from the branch update.
+            // fast 60s poll start cleanly from the branch update. Do not escalate `poll_count`
+            // on transient GitHub `UNKNOWN` mergeability polls so older PRs do not suffer
+            // backoff inversion behind newer siblings.
             let reset_window = sha_changed || just_updated_branch;
             let poll_count = if reset_window {
                 1
+            } else if computing_mergeability {
+                prev_poll_count.max(1)
             } else {
                 prev_poll_count.saturating_add(1)
             };
@@ -1455,6 +1465,14 @@ impl MergeOutcome {
             out["poll_count"] = json!(poll_count);
             out["first_deferred_at"] = json!(first_deferred_at);
             out["last_polled_at"] = json!(now_rfc3339);
+            if computing_mergeability {
+                let unknown_polls = if reset_window {
+                    1
+                } else {
+                    prev_unknown_polls.saturating_add(1)
+                };
+                out["unknown_polls"] = json!(unknown_polls);
+            }
             if branch_updated {
                 out["branch_updated"] = json!(true);
             }
@@ -4849,6 +4867,57 @@ mod tests {
             o4.get("branch_updated").is_none(),
             "checks failed must clear branch_updated: {o4}"
         );
+    }
+
+    #[test]
+    fn merge_outcome_poll_does_not_escalate_poll_count_on_computing_mergeability() {
+        let t0 = chrono::DateTime::parse_from_rfc3339("2026-12-25T05:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let t1 = t0 + chrono::TimeDelta::seconds(30);
+        let t2 = t1 + chrono::TimeDelta::seconds(30);
+
+        // First poll hitting Unknown records poll_count=1, unknown_polls=1.
+        let first = MergeOutcome::Deferred {
+            reason: MERGE_REASON_COMPUTING_MERGEABILITY.to_owned(),
+            pr_head_sha: Some("aaa111".to_owned()),
+        }
+        .to_outcome_json_with_poll(None, t0);
+        assert_eq!(first["poll_count"], json!(1));
+        assert_eq!(first["unknown_polls"], json!(1));
+        assert_eq!(first["reason"], json!(MERGE_REASON_COMPUTING_MERGEABILITY));
+
+        // Subsequent Unknown poll does NOT escalate poll_count (stays 1) while tracking
+        // consecutive unknown_polls (2) so server-side cooldown can back off if UNKNOWN persists.
+        let repeat = MergeOutcome::Deferred {
+            reason: MERGE_REASON_COMPUTING_MERGEABILITY.to_owned(),
+            pr_head_sha: Some("aaa111".to_owned()),
+        }
+        .to_outcome_json_with_poll(Some(&first), t1);
+        assert_eq!(repeat["poll_count"], json!(1));
+        assert_eq!(repeat["unknown_polls"], json!(2));
+
+        // Active branch_updated head hitting Unknown preserves branch_updated=true, keeps
+        // its existing poll_count unchanged, and starts unknown_polls at 1.
+        let updated = MergeOutcome::Deferred {
+            reason: "updated PR branch from base; waiting for checks".to_owned(),
+            pr_head_sha: Some("aaa111".to_owned()),
+        }
+        .to_outcome_json_with_poll(None, t0);
+        let pending = MergeOutcome::Deferred {
+            reason: "checks still pending".to_owned(),
+            pr_head_sha: Some("aaa111".to_owned()),
+        }
+        .to_outcome_json_with_poll(Some(&updated), t1);
+        assert_eq!(pending["poll_count"], json!(2));
+        let unknown_after_update = MergeOutcome::Deferred {
+            reason: MERGE_REASON_COMPUTING_MERGEABILITY.to_owned(),
+            pr_head_sha: Some("aaa111".to_owned()),
+        }
+        .to_outcome_json_with_poll(Some(&pending), t2);
+        assert_eq!(unknown_after_update["branch_updated"], json!(true));
+        assert_eq!(unknown_after_update["poll_count"], json!(2));
+        assert_eq!(unknown_after_update["unknown_polls"], json!(1));
     }
 
     #[tokio::test]

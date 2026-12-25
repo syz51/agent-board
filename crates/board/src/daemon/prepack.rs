@@ -1273,6 +1273,7 @@ fn merge_state_str(state: MergeState) -> &'static str {
         MergeState::Clean => "clean",
         MergeState::Behind => "behind",
         MergeState::Conflict => "conflict",
+        MergeState::Unknown => "unknown",
         MergeState::Waits => "waits",
     }
 }
