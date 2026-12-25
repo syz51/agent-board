@@ -12,7 +12,13 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, test } from "vite-plus/test";
-import { ensureDeps, hashLockfile, lockFilePath, stampFilePath } from "./ensure-deps.ts";
+import {
+  ensureDeps,
+  hashLockfile,
+  lockFilePath,
+  reapFilePath,
+  stampFilePath,
+} from "./ensure-deps.ts";
 
 const tempDirs: string[] = [];
 
@@ -276,6 +282,77 @@ describe("ensureDeps", () => {
         },
       }),
     ).rejects.toThrow(`held by PID ${process.pid}`);
+  });
+
+  test("enforces lockTimeoutMs without busy-spinning when a fresh .reap sentinel exists", async () => {
+    const webDir = makeTempWebDir();
+    writeFileSync(lockFilePath(webDir), "999999\n", "utf8");
+    writeFileSync(reapFilePath(webDir), "", "utf8");
+
+    let livenessChecks = 0;
+    let installs = 0;
+    let timerFired = false;
+    const timer = setTimeout(() => {
+      timerFired = true;
+    }, 10);
+
+    try {
+      await expect(
+        ensureDeps({
+          webDir,
+          lockTimeoutMs: 120,
+          pollIntervalMs: 20,
+          isPidAlive: () => {
+            livenessChecks += 1;
+            return false;
+          },
+          install: (dir) => {
+            installs += 1;
+            writeFakeVp(dir);
+          },
+        }),
+      ).rejects.toThrow("held by PID 999999");
+    } finally {
+      clearTimeout(timer);
+    }
+
+    expect(installs).toBe(0);
+    expect(timerFired).toBe(true);
+    expect(livenessChecks).toBeGreaterThanOrEqual(1);
+    expect(livenessChecks).toBeLessThanOrEqual(20);
+    expect(existsSync(lockFilePath(webDir))).toBe(true);
+    expect(existsSync(reapFilePath(webDir))).toBe(true);
+  });
+
+  test("reaps a stale lock after a peer removes the fresh .reap sentinel", async () => {
+    const webDir = makeTempWebDir();
+    writeFileSync(lockFilePath(webDir), "999999\n", "utf8");
+    writeFileSync(reapFilePath(webDir), "", "utf8");
+
+    let installs = 0;
+    const releaseSentinel = setTimeout(() => {
+      rmSync(reapFilePath(webDir), { force: true });
+    }, 25);
+
+    try {
+      const result = await ensureDeps({
+        webDir,
+        lockTimeoutMs: 1_000,
+        pollIntervalMs: 15,
+        isPidAlive: () => false,
+        install: (dir) => {
+          installs += 1;
+          writeFakeVp(dir);
+        },
+      });
+
+      expect(installs).toBe(1);
+      expect(result.status).toBe("installed");
+      expect(existsSync(lockFilePath(webDir))).toBe(false);
+      expect(existsSync(reapFilePath(webDir))).toBe(false);
+    } finally {
+      clearTimeout(releaseSentinel);
+    }
   });
 
   test("fails with an actionable error when bun.lock is missing", async () => {
