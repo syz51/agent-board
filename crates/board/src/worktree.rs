@@ -3360,11 +3360,26 @@ pub async fn cow_clone_dir(src: &Path, dst: &Path) -> CowCloneOutcome {
     }
 }
 
+/// RAII guard for a shared advisory lock (`flock`) on `<target_dir>/.cargo-lock`.
+///
+/// Explicitly calls `unlock()` (`flock(LOCK_UN)`) on drop so the lock on the open file
+/// description is released immediately even if a concurrently spawned child process
+/// (`fork()` before `exec()` closes `O_CLOEXEC` descriptors) briefly holds a duplicate FD.
+struct CargoTargetLockGuard(std::fs::File);
+
+impl Drop for CargoTargetLockGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Acquires a non-blocking shared lock on `<target_dir>/.cargo-lock` when present,
 /// ensuring no active Cargo build holds the exclusive lock while we CoW-clone `target/`.
 /// Returns `Ok(None)` when `.cargo-lock` does not exist yet.
 /// Returns `Err(reason)` when an active build holds an exclusive lock (`WouldBlock`).
-fn try_lock_cargo_target(target_dir: &Path) -> std::result::Result<Option<std::fs::File>, String> {
+fn try_lock_cargo_target(
+    target_dir: &Path,
+) -> std::result::Result<Option<CargoTargetLockGuard>, String> {
     let lock_path = target_dir.join(".cargo-lock");
     let file = match std::fs::File::open(&lock_path) {
         Ok(f) => f,
@@ -3374,7 +3389,7 @@ fn try_lock_cargo_target(target_dir: &Path) -> std::result::Result<Option<std::f
         }
     };
     match file.try_lock_shared() {
-        Ok(()) => Ok(Some(file)),
+        Ok(()) => Ok(Some(CargoTargetLockGuard(file))),
         Err(std::fs::TryLockError::WouldBlock) => Err(format!(
             "{} is exclusively locked by an active cargo build",
             lock_path.display()
@@ -7892,6 +7907,10 @@ mod tests {
         );
 
         // Releasing the lock allows atomic refresh to succeed cleanly.
+        // Explicitly unlock before closing so `flock(LOCK_UN)` releases the open file
+        // description lock immediately even if a concurrent test's `Command::spawn`
+        // (`fork()` before `exec()` closes `O_CLOEXEC` FDs) briefly holds a duplicate FD.
+        lock_file.unlock().unwrap();
         drop(lock_file);
         std::fs::write(
             worker_b
@@ -7914,10 +7933,10 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(matches!(
-            unlocked_refresh,
-            BuildCacheStashOutcome::Stashed { .. }
-        ));
+        assert!(
+            matches!(unlocked_refresh, BuildCacheStashOutcome::Stashed { .. }),
+            "releasing active cargo lock must allow baseline refresh to stash, got {unlocked_refresh:?}"
+        );
         assert_eq!(
             std::fs::read(
                 manager
@@ -7996,5 +8015,54 @@ mod tests {
                 && events.contains("\"action\":\"build_cache_baseline_pruned\""),
             "expected baseline + worker Trail Rule events in worktree-events.jsonl: {events}"
         );
+    }
+
+    #[test]
+    fn try_lock_cargo_target_unlocks_immediately_even_with_duplicated_fd() {
+        let dir = tempfile::tempdir().unwrap();
+        let target_dir = dir.path().join("target");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let lock_path = target_dir.join(".cargo-lock");
+
+        // Hold an exclusive lock and duplicate the FD (same open file description, matching
+        // what `fork()` retains in a child process before `exec()` closes `O_CLOEXEC` FDs).
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        lock_file.try_lock().unwrap();
+        let _inherited_exclusive_fd = lock_file.try_clone().unwrap();
+
+        assert!(
+            try_lock_cargo_target(&target_dir).is_err(),
+            "exclusive lock must block try_lock_cargo_target"
+        );
+
+        // Explicit unlock releases the flock on the open file description immediately even
+        // while `_inherited_exclusive_fd` stays open.
+        lock_file.unlock().unwrap();
+        drop(lock_file);
+
+        let guard = try_lock_cargo_target(&target_dir)
+            .expect("shared lock must succeed immediately after explicit unlock")
+            .expect("lock file exists");
+
+        // Likewise, dropping CargoTargetLockGuard explicitly unlocks the shared lock even
+        // if another FD references the same open file description.
+        let _inherited_shared_fd = guard.0.try_clone().unwrap();
+        drop(guard);
+
+        let exclusive_after_guard = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        exclusive_after_guard
+            .try_lock()
+            .expect("exclusive lock must succeed immediately after CargoTargetLockGuard drops");
+        exclusive_after_guard.unlock().unwrap();
     }
 }
