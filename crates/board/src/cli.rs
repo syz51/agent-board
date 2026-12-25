@@ -273,7 +273,7 @@ pub enum Command {
     /// Show a task with its evidence, every finding and decision note, and the latest plain
     /// notes (--detailed for all and the history).
     /// With several ids, shows each task in a compact form in one call: state, evidence,
-    /// text, findings and decisions (at most 20; --detailed is for one task).
+    /// text, findings and decisions (at most 20; --detailed shows up to 5 ids in full).
     /// The text of one task ends with a number: pass it as --since when you read the task
     /// again, to see only what changed.
     Show {
@@ -283,6 +283,7 @@ pub enum Command {
         /// when it does not match a task id's board.
         #[arg(long)]
         board: Option<BoardSlug>,
+        /// Show all notes and full history (up to 5 unique ids; not with --since).
         #[arg(long)]
         detailed: bool,
         /// Only what changed on one task after this: the number the last show ended with,

@@ -261,7 +261,7 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "task_show",
         description: ToolDescription::Static(
-            "Show one task in full, or <=20 (id, ids alone, or both) compactly: header (closed time), body, acceptance, latest decision, counts of findings/older decisions/plain notes, capped.",
+            "Show 1 task in full, <=5 with detailed, or <=20 (id, ids alone, or both) compactly: header (closed time), body, acceptance, latest decision, counts of findings/older decisions/plain notes, capped.",
         ),
         params: || {
             vec![
@@ -269,14 +269,21 @@ const TOOLS: &[ToolSpec] = &[
                 (
                     "ids",
                     strings(
-                        "Task ids, alone or with id (<=20, compact; not with detailed or since).",
+                        &format!(
+                            "Task ids, alone or with id (<={} compact, <={} with detailed; not with since).",
+                            ops::TASK_SHOW_MAX,
+                            ops::TASK_SHOW_DETAILED_MAX,
+                        ),
                         TASK_ID_MAX,
                     ),
                     false,
                 ),
                 (
                     "detailed",
-                    b("All notes/history (one id only; not with ids or since)."),
+                    b(&format!(
+                        "All notes/history (<={} ids; not with since).",
+                        ops::TASK_SHOW_DETAILED_MAX,
+                    )),
                     false,
                 ),
                 (
@@ -2468,12 +2475,14 @@ mod tests {
         }
     }
 
-    /// `ops::tasks_show` refuses three combinations (`detailed`+`ids`, `since`+`ids`,
-    /// `detailed`+`since`). Pin that `task_show`'s schema states each limit upfront.
+    /// `ops::tasks_show` allows `detailed` up to `TASK_SHOW_DETAILED_MAX` (5) unique ids
+    /// and refuses `since`+`ids` and `detailed`+`since`. Pin that `task_show`'s schema
+    /// states each limit upfront.
     #[test]
-    fn task_show_schema_states_one_id_and_combination_limits() {
+    fn task_show_schema_states_detailed_and_combination_limits() {
         let tools = tools();
         let show = tools.iter().find(|t| t.name == "task_show").unwrap();
+        let tool_desc = show.description.as_deref().unwrap().to_lowercase();
         let props = &show.input_schema["properties"];
         let ids_desc = props["ids"]["description"].as_str().unwrap().to_lowercase();
         let detailed_desc = props["detailed"]["description"]
@@ -2485,14 +2494,25 @@ mod tests {
             .unwrap()
             .to_lowercase();
 
+        let compact_cap = format!("<={}", ops::TASK_SHOW_MAX);
+        let detailed_cap = format!("<={}", ops::TASK_SHOW_DETAILED_MAX);
         assert!(
-            ids_desc.contains("not with detailed or since"),
-            "ids description must state detailed/since exclusion: {ids_desc}"
+            tool_desc.contains(&format!("{detailed_cap} with detailed")),
+            "task_show description must state {detailed_cap} detailed limit: {tool_desc}"
         );
         assert!(
-            detailed_desc.contains("one id only")
-                && detailed_desc.contains("not with ids or since"),
-            "detailed description must state one-id limit and ids/since exclusion: {detailed_desc}"
+            ids_desc.contains(&format!("{compact_cap} compact"))
+                && ids_desc.contains(&format!("{detailed_cap} with detailed"))
+                && ids_desc.contains("not with since")
+                && !ids_desc.contains("not with detailed"),
+            "ids description must state compact/detailed caps and since exclusion: {ids_desc}"
+        );
+        assert!(
+            detailed_desc.contains(&format!("{detailed_cap} ids"))
+                && detailed_desc.contains("not with since")
+                && !detailed_desc.contains("one id only")
+                && !detailed_desc.contains("not with ids"),
+            "detailed description must state {detailed_cap} ids limit and since exclusion: {detailed_desc}"
         );
         assert!(
             since_desc.contains("one id only") && since_desc.contains("not with ids or detailed"),

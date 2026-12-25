@@ -1612,13 +1612,22 @@ fn task_show_takes_more_ids_and_task_list_takes_since_and_after() {
     let shown = text(&shown);
     assert!(shown.starts_with("factory-12 open"), "{shown}");
     assert!(shown.contains("\nfactory-13 open"), "{shown}");
-    // detailed is for one task.
-    let refused = mcp.call(
+    // detailed works for up to 5 unique ids (2 ids succeeds).
+    let detailed_two = mcp.call(
         3,
         "task_show",
         json!({"id": "factory-12", "ids": ["factory-13"], "detailed": true}),
     );
-    assert_eq!(refused["isError"], true, "{refused}");
+    assert_ne!(detailed_two["isError"], true, "{detailed_two}");
+    let detailed_out = text(&detailed_two);
+    assert!(
+        detailed_out.starts_with("factory-12 open"),
+        "{detailed_out}"
+    );
+    assert!(
+        detailed_out.contains("\n\nfactory-13 open"),
+        "{detailed_out}"
+    );
     // since is for one task: with an empty history it shows the whole task.
     let refused = mcp.call(
         5,
@@ -1792,13 +1801,13 @@ fn task_show_accepts_ids_without_id_and_refuses_neither() {
         );
     }
 
-    // Multi-id limits still apply to ids-only calls.
-    let refused_detailed = mcp.call(
+    // Multi-id detailed works for <=5 ids; since remains single-id only.
+    let detailed_ids = mcp.call(
         8,
         "task_show",
         json!({"ids": ["factory-12", "factory-13"], "detailed": true}),
     );
-    assert_eq!(refused_detailed["isError"], true, "{refused_detailed}");
+    assert_ne!(detailed_ids["isError"], true, "{detailed_ids}");
     let refused_since = mcp.call(
         9,
         "task_show",
@@ -3307,6 +3316,163 @@ fn task_show_multi_id_compacts_every_task_with_closed_time_counts_and_per_task_c
         assert!(
             single_out.contains(full_item),
             "single-id task_show must include {full_item}: {single_out}"
+        );
+    }
+}
+
+#[test]
+fn task_show_detailed_allows_up_to_five_ids_and_refuses_more_or_since() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start();
+    stub.on(
+        &format!("GET /v1/agents/{}", enc("t3:thread-1")),
+        agent_fixture("t3:thread-1", DEVICE, board_proto::AgentState::Running),
+    );
+    let at = "2026-12-22T10:00:00Z";
+    for idx in 1..=6 {
+        let id = format!("factory-20{idx}");
+        let mut task = task_fixture(&id, &format!("Detailed task {idx}"));
+        task.body = format!("Body of {id}");
+        task.acceptance = format!("Acceptance of {id}");
+        let notes: Vec<Value> = vec![
+            json!({ "id": idx * 10 + 1, "task": id, "agent": "t3:thread-1", "kind": "finding", "text": format!("{id}_FINDING"), "at": at }),
+            json!({ "id": idx * 10 + 2, "task": id, "agent": "t3:thread-1", "kind": "decision", "text": format!("{id}_OLDER_DECISION"), "at": at }),
+            json!({ "id": idx * 10 + 3, "task": id, "agent": "t3:thread-1", "kind": "decision", "text": format!("{id}_LATEST_DECISION"), "at": at }),
+            json!({ "id": idx * 10 + 4, "task": id, "agent": "t3:thread-1", "kind": "note", "text": format!("{id}_PLAIN_1"), "at": at }),
+            json!({ "id": idx * 10 + 5, "task": id, "agent": "t3:thread-1", "kind": "note", "text": format!("{id}_PLAIN_2"), "at": at }),
+            json!({ "id": idx * 10 + 6, "task": id, "agent": "t3:thread-1", "kind": "note", "text": format!("{id}_PLAIN_3"), "at": at }),
+            json!({ "id": idx * 10 + 7, "task": id, "agent": "t3:thread-1", "kind": "note", "text": format!("{id}_PLAIN_4"), "at": at }),
+            json!({ "id": idx * 10 + 8, "task": id, "agent": "t3:thread-1", "kind": "note", "text": format!("{id}_PLAIN_5"), "at": at }),
+            json!({ "id": idx * 10 + 9, "task": id, "agent": "t3:thread-1", "kind": "note", "text": format!("{id}_PLAIN_6_OLDEST_OR_NEWEST"), "at": at }),
+        ];
+        let history = vec![
+            json!({
+                "seq": idx * 100 + 1, "at": at, "board": "factory",
+                "actor": "t3:thread-1", "type": "task_created", "task": id, "payload": {},
+            }),
+            json!({
+                "seq": idx * 100 + 2, "at": at, "board": "factory",
+                "actor": "t3:thread-1", "type": "note_added", "task": id,
+                "payload": { "note": idx * 10 + 9, "kind": "note" },
+            }),
+        ];
+        stub.on(
+            &format!("GET /v1/tasks/{id}"),
+            json!({
+                "task": task,
+                "notes": notes,
+                "evidence": [],
+                "blocks": [],
+                "children": [],
+                "history": history,
+            }),
+        );
+    }
+
+    let home = home_for(dir.path(), &stub.url);
+    let cwd = dir.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let mut mcp = Mcp::start(&home, &cwd);
+    mcp.request(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}),
+    );
+    mcp.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    // 5 unique ids with detailed=true (plus a duplicate) succeeds with full notes & history.
+    let five = mcp.call(
+        2,
+        "task_show",
+        json!({
+            "id": "factory-201",
+            "ids": ["factory-202", "factory-203", "factory-204", "factory-205", "factory-201"],
+            "detailed": true,
+        }),
+    );
+    assert_ne!(five["isError"], true, "{five}");
+    let out = text(&five);
+    let mut last_pos = 0;
+    for idx in 1..=5 {
+        let id = format!("factory-20{idx}");
+        let pos = out.find(&format!("{id} open")).expect(out);
+        assert!(pos >= last_pos, "tasks must stay in order: {out}");
+        last_pos = pos;
+        for needle in [
+            format!("{id}_FINDING"),
+            format!("{id}_OLDER_DECISION"),
+            format!("{id}_LATEST_DECISION"),
+            format!("{id}_PLAIN_1"),
+            format!("{id}_PLAIN_6_OLDEST_OR_NEWEST"),
+            format!("#{} ", idx * 100 + 1),
+            format!("changes only on the next read: since {}", idx * 100 + 2),
+        ] {
+            assert!(out.contains(&needle), "missing `{needle}` in:\n{out}");
+        }
+    }
+    assert!(
+        !out.contains("not shown:"),
+        "detailed mode must not omit notes: {out}"
+    );
+
+    // 6 unique ids with detailed=true is refused with a clear limit message, sending no HTTP call.
+    let reqs_before = stub.requests().len();
+    let six_detailed = mcp.call(
+        3,
+        "task_show",
+        json!({
+            "ids": [
+                "factory-201", "factory-202", "factory-203",
+                "factory-204", "factory-205", "factory-206",
+            ],
+            "detailed": true,
+        }),
+    );
+    assert_eq!(six_detailed["isError"], true, "{six_detailed}");
+    let err = text(&six_detailed);
+    assert!(
+        err.contains("6 tasks") && err.contains("at most 5") && err.contains("20"),
+        "expected clear 5-id detailed limit error, got: {err}"
+    );
+    assert_eq!(
+        stub.requests().len(),
+        reqs_before,
+        "refused >5 detailed call must not send HTTP requests"
+    );
+
+    // 6 unique ids without detailed stays allowed in compact mode.
+    let six_compact = mcp.call(
+        4,
+        "task_show",
+        json!({
+            "ids": [
+                "factory-201", "factory-202", "factory-203",
+                "factory-204", "factory-205", "factory-206",
+            ],
+        }),
+    );
+    assert_ne!(six_compact["isError"], true, "{six_compact}");
+    assert!(
+        text(&six_compact).contains("factory-206 open"),
+        "{six_compact}"
+    );
+
+    // detailed + since remains refused for both 1 id and multiple ids.
+    for (req_id, args) in [
+        (
+            5,
+            json!({"id": "factory-201", "detailed": true, "since": "101"}),
+        ),
+        (
+            6,
+            json!({"ids": ["factory-201", "factory-202"], "detailed": true, "since": "101"}),
+        ),
+    ] {
+        let refused = mcp.call(req_id, "task_show", args);
+        assert_eq!(refused["isError"], true, "{refused}");
+        assert!(
+            text(&refused).contains("drop detailed"),
+            "expected detailed+since error: {refused}"
         );
     }
 }
