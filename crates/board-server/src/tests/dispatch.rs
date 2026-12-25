@@ -11251,6 +11251,328 @@ async fn serialized_pre_merge_head_blocks_sibling_stampede_polls_fast_and_releas
 }
 
 #[tokio::test]
+async fn computing_mergeability_uses_short_cooldown_without_starving_p1_behind_p2() {
+    let t = T::new();
+    let tok = create_device(&t, "mac-pro").await;
+    let reviewer = "antigravity:judge";
+    t.register(WORKER, Some(REPO), None).await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "POST",
+            "/v1/agents",
+            Some(reviewer),
+            Some(json!({
+                "id": reviewer,
+                "runtime": "antigravity",
+                "device": "mac-pro",
+                "repo": REPO,
+                "branch": "main",
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        t.as_user(
+            "PATCH",
+            "/v1/admin/devices/mac-pro",
+            Some(json!({ "role": "runner", "taints": [] })),
+        )
+        .await
+        .0
+        .as_u16(),
+        200
+    );
+    autopilot_board(&t, "mqueue", &[REPO], 2).await;
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PUT",
+            "/v1/devices/mac-pro/heartbeat",
+            None,
+            Some(json!({
+                "os": "macos",
+                "arch": "arm64",
+                "capacity": { "weight_units": 12, "mem_gib": 32, "cpu_cores": 10 },
+                "free_units": 12,
+                "capabilities": ["os:macos"],
+                "runners": ["t3", "acp", "deterministic"],
+                "repos": [REPO],
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    let make_passed_task = |title: &str, priority: &str| {
+        let t = &t;
+        let tok = &tok;
+        let title = title.to_owned();
+        let priority = priority.to_owned();
+        async move {
+            let tid = t.task(WORKER, "mqueue", &title).await;
+            assert_eq!(
+                t.patch(WORKER, &tid, json!({ "priority": priority }))
+                    .await
+                    .0,
+                200
+            );
+            t.claim(WORKER, &tid).await;
+            assert_eq!(
+                t.patch(WORKER, &tid, json!({ "status": "review" })).await.0,
+                200
+            );
+            let (s, run) = send_as(
+                t,
+                tok,
+                "POST",
+                "/v1/runs",
+                None,
+                Some(json!({
+                    "task_id": tid,
+                    "board": "mqueue",
+                    "kind": "review",
+                    "origin": "managed",
+                    "device": "mac-pro",
+                    "runner": "acp",
+                    "agent_id": reviewer,
+                })),
+            )
+            .await;
+            assert_eq!(s, 200, "{run}");
+            let rid = run["id"].as_str().unwrap();
+            assert_eq!(
+                send_as(
+                    t,
+                    tok,
+                    "PATCH",
+                    &format!("/v1/runs/{rid}"),
+                    None,
+                    Some(json!({ "state": "running" })),
+                )
+                .await
+                .0,
+                200
+            );
+            assert_eq!(
+                send_as(
+                    t,
+                    tok,
+                    "POST",
+                    &format!("/v1/tasks/{tid}/notes"),
+                    Some(reviewer),
+                    Some(json!({
+                        "agent": reviewer,
+                        "kind": "decision",
+                        "text": "review: pass. Clean.\npr: https://github.com/o/r/pull/10",
+                    })),
+                )
+                .await
+                .0,
+                200
+            );
+            assert_eq!(
+                send_as(
+                    t,
+                    tok,
+                    "PATCH",
+                    &format!("/v1/runs/{rid}"),
+                    None,
+                    Some(json!({ "state": "succeeded" })),
+                )
+                .await
+                .0,
+                200
+            );
+            tid
+        }
+    };
+
+    let p1 = make_passed_task("Older P1 PR", "p1").await;
+    let p2 = make_passed_task("Newer P2 PR", "p2").await;
+
+    let claim_merge = || {
+        json!({
+            "device": "mac-pro",
+            "free_units": 12,
+            "runners": ["deterministic"],
+            "capabilities": ["os:macos"],
+            "repos": [REPO],
+            "supported_kinds": ["merge"],
+            "max_claims": 1,
+        })
+    };
+
+    // 1. Both p1 and p2 poll right after a base merge: p1 (even with poll_count=4) defers on
+    //    transient UNKNOWN mergeability; p2 defers on generic pending with poll_count=1 (60s).
+    let (s, c1) = claim_as(&t, &tok, claim_merge()).await;
+    assert_eq!(s, 200, "{c1}");
+    assert_eq!(c1["claimed"][0]["task_id"], p1);
+    let r1 = c1["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{r1}"),
+            None,
+            Some(json!({ "state": "running" })),
+        )
+        .await
+        .0,
+        200
+    );
+    let first_at = t.state.now().to_rfc3339();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{r1}"),
+            None,
+            Some(json!({
+                "state": "waiting_external",
+                "outcome": {
+                    "status": "deferred",
+                    "reason": "waiting for GitHub to compute PR mergeability",
+                    "pr_head_sha": "aaa111",
+                    "poll_count": 4,
+                    "unknown_polls": 1,
+                    "first_deferred_at": first_at
+                }
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    let (s, c2) = claim_as(&t, &tok, claim_merge()).await;
+    assert_eq!(s, 200, "{c2}");
+    assert_eq!(c2["claimed"][0]["task_id"], p2);
+    let r2 = c2["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{r2}"),
+            None,
+            Some(json!({ "state": "running" })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{r2}"),
+            None,
+            Some(json!({
+                "state": "waiting_external",
+                "outcome": {
+                    "status": "deferred",
+                    "reason": "checks still pending",
+                    "pr_head_sha": "bbb222",
+                    "poll_count": 1,
+                    "first_deferred_at": first_at
+                }
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // At +14s, both are still in cooldown.
+    t.advance(TimeDelta::seconds(14));
+    assert!(
+        claim_as(&t, &tok, claim_merge()).await.1["claimed"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    // At +15s, p1 wakes FIRST (short 15s computing-mergeability cooldown, NOT 300s backoff!)
+    // while p2 stays in its 60s cooldown.
+    t.advance(TimeDelta::seconds(1));
+    let (s, c1b) = claim_as(&t, &tok, claim_merge()).await;
+    assert_eq!(s, 200, "{c1b}");
+    assert_eq!(
+        c1b["claimed"][0]["task_id"], p1,
+        "p1 with computing-mergeability reason must wake at 15s despite poll_count=4: {c1b}"
+    );
+
+    // 2. Persistent UNKNOWN backs off via unknown_polls (e.g., unknown_polls=4 -> 300s) and
+    //    if an active branch_updated head transiently hits computing-mergeability, it keeps
+    //    holding the single-file merge queue even after p2's 60s cooldown expires at t=60s.
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{r1}"),
+            None,
+            Some(json!({ "state": "running" })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{r1}"),
+            None,
+            Some(json!({
+                "state": "waiting_external",
+                "outcome": {
+                    "status": "deferred",
+                    "reason": "waiting for GitHub to compute PR mergeability",
+                    "branch_updated": true,
+                    "pr_head_sha": "aaa111",
+                    "poll_count": 1,
+                    "unknown_polls": 4,
+                    "first_deferred_at": first_at
+                }
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+    // Advance +50s to t=65s: p2's 60s cooldown expired at t=60s, while p1's unknown_polls=4
+    // cooldown is 300s (until t=315s). Neither may claim because p1 holds the serialized head.
+    t.advance(TimeDelta::seconds(50));
+    assert!(
+        claim_as(&t, &tok, claim_merge()).await.1["claimed"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "branch_updated head on computing-mergeability must keep serializing p2 past p2's 60s cooldown, and unknown_polls=4 must stay backed off until 300s"
+    );
+
+    // At t=315s (300s after p1 parked at t=15s), p1 wakes again.
+    t.advance(TimeDelta::seconds(250));
+    let (s, c1c) = claim_as(&t, &tok, claim_merge()).await;
+    assert_eq!(s, 200, "{c1c}");
+    assert_eq!(
+        c1c["claimed"][0]["task_id"], p1,
+        "p1 with unknown_polls=4 must wake at 300s backoff: {c1c}"
+    );
+}
+
+#[tokio::test]
 async fn load_spread_yields_to_less_loaded_peer_records_trail_hold_and_never_strands() {
     let t = T::new();
     let tok_a = create_device(&t, "runner-a").await;
