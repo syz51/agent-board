@@ -180,17 +180,7 @@ impl Ctx {
                 if let Some(named) = named {
                     return Err(named.unknown(agent));
                 }
-                let runtime = match agent.source() {
-                    AgentSource::Codex => Runtime::Codex,
-                    AgentSource::Opencode => Runtime::Opencode,
-                    AgentSource::Antigravity => Runtime::Antigravity,
-                    // Non-LLM agents (`dispatch:<device>`, `script:<name>`) run no model;
-                    // `T3` and `Claude` default to `Runtime::Claude`.
-                    AgentSource::T3
-                    | AgentSource::Claude
-                    | AgentSource::Dispatch
-                    | AgentSource::Script => Runtime::Claude,
-                };
+                let runtime = resolve_registration_runtime(&self.config, agent);
                 self.register(runtime, Vec::new()).await?;
                 Ok(None)
             }
@@ -254,6 +244,29 @@ impl Ctx {
                 )
             }
         }
+    }
+}
+
+/// Resolves the [`Runtime`] used when auto-registering an unknown agent via
+/// [`Ctx::ensure_registered`]. For `t3:*` agents, reads the thread's provider from local
+/// T3 Code `statev2.sqlite` (falling back to [`Runtime::Claude`] when unavailable).
+fn resolve_registration_runtime(config: &Config, agent: &AgentId) -> Runtime {
+    match agent.source() {
+        AgentSource::Codex => Runtime::Codex,
+        AgentSource::Opencode => Runtime::Opencode,
+        AgentSource::Antigravity => Runtime::Antigravity,
+        AgentSource::T3 => crate::hook::t3_state_db_path(config)
+            .and_then(|db_path| {
+                match crate::runner::read_t3_thread_status(&db_path, agent.native()) {
+                    crate::runner::T3DbThreadLookup::Found(info) => Some(info.runtime),
+                    crate::runner::T3DbThreadLookup::Deleted
+                    | crate::runner::T3DbThreadLookup::Unavailable => None,
+                }
+            })
+            .unwrap_or(Runtime::Claude),
+        // Non-LLM agents (`dispatch:<device>`, `script:<name>`) run no model;
+        // `Claude` uses `Runtime::Claude`.
+        AgentSource::Claude | AgentSource::Dispatch | AgentSource::Script => Runtime::Claude,
     }
 }
 
@@ -4984,5 +4997,177 @@ mod tests {
             Some(Some("laptop-pro".parse().unwrap()))
         );
         assert!(parse_wait_for_device(Some("bad device!")).is_err());
+    }
+
+    fn seed_t3_state_db(path: &std::path::Path) {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE orchestration_v2_projection_threads (
+                 thread_id TEXT PRIMARY KEY,
+                 default_provider TEXT NOT NULL,
+                 provider_instance_id TEXT,
+                 archived_at TEXT,
+                 deleted_at TEXT,
+                 payload_json TEXT NOT NULL
+             );
+             CREATE TABLE orchestration_v2_projection_runs (
+                 run_id TEXT PRIMARY KEY,
+                 thread_id TEXT NOT NULL,
+                 status TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+        for (thread_id, default_provider, provider_instance_id, deleted_at) in [
+            (
+                "mcp:50748338-3de9-4a54-833c-90e10b43fb9b",
+                "antigravity",
+                Some("antigravity"),
+                None,
+            ),
+            ("thr-codex", "codex", Some("codex"), None),
+            ("thr-opencode", "opencode", None, None),
+            ("thr-claude", "claudeAgent", Some("claudeAgent"), None),
+            (
+                "thr-deleted",
+                "antigravity",
+                Some("antigravity"),
+                Some("2026-12-25T12:00:00Z"),
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads \
+                 (thread_id, default_provider, provider_instance_id, archived_at, deleted_at, payload_json) \
+                 VALUES (?1, ?2, ?3, NULL, ?4, '{}')",
+                rusqlite::params![thread_id, default_provider, provider_instance_id, deleted_at],
+            )
+            .unwrap();
+        }
+    }
+
+    fn config_with_t3_db(db_path: std::path::PathBuf) -> Config {
+        Config {
+            schedules: Some(crate::config::SchedulesConfig {
+                t3_state_db: Some(db_path),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn resolve_registration_runtime_resolves_t3_and_non_t3_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("statev2.sqlite");
+        seed_t3_state_db(&db_path);
+        let cfg = config_with_t3_db(db_path);
+
+        for (agent, want) in [
+            (
+                "t3:mcp:50748338-3de9-4a54-833c-90e10b43fb9b",
+                Runtime::Antigravity,
+            ),
+            ("t3:thr-codex", Runtime::Codex),
+            ("t3:thr-opencode", Runtime::Opencode),
+            ("t3:thr-claude", Runtime::Claude),
+            ("t3:thr-missing", Runtime::Claude),
+            ("t3:thr-deleted", Runtime::Claude),
+            ("codex:sess-1", Runtime::Codex),
+            ("opencode:sess-1", Runtime::Opencode),
+            ("antigravity:conv-1", Runtime::Antigravity),
+            ("claude:sess-1", Runtime::Claude),
+            ("dispatch:mac", Runtime::Claude),
+            ("script:ci", Runtime::Claude),
+        ] {
+            let id: AgentId = agent.parse().unwrap();
+            assert_eq!(resolve_registration_runtime(&cfg, &id), want, "{agent}");
+        }
+
+        let missing_cfg = config_with_t3_db(dir.path().join("missing.sqlite"));
+        let id: AgentId = "t3:mcp:50748338-3de9-4a54-833c-90e10b43fb9b"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            resolve_registration_runtime(&missing_cfg, &id),
+            Runtime::Claude
+        );
+    }
+
+    #[tokio::test]
+    async fn ensure_registered_resolves_t3_runtime_from_state_db_and_falls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let server_db = dir.path().join("board.sqlite");
+        let db = board_server::Db::open(&server_db).unwrap();
+        let device: DeviceName = "test-mac".parse().unwrap();
+        let token = board_server::create_device(&server_db, &device, false).unwrap();
+        let srv_cfg = board_server::ServerConfig::new(&server_db);
+        let clock = std::sync::Arc::new(board_server::ManualClock::new(
+            "2026-12-25T16:00:00Z".parse().unwrap(),
+        ));
+        let state = board_server::AppState::new(db, &srv_cfg, clock);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, board_server::app(state)).await;
+        });
+        let server_url = format!("http://{addr}");
+
+        let t3_db = dir.path().join("statev2.sqlite");
+        seed_t3_state_db(&t3_db);
+        let missing_t3_db = dir.path().join("nope.sqlite");
+
+        let make_ctx = |agent: &str, db_path: std::path::PathBuf| {
+            let mut config = config_with_t3_db(db_path);
+            config.server = Some(server_url.clone());
+            config.device = Some(device.clone());
+            let id: AgentId = agent.parse().unwrap();
+            let client = Client::new(&server_url, token.clone(), Some(id), None).unwrap();
+            Ctx {
+                home: Home::at(dir.path().join("home")),
+                config,
+                device: device.clone(),
+                client,
+                repo: RepoInfo {
+                    cwd: dir.path().to_path_buf(),
+                    ..RepoInfo::default()
+                },
+                known: None,
+            }
+        };
+
+        for (agent, db_path, want_runtime) in [
+            (
+                "t3:mcp:50748338-3de9-4a54-833c-90e10b43fb9b",
+                t3_db.clone(),
+                Runtime::Antigravity,
+            ),
+            ("t3:thr-codex", t3_db.clone(), Runtime::Codex),
+            ("t3:thr-opencode", t3_db.clone(), Runtime::Opencode),
+            ("t3:thr-claude", t3_db.clone(), Runtime::Claude),
+            ("t3:thr-missing-row", t3_db.clone(), Runtime::Claude),
+            ("t3:thr-no-db", missing_t3_db.clone(), Runtime::Claude),
+        ] {
+            let ctx = make_ctx(agent, db_path);
+            assert!(
+                ctx.ensure_registered(None).await.unwrap().is_none(),
+                "first call should register {agent}"
+            );
+            let known = ctx
+                .ensure_registered(None)
+                .await
+                .unwrap()
+                .expect("second call should return registered agent");
+            assert_eq!(known.runtime, want_runtime, "{agent}");
+        }
+
+        // An already-registered agent keeps its existing runtime even if the DB disappears.
+        let existing = make_ctx("t3:mcp:50748338-3de9-4a54-833c-90e10b43fb9b", missing_t3_db);
+        let known = existing
+            .ensure_registered(None)
+            .await
+            .unwrap()
+            .expect("existing agent returned as-is");
+        assert_eq!(known.runtime, Runtime::Antigravity);
+
+        server_task.abort();
     }
 }
