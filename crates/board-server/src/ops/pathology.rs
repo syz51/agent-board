@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use board_proto::{
     AgentId, Board, BoardSlug, BoardStatus, DeviceEntry, DeviceName, DeviceStatus,
-    DeviceStatusSource, FEEDBACK_SIGNATURE_MAX, RunKind, TaintEffect, Task, TaskId,
+    DeviceStatusSource, FEEDBACK_SIGNATURE_MAX, TaintEffect, Task, TaskId,
 };
 use rusqlite::{OptionalExtension, params};
 use sha2::{Digest, Sha256};
@@ -19,7 +19,7 @@ use crate::error::Result;
 use crate::ops::devices::list_entries as list_device_entries;
 use crate::ops::dispatch::{effective_device_taints, is_tolerated, task_weight_and_units};
 use crate::ops::feedback::file_signal;
-use crate::ops::runs::last_ready_ms_for_run;
+use crate::ops::runs::{board_worker_wake_ms_by_board, last_ready_ms_for_worker_with_board_wake};
 use crate::store::{list_boards, load_tasks};
 
 /// Minimum interval between repeated reports for the same pathology signature (1 hour).
@@ -488,6 +488,11 @@ fn detect_starvation(cx: &mut Ctx<'_>, out: &mut PathologySweepSummary) -> Resul
         return Ok(());
     }
 
+    // Preload each board's latest autopilot/active wake timestamp so boards that only
+    // became dispatchable inside `[from, now]` get a full starvation window before alerting
+    // and never report off-autopilot/paused backlog age as starvation duration.
+    let board_woke_by_board = board_worker_wake_ms_by_board(cx, now)?;
+
     // Group schedulable ready tasks past `starvation_after_ms` by board, keeping the oldest.
     struct BoardWait {
         oldest_task: TaskId,
@@ -499,6 +504,10 @@ fn detect_starvation(cx: &mut Ctx<'_>, out: &mut PathologySweepSummary) -> Resul
         let Some(board) = boards.get(&task.board) else {
             continue;
         };
+        let board_woke = board_woke_by_board.get(&task.board).copied();
+        if board_woke.is_some_and(|woke| now.saturating_sub(woke) < window_ms) {
+            continue;
+        }
         if !fresh_usages.is_empty()
             && fresh_usages.iter().all(|u| {
                 u.over(board.usage_stop_at, cx.now).is_some()
@@ -544,8 +553,9 @@ fn detect_starvation(cx: &mut Ctx<'_>, out: &mut PathologySweepSummary) -> Resul
         if !any_match {
             continue;
         }
-        let ready_at = last_ready_ms_for_run(cx, &task.id, RunKind::Worker, now, None)?
-            .unwrap_or_else(|| task.created_at.timestamp_millis());
+        let ready_at =
+            last_ready_ms_for_worker_with_board_wake(cx, &task.id, now, None, board_woke)?
+                .unwrap_or_else(|| task.created_at.timestamp_millis());
         if now.saturating_sub(ready_at) < window_ms {
             continue;
         }
@@ -587,28 +597,47 @@ fn detect_starvation(cx: &mut Ctx<'_>, out: &mut PathologySweepSummary) -> Resul
     }
     drop(rows);
 
-    // Skip any board that was held by quota within `[from, now]` so lifting weekly pace
-    // control never fires spurious wake-up starvation alerts before the board has had a
+    // Skip any board that was intentionally held by quota or review/deploy backpressure
+    // within `[from, now]` so lifting weekly pace control or clearing a review/deploy
+    // backlog never fires spurious wake-up starvation alerts before the board has had a
     // full unheld starvation window to claim work.
-    let mut quota_held_boards: HashSet<BoardSlug> = HashSet::new();
+    let mut recently_held_boards: HashSet<BoardSlug> = HashSet::new();
     {
         let mut stmt = cx.db.prepare_cached(
             "SELECT DISTINCT board FROM scheduler_holds \
-             WHERE board IS NOT NULL AND reason = 'quota' AND at >= ?1",
+             WHERE board IS NOT NULL AND at >= ?1 \
+               AND (reason = 'quota' \
+                    OR (reason = 'capacity' AND detail LIKE '%paused new workers while%'))",
         )?;
         let mut rows = stmt.query([from])?;
         while let Some(r) = rows.next()? {
-            quota_held_boards.insert(parse_id(&r.get::<_, String>(0)?)?);
+            recently_held_boards.insert(parse_id(&r.get::<_, String>(0)?)?);
         }
     }
 
     for (board, wait) in starved_candidates {
-        if quota_held_boards.contains(&board) {
+        if recently_held_boards.contains(&board) {
             continue;
         }
         let board_runs = runs_by_board.get(&board).copied().unwrap_or(0);
         let other_runs = total_recent_runs.saturating_sub(board_runs);
         if board_runs > 0 || other_runs == 0 {
+            continue;
+        }
+        // Also skip if a long-running managed worker run on this board finished inside
+        // `[from, now]` (its `created_at` predates `from`, so `runs_by_board` missed it).
+        let had_recent_worker_completion: bool = cx
+            .db
+            .prepare_cached(
+                "SELECT EXISTS( \
+                     SELECT 1 FROM runs \
+                     WHERE board = ?1 AND origin = 'managed' AND kind = 'worker' \
+                       AND state IN ('succeeded', 'failed', 'orphaned', 'preempted', 'cancelled') \
+                       AND ended_at >= ?2 \
+                 )",
+            )?
+            .query_row(params![board.as_str(), from], |r| r.get(0))?;
+        if had_recent_worker_completion {
             continue;
         }
         let waited_hours = (now.saturating_sub(wait.oldest_ready_at) as f64) / 3_600_000.0;

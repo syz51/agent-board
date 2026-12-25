@@ -4585,6 +4585,9 @@ fn update_inner(
     if fields.contains(&"title") {
         payload["title"] = serde_json::json!(title);
     }
+    if fields.contains(&"auto") {
+        payload["auto"] = serde_json::json!(auto);
+    }
     if fields.contains(&"not_before") {
         payload["not_before"] = serde_json::json!(not_before);
     }
