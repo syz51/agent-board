@@ -21606,7 +21606,7 @@ printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups"
                 ready: false,
                 blockers_closed: false,
                 proposal: false,
-                is_proposal: false,
+                is_proposal: None,
                 feedback: None,
                 rank: None,
                 summary: None,

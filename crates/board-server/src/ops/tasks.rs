@@ -128,7 +128,7 @@ fn check_proposal_text(title: &str, body: &str, feedback: bool, accepted_auto: b
 }
 
 fn is_unaccepted_proposal(task: &Task) -> bool {
-    task.is_proposal && !task.auto && task.feedback.is_none()
+    task.is_proposal.unwrap_or(false) && !task.auto && task.feedback.is_none()
 }
 
 const TASK_UNITS_MAX: u32 = 64;
@@ -2182,7 +2182,7 @@ pub(crate) fn claim(
                     format!("reopen it first (task_update {id} status=open) if it needs more work"),
                 ));
             }
-            if task.is_proposal && task.feedback.is_none() && task.auto {
+            if task.is_proposal.unwrap_or(false) && task.feedback.is_none() && task.auto {
                 return Err(bad_transition(
                     format!("{id} is already accepted (auto=true), not a pending proposal"),
                     format!("claim it without accept (task_claim {id}; CLI: board claim {id})"),
@@ -3830,7 +3830,7 @@ fn check_proposal_flag_update(
                     format!("triage feedback item {id} directly instead of setting proposal=true"),
                 ));
             }
-            if !task.is_proposal {
+            if !task.is_proposal.unwrap_or(false) {
                 if req_auto == Some(true) {
                     return Err(invalid(
                         format!("cannot mark {id} as a proposal with auto=true"),
@@ -3920,7 +3920,7 @@ pub(crate) fn release(
         ));
     }
     let now = cx.now_ms();
-    let ready_after_release = !task.proposal
+    let ready_after_release = !is_unaccepted_proposal(&task)
         && task.not_before.is_none_or(|at| at <= cx.now)
         && undone_blockers(cx, &task.blockers)?.is_empty();
     let ready_at = ready_after_release.then_some(now);
@@ -4056,8 +4056,9 @@ fn update_inner(
     let actor = actor_agent.map_or("user", AgentId::as_str);
     let from = task.status;
     let to = req.status.unwrap_or(from);
-    let effective_is_proposal = req.proposal.unwrap_or(task.is_proposal);
-    let effective_auto = if req.proposal == Some(true) && !task.is_proposal {
+    let was_proposal = task.is_proposal.unwrap_or(false);
+    let effective_is_proposal = req.proposal.unwrap_or(was_proposal);
+    let effective_auto = if req.proposal == Some(true) && !was_proposal {
         false
     } else {
         req.auto.unwrap_or(task.auto)
@@ -4408,7 +4409,7 @@ fn update_inner(
         fields.push("rank");
     }
     let is_proposal = effective_is_proposal;
-    if is_proposal != task.is_proposal {
+    if is_proposal != was_proposal {
         fields.push("proposal");
     }
     let auto = effective_auto;
@@ -4686,6 +4687,9 @@ fn update_inner(
     }
     if fields.contains(&"auto") {
         payload["auto"] = serde_json::json!(auto);
+    }
+    if fields.contains(&"proposal") {
+        payload["proposal"] = serde_json::json!(is_proposal);
     }
     if fields.contains(&"not_before") {
         payload["not_before"] = serde_json::json!(not_before);
@@ -5119,6 +5123,9 @@ pub(crate) fn done(cx: &mut Ctx<'_>, id: &TaskId, req: DoneTask) -> Result<Task>
                 "it is closed already; reopen it (task_update {id} status=open) if it needs more work"
             ),
         ));
+    }
+    if is_unaccepted_proposal(&task) {
+        return Err(unaccepted_proposal(id));
     }
     let taken_from = if req.take {
         done_take(cx, &task, &req.agent)?

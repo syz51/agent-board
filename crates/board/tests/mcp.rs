@@ -2325,7 +2325,7 @@ fn task_claim_describes_pending_proposals_and_task_update_auto_true_sends_auto()
     let mut typed_prop = task_fixture("factory-21", "Fix drain race");
     typed_prop.body = "Problem: no Proposal: prefix in body.".into();
     typed_prop.auto = false;
-    typed_prop.is_proposal = true;
+    typed_prop.is_proposal = Some(true);
     typed_prop.proposal = true;
     typed_prop.ready = false;
     stub.on("POST /v1/tasks", &typed_prop);

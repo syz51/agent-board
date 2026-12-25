@@ -932,17 +932,17 @@ fn typed_proposal_fields_are_strictly_additive() {
         "updated_at": ts,
     }))
     .expect("legacy Task without is_proposal must deserialize");
-    assert!(!legacy_task.is_proposal);
+    assert_eq!(legacy_task.is_proposal, None);
     assert!(
         serde_json::to_value(&legacy_task)
             .unwrap()
             .get("is_proposal")
             .is_none(),
-        "false is_proposal must be omitted"
+        "None is_proposal must be omitted"
     );
 
-    let mut prop_task = legacy_task;
-    prop_task.is_proposal = true;
+    let mut prop_task = legacy_task.clone();
+    prop_task.is_proposal = Some(true);
     prop_task.proposal = true;
     prop_task.auto = false;
     prop_task.ready = false;
@@ -950,6 +950,22 @@ fn typed_proposal_fields_are_strictly_additive() {
     assert_eq!(encoded["is_proposal"], true);
     assert_eq!(serde_json::from_value::<Task>(encoded).unwrap(), prop_task);
     assert!(prop_task.is_pending_proposal());
+
+    // Explicit `is_proposal: Some(false)` from a current server overrides a `Proposal:` body
+    // so human-only or user-cleared tasks are never misclassified by clients.
+    let mut explicit_non_proposal = legacy_task;
+    explicit_non_proposal.is_proposal = Some(false);
+    explicit_non_proposal.proposal = false;
+    explicit_non_proposal.auto = false;
+    explicit_non_proposal.body = "Proposal: body text on a user-cleared non-proposal".to_owned();
+    assert!(!explicit_non_proposal.is_unaccepted_proposal());
+    assert!(!explicit_non_proposal.is_pending_proposal());
+    let encoded_false = serde_json::to_value(&explicit_non_proposal).unwrap();
+    assert_eq!(encoded_false["is_proposal"], false);
+    assert_eq!(
+        serde_json::from_value::<Task>(encoded_false).unwrap(),
+        explicit_non_proposal
+    );
 
     let legacy_create: CreateTask = serde_json::from_value(json!({
         "board": "app",

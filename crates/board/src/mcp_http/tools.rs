@@ -176,7 +176,7 @@ const TOOLS: &[ToolSpec] = &[
                 ),
                 (
                     "proposal",
-                    b("Only pending proposals (auto=false, body starting Proposal:)."),
+                    b("Only pending proposals (open, auto=false, marked proposal)."),
                     false,
                 ),
                 (

@@ -1184,6 +1184,7 @@ pub struct AddArgs {
     #[arg(
         long,
         num_args = 0..=1,
+        require_equals = true,
         default_missing_value = "true",
         value_parser = clap::builder::BoolishValueParser::new()
     )]

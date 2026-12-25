@@ -104,7 +104,7 @@ fn task_row(r: &Row<'_>) -> rusqlite::Result<Task> {
             .transpose()?,
         owner_stale: false,
         proposal: false,
-        is_proposal: r.get(33)?,
+        is_proposal: Some(r.get(33)?),
         blockers: Vec::new(),
         ready: false,
         blockers_closed: false,
@@ -482,7 +482,7 @@ fn complete_tasks(cx: &Ctx<'_>, mut tasks: Vec<Task>) -> Result<Vec<Task>> {
         let waiting = task.not_before.is_some_and(|at| at > cx.now);
         task.proposal = task.status == TaskStatus::Open
             && !task.auto
-            && task.is_proposal
+            && task.is_proposal.unwrap_or(false)
             && !with_feedback.contains(task.id.as_str());
         task.ready = task.status == TaskStatus::Open
             && task.cooled_at.is_none()

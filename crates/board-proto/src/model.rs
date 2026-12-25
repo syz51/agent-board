@@ -1336,10 +1336,14 @@ impl TaskStatus {
 /// another agent to review before it becomes work.
 pub const PROPOSAL_PREFIX: &str = "Proposal:";
 
-/// Actionable `next` hint when a task title or body starts like a proposal without
+/// Actionable `next` hint when a task title or body starts like a proposal on create without
 /// [`PROPOSAL_PREFIX`] or explicit `proposal=true`.
 pub const PROPOSAL_PREFIX_HINT: &str =
     "pass proposal=true (CLI: --proposal), or start the title or body with `Proposal:`";
+
+/// Actionable `next` hint when a non-proposal `PATCH` sets a title or body that starts like a
+/// proposal without passing `proposal=true`.
+pub const PROPOSAL_UPDATE_HINT: &str = "pass proposal=true (CLI: --proposal true) to mark this task as a proposal, or rewrite the title/body so it does not start with `Proposal`";
 
 /// Whether `text` starts with `Proposal:` (ASCII case-insensitive) after leading whitespace.
 pub fn is_proposal_prefix(text: &str) -> bool {
@@ -1436,7 +1440,7 @@ pub fn check_proposal_text(
         && !accepted_auto
         && (is_malformed_proposal_text(title) || is_malformed_proposal_text(body))
     {
-        return Err(PROPOSAL_PREFIX_HINT);
+        return Err(PROPOSAL_UPDATE_HINT);
     }
     Ok(())
 }
@@ -1500,11 +1504,11 @@ pub struct Task {
     /// as false.
     #[serde(default)]
     pub proposal: bool,
-    /// First-class proposal provenance/gate flag (`tasks.is_proposal`). True for proposals
-    /// while pending, blocked, or after acceptance into `auto = true`. Absent when false or
-    /// from servers that predate it.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub is_proposal: bool,
+    /// First-class proposal provenance/gate flag (`tasks.is_proposal`). `Some(true)` for
+    /// proposals (while pending, blocked, or accepted into `auto = true`), `Some(false)` for
+    /// non-proposals on current servers, and `None` (absent) from older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_proposal: Option<bool>,
     /// The task is not ready, and cannot be claimed, before this time. Once it passes, the
     /// server announces it with a `task_updated` event (actor `server`, no field changes),
     /// which has the daemon dispatch it; the field itself stays.
@@ -1620,13 +1624,17 @@ fn is_zero(n: &u32) -> bool {
 }
 
 impl Task {
-    /// Whether this task is an unaccepted proposal (`!auto`, not a feedback item, and either
-    /// marked `is_proposal`/`proposal` by the server or carrying the legacy `Proposal:` body
-    /// prefix for older servers).
+    /// Whether this task is an unaccepted proposal (`!auto`, not a feedback item, and marked
+    /// `is_proposal = Some(true)` by the server — or, when `is_proposal` is `None` from an
+    /// older server, `proposal == true` or a legacy `Proposal:` body prefix).
     pub fn is_unaccepted_proposal(&self) -> bool {
-        !self.auto
-            && self.feedback.is_none()
-            && (self.is_proposal || self.proposal || is_proposal_body(&self.body))
+        if self.auto || self.feedback.is_some() {
+            return false;
+        }
+        match self.is_proposal {
+            Some(flag) => flag,
+            None => self.proposal || is_proposal_body(&self.body),
+        }
     }
 
     /// Whether this task is a pending proposal: open and [`Self::is_unaccepted_proposal`].

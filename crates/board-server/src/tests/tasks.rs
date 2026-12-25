@@ -4205,7 +4205,7 @@ async fn task_update_stripping_proposal_prefix_on_unaccepted_proposal_requires_u
         assert!(s.is_success(), "by_user (blocked={make_blocked}): {v}");
         assert_eq!(v["body"], json!("Plain task edited by user"));
         assert_eq!(v["proposal"], json!(false));
-        assert!(v.get("is_proposal").is_none(), "{v}");
+        assert_eq!(v["is_proposal"], json!(false));
         assert_eq!(v["ready"], json!(!make_blocked));
     }
 
@@ -11340,7 +11340,7 @@ async fn task_body_starting_like_proposal_without_prefix_is_refused() {
     );
     assert_eq!(
         v["next"].as_str(),
-        Some(board_proto::PROPOSAL_PREFIX_HINT),
+        Some(board_proto::PROPOSAL_UPDATE_HINT),
         "{v}"
     );
 
@@ -12713,7 +12713,7 @@ async fn typed_proposal_creation_inference_and_toggling() {
         )
         .await;
     let human = t.get_task(&human_id).await;
-    assert!(human.get("is_proposal").is_none(), "{human}");
+    assert_eq!(human["is_proposal"], json!(false));
     assert_eq!(human["proposal"], json!(false));
     assert_eq!(human["auto"], json!(false));
     assert_eq!(human["ready"], json!(true));
@@ -12815,5 +12815,54 @@ async fn typed_proposal_creation_inference_and_toggling() {
         (s.as_u16(), v["code"].as_str()),
         (400, Some("invalid_transition")),
         "{v}"
+    );
+
+    // 8. Owned blocked task converted to `proposal: true`:
+    //    - emits `payload["proposal"] = true` on `task_updated` (Trail Rule),
+    //    - refuses `POST /v1/tasks/{id}/done` even while owned by the caller, and
+    //    - clears `ready_at` to NULL on `POST /v1/tasks/{id}/release`.
+    assert_eq!(
+        t.patch(
+            A,
+            &doing_plain,
+            json!({ "status": "blocked", "blocked_reason": "needs verdict" }),
+        )
+        .await
+        .0,
+        200
+    );
+    let (s, blocked_prop) = t.patch(A, &doing_plain, json!({ "proposal": true })).await;
+    assert_eq!(s.as_u16(), 200, "{blocked_prop}");
+    assert_eq!(blocked_prop["is_proposal"], json!(true));
+    assert_eq!(blocked_prop["auto"], json!(false));
+    let detail = t
+        .ok("GET", &format!("/v1/tasks/{doing_plain}"), None, None)
+        .await;
+    let last_event = detail["history"].as_array().unwrap().last().unwrap();
+    assert_eq!(last_event["type"], json!("task_updated"));
+    assert_eq!(last_event["payload"]["proposal"], json!(true));
+
+    let (s, v) = t.done(A, &doing_plain, check(0)).await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "owned blocked unaccepted proposal must refuse done(): {v}"
+    );
+
+    let (s, released) = t
+        .call(
+            "POST",
+            &format!("/v1/tasks/{doing_plain}/release"),
+            Some(A),
+            Some(json!({ "agent": A })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{released}");
+    assert_eq!(released["status"], json!("open"));
+    assert_eq!(released["proposal"], json!(true));
+    assert_eq!(released["ready"], json!(false));
+    assert!(
+        released["ready_at"].is_null(),
+        "released pending proposal must have null ready_at: {released}"
     );
 }
