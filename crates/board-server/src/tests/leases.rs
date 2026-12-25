@@ -169,7 +169,7 @@ async fn leases_renew_expire_and_release() {
     let (s, _) = t.call("DELETE", &path, Some(A), None).await;
     assert_eq!(s.as_u16(), 204);
     let (s, _) = t.call("DELETE", &path, Some(A), None).await;
-    assert_eq!(s.as_u16(), 404);
+    assert_eq!(s.as_u16(), 204);
 
     let (s, _) = t
         .call(
@@ -1217,4 +1217,129 @@ async fn list_leases_filters_by_board_repo_mine_agent_task_and_skips_expired() {
     assert_eq!(s.as_u16(), 204);
     let after = t.ok("GET", "/v1/leases?board=app", None, None).await;
     assert_eq!(ids(&after), [app_lease]);
+}
+
+#[tokio::test]
+async fn delete_lease_is_idempotent_for_released_auto_released_and_expired_leases() {
+    let t = T::new();
+    t.board("factory", &[REPO]).await;
+    t.register(A, Some(REPO), None).await;
+    t.register(B, Some(REPO), None).await;
+
+    // 1. Releasing an already-released lease returns 204 without duplicate events or error signals.
+    let manual_id = lease(&t, A, &["src/manual.rs"]).await["leases"][0]["id"]
+        .as_i64()
+        .unwrap();
+    let (s, _) = t
+        .call("DELETE", &format!("/v1/leases/{manual_id}"), Some(A), None)
+        .await;
+    assert_eq!(s.as_u16(), 204);
+    let before_seq = t.count("SELECT MAX(seq) FROM events");
+    let (s, _) = t
+        .call("DELETE", &format!("/v1/leases/{manual_id}"), Some(A), None)
+        .await;
+    assert_eq!(s.as_u16(), 204);
+    assert_eq!(
+        t.count("SELECT MAX(seq) FROM events"),
+        before_seq,
+        "repeat delete of released lease must not emit a second lease_released event"
+    );
+
+    // 2. Releasing a lease auto-released on task_done returns 204 without duplicate events.
+    let task_id = t.task(A, "factory", "Finish work").await;
+    assert!(t.claim(A, &task_id).await.0.is_success());
+    let task_lease_id = lease_for(&t, A, &task_id, &["src/task.rs"]).await["leases"][0]["id"]
+        .as_i64()
+        .unwrap();
+    assert!(t.done(A, &task_id, check(0)).await.0.is_success());
+    assert_eq!(released(&t, &task_id).await.len(), 1);
+    let (s, _) = t
+        .call(
+            "DELETE",
+            &format!("/v1/leases/{task_lease_id}"),
+            Some(A),
+            None,
+        )
+        .await;
+    assert_eq!(s.as_u16(), 204);
+    assert_eq!(
+        released(&t, &task_id).await.len(),
+        1,
+        "deleting an auto-released lease must not emit a second lease_released event"
+    );
+
+    // 3. Releasing an expired lease succeeds idempotently both before and after sweep_expired.
+    let swept_id = lease(&t, A, &["src/swept.rs"]).await["leases"][0]["id"]
+        .as_i64()
+        .unwrap();
+    t.advance(lease_ttl() + TimeDelta::seconds(1));
+    assert_eq!(sweep(&t), 1);
+    let expired_before = t.count("SELECT COUNT(*) FROM events WHERE type = 'lease_expired'");
+    let (s, _) = t
+        .call("DELETE", &format!("/v1/leases/{swept_id}"), Some(A), None)
+        .await;
+    assert_eq!(s.as_u16(), 204);
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM events WHERE type = 'lease_expired'"),
+        expired_before
+    );
+
+    let unswept_id = lease(&t, A, &["src/unswept.rs"]).await["leases"][0]["id"]
+        .as_i64()
+        .unwrap();
+    t.advance(lease_ttl() + TimeDelta::seconds(1));
+    let (s, _) = t
+        .call("DELETE", &format!("/v1/leases/{unswept_id}"), Some(A), None)
+        .await;
+    assert_eq!(s.as_u16(), 204);
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM events WHERE type = 'lease_expired'"),
+        expired_before + 1,
+        "deleting an unswept expired lease records lease_expired once"
+    );
+    assert_eq!(sweep(&t), 0, "sweeper must not see the cleaned-up row");
+    let (s, _) = t
+        .call("DELETE", &format!("/v1/leases/{unswept_id}"), Some(A), None)
+        .await;
+    assert_eq!(s.as_u16(), 204);
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM events WHERE type = 'lease_expired'"),
+        expired_before + 1
+    );
+
+    // 4. Releasing a nonexistent lease id succeeds idempotently for a registered agent.
+    let (s, _) = t.call("DELETE", "/v1/leases/999999", Some(A), None).await;
+    assert_eq!(s.as_u16(), 204);
+
+    // None of the idempotent deletes above emitted an API error or feedback signal.
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM api_errors WHERE route = 'DELETE /v1/leases/{id}'"),
+        0
+    );
+
+    // 5. Releasing another agent's live lease is still refused with 403 forbidden.
+    let live_id = lease(&t, A, &["src/live.rs"]).await["leases"][0]["id"]
+        .as_i64()
+        .unwrap();
+    let (status, code, _) = t
+        .fail("DELETE", &format!("/v1/leases/{live_id}"), Some(B), None)
+        .await;
+    assert_eq!((status, code.as_str()), (403, "forbidden"));
+    assert_eq!(
+        t.count(&format!("SELECT COUNT(*) FROM leases WHERE id = {live_id}")),
+        1
+    );
+
+    // 6. Unregistered callers still get 404 agent-not-registered.
+    let (status, code, body) = t
+        .fail("DELETE", "/v1/leases/999999", Some("t3:ghost"), None)
+        .await;
+    assert_eq!((status, code.as_str()), (404, "not_found"));
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("not registered"),
+        "{body}"
+    );
 }

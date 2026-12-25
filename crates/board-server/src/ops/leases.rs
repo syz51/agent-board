@@ -9,7 +9,7 @@ use globset::{GlobBuilder, GlobMatcher};
 use rusqlite::{OptionalExtension, params};
 
 use crate::db::{Ctx, parse_id, parse_json, ts};
-use crate::error::{Result, forbidden, invalid, not_found};
+use crate::error::{Result, forbidden, invalid};
 use crate::ops::{expires, touch_agent};
 use crate::store::{
     LEASE_COLUMNS, NamedParams, agent_by_id_or_handle, get_board_uncounted, handle_of, is_live,
@@ -422,8 +422,12 @@ pub(crate) fn list(cx: &Ctx<'_>, filter: &LeaseFilter) -> Result<Vec<Lease>> {
     Ok(leases)
 }
 
+/// Releases lease `id` when it is still live and held by `agent`, or succeeds idempotently
+/// when it was already released, auto-released, or expired. A live lease held by another
+/// agent is still refused with `403 forbidden`.
 pub(crate) fn release(cx: &mut Ctx<'_>, id: i64, agent: &AgentId) -> Result<()> {
-    let lease = cx
+    touch_agent(cx, agent)?;
+    let Some(lease) = cx
         .db
         .query_row(
             &format!("SELECT {LEASE_COLUMNS} FROM leases WHERE id = ?1"),
@@ -431,19 +435,31 @@ pub(crate) fn release(cx: &mut Ctx<'_>, id: i64, agent: &AgentId) -> Result<()> 
             lease_row,
         )
         .optional()?
-        .ok_or_else(|| {
-            not_found(
-                format!("lease {id} does not exist (released or expired)"),
-                "nothing to release",
-            )
-        })?;
+    else {
+        return Ok(());
+    };
+    if lease.expires_at.timestamp_millis() <= cx.now_ms() {
+        cx.db.execute("DELETE FROM leases WHERE id = ?1", [id])?;
+        cx.emit(
+            None,
+            "server",
+            EventType::LeaseExpired,
+            lease.task.as_ref(),
+            serde_json::json!({
+                "id": lease.id,
+                "agent": lease.agent,
+                "repo": lease.repo,
+                "glob": lease.glob,
+            }),
+        )?;
+        return Ok(());
+    }
     if lease.agent != *agent {
         return Err(forbidden(
             format!("lease {id} belongs to {}", lease.agent),
             "only the agent holding a lease may release it",
         ));
     }
-    touch_agent(cx, agent)?;
     cx.db.execute("DELETE FROM leases WHERE id = ?1", [id])?;
     cx.emit(
         None,
