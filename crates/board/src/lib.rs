@@ -24,6 +24,7 @@ pub mod ops;
 pub mod process_identity;
 pub mod relay;
 pub mod render;
+pub mod review_guard;
 pub mod rlimit;
 pub mod runner;
 pub mod state;
