@@ -788,8 +788,14 @@ pub enum Command {
     #[command(subcommand)]
     Install(crate::install::InstallCommand),
     /// Print the brief the daemon starts a worker or a judge of the board with.
+    #[command(group(clap::ArgGroup::new("board_target").required(true)))]
     Brief {
-        board: BoardSlug,
+        /// Board slug (same as `--board`).
+        #[arg(value_name = "BOARD", group = "board_target")]
+        board_pos: Option<BoardSlug>,
+        /// Board slug (same as the positional `<BOARD>`).
+        #[arg(long = "board", value_name = "BOARD", group = "board_target")]
+        board: Option<BoardSlug>,
         /// Which brief: a worker's, or a judge's.
         #[arg(long, value_enum)]
         kind: BriefKind,
@@ -2229,7 +2235,15 @@ async fn dispatch(cli: Cli) -> Result<()> {
             return crate::host_report::run_cli(&home, config.as_deref(), host, dry_run, json)
                 .await;
         }
-        Command::Brief { board, kind, tasks } => {
+        Command::Brief {
+            board_pos,
+            board,
+            kind,
+            tasks,
+        } => {
+            let Some(board) = board.or(board_pos) else {
+                unreachable!("clap requires <BOARD> or --board");
+            };
             println!("{}", brief(&board, kind, &tasks)?);
             return Ok(());
         }
@@ -5154,5 +5168,118 @@ mod tests {
         let help_err =
             Cli::try_parse_from(["board", "add", "Title", "--body", "- ok", "--help"]).unwrap_err();
         assert_eq!(help_err.kind(), clap::error::ErrorKind::DisplayHelp);
+    }
+
+    #[test]
+    fn brief_accepts_positional_and_board_flag() {
+        let pos = Cli::try_parse_from([
+            "board",
+            "brief",
+            "factory",
+            "--kind",
+            "worker",
+            "--task",
+            "factory-12",
+        ])
+        .unwrap();
+        let Command::Brief {
+            board_pos,
+            board,
+            kind,
+            tasks,
+        } = pos.command
+        else {
+            panic!("expected Brief");
+        };
+        assert_eq!(board_pos.as_ref().map(BoardSlug::as_str), Some("factory"));
+        assert!(board.is_none());
+        assert_eq!(kind, BriefKind::Worker);
+        assert_eq!(tasks, vec!["factory-12".parse::<TaskId>().unwrap()]);
+        let pos_brief = brief(&board_pos.unwrap(), kind, &tasks).unwrap();
+
+        let flag = Cli::try_parse_from([
+            "board",
+            "brief",
+            "--board",
+            "factory",
+            "--kind",
+            "worker",
+            "--task",
+            "factory-12",
+        ])
+        .unwrap();
+        let Command::Brief {
+            board_pos,
+            board,
+            kind,
+            tasks,
+        } = flag.command
+        else {
+            panic!("expected Brief");
+        };
+        assert!(board_pos.is_none());
+        assert_eq!(board.as_ref().map(BoardSlug::as_str), Some("factory"));
+        assert_eq!(kind, BriefKind::Worker);
+        assert_eq!(tasks, vec!["factory-12".parse::<TaskId>().unwrap()]);
+        let flag_brief = brief(&board.unwrap(), kind, &tasks).unwrap();
+        assert_eq!(flag_brief, pos_brief);
+
+        // Flag order after `--kind` also works for both forms.
+        let after_kind_flag =
+            Cli::try_parse_from(["board", "brief", "--kind", "curate", "--board", "factory"])
+                .unwrap();
+        let Command::Brief {
+            board_pos,
+            board,
+            kind,
+            tasks,
+        } = after_kind_flag.command
+        else {
+            panic!("expected Brief");
+        };
+        assert!(board_pos.is_none());
+        assert_eq!(board.as_ref().map(BoardSlug::as_str), Some("factory"));
+        assert_eq!(kind, BriefKind::Curate);
+        assert!(tasks.is_empty());
+
+        let after_kind_pos =
+            Cli::try_parse_from(["board", "brief", "--kind", "curate", "factory"]).unwrap();
+        let Command::Brief {
+            board_pos,
+            board,
+            kind,
+            tasks,
+        } = after_kind_pos.command
+        else {
+            panic!("expected Brief");
+        };
+        assert_eq!(board_pos.as_ref().map(BoardSlug::as_str), Some("factory"));
+        assert!(board.is_none());
+        assert_eq!(kind, BriefKind::Curate);
+        assert!(tasks.is_empty());
+
+        // Missing both `<BOARD>` and `--board` is refused.
+        let missing = Cli::try_parse_from(["board", "brief", "--kind", "curate"]).unwrap_err();
+        assert_eq!(
+            missing.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+
+        // Passing both positional `<BOARD>` and `--board` is refused.
+        let conflict = Cli::try_parse_from([
+            "board", "brief", "factory", "--board", "factory", "--kind", "curate",
+        ])
+        .unwrap_err();
+        assert_eq!(conflict.kind(), clap::error::ErrorKind::ArgumentConflict);
+
+        // `board brief --help` documents both `<BOARD>` and `--board`.
+        let mut cmd = Cli::command();
+        let brief_help = cmd
+            .find_subcommand_mut("brief")
+            .expect("brief subcommand")
+            .render_long_help()
+            .to_string();
+        assert!(brief_help.contains("--board <BOARD>"), "{brief_help}");
+        assert!(brief_help.contains("[BOARD]"), "{brief_help}");
     }
 }
