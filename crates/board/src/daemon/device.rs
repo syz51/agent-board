@@ -719,6 +719,83 @@ fn sanitize_hold_field(raw: &str, max_chars: usize, fallback: &str) -> String {
     cut
 }
 
+fn truncate_right(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_owned();
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out: String = s.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}
+
+fn truncate_middle(s: &str, max_chars: usize) -> String {
+    let len = s.chars().count();
+    if len <= max_chars {
+        return s.to_owned();
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+    if max_chars == 1 {
+        return "…".to_owned();
+    }
+    let kept = max_chars - 1;
+    let head = kept / 2;
+    let tail = kept - head;
+    let mut out = String::with_capacity(max_chars);
+    out.extend(s.chars().take(head));
+    out.push('…');
+    out.extend(s.chars().skip(len - tail));
+    out
+}
+
+fn split_unread_entry<'a>(
+    first: &'a str,
+    first_hold: Option<&'a board_proto::T3ListHold>,
+) -> Option<(&'a str, &'a str)> {
+    if let Some(hold) = first_hold
+        && first.len() == hold.project.len() + 3 + hold.error.len()
+        && first.starts_with(hold.project.as_str())
+        && first.as_bytes()[hold.project.len()..].starts_with(b" (")
+        && first.ends_with(')')
+        && &first[hold.project.len() + 2..first.len() - 1] == hold.error.as_str()
+    {
+        return Some((hold.project.as_str(), hold.error.as_str()));
+    }
+    let (project, rest) = first.split_once(" (")?;
+    let error = rest.strip_suffix(')')?;
+    Some((project, error))
+}
+
+fn format_unread_entry(first: &str, first_hold: Option<&board_proto::T3ListHold>) -> String {
+    if first.chars().count() <= UNREAD_CHARS {
+        return first.to_owned();
+    }
+    let Some((project, error)) = split_unread_entry(first, first_hold) else {
+        return truncate_right(first, UNREAD_CHARS);
+    };
+    let content_budget = UNREAD_CHARS.saturating_sub(3); // " (" and ")"
+    let proj_floor = UNREAD_CHARS / 3;
+    let err_floor = content_budget.saturating_sub(proj_floor);
+    let proj_len = project.chars().count();
+    let err_len = error.chars().count();
+    let (proj_budget, err_budget) = if err_len <= err_floor {
+        (content_budget.saturating_sub(err_len), err_len)
+    } else if proj_len <= proj_floor {
+        (proj_len, content_budget.saturating_sub(proj_len))
+    } else {
+        (proj_floor, err_floor)
+    };
+    format!(
+        "{} ({})",
+        truncate_middle(project, proj_budget),
+        truncate_right(error, err_budget),
+    )
+}
+
 impl Running {
     /// Why the count is not whole, in words short enough for a note; `None` when T3 listed
     /// every project. It names the first project with its error, counts the rest, and says
@@ -726,12 +803,7 @@ impl Running {
     pub fn unknown(&self) -> Option<String> {
         let first = self.unread.first()?;
         let mut text = String::from("T3 could not list the running threads of ");
-        if first.chars().count() > UNREAD_CHARS {
-            text.extend(first.chars().take(UNREAD_CHARS));
-            text.push('…');
-        } else {
-            text.push_str(first);
-        }
+        text.push_str(&format_unread_entry(first, self.holds.first()));
         match self.unread.len() - 1 {
             0 => {}
             more => text.push_str(&format!(" and of {more} more projects")),
@@ -913,6 +985,82 @@ mod tests {
         assert!(text.contains("and of 14 more projects"), "{text}");
         assert!(text.contains("config.toml"), "{text}");
         assert!(text.chars().count() < 450, "{text}");
+    }
+
+    #[test]
+    fn unknown_preserves_error_suffix_for_long_project_paths() {
+        let deep_project = format!(
+            "/Users/dev/{}/worktrees/my-deep-project",
+            "nested/".repeat(40)
+        );
+        assert!(deep_project.chars().count() > UNREAD_CHARS);
+        let error = "t3 thread list failed: server not running";
+
+        // Both structured `holds` and fallback `unread`-only entries preserve the error suffix.
+        let with_holds = Running {
+            threads: BTreeSet::new(),
+            unread: vec![format!("{deep_project} ({error})")],
+            holds: vec![board_proto::T3ListHold {
+                project: deep_project.clone(),
+                error: error.to_owned(),
+            }],
+        };
+        let without_holds = Running {
+            threads: BTreeSet::new(),
+            unread: vec![format!("{deep_project} ({error})")],
+            holds: Vec::new(),
+        };
+        for running in [&with_holds, &without_holds] {
+            let text = running.unknown().unwrap();
+            assert!(text.contains(&format!("({error})")), "{text}");
+            assert!(text.contains("my-deep-project"), "{text}");
+            assert!(text.contains('…'), "{text}");
+            let quoted = text
+                .strip_prefix("T3 could not list the running threads of ")
+                .unwrap()
+                .strip_suffix(
+                    " (start T3, or take the project T3 fails for out of config.toml, to end this)",
+                )
+                .unwrap();
+            assert!(quoted.chars().count() <= UNREAD_CHARS, "{quoted}");
+        }
+
+        // Project path containing " (" still preserves the error when `holds` is present.
+        let paren_project = format!("/Users/dev/{} (v2)/leaf-repo", "sub/".repeat(65));
+        assert!(paren_project.chars().count() > UNREAD_CHARS);
+        let with_parens = Running {
+            threads: BTreeSet::new(),
+            unread: vec![format!("{paren_project} ({error})")],
+            holds: vec![board_proto::T3ListHold {
+                project: paren_project,
+                error: error.to_owned(),
+            }],
+        };
+        let text = with_parens.unknown().unwrap();
+        assert!(text.contains(&format!("({error})")), "{text}");
+        assert!(text.contains("leaf-repo"), "{text}");
+
+        // Multi-byte UTF-8 paths and simultaneous long path + long error stay bounded without panic.
+        let unicode_project = format!("/工作区/{}/项目终叶", "目录/".repeat(85));
+        assert!(unicode_project.chars().count() > UNREAD_CHARS);
+        let long_error = format!("server not running: {}", "x".repeat(300));
+        let both_long = Running {
+            threads: BTreeSet::new(),
+            unread: vec![format!("{unicode_project} ({long_error})")],
+            holds: Vec::new(),
+        };
+        let text = both_long.unknown().unwrap();
+        assert!(text.contains("项目终叶"), "{text}");
+        assert!(text.contains("(server not running: "), "{text}");
+        assert!(text.contains("…)"), "{text}");
+        let quoted = text
+            .strip_prefix("T3 could not list the running threads of ")
+            .unwrap()
+            .strip_suffix(
+                " (start T3, or take the project T3 fails for out of config.toml, to end this)",
+            )
+            .unwrap();
+        assert!(quoted.chars().count() <= UNREAD_CHARS, "{quoted}");
     }
 
     #[test]
