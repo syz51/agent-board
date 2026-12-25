@@ -17005,3 +17005,675 @@ async fn hot_file_reservation_skips_broad_prior_lease_globs() {
         "same-call active_doing_leases must skip repo-wide `infra/**` prior lease: {r2}"
     );
 }
+
+#[tokio::test]
+async fn stale_open_pr_rework_escalates_priority_at_24h_and_48h_with_trail_record() {
+    let t = T::new();
+    let tok = create_device(&t, "mac-wip-age").await;
+    t.register(WORKER, Some(REPO), None).await;
+    t.register(REVIEWER, Some(REPO), None).await;
+    t.register(DISPATCH_MAC, Some(REPO), None).await;
+    autopilot_board(&t, "wipage", &[REPO], 4).await;
+
+    // t = 0h: create an unstarted P3 backlog task (negative control), a P3 task whose proposal
+    // mentions an unrelated PR URL (anti-backdating negative control), and a P3 task that opens
+    // a real PR now (will reach 49h WIP age).
+    let old_backlog_p3 = t
+        .task_with(
+            WORKER,
+            json!({ "board": "wipage", "title": "Old unstarted P3 backlog", "priority": "p3", "size": "l" }),
+        )
+        .await;
+    let prework_pr_mention_p3 = t
+        .task_with(
+            WORKER,
+            json!({ "board": "wipage", "title": "P3 with old proposal PR link", "priority": "p3", "size": "l" }),
+        )
+        .await;
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{prework_pr_mention_p3}/notes"),
+        Some(REVIEWER),
+        Some(json!({
+            "agent": REVIEWER,
+            "kind": "decision",
+            "text": "verdict: accept (related to https://github.com/example/repo/pull/1)"
+        })),
+    )
+    .await;
+
+    let rework_49h_p3 = t
+        .task_with(
+            WORKER,
+            json!({ "board": "wipage", "title": "49h stale P3 PR rework", "priority": "p3", "size": "l" }),
+        )
+        .await;
+    assert_eq!(t.claim(WORKER, &rework_49h_p3).await.0, 200);
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{rework_49h_p3}/notes"),
+        Some(WORKER),
+        Some(json!({
+            "agent": WORKER,
+            "kind": "note",
+            "text": "Opened draft PR https://github.com/example/repo/pull/266"
+        })),
+    )
+    .await;
+    assert_eq!(
+        t.patch(WORKER, &rework_49h_p3, json!({ "status": "review" }))
+            .await
+            .0,
+        200
+    );
+
+    // t = 24h: open a second P3 PR and bounce it via `review: fail` (will reach 25h WIP age).
+    t.advance(TimeDelta::hours(24));
+    let rework_25h_p3 = t
+        .task_with(
+            WORKER,
+            json!({ "board": "wipage", "title": "25h stale P3 PR rework", "priority": "p3", "size": "l" }),
+        )
+        .await;
+    assert_eq!(t.claim(WORKER, &rework_25h_p3).await.0, 200);
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{rework_25h_p3}/notes"),
+        Some(WORKER),
+        Some(json!({
+            "agent": WORKER,
+            "kind": "note",
+            "text": "Opened draft PR https://github.com/example/repo/pull/267"
+        })),
+    )
+    .await;
+    assert_eq!(
+        t.patch(WORKER, &rework_25h_p3, json!({ "status": "review" }))
+            .await
+            .0,
+        200
+    );
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{rework_25h_p3}/notes"),
+        Some(REVIEWER),
+        Some(json!({
+            "agent": REVIEWER,
+            "kind": "decision",
+            "text": "review: fail — add missing unit test"
+        })),
+    )
+    .await;
+    assert_eq!(
+        t.patch(WORKER, &rework_25h_p3, json!({ "status": "open" }))
+            .await
+            .0,
+        200
+    );
+
+    // t = 48h: bounce `rework_49h_p3` back to `open` via dispatcher `review: void` (resets
+    // `task.ready_at`/`updated_at` to t=48h, but `wip_since_ms` must stay anchored at t=0h).
+    // Also claim `prework_pr_mention_p3` now and open its real PR at t=48h so its WIP age at
+    // t=49h is 1h (NOT 49h from the proposal PR mention at t=0h).
+    t.advance(TimeDelta::hours(24));
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{rework_49h_p3}/notes"),
+        Some(DISPATCH_MAC),
+        Some(json!({
+            "agent": DISPATCH_MAC,
+            "kind": "decision",
+            "text": "decision: review: void. PR https://github.com/example/repo/pull/266 conflicts with main."
+        })),
+    )
+    .await;
+    assert_eq!(
+        t.patch(WORKER, &rework_49h_p3, json!({ "status": "open" }))
+            .await
+            .0,
+        200
+    );
+
+    assert_eq!(t.claim(WORKER, &prework_pr_mention_p3).await.0, 200);
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{prework_pr_mention_p3}/notes"),
+        Some(WORKER),
+        Some(json!({
+            "agent": WORKER,
+            "kind": "note",
+            "text": "Opened draft PR https://github.com/example/repo/pull/268"
+        })),
+    )
+    .await;
+    assert_eq!(
+        t.patch(WORKER, &prework_pr_mention_p3, json!({ "status": "open" }))
+            .await
+            .0,
+        200
+    );
+
+    // t = 49h: create fresh P1 rank 1, fresh P2 rank 1, and an expedited P3 task.
+    t.advance(TimeDelta::hours(1));
+    let fresh_p1_r1 = t
+        .task_with(
+            WORKER,
+            json!({ "board": "wipage", "title": "Fresh P1 rank 1", "priority": "p1", "rank": 1, "size": "s" }),
+        )
+        .await;
+    let fresh_p2_r1 = t
+        .task_with(
+            WORKER,
+            json!({ "board": "wipage", "title": "Fresh P2 rank 1", "priority": "p2", "rank": 1, "size": "s" }),
+        )
+        .await;
+    let expedited_p3 = t
+        .task_with(
+            WORKER,
+            json!({ "board": "wipage", "title": "Expedited P3", "priority": "p3", "size": "s" }),
+        )
+        .await;
+    let ver = t.get_task(&expedited_p3).await["version"].as_i64().unwrap();
+    let (es, ev) = t
+        .as_user(
+            "PATCH",
+            &format!("/v1/tasks/{expedited_p3}"),
+            Some(json!({ "version": ver, "expedited": true })),
+        )
+        .await;
+    assert_eq!(es.as_u16(), 200, "{ev}");
+
+    let (s, r) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-wip-age",
+            "free_units": 30,
+            "runners": ["acp"],
+            "repos": [REPO],
+            "supported_kinds": ["worker"],
+            "max_claims": 4
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{r}");
+    let claimed1 = r["claimed"].as_array().unwrap().clone();
+    let ids1: Vec<&str> = claimed1
+        .iter()
+        .map(|c| c["task_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids1,
+        vec![
+            expedited_p3.as_str(),
+            rework_49h_p3.as_str(),
+            fresh_p1_r1.as_str(),
+            rework_25h_p3.as_str(),
+        ],
+        "first wave (parallel_tasks=4) must claim expedited > 49h stale P3 PR (P1+rework) > fresh P1 r1 > 25h stale P3 PR (P2+rework): {r}"
+    );
+
+    // Complete first wave so the remaining 3 tasks can be claimed in strict order.
+    for c in &claimed1 {
+        let rid = c["run"]["id"].as_str().unwrap();
+        let tid = c["task_id"].as_str().unwrap();
+        let (ps, pv) = send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{rid}"),
+            None,
+            Some(json!({ "state": "cancelled" })),
+        )
+        .await;
+        assert_eq!(ps, 200, "{pv}");
+        assert_eq!(t.claim(WORKER, tid).await.0, 200);
+        assert_eq!(t.done(WORKER, tid, check(0)).await.0, 200);
+    }
+
+    let (s2, r2) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-wip-age",
+            "free_units": 30,
+            "runners": ["acp"],
+            "repos": [REPO],
+            "supported_kinds": ["worker"],
+            "max_claims": 4
+        }),
+    )
+    .await;
+    assert_eq!(s2, 200, "{r2}");
+    let claimed2 = r2["claimed"].as_array().unwrap().clone();
+    let ids2: Vec<&str> = claimed2
+        .iter()
+        .map(|c| c["task_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids2,
+        vec![
+            fresh_p2_r1.as_str(),
+            prework_pr_mention_p3.as_str(),
+            old_backlog_p3.as_str(),
+        ],
+        "second wave must claim fresh P2 r1 > 1h rework (not backdated by pre-work PR mention) > 49h unstarted P3 backlog: {r2}"
+    );
+
+    let claimed: Vec<Value> = claimed1.into_iter().chain(claimed2).collect();
+
+    // Verify Trail Rule `wip_age_promotion` records on `run_created` events.
+    let run_id_for = |tid: &str| {
+        claimed
+            .iter()
+            .find(|c| c["task_id"].as_str() == Some(tid))
+            .unwrap()["run"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let events = t
+        .ok("GET", "/v1/events?board=wipage&limit=100", None, None)
+        .await;
+    let find_run_created = |run_id: &str| {
+        events["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["type"] == "run_created" && e["payload"]["run_id"] == run_id)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing run_created event for {run_id}"))
+    };
+
+    let evt_49h = find_run_created(&run_id_for(&rework_49h_p3));
+    assert_eq!(evt_49h["payload"]["rework"], true);
+    assert_eq!(evt_49h["payload"]["wip_age_promotion"]["from"], "p3");
+    assert_eq!(evt_49h["payload"]["wip_age_promotion"]["to"], "p1");
+    assert!(
+        evt_49h["payload"]["wip_age_promotion"]["wip_age_ms"]
+            .as_i64()
+            .unwrap()
+            >= 49 * 3_600_000,
+        "expected >= 49h wip_age_ms: {evt_49h}"
+    );
+    assert!(evt_49h["payload"]["wip_age_promotion"]["wip_since"].is_string());
+
+    let evt_25h = find_run_created(&run_id_for(&rework_25h_p3));
+    assert_eq!(evt_25h["payload"]["rework"], true);
+    assert_eq!(evt_25h["payload"]["wip_age_promotion"]["from"], "p3");
+    assert_eq!(evt_25h["payload"]["wip_age_promotion"]["to"], "p2");
+    assert!(
+        evt_25h["payload"]["wip_age_promotion"]["wip_age_ms"]
+            .as_i64()
+            .unwrap()
+            >= 25 * 3_600_000,
+        "expected >= 25h wip_age_ms: {evt_25h}"
+    );
+
+    for tid in [
+        &prework_pr_mention_p3,
+        &old_backlog_p3,
+        &fresh_p1_r1,
+        &fresh_p2_r1,
+    ] {
+        let evt = find_run_created(&run_id_for(tid));
+        assert!(
+            evt["payload"].get("wip_age_promotion").is_none(),
+            "{tid} must not receive wip_age_promotion: {evt}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn stale_open_pr_escalates_priority_in_pre_merge_review_and_merge() {
+    let t = T::new();
+    let tok = create_device(&t, "mac-wip-rm").await;
+    t.register(WORKER, Some(REPO), None).await;
+    t.register(REVIEWER, Some(REPO), None).await;
+    t.register(DISPATCH_MAC, Some(REPO), None).await;
+    autopilot_board(&t, "wiprm", &[REPO], 4).await;
+
+    // Helper to record a registered review run + `review: pass` decision note.
+    let record_pass = |task_id: String, pr_url: &'static str| {
+        let t = &t;
+        async move {
+            let rev_run = t
+                .ok(
+                    "POST",
+                    "/v1/runs",
+                    Some(DISPATCH_MAC),
+                    Some(json!({
+                        "task_id": task_id,
+                        "kind": "review",
+                        "device": "mac",
+                        "runner": "acp",
+                        "agent_id": REVIEWER,
+                        "state": "running"
+                    })),
+                )
+                .await;
+            let run_id = rev_run["id"].as_str().unwrap();
+            t.ok(
+                "POST",
+                &format!("/v1/tasks/{task_id}/notes"),
+                Some(REVIEWER),
+                Some(json!({
+                    "agent": REVIEWER,
+                    "kind": "decision",
+                    "text": format!("review: pass. LGTM\npr: {pr_url}")
+                })),
+            )
+            .await;
+            t.ok(
+                "PATCH",
+                &format!("/v1/runs/{run_id}"),
+                Some(DISPATCH_MAC),
+                Some(json!({ "state": "succeeded" })),
+            )
+            .await;
+        }
+    };
+
+    // t = 0h: open two P3 unranked PRs (one will await Review, one will await Merge) plus a
+    // P3 task with only a pre-work proposal PR mention (anti-backdating negative control).
+    let old_p3_review = t
+        .task_with(
+            WORKER,
+            json!({ "board": "wiprm", "title": "Old P3 awaiting review", "priority": "p3" }),
+        )
+        .await;
+    assert_eq!(t.claim(WORKER, &old_p3_review).await.0, 200);
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{old_p3_review}/notes"),
+        Some(WORKER),
+        Some(json!({
+            "agent": WORKER,
+            "kind": "note",
+            "text": "pr: https://github.com/example/repo/pull/301"
+        })),
+    )
+    .await;
+    assert_eq!(
+        t.patch(WORKER, &old_p3_review, json!({ "status": "review" }))
+            .await
+            .0,
+        200
+    );
+
+    let old_p3_merge = t
+        .task_with(
+            WORKER,
+            json!({ "board": "wiprm", "title": "Old P3 awaiting merge", "priority": "p3" }),
+        )
+        .await;
+    assert_eq!(t.claim(WORKER, &old_p3_merge).await.0, 200);
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{old_p3_merge}/notes"),
+        Some(WORKER),
+        Some(json!({
+            "agent": WORKER,
+            "kind": "note",
+            "text": "pr: https://github.com/example/repo/pull/302"
+        })),
+    )
+    .await;
+    assert_eq!(
+        t.patch(WORKER, &old_p3_merge, json!({ "status": "review" }))
+            .await
+            .0,
+        200
+    );
+
+    let prework_mention_review = t
+        .task_with(
+            WORKER,
+            json!({ "board": "wiprm", "title": "Fresh P3 with old proposal PR link", "priority": "p3" }),
+        )
+        .await;
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{prework_mention_review}/notes"),
+        Some(REVIEWER),
+        Some(json!({
+            "agent": REVIEWER,
+            "kind": "decision",
+            "text": "verdict: accept (context https://github.com/example/repo/pull/1)"
+        })),
+    )
+    .await;
+
+    // t = 49h: bounce `old_p3_review` to `open` and back to `review` (so `task.updated_at` is
+    // now, proving WIP age stays anchored at t=0h), pass review on `old_p3_merge` now, claim
+    // `prework_mention_review` now, and open fresh P2 rank 1 Review & Merge siblings.
+    t.advance(TimeDelta::hours(49));
+    assert_eq!(
+        t.patch(WORKER, &old_p3_review, json!({ "status": "open" }))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(t.claim(WORKER, &old_p3_review).await.0, 200);
+    assert_eq!(
+        t.patch(WORKER, &old_p3_review, json!({ "status": "review" }))
+            .await
+            .0,
+        200
+    );
+
+    record_pass(
+        old_p3_merge.clone(),
+        "https://github.com/example/repo/pull/302",
+    )
+    .await;
+
+    assert_eq!(t.claim(WORKER, &prework_mention_review).await.0, 200);
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{prework_mention_review}/notes"),
+        Some(WORKER),
+        Some(json!({
+            "agent": WORKER,
+            "kind": "note",
+            "text": "pr: https://github.com/example/repo/pull/303"
+        })),
+    )
+    .await;
+    assert_eq!(
+        t.patch(
+            WORKER,
+            &prework_mention_review,
+            json!({ "status": "review" })
+        )
+        .await
+        .0,
+        200
+    );
+
+    let fresh_p2_review = t
+        .task_with(
+            WORKER,
+            json!({ "board": "wiprm", "title": "Fresh P2 rank 1 review", "priority": "p2", "rank": 1 }),
+        )
+        .await;
+    assert_eq!(t.claim(WORKER, &fresh_p2_review).await.0, 200);
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{fresh_p2_review}/notes"),
+        Some(WORKER),
+        Some(json!({
+            "agent": WORKER,
+            "kind": "note",
+            "text": "pr: https://github.com/example/repo/pull/304"
+        })),
+    )
+    .await;
+    assert_eq!(
+        t.patch(WORKER, &fresh_p2_review, json!({ "status": "review" }))
+            .await
+            .0,
+        200
+    );
+
+    let fresh_p2_merge = t
+        .task_with(
+            WORKER,
+            json!({ "board": "wiprm", "title": "Fresh P2 rank 1 merge", "priority": "p2", "rank": 1 }),
+        )
+        .await;
+    assert_eq!(t.claim(WORKER, &fresh_p2_merge).await.0, 200);
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{fresh_p2_merge}/notes"),
+        Some(WORKER),
+        Some(json!({
+            "agent": WORKER,
+            "kind": "note",
+            "text": "pr: https://github.com/example/repo/pull/305"
+        })),
+    )
+    .await;
+    assert_eq!(
+        t.patch(WORKER, &fresh_p2_merge, json!({ "status": "review" }))
+            .await
+            .0,
+        200
+    );
+    record_pass(
+        fresh_p2_merge.clone(),
+        "https://github.com/example/repo/pull/305",
+    )
+    .await;
+
+    t.ok(
+        "POST",
+        &format!("/v1/agents/{WORKER}/state"),
+        Some(WORKER),
+        Some(json!({ "state": "idle" })),
+    )
+    .await;
+
+    // 1. Pre-merge Merge (`repo:<repo>:merge` max 1): 49h unranked P3 beats fresh P2 rank 1.
+    let (sm, rm) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-wip-rm",
+            "free_units": 10,
+            "runners": ["deterministic"],
+            "repos": [REPO],
+            "supported_kinds": ["merge"],
+            "max_claims": 2
+        }),
+    )
+    .await;
+    assert_eq!(sm, 200, "{rm}");
+    let merge_claimed = rm["claimed"].as_array().unwrap();
+    assert_eq!(merge_claimed.len(), 1, "{rm}");
+    assert_eq!(
+        merge_claimed[0]["task_id"].as_str(),
+        Some(old_p3_merge.as_str()),
+        "49h stale P3 PR must claim repo merge lock ahead of fresh P2 rank 1 PR: {rm}"
+    );
+    let merge_run_id = merge_claimed[0]["run"]["id"].as_str().unwrap().to_owned();
+
+    // 2. Pre-merge Review (default per-board judge cap = 2): 49h unranked P3 beats fresh P2
+    //    rank 1, and fresh P3 with an old pre-work proposal PR mention stays behind both.
+    let (sr, rr) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-wip-rm",
+            "free_units": 10,
+            "runners": ["acp"],
+            "repos": [REPO],
+            "supported_kinds": ["review"],
+            "max_claims": 3
+        }),
+    )
+    .await;
+    assert_eq!(sr, 200, "{rr}");
+    let review_claimed_1 = rr["claimed"].as_array().unwrap().clone();
+    let review_ids_1: Vec<&str> = review_claimed_1
+        .iter()
+        .map(|c| c["task_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        review_ids_1,
+        vec![old_p3_review.as_str(), fresh_p2_review.as_str()],
+        "expected top-2 reviews to be 49h stale P3 PR > fresh P2 rank 1 (holding fresh P3 with old proposal PR link behind them): {rr}"
+    );
+    // Complete one active review so `prework_mention_review` is claimed next without promotion.
+    let finished_rev_id = review_claimed_1[1]["run"]["id"].as_str().unwrap();
+    let (fs, fv) = send_as(
+        &t,
+        &tok,
+        "PATCH",
+        &format!("/v1/runs/{finished_rev_id}"),
+        None,
+        Some(json!({ "state": "cancelled" })),
+    )
+    .await;
+    assert_eq!(fs, 200, "{fv}");
+    assert_eq!(t.done(WORKER, &fresh_p2_review, check(0)).await.0, 200);
+
+    let (sr2, rr2) = claim_as(
+        &t,
+        &tok,
+        json!({
+            "device": "mac-wip-rm",
+            "free_units": 10,
+            "runners": ["acp"],
+            "repos": [REPO],
+            "supported_kinds": ["review"],
+            "max_claims": 2
+        }),
+    )
+    .await;
+    assert_eq!(sr2, 200, "{rr2}");
+    let review_claimed_2 = rr2["claimed"].as_array().unwrap().clone();
+    assert_eq!(
+        review_claimed_2
+            .iter()
+            .map(|c| c["task_id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec![prework_mention_review.as_str()],
+        "remaining fresh P3 with old proposal PR link must claim after the first two: {rr2}"
+    );
+    let review_claimed: Vec<Value> = review_claimed_1
+        .into_iter()
+        .chain(review_claimed_2)
+        .collect();
+
+    // Verify Trail Rule `wip_age_promotion` on Merge and Review `run_created` events.
+    let events = t
+        .ok("GET", "/v1/events?board=wiprm&limit=100", None, None)
+        .await;
+    let find_run_created = |run_id: &str| {
+        events["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["type"] == "run_created" && e["payload"]["run_id"] == run_id)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing run_created event for {run_id}"))
+    };
+    let merge_evt = find_run_created(&merge_run_id);
+    assert_eq!(merge_evt["payload"]["wip_age_promotion"]["from"], "p3");
+    assert_eq!(merge_evt["payload"]["wip_age_promotion"]["to"], "p1");
+
+    let old_rev_run = review_claimed[0]["run"]["id"].as_str().unwrap();
+    let old_rev_evt = find_run_created(old_rev_run);
+    assert_eq!(old_rev_evt["payload"]["wip_age_promotion"]["from"], "p3");
+    assert_eq!(old_rev_evt["payload"]["wip_age_promotion"]["to"], "p1");
+
+    for c in &review_claimed[1..] {
+        let rid = c["run"]["id"].as_str().unwrap();
+        let evt = find_run_created(rid);
+        assert!(
+            evt["payload"].get("wip_age_promotion").is_none(),
+            "fresh review run must not receive wip_age_promotion: {evt}"
+        );
+    }
+}
