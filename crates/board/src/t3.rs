@@ -153,6 +153,13 @@ pub fn is_notification_prompt(prompt: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadInfo {
     pub archived: bool,
+    /// Whether the thread has been explicitly settled (`t3_thread_organize action="settle"`
+    /// or settled in T3).
+    pub settled: bool,
+    /// Pending user approval / input requests on the thread (`pendingRequestCount`).
+    pub pending_requests: u64,
+    /// Whether the thread has an open or watched pull request (e.g. waiting on CI/review).
+    pub has_open_pr: bool,
     pub runtime: Runtime,
     /// The thread's own git worktree, for one that runs in a worktree, not its project folder.
     pub worktree: Option<PathBuf>,
@@ -990,13 +997,29 @@ pub fn is_unknown_project(stderr: &str) -> bool {
         .contains("no t3 code project matches")
 }
 
-/// Reads `{"thread": {"archived": …, "providerInstanceId": …, "worktreePath": …, "runCount": …}}` from
+/// Reads `{"thread": {"archived": …, "settled": …, "pendingRequestCount": …, "openPullRequestCount": …, "linkedPullRequest": …, "pullRequests": …, "providerInstanceId": …, "worktreePath": …, "runCount": …}}` from
 /// `t3 thread show --json`.
 pub fn parse_thread_info(value: &Value) -> ThreadInfo {
     let thread = &value["thread"];
     let provider = thread["providerInstanceId"].as_str().unwrap_or_default();
+    let pr_is_open = |pr: &Value| {
+        pr["watching"].as_bool().unwrap_or(false)
+            || pr["state"]
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("open"))
+    };
+    let has_open_pr = thread["openPullRequestCount"]
+        .as_u64()
+        .is_some_and(|n| n > 0)
+        || pr_is_open(&thread["linkedPullRequest"])
+        || thread["pullRequests"]
+            .as_array()
+            .is_some_and(|prs| prs.iter().any(pr_is_open));
     ThreadInfo {
         archived: thread["archived"].as_bool().unwrap_or(false),
+        settled: thread["settled"].as_bool().unwrap_or(false),
+        pending_requests: thread["pendingRequestCount"].as_u64().unwrap_or(0),
+        has_open_pr,
         runtime: {
             let p = provider.to_ascii_lowercase();
             if p.contains("codex") {
@@ -1449,6 +1472,9 @@ mod tests {
             info,
             ThreadInfo {
                 archived: true,
+                settled: false,
+                pending_requests: 0,
+                has_open_pr: false,
                 runtime: Runtime::Codex,
                 worktree: Some(PathBuf::from("/w/factory")),
                 runs: Some(543),
@@ -1462,12 +1488,70 @@ mod tests {
             info,
             ThreadInfo {
                 archived: false,
+                settled: false,
+                pending_requests: 0,
+                has_open_pr: false,
                 runtime: Runtime::Claude,
                 worktree: None,
                 runs: None,
                 busy: false,
             }
         );
+        // Settled Antigravity thread with a merged unwatched PR and no pending requests.
+        let settled = parse_thread_info(&json!({"thread": {
+            "providerInstanceId": "antigravity",
+            "status": "completed",
+            "activeRunId": null,
+            "runCount": 4,
+            "archived": false,
+            "settled": true,
+            "pendingRequestCount": 0,
+            "pullRequests": [{ "state": "merged", "watching": false }],
+        }}));
+        assert_eq!(
+            settled,
+            ThreadInfo {
+                archived: false,
+                settled: true,
+                pending_requests: 0,
+                has_open_pr: false,
+                runtime: Runtime::Antigravity,
+                worktree: None,
+                runs: Some(4),
+                busy: false,
+            }
+        );
+        // Open PR, watched PR, openPullRequestCount, and pendingRequestCount all register.
+        let open_pr = parse_thread_info(&json!({"thread": {
+            "providerInstanceId": "antigravity",
+            "settled": true,
+            "pendingRequestCount": 2,
+            "pullRequests": [{ "state": "open", "watching": false }],
+        }}));
+        assert!(open_pr.settled);
+        assert_eq!(open_pr.pending_requests, 2);
+        assert!(open_pr.has_open_pr);
+
+        let watched_pr = parse_thread_info(&json!({"thread": {
+            "providerInstanceId": "antigravity",
+            "settled": true,
+            "pullRequests": [{ "state": "draft", "watching": true }],
+        }}));
+        assert!(watched_pr.has_open_pr);
+
+        let count_pr = parse_thread_info(&json!({"thread": {
+            "providerInstanceId": "antigravity",
+            "settled": true,
+            "openPullRequestCount": 1,
+        }}));
+        assert!(count_pr.has_open_pr);
+
+        let linked_pr = parse_thread_info(&json!({"thread": {
+            "providerInstanceId": "antigravity",
+            "settled": true,
+            "linkedPullRequest": { "state": "OPEN", "watching": false },
+        }}));
+        assert!(linked_pr.has_open_pr);
     }
 
     #[test]
@@ -1476,6 +1560,9 @@ mod tests {
         let gone = dir.path().join("gone");
         let info = |archived, worktree: Option<&Path>| ThreadInfo {
             archived,
+            settled: false,
+            pending_requests: 0,
+            has_open_pr: false,
             runtime: Runtime::Claude,
             worktree: worktree.map(Path::to_path_buf),
             runs: None,

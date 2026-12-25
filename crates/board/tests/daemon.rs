@@ -267,6 +267,9 @@ impl FakeT3 {
             thread.to_owned(),
             ThreadInfo {
                 archived: false,
+                settled: false,
+                pending_requests: 0,
+                has_open_pr: false,
                 runtime: Runtime::Claude,
                 worktree: None,
                 runs: None,
@@ -1295,6 +1298,9 @@ async fn an_ended_agent_whose_thread_is_archived_is_not_woken_and_says_so() {
         "owner".into(),
         ThreadInfo {
             archived: true,
+            settled: false,
+            pending_requests: 0,
+            has_open_pr: false,
             runtime: Runtime::Claude,
             worktree: None,
             runs: None,
@@ -10612,6 +10618,9 @@ async fn reconcile_local_t3_agents_syncs_archived_interrupted_and_idle_archived_
             tid.to_owned(),
             ThreadInfo {
                 archived,
+                settled: false,
+                pending_requests: 0,
+                has_open_pr: false,
                 runtime: Runtime::Antigravity,
                 worktree: None,
                 runs: Some(1),
@@ -10753,6 +10762,9 @@ async fn reconcile_local_t3_agents_windows_tokens_for_resumed_interactive_sessio
         tid.to_owned(),
         ThreadInfo {
             archived: false,
+            settled: false,
+            pending_requests: 0,
+            has_open_pr: false,
             runtime: Runtime::Antigravity,
             worktree: None,
             runs: Some(1),
@@ -10823,6 +10835,9 @@ async fn reconcile_local_t3_agents_windows_tokens_for_resumed_interactive_sessio
         tid.to_owned(),
         ThreadInfo {
             archived: true,
+            settled: false,
+            pending_requests: 0,
+            has_open_pr: false,
             runtime: Runtime::Antigravity,
             worktree: None,
             runs: Some(2),
@@ -10894,6 +10909,9 @@ async fn follow_fast_syncs_interrupted_local_t3_thread_before_reconcile_every() 
             tid.to_owned(),
             ThreadInfo {
                 archived: false,
+                settled: false,
+                pending_requests: 0,
+                has_open_pr: false,
                 runtime: Runtime::Antigravity,
                 worktree: None,
                 runs: Some(1),
@@ -12262,6 +12280,9 @@ async fn reconcile_local_t3_agents_skips_task_queries_without_local_idle_t3_agen
         running_tid.to_owned(),
         ThreadInfo {
             archived: false,
+            settled: false,
+            pending_requests: 0,
+            has_open_pr: false,
             runtime: Runtime::Antigravity,
             worktree: None,
             runs: Some(1),
@@ -12353,6 +12374,9 @@ async fn reconcile_local_t3_agents_skips_idle_queries_when_running_fills_sync_li
             tid,
             ThreadInfo {
                 archived: false,
+                settled: false,
+                pending_requests: 0,
+                has_open_pr: false,
                 runtime: Runtime::Antigravity,
                 worktree: None,
                 runs: Some(1),
@@ -12433,6 +12457,9 @@ async fn reconcile_local_t3_agents_probes_idle_owners_by_owner_most_recently_see
             tid.to_owned(),
             ThreadInfo {
                 archived: true,
+                settled: false,
+                pending_requests: 0,
+                has_open_pr: false,
                 runtime: Runtime::Antigravity,
                 worktree: None,
                 runs: Some(1),
@@ -12521,4 +12548,256 @@ async fn reconcile_local_t3_agents_probes_idle_owners_by_owner_most_recently_see
         )],
         "expected only archived idle review-task owner to sync to ended: {state_calls:?}"
     );
+}
+
+#[tokio::test]
+async fn reconcile_local_t3_agents_ends_settled_threads_unless_waiting_on_user_ci_reset_or_delegate()
+ {
+    let now = at() + chrono::Duration::minutes(2);
+    let settled_ok_tid = "mcp:settle:done-1";
+    let pending_user_tid = "mcp:settle:pending-user-2";
+    let open_pr_tid = "mcp:settle:open-pr-3";
+    let paused_reset_tid = "mcp:settle:paused-reset-4";
+    let delegating_parent_tid = "mcp:settle:parent-5";
+    let live_child_tid = "mcp:settle:child-6";
+
+    let make_idle = |tid: &str, paused_until: Option<Timestamp>| {
+        let mut a = agent_fixture(&format!("t3:{tid}"), DEVICE, AgentState::Idle);
+        a.runtime = Runtime::Antigravity;
+        a.last_seen = now - chrono::Duration::minutes(1);
+        a.paused_until = paused_until;
+        a.native_ids.insert("t3_thread".to_owned(), tid.to_owned());
+        a
+    };
+
+    let mut live_child =
+        agent_fixture(&format!("t3:{live_child_tid}"), DEVICE, AgentState::Running);
+    live_child.runtime = Runtime::Antigravity;
+    live_child.last_seen = now - chrono::Duration::seconds(1);
+    live_child
+        .native_ids
+        .insert("t3_thread".to_owned(), live_child_tid.to_owned());
+    live_child
+        .native_ids
+        .insert("t3_parent".to_owned(), delegating_parent_tid.to_owned());
+
+    let idle_agents = vec![
+        make_idle(settled_ok_tid, None),
+        make_idle(pending_user_tid, None),
+        make_idle(open_pr_tid, None),
+        make_idle(paused_reset_tid, Some(now + chrono::Duration::hours(2))),
+        make_idle(delegating_parent_tid, None),
+    ];
+
+    let mut e = env();
+    let thread = |settled: bool, pending_requests: u64, has_open_pr: bool, busy: bool| ThreadInfo {
+        archived: false,
+        settled,
+        pending_requests,
+        has_open_pr,
+        runtime: Runtime::Antigravity,
+        worktree: None,
+        runs: Some(1),
+        busy,
+    };
+    {
+        let mut threads = e.t3.threads.lock().unwrap();
+        threads.insert(settled_ok_tid.to_owned(), thread(true, 0, false, false));
+        threads.insert(pending_user_tid.to_owned(), thread(true, 1, false, false));
+        threads.insert(open_pr_tid.to_owned(), thread(true, 0, true, false));
+        threads.insert(paused_reset_tid.to_owned(), thread(true, 0, false, false));
+        threads.insert(
+            delegating_parent_tid.to_owned(),
+            thread(true, 0, false, false),
+        );
+        threads.insert(live_child_tid.to_owned(), thread(false, 0, false, true));
+    }
+
+    // All eligible non-paused idle agents own a review task so reconcile probes each one.
+    let mut all_agents = vec![live_child];
+    all_agents.extend(idle_agents.clone());
+    e.stub.on("GET /v1/agents", all_agents);
+    // Return an owned review task for each owner probe in sorted order (same last_seen -> sorted by id).
+    let mut probe_order: Vec<board_proto::AgentId> = idle_agents
+        .iter()
+        .filter(|a| a.paused_until.is_none())
+        .map(|a| a.id.clone())
+        .collect();
+    probe_order.sort();
+    for (idx, owner_id) in probe_order.iter().enumerate() {
+        let mut task = task_fixture(&format!("factory-{}", 800 + idx), "Parked review task");
+        task.status = TaskStatus::Review;
+        task.owner = Some(owner_id.clone());
+        e.stub.once("GET /v1/tasks", vec![task]);
+    }
+    for tid in [
+        settled_ok_tid,
+        pending_user_tid,
+        open_pr_tid,
+        paused_reset_tid,
+        delegating_parent_tid,
+    ] {
+        let id = format!("t3:{tid}");
+        e.stub.on(
+            &format!("POST /v1/agents/{}/state", enc(&id)),
+            agent_fixture(&id, DEVICE, AgentState::Ended),
+        );
+    }
+
+    let synced = e.daemon.reconcile_local_t3_agents(now).await;
+    assert_eq!(
+        synced, 1,
+        "only the clean settled Antigravity thread must transition idle -> ended"
+    );
+
+    let state_calls: Vec<(String, Option<String>)> = e
+        .stub
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "POST" && r.path.ends_with("/state"))
+        .map(|r| {
+            (
+                r.path,
+                r.body
+                    .get("state")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned),
+            )
+        })
+        .collect();
+    let settled_ok_id = format!("t3:{settled_ok_tid}");
+    assert_eq!(
+        state_calls,
+        vec![(
+            format!("/v1/agents/{}/state", enc(&settled_ok_id)),
+            Some("ended".to_owned()),
+        )],
+        "settled threads waiting on user, CI/PR, reset, or delegate must stay idle: {state_calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn reconcile_local_antigravity_agents_ends_exited_standalone_sessions_without_false_positives()
+ {
+    use board::process_identity::ProcessIdentity;
+    use board::state::{
+        AntigravityPidAgent, load_antigravity_pid_agent, save_antigravity_pid_agent,
+    };
+
+    let now = at() + chrono::Duration::minutes(2);
+    let mut e = env();
+    let home = board::config::Home::at(e._dir.path().join("home"));
+
+    let proc_id = |tag: &str| ProcessIdentity {
+        boot_session: "boot-1".to_owned(),
+        start_time: format!("Thu Dec 25 00:00:{tag} 2026"),
+        executable: Some("agy".to_owned()),
+        argv_fingerprint: Some(format!("fp-{tag}")),
+    };
+    let save_pid = |pid: u32, agent: &str, tag: &str| {
+        save_antigravity_pid_agent(
+            &home,
+            pid,
+            &AntigravityPidAgent {
+                agent: agent.parse().unwrap(),
+                at: now - chrono::Duration::minutes(1),
+                process: Some(proc_id(tag)),
+            },
+        )
+        .unwrap();
+    };
+
+    // 1. Exited standalone idle session -> must flip idle -> ended and clean up PID file.
+    let exited_idle = "antigravity:conv-exited-idle";
+    save_pid(1001, exited_idle, "01");
+    // 2. Live standalone idle session (waiting on user) -> must stay idle, PID file kept.
+    let live_idle = "antigravity:conv-live-idle";
+    save_pid(1002, live_idle, "02");
+    // 3. Resumed session with old exited PID + new live PID -> must stay idle, dead PID cleaned.
+    let resumed_dual = "antigravity:conv-resumed-dual";
+    save_pid(1003, resumed_dual, "03");
+    save_pid(1004, resumed_dual, "04");
+    // 4. Exited session waiting on future usage-limit reset -> must stay idle, PID file kept.
+    let paused_exited = "antigravity:conv-paused-exited";
+    save_pid(1005, paused_exited, "05");
+    // 5. Exited session seen 2s ago (within 5s exit grace) -> deferred, PID file kept.
+    let fresh_exited = "antigravity:conv-fresh-exited";
+    save_pid(1006, fresh_exited, "06");
+    // 6. Exited session already ended on server -> no POST /state, stale PID file cleaned.
+    let already_ended = "antigravity:conv-already-ended";
+    save_pid(1007, already_ended, "07");
+
+    let make_agy = |id: &str, state: AgentState, ago_secs: i64, paused_until: Option<Timestamp>| {
+        let mut a = agent_fixture(id, DEVICE, state);
+        a.runtime = Runtime::Antigravity;
+        a.last_seen = now - chrono::Duration::seconds(ago_secs);
+        a.paused_until = paused_until;
+        a
+    };
+    let agents = vec![
+        make_agy(exited_idle, AgentState::Idle, 60, None),
+        make_agy(live_idle, AgentState::Idle, 60, None),
+        make_agy(resumed_dual, AgentState::Idle, 60, None),
+        make_agy(
+            paused_exited,
+            AgentState::Idle,
+            60,
+            Some(now + chrono::Duration::hours(2)),
+        ),
+        make_agy(fresh_exited, AgentState::Idle, 2, None),
+        make_agy(already_ended, AgentState::Ended, 60, None),
+    ];
+    e.stub.on("GET /v1/agents", agents);
+    for id in [
+        exited_idle,
+        live_idle,
+        resumed_dual,
+        paused_exited,
+        fresh_exited,
+        already_ended,
+    ] {
+        e.stub.on(
+            &format!("POST /v1/agents/{}/state", enc(id)),
+            agent_fixture(id, DEVICE, AgentState::Ended),
+        );
+    }
+
+    // PIDs 1002 and 1004 are alive; all others have exited.
+    let synced = e
+        .daemon
+        .reconcile_local_antigravity_agents_with(now, |pid, _| !matches!(pid, 1002 | 1004))
+        .await;
+    assert_eq!(synced, 1);
+
+    let state_calls: Vec<(String, Option<String>)> = e
+        .stub
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "POST" && r.path.ends_with("/state"))
+        .map(|r| {
+            (
+                r.path,
+                r.body
+                    .get("state")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned),
+            )
+        })
+        .collect();
+    assert_eq!(
+        state_calls,
+        vec![(
+            format!("/v1/agents/{}/state", enc(exited_idle)),
+            Some("ended".to_owned()),
+        )],
+        "only the exited idle standalone Antigravity session should be ended: {state_calls:?}"
+    );
+
+    assert_eq!(load_antigravity_pid_agent(&home, 1001), None);
+    assert!(load_antigravity_pid_agent(&home, 1002).is_some());
+    assert_eq!(load_antigravity_pid_agent(&home, 1003), None);
+    assert!(load_antigravity_pid_agent(&home, 1004).is_some());
+    assert!(load_antigravity_pid_agent(&home, 1005).is_some());
+    assert!(load_antigravity_pid_agent(&home, 1006).is_some());
+    assert_eq!(load_antigravity_pid_agent(&home, 1007), None);
 }

@@ -1291,3 +1291,259 @@ async fn stop_record_adds_note_to_each_doing_task_with_time_cause_link_and_closi
         .await;
     assert_eq!(detail["notes"].as_array().unwrap().len(), 3);
 }
+
+#[tokio::test]
+async fn end_unseen_ends_abandoned_idle_antigravity_sessions_with_guards_and_revival() {
+    let t = T::new();
+    t.board("factory", &[REPO]).await;
+
+    let agy_standalone = "antigravity:abandoned-standalone";
+    let agy_t3 = "t3:abandoned-agy-t3";
+    let claude_idle = "t3:claude-idle";
+    let agy_paused = "antigravity:paused-reset";
+    let agy_parent = "t3:agy-parent";
+    let agy_child = "t3:agy-child";
+    let agy_coord = "t3:agy-coord";
+    let agy_judge = "antigravity:agy-judge";
+
+    for id in [
+        agy_standalone,
+        agy_t3,
+        agy_paused,
+        agy_parent,
+        agy_coord,
+        agy_judge,
+    ] {
+        t.register_as(id, "antigravity", Some(REPO), Some("main"))
+            .await;
+    }
+    t.register(claude_idle, Some(REPO), Some("main")).await;
+    let delegated_child = json!({
+        "id": agy_child,
+        "runtime": "antigravity",
+        "device": "mac",
+        "repo": REPO,
+        "branch": "main",
+        "native_ids": { "t3_thread": "agy-child", "t3_parent": "agy-parent" },
+    });
+    t.ok(
+        "POST",
+        "/v1/agents",
+        Some(agy_child),
+        Some(delegated_child.clone()),
+    )
+    .await;
+
+    // Lease on standalone Antigravity session to verify lease release on idle -> ended.
+    t.ok(
+        "POST",
+        "/v1/leases",
+        Some(agy_standalone),
+        Some(json!({ "agent": agy_standalone, "repo": REPO, "globs": ["src/agy.rs"] })),
+    )
+    .await;
+    // Live managed review run on agy_judge; renewed at 61m so its 24h lease is still active at 24h1m.
+    let task_id = t.task(claude_idle, "factory", "Review target").await;
+    let judge_run_id = t
+        .ok(
+            "POST",
+            "/v1/runs",
+            None,
+            Some(json!({
+                "task_id": task_id,
+                "board": "factory",
+                "kind": "review",
+                "origin": "managed",
+                "device": "mac",
+                "runner": "acp",
+                "agent_id": agy_judge,
+                "state": "running",
+                "lease_expires_at": super::iso(t.state.now() + TimeDelta::hours(24)),
+            })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Mark sessions idle (Stop hook fired; Antigravity has no SessionEnd).
+    for id in [
+        agy_standalone,
+        agy_t3,
+        claude_idle,
+        agy_parent,
+        agy_coord,
+        agy_judge,
+    ] {
+        t.ok(
+            "POST",
+            &format!("/v1/agents/{}/state", id.replace(':', "%3A")),
+            Some(id),
+            Some(json!({ "state": "idle" })),
+        )
+        .await;
+    }
+    let reset = t.state.now() + TimeDelta::hours(30);
+    t.ok(
+        "POST",
+        &format!("/v1/agents/{}/state", agy_paused.replace(':', "%3A")),
+        Some(agy_paused),
+        Some(json!({ "state": "paused", "paused_until": reset })),
+    )
+    .await;
+    // Also test an idle row that retains a future paused_until.
+    t.exec(&format!(
+        "UPDATE agents SET state = 'idle' WHERE id = '{agy_paused}'"
+    ));
+    // Live coordinator lease on agy_coord (set after `set_state(idle)`, which refreshes the
+    // lease to the default 45m TTL).
+    let coord_until = (t.state.now() + TimeDelta::hours(30)).timestamp_millis();
+    t.exec(&format!(
+        "UPDATE boards SET coordinator = '{agy_coord}', coordinator_device = 'mac', \
+         coordinator_expires_at = {coord_until} WHERE slug = 'factory'"
+    ));
+    let idle_since = t.state.now();
+
+    // Past owner_left_secs (61m): idle Antigravity sessions waiting on user/CI stay idle!
+    t.advance(TimeDelta::minutes(61));
+    // Renew managed review run lease (without touching agy_judge's last_seen) so it outlives 24h1m.
+    t.ok(
+        "PATCH",
+        &format!("/v1/runs/{judge_run_id}"),
+        None,
+        Some(json!({ "lease_expires_at": super::iso(t.state.now() + TimeDelta::hours(24)) })),
+    )
+    .await;
+    t.ok(
+        "POST",
+        "/v1/agents",
+        Some(agy_child),
+        Some(delegated_child.clone()),
+    )
+    .await;
+    assert_eq!(t.end_unseen(), 0);
+    for id in [
+        agy_standalone,
+        agy_t3,
+        claude_idle,
+        agy_paused,
+        agy_parent,
+        agy_coord,
+        agy_judge,
+    ] {
+        assert_eq!(t.state_of(id), "idle", "{id} must stay idle at 61m");
+    }
+
+    // Past owner_stale_after_secs (24h total): abandoned idle Antigravity sessions end,
+    // while claude_idle and all guarded Antigravity sessions stay idle.
+    t.advance(TimeDelta::hours(23));
+    t.ok("POST", "/v1/agents", Some(agy_child), Some(delegated_child))
+        .await;
+    let ended_count = t.end_unseen();
+    assert_eq!(t.state_of(agy_standalone), "ended");
+    assert_eq!(t.state_of(agy_t3), "ended");
+    assert_eq!(t.state_of(claude_idle), "idle");
+    assert_eq!(t.state_of(agy_paused), "idle");
+    assert_eq!(t.state_of(agy_parent), "idle");
+    assert_eq!(t.state_of(agy_coord), "idle");
+    assert_eq!(t.state_of(agy_judge), "idle");
+    assert_eq!(ended_count, 2);
+
+    // Leases released, interactive run closed, last_seen preserved, and event records `from: "idle"`.
+    assert_eq!(
+        t.count(&format!(
+            "SELECT COUNT(*) FROM leases WHERE agent = '{agy_standalone}'"
+        )),
+        0
+    );
+    assert_eq!(
+        t.count(&format!(
+            "SELECT COUNT(*) FROM runs WHERE agent_id = '{agy_standalone}' \
+             AND origin = 'interactive' AND state NOT IN ('succeeded', 'failed', 'cancelled', 'orphaned')"
+        )),
+        0
+    );
+    let standalone_agent = t
+        .ok(
+            "GET",
+            &format!("/v1/agents/{}", agy_standalone.replace(':', "%3A")),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(standalone_agent["last_seen"], json!(idle_since));
+    let ended_events: Vec<serde_json::Value> = t
+        .strings(&format!(
+            "SELECT payload FROM events WHERE type = 'agent_state_changed' \
+             AND actor = '{agy_standalone}' ORDER BY seq"
+        ))
+        .iter()
+        .map(|p| serde_json::from_str(p).unwrap())
+        .collect();
+    assert_eq!(
+        ended_events.last().unwrap(),
+        &json!({
+            "from": "idle",
+            "to": "ended",
+            "paused_until": null,
+            "unseen_since": idle_since,
+        })
+    );
+
+    // GET /v1/agents?board=factory&state=idle vs state=ended (backing `board status`).
+    let idle_list = t
+        .ok("GET", "/v1/agents?board=factory&state=idle", None, None)
+        .await;
+    let idle_ids: Vec<&str> = idle_list
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|a| a["id"].as_str())
+        .collect();
+    assert!(!idle_ids.contains(&agy_standalone), "{idle_ids:?}");
+    assert!(!idle_ids.contains(&agy_t3), "{idle_ids:?}");
+    assert!(idle_ids.contains(&claude_idle), "{idle_ids:?}");
+
+    let ended_list = t
+        .ok("GET", "/v1/agents?board=factory&state=ended", None, None)
+        .await;
+    let ended_ids: Vec<&str> = ended_list
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|a| a["id"].as_str())
+        .collect();
+    assert!(ended_ids.contains(&agy_standalone), "{ended_ids:?}");
+    assert!(ended_ids.contains(&agy_t3), "{ended_ids:?}");
+
+    // Resumed sessions revive to `running` on their next call (touch_agent or re-register).
+    t.task(agy_standalone, "factory", "Resumed standalone")
+        .await;
+    assert_eq!(t.state_of(agy_standalone), "running");
+    t.register_as(agy_t3, "antigravity", Some(REPO), Some("main"))
+        .await;
+    assert_eq!(t.state_of(agy_t3), "running");
+
+    // Once guards clear (child unseen past owner_left_secs, reset passed, coordinator lease
+    // lapsed, managed review run finished), the guarded idle Antigravity sessions end too.
+    t.ok(
+        "PATCH",
+        &format!("/v1/runs/{judge_run_id}"),
+        None,
+        Some(json!({ "state": "succeeded" })),
+    )
+    .await;
+    t.advance(TimeDelta::hours(7));
+    // Re-keep revived sessions fresh so we assert strictly on the previously guarded ones.
+    t.register_as(agy_standalone, "antigravity", Some(REPO), Some("main"))
+        .await;
+    t.register_as(agy_t3, "antigravity", Some(REPO), Some("main"))
+        .await;
+    // agy_child (running unseen 7h), agy_paused (reset passed), agy_parent (child no longer at
+    // work), agy_coord (lease expired at 30h), agy_judge (managed run succeeded) all end.
+    assert_eq!(t.end_unseen(), 5);
+    for id in [agy_child, agy_paused, agy_parent, agy_coord, agy_judge] {
+        assert_eq!(t.state_of(id), "ended", "{id} should end once guard clears");
+    }
+    assert_eq!(t.state_of(claude_idle), "idle");
+}

@@ -232,6 +232,9 @@ impl T3 for WorktreeFakeT3 {
             id.clone(),
             ThreadInfo {
                 archived: false,
+                settled: false,
+                pending_requests: 0,
+                has_open_pr: false,
                 runtime: Runtime::Claude,
                 worktree: wt_path.clone(),
                 runs: Some(1),
@@ -826,6 +829,9 @@ async fn push_dispatch_keeps_worktree_used_by_another_live_t3_thread() {
         other_thread,
         ThreadInfo {
             archived: false,
+            settled: false,
+            pending_requests: 0,
+            has_open_pr: false,
             runtime: Runtime::Claude,
             worktree: Some(wt1_path.clone()),
             runs: Some(1),

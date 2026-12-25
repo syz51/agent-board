@@ -535,6 +535,9 @@ pub fn read_t3_thread_status(db_path: &Path, thread_id: &str) -> T3DbThreadLooku
     };
     T3DbThreadLookup::Found(crate::t3::ThreadInfo {
         archived: archived_at.is_some(),
+        settled: false,
+        pending_requests: 0,
+        has_open_pr: false,
         runtime,
         worktree: worktree_path.filter(|p| !p.is_empty()).map(PathBuf::from),
         runs: u64::try_from(total_runs).ok(),
@@ -2308,6 +2311,9 @@ mod tests {
             "thread:demo:1".to_owned(),
             ThreadInfo {
                 archived: false,
+                settled: false,
+                pending_requests: 0,
+                has_open_pr: false,
                 runtime: Runtime::Antigravity,
                 worktree: None,
                 runs: Some(2),
@@ -3416,6 +3422,9 @@ mod tests {
             read_t3_thread_status(&db_path, "thr-busy"),
             T3DbThreadLookup::Found(crate::t3::ThreadInfo {
                 archived: false,
+                settled: false,
+                pending_requests: 0,
+                has_open_pr: false,
                 runtime: Runtime::Antigravity,
                 worktree: Some(PathBuf::from("/tmp/wt-1")),
                 runs: Some(2),
@@ -3426,6 +3435,9 @@ mod tests {
             read_t3_thread_status(&db_path, "thr-idle"),
             T3DbThreadLookup::Found(crate::t3::ThreadInfo {
                 archived: false,
+                settled: false,
+                pending_requests: 0,
+                has_open_pr: false,
                 runtime: Runtime::Claude,
                 worktree: None,
                 runs: Some(1),
@@ -3436,6 +3448,9 @@ mod tests {
             read_t3_thread_status(&db_path, "thr-arch"),
             T3DbThreadLookup::Found(crate::t3::ThreadInfo {
                 archived: true,
+                settled: false,
+                pending_requests: 0,
+                has_open_pr: false,
                 runtime: Runtime::Codex,
                 worktree: None,
                 runs: Some(1),
