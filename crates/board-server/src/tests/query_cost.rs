@@ -774,7 +774,7 @@ async fn goal_review_times_and_prune_run_events_use_targeted_indexes() {
 async fn dispatch_and_terminal_run_queries_use_migration_0045_indexes() {
     use crate::ops::dispatch::{
         LATEST_BOARD_CURATE_TIMES_SQL, LATEST_BOARD_GOAL_REVIEW_TIMES_SQL,
-        LATEST_BOARD_SUCCEEDED_RUN_SQL,
+        LATEST_BOARD_SUCCEEDED_RUN_SQL, LATEST_SUCCEEDED_CURATE_RUN_SQL,
     };
     use crate::ops::runs::TERMINAL_RUN_EVENT_SEQ_SQL;
 
@@ -806,6 +806,7 @@ async fn dispatch_and_terminal_run_queries_use_migration_0045_indexes() {
         LATEST_BOARD_CURATE_TIMES_SQL,
         LATEST_BOARD_GOAL_REVIEW_TIMES_SQL,
         LATEST_BOARD_SUCCEEDED_RUN_SQL,
+        LATEST_SUCCEEDED_CURATE_RUN_SQL,
     ] {
         let p = plan(&t, sql);
         assert!(
