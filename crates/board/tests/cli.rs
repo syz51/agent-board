@@ -2391,7 +2391,7 @@ fn help_names_the_json_shape_and_sends_nothing() {
         ),
         (
             &["show", "--help"],
-            "Print JSON instead of text: {task: {id, title, status, ...}, notes, evidence, blocks, children, child_tasks?, history, handles?}",
+            "Print JSON instead of text: one id: {task: {id, title, status, ...}, notes, evidence, blocks, children, child_tasks?, history, handles?} (task fields are under .task); several ids or --list: {tasks: [{task, notes, ...}], not_shown: [{id, reason}]}",
         ),
         (
             &["--json", "errors", "--help"],
@@ -3392,6 +3392,108 @@ fn show_reads_several_tasks_in_one_call_in_a_compact_form() {
         "{}",
         stderr(&out)
     );
+}
+
+#[test]
+fn show_json_list_prints_uniform_shape_for_one_or_many_ids() {
+    let e = env();
+    let d12 = TaskDetail {
+        task: task_fixture("factory-12", "First task"),
+        notes: vec![],
+        evidence: vec![],
+        blocks: vec![],
+        children: vec![],
+        child_tasks: vec![],
+        history: vec![],
+        handles: std::collections::BTreeMap::new(),
+        asks: vec![],
+    };
+    let d13 = TaskDetail {
+        task: task_fixture("factory-13", "Second task"),
+        notes: vec![],
+        evidence: vec![],
+        blocks: vec![],
+        children: vec![],
+        child_tasks: vec![],
+        history: vec![],
+        handles: std::collections::BTreeMap::new(),
+        asks: vec![],
+    };
+    e.stub.on("GET /v1/tasks/factory-12", &d12);
+    e.stub.on("GET /v1/tasks/factory-13", &d13);
+    e.stub.on_status(
+        "GET /v1/tasks/factory-99",
+        404,
+        serde_json::json!({ "error": "not_found", "message": "task factory-99 does not exist" }),
+    );
+
+    // `--list` without `--json` is refused before any HTTP request.
+    let out = e.run(&["show", "factory-12", "--list"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("pass --json"), "{}", stderr(&out));
+    assert!(
+        e.stub.requests().is_empty(),
+        "refused --list sent a request"
+    );
+
+    // Default single-id `--json` keeps the single-task shape unchanged.
+    let out = e.run(&["show", "factory-12", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let single: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(single["task"]["id"], "factory-12");
+    assert!(single.get("tasks").is_none(), "{single}");
+    assert!(single.get("not_shown").is_none(), "{single}");
+
+    // `--list` with one id wraps it in `{tasks, not_shown}` with the exact same TaskDetail.
+    for args in [
+        &["show", "factory-12", "--json", "--list"][..],
+        &["--json", "show", "--list", "factory-12"][..],
+        &["show", "factory-12", "factory-12", "--json", "--list"][..],
+    ] {
+        let out = e.run(args);
+        assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+        let shown: Value = serde_json::from_str(&stdout(&out)).unwrap();
+        assert_eq!(
+            shown["tasks"],
+            serde_json::json!([single]),
+            "{args:?}: {shown}"
+        );
+        assert_eq!(
+            shown["not_shown"],
+            serde_json::json!([]),
+            "{args:?}: {shown}"
+        );
+        assert!(shown.get("task").is_none(), "{args:?}: {shown}");
+    }
+
+    // `--list` with several ids (including a missing one) keeps the multi-id `{tasks, not_shown}` shape.
+    let out = e.run(&[
+        "show",
+        "factory-13",
+        "factory-99",
+        "factory-12",
+        "--json",
+        "--list",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let shown: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let details: Vec<TaskDetail> = serde_json::from_value(shown["tasks"].clone()).unwrap();
+    assert_eq!(details.len(), 2);
+    assert_eq!(details[0].task.id.as_str(), "factory-13");
+    assert_eq!(details[1].task.id.as_str(), "factory-12");
+    assert_eq!(shown["not_shown"][0]["id"], "factory-99");
+    assert!(
+        shown["not_shown"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("does not exist"),
+        "{shown}"
+    );
+
+    // One missing id with `--list` fails non-zero, matching all-missing multi-id.
+    let out = e.run(&["show", "factory-99", "--json", "--list"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("does not exist"), "{}", stderr(&out));
 }
 
 #[test]

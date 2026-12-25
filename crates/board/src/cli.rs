@@ -61,7 +61,7 @@ const JSON_SHAPES: &[(&str, &str)] = &[
     ),
     (
         "show",
-        "{task: {id, title, status, ...}, notes, evidence, blocks, children, child_tasks?, history, handles?} (task fields are under .task; multiple ids print {tasks, not_shown})",
+        "one id: {task: {id, title, status, ...}, notes, evidence, blocks, children, child_tasks?, history, handles?} (task fields are under .task); several ids or --list: {tasks: [{task, notes, ...}], not_shown: [{id, reason}]}",
     ),
     ("add", "the task object {id, status, owner, ...}"),
     ("claim", "the task object {id, status, owner, ...}"),
@@ -289,6 +289,9 @@ pub enum Command {
         /// a time, or a duration back such as 2h.
         #[arg(long)]
         since: Option<String>,
+        /// With `--json`, always print `{tasks, not_shown}` even for one id.
+        #[arg(long)]
+        list: bool,
     },
     /// Add a task.
     Add(AddArgs),
@@ -2261,11 +2264,21 @@ async fn dispatch(cli: Cli) -> Result<()> {
             board: _,
             detailed,
             since,
+            list,
         } => {
+            if list && !json {
+                bail!(
+                    "--list forces the --json list shape ({{tasks, not_shown}}): pass --json with it"
+                );
+            }
             let since = since
                 .map(|s| ops::show_since(&s, chrono::Utc::now()))
                 .transpose()?;
-            ops::tasks_show(&ctx()?, &ids, detailed, since).await?
+            let mut out = ops::tasks_show(&ctx()?, &ids, detailed, since).await?;
+            if list && single_unique_id(&ids) {
+                out.json = serde_json::json!({ "tasks": [out.json], "not_shown": [] });
+            }
+            out
         }
         Command::Add(a) => {
             let blockers = a.parsed_blockers()?;
@@ -2745,6 +2758,13 @@ async fn dispatch(cli: Cli) -> Result<()> {
         println!("{}", out.text);
     }
     Ok(())
+}
+
+/// True when `ids` collapses to a single unique task id, matching `ops::tasks_show`'s
+/// single-task branch.
+fn single_unique_id(ids: &[TaskId]) -> bool {
+    ids.first()
+        .is_some_and(|first| ids.iter().all(|id| id == first))
 }
 
 /// A `--reserve` value: a percent, or `off` (`None`).
