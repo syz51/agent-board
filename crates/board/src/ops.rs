@@ -267,10 +267,12 @@ fn resolve_registration_runtime(config: &Config, agent: &AgentId) -> Runtime {
         AgentSource::Herder => Runtime::Herder,
         AgentSource::T3 => crate::hook::t3_state_db_path(config)
             .and_then(|db_path| {
-                match crate::runner::read_t3_thread_status(&db_path, agent.native()) {
-                    crate::runner::T3DbThreadLookup::Found(info) => Some(info.runtime),
-                    crate::runner::T3DbThreadLookup::Deleted
-                    | crate::runner::T3DbThreadLookup::Unavailable => None,
+                match crate::interactive_host::t3::read_t3_thread_status(&db_path, agent.native()) {
+                    crate::interactive_host::t3::T3DbThreadLookup::Found(info) => {
+                        Some(info.runtime)
+                    }
+                    crate::interactive_host::t3::T3DbThreadLookup::Deleted
+                    | crate::interactive_host::t3::T3DbThreadLookup::Unavailable => None,
                 }
             })
             .unwrap_or(Runtime::Claude),

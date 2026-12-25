@@ -319,395 +319,8 @@ impl From<board_proto::TokenUsage> for RunTokenUsage {
     }
 }
 
-/// Default path of T3 Code's SQLite state database (`~/.t3/userdata/statev2.sqlite`).
-pub fn default_t3_state_db_path() -> Option<PathBuf> {
-    dirs::home_dir().map(|home| home.join(".t3").join("userdata").join("statev2.sqlite"))
-}
-
-/// Maximum ancestor hops walked when checking whether a T3 child thread descends from a
-/// scheduled-task thread.
-const T3_SCHEDULED_ANCESTOR_MAX_VISITS: usize = 8;
-
-/// Strictly read-only lookup checking whether `thread_id` (or an ancestor via T3's
-/// `lineage.rootThreadId`, `lineage.parentThreadId`, or `delegatedFrom.threadId`) belongs
-/// to a T3 Code scheduled task in `statev2.sqlite`:
-/// - a thread bound in `scheduled_tasks.thread_id` or `scheduled_tasks.pending_outcome_thread_id`,
-/// - a thread containing a `user_message` turn item dispatched by a scheduled task
-///   (`scheduledTaskId` in `payload_json` or `scheduled-task-message` `turn_item_id`,
-///   covering `new_thread` runs as well as bound threads), or
-/// - a delegated/subagent descendant whose ancestor chain matches either check.
-///
-/// Fails closed (`false`) if the database is absent, unreadable, or lacks those tables.
-pub fn is_t3_scheduled_thread(db_path: &Path, thread_id: &str) -> bool {
-    let tid = thread_id.trim();
-    if tid.is_empty() || !db_path.is_file() {
-        return false;
-    }
-    let Ok(conn) = Connection::open_with_flags(
-        db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) else {
-        return false;
-    };
-    let _ = conn.busy_timeout(Duration::from_millis(50));
-    let _ = conn.execute_batch("PRAGMA query_only = ON;");
-
-    let mut queue = std::collections::VecDeque::from([tid.to_owned()]);
-    let mut visited = std::collections::HashSet::from([tid.to_owned()]);
-    let mut checks = 0usize;
-
-    while let Some(current) = queue.pop_front() {
-        checks += 1;
-        if checks > T3_SCHEDULED_ANCESTOR_MAX_VISITS {
-            break;
-        }
-        if thread_has_scheduled_origin(&conn, &current) {
-            return true;
-        }
-        let ancestors: Option<(Option<String>, Option<String>, Option<String>)> = conn
-            .prepare(
-                "SELECT json_extract(payload_json, '$.lineage.rootThreadId'), \
-                        json_extract(payload_json, '$.lineage.parentThreadId'), \
-                        json_extract(payload_json, '$.delegatedFrom.threadId') \
-                 FROM orchestration_v2_projection_threads \
-                 WHERE thread_id = ?1 AND json_valid(payload_json) LIMIT 1",
-            )
-            .ok()
-            .and_then(|mut stmt| {
-                stmt.query_row([current.as_str()], |row| {
-                    Ok((
-                        row.get::<_, Option<String>>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                    ))
-                })
-                .ok()
-            });
-        if let Some((root, parent, delegated_from)) = ancestors {
-            for next in [root, parent, delegated_from].into_iter().flatten() {
-                let next = next.trim();
-                if !next.is_empty() && visited.insert(next.to_owned()) {
-                    queue.push_back(next.to_owned());
-                }
-            }
-        }
-    }
-    false
-}
-
-fn thread_has_scheduled_origin(conn: &Connection, thread_id: &str) -> bool {
-    let bound = conn
-        .prepare("SELECT 1 FROM scheduled_tasks WHERE thread_id = ?1 LIMIT 1")
-        .ok()
-        .and_then(|mut stmt| stmt.query_row([thread_id], |_| Ok(true)).ok())
-        .unwrap_or(false);
-    if bound {
-        return true;
-    }
-    let pending = conn
-        .prepare("SELECT 1 FROM scheduled_tasks WHERE pending_outcome_thread_id = ?1 LIMIT 1")
-        .ok()
-        .and_then(|mut stmt| stmt.query_row([thread_id], |_| Ok(true)).ok())
-        .unwrap_or(false);
-    if pending {
-        return true;
-    }
-    conn.prepare(
-        "SELECT 1 FROM orchestration_v2_projection_turn_items \
-         WHERE thread_id = ?1 AND type = 'user_message' \
-           AND (turn_item_id LIKE 'turn-item:message:scheduled-task-message:%' \
-                OR turn_item_id LIKE 'turn-item:message:scheduled-task-message%3A%' \
-                OR (json_valid(payload_json) \
-                    AND json_extract(payload_json, '$.scheduledTaskId') IS NOT NULL)) \
-         LIMIT 1",
-    )
-    .ok()
-    .and_then(|mut stmt| stmt.query_row([thread_id], |_| Ok(true)).ok())
-    .unwrap_or(false)
-}
-
-/// Result of a strictly read-only lookup of a T3 thread's status in `statev2.sqlite`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum T3DbThreadLookup {
-    /// The thread row exists and is not deleted.
-    Found(crate::t3::ThreadInfo),
-    /// The thread row exists and has `deleted_at IS NOT NULL`.
-    Deleted,
-    /// The database is absent/unreadable, lacks the tables, or does not contain this thread.
-    Unavailable,
-}
-
-/// Strictly read-only lookup of a T3 thread's live projection status (`archived`, `worktree`,
-/// `runs`, `busy`) from T3 Code's `statev2.sqlite`.
-///
-/// Opens strictly read-only with a short busy timeout so hooks can verify a local thread is
-/// not busy in <2ms without spawning the `t3` CLI. Returns [`T3DbThreadLookup::Unavailable`]
-/// if the database is absent, unreadable, lacks the projection tables, or does not contain
-/// `thread_id`.
-pub fn read_t3_thread_status(db_path: &Path, thread_id: &str) -> T3DbThreadLookup {
-    let tid = thread_id.trim();
-    if tid.is_empty() || !db_path.is_file() {
-        return T3DbThreadLookup::Unavailable;
-    }
-    let Ok(conn) = Connection::open_with_flags(
-        db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) else {
-        return T3DbThreadLookup::Unavailable;
-    };
-    let _ = conn.busy_timeout(Duration::from_millis(50));
-    let _ = conn.execute_batch("PRAGMA query_only = ON;");
-
-    struct ThreadRow {
-        archived_at: Option<String>,
-        deleted_at: Option<String>,
-        provider_instance_id: Option<String>,
-        default_provider: Option<String>,
-        worktree_path: Option<String>,
-    }
-
-    let row = conn
-        .prepare(
-            "SELECT archived_at, deleted_at, provider_instance_id, default_provider, \
-                    CASE WHEN json_valid(payload_json) \
-                         THEN json_extract(payload_json, '$.worktreePath') END \
-             FROM orchestration_v2_projection_threads \
-             WHERE thread_id = ?1 LIMIT 1",
-        )
-        .ok()
-        .and_then(|mut stmt| {
-            stmt.query_row([tid], |r| {
-                Ok(ThreadRow {
-                    archived_at: r.get(0)?,
-                    deleted_at: r.get(1)?,
-                    provider_instance_id: r.get(2)?,
-                    default_provider: r.get(3)?,
-                    worktree_path: r.get(4)?,
-                })
-            })
-            .ok()
-        });
-    let Some(ThreadRow {
-        archived_at,
-        deleted_at,
-        provider_instance_id,
-        default_provider,
-        worktree_path,
-    }) = row
-    else {
-        return T3DbThreadLookup::Unavailable;
-    };
-    if deleted_at.is_some() {
-        return T3DbThreadLookup::Deleted;
-    }
-    let Some((total_runs, active_runs)): Option<(i64, i64)> = conn
-        .prepare(
-            "SELECT COUNT(*), \
-                    COALESCE(SUM(CASE WHEN status IN ('queued','preparing','starting','running','waiting') \
-                                      THEN 1 ELSE 0 END), 0) \
-             FROM orchestration_v2_projection_runs \
-             WHERE thread_id = ?1",
-        )
-        .ok()
-        .and_then(|mut stmt| stmt.query_row([tid], |r| Ok((r.get(0)?, r.get(1)?))).ok())
-    else {
-        return T3DbThreadLookup::Unavailable;
-    };
-    let provider = provider_instance_id
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .or(default_provider.as_deref())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let runtime = if provider.contains("codex") {
-        Runtime::Codex
-    } else if provider.contains("antigravity") {
-        Runtime::Antigravity
-    } else if provider.contains("opencode") {
-        Runtime::Opencode
-    } else {
-        Runtime::Claude
-    };
-    T3DbThreadLookup::Found(crate::t3::ThreadInfo {
-        archived: archived_at.is_some(),
-        settled: false,
-        pending_requests: 0,
-        has_open_pr: false,
-        has_watched_pr: false,
-        runtime,
-        worktree: worktree_path.filter(|p| !p.is_empty()).map(PathBuf::from),
-        runs: u64::try_from(total_runs).ok(),
-        busy: active_runs > 0,
-    })
-}
-
-/// Slack applied to `[since, until]` when matching T3 provider turn timestamps to a run window.
-const T3_TURN_WINDOW_SLACK_SECS: i64 = 60;
-
-/// Best-effort read-only lookup summing `turnTokenUsage.{inputTokens, cachedInputTokens,
-/// outputTokens, reasoningTokens}` across all provider turns for `thread_id` in T3 Code's
-/// `orchestration_v2_projection_provider_turns` table.
-///
-/// Opens strictly read-only with a short busy timeout so it never creates a database,
-/// mutates T3 state, or blocks run completion when T3's DB is absent or locked.
-pub fn read_t3_thread_token_usage(db_path: &Path, thread_id: &str) -> Option<RunTokenUsage> {
-    read_t3_thread_token_usage_window(db_path, thread_id, None, None)
-}
-
-/// Like [`read_t3_thread_token_usage`], optionally scoping summed turns to those overlapping
-/// `[since - 60s, until + 60s]` when the T3 projection table records `started_at` /
-/// `completed_at` timestamps (preventing sequential runs on one resumed thread from
-/// double-counting earlier runs). Falls back gracefully if timestamp columns are absent.
-pub fn read_t3_thread_token_usage_window(
-    db_path: &Path,
-    thread_id: &str,
-    since: Option<Timestamp>,
-    until: Option<Timestamp>,
-) -> Option<RunTokenUsage> {
-    if thread_id.trim().is_empty() || !db_path.is_file() {
-        return None;
-    }
-    let conn = Connection::open_with_flags(
-        db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .ok()?;
-    let _ = conn.busy_timeout(Duration::from_millis(250));
-    let _ = conn.execute_batch("PRAGMA query_only = ON;");
-
-    let rows_data: Vec<(String, Option<String>, Option<String>)> = if since.is_some()
-        || until.is_some()
-    {
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT payload_json, started_at, completed_at \
-             FROM orchestration_v2_projection_provider_turns WHERE thread_id = ?1",
-        ) {
-            stmt.query_map([thread_id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                ))
-            })
-            .ok()?
-            .flatten()
-            .collect()
-        } else {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT payload_json FROM orchestration_v2_projection_provider_turns WHERE thread_id = ?1",
-                )
-                .ok()?;
-            stmt.query_map([thread_id], |row| {
-                Ok((row.get::<_, String>(0)?, None, None))
-            })
-            .ok()?
-            .flatten()
-            .collect()
-        }
-    } else {
-        let mut stmt = conn
-            .prepare(
-                "SELECT payload_json FROM orchestration_v2_projection_provider_turns WHERE thread_id = ?1",
-            )
-            .ok()?;
-        stmt.query_map([thread_id], |row| {
-            Ok((row.get::<_, String>(0)?, None, None))
-        })
-        .ok()?
-        .flatten()
-        .collect()
-    };
-
-    let slack = chrono::TimeDelta::seconds(T3_TURN_WINDOW_SLACK_SECS);
-    let mut other_total = RunTokenUsage::default();
-    let mut antigravity_convs: BTreeMap<String, (RunTokenUsage, bool)> = BTreeMap::new();
-    for (payload, started_at, completed_at) in rows_data {
-        if since.is_some() || until.is_some() {
-            let started_ts = started_at
-                .as_deref()
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                .map(|dt| dt.to_utc());
-            let completed_ts = completed_at
-                .as_deref()
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                .map(|dt| dt.to_utc());
-            let turn_start = started_ts.or(completed_ts);
-            let turn_end = completed_ts.or(started_ts);
-            // Interval overlap: include turns that started before the run ended and
-            // completed after the run started (even if a turn finished after orphaning).
-            if let Some(s) = since
-                && turn_end.is_some_and(|e| e < s - slack)
-            {
-                continue;
-            }
-            if let Some(u) = until
-                && turn_start.is_some_and(|st| st > u + slack)
-            {
-                continue;
-            }
-        }
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(&payload) else {
-            continue;
-        };
-        let turn_usage = val
-            .get("turnTokenUsage")
-            .map(|usage| RunTokenUsage {
-                tokens_in: usage
-                    .get("inputTokens")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0),
-                cached_tokens: usage
-                    .get("cachedInputTokens")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0),
-                tokens_out: usage
-                    .get("outputTokens")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0),
-                reasoning_tokens: usage
-                    .get("reasoningTokens")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0),
-            })
-            .filter(RunTokenUsage::is_non_zero);
-
-        if let Some(conv_id) = antigravity_conv_id_from_turn_payload(&val) {
-            let entry = antigravity_convs
-                .entry(conv_id)
-                .or_insert_with(|| (RunTokenUsage::default(), false));
-            if let Some(u) = turn_usage {
-                entry.0.add(u);
-            } else {
-                entry.1 = true;
-            }
-        } else if let Some(u) = turn_usage {
-            other_total.add(u);
-        }
-    }
-
-    let mut total = other_total;
-    if !antigravity_convs.is_empty() {
-        let needs_fallback = antigravity_convs.values().any(|(_, missing)| *missing);
-        let search_dirs = if needs_fallback {
-            t3_antigravity_conversation_dirs(db_path)
-        } else {
-            Vec::new()
-        };
-        for (conv_id, (t3_usage, missing)) in antigravity_convs {
-            if missing
-                && let Some(conv_db) = find_antigravity_conversation_db(&search_dirs, &conv_id)
-                && let Some(db_usage) =
-                    read_antigravity_conversation_token_usage(&conv_db, since, until)
-            {
-                total.add(db_usage);
-            } else {
-                total.add(t3_usage);
-            }
-        }
-    }
-    total.is_non_zero().then_some(total)
-}
+/// Slack applied to `[since, until]` when matching Antigravity conversation timestamps to a run window.
+const TURN_WINDOW_SLACK_SECS: i64 = 60;
 
 /// Returns `true` when `conv_id` is a safe single path component (no slashes, `..`, or NUL).
 fn is_safe_conversation_id(conv_id: &str) -> bool {
@@ -716,41 +329,6 @@ fn is_safe_conversation_id(conv_id: &str) -> bool {
         && conv_id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
-
-/// Extracts the Antigravity conversation UUID from a T3 provider turn's `nativeTurnRef`
-/// (`{"driver":"antigravity","nativeId":"<conv_id>:turn:<n>"}`).
-fn antigravity_conv_id_from_turn_payload(val: &serde_json::Value) -> Option<String> {
-    let turn_ref = val.get("nativeTurnRef")?;
-    if turn_ref.get("driver").and_then(serde_json::Value::as_str) != Some("antigravity") {
-        return None;
-    }
-    let native_id = turn_ref
-        .get("nativeId")
-        .and_then(serde_json::Value::as_str)?;
-    let conv_id = native_id.split(':').next()?;
-    is_safe_conversation_id(conv_id).then(|| conv_id.to_owned())
-}
-
-/// Returns the Antigravity ACP conversation directories stored alongside a T3 Code
-/// `statev2.sqlite` (`<t3_userdata>/providers/antigravity/*/antigravity-acp/conversations`).
-pub fn t3_antigravity_conversation_dirs(t3_db_path: &Path) -> Vec<PathBuf> {
-    let Some(userdata_dir) = t3_db_path.parent() else {
-        return Vec::new();
-    };
-    let providers_dir = userdata_dir.join("providers").join("antigravity");
-    let Ok(entries) = std::fs::read_dir(&providers_dir) else {
-        return Vec::new();
-    };
-    let mut dirs = Vec::new();
-    for entry in entries.flatten() {
-        let candidate = entry.path().join("antigravity-acp").join("conversations");
-        if candidate.is_dir() {
-            dirs.push(candidate);
-        }
-    }
-    dirs.sort();
-    dirs
 }
 
 /// Default local directories where Antigravity persists per-conversation SQLite databases
@@ -768,8 +346,8 @@ pub fn default_antigravity_conversation_dirs() -> Vec<PathBuf> {
             }
         }
     }
-    if let Some(t3_db) = default_t3_state_db_path() {
-        dirs.extend(t3_antigravity_conversation_dirs(&t3_db));
+    if let Some(t3_db) = crate::interactive_host::t3::default_t3_state_db_path() {
+        dirs.extend(crate::interactive_host::t3::t3_antigravity_conversation_dirs(&t3_db));
     }
     dirs
 }
@@ -1120,7 +698,7 @@ pub fn read_antigravity_conversation_token_usage(
         }
     }
 
-    let slack = chrono::TimeDelta::seconds(T3_TURN_WINDOW_SLACK_SECS);
+    let slack = chrono::TimeDelta::seconds(TURN_WINDOW_SLACK_SECS);
     let since_ms = since.map(|s| (s - slack).timestamp_millis());
     let until_ms = until.map(|u| (u + slack).timestamp_millis());
 
@@ -1458,6 +1036,50 @@ fn window_overlap(prev: &[(String, RunEvent)], curr: &[String]) -> usize {
     0
 }
 
+/// Placeholder [`Runner`] used by a headless daemon that has neither an ACP runner nor an
+/// interactive host runner configured (e.g. deterministic-only merge/housekeeping hosts).
+/// Never registered in [`RunnerRegistry`], so it is never advertised in heartbeats or claims.
+pub struct UnconfiguredRunner;
+
+impl Runner for UnconfiguredRunner {
+    fn kind(&self) -> &'static str {
+        "none"
+    }
+
+    fn spawn<'a>(&'a self, _: &'a RunSpec, _: &'a Path) -> BoxFuture<'a, Result<RunHandle>> {
+        Box::pin(async {
+            bail!(
+                "no LLM runner is configured on this device (configure [acp_runner] or [interactive_host])"
+            )
+        })
+    }
+
+    fn send<'a>(&'a self, _: &'a RunHandle, _: &'a SteerMessage) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { bail!("no LLM runner is configured on this device") })
+    }
+
+    fn status<'a>(&'a self, _: &'a RunHandle) -> BoxFuture<'a, Result<RunnerStatus>> {
+        Box::pin(async {
+            Ok(RunnerStatus {
+                state: RunnerState::Gone,
+                runnable: false,
+                busy: false,
+                runtime: None,
+                workdir: None,
+                runs: None,
+            })
+        })
+    }
+
+    fn cancel<'a>(&'a self, _: &'a RunHandle, _: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn poll_events<'a>(&'a self, _: &'a RunHandle, _: u64) -> BoxFuture<'a, Result<Vec<RunEvent>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
 pub struct T3Runner<T: T3 + 'static> {
     t3: Arc<T>,
     home: Home,
@@ -1472,7 +1094,7 @@ impl<T: T3 + 'static> T3Runner<T> {
             t3,
             home,
             clock: system_clock(),
-            t3_db_path: default_t3_state_db_path(),
+            t3_db_path: crate::interactive_host::t3::default_t3_state_db_path(),
             cursors: Mutex::new(BTreeMap::new()),
         }
     }
@@ -1677,10 +1299,12 @@ impl<T: T3 + 'static> Runner for T3Runner<T> {
         let thread_id = handle.native_id.clone();
         Box::pin(async move {
             let db_path = db_path?;
-            tokio::task::spawn_blocking(move || read_t3_thread_token_usage(&db_path, &thread_id))
-                .await
-                .ok()
-                .flatten()
+            tokio::task::spawn_blocking(move || {
+                crate::interactive_host::t3::read_t3_thread_token_usage(&db_path, &thread_id)
+            })
+            .await
+            .ok()
+            .flatten()
         })
     }
 }
@@ -2712,160 +2336,6 @@ mod tests {
         assert!(!empty.warm_cache_hit());
     }
 
-    #[tokio::test]
-    async fn read_t3_thread_token_usage_sums_provider_turns_read_only() {
-        let dir = tempfile::tempdir().unwrap();
-        let missing = dir.path().join("does-not-exist.sqlite");
-        assert_eq!(read_t3_thread_token_usage(&missing, "t-1"), None);
-        assert!(!missing.exists(), "must never create missing DB file");
-
-        let db_path = dir.path().join("statev2.sqlite");
-        {
-            let conn = Connection::open(&db_path).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE orchestration_v2_projection_provider_turns (
-                    provider_turn_id TEXT PRIMARY KEY,
-                    thread_id TEXT NOT NULL,
-                    provider_thread_id TEXT NOT NULL,
-                    node_id TEXT NOT NULL,
-                    run_attempt_id TEXT,
-                    ordinal INTEGER NOT NULL,
-                    status TEXT NOT NULL,
-                    started_at TEXT,
-                    completed_at TEXT,
-                    payload_json TEXT NOT NULL
-                );",
-            )
-            .unwrap();
-            let insert = "INSERT INTO orchestration_v2_projection_provider_turns
-                (provider_turn_id, thread_id, provider_thread_id, node_id, ordinal, status, payload_json)
-                VALUES (?1, ?2, 'pt-1', 'n-1', ?3, 'completed', ?4)";
-            conn.execute(
-                insert,
-                (
-                    "turn-1",
-                    "thread-alpha",
-                    1,
-                    r#"{"turnTokenUsage":{"inputTokens":20000,"cachedInputTokens":5000,"outputTokens":500,"reasoningTokens":100}}"#,
-                ),
-            )
-            .unwrap();
-            conn.execute(
-                insert,
-                (
-                    "turn-2",
-                    "thread-alpha",
-                    2,
-                    r#"{"turnTokenUsage":{"inputTokens":80000,"cachedInputTokens":60000,"outputTokens":1500,"reasoningTokens":400}}"#,
-                ),
-            )
-            .unwrap();
-            // Turn without token usage is skipped gracefully.
-            conn.execute(
-                insert,
-                ("turn-3", "thread-alpha", 3, r#"{"status":"completed"}"#),
-            )
-            .unwrap();
-            // Different thread must not leak into thread-alpha's sum.
-            conn.execute(
-                insert,
-                (
-                    "turn-4",
-                    "thread-other",
-                    1,
-                    r#"{"turnTokenUsage":{"inputTokens":999999,"cachedInputTokens":999999,"outputTokens":999,"reasoningTokens":99}}"#,
-                ),
-            )
-            .unwrap();
-        }
-
-        let usage = read_t3_thread_token_usage(&db_path, "thread-alpha").unwrap();
-        assert_eq!(
-            usage,
-            RunTokenUsage {
-                tokens_in: 100_000,
-                cached_tokens: 65_000,
-                tokens_out: 2_000,
-                reasoning_tokens: 500,
-            }
-        );
-        assert!(usage.warm_cache_hit());
-        assert_eq!(read_t3_thread_token_usage(&db_path, "thread-unknown"), None);
-
-        // Verify T3Runner::collect_token_usage wires through to the configured DB path.
-        let home = Home::at(dir.path().join("home"));
-        let stub = Arc::new(StubT3::default());
-        let runner = T3Runner::new(stub, home).with_t3_db_path(db_path);
-        let collected = runner
-            .collect_token_usage(&RunHandle::t3("thread-alpha"))
-            .await;
-        assert_eq!(collected, Some(usage));
-    }
-
-    #[test]
-    fn read_t3_thread_token_usage_window_isolates_sequential_runs() {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("statev2.sqlite");
-        {
-            let conn = Connection::open(&db_path).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE orchestration_v2_projection_provider_turns (
-                    provider_turn_id TEXT PRIMARY KEY,
-                    thread_id TEXT NOT NULL,
-                    started_at TEXT,
-                    completed_at TEXT,
-                    payload_json TEXT NOT NULL
-                );",
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO orchestration_v2_projection_provider_turns
-                 (provider_turn_id, thread_id, started_at, completed_at, payload_json)
-                 VALUES (?1, 'thr-1', ?2, ?3, ?4)",
-                (
-                    "t1",
-                    "2026-11-28T01:00:00Z",
-                    "2026-11-28T01:05:00Z",
-                    r#"{"turnTokenUsage":{"inputTokens":10000,"cachedInputTokens":6000,"outputTokens":300,"reasoningTokens":50}}"#,
-                ),
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO orchestration_v2_projection_provider_turns
-                 (provider_turn_id, thread_id, started_at, completed_at, payload_json)
-                 VALUES (?1, 'thr-1', ?2, ?3, ?4)",
-                (
-                    "t2",
-                    "2026-11-28T05:00:00Z",
-                    "2026-11-28T05:10:00Z",
-                    r#"{"turnTokenUsage":{"inputTokens":40000,"cachedInputTokens":30000,"outputTokens":900,"reasoningTokens":200}}"#,
-                ),
-            )
-            .unwrap();
-        }
-        let since: Timestamp = "2026-11-28T04:55:00Z".parse().unwrap();
-        let until: Timestamp = "2026-11-28T05:15:00Z".parse().unwrap();
-        let scoped =
-            read_t3_thread_token_usage_window(&db_path, "thr-1", Some(since), Some(until)).unwrap();
-        assert_eq!(
-            scoped,
-            RunTokenUsage {
-                tokens_in: 40_000,
-                cached_tokens: 30_000,
-                tokens_out: 900,
-                reasoning_tokens: 200,
-            }
-        );
-
-        // Orphaned-mid-turn interval overlap: run orphaned at 05:05:00Z while turn t2 started
-        // at 05:00:00Z and finished at 05:10:00Z must still include t2!
-        let orphan_until: Timestamp = "2026-11-28T05:05:00Z".parse().unwrap();
-        let orphan_scoped =
-            read_t3_thread_token_usage_window(&db_path, "thr-1", Some(since), Some(orphan_until))
-                .unwrap();
-        assert_eq!(orphan_scoped, scoped);
-    }
-
     fn pb_varint(buf: &mut Vec<u8>, mut val: u64) {
         loop {
             let mut byte = (val & 0x7f) as u8;
@@ -3035,147 +2505,6 @@ mod tests {
     }
 
     #[test]
-    fn read_t3_thread_token_usage_falls_back_to_antigravity_db_on_unavailable_turns() {
-        let dir = tempfile::tempdir().unwrap();
-        let userdata = dir.path().join("userdata");
-        let conv_dir = userdata
-            .join("providers")
-            .join("antigravity")
-            .join("profile-default")
-            .join("antigravity-acp")
-            .join("conversations");
-        std::fs::create_dir_all(&conv_dir).unwrap();
-
-        let t3_db = userdata.join("statev2.sqlite");
-        let conv_id = "b01677de-c5b3-4753-8862-008b198c5969";
-        let conv_db = conv_dir.join(format!("{conv_id}.db"));
-
-        let ts1: Timestamp = "2026-12-23T00:50:00Z".parse().unwrap();
-        let ts2: Timestamp = "2026-12-23T00:59:00Z".parse().unwrap();
-        {
-            let conn = Connection::open(&conv_db).unwrap();
-            conn.execute_batch("CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);")
-                .unwrap();
-            let u1 = pb_usage(100_000, 900_000, 0, 4_000, 2_000, Some("g-1"), None);
-            let u2 = pb_usage(120_000, 1_080_000, 0, 6_000, 3_000, Some("g-2"), None);
-            conn.execute(
-                "INSERT INTO steps (idx, metadata) VALUES (0, ?1), (1, ?2)",
-                (
-                    pb_step_meta(ts1.timestamp() as u64, &u1, &[]),
-                    pb_step_meta(ts2.timestamp() as u64, &u2, &[]),
-                ),
-            )
-            .unwrap();
-        }
-
-        {
-            let conn = Connection::open(&t3_db).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE orchestration_v2_projection_provider_turns (
-                    provider_turn_id TEXT PRIMARY KEY,
-                    thread_id TEXT NOT NULL,
-                    started_at TEXT,
-                    completed_at TEXT,
-                    payload_json TEXT NOT NULL
-                );",
-            )
-            .unwrap();
-            // Thread 1: two turns, both marked usageStatus: unavailable (the real 75% worker gap).
-            conn.execute(
-                "INSERT INTO orchestration_v2_projection_provider_turns
-                 (provider_turn_id, thread_id, started_at, completed_at, payload_json)
-                 VALUES (?1, 'thr-unavail', ?2, ?3, ?4)",
-                (
-                    "t1",
-                    "2026-12-23T00:49:47Z",
-                    "2026-12-23T00:57:51Z",
-                    format!(
-                        r#"{{"nativeTurnRef":{{"driver":"antigravity","nativeId":"{conv_id}:turn:1"}},"turnTokenUsage":{{"usageStatus":"unavailable"}}}}"#
-                    ),
-                ),
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO orchestration_v2_projection_provider_turns
-                 (provider_turn_id, thread_id, started_at, completed_at, payload_json)
-                 VALUES (?1, 'thr-unavail', ?2, ?3, ?4)",
-                (
-                    "t2",
-                    "2026-12-23T00:58:05Z",
-                    "2026-12-23T01:06:08Z",
-                    format!(
-                        r#"{{"nativeTurnRef":{{"driver":"antigravity","nativeId":"{conv_id}:turn:2"}},"turnTokenUsage":{{"usageStatus":"unavailable"}}}}"#
-                    ),
-                ),
-            )
-            .unwrap();
-
-            // Thread 2: mixed conversation where turn 1 had complete T3 usage and turn 2 was
-            // unavailable -> reading the conversation DB replaces (not adds to) turn 1, plus a
-            // separate non-Antigravity turn is still added.
-            conn.execute(
-                "INSERT INTO orchestration_v2_projection_provider_turns
-                 (provider_turn_id, thread_id, started_at, completed_at, payload_json)
-                 VALUES (?1, 'thr-mixed', ?2, ?3, ?4)",
-                (
-                    "m1",
-                    "2026-12-23T00:49:47Z",
-                    "2026-12-23T00:57:51Z",
-                    format!(
-                        r#"{{"nativeTurnRef":{{"driver":"antigravity","nativeId":"{conv_id}:turn:1"}},"turnTokenUsage":{{"usageStatus":"complete","inputTokens":1000000,"cachedInputTokens":900000,"outputTokens":4000,"reasoningTokens":2000}}}}"#
-                    ),
-                ),
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO orchestration_v2_projection_provider_turns
-                 (provider_turn_id, thread_id, started_at, completed_at, payload_json)
-                 VALUES (?1, 'thr-mixed', ?2, ?3, ?4)",
-                (
-                    "m2",
-                    "2026-12-23T00:58:05Z",
-                    "2026-12-23T01:06:08Z",
-                    format!(
-                        r#"{{"nativeTurnRef":{{"driver":"antigravity","nativeId":"{conv_id}:turn:2"}},"turnTokenUsage":{{"usageStatus":"unavailable"}}}}"#
-                    ),
-                ),
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO orchestration_v2_projection_provider_turns
-                 (provider_turn_id, thread_id, started_at, completed_at, payload_json)
-                 VALUES (?1, 'thr-mixed', ?2, ?3, ?4)",
-                (
-                    "m3",
-                    "2026-12-23T01:07:00Z",
-                    "2026-12-23T01:08:00Z",
-                    r#"{"nativeTurnRef":{"driver":"claude","nativeId":"sess-9:turn:1"},"turnTokenUsage":{"usageStatus":"complete","inputTokens":50000,"cachedInputTokens":30000,"outputTokens":500,"reasoningTokens":100}}"#,
-                ),
-            )
-            .unwrap();
-        }
-
-        assert_eq!(
-            read_t3_thread_token_usage(&t3_db, "thr-unavail"),
-            Some(RunTokenUsage {
-                tokens_in: 2_200_000,
-                cached_tokens: 1_980_000,
-                tokens_out: 10_000,
-                reasoning_tokens: 5_000,
-            })
-        );
-        assert_eq!(
-            read_t3_thread_token_usage(&t3_db, "thr-mixed"),
-            Some(RunTokenUsage {
-                tokens_in: 2_250_000,
-                cached_tokens: 2_010_000,
-                tokens_out: 10_500,
-                reasoning_tokens: 5_100,
-            })
-        );
-    }
-
-    #[test]
     fn read_session_transcript_token_usage_parses_claude_codex_and_handles_missing() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(
@@ -3223,251 +2552,6 @@ mod tests {
                 tokens_out: 900,
                 reasoning_tokens: 320,
             })
-        );
-    }
-
-    #[test]
-    fn is_t3_scheduled_thread_detects_bound_new_thread_and_delegated_children() {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("statev2.sqlite");
-        assert!(!is_t3_scheduled_thread(&db_path, "thr-any"));
-
-        {
-            let conn = Connection::open(&db_path).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE scheduled_tasks (
-                    task_id TEXT PRIMARY KEY,
-                    thread_id TEXT,
-                    pending_outcome_thread_id TEXT
-                );
-                CREATE TABLE orchestration_v2_projection_turn_items (
-                    turn_item_id TEXT PRIMARY KEY,
-                    thread_id TEXT NOT NULL,
-                    type TEXT NOT NULL,
-                    payload_json TEXT NOT NULL
-                );
-                CREATE TABLE orchestration_v2_projection_threads (
-                    thread_id TEXT PRIMARY KEY,
-                    payload_json TEXT NOT NULL
-                );",
-            )
-            .unwrap();
-            // Bound scheduled thread (fresh_session / continue) and a pending_outcome thread.
-            conn.execute(
-                "INSERT INTO scheduled_tasks VALUES ('sched-bound', 'thr-bound', 'thr-pending')",
-                [],
-            )
-            .unwrap();
-            // New-thread scheduled run (like daily fork sync), URL-encoded item id + scheduledTaskId.
-            conn.execute(
-                "INSERT INTO orchestration_v2_projection_turn_items VALUES (
-                    'turn-item:message:scheduled-task-message%3Asched-sync%3A1796000400%3Ascheduled',
-                    'thr-new-sync',
-                    'user_message',
-                    '{\"scheduledTaskId\":\"sched-sync\"}'
-                )",
-                [],
-            )
-            .unwrap();
-            // Ordinary interactive thread.
-            conn.execute(
-                "INSERT INTO orchestration_v2_projection_turn_items VALUES (
-                    'turn-item:message:user-1',
-                    'thr-interactive',
-                    'user_message',
-                    '{\"messageId\":\"user-1\"}'
-                )",
-                [],
-            )
-            .unwrap();
-            // Subagent child whose lineage.rootThreadId is the scheduled new-thread run.
-            conn.execute(
-                "INSERT INTO orchestration_v2_projection_threads VALUES (
-                    'thr-subagent-of-sync',
-                    '{\"lineage\":{\"rootThreadId\":\"thr-new-sync\",\"parentThreadId\":\"thr-new-sync\"}}'
-                )",
-                [],
-            )
-            .unwrap();
-            // Delegated child (matching T3 Code's schema: lineage.rootThreadId is self,
-            // parent is in delegatedFrom.threadId).
-            conn.execute(
-                "INSERT INTO orchestration_v2_projection_threads VALUES (
-                    'thr-delegate-of-sync',
-                    '{\"lineage\":{\"rootThreadId\":\"thr-delegate-of-sync\",\"parentThreadId\":null},\"delegatedFrom\":{\"threadId\":\"thr-new-sync\"}}'
-                )",
-                [],
-            )
-            .unwrap();
-            // Grandchild delegated from the delegated child.
-            conn.execute(
-                "INSERT INTO orchestration_v2_projection_threads VALUES (
-                    'thr-grandchild-of-sync',
-                    '{\"lineage\":{\"rootThreadId\":\"thr-grandchild-of-sync\",\"parentThreadId\":null},\"delegatedFrom\":{\"threadId\":\"thr-delegate-of-sync\"}}'
-                )",
-                [],
-            )
-            .unwrap();
-            // Delegated child of an interactive thread.
-            conn.execute(
-                "INSERT INTO orchestration_v2_projection_threads VALUES (
-                    'thr-child-of-interactive',
-                    '{\"lineage\":{\"rootThreadId\":\"thr-child-of-interactive\",\"parentThreadId\":null},\"delegatedFrom\":{\"threadId\":\"thr-interactive\"}}'
-                )",
-                [],
-            )
-            .unwrap();
-            // Cycle guard: two non-scheduled threads pointing at each other must terminate.
-            conn.execute(
-                "INSERT INTO orchestration_v2_projection_threads VALUES (
-                    'thr-cycle-a',
-                    '{\"delegatedFrom\":{\"threadId\":\"thr-cycle-b\"}}'
-                )",
-                [],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO orchestration_v2_projection_threads VALUES (
-                    'thr-cycle-b',
-                    '{\"delegatedFrom\":{\"threadId\":\"thr-cycle-a\"}}'
-                )",
-                [],
-            )
-            .unwrap();
-        }
-
-        assert!(is_t3_scheduled_thread(&db_path, "thr-bound"));
-        assert!(is_t3_scheduled_thread(&db_path, "thr-pending"));
-        assert!(is_t3_scheduled_thread(&db_path, "thr-new-sync"));
-        assert!(is_t3_scheduled_thread(&db_path, "thr-subagent-of-sync"));
-        assert!(is_t3_scheduled_thread(&db_path, "thr-delegate-of-sync"));
-        assert!(is_t3_scheduled_thread(&db_path, "thr-grandchild-of-sync"));
-        assert!(!is_t3_scheduled_thread(&db_path, "thr-interactive"));
-        assert!(!is_t3_scheduled_thread(
-            &db_path,
-            "thr-child-of-interactive"
-        ));
-        assert!(!is_t3_scheduled_thread(&db_path, "thr-cycle-a"));
-        assert!(!is_t3_scheduled_thread(&db_path, "thr-missing"));
-        assert!(!is_t3_scheduled_thread(&db_path, ""));
-    }
-
-    #[test]
-    fn read_t3_thread_status_reads_busy_idle_archived_deleted_and_worktree() {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("statev2.sqlite");
-        {
-            let conn = Connection::open(&db_path).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE orchestration_v2_projection_threads (
-                     thread_id TEXT PRIMARY KEY,
-                     default_provider TEXT NOT NULL,
-                     provider_instance_id TEXT,
-                     archived_at TEXT,
-                     deleted_at TEXT,
-                     payload_json TEXT NOT NULL
-                 );
-                 CREATE TABLE orchestration_v2_projection_runs (
-                     run_id TEXT PRIMARY KEY,
-                     thread_id TEXT NOT NULL,
-                     status TEXT NOT NULL
-                 );",
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO orchestration_v2_projection_threads VALUES \
-                 ('thr-busy', 'antigravity', 'antigravity', NULL, NULL, '{\"worktreePath\":\"/tmp/wt-1\"}')",
-                [],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO orchestration_v2_projection_runs VALUES ('r1', 'thr-busy', 'completed'), ('r2', 'thr-busy', 'running')",
-                [],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO orchestration_v2_projection_threads VALUES \
-                 ('thr-idle', 'claude', 'claudeAgent', NULL, NULL, '{}')",
-                [],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO orchestration_v2_projection_runs VALUES ('r3', 'thr-idle', 'interrupted')",
-                [],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO orchestration_v2_projection_threads VALUES \
-                 ('thr-arch', 'codex', 'codex', '2026-12-22T12:00:00Z', NULL, '{}')",
-                [],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO orchestration_v2_projection_runs VALUES ('r4', 'thr-arch', 'completed')",
-                [],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO orchestration_v2_projection_threads VALUES \
-                 ('thr-del', 'claude', NULL, NULL, '2026-12-22T12:01:00Z', '{}')",
-                [],
-            )
-            .unwrap();
-        }
-
-        assert_eq!(
-            read_t3_thread_status(&db_path, "thr-busy"),
-            T3DbThreadLookup::Found(crate::t3::ThreadInfo {
-                archived: false,
-                settled: false,
-                pending_requests: 0,
-                has_open_pr: false,
-                has_watched_pr: false,
-                runtime: Runtime::Antigravity,
-                worktree: Some(PathBuf::from("/tmp/wt-1")),
-                runs: Some(2),
-                busy: true,
-            })
-        );
-        assert_eq!(
-            read_t3_thread_status(&db_path, "thr-idle"),
-            T3DbThreadLookup::Found(crate::t3::ThreadInfo {
-                archived: false,
-                settled: false,
-                pending_requests: 0,
-                has_open_pr: false,
-                has_watched_pr: false,
-                runtime: Runtime::Claude,
-                worktree: None,
-                runs: Some(1),
-                busy: false,
-            })
-        );
-        assert_eq!(
-            read_t3_thread_status(&db_path, "thr-arch"),
-            T3DbThreadLookup::Found(crate::t3::ThreadInfo {
-                archived: true,
-                settled: false,
-                pending_requests: 0,
-                has_open_pr: false,
-                has_watched_pr: false,
-                runtime: Runtime::Codex,
-                worktree: None,
-                runs: Some(1),
-                busy: false,
-            })
-        );
-        assert_eq!(
-            read_t3_thread_status(&db_path, "thr-del"),
-            T3DbThreadLookup::Deleted
-        );
-        assert_eq!(
-            read_t3_thread_status(&db_path, "thr-missing"),
-            T3DbThreadLookup::Unavailable
-        );
-        assert_eq!(
-            read_t3_thread_status(&dir.path().join("nope.sqlite"), "thr-idle"),
-            T3DbThreadLookup::Unavailable
         );
     }
 }

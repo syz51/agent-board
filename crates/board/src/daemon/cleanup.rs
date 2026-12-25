@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl<T: T3 + 'static> Daemon<T> {
+impl Daemon {
     /// Safely cleans up a daemon-managed worktree once its run has ended, logging errors
     /// without failing the reconcile.
     pub(super) async fn cleanup_worktree(&self, worktree_id: &str, now: Timestamp) {
@@ -280,11 +280,17 @@ impl<T: T3 + 'static> Daemon<T> {
             return;
         }
 
-        // Check the worker's own T3 thread first (which also discovers its `worktreePath`).
+        // Check the worker's own interactive host session first (which also discovers its `worktreePath`).
         let mut own_thread_running = false;
-        let is_t3_worker = entry.runner.as_deref().unwrap_or("t3") == "t3";
-        if is_t3_worker && let Some(tid) = entry.thread.as_deref() {
-            match tokio::time::timeout(self.timing.thread_check, self.t3.thread_info(tid)).await {
+        let is_host_worker = self
+            .interactive_host
+            .as_ref()
+            .is_some_and(|h| entry.runner.as_deref().unwrap_or("t3") == h.kind());
+        if is_host_worker
+            && let Some(host) = self.interactive_host.as_ref()
+            && let Some(tid) = entry.thread.as_deref()
+        {
+            match tokio::time::timeout(self.timing.thread_check, host.session_info(tid)).await {
                 Ok(Ok(Some(info))) => {
                     if resolved_wt_path.is_none()
                         && let Some(wt) = info.worktree
@@ -361,28 +367,31 @@ impl<T: T3 + 'static> Daemon<T> {
         }
         entry.worktree_path = resolved_wt_path.clone();
 
-        // Check all live T3 threads in `entry.project` when this worker ran on T3 or a T3
-        // runner is registered on this device (skip on ACP-only / headless hosts where no T3
-        // runner is registered so `running_threads` does not fail closed).
-        let check_t3_threads = is_t3_worker || self.runners.get("t3").is_some();
+        // Check all live interactive sessions in `entry.project` when an interactive host is
+        // attached and either this worker ran on it or its runner is registered on this device
+        // (skipped cleanly when `interactive_host` is `None` or on ACP-only hosts).
+        let check_host_sessions = self
+            .interactive_host
+            .as_ref()
+            .filter(|h| is_host_worker || self.runners.get(h.kind()).is_some());
         let mut live_other_thread: Option<String> = None;
-        if check_t3_threads {
+        if let Some(host) = check_host_sessions {
             match tokio::time::timeout(
                 self.timing.thread_check,
-                self.t3.running_threads(&entry.project),
+                host.running_sessions(&entry.project),
             )
             .await
             {
                 Ok(Ok(running_ids)) => {
                     for running_id in running_ids {
-                        if is_t3_worker && entry.thread.as_deref() == Some(running_id.as_str()) {
+                        if is_host_worker && entry.thread.as_deref() == Some(running_id.as_str()) {
                             own_thread_running = true;
                             continue;
                         }
                         if let Some(wt_path) = resolved_wt_path.as_deref() {
                             match tokio::time::timeout(
                                 self.timing.thread_check,
-                                self.t3.thread_info(&running_id),
+                                host.session_info(&running_id),
                             )
                             .await
                             {
@@ -857,10 +866,13 @@ impl<T: T3 + 'static> Daemon<T> {
                         .worktree_path
                         .filter(|p| !p.as_os_str().is_empty() && !is_excluded_wt(p));
                     if wt.is_none()
-                        && rec.runner == "t3"
+                        && let Some(host) = self
+                            .interactive_host
+                            .as_ref()
+                            .filter(|h| rec.runner == h.kind())
                         && let Some(tid) = rec.session_id.as_deref()
                         && let Ok(Ok(Some(info))) =
-                            tokio::time::timeout(self.timing.thread_check, self.t3.thread_info(tid))
+                            tokio::time::timeout(self.timing.thread_check, host.session_info(tid))
                                 .await
                     {
                         wt = info
@@ -1279,11 +1291,15 @@ impl<T: T3 + 'static> Daemon<T> {
         now: Timestamp,
     ) -> Option<PathBuf> {
         let mut resolved: Option<PathBuf> = None;
-        if let Ok(Ok(Some(info))) = tokio::time::timeout(
-            self.timing.thread_check,
-            self.t3.thread_info(&handle.native_id),
-        )
-        .await
+        if let Some(host) = self
+            .interactive_host
+            .as_ref()
+            .filter(|h| handle.runner == h.kind())
+            && let Ok(Ok(Some(info))) = tokio::time::timeout(
+                self.timing.thread_check,
+                host.session_info(&handle.native_id),
+            )
+            .await
         {
             resolved = info.worktree.filter(|p| {
                 !p.as_os_str().is_empty()

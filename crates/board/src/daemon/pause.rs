@@ -21,7 +21,7 @@ pub(super) fn turn_started_after_pause(
     }
 }
 
-impl<T: T3 + 'static> Daemon<T> {
+impl Daemon {
     /// Sends a best-effort stop record to `POST /v1/agents/{id}/state` so the server updates
     /// the interrupted agent to `state` (`ended` for cancelled ACP managed runs, `idle` for
     /// T3 runs and threads) and adds a durable stop note (time, cause, thread link,
@@ -202,10 +202,11 @@ impl<T: T3 + 'static> Daemon<T> {
 
         let mut managed_changed = false;
         let reason = format!("board {board} paused on {}", self.ctx.device);
+        let interactive_kind = self.interactive_kind();
         for (run_id, run) in runs_to_cancel {
             if let Some(entry) = self.state.pause_interrupts.get_mut(board) {
                 entry.runs.insert(run_id.clone());
-                if run.runner == "t3"
+                if interactive_kind.is_some_and(|k| run.runner == k)
                     && let Some(ref nid) = run.native_id
                 {
                     entry.threads.insert(nid.clone());
@@ -252,7 +253,7 @@ impl<T: T3 + 'static> Daemon<T> {
             if let Some((ref runner, ref handle)) = target {
                 let cancel_outcome =
                     tokio::time::timeout(WAKE_SEND_TIMEOUT, runner.cancel(handle, &reason)).await;
-                self.t3.invalidate_running_cache();
+                self.invalidate_interactive_running_cache();
                 match cancel_outcome {
                     Ok(Ok(())) => {}
                     Ok(Err(err)) => {
@@ -396,250 +397,253 @@ impl<T: T3 + 'static> Daemon<T> {
             let _ = self.flush_telemetry_outbox(now).await;
         }
 
-        // 2. Interrupt held running T3 threads for `board` on this device via `T3::interrupt`.
-        let mut held_roots: BTreeSet<AgentId> = BTreeSet::new();
-        let mut local_legacy_t3: BTreeSet<AgentId> = BTreeSet::new();
+        // 2. Interrupt held running interactive sessions for `board` on this device via
+        //    `InteractiveHost::interrupt` (skipped cleanly when `interactive_host` is `None`).
+        if let Some(host) = self.interactive_host.clone() {
+            let host_kind = host.kind();
+            let host_source = host.agent_source();
+            let mut held_roots: BTreeSet<AgentId> = BTreeSet::new();
+            let mut local_legacy_sessions: BTreeSet<AgentId> = BTreeSet::new();
 
-        let board_obj = match self.boards.get(board).cloned() {
-            Some(b) => Some(b),
-            None => self.client().board(board).await.ok(),
-        };
-        if let Some(ref b) = board_obj {
-            if board_paused_at.is_none() && b.paused_at.is_some() {
-                board_paused_at = b.paused_at;
-                if let Some(entry) = self.state.pause_interrupts.get_mut(board) {
-                    entry.paused_at = b.paused_at;
-                    pause_state_dirty = true;
-                }
-            }
-            if let Some(ref coord) = b.coordinator
-                && coord.source() != AgentSource::Dispatch
-            {
-                held_roots.insert(coord.clone());
-            }
-        }
-        let query_doing_tasks = from_event || board_obj.as_ref().is_none_or(|b| b.counts.doing > 0);
-        if query_doing_tasks
-            && let Ok(doing_tasks) = self
-                .client()
-                .tasks(&TaskQuery {
-                    board: Some(board.clone()),
-                    status: Some(TaskStatus::Doing),
-                    limit: Some(200),
-                    ..Default::default()
-                })
-                .await
-        {
-            for task in doing_tasks {
-                if let Some(owner) = task.owner {
-                    held_roots.insert(owner);
-                }
-            }
-        }
-        for (task, worker) in &self.state.workers {
-            if task.board() == *board
-                && matches!(worker.runner.as_deref(), None | Some("t3"))
-                && let Some(ref tid) = worker.thread
-                && let Ok(aid) = format!("t3:{tid}").parse::<AgentId>()
-            {
-                held_roots.insert(aid.clone());
-                local_legacy_t3.insert(aid);
-            }
-        }
-        for judge in &self.state.judges {
-            if judge.board == *board
-                && matches!(judge.runner.as_deref(), None | Some("t3"))
-                && let Some(ref tid) = judge.thread
-                && let Ok(aid) = format!("t3:{tid}").parse::<AgentId>()
-            {
-                held_roots.insert(aid.clone());
-                local_legacy_t3.insert(aid);
-            }
-        }
-
-        if !held_roots.is_empty() {
-            let running_agents = match self
-                .client()
-                .agents_with_state(None, Some(AgentState::Running))
-                .await
-            {
-                Ok(list) => list,
-                Err(err) => {
-                    tracing::debug!(
-                        "listing running agents for paused board {board} interrupt: {err:#}"
-                    );
-                    Vec::new()
-                }
+            let board_obj = match self.boards.get(board).cloned() {
+                Some(b) => Some(b),
+                None => self.client().board(board).await.ok(),
             };
-            let by_id: BTreeMap<AgentId, Agent> = running_agents
-                .iter()
-                .map(|a| (a.id.clone(), a.clone()))
-                .collect();
-            let mut candidates: Vec<(AgentId, String)> = Vec::new();
-            let mut seen_threads: BTreeSet<String> = BTreeSet::new();
-
-            for agent in &running_agents {
-                if agent.device != self.ctx.device || agent.id.source() != AgentSource::T3 {
-                    continue;
-                }
-                if self
-                    .is_agent_held_by_roots(agent, &held_roots, &by_id)
-                    .await
-                {
-                    let tid = agent.id.native().to_owned();
-                    if seen_threads.insert(tid.clone()) {
-                        candidates.push((agent.id.clone(), tid));
-                    }
-                }
-            }
-            for root in &held_roots {
-                if root.source() != AgentSource::T3 {
-                    continue;
-                }
-                let tid = root.native().to_owned();
-                if seen_threads.contains(&tid) {
-                    continue;
-                }
-                if local_legacy_t3.contains(root) {
-                    seen_threads.insert(tid.clone());
-                    candidates.push((root.clone(), tid));
-                } else if let Ok(agent) = self.client().agent_info(root).await
-                    && agent.device == self.ctx.device
-                    && agent.state != AgentState::Ended
-                {
-                    seen_threads.insert(tid.clone());
-                    candidates.push((agent.id, tid));
-                }
-            }
-
-            for (agent_id, thread_id) in candidates {
-                if self
-                    .state
-                    .pause_interrupts
-                    .get(board)
-                    .is_some_and(|s| s.threads.contains(&thread_id))
-                {
-                    continue;
-                }
-                let local = state::load_agent(&self.ctx.home, &agent_id);
-                if local.scheduled_thread
-                    || self
-                        .t3_state_db_path
-                        .as_deref()
-                        .is_some_and(|db| crate::runner::is_t3_scheduled_thread(db, &thread_id))
-                {
-                    continue;
-                }
-                let info = match tokio::time::timeout(
-                    self.timing.thread_check,
-                    self.t3.thread_info(&thread_id),
-                )
-                .await
-                {
-                    Ok(Ok(Some(info))) if info.runnable(None) && info.busy => info,
-                    _ => continue,
-                };
-                let effective_paused_at = board_paused_at.or(local.held_since);
-                if turn_started_after_pause(&local, effective_paused_at) {
-                    tracing::debug!(
-                        "skipping pause interrupt of held T3 thread {thread_id} on {board}: \
-                         turn started after pause ({effective_paused_at:?})"
-                    );
-                    continue;
-                }
-                if let Some(entry) = self.state.pause_interrupts.get_mut(board) {
-                    entry.threads.insert(thread_id.clone());
-                    pause_state_dirty = true;
-                }
-                let mut handle = RunHandle::t3(&thread_id).with_agent_id(agent_id.clone());
-                if let Some(wt) = info.worktree {
-                    handle = handle.with_workdir(wt);
-                }
-                // Trail Rule ("Record before you act"): persist records BEFORE invoking
-                // `T3::interrupt`.
-                if let Err(err) = crate::runner::record_cancel_trail(
-                    &self.ctx.home,
-                    now,
-                    "t3",
-                    &handle,
-                    &reason,
-                    "board_paused_interrupt",
-                    true,
-                ) {
-                    tracing::warn!(
-                        "recording runner cancel trail for paused thread {thread_id}: {err:#}"
-                    );
-                }
-                self.record_drop(
-                    "board_paused_interrupt_thread",
-                    Some(board),
-                    None,
-                    Some(&agent_id),
-                    &reason,
-                    serde_json::json!({
-                        "thread_id": thread_id,
-                        "paused_at": effective_paused_at,
-                    }),
-                    now,
-                );
-                let interrupted_ok = match tokio::time::timeout(
-                    WAKE_SEND_TIMEOUT,
-                    self.t3.interrupt(&thread_id),
-                )
-                .await
-                {
-                    Ok(Ok(())) => {
-                        tracing::info!(
-                            "interrupted held T3 thread {thread_id} because board {board} paused"
-                        );
-                        true
-                    }
-                    Ok(Err(err)) => {
-                        tracing::warn!(
-                            "interrupting held T3 thread {thread_id} on paused board {board}: {err:#}"
-                        );
-                        false
-                    }
-                    Err(_) => {
-                        tracing::warn!(
-                            "interrupting held T3 thread {thread_id} on paused board {board} \
-                             timed out after {}s",
-                            WAKE_SEND_TIMEOUT.as_secs()
-                        );
-                        false
-                    }
-                };
-                if interrupted_ok {
+            if let Some(ref b) = board_obj {
+                if board_paused_at.is_none() && b.paused_at.is_some() {
+                    board_paused_at = b.paused_at;
                     if let Some(entry) = self.state.pause_interrupts.get_mut(board) {
-                        entry.stopped_threads.insert(
-                            agent_id.clone(),
-                            StoppedThread {
-                                stopped_at: now,
-                                cause: reason.clone(),
-                                closing_step_ran: false,
-                            },
-                        );
+                        entry.paused_at = b.paused_at;
                         pause_state_dirty = true;
                     }
-                    let link = tokio::time::timeout(
+                }
+                if let Some(ref coord) = b.coordinator
+                    && coord.source() != AgentSource::Dispatch
+                {
+                    held_roots.insert(coord.clone());
+                }
+            }
+            let query_doing_tasks =
+                from_event || board_obj.as_ref().is_none_or(|b| b.counts.doing > 0);
+            if query_doing_tasks
+                && let Ok(doing_tasks) = self
+                    .client()
+                    .tasks(&TaskQuery {
+                        board: Some(board.clone()),
+                        status: Some(TaskStatus::Doing),
+                        limit: Some(200),
+                        ..Default::default()
+                    })
+                    .await
+            {
+                for task in doing_tasks {
+                    if let Some(owner) = task.owner {
+                        held_roots.insert(owner);
+                    }
+                }
+            }
+            let src_prefix = host_source.as_str();
+            for (task, worker) in &self.state.workers {
+                if task.board() == *board
+                    && worker.runner.as_deref().unwrap_or("t3") == host_kind
+                    && let Some(ref tid) = worker.thread
+                    && let Ok(aid) = format!("{src_prefix}:{tid}").parse::<AgentId>()
+                {
+                    held_roots.insert(aid.clone());
+                    local_legacy_sessions.insert(aid);
+                }
+            }
+            for judge in &self.state.judges {
+                if judge.board == *board
+                    && judge.runner.as_deref().unwrap_or("t3") == host_kind
+                    && let Some(ref tid) = judge.thread
+                    && let Ok(aid) = format!("{src_prefix}:{tid}").parse::<AgentId>()
+                {
+                    held_roots.insert(aid.clone());
+                    local_legacy_sessions.insert(aid);
+                }
+            }
+
+            if !held_roots.is_empty() {
+                let running_agents = match self
+                    .client()
+                    .agents_with_state(None, Some(AgentState::Running))
+                    .await
+                {
+                    Ok(list) => list,
+                    Err(err) => {
+                        tracing::debug!(
+                            "listing running agents for paused board {board} interrupt: {err:#}"
+                        );
+                        Vec::new()
+                    }
+                };
+                let by_id: BTreeMap<AgentId, Agent> = running_agents
+                    .iter()
+                    .map(|a| (a.id.clone(), a.clone()))
+                    .collect();
+                let mut candidates: Vec<(AgentId, String)> = Vec::new();
+                let mut seen_sessions: BTreeSet<String> = BTreeSet::new();
+
+                for agent in &running_agents {
+                    if agent.device != self.ctx.device || agent.id.source() != host_source {
+                        continue;
+                    }
+                    if self
+                        .is_agent_held_by_roots(agent, &held_roots, &by_id)
+                        .await
+                    {
+                        let sid = agent.id.native().to_owned();
+                        if seen_sessions.insert(sid.clone()) {
+                            candidates.push((agent.id.clone(), sid));
+                        }
+                    }
+                }
+                for root in &held_roots {
+                    if root.source() != host_source {
+                        continue;
+                    }
+                    let sid = root.native().to_owned();
+                    if seen_sessions.contains(&sid) {
+                        continue;
+                    }
+                    if local_legacy_sessions.contains(root) {
+                        seen_sessions.insert(sid.clone());
+                        candidates.push((root.clone(), sid));
+                    } else if let Ok(agent) = self.client().agent_info(root).await
+                        && agent.device == self.ctx.device
+                        && agent.state != AgentState::Ended
+                    {
+                        seen_sessions.insert(sid.clone());
+                        candidates.push((agent.id, sid));
+                    }
+                }
+
+                for (agent_id, session_id) in candidates {
+                    if self
+                        .state
+                        .pause_interrupts
+                        .get(board)
+                        .is_some_and(|s| s.threads.contains(&session_id))
+                    {
+                        continue;
+                    }
+                    let local = state::load_agent(&self.ctx.home, &agent_id);
+                    if local.scheduled_thread || host.is_scheduled_session(&session_id) {
+                        continue;
+                    }
+                    let info = match tokio::time::timeout(
                         self.timing.thread_check,
-                        self.t3.thread_link(&thread_id),
+                        host.session_info(&session_id),
                     )
                     .await
-                    .ok()
-                    .and_then(std::result::Result::ok)
-                    .flatten();
-                    self.record_agent_stop_on_server(
-                        &agent_id,
-                        AgentState::Idle,
-                        board,
-                        &reason,
-                        link,
+                    {
+                        Ok(Ok(Some(info))) if info.runnable(None) && info.busy => info,
+                        _ => continue,
+                    };
+                    let effective_paused_at = board_paused_at.or(local.held_since);
+                    if turn_started_after_pause(&local, effective_paused_at) {
+                        tracing::debug!(
+                            "skipping pause interrupt of held {host_kind} session {session_id} on {board}: \
+                             turn started after pause ({effective_paused_at:?})"
+                        );
+                        continue;
+                    }
+                    if let Some(entry) = self.state.pause_interrupts.get_mut(board) {
+                        entry.threads.insert(session_id.clone());
+                        pause_state_dirty = true;
+                    }
+                    let mut handle =
+                        RunHandle::new(host_kind, &session_id).with_agent_id(agent_id.clone());
+                    if let Some(wt) = info.worktree {
+                        handle = handle.with_workdir(wt);
+                    }
+                    // Trail Rule ("Record before you act"): persist records BEFORE invoking
+                    // `InteractiveHost::interrupt`.
+                    if let Err(err) = crate::runner::record_cancel_trail(
+                        &self.ctx.home,
                         now,
+                        host_kind,
+                        &handle,
+                        &reason,
+                        "board_paused_interrupt",
+                        true,
+                    ) {
+                        tracing::warn!(
+                            "recording runner cancel trail for paused session {session_id}: {err:#}"
+                        );
+                    }
+                    self.record_drop(
+                        "board_paused_interrupt_thread",
+                        Some(board),
+                        None,
+                        Some(&agent_id),
+                        &reason,
+                        serde_json::json!({
+                            "thread_id": session_id,
+                            "paused_at": effective_paused_at,
+                        }),
+                        now,
+                    );
+                    let interrupted_ok = match tokio::time::timeout(
+                        WAKE_SEND_TIMEOUT,
+                        host.interrupt(&session_id),
                     )
-                    .await;
+                    .await
+                    {
+                        Ok(Ok(())) => {
+                            tracing::info!(
+                                "interrupted held {host_kind} session {session_id} because board {board} paused"
+                            );
+                            true
+                        }
+                        Ok(Err(err)) => {
+                            tracing::warn!(
+                                "interrupting held {host_kind} session {session_id} on paused board {board}: {err:#}"
+                            );
+                            false
+                        }
+                        Err(_) => {
+                            tracing::warn!(
+                                "interrupting held {host_kind} session {session_id} on paused board {board} \
+                                 timed out after {}s",
+                                WAKE_SEND_TIMEOUT.as_secs()
+                            );
+                            false
+                        }
+                    };
+                    if interrupted_ok {
+                        if let Some(entry) = self.state.pause_interrupts.get_mut(board) {
+                            entry.stopped_threads.insert(
+                                agent_id.clone(),
+                                StoppedThread {
+                                    stopped_at: now,
+                                    cause: reason.clone(),
+                                    closing_step_ran: false,
+                                },
+                            );
+                            pause_state_dirty = true;
+                        }
+                        let link = tokio::time::timeout(
+                            self.timing.thread_check,
+                            host.session_link(&session_id),
+                        )
+                        .await
+                        .ok()
+                        .and_then(std::result::Result::ok)
+                        .flatten();
+                        self.record_agent_stop_on_server(
+                            &agent_id,
+                            AgentState::Idle,
+                            board,
+                            &reason,
+                            link,
+                            now,
+                        )
+                        .await;
+                    }
+                    host.invalidate_running_cache();
                 }
-                self.t3.invalidate_running_cache();
             }
         }
 

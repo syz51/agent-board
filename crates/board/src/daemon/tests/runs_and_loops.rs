@@ -567,10 +567,7 @@ async fn backfill_missing_run_tokens_recovers_antigravity_t3_acp_meta_and_intera
 #[test]
 fn dispatch_runtime_maps_configured_provider() {
     let mut cfg = Config::default();
-    assert_eq!(
-        Daemon::<crate::t3::T3Cli>::runtime_for_config(&cfg),
-        Runtime::Claude
-    );
+    assert_eq!(Daemon::runtime_for_config(&cfg), Runtime::Claude);
 
     // Judge-only host with `[judge_model] provider = "antigravity"` and no `[thread_model]`.
     cfg.judge_model = Some(crate::config::ThreadModel {
@@ -578,10 +575,7 @@ fn dispatch_runtime_maps_configured_provider() {
         model: "gemini-4-neon".into(),
         options: BTreeMap::new(),
     });
-    assert_eq!(
-        Daemon::<crate::t3::T3Cli>::runtime_for_config(&cfg),
-        Runtime::Antigravity
-    );
+    assert_eq!(Daemon::runtime_for_config(&cfg), Runtime::Antigravity);
 
     // `[thread_model]` takes precedence over `[judge_model]`.
     cfg.thread_model = Some(crate::config::ThreadModel {
@@ -589,30 +583,21 @@ fn dispatch_runtime_maps_configured_provider() {
         model: "gpt-5".into(),
         options: BTreeMap::new(),
     });
-    assert_eq!(
-        Daemon::<crate::t3::T3Cli>::runtime_for_config(&cfg),
-        Runtime::Codex
-    );
+    assert_eq!(Daemon::runtime_for_config(&cfg), Runtime::Codex);
 
     cfg.thread_model = Some(crate::config::ThreadModel {
         provider: "opencode".into(),
         model: "default".into(),
         options: BTreeMap::new(),
     });
-    assert_eq!(
-        Daemon::<crate::t3::T3Cli>::runtime_for_config(&cfg),
-        Runtime::Opencode
-    );
+    assert_eq!(Daemon::runtime_for_config(&cfg), Runtime::Opencode);
 
     cfg.thread_model = Some(crate::config::ThreadModel {
         provider: "claudeAgent".into(),
         model: "claude-sonnet".into(),
         options: BTreeMap::new(),
     });
-    assert_eq!(
-        Daemon::<crate::t3::T3Cli>::runtime_for_config(&cfg),
-        Runtime::Claude
-    );
+    assert_eq!(Daemon::runtime_for_config(&cfg), Runtime::Claude);
 
     // ACP-only fallback respects `acp_runner.model` and requires a resolvable binary.
     let mut acp_cfg = Config {
@@ -623,15 +608,9 @@ fn dispatch_runtime_maps_configured_provider() {
         }),
         ..Config::default()
     };
-    assert_eq!(
-        Daemon::<crate::t3::T3Cli>::runtime_for_config(&acp_cfg),
-        Runtime::Claude
-    );
+    assert_eq!(Daemon::runtime_for_config(&acp_cfg), Runtime::Claude);
     acp_cfg.acp_runner.as_mut().unwrap().model = Some("gemini-4-neon".into());
-    assert_eq!(
-        Daemon::<crate::t3::T3Cli>::runtime_for_config(&acp_cfg),
-        Runtime::Antigravity
-    );
+    assert_eq!(Daemon::runtime_for_config(&acp_cfg), Runtime::Antigravity);
 }
 
 #[test]
@@ -1963,4 +1942,915 @@ async fn worker_redispatch_resumes_orphaned_branch_and_unnoted_draft_pr_while_cl
         )
     );
     assert!(!clean_prepack.contains("Prior work to resume"));
+}
+
+#[tokio::test]
+async fn headless_daemon_without_interactive_host_runs_pure_acp_with_zero_t3() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    let srv = UsageStubServer::start().await;
+    let now: Timestamp = "2026-12-25T12:00:00Z".parse().unwrap();
+
+    // Return empty boards and empty agents for every probe.
+    {
+        let mut resps = srv.responses.lock().unwrap();
+        resps.insert(
+            ("GET".to_owned(), "/v1/boards".to_owned()),
+            (StatusCode::OK, serde_json::json!([])),
+        );
+        resps.insert(
+            ("GET".to_owned(), "/v1/agents".to_owned()),
+            (StatusCode::OK, serde_json::json!([])),
+        );
+        resps.insert(
+            ("GET".to_owned(), "/v1/runs".to_owned()),
+            (StatusCode::OK, serde_json::json!([])),
+        );
+        resps.insert(
+            (
+                "PUT".to_owned(),
+                "/v1/devices/test-mac/heartbeat".to_owned(),
+            ),
+            (
+                StatusCode::OK,
+                serde_json::json!({"name": "test-mac", "status": "online"}),
+            ),
+        );
+        resps.insert(
+            ("POST".to_owned(), "/v1/dispatch/claim".to_owned()),
+            (StatusCode::OK, serde_json::json!({"claimed": []})),
+        );
+    }
+
+    let cfg = Config {
+        server: Some(format!("http://{}", srv.addr)),
+        device: Some("test-mac".parse().unwrap()),
+        dispatch_mode: DispatchMode::Pull,
+        ..Config::default()
+    };
+    let client = Client::new(
+        cfg.server.as_deref().unwrap(),
+        "test-token".to_owned(),
+        None,
+        None,
+    )
+    .unwrap();
+    let ctx = Ctx {
+        home: home.clone(),
+        config: cfg,
+        device: "test-mac".parse().unwrap(),
+        repo: crate::identity::RepoInfo::default(),
+        known: None,
+        client,
+    };
+
+    let fake_acp = crate::runner::FakeRunner::new("acp");
+    let mut daemon = Daemon::new_headless(ctx)
+        .with_runner(fake_acp)
+        .with_clock(Arc::new(move || now));
+    assert!(daemon.interactive_host().is_none());
+
+    // Local interactive sync must be a pure no-op (zero network calls) when host is None.
+    assert_eq!(daemon.reconcile_local_t3_running_agents(now).await, 0);
+    assert_eq!(daemon.reconcile_local_t3_agents(now).await, 0);
+    assert!(
+        srv.bodies.lock().unwrap().is_empty(),
+        "headless local interactive sync must issue zero requests"
+    );
+
+    // Full pull reconcile + heartbeat + flush succeed with zero T3 installation/config.
+    daemon.reconcile(now).await.unwrap();
+    assert!(daemon.send_heartbeat(now).await.unwrap());
+    daemon.flush(now).await;
+
+    let hb = daemon.build_heartbeat_at(now);
+    assert_eq!(hb.runners, vec!["acp", "deterministic"]);
+    assert!(hb.t3_list_holds.is_none());
+}
+
+#[tokio::test]
+async fn custom_interactive_host_plugin_drives_reconcile_pause_and_wakes() {
+    use crate::interactive_host::{InteractiveHost, RecentMessages, SessionInfo, UserMessage};
+    use futures_util::future::BoxFuture;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct MockHerderHost {
+        sessions: Mutex<BTreeMap<String, SessionInfo>>,
+        scheduled: Mutex<BTreeSet<String>>,
+        interrupted: Mutex<Vec<String>>,
+        sent: Mutex<Vec<(String, String, SendMode)>>,
+        recent: Mutex<BTreeMap<String, RecentMessages>>,
+        tokens: Mutex<BTreeMap<String, RunTokenUsage>>,
+    }
+
+    impl InteractiveHost for MockHerderHost {
+        fn kind(&self) -> &'static str {
+            "herder"
+        }
+        fn agent_source(&self) -> AgentSource {
+            AgentSource::Herder
+        }
+        fn native_id_key(&self) -> &'static str {
+            "herder_session"
+        }
+        fn session_info<'a>(&'a self, sid: &'a str) -> BoxFuture<'a, Result<Option<SessionInfo>>> {
+            let found = self.sessions.lock().unwrap().get(sid).cloned();
+            Box::pin(async move { Ok(found) })
+        }
+        fn send<'a>(
+            &'a self,
+            sid: &'a str,
+            msg: &'a str,
+            mode: SendMode,
+        ) -> BoxFuture<'a, Result<()>> {
+            self.sent
+                .lock()
+                .unwrap()
+                .push((sid.to_owned(), msg.to_owned(), mode));
+            Box::pin(async { Ok(()) })
+        }
+        fn interrupt<'a>(&'a self, sid: &'a str) -> BoxFuture<'a, Result<()>> {
+            self.interrupted.lock().unwrap().push(sid.to_owned());
+            if let Some(info) = self.sessions.lock().unwrap().get_mut(sid) {
+                info.busy = false;
+            }
+            Box::pin(async { Ok(()) })
+        }
+        fn recent_messages<'a>(
+            &'a self,
+            sid: &'a str,
+        ) -> BoxFuture<'a, Result<Option<RecentMessages>>> {
+            let found = self.recent.lock().unwrap().get(sid).cloned();
+            Box::pin(async move { Ok(found) })
+        }
+        fn is_scheduled_session(&self, sid: &str) -> bool {
+            self.scheduled.lock().unwrap().contains(sid)
+        }
+        fn read_session_token_usage<'a>(
+            &'a self,
+            sid: &'a str,
+            _: Option<Timestamp>,
+            _: Option<Timestamp>,
+        ) -> BoxFuture<'a, Option<RunTokenUsage>> {
+            let found = self.tokens.lock().unwrap().get(sid).copied();
+            Box::pin(async move { found })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    let srv = UsageStubServer::start().await;
+    let t0: Timestamp = "2026-12-25T12:00:00Z".parse().unwrap();
+    let t1: Timestamp = "2026-12-25T12:01:00Z".parse().unwrap();
+
+    let host = Arc::new(MockHerderHost::default());
+    host.sessions.lock().unwrap().insert(
+        "sess-done".into(),
+        SessionInfo {
+            archived: true,
+            settled: false,
+            pending_requests: 0,
+            has_open_pr: false,
+            has_watched_pr: false,
+            runtime: Runtime::Antigravity,
+            worktree: None,
+            runs: Some(2),
+            busy: false,
+        },
+    );
+    host.sessions.lock().unwrap().insert(
+        "sess-busy".into(),
+        SessionInfo {
+            archived: false,
+            settled: false,
+            pending_requests: 0,
+            has_open_pr: false,
+            has_watched_pr: false,
+            runtime: Runtime::Antigravity,
+            worktree: None,
+            runs: Some(1),
+            busy: true,
+        },
+    );
+    host.sessions.lock().unwrap().insert(
+        "sess-sched".into(),
+        SessionInfo {
+            archived: false,
+            settled: false,
+            pending_requests: 0,
+            has_open_pr: false,
+            has_watched_pr: false,
+            runtime: Runtime::Antigravity,
+            worktree: None,
+            runs: Some(1),
+            busy: true,
+        },
+    );
+    host.scheduled.lock().unwrap().insert("sess-sched".into());
+    host.tokens.lock().unwrap().insert(
+        "sess-done".into(),
+        RunTokenUsage {
+            tokens_in: 12_000,
+            cached_tokens: 8_000,
+            tokens_out: 300,
+            reasoning_tokens: 50,
+        },
+    );
+    host.recent.lock().unwrap().insert(
+        "sess-busy".into(),
+        RecentMessages {
+            busy: false,
+            user: vec![UserMessage {
+                text: "hello\n(wake-up 0123456789abcdef)".into(),
+                run: Some("r1".into()),
+            }],
+        },
+    );
+
+    let agent_done: AgentId = "herder:sess-done".parse().unwrap();
+    let agent_busy: AgentId = "herder:sess-busy".parse().unwrap();
+    let agent_sched: AgentId = "herder:sess-sched".parse().unwrap();
+    let board_slug: BoardSlug = "factory".parse().unwrap();
+    let make_agent = |id: &AgentId, sid: &str| Agent {
+        id: id.clone(),
+        handle: id.as_str().to_owned(),
+        runtime: Runtime::Antigravity,
+        device: "test-mac".parse().unwrap(),
+        role: AgentRole::Worker,
+        title: None,
+        repo: None,
+        branch: None,
+        cwd: None,
+        native_ids: BTreeMap::from([("herder_session".into(), sid.into())]),
+        forked_from: None,
+        parent_agent: None,
+        wakeable: Some(true),
+        state: AgentState::Running,
+        paused_until: None,
+        boards: vec![board_slug.clone()],
+        last_seen: t0,
+        created_at: t0,
+    };
+    let a_done = make_agent(&agent_done, "sess-done");
+    let a_busy = make_agent(&agent_busy, "sess-busy");
+    let a_sched = make_agent(&agent_sched, "sess-sched");
+    {
+        let mut resps = srv.responses.lock().unwrap();
+        resps.insert(
+            ("GET".to_owned(), "/v1/agents".to_owned()),
+            (
+                StatusCode::OK,
+                serde_json::to_value(vec![a_done.clone(), a_busy.clone(), a_sched.clone()])
+                    .unwrap(),
+            ),
+        );
+        let mut a_done_ended = a_done.clone();
+        a_done_ended.state = AgentState::Ended;
+        let done_path = format!(
+            "/v1/agents/{}/state",
+            agent_done.as_str().replace(':', "%3A")
+        );
+        resps.insert(
+            ("POST".to_owned(), done_path.clone()),
+            (StatusCode::OK, serde_json::to_value(&a_done_ended).unwrap()),
+        );
+        let mut a_busy_idle = a_busy.clone();
+        a_busy_idle.state = AgentState::Idle;
+        resps.insert(
+            (
+                "POST".to_owned(),
+                format!(
+                    "/v1/agents/{}/state",
+                    agent_busy.as_str().replace(':', "%3A")
+                ),
+            ),
+            (StatusCode::OK, serde_json::to_value(&a_busy_idle).unwrap()),
+        );
+        resps.insert(
+            ("GET".to_owned(), "/v1/tasks".to_owned()),
+            (
+                StatusCode::OK,
+                serde_json::json!([
+                    {
+                        "id": "factory-1",
+                        "board": "factory",
+                        "title": "Busy work",
+                        "body": "b",
+                        "acceptance": "a",
+                        "status": "doing",
+                        "priority": "p2",
+                        "owner": agent_busy,
+                        "owner_stale": false,
+                        "created_by": agent_busy,
+                        "auto": false,
+                        "ready": false,
+                        "version": 1,
+                        "blockers": [],
+                        "created_at": t0,
+                        "updated_at": t0
+                    },
+                    {
+                        "id": "factory-2",
+                        "board": "factory",
+                        "title": "Scheduled work",
+                        "body": "b",
+                        "acceptance": "a",
+                        "status": "doing",
+                        "priority": "p2",
+                        "owner": agent_sched,
+                        "owner_stale": false,
+                        "created_by": agent_sched,
+                        "auto": false,
+                        "ready": false,
+                        "version": 1,
+                        "blockers": [],
+                        "created_at": t0,
+                        "updated_at": t0
+                    }
+                ]),
+            ),
+        );
+    }
+
+    let cfg = Config {
+        server: Some(format!("http://{}", srv.addr)),
+        device: Some("test-mac".parse().unwrap()),
+        ..Config::default()
+    };
+    let client = Client::new(
+        cfg.server.as_deref().unwrap(),
+        "test-token".to_owned(),
+        None,
+        None,
+    )
+    .unwrap();
+    let ctx = Ctx {
+        home: home.clone(),
+        config: cfg,
+        device: "test-mac".parse().unwrap(),
+        repo: crate::identity::RepoInfo::default(),
+        known: None,
+        client,
+    };
+
+    let mut daemon = Daemon::new_headless(ctx)
+        .with_runner(crate::runner::FakeRunner::new("acp"))
+        .with_interactive_host(Some(Arc::clone(&host) as Arc<dyn InteractiveHost>))
+        .with_clock(Arc::new(move || t1));
+
+    // 1. Local interactive reconciliation transitions archived `herder:sess-done` -> Ended
+    //    and attaches token usage from `InteractiveHost::read_session_token_usage`.
+    let synced = daemon.reconcile_local_t3_running_agents(t1).await;
+    assert_eq!(synced, 1);
+    let done_path = format!(
+        "/v1/agents/{}/state",
+        agent_done.as_str().replace(':', "%3A")
+    );
+    let state_patch = srv
+        .bodies
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(m, p, _)| m == "POST" && p == &done_path)
+        .map(|(_, _, b)| b.clone())
+        .expect("state update for herder:sess-done");
+    assert_eq!(state_patch["state"], "ended");
+    assert_eq!(state_patch["token_usage"]["tokens_in"], 12_000);
+
+    // 2. Pause-spell interrupt interrupts `herder:sess-busy` and skips scheduled `herder:sess-sched`.
+    daemon
+        .interrupt_for_paused_board(&board_slug, Some(t1), true, t1)
+        .await;
+    assert_eq!(
+        host.interrupted.lock().unwrap().as_slice(),
+        &["sess-busy".to_owned()]
+    );
+
+    // 3. `send_wake` and `read_messages` route `herder:` agents through `InteractiveHost`.
+    let sent = daemon
+        .send_wake(&agent_busy, "resume now", SendMode::Auto)
+        .await;
+    assert!(matches!(sent, wakes::Sent::Delivered));
+    assert_eq!(
+        host.sent.lock().unwrap().as_slice(),
+        &[(
+            "sess-busy".to_owned(),
+            "resume now".to_owned(),
+            SendMode::Auto
+        )]
+    );
+    let recent = daemon.read_messages(&agent_busy).await.unwrap().unwrap();
+    assert_eq!(recent.user.len(), 1);
+    assert!(recent.user[0].text.contains("0123456789abcdef"));
+}
+
+#[tokio::test]
+async fn headless_daemon_without_runner_does_not_claim_t3_agents_or_release_t3_tasks() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    let srv = UsageStubServer::start().await;
+    let now: Timestamp = "2026-12-25T14:00:00Z".parse().unwrap();
+    let since = now - chrono::Duration::minutes(45);
+    let noticed = now - chrono::Duration::minutes(10);
+
+    let board_slug: BoardSlug = "factory".parse().unwrap();
+    let device: DeviceName = "test-mac".parse().unwrap();
+    let t3_agent: AgentId = "t3:local-thread-1".parse().unwrap();
+    let dispatch_agent: AgentId = format!("dispatch:{device}").parse().unwrap();
+
+    let t3_info = Agent {
+        id: t3_agent.clone(),
+        handle: t3_agent.as_str().to_owned(),
+        runtime: Runtime::Claude,
+        device: device.clone(),
+        role: AgentRole::Worker,
+        title: None,
+        repo: None,
+        branch: None,
+        cwd: None,
+        native_ids: BTreeMap::new(),
+        forked_from: None,
+        parent_agent: None,
+        wakeable: Some(true),
+        state: AgentState::Ended,
+        paused_until: None,
+        boards: vec![board_slug.clone()],
+        last_seen: since,
+        created_at: since,
+    };
+
+    let task_id: TaskId = "factory-42".parse().unwrap();
+    let doing_task: Task = serde_json::from_value(serde_json::json!({
+        "id": task_id,
+        "board": board_slug,
+        "title": "Local T3 task",
+        "body": "body",
+        "acceptance": "accept",
+        "status": "doing",
+        "priority": "p2",
+        "owner": t3_agent,
+        "owner_stale": false,
+        "created_by": t3_agent,
+        "auto": false,
+        "ready": false,
+        "version": 1,
+        "blockers": [],
+        "created_at": since,
+        "updated_at": noticed,
+    }))
+    .unwrap();
+    let single_idle_notice = Event {
+        seq: 10,
+        at: noticed,
+        board: Some(board_slug.clone()),
+        task: Some(task_id.clone()),
+        actor: "server".into(),
+        event_type: EventType::TaskUpdated,
+        payload: serde_json::json!({
+            "fields": [],
+            "idle_doing": since,
+            "away": t3_agent,
+        }),
+    };
+    {
+        let mut resps = srv.responses.lock().unwrap();
+        resps.insert(
+            (
+                "GET".to_owned(),
+                format!("/v1/agents/{}", t3_agent.as_str().replace(':', "%3A")),
+            ),
+            (StatusCode::OK, serde_json::to_value(&t3_info).unwrap()),
+        );
+        let task_detail = board_proto::TaskDetail {
+            task: doing_task.clone(),
+            notes: vec![],
+            evidence: vec![],
+            blocks: vec![],
+            children: vec![],
+            child_tasks: vec![],
+            asks: vec![],
+            history: vec![single_idle_notice],
+            handles: BTreeMap::new(),
+        };
+        resps.insert(
+            ("GET".to_owned(), format!("/v1/tasks/{task_id}")),
+            (StatusCode::OK, serde_json::to_value(&task_detail).unwrap()),
+        );
+    }
+
+    let cfg = Config {
+        server: Some(format!("http://{}", srv.addr)),
+        device: Some(device.clone()),
+        dispatch_mode: DispatchMode::Legacy,
+        ..Config::default()
+    };
+    let client = Client::new(
+        cfg.server.as_deref().unwrap(),
+        "test-token".to_owned(),
+        None,
+        None,
+    )
+    .unwrap();
+    let ctx = Ctx {
+        home,
+        config: cfg,
+        device: device.clone(),
+        repo: crate::identity::RepoInfo::default(),
+        known: None,
+        client,
+    };
+
+    // No `.with_runner(...)` and no `[acp_runner]` -> `UnconfiguredRunner` (`kind() == "none"`).
+    let mut daemon = Daemon::new_headless(ctx).with_clock(Arc::new(move || now));
+    assert_eq!(daemon.runner_kind(), "none");
+    assert_eq!(daemon.runner_source(), None);
+    assert_eq!(daemon.interactive_source(), None);
+
+    // Mark this device as dispatching `factory` in legacy mode so `note_for_dispatch` runs.
+    daemon.dispatch_claim_supported = Some(false);
+    daemon.boards.insert(
+        board_slug.clone(),
+        serde_json::from_value(serde_json::json!({
+            "slug": board_slug,
+            "title": "Factory",
+            "goal": "g",
+            "status": "active",
+            "repos": [],
+            "autopilot": true,
+            "coordinator": dispatch_agent,
+            "home_devices": [device],
+            "counts": board_proto::StatusCounts::default(),
+            "open_asks": 0,
+            "created_at": since,
+            "updated_at": since,
+        }))
+        .unwrap(),
+    );
+
+    let answer_event = Event {
+        seq: 11,
+        at: now,
+        board: Some(board_slug.clone()),
+        task: Some(task_id.clone()),
+        actor: "human:owner".into(),
+        event_type: EventType::AskAnswered,
+        payload: serde_json::json!({
+            "id": 7,
+            "agent": t3_agent,
+        }),
+    };
+
+    // 1. `wakeable`, `Seen::needs_thread_check`, and `Reach::alone` must NOT match `t3:`.
+    assert!(daemon.wakeable(Some(&t3_agent), &answer_event).is_none());
+    let seen = wakes::Seen {
+        agent: t3_info,
+        since,
+        idled: false,
+        thread: wakes::ThreadCheck::NotAsked,
+        idle_busy_until: None,
+    };
+    assert!(!seen.needs_thread_check(&device, daemon.runner_source(), daemon.interactive_source()));
+    assert!(matches!(
+        daemon.reach(&seen, now),
+        wakes::Reach::Never(wakes::Unreachable::NotT3)
+    ));
+
+    // 2. `on_event` for `AskAnswered` on a `t3:` asker must NOT queue a local wake, and
+    //    `note_for_dispatch` MUST owe `Owed::Answer` instead of suppressing it.
+    let reconcile = daemon.on_event(&answer_event, now).await.unwrap();
+    assert!(reconcile);
+    assert!(
+        !daemon.state.wakes.contains_key(&t3_agent),
+        "headless UnconfiguredRunner must not queue wakes for t3: agents"
+    );
+    assert!(
+        daemon.state.owed.iter().any(|o| matches!(
+            o,
+            Owed::Answer { ask: 7, asker, .. } if asker == &t3_agent
+        )),
+        "headless UnconfiguredRunner must not suppress Owed::Answer for t3: askers"
+    );
+
+    // 3. `scan_away_doing` must NOT treat `UnconfiguredRunner::status()` (`runnable: false`)
+    //    as `local_thread_gone = true` to prematurely release a `t3:` task after one notice.
+    let owed_release = daemon
+        .scan_away_doing(&board_slug, &dispatch_agent, &[doing_task], now)
+        .await;
+    assert!(!owed_release);
+    assert!(
+        srv.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(m, p)| m == "GET" && p.starts_with("/v1/agents/")),
+        "scan_away_doing must have fetched TaskDetail and Agent info"
+    );
+    assert!(
+        !daemon
+            .state
+            .owed
+            .iter()
+            .any(|o| matches!(o, Owed::Release { task, .. } if task == &task_id)),
+        "headless UnconfiguredRunner must not mark local t3: thread gone or owe Release"
+    );
+}
+
+#[tokio::test]
+async fn acp_runner_with_interactive_host_wakes_and_scans_interactive_agents() {
+    use crate::interactive_host::{InteractiveHost, SessionInfo};
+    use futures_util::future::BoxFuture;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct MockHerderHost {
+        sessions: Mutex<BTreeMap<String, SessionInfo>>,
+    }
+
+    impl InteractiveHost for MockHerderHost {
+        fn kind(&self) -> &'static str {
+            "herder"
+        }
+        fn agent_source(&self) -> AgentSource {
+            AgentSource::Herder
+        }
+        fn native_id_key(&self) -> &'static str {
+            "herder_session"
+        }
+        fn session_info<'a>(&'a self, sid: &'a str) -> BoxFuture<'a, Result<Option<SessionInfo>>> {
+            let found = self.sessions.lock().unwrap().get(sid).cloned();
+            Box::pin(async move { Ok(found) })
+        }
+        fn send<'a>(&'a self, _: &'a str, _: &'a str, _: SendMode) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn interrupt<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn recent_messages<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<Option<crate::interactive_host::RecentMessages>>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("home"));
+    let srv = UsageStubServer::start().await;
+    let now: Timestamp = "2026-12-25T15:00:00Z".parse().unwrap();
+    let since = now - chrono::Duration::minutes(45);
+    let noticed = now - chrono::Duration::minutes(10);
+
+    let board_slug: BoardSlug = "factory".parse().unwrap();
+    let device: DeviceName = "test-mac".parse().unwrap();
+    let dispatch_agent: AgentId = format!("dispatch:{device}").parse().unwrap();
+    let herder_live: AgentId = "herder:sess-live".parse().unwrap();
+    let herder_gone: AgentId = "herder:sess-gone".parse().unwrap();
+    let acp_agent: AgentId = "antigravity:run-1".parse().unwrap();
+    let t3_agent: AgentId = "t3:other-1".parse().unwrap();
+
+    let host = Arc::new(MockHerderHost::default());
+    host.sessions.lock().unwrap().insert(
+        "sess-live".into(),
+        SessionInfo {
+            archived: false,
+            settled: false,
+            pending_requests: 0,
+            has_open_pr: false,
+            has_watched_pr: false,
+            runtime: Runtime::Antigravity,
+            worktree: None,
+            runs: Some(1),
+            busy: false,
+        },
+    );
+    host.sessions.lock().unwrap().insert(
+        "sess-gone".into(),
+        SessionInfo {
+            archived: true,
+            settled: false,
+            pending_requests: 0,
+            has_open_pr: false,
+            has_watched_pr: false,
+            runtime: Runtime::Antigravity,
+            worktree: None,
+            runs: Some(1),
+            busy: false,
+        },
+    );
+
+    let make_agent = |id: &AgentId| Agent {
+        id: id.clone(),
+        handle: id.as_str().to_owned(),
+        runtime: Runtime::Antigravity,
+        device: device.clone(),
+        role: AgentRole::Worker,
+        title: None,
+        repo: None,
+        branch: None,
+        cwd: None,
+        native_ids: BTreeMap::new(),
+        forked_from: None,
+        parent_agent: None,
+        wakeable: Some(true),
+        state: AgentState::Ended,
+        paused_until: None,
+        boards: vec![board_slug.clone()],
+        last_seen: since,
+        created_at: since,
+    };
+    let make_task = |id: &str, owner: &AgentId| -> Task {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "board": board_slug,
+            "title": format!("Task {id}"),
+            "body": "b",
+            "acceptance": "a",
+            "status": "doing",
+            "priority": "p2",
+            "owner": owner,
+            "owner_stale": false,
+            "created_by": owner,
+            "auto": false,
+            "ready": false,
+            "version": 1,
+            "blockers": [],
+            "created_at": since,
+            "updated_at": noticed,
+        }))
+        .unwrap()
+    };
+    let live_task = make_task("factory-10", &herder_live);
+    let gone_task = make_task("factory-11", &herder_gone);
+    let make_notice = |seq: i64, task: &TaskId, owner: &AgentId| Event {
+        seq,
+        at: noticed,
+        board: Some(board_slug.clone()),
+        task: Some(task.clone()),
+        actor: "server".into(),
+        event_type: EventType::TaskUpdated,
+        payload: serde_json::json!({
+            "fields": [],
+            "idle_doing": since,
+            "away": owner,
+        }),
+    };
+    {
+        let mut resps = srv.responses.lock().unwrap();
+        for agent in [&herder_live, &herder_gone] {
+            resps.insert(
+                (
+                    "GET".to_owned(),
+                    format!("/v1/agents/{}", agent.as_str().replace(':', "%3A")),
+                ),
+                (
+                    StatusCode::OK,
+                    serde_json::to_value(make_agent(agent)).unwrap(),
+                ),
+            );
+        }
+        let live_detail = board_proto::TaskDetail {
+            task: live_task.clone(),
+            notes: vec![],
+            evidence: vec![],
+            blocks: vec![],
+            children: vec![],
+            child_tasks: vec![],
+            asks: vec![],
+            history: vec![make_notice(20, &live_task.id, &herder_live)],
+            handles: BTreeMap::new(),
+        };
+        let gone_detail = board_proto::TaskDetail {
+            task: gone_task.clone(),
+            notes: vec![],
+            evidence: vec![],
+            blocks: vec![],
+            children: vec![],
+            child_tasks: vec![],
+            asks: vec![],
+            history: vec![make_notice(21, &gone_task.id, &herder_gone)],
+            handles: BTreeMap::new(),
+        };
+        resps.insert(
+            ("GET".to_owned(), format!("/v1/tasks/{}", live_task.id)),
+            (StatusCode::OK, serde_json::to_value(&live_detail).unwrap()),
+        );
+        resps.insert(
+            ("GET".to_owned(), format!("/v1/tasks/{}", gone_task.id)),
+            (StatusCode::OK, serde_json::to_value(&gone_detail).unwrap()),
+        );
+    }
+
+    let cfg = Config {
+        server: Some(format!("http://{}", srv.addr)),
+        device: Some(device.clone()),
+        dispatch_mode: DispatchMode::Legacy,
+        ..Config::default()
+    };
+    let client = Client::new(
+        cfg.server.as_deref().unwrap(),
+        "test-token".to_owned(),
+        None,
+        None,
+    )
+    .unwrap();
+    let ctx = Ctx {
+        home,
+        config: cfg,
+        device: device.clone(),
+        repo: crate::identity::RepoInfo::default(),
+        known: None,
+        client,
+    };
+
+    let mut daemon = Daemon::new_headless(ctx)
+        .with_runner(crate::runner::FakeRunner::new("acp"))
+        .with_interactive_host(Some(Arc::clone(&host) as Arc<dyn InteractiveHost>))
+        .with_clock(Arc::new(move || now));
+    daemon.dispatch_claim_supported = Some(false);
+    daemon.boards.insert(
+        board_slug.clone(),
+        serde_json::from_value(serde_json::json!({
+            "slug": board_slug,
+            "title": "Factory",
+            "goal": "g",
+            "status": "active",
+            "repos": [],
+            "autopilot": true,
+            "coordinator": dispatch_agent,
+            "home_devices": [device],
+            "counts": board_proto::StatusCounts::default(),
+            "open_asks": 0,
+            "created_at": since,
+            "updated_at": since,
+        }))
+        .unwrap(),
+    );
+
+    let answer_event = Event {
+        seq: 30,
+        at: now,
+        board: Some(board_slug.clone()),
+        task: Some(live_task.id.clone()),
+        actor: "human:owner".into(),
+        event_type: EventType::AskAnswered,
+        payload: serde_json::json!({
+            "id": 9,
+            "agent": herder_live,
+        }),
+    };
+
+    // 1. `wakeable` accepts both `acp` (`Antigravity`) and attached `InteractiveHost` (`Herder`),
+    //    while rejecting unrelated `t3:` agents.
+    assert_eq!(
+        daemon.wakeable(Some(&herder_live), &answer_event),
+        Some(&herder_live)
+    );
+    assert_eq!(
+        daemon.wakeable(Some(&acp_agent), &answer_event),
+        Some(&acp_agent)
+    );
+    assert!(daemon.wakeable(Some(&t3_agent), &answer_event).is_none());
+
+    // 2. `AskAnswered` for an `interactive_source()` agent queues a wake AND skips `Owed::Answer`.
+    let reconcile = daemon.on_event(&answer_event, now).await.unwrap();
+    assert!(!reconcile);
+    assert!(
+        daemon.state.wakes.contains_key(&herder_live),
+        "AskAnswered must queue wake for InteractiveHost agent on acp+InteractiveHost host"
+    );
+    assert!(
+        daemon.state.owed.is_empty(),
+        "note_for_dispatch skips Owed::Answer because wakeable queued the wake"
+    );
+
+    // 3. `scan_away_doing` checks `InteractiveHost::session_info` via `agent_thread_status`:
+    //    archived `herder:sess-gone` owes Release after a single notice; live `herder:sess-live`
+    //    waits for the repeat notice.
+    let owed = daemon
+        .scan_away_doing(
+            &board_slug,
+            &dispatch_agent,
+            &[live_task.clone(), gone_task.clone()],
+            now,
+        )
+        .await;
+    assert!(owed);
+    assert!(
+        daemon
+            .state
+            .owed
+            .iter()
+            .any(|o| matches!(o, Owed::Release { task, .. } if task == &gone_task.id)),
+        "archived InteractiveHost session must be detected as local_thread_gone"
+    );
+    assert!(
+        !daemon
+            .state
+            .owed
+            .iter()
+            .any(|o| matches!(o, Owed::Release { task, .. } if task == &live_task.id)),
+        "live InteractiveHost session must not be released after a single notice"
+    );
 }

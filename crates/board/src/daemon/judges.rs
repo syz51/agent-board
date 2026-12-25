@@ -2009,7 +2009,7 @@ fn brief_kind(kind: JudgeKind) -> crate::brief::JudgeKind {
     }
 }
 
-impl<T: T3 + 'static> Daemon<T> {
+impl Daemon {
     /// Follows the judges started on `board`, closes its reviewed tasks, and starts the
     /// judges it needs. `in_progress` is how many tasks hold a slot. With
     /// [`Judging::Verdicts`] it follows the judges, starts verdict judges, and reads and
@@ -2794,12 +2794,14 @@ impl<T: T3 + 'static> Daemon<T> {
         project: &Path,
         run: &JudgeRun,
     ) -> Result<Option<String>> {
-        if run.runner.as_deref().unwrap_or("t3") != "t3" {
+        let Some(host) = self.interactive_host.as_ref() else {
+            return Ok(None);
+        };
+        if run.runner.as_deref().unwrap_or("t3") != host.kind() {
             return Ok(None);
         }
-        let found = self
-            .t3
-            .threads_titled(project, &run.title)
+        let found = host
+            .sessions_titled(project, &run.title)
             .await
             .context("looking for the thread of an unfinished judge start")?
             .into_iter()
@@ -2824,17 +2826,21 @@ impl<T: T3 + 'static> Daemon<T> {
             if run.run_brief_kind() == crate::brief::JudgeKind::Review {
                 crate::brief::append_review_deploy_mode_assignment(&mut brief, board.deploy_mode);
             }
-            let sent = if self.runner.kind() == "t3" {
+            let sent = if self.runner.kind() == host.kind() {
                 self.runner
-                    .send(&RunHandle::t3(&found.id), &SteerMessage::new(&brief))
+                    .send(
+                        &RunHandle::new(host.kind(), &found.id),
+                        &SteerMessage::new(&brief),
+                    )
                     .await
             } else {
-                self.t3.send(&found.id, &brief).await
+                host.send(&found.id, &brief, SendMode::Queue).await
             };
             if let Err(err) = sent {
                 tracing::warn!(
-                    "briefing judge thread {} left by an earlier start: {err:#}; archive it in T3",
-                    found.id
+                    "briefing judge thread {} left by an earlier start: {err:#}; archive it in {}",
+                    found.id,
+                    host.kind()
                 );
                 return Ok(None);
             }
@@ -2867,8 +2873,12 @@ impl<T: T3 + 'static> Daemon<T> {
             run.registered = true;
         }
         if run.kind == JudgeKind::Review && !run.noted {
-            let link = if runner_kind == "t3" {
-                match self.t3.thread_link(&thread).await {
+            let link = if let Some(host) = self
+                .interactive_host
+                .as_ref()
+                .filter(|h| h.kind() == runner_kind)
+            {
+                match host.session_link(&thread).await {
                     Ok(Some(link)) => link,
                     _ => format!("thread {thread}"),
                 }

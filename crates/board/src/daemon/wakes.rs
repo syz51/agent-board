@@ -40,13 +40,14 @@ impl Seen {
     pub(super) fn needs_thread_check(
         &self,
         device: &DeviceName,
-        runner_source: AgentSource,
+        runner_source: Option<AgentSource>,
+        interactive_source: Option<AgentSource>,
     ) -> bool {
         self.agent.state == AgentState::Ended
             && self.thread == ThreadCheck::NotAsked
             && &self.agent.device == device
-            && (self.agent.id.source() == runner_source
-                || self.agent.id.source() == AgentSource::T3)
+            && (runner_source == Some(self.agent.id.source())
+                || interactive_source == Some(self.agent.id.source()))
     }
 }
 
@@ -103,11 +104,12 @@ impl Reach {
     pub(super) fn of(
         seen: &Seen,
         device: &DeviceName,
-        runner_source: AgentSource,
+        runner_source: Option<AgentSource>,
+        interactive_source: Option<AgentSource>,
         full_until: Option<Timestamp>,
         now: Timestamp,
     ) -> Self {
-        match Self::alone(seen, device, runner_source, now) {
+        match Self::alone(seen, device, runner_source, interactive_source, now) {
             // Codex and opencode agents spend other limits; Claude and Antigravity respect
             // the daemon's active usage reading.
             Self::Now | Self::Held
@@ -124,14 +126,16 @@ impl Reach {
     pub(super) fn alone(
         seen: &Seen,
         device: &DeviceName,
-        runner_source: AgentSource,
+        runner_source: Option<AgentSource>,
+        interactive_source: Option<AgentSource>,
         now: Timestamp,
     ) -> Self {
         let agent = &seen.agent;
         if &agent.device != device {
             return Self::Never(Unreachable::Elsewhere);
         }
-        if agent.id.source() != runner_source && agent.id.source() != AgentSource::T3 {
+        if runner_source != Some(agent.id.source()) && interactive_source != Some(agent.id.source())
+        {
             return Self::Never(Unreachable::NotT3);
         }
         if seen.thread == ThreadCheck::Gone {
@@ -192,7 +196,7 @@ pub(super) struct Look {
     pub(super) read: Option<Result<Sorted>>,
     /// The thread's latest messages, when just read: the fresh-session check uses them
     /// instead of reading again.
-    pub(super) recent: Option<crate::t3::RecentMessages>,
+    pub(super) recent: Option<crate::interactive_host::RecentMessages>,
 }
 
 /// The due timed-out messages of an agent, sorted by what a read of its thread found.
@@ -210,7 +214,7 @@ pub(super) struct Sorted {
 /// answers on.
 pub(super) fn sort_unsure(
     unsure: &UnsureWakes,
-    read: Option<&crate::t3::RecentMessages>,
+    read: Option<&crate::interactive_host::RecentMessages>,
     now: Timestamp,
 ) -> Sorted {
     let mut sorted = Sorted {
@@ -266,8 +270,8 @@ pub(super) fn requeue_unsure(mut queue: WakeQueue, missing: &[UnsureMessage]) ->
 /// missing only when T3 has no run of the thread active or queued, which might still take
 /// the message.
 pub(super) fn arrival_in(
-    recent: &crate::t3::RecentMessages,
-    has: impl FnOnce(&[crate::t3::UserMessage]) -> bool,
+    recent: &crate::interactive_host::RecentMessages,
+    has: impl FnOnce(&[crate::interactive_host::UserMessage]) -> bool,
 ) -> Arrival {
     if has(&recent.user) {
         Arrival::Found
@@ -524,7 +528,7 @@ pub(super) fn format_sticky_wake_message(wake: &StickyWake) -> String {
     )
 }
 
-impl<T: T3 + 'static> Daemon<T> {
+impl Daemon {
     /// Polls `GET /v1/devices/{name}/wakes`, verifies any previously timed-out sticky wakes
     /// in `daemon.db`'s `unsure_sends` (acknowledging ones confirmed delivered, allowing at
     /// most one resend for ones confirmed missing), delivers new pending sticky wakes via
@@ -620,7 +624,7 @@ impl<T: T3 + 'static> Daemon<T> {
                 .with_mode(sticky_wake_send_mode(&wake.kind));
             match tokio::time::timeout(WAKE_SEND_TIMEOUT, runner.send(&handle, &steer)).await {
                 Ok(Ok(())) => {
-                    self.t3.invalidate_running_cache();
+                    self.invalidate_interactive_running_cache();
                     self.remove_unsure_digest(&agent_id, &digest);
                     self.sticky_resent.remove(&wake.id);
                     let _ = self.db.delete_unsure_send(&agent_id, &digest);
@@ -843,10 +847,18 @@ impl<T: T3 + 'static> Daemon<T> {
             return Some((runner, handle, agent_id));
         }
         let agent_id = wake.agent_id.clone()?;
-        let runner_kind = match agent_id.source() {
-            AgentSource::T3 => "t3",
-            AgentSource::Antigravity => "acp",
-            _ => self.runner.kind(),
+        let runner_kind = if let Some(host) = self
+            .interactive_host
+            .as_ref()
+            .filter(|h| agent_id.source() == h.agent_source())
+        {
+            host.kind()
+        } else {
+            match agent_id.source() {
+                AgentSource::T3 => "t3",
+                AgentSource::Antigravity => "acp",
+                _ => self.runner.kind(),
+            }
         };
         let runner = self
             .runners
@@ -888,7 +900,7 @@ impl<T: T3 + 'static> Daemon<T> {
         if let Some((ref runner, ref handle, ref agent_id)) = target {
             let cancel_outcome =
                 tokio::time::timeout(WAKE_SEND_TIMEOUT, runner.cancel(handle, reason)).await;
-            self.t3.invalidate_running_cache();
+            self.invalidate_interactive_running_cache();
             match cancel_outcome {
                 Ok(Ok(())) => {}
                 Ok(Err(err)) if err.downcast_ref::<CancelUnsupported>().is_some() => {
@@ -998,20 +1010,27 @@ impl<T: T3 + 'static> Daemon<T> {
     }
 
     /// `agent`'s recent messages for checking timed-out wake-up deliveries, read within
-    /// [`Timing::thread_check`]; `None` when the runner no longer knows the run/thread.
+    /// [`Timing::thread_check`]; `None` when the runner/host no longer knows the run/session.
     pub(super) async fn read_messages(
         &self,
         agent: &AgentId,
-    ) -> Result<Option<crate::t3::RecentMessages>> {
+    ) -> Result<Option<crate::interactive_host::RecentMessages>> {
         let (runner, handle) = self.resolve_runner_for_agent(agent);
-        if runner.kind() == "t3" || agent.source() == AgentSource::T3 {
+        if let Some(host) = self.interactive_host.as_ref()
+            && (runner.kind() == host.kind() || agent.source() == host.agent_source())
+        {
             return tokio::time::timeout(
                 self.timing.thread_check,
-                self.t3.recent_messages(&handle.native_id),
+                host.recent_messages(&handle.native_id),
             )
             .await
             .unwrap_or_else(|_| {
-                Err(TimedOut(format!("t3 thread show {}", handle.native_id)).into())
+                Err(TimedOut(format!(
+                    "{} recent_messages {}",
+                    host.kind(),
+                    handle.native_id
+                ))
+                .into())
             });
         }
         let check = async {
@@ -1028,13 +1047,13 @@ impl<T: T3 + 'static> Daemon<T> {
                         Some(digest) => format!("{}\n{}", ev.summary, wake_marker(digest)),
                         None => ev.summary,
                     };
-                    crate::t3::UserMessage {
+                    crate::interactive_host::UserMessage {
                         text,
                         run: ev.metadata.get("run_id").cloned(),
                     }
                 })
                 .collect();
-            Ok(Some(crate::t3::RecentMessages {
+            Ok(Some(crate::interactive_host::RecentMessages {
                 busy: status.busy,
                 user,
             }))
@@ -1202,17 +1221,11 @@ impl<T: T3 + 'static> Daemon<T> {
                         false
                     } else {
                         let local_thread_gone = if info.device == self.ctx.device
-                            && owner.source() == self.runner_source()
+                            && self.owns_agent_source(owner.source())
                         {
-                            let handle = RunHandle::new(self.runner.kind(), owner.native())
-                                .with_agent_id(owner.clone());
                             matches!(
-                                tokio::time::timeout(
-                                    self.timing.thread_check,
-                                    self.runner.status(&handle),
-                                )
-                                .await,
-                                Ok(Ok(status)) if !status.runnable
+                                self.agent_thread_status(owner, None).await,
+                                Ok(status) if !status.runnable
                             )
                         } else {
                             false
@@ -1721,15 +1734,15 @@ impl<T: T3 + 'static> Daemon<T> {
             && event.payload["fields"] == serde_json::json!(["coordinator"])
     }
 
-    /// `agent` when it is owned by this daemon's runner source and did not cause `event`.
-    /// Whether it is on this device and awake is checked when the wake-up is sent.
+    /// `agent` when it is owned by this daemon's runner or attached interactive host and did
+    /// not cause `event`. Whether it is on this device and awake is checked when the wake-up
+    /// is sent.
     pub(super) fn wakeable<'a>(
         &self,
         agent: Option<&'a AgentId>,
         event: &Event,
     ) -> Option<&'a AgentId> {
-        let source = self.runner_source();
-        agent.filter(|a| a.as_str() != event.actor && a.source() == source)
+        agent.filter(|a| a.as_str() != event.actor && self.owns_agent_source(a.source()))
     }
 
     /// Sends the queued wake-ups, one message per agent, after checking each again. The
@@ -2019,7 +2032,11 @@ impl<T: T3 + 'static> Daemon<T> {
         let registered = seen.agent.cwd.clone();
         // Asked once per state change, also while a failed send backs off. A thread that goes
         // later is found by the next send that fails, which asks the runner again.
-        if seen.needs_thread_check(&self.ctx.device, self.runner_source()) {
+        if seen.needs_thread_check(
+            &self.ctx.device,
+            self.runner_source(),
+            self.interactive_source(),
+        ) {
             // Its folder: the worktree T3 names, else the one its session registered from.
             let _permit = reads.acquire().await;
             seen.thread = match self
@@ -2450,31 +2467,33 @@ impl<T: T3 + 'static> Daemon<T> {
     }
 
     /// Sends `message` to `agent`'s run through the active [`Runner`] (or directly through
-    /// `self.t3` for local `t3:` threads when the default managed runner is not `t3`) with
-    /// `mode`; on a failure, checks whether the thread/run is gone.
+    /// `self.interactive_host` for local interactive sessions when the default managed runner
+    /// differs) with `mode`; on a failure, checks whether the session/run is gone.
     pub(super) async fn send_wake(&self, agent: &AgentId, message: &str, mode: SendMode) -> Sent {
         let thread = agent.native();
-        if agent.source() == AgentSource::T3 && self.runner.kind() != "t3" {
-            let err = match tokio::time::timeout(
-                WAKE_SEND_TIMEOUT,
-                self.t3.send_with_mode(thread, message, mode),
-            )
-            .await
-            {
-                Ok(Ok(())) => {
-                    self.t3.invalidate_running_cache();
-                    return Sent::Delivered;
-                }
-                Ok(Err(err)) if err.downcast_ref::<TimedOut>().is_some() => {
-                    return Sent::MaybeDelivered(err);
-                }
-                Ok(Err(err)) => err,
-                Err(_) => {
-                    return Sent::MaybeDelivered(TimedOut(format!("t3 send {thread}")).into());
-                }
-            };
-            return match tokio::time::timeout(WAKE_SEND_TIMEOUT, self.t3.thread_info(thread)).await
-            {
+        if let Some(host) = self.interactive_host.as_ref()
+            && agent.source() == host.agent_source()
+            && self.runner.kind() != host.kind()
+        {
+            let err =
+                match tokio::time::timeout(WAKE_SEND_TIMEOUT, host.send(thread, message, mode))
+                    .await
+                {
+                    Ok(Ok(())) => {
+                        host.invalidate_running_cache();
+                        return Sent::Delivered;
+                    }
+                    Ok(Err(err)) if err.downcast_ref::<TimedOut>().is_some() => {
+                        return Sent::MaybeDelivered(err);
+                    }
+                    Ok(Err(err)) => err,
+                    Err(_) => {
+                        return Sent::MaybeDelivered(
+                            TimedOut(format!("{} send {thread}", host.kind())).into(),
+                        );
+                    }
+                };
+            return match tokio::time::timeout(WAKE_SEND_TIMEOUT, host.session_info(thread)).await {
                 Ok(Ok(Some(info))) if !info.runnable(None) => Sent::Gone(err),
                 Ok(Ok(None)) => Sent::Gone(err),
                 _ => Sent::Failed(err),
@@ -2485,7 +2504,7 @@ impl<T: T3 + 'static> Daemon<T> {
         let err =
             match tokio::time::timeout(WAKE_SEND_TIMEOUT, self.runner.send(&handle, &msg)).await {
                 Ok(Ok(())) => {
-                    self.t3.invalidate_running_cache();
+                    self.invalidate_interactive_running_cache();
                     return Sent::Delivered;
                 }
                 Ok(Err(err)) if err.downcast_ref::<TimedOut>().is_some() => {
@@ -2667,6 +2686,7 @@ impl<T: T3 + 'static> Daemon<T> {
             seen,
             &self.ctx.device,
             self.runner_source(),
+            self.interactive_source(),
             self.usage_full_until(now),
             now,
         )

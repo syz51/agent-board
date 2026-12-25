@@ -1,4 +1,5 @@
 use super::*;
+use crate::t3::T3Cli;
 use board_proto::ApiError;
 use reqwest::StatusCode;
 
@@ -135,7 +136,7 @@ impl UsageStubServer {
         }
     }
 
-    fn make_daemon(&self, home: &Home, cfg: Config, source: UsageSource) -> Daemon<T3Cli> {
+    fn make_daemon(&self, home: &Home, cfg: Config, source: UsageSource) -> Daemon {
         self.make_daemon_with_t3(home, cfg, source, T3Cli::locate(None))
     }
 
@@ -145,7 +146,7 @@ impl UsageStubServer {
         mut cfg: Config,
         source: UsageSource,
         t3: T,
-    ) -> Daemon<T> {
+    ) -> Daemon {
         cfg.server = Some(format!("http://{}", self.addr));
         cfg.device = Some("test-mac".parse().unwrap());
         let client = Client::new(

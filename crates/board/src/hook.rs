@@ -2230,7 +2230,7 @@ async fn resolve_target_t3_syncs(
     targets: &[ThreadSyncTarget],
     now: Timestamp,
 ) -> Vec<ResolvedTargetSync> {
-    use crate::runner::T3DbThreadLookup;
+    use crate::interactive_host::t3::T3DbThreadLookup;
     use crate::t3::T3 as _;
 
     let explicit_db = config
@@ -2253,7 +2253,7 @@ async fn resolve_target_t3_syncs(
         let mut need_cli = explicit_cli && !explicit_db;
 
         if !need_cli && let Some(db) = t3_state_db {
-            match crate::runner::read_t3_thread_status(db, &target.thread_id) {
+            match crate::interactive_host::t3::read_t3_thread_status(db, &target.thread_id) {
                 T3DbThreadLookup::Deleted => {
                     desired = Some(AgentState::Ended);
                 }
@@ -2318,7 +2318,7 @@ async fn resolve_target_t3_syncs(
                     let task = tokio::task::spawn_blocking(move || {
                         let session_since =
                             state::load_agent(&home, &agent_id_for_read).session_started_at;
-                        crate::runner::read_t3_thread_token_usage_window(
+                        crate::interactive_host::t3::read_t3_thread_token_usage_window(
                             &db_path,
                             &tid,
                             session_since,
@@ -3056,7 +3056,7 @@ pub(super) fn t3_state_db_path(config: &Config) -> Option<PathBuf> {
                 .join("statev2.sqlite"),
         );
     }
-    crate::runner::default_t3_state_db_path()
+    crate::interactive_host::t3::default_t3_state_db_path()
 }
 
 /// Whether a queued `pending_halt` reason came from a coordinator stand-down (which still
@@ -3111,7 +3111,7 @@ fn check_scheduled_thread(
         t3_thread_id().or_else(|| agent.as_str().strip_prefix("t3:").map(str::to_owned));
     let found = thread_id
         .zip(t3_state_db)
-        .is_some_and(|(tid, db)| crate::runner::is_t3_scheduled_thread(db, &tid));
+        .is_some_and(|(tid, db)| crate::interactive_host::t3::is_t3_scheduled_thread(db, &tid));
     *scheduled_checked = Some(found);
     if found {
         local.scheduled_thread = true;
@@ -4381,8 +4381,8 @@ impl Hook<'_> {
         }
         let read_fut = tokio::task::spawn_blocking(move || {
             if let Some(tid) = t3_thread_id
-                && let Some(db_path) = crate::runner::default_t3_state_db_path()
-                && let Some(usage) = crate::runner::read_t3_thread_token_usage_window(
+                && let Some(db_path) = crate::interactive_host::t3::default_t3_state_db_path()
+                && let Some(usage) = crate::interactive_host::t3::read_t3_thread_token_usage_window(
                     &db_path,
                     &tid,
                     session_since,
@@ -6106,7 +6106,9 @@ async fn pre_tool_halt_or_closing_step(
             || t3_thread_id()
                 .or_else(|| agent.as_str().strip_prefix("t3:").map(str::to_owned))
                 .zip(t3_state_db_path(&config))
-                .is_some_and(|(tid, db)| crate::runner::is_t3_scheduled_thread(&db, &tid))
+                .is_some_and(|(tid, db)| {
+                    crate::interactive_host::t3::is_t3_scheduled_thread(&db, &tid)
+                })
     };
     if let Some(step) = local.closing_step.clone() {
         if !is_stand_down_halt_reason(&step.halt_reason) && is_scheduled() {

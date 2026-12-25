@@ -1,7 +1,8 @@
 //! Background device-RPC bridge for `board watch`.
 //!
-//! Long-polls `GET /v1/devices/{device}/rpc/poll` and executes T3 thread operations locally
-//! via [`T3Cli`], posting compact, unwrapped, bounded results back to
+//! Long-polls `GET /v1/devices/{device}/rpc/poll` and executes interactive-host operations
+//! locally through an optional [`InteractiveHost`] plugin (plus host health reports via
+//! `host.report_now`), posting compact, unwrapped, bounded results back to
 //! `POST /v1/devices/{device}/rpc/{id}/reply`.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,7 +27,9 @@ use crate::client::{Client, is_endpoint_unsupported, is_unreachable};
 use crate::config::Config;
 use crate::daemon::Shutdown;
 use crate::daemon::reachability::{ReachabilityLoop, ServerReachability};
-use crate::t3::{self, T3Rpc};
+use crate::interactive_host::{
+    InteractiveHost, LaunchOptions, NO_INTERACTIVE_HOST_ERROR, SessionDetail, SessionSummary,
+};
 
 /// Maximum concurrent RPC handlers running on one device so bursts do not spawn excessive
 /// `t3` subprocesses.
@@ -48,18 +51,18 @@ const MAX_INLINE_REPLY_CHARS: usize = 4_000;
 /// Spawns the background device-RPC long-poll loop until `shutdown` resolves.
 /// Reads live `Config` snapshots from `config_rx` so `config.toml` reloads take effect
 /// immediately without restarting `board watch`.
-pub fn spawn<T: T3Rpc + 'static>(
+pub fn spawn(
     client: Client,
     device: DeviceName,
     config_rx: watch::Receiver<Config>,
-    t3: T,
+    host: Option<Arc<dyn InteractiveHost>>,
     shutdown: Shutdown,
 ) -> JoinHandle<()> {
     spawn_with_reachability(
         client,
         device,
         config_rx,
-        t3,
+        host,
         shutdown,
         Arc::new(ServerReachability::new()),
     )
@@ -67,11 +70,11 @@ pub fn spawn<T: T3Rpc + 'static>(
 
 /// Like [`spawn`], sharing `reachability` with the rest of `board watch` so unreachable
 /// failures deduplicate `WARN` logs and recover immediately when any loop reconnects.
-pub(crate) fn spawn_with_reachability<T: T3Rpc + 'static>(
+pub(crate) fn spawn_with_reachability(
     client: Client,
     device: DeviceName,
     config_rx: watch::Receiver<Config>,
-    t3: T,
+    host: Option<Arc<dyn InteractiveHost>>,
     shutdown: Shutdown,
     reachability: Arc<ServerReachability>,
 ) -> JoinHandle<()> {
@@ -79,7 +82,7 @@ pub(crate) fn spawn_with_reachability<T: T3Rpc + 'static>(
         client,
         device,
         config_rx,
-        t3,
+        host,
         shutdown,
         reachability,
         DEVICE_RPC_POLL_WAIT_SECS_DEFAULT,
@@ -89,18 +92,17 @@ pub(crate) fn spawn_with_reachability<T: T3Rpc + 'static>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn spawn_with_options<T: T3Rpc + 'static>(
+fn spawn_with_options(
     client: Client,
     device: DeviceName,
     config_rx: watch::Receiver<Config>,
-    t3: T,
+    host: Option<Arc<dyn InteractiveHost>>,
     mut shutdown: Shutdown,
     reachability: Arc<ServerReachability>,
     poll_wait_secs: u64,
     error_backoff_first: Duration,
     error_backoff_max: Duration,
 ) -> JoinHandle<()> {
-    let t3 = Arc::new(t3);
     let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_RPCS));
     tokio::spawn(
         async move {
@@ -120,7 +122,7 @@ fn spawn_with_options<T: T3Rpc + 'static>(
                         let client = client.clone();
                         let device = device.clone();
                         let config_rx = config_rx.clone();
-                        let t3 = Arc::clone(&t3);
+                        let host = host.clone();
                         let permits = Arc::clone(&permits);
                         // Start the per-RPC deadline immediately when polled so queued
                         // mutating RPCs cannot run after the server has already timed out.
@@ -145,7 +147,12 @@ fn spawn_with_options<T: T3Rpc + 'static>(
                             let cfg = config_rx.borrow().clone();
                             let reply = match tokio::time::timeout_at(
                                 deadline,
-                                handle_call_with_client(&t3, &cfg, &call, Some((&client, &device))),
+                                handle_call_with_client(
+                                    host.as_deref(),
+                                    &cfg,
+                                    &call,
+                                    Some((&client, &device)),
+                                ),
                             )
                             .await
                             {
@@ -212,27 +219,43 @@ fn spawn_with_options<T: T3Rpc + 'static>(
     .with_current_subscriber())
 }
 
-/// Dispatches one polled [`DeviceRpcCall`] locally using `t3` and `config`.
-pub async fn handle_call<T: T3Rpc>(
-    t3: &T,
+/// Dispatches one polled [`DeviceRpcCall`] locally using optional `host` and `config`.
+pub async fn handle_call(
+    host: Option<&dyn InteractiveHost>,
     config: &Config,
     call: &DeviceRpcCall,
 ) -> DeviceRpcReply {
-    handle_call_with_client(t3, config, call, None).await
+    handle_call_with_client(host, config, call, None).await
 }
 
-async fn handle_call_with_client<T: T3Rpc>(
-    t3: &T,
+fn require_host(host: Option<&dyn InteractiveHost>) -> Result<&dyn InteractiveHost> {
+    host.ok_or_else(|| anyhow::anyhow!(NO_INTERACTIVE_HOST_ERROR))
+}
+
+async fn handle_call_with_client(
+    host: Option<&dyn InteractiveHost>,
     config: &Config,
     call: &DeviceRpcCall,
     report_target: Option<(&Client, &DeviceName)>,
 ) -> DeviceRpcReply {
     let outcome = match call.method.as_str() {
-        "t3.projects.list" => handle_projects_list(config),
-        "t3.threads.list" => handle_threads_list(t3, config, call.params.clone()).await,
-        "t3.thread.read" => handle_thread_read(t3, call.params.clone()).await,
-        "t3.thread.launch" => handle_thread_launch(t3, config, call.params.clone()).await,
-        "t3.thread.send" => handle_thread_send(t3, call.params.clone()).await,
+        "t3.projects.list" => require_host(host).and_then(|_| handle_projects_list(config)),
+        "t3.threads.list" => match require_host(host) {
+            Ok(h) => handle_threads_list(h, config, call.params.clone()).await,
+            Err(err) => Err(err),
+        },
+        "t3.thread.read" => match require_host(host) {
+            Ok(h) => handle_thread_read(h, call.params.clone()).await,
+            Err(err) => Err(err),
+        },
+        "t3.thread.launch" => match require_host(host) {
+            Ok(h) => handle_thread_launch(h, config, call.params.clone()).await,
+            Err(err) => Err(err),
+        },
+        "t3.thread.send" => match require_host(host) {
+            Ok(h) => handle_thread_send(h, call.params.clone()).await,
+            Err(err) => Err(err),
+        },
         "host.report_now" => handle_host_report_now(config, report_target).await,
         other => Err(anyhow::anyhow!("unknown device RPC method {other:?}")),
     };
@@ -418,7 +441,11 @@ struct ThreadsListParams {
     limit: Option<u32>,
 }
 
-async fn handle_threads_list<T: T3Rpc>(t3: &T, config: &Config, params: Value) -> Result<Value> {
+async fn handle_threads_list(
+    host: &dyn InteractiveHost,
+    config: &Config,
+    params: Value,
+) -> Result<Value> {
     let p: ThreadsListParams = if params.is_null() {
         ThreadsListParams::default()
     } else {
@@ -439,9 +466,9 @@ async fn handle_threads_list<T: T3Rpc>(t3: &T, config: &Config, params: Value) -
             .collect(),
     };
 
-    let results: Vec<(String, Result<Option<Value>>)> = stream::iter(targets)
+    let results: Vec<(String, Result<Option<Vec<SessionSummary>>>)> = stream::iter(targets)
         .map(|(label, path)| async move {
-            let res = t3.list_project_threads_raw(&path).await;
+            let res = host.list_project_sessions(&path).await;
             (label, res)
         })
         .buffer_unordered(LIST_CONCURRENCY)
@@ -455,46 +482,35 @@ async fn handle_threads_list<T: T3Rpc>(t3: &T, config: &Config, params: Value) -
 
     for (label, res) in results {
         match res {
-            Ok(Some(val)) => {
+            Ok(Some(sessions)) => {
                 listed_ok += 1;
-                for item in val.as_array().into_iter().flatten() {
-                    let Some(id) = item["threadId"].as_str() else {
-                        continue;
-                    };
-                    if !seen.insert(id.to_owned()) {
+                for item in sessions {
+                    if !seen.insert(item.session_id.clone()) {
                         continue;
                     }
-                    let status = item["status"].as_str().unwrap_or("idle");
-                    let busy = t3::is_busy_status(status);
-                    if (status_filter == "running" && !busy) || (status_filter == "idle" && busy) {
+                    if (status_filter == "running" && !item.busy)
+                        || (status_filter == "idle" && item.busy)
+                    {
                         continue;
                     }
-                    let updated = item["updatedAt"]
-                        .as_str()
-                        .or_else(|| item["createdAt"].as_str())
-                        .unwrap_or("")
-                        .to_owned();
-                    let title = compact_one_line(item["title"].as_str().unwrap_or(""), 80);
+                    let title = compact_one_line(&item.title, 80);
                     let mut entry = json!({
-                        "thread_id": id,
+                        "thread_id": item.session_id,
                         "title": title,
-                        "status": status,
+                        "status": item.status,
                         "project": label,
-                        "updated_at": updated,
+                        "updated_at": item.updated_at,
                     });
-                    if item["settled"].as_bool() == Some(true) {
+                    if item.settled {
                         entry["settled"] = json!(true);
                     }
-                    if let Some(open_prs) = item["openPullRequestCount"].as_u64()
-                        && open_prs > 0
-                    {
-                        entry["open_prs"] = json!(open_prs);
+                    if item.open_prs > 0 {
+                        entry["open_prs"] = json!(item.open_prs);
                     }
-                    if let Some(parent) = item["parentThreadId"].as_str().filter(|s| !s.is_empty())
-                    {
+                    if let Some(parent) = item.parent_session_id {
                         entry["parent_thread_id"] = json!(parent);
                     }
-                    rows.push((updated, entry));
+                    rows.push((item.updated_at, entry));
                 }
             }
             Ok(None) => {
@@ -529,30 +545,22 @@ struct ThreadReadParams {
     max_chars: Option<u32>,
 }
 
-async fn handle_thread_read<T: T3Rpc>(t3: &T, params: Value) -> Result<Value> {
+async fn handle_thread_read(host: &dyn InteractiveHost, params: Value) -> Result<Value> {
     let p: ThreadReadParams = serde_json::from_value(params)?;
     let thread_id = validate_cli_token("thread_id", &p.thread_id)?;
     let msg_count = p.messages.unwrap_or(6).clamp(1, 30) as usize;
     let max_chars = p.max_chars.unwrap_or(6_000).clamp(500, 20_000) as usize;
 
-    let Some(raw) = t3.show_thread_raw(thread_id, msg_count).await? else {
+    let Some(detail) = host.read_session(thread_id, msg_count).await? else {
         bail!("thread {thread_id} not found");
     };
 
-    let thread = &raw["thread"];
-    let status = thread["status"].as_str().unwrap_or("unknown");
-    let busy = t3::is_busy_status(status) || !thread["activeRunId"].is_null();
-    let title = compact_one_line(thread["title"].as_str().unwrap_or(""), 100);
-
-    let cleaned: Vec<(String, String)> = raw["messages"]
-        .as_array()
+    let title = compact_one_line(&detail.title, 100);
+    let cleaned: Vec<(String, String)> = detail
+        .messages
         .into_iter()
-        .flatten()
-        .filter_map(|m| {
-            let role = m["role"].as_str()?.to_owned();
-            let text = t3::clean_t3_message_text(m["text"].as_str()?);
-            (!text.is_empty()).then_some((role, text))
-        })
+        .filter(|m| !m.text.is_empty())
+        .map(|m| (m.role, m.text))
         .collect();
 
     // Keep a contiguous suffix of newest messages within `max_chars` so the latest reply
@@ -581,28 +589,28 @@ async fn handle_thread_read<T: T3Rpc>(t3: &T, params: Value) -> Result<Value> {
     kept_rev.reverse();
 
     let mut out = json!({
-        "thread_id": thread["threadId"].as_str().unwrap_or(thread_id),
+        "thread_id": detail.session_id,
         "title": title,
-        "status": status,
-        "busy": busy,
+        "status": detail.status,
+        "busy": detail.busy,
         "messages": kept_rev,
     });
-    if thread["archived"].as_bool() == Some(true) {
+    if detail.archived {
         out["archived"] = json!(true);
     }
-    if thread["settled"].as_bool() == Some(true) {
+    if detail.settled {
         out["settled"] = json!(true);
     }
-    if let Some(runs) = thread["runCount"].as_u64() {
+    if let Some(runs) = detail.run_count {
         out["run_count"] = json!(runs);
     }
-    if let Some(wt) = thread["worktreePath"].as_str().filter(|s| !s.is_empty()) {
+    if let Some(wt) = detail.worktree {
         out["worktree"] = json!(wt);
     }
-    if let Some(br) = thread["branch"].as_str().filter(|s| !s.is_empty()) {
+    if let Some(br) = detail.branch {
         out["branch"] = json!(br);
     }
-    if let Some(updated) = thread["updatedAt"].as_str() {
+    if let Some(updated) = detail.updated_at {
         out["updated_at"] = json!(updated);
     }
     if omitted > 0 {
@@ -624,7 +632,11 @@ struct ThreadLaunchParams {
     wait_secs: Option<u64>,
 }
 
-async fn handle_thread_launch<T: T3Rpc>(t3: &T, config: &Config, params: Value) -> Result<Value> {
+async fn handle_thread_launch(
+    host: &dyn InteractiveHost,
+    config: &Config,
+    params: Value,
+) -> Result<Value> {
     let p: ThreadLaunchParams = serde_json::from_value(params)?;
     let prompt = p.prompt.trim();
     if prompt.is_empty() {
@@ -659,17 +671,14 @@ async fn handle_thread_launch<T: T3Rpc>(t3: &T, config: &Config, params: Value) 
     }
 
     let (label, path) = resolve_project(config, &p.project)?;
-    let thread_id = t3
-        .start_thread_with_options(
-            &path,
-            title.as_deref(),
-            prompt,
-            worktree_base,
-            branch,
-            p.local,
-            config.thread_model.as_ref(),
-        )
-        .await?;
+    let options = LaunchOptions {
+        title: title.as_deref(),
+        worktree_base,
+        branch,
+        local: p.local,
+        model: config.thread_model.as_ref(),
+    };
+    let thread_id = host.launch_session(&path, prompt, &options).await?;
 
     let wait_secs = p.wait_secs.unwrap_or(0).min(MAX_WAIT_SECS);
     let mut out = json!({
@@ -679,7 +688,7 @@ async fn handle_thread_launch<T: T3Rpc>(t3: &T, config: &Config, params: Value) 
         "busy": true,
     });
     if wait_secs > 0
-        && let Some(snap) = wait_for_reply(t3, &thread_id, 0, 0, None, wait_secs).await
+        && let Some(snap) = wait_for_reply(host, &thread_id, 0, 0, None, wait_secs).await
     {
         out["status"] = json!(snap.status);
         out["busy"] = json!(snap.busy);
@@ -698,7 +707,7 @@ struct ThreadSendParams {
     wait_secs: Option<u64>,
 }
 
-async fn handle_thread_send<T: T3Rpc>(t3: &T, params: Value) -> Result<Value> {
+async fn handle_thread_send(host: &dyn InteractiveHost, params: Value) -> Result<Value> {
     let p: ThreadSendParams = serde_json::from_value(params)?;
     let thread_id = validate_cli_token("thread_id", &p.thread_id)?;
     let message = p.message.trim();
@@ -711,10 +720,10 @@ async fn handle_thread_send<T: T3Rpc>(t3: &T, params: Value) -> Result<Value> {
 
     let wait_secs = p.wait_secs.unwrap_or(0).min(MAX_WAIT_SECS);
     let (before_runs, before_asst_count, before_asst_run) = if wait_secs > 0 {
-        let Some(before) = t3.show_thread_raw(thread_id, 8).await? else {
+        let Some(before) = host.read_session(thread_id, 8).await? else {
             bail!("thread {thread_id} not found");
         };
-        let runs = before["thread"]["runCount"].as_u64().unwrap_or(0);
+        let runs = before.run_count.unwrap_or(0);
         let (asst_count, latest_asst) = assistant_message_state(&before);
         let asst_run = latest_asst.and_then(|(run_id, _)| run_id);
         (runs, asst_count, asst_run)
@@ -722,12 +731,8 @@ async fn handle_thread_send<T: T3Rpc>(t3: &T, params: Value) -> Result<Value> {
         (0, 0, None)
     };
 
-    if let Err(err) = t3.send(thread_id, message).await {
-        let msg = format!("{err:#}");
-        if t3::is_unknown_thread(&msg, thread_id) {
-            bail!("thread {thread_id} not found");
-        }
-        return Err(err);
+    if !host.send_remote_message(thread_id, message).await? {
+        bail!("thread {thread_id} not found");
     }
 
     let mut out = json!({
@@ -738,7 +743,7 @@ async fn handle_thread_send<T: T3Rpc>(t3: &T, params: Value) -> Result<Value> {
     });
     if wait_secs > 0
         && let Some(snap) = wait_for_reply(
-            t3,
+            host,
             thread_id,
             before_runs,
             before_asst_count,
@@ -762,8 +767,8 @@ struct WaitSnapshot {
     reply: Option<String>,
 }
 
-async fn wait_for_reply<T: T3Rpc>(
-    t3: &T,
+async fn wait_for_reply(
+    host: &dyn InteractiveHost,
     thread_id: &str,
     before_runs: u64,
     before_asst_count: usize,
@@ -773,12 +778,11 @@ async fn wait_for_reply<T: T3Rpc>(
     let deadline = Instant::now() + Duration::from_secs(wait_secs);
     let mut last: Option<WaitSnapshot> = None;
     loop {
-        if let Ok(Some(raw)) = t3.show_thread_raw(thread_id, 8).await {
-            let thread = &raw["thread"];
-            let status = thread["status"].as_str().unwrap_or("unknown").to_owned();
-            let busy = t3::is_busy_status(&status) || !thread["activeRunId"].is_null();
-            let runs = thread["runCount"].as_u64().unwrap_or(0);
-            let (asst_count, latest_asst) = assistant_message_state(&raw);
+        if let Ok(Some(detail)) = host.read_session(thread_id, 8).await {
+            let status = detail.status.clone();
+            let busy = detail.busy;
+            let runs = detail.run_count.unwrap_or(0);
+            let (asst_count, latest_asst) = assistant_message_state(&detail);
             // Only count an assistant message as a new reply when its runId changed from the
             // prior assistant message's runId, or when a new assistant message appeared where
             // none existed before. Never mistake a bumped `runCount` with the previous turn's
@@ -813,21 +817,13 @@ async fn wait_for_reply<T: T3Rpc>(
     }
 }
 
-fn assistant_message_state(raw: &Value) -> (usize, Option<(Option<String>, String)>) {
-    let Some(msgs) = raw["messages"].as_array() else {
-        return (0, None);
-    };
+fn assistant_message_state(detail: &SessionDetail) -> (usize, Option<(Option<String>, String)>) {
     let mut count = 0usize;
     let mut latest = None;
-    for m in msgs {
-        if m["role"].as_str() == Some("assistant")
-            && let Some(raw_text) = m["text"].as_str()
-        {
-            let text = t3::clean_t3_message_text(raw_text);
-            if !text.is_empty() {
-                count += 1;
-                latest = Some((m["runId"].as_str().map(str::to_owned), text));
-            }
+    for m in &detail.messages {
+        if m.role == "assistant" && !m.text.is_empty() {
+            count += 1;
+            latest = Some((m.run_id.clone(), m.text.clone()));
         }
     }
     (count, latest)
@@ -855,13 +851,14 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::interactive_host::t3::rpc_host;
     use crate::t3::T3Cli;
 
     #[cfg(unix)]
-    fn fake_t3(dir: &Path, script: &str) -> T3Cli {
+    fn fake_t3(dir: &Path, script: &str) -> Arc<dyn InteractiveHost> {
         let bin = dir.join("t3");
         crate::test_script::write_script(&bin, script);
-        T3Cli::locate(Some(&bin))
+        rpc_host(T3Cli::locate(Some(&bin)))
     }
 
     #[test]
@@ -925,7 +922,7 @@ mod tests {
             params: json!({ "thread_id": "thr-1", "messages": 6, "max_chars": 500 }),
             timeout_secs: 10,
         };
-        let reply = handle_call(&t3, &Config::default(), &call).await;
+        let reply = handle_call(Some(t3.as_ref()), &Config::default(), &call).await;
         assert!(reply.ok, "{reply:?}");
         let res = reply.result.unwrap();
         let msgs = res["messages"].as_array().unwrap();
@@ -972,7 +969,7 @@ mod tests {
                 params,
                 timeout_secs: 5,
             };
-            let reply = handle_call(&t3, &Config::default(), &call).await;
+            let reply = handle_call(Some(t3.as_ref()), &Config::default(), &call).await;
             assert!(
                 !reply.ok,
                 "{method} should reject flag injection: {reply:?}"
@@ -1017,7 +1014,7 @@ fi
             }),
             timeout_secs: 5,
         };
-        let reply = handle_call(&t3, &Config::default(), &call).await;
+        let reply = handle_call(Some(t3.as_ref()), &Config::default(), &call).await;
         assert!(reply.ok, "{reply:?}");
         let res = reply.result.unwrap();
         assert_eq!(res["status"], "failed");
@@ -1066,7 +1063,7 @@ fi
                 client,
                 device.clone(),
                 cfg_rx.clone(),
-                t3.clone(),
+                Some(Arc::clone(&t3)),
                 shutdown,
                 Arc::clone(&reach),
                 1,
@@ -1156,7 +1153,7 @@ fi
                 client500,
                 device,
                 cfg_rx,
-                t3,
+                Some(t3),
                 shutdown500,
                 Arc::clone(&reach500),
                 1,
@@ -1178,5 +1175,247 @@ fi
         stopper500.stop();
         let _ = handle500.await;
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn device_rpc_handles_none_interactive_host_and_custom_mock_host() {
+        use crate::interactive_host::{
+            NO_INTERACTIVE_HOST_MARKER, RecentMessages, SessionInfo, SessionMessage,
+        };
+        use board_proto::AgentSource;
+        use futures_util::future::BoxFuture;
+        use std::sync::Mutex;
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("demo-repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let mut cfg = Config::default();
+        cfg.projects
+            .insert("github.com/acme/demo-repo".into(), repo.clone());
+
+        // 1. With `InteractiveHost = None` (pure ACP host), all 5 interactive thread RPCs
+        //    return a clear, actionable error containing NO_INTERACTIVE_HOST_MARKER.
+        for (method, params) in [
+            ("t3.projects.list", json!({})),
+            ("t3.threads.list", json!({})),
+            ("t3.thread.read", json!({"thread_id": "s-1"})),
+            (
+                "t3.thread.launch",
+                json!({"project": "demo-repo", "prompt": "hello"}),
+            ),
+            (
+                "t3.thread.send",
+                json!({"thread_id": "s-1", "message": "ping"}),
+            ),
+        ] {
+            let reply = handle_call(
+                None,
+                &cfg,
+                &DeviceRpcCall {
+                    id: "rpc-none".into(),
+                    method: method.into(),
+                    params,
+                    timeout_secs: 5,
+                },
+            )
+            .await;
+            assert!(!reply.ok, "{method} should fail when InteractiveHost=None");
+            let err = reply.error.unwrap_or_default().to_ascii_lowercase();
+            assert!(
+                err.contains(NO_INTERACTIVE_HOST_MARKER),
+                "{method} error should mention {NO_INTERACTIVE_HOST_MARKER:?}: {err}"
+            );
+        }
+
+        // 2. A non-T3 InteractiveHost plugin (`herder`) works end-to-end through device_rpc
+        //    with zero T3 binaries or T3 JSON formats involved.
+        #[derive(Default)]
+        struct MockHerderHost {
+            launched: Mutex<Vec<String>>,
+            sent: Mutex<Vec<(String, String)>>,
+        }
+
+        impl InteractiveHost for MockHerderHost {
+            fn kind(&self) -> &'static str {
+                "herder"
+            }
+            fn agent_source(&self) -> AgentSource {
+                AgentSource::Herder
+            }
+            fn native_id_key(&self) -> &'static str {
+                "herder_session"
+            }
+            fn session_info<'a>(
+                &'a self,
+                _: &'a str,
+            ) -> BoxFuture<'a, Result<Option<SessionInfo>>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn send<'a>(
+                &'a self,
+                sid: &'a str,
+                msg: &'a str,
+                _: crate::t3::SendMode,
+            ) -> BoxFuture<'a, Result<()>> {
+                self.sent
+                    .lock()
+                    .unwrap()
+                    .push((sid.to_owned(), msg.to_owned()));
+                Box::pin(async { Ok(()) })
+            }
+            fn interrupt<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn recent_messages<'a>(
+                &'a self,
+                _: &'a str,
+            ) -> BoxFuture<'a, Result<Option<RecentMessages>>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn list_project_sessions<'a>(
+                &'a self,
+                _: &'a Path,
+            ) -> BoxFuture<'a, Result<Option<Vec<SessionSummary>>>> {
+                Box::pin(async {
+                    Ok(Some(vec![SessionSummary {
+                        session_id: "hs-1".into(),
+                        title: "Herder session".into(),
+                        status: "idle".into(),
+                        busy: false,
+                        updated_at: "2026-12-25T10:00:00Z".into(),
+                        settled: false,
+                        open_prs: 0,
+                        parent_session_id: None,
+                    }]))
+                })
+            }
+            fn read_session<'a>(
+                &'a self,
+                sid: &'a str,
+                _: usize,
+            ) -> BoxFuture<'a, Result<Option<SessionDetail>>> {
+                let sid = sid.to_owned();
+                Box::pin(async move {
+                    if sid != "hs-1" {
+                        return Ok(None);
+                    }
+                    Ok(Some(SessionDetail {
+                        session_id: sid,
+                        title: "Herder session".into(),
+                        status: "idle".into(),
+                        busy: false,
+                        archived: false,
+                        settled: false,
+                        run_count: Some(1),
+                        worktree: None,
+                        branch: Some("main".into()),
+                        updated_at: Some("2026-12-25T10:00:00Z".into()),
+                        messages: vec![SessionMessage {
+                            role: "assistant".into(),
+                            text: "Herder ready.".into(),
+                            run_id: Some("r1".into()),
+                        }],
+                    }))
+                })
+            }
+            fn launch_session<'a>(
+                &'a self,
+                _: &'a Path,
+                prompt: &'a str,
+                _: &'a LaunchOptions<'a>,
+            ) -> BoxFuture<'a, Result<String>> {
+                self.launched.lock().unwrap().push(prompt.to_owned());
+                Box::pin(async { Ok("hs-2".to_owned()) })
+            }
+            fn send_remote_message<'a>(
+                &'a self,
+                sid: &'a str,
+                msg: &'a str,
+            ) -> BoxFuture<'a, Result<bool>> {
+                if sid != "hs-1" {
+                    return Box::pin(async { Ok(false) });
+                }
+                self.sent
+                    .lock()
+                    .unwrap()
+                    .push((sid.to_owned(), msg.to_owned()));
+                Box::pin(async { Ok(true) })
+            }
+        }
+
+        let host = MockHerderHost::default();
+        let listed = handle_call(
+            Some(&host),
+            &cfg,
+            &DeviceRpcCall {
+                id: "h-list".into(),
+                method: "t3.threads.list".into(),
+                params: json!({}),
+                timeout_secs: 5,
+            },
+        )
+        .await;
+        assert!(listed.ok, "{listed:?}");
+        assert_eq!(listed.result.unwrap()["threads"][0]["thread_id"], "hs-1");
+
+        let read = handle_call(
+            Some(&host),
+            &cfg,
+            &DeviceRpcCall {
+                id: "h-read".into(),
+                method: "t3.thread.read".into(),
+                params: json!({"thread_id": "hs-1"}),
+                timeout_secs: 5,
+            },
+        )
+        .await;
+        assert!(read.ok, "{read:?}");
+        assert_eq!(read.result.unwrap()["messages"][0]["text"], "Herder ready.");
+
+        let launched = handle_call(
+            Some(&host),
+            &cfg,
+            &DeviceRpcCall {
+                id: "h-launch".into(),
+                method: "t3.thread.launch".into(),
+                params: json!({"project": "demo-repo", "prompt": "Start work"}),
+                timeout_secs: 5,
+            },
+        )
+        .await;
+        assert!(launched.ok, "{launched:?}");
+        assert_eq!(launched.result.unwrap()["thread_id"], "hs-2");
+        assert_eq!(host.launched.lock().unwrap().as_slice(), &["Start work"]);
+
+        let sent = handle_call(
+            Some(&host),
+            &cfg,
+            &DeviceRpcCall {
+                id: "h-send".into(),
+                method: "t3.thread.send".into(),
+                params: json!({"thread_id": "hs-1", "message": "Continue"}),
+                timeout_secs: 5,
+            },
+        )
+        .await;
+        assert!(sent.ok, "{sent:?}");
+        assert_eq!(
+            host.sent.lock().unwrap().as_slice(),
+            &[("hs-1".to_owned(), "Continue".to_owned())]
+        );
+
+        let missing_send = handle_call(
+            Some(&host),
+            &cfg,
+            &DeviceRpcCall {
+                id: "h-miss".into(),
+                method: "t3.thread.send".into(),
+                params: json!({"thread_id": "hs-nope", "message": "Hi"}),
+                timeout_secs: 5,
+            },
+        )
+        .await;
+        assert!(!missing_send.ok);
+        assert!(missing_send.error.unwrap().contains("not found"));
     }
 }

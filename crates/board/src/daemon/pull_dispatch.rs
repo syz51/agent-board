@@ -330,7 +330,7 @@ pub(super) fn map_runner_event_kind(kind: RunEventKind) -> ProtoRunEventKind {
     }
 }
 
-impl<T: T3 + 'static> Daemon<T> {
+impl Daemon {
     // -------------------------------------------------------------------------
     // Capability-matched pull dispatch (`POST /v1/dispatch/claim`, Slice 2.2)
     // -------------------------------------------------------------------------
@@ -386,8 +386,12 @@ impl<T: T3 + 'static> Daemon<T> {
         let track_t3_load = pull_confirmed
             || device::run_limit(&self.ctx.config, self.default_run_limit) < usize::MAX
             || self.ctx.config.weight_units.is_some();
-        if track_t3_load && self.runner.kind() == "t3" && self.runners.get("t3").is_some() {
-            let running = device::running_threads(&*self.t3, &self.ctx.config).await;
+        if track_t3_load
+            && let Some(host) = self.interactive_host.as_ref()
+            && self.runner.kind() == host.kind()
+            && self.runners.get(host.kind()).is_some()
+        {
+            let running = device::running_sessions(host.as_ref(), &self.ctx.config).await;
             if pull_confirmed && let Some(unknown) = running.unknown() {
                 tracing::warn!(
                     "{unknown}; holding LLM pull claims in this pass to protect device memory"

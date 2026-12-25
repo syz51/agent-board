@@ -463,7 +463,7 @@ impl TestHarness {
         agent
     }
 
-    fn make_legacy_daemon(&self, t3: WorktreeFakeT3) -> Daemon<WorktreeFakeT3> {
+    fn make_legacy_daemon(&self, t3: WorktreeFakeT3) -> Daemon {
         let mut projects = BTreeMap::new();
         projects.insert(REPO.to_owned(), self.repo.clone());
         let config = Config {
@@ -492,7 +492,7 @@ impl TestHarness {
         t3: WorktreeFakeT3,
         runner: Arc<dyn Runner>,
         runner_kind: &str,
-    ) -> Daemon<WorktreeFakeT3> {
+    ) -> Daemon {
         let mut projects = BTreeMap::new();
         projects.insert(REPO.to_owned(), self.repo.clone());
         let config = Config {

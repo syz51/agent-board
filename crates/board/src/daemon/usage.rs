@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl<T: T3 + 'static> Daemon<T> {
+impl Daemon {
     /// Whether the usage holds `slug` from new work at `now`: a window of a fresh reading
     /// is at or above the board's `usage_stop_at`, or (unless the board is exempt from the
     /// weekly reserve) the weekly pace is 0.

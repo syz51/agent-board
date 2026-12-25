@@ -167,6 +167,11 @@ pub struct Config {
     /// unmodified ACP-compliant vendor binary over stdio JSON-RPC.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_runner: Option<AcpRunnerConfig>,
+    /// Optional interactive agent host plugin configuration (`[interactive_host]`).
+    /// Defaults to `"auto"` (attaches T3 when configured, active, or installed; otherwise runs
+    /// with `InteractiveHost = None` in pure ACP / headless mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interactive_host: Option<InteractiveHostConfig>,
     /// Optional transcript archival configuration (`[archive]`) for uploading completed run
     /// transcripts to S3-compatible object storage (`docs/SCHEDULER_DESIGN.md`, Section 5.2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -198,6 +203,36 @@ fn default_collector_name() -> String {
 
 fn default_true() -> bool {
     true
+}
+
+/// Optional `[interactive_host]` plugin selector in `config.toml`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InteractiveHostKind {
+    /// Auto-detect local T3 installation/configuration; fall back to `None` (pure ACP) when absent.
+    #[default]
+    Auto,
+    /// Attach the local T3 Code interactive host plugin.
+    T3,
+    /// Disable any interactive host plugin (pure ACP / headless mode).
+    None,
+}
+
+/// Optional `[interactive_host]` configuration in `config.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InteractiveHostConfig {
+    #[serde(default)]
+    pub kind: InteractiveHostKind,
+}
+
+impl Config {
+    /// Effective `[interactive_host].kind` (defaults to [`InteractiveHostKind::Auto`]).
+    pub fn interactive_host_kind(&self) -> InteractiveHostKind {
+        self.interactive_host
+            .as_ref()
+            .map_or(InteractiveHostKind::Auto, |c| c.kind)
+    }
 }
 
 /// Optional `[telemetry]` configuration for `board report-host` and periodic `board watch`
@@ -3009,5 +3044,37 @@ uri_prefix = "s3://archive-bucket/runs/"
 
         let clamped: Config = toml::from_str("review_ci_wait_secs = 99999\n").unwrap();
         assert_eq!(clamped.review_ci_wait(), chrono::TimeDelta::hours(1));
+    }
+
+    #[test]
+    fn interactive_host_config_defaults_parses_and_rejects_unknown_fields() {
+        let default_cfg = Config::default();
+        assert_eq!(default_cfg.interactive_host, None);
+        assert_eq!(
+            default_cfg.interactive_host_kind(),
+            InteractiveHostKind::Auto
+        );
+        assert!(
+            !toml::to_string(&default_cfg)
+                .unwrap()
+                .contains("interactive_host")
+        );
+
+        let none_cfg: Config = toml::from_str("[interactive_host]\nkind = \"none\"\n").unwrap();
+        assert_eq!(none_cfg.interactive_host_kind(), InteractiveHostKind::None);
+
+        let t3_cfg: Config = toml::from_str("[interactive_host]\nkind = \"t3\"\n").unwrap();
+        assert_eq!(t3_cfg.interactive_host_kind(), InteractiveHostKind::T3);
+
+        let auto_cfg: Config = toml::from_str("[interactive_host]\n").unwrap();
+        assert_eq!(auto_cfg.interactive_host_kind(), InteractiveHostKind::Auto);
+
+        let bad_kind: Result<Config, _> =
+            toml::from_str("[interactive_host]\nkind = \"unknown_host\"\n");
+        assert!(bad_kind.is_err());
+
+        let bad_field: Result<Config, _> =
+            toml::from_str("[interactive_host]\nkind = \"none\"\nextra = 1\n");
+        assert!(bad_field.is_err());
     }
 }

@@ -12,11 +12,10 @@ use anyhow::{Context, Result, bail};
 use board_proto::{
     AGENT_TITLE_CHARS_MAX, AddNote, AdminUpdateDevice, AgentId, AgentRole, ApprovedBoardChange,
     Ask, Board, BoardChange, BoardSlug, BoardStatus, CancelRunRequest, CreateRun, CreateTask,
-    DeviceEntry, DeviceName, DeviceRole, DeviceRpcRequest, DeviceStatus, DeviceStatusSource,
-    NoteKind, Priority, RESOLUTION_REASON_CHARS_MAX, RankTasks, RegisterAgent, ResolutionKind,
-    ResolveFeedback, ResourceWeight, Run, RunFilter, RunId, RunKind, RunOrigin, RunState, Runtime,
-    SteerRunRequest, TaskAffinity, TaskId, TaskStatus, Timestamp, UpdateBoard, UpdateTask, Usage,
-    UsageReserve,
+    DeviceEntry, DeviceName, DeviceRole, NoteKind, Priority, RESOLUTION_REASON_CHARS_MAX,
+    RankTasks, RegisterAgent, ResolutionKind, ResolveFeedback, ResourceWeight, Run, RunFilter,
+    RunId, RunKind, RunOrigin, RunState, Runtime, SteerRunRequest, TaskAffinity, TaskId,
+    TaskStatus, Timestamp, UpdateBoard, UpdateTask, Usage, UsageReserve,
 };
 use chrono::Utc;
 use rmcp::model::{
@@ -32,6 +31,10 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use crate::client::{Client, ErrorsQuery, TaskQuery};
+use crate::interactive_host::remote::{
+    DEVICE_RPC_FEATURE, RemoteInteractiveHost, RemoteSessionLaunchRequest,
+    RemoteSessionReadRequest, RemoteSessionSendRequest, RemoteSessionsRequest,
+};
 use crate::ops;
 use crate::render;
 
@@ -50,7 +53,6 @@ const THREAD_ID_MAX: usize = 128;
 const DEVICE_MAX: usize = 64;
 const TIME_MAX: usize = 40;
 const PROMPT_MAX: usize = 16_000;
-const DEVICE_RPC_FEATURE: &str = "device-rpc-v1";
 
 const STATUSES: &[&str] = &["open", "doing", "blocked", "review", "done", "dropped"];
 const PRIORITIES: &[&str] = &["p1", "p2", "p3"];
@@ -1765,231 +1767,26 @@ impl FleetMcp {
         }
     }
 
-    async fn rpc_candidates(&self, project_hint: Option<&str>) -> Result<Vec<DeviceName>> {
-        let devices = self.user_client.list_devices().await?;
-        let hint_lower = project_hint.map(|h| h.trim().to_ascii_lowercase());
-        let mut eligible: Vec<DeviceEntry> = devices
-            .iter()
-            .filter(|d| {
-                d.status == DeviceStatus::Online
-                    && d.status_source == DeviceStatusSource::Heartbeat
-                    && d.protocol_features.iter().any(|f| f == DEVICE_RPC_FEATURE)
-            })
-            .cloned()
-            .collect();
-        if eligible.is_empty() {
-            let online: Vec<&str> = devices
-                .iter()
-                .filter(|d| {
-                    d.status == DeviceStatus::Online
-                        && d.status_source == DeviceStatusSource::Heartbeat
-                })
-                .map(|d| d.name.as_str())
-                .collect();
-            if online.is_empty() {
-                bail!("no online devices available for T3 RPC");
-            }
-            bail!(
-                "no online device advertises {DEVICE_RPC_FEATURE} (online: {})",
-                online.join(", ")
-            );
-        }
-        let repo_match = |d: &DeviceEntry| -> bool {
-            let Some(hint) = hint_lower.as_deref().filter(|h| !h.is_empty()) else {
-                return false;
-            };
-            d.repos.iter().any(|r| {
-                let rl = r.to_ascii_lowercase();
-                rl == hint || rl.rsplit('/').next().is_some_and(|short| short == hint)
-            })
-        };
-        eligible.sort_by(|a, b| {
-            a.drain
-                .cmp(&b.drain)
-                .then_with(|| repo_match(b).cmp(&repo_match(a)))
-                .then_with(|| b.preference.cmp(&a.preference))
-                .then_with(|| b.free_units.unwrap_or(0).cmp(&a.free_units.unwrap_or(0)))
-                .then_with(|| a.name.cmp(&b.name))
-        });
-        Ok(eligible.into_iter().map(|d| d.name).collect())
-    }
-
-    async fn call_device_rpc_ok(
-        &self,
-        device: &DeviceName,
-        method: &str,
-        params: Value,
-        timeout_secs: u64,
-    ) -> Result<Value> {
-        let resp = self
-            .user_client
-            .device_rpc(
-                device,
-                &DeviceRpcRequest {
-                    method: method.to_owned(),
-                    params,
-                    timeout_secs: Some(timeout_secs),
-                },
-            )
-            .await?;
-        if !resp.ok {
-            bail!(
-                "{}",
-                resp.error
-                    .unwrap_or_else(|| format!("device {device} RPC {method} failed"))
-            );
-        }
-        Ok(resp.result.unwrap_or(Value::Null))
-    }
-
-    /// Parallel fallback for read-only device RPCs (`t3.threads.list`, `t3.thread.read`).
-    /// Mutating RPCs stay on sequential [`Self::call_device_rpc_with_fallback`].
-    async fn call_readonly_device_rpc_with_fallback(
-        &self,
-        explicit_device: Option<DeviceName>,
-        project_hint: Option<&str>,
-        method: &str,
-        params: Value,
-        timeout_secs: u64,
-        prefer_order: bool,
-    ) -> Result<(DeviceName, Value)> {
-        use futures_util::StreamExt as _;
-        use futures_util::stream::{FuturesOrdered, FuturesUnordered};
-
-        if let Some(device) = explicit_device {
-            let val = self
-                .call_device_rpc_ok(&device, method, params, timeout_secs)
-                .await?;
-            return Ok((device, val));
-        }
-        let candidates = self.rpc_candidates(project_hint).await?;
-        if candidates.len() <= 1 {
-            let Some(device) = candidates.into_iter().next() else {
-                bail!("target not found on any online device");
-            };
-            let val = self
-                .call_device_rpc_ok(&device, method, params, timeout_secs)
-                .await?;
-            return Ok((device, val));
-        }
-
-        let is_fallback_err = |err: &anyhow::Error| {
-            let msg = format!("{err:#}").to_ascii_lowercase();
-            msg.contains("not found") || msg.contains("unknown project")
-        };
-
-        if prefer_order {
-            let mut futs: FuturesOrdered<_> = candidates
-                .into_iter()
-                .map(|device| {
-                    let params = params.clone();
-                    async move {
-                        let res = self
-                            .call_device_rpc_ok(&device, method, params, timeout_secs)
-                            .await;
-                        (device, res)
-                    }
-                })
-                .collect();
-            let mut last_not_found = None;
-            while let Some((device, res)) = futs.next().await {
-                match res {
-                    Ok(val) => return Ok((device, val)),
-                    Err(err) if is_fallback_err(&err) => last_not_found = Some(err),
-                    Err(err) => return Err(err),
-                }
-            }
-            return Err(last_not_found
-                .unwrap_or_else(|| anyhow::anyhow!("target not found on any online device")));
-        }
-
-        let mut futs: FuturesUnordered<_> = candidates
-            .into_iter()
-            .map(|device| {
-                let params = params.clone();
-                async move {
-                    let res = self
-                        .call_device_rpc_ok(&device, method, params, timeout_secs)
-                        .await;
-                    (device, res)
-                }
-            })
-            .collect();
-        let mut first_hard_err = None;
-        let mut last_not_found = None;
-        while let Some((device, res)) = futs.next().await {
-            match res {
-                Ok(val) => return Ok((device, val)),
-                Err(err) if is_fallback_err(&err) => last_not_found = Some(err),
-                Err(err) => {
-                    if first_hard_err.is_none() {
-                        first_hard_err = Some(err);
-                    }
-                }
-            }
-        }
-        Err(first_hard_err
-            .or(last_not_found)
-            .unwrap_or_else(|| anyhow::anyhow!("target not found on any online device")))
-    }
-
-    async fn call_device_rpc_with_fallback(
-        &self,
-        explicit_device: Option<DeviceName>,
-        project_hint: Option<&str>,
-        method: &str,
-        params: Value,
-        timeout_secs: u64,
-    ) -> Result<(DeviceName, Value)> {
-        if let Some(device) = explicit_device {
-            let val = self
-                .call_device_rpc_ok(&device, method, params, timeout_secs)
-                .await?;
-            return Ok((device, val));
-        }
-        let candidates = self.rpc_candidates(project_hint).await?;
-        let mut last_err = None;
-        for device in candidates {
-            match self
-                .call_device_rpc_ok(&device, method, params.clone(), timeout_secs)
-                .await
-            {
-                Ok(val) => return Ok((device, val)),
-                Err(err) => {
-                    let msg = format!("{err:#}").to_ascii_lowercase();
-                    if msg.contains("not found") || msg.contains("unknown project") {
-                        last_err = Some(err);
-                        continue;
-                    }
-                    return Err(err);
-                }
-            }
-        }
-        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("target not found on any online device")))
+    fn remote_host(&self) -> RemoteInteractiveHost {
+        RemoteInteractiveHost::new(self.user_client.clone())
     }
 
     async fn t3_projects_list(&self, a: T3ProjectsListArgs) -> Result<String> {
-        let device = match a.device {
-            Some(d) => d,
-            None => self.rpc_candidates(None).await?.into_iter().next().unwrap(),
-        };
-        let val = self
-            .call_device_rpc_ok(&device, "t3.projects.list", json!({}), 15)
-            .await?;
-        let projects = val["projects"].as_array();
-        let Some(projects) = projects.filter(|p| !p.is_empty()) else {
+        let listed = self.remote_host().list_projects(a.device).await?;
+        let device = listed.device;
+        if listed.projects.is_empty() {
             return Ok(format!("device {device}: no projects configured"));
-        };
-        let mut lines = vec![format!("device {device} ({} projects)", projects.len())];
-        for p in projects {
-            let name = p["name"].as_str().unwrap_or("?");
-            let path = p["path"].as_str().unwrap_or("?");
-            let key = p["key"].as_str().unwrap_or("");
-            let mut line = format!("{name} · {path}");
-            if !key.is_empty() && key != name {
-                let _ = write!(line, " ({key})");
+        }
+        let mut lines = vec![format!(
+            "device {device} ({} projects)",
+            listed.projects.len()
+        )];
+        for p in listed.projects {
+            let mut line = format!("{} · {}", p.name, p.path);
+            if !p.key.is_empty() && p.key != p.name {
+                let _ = write!(line, " ({})", p.key);
             }
-            if p["exists"].as_bool() == Some(false) {
+            if !p.exists {
                 line.push_str(" [missing]");
             }
             lines.push(line);
@@ -1998,31 +1795,18 @@ impl FleetMcp {
     }
 
     async fn t3_threads_list(&self, a: T3ThreadsListArgs, now: Timestamp) -> Result<String> {
-        let project_hint = a.project.clone();
-        let mut params = json!({});
-        if let Some(proj) = a.project {
-            params["project"] = json!(proj);
-        }
-        if let Some(status) = a.status {
-            params["status"] = json!(status);
-        }
-        if let Some(limit) = a.limit {
-            params["limit"] = json!(limit);
-        }
-        let prefer_order = project_hint.is_none();
-        let (device, val) = self
-            .call_readonly_device_rpc_with_fallback(
-                a.device,
-                project_hint.as_deref(),
-                "t3.threads.list",
-                params,
-                20,
-                prefer_order,
-            )
+        let listed = self
+            .remote_host()
+            .list_sessions(RemoteSessionsRequest {
+                device: a.device,
+                project: a.project,
+                status: a.status,
+                limit: a.limit,
+            })
             .await?;
-        let unread = val["unread_projects"].as_u64().unwrap_or(0);
-        let threads = val["threads"].as_array();
-        let Some(threads) = threads.filter(|t| !t.is_empty()) else {
+        let device = listed.device;
+        let unread = listed.unread_projects;
+        if listed.sessions.is_empty() {
             return if unread > 0 {
                 Ok(format!(
                     "device {device}: no threads ({unread} project(s) could not be read)"
@@ -2030,34 +1814,30 @@ impl FleetMcp {
             } else {
                 Ok(format!("device {device}: no threads"))
             };
-        };
-        let total = val["total"].as_u64().unwrap_or(threads.len() as u64);
+        }
         let mut lines = vec![format!(
-            "device {device} ({}/{total} threads)",
-            threads.len()
+            "device {device} ({}/{} threads)",
+            listed.sessions.len(),
+            listed.total
         )];
-        for t in threads {
-            let id = t["thread_id"].as_str().unwrap_or("?");
-            let status = t["status"].as_str().unwrap_or("?");
-            let project = t["project"].as_str().unwrap_or("?");
-            let title = render::title(t["title"].as_str().unwrap_or(""));
-            let age = t["updated_at"]
-                .as_str()
-                .and_then(|s| s.parse::<Timestamp>().ok())
+        for t in listed.sessions {
+            let title = render::title(&t.title);
+            let age = t
+                .updated_at
+                .parse::<Timestamp>()
+                .ok()
                 .map(|ts| render::ago_at(ts, now))
                 .unwrap_or_default();
-            let mut line = format!("{id} · {status} · {project}");
+            let mut line = format!("{} · {} · {}", t.session_id, t.status, t.project);
             if !age.is_empty() {
                 let _ = write!(line, " · {age}");
             }
             let _ = write!(line, " · {title}");
-            if t["settled"].as_bool() == Some(true) {
+            if t.settled {
                 line.push_str(" · settled");
             }
-            if let Some(prs) = t["open_prs"].as_u64()
-                && prs > 0
-            {
-                let _ = write!(line, " · {prs}pr");
+            if t.open_prs > 0 {
+                let _ = write!(line, " · {}pr", t.open_prs);
             }
             lines.push(line);
         }
@@ -2068,97 +1848,70 @@ impl FleetMcp {
     }
 
     async fn t3_thread_read(&self, a: T3ThreadReadArgs) -> Result<String> {
-        let mut params = json!({ "thread_id": a.thread_id });
-        if let Some(m) = a.messages {
-            params["messages"] = json!(m);
-        }
-        if let Some(c) = a.max_chars {
-            params["max_chars"] = json!(c);
-        }
-        let (device, val) = self
-            .call_readonly_device_rpc_with_fallback(
-                a.device,
-                None,
-                "t3.thread.read",
-                params,
-                20,
-                false,
-            )
+        let read = self
+            .remote_host()
+            .read_session(RemoteSessionReadRequest {
+                session_id: a.thread_id,
+                device: a.device,
+                messages: a.messages,
+                max_chars: a.max_chars,
+            })
             .await?;
-        let id = val["thread_id"].as_str().unwrap_or("?");
-        let status = val["status"].as_str().unwrap_or("?");
-        let title = render::title(val["title"].as_str().unwrap_or(""));
-        let mut out = format!("thread {id} on {device} · {status}");
-        if let Some(runs) = val["run_count"].as_u64() {
+        let title = render::title(&read.title);
+        let mut out = format!(
+            "thread {} on {} · {}",
+            read.session_id, read.device, read.status
+        );
+        if let Some(runs) = read.run_count {
             let _ = write!(out, " · runs {runs}");
         }
-        if let Some(br) = val["branch"].as_str() {
+        if let Some(br) = read.branch.as_deref() {
             let _ = write!(out, " · branch {br}");
         }
-        if val["settled"].as_bool() == Some(true) {
+        if read.settled {
             out.push_str(" · settled");
         }
-        if val["archived"].as_bool() == Some(true) {
+        if read.archived {
             out.push_str(" · archived");
         }
         let _ = write!(out, " · {title}");
-        let peer_lines: Vec<Value> = val["messages"].as_array().cloned().unwrap_or_default();
-        let block = render::peer_block(&peer_lines);
+        let block = render::peer_block(&read.messages);
         if !block.is_empty() {
             out.push('\n');
             out.push_str(&block);
         }
-        if let Some(omitted) = val["omitted_messages"].as_u64()
-            && omitted > 0
-        {
+        if read.omitted_messages > 0 {
             let _ = write!(
                 out,
-                "\n({omitted} older message(s) omitted; raise max_chars/messages to inspect)"
+                "\n({} older message(s) omitted; raise max_chars/messages to inspect)",
+                read.omitted_messages
             );
         }
         Ok(out)
     }
 
     async fn t3_thread_launch(&self, a: T3ThreadLaunchArgs) -> Result<String> {
-        let project_hint = a.project.clone();
-        let wait_secs = a.wait_secs.unwrap_or(0).min(25);
-        let timeout_secs = (wait_secs + 25).min(60);
-        let mut params = json!({
-            "project": a.project,
-            "prompt": a.prompt,
-        });
-        if let Some(title) = a.title {
-            params["title"] = json!(title);
-        }
-        if let Some(base) = a.worktree_base {
-            params["worktree_base"] = json!(base);
-        }
-        if let Some(branch) = a.branch {
-            params["branch"] = json!(branch);
-        }
-        if a.local {
-            params["local"] = json!(true);
-        }
-        if wait_secs > 0 {
-            params["wait_secs"] = json!(wait_secs);
-        }
-        let (device, val) = self
-            .call_device_rpc_with_fallback(
-                a.device,
-                Some(&project_hint),
-                "t3.thread.launch",
-                params,
-                timeout_secs,
-            )
+        let launched = self
+            .remote_host()
+            .launch_session(RemoteSessionLaunchRequest {
+                project: a.project,
+                prompt: a.prompt,
+                device: a.device,
+                title: a.title,
+                worktree_base: a.worktree_base,
+                branch: a.branch,
+                local: a.local,
+                wait_secs: a.wait_secs,
+            })
             .await?;
-        let id = val["thread_id"].as_str().unwrap_or("?");
-        let project = val["project"].as_str().unwrap_or("?");
-        let status = val["status"].as_str().unwrap_or("starting");
-        let mut out = format!("launched {id} on {device} ({project}) · {status}");
-        if let Some(reply) = val["reply"].as_str().filter(|s| !s.is_empty()) {
+        let mut out = format!(
+            "launched {} on {} ({}) · {}",
+            launched.session_id, launched.device, launched.project, launched.status
+        );
+        if let Some(reply) = launched.reply.as_deref() {
             out.push('\n');
             out.push_str(&render::peer_block(&[json!({
-                "thread_id": id,
+                "thread_id": launched.session_id,
                 "role": "assistant",
                 "text": reply,
             })]));
@@ -2167,25 +1920,23 @@ impl FleetMcp {
     }
 
     async fn t3_thread_send(&self, a: T3ThreadSendArgs) -> Result<String> {
-        let wait_secs = a.wait_secs.unwrap_or(0).min(25);
-        let timeout_secs = (wait_secs + 25).min(60);
-        let mut params = json!({
-            "thread_id": a.thread_id,
-            "message": a.message,
-        });
-        if wait_secs > 0 {
-            params["wait_secs"] = json!(wait_secs);
-        }
-        let (device, val) = self
-            .call_device_rpc_with_fallback(a.device, None, "t3.thread.send", params, timeout_secs)
+        let sent = self
+            .remote_host()
+            .send_message(RemoteSessionSendRequest {
+                session_id: a.thread_id,
+                message: a.message,
+                device: a.device,
+                wait_secs: a.wait_secs,
+            })
             .await?;
-        let id = val["thread_id"].as_str().unwrap_or("?");
-        let status = val["status"].as_str().unwrap_or("queued");
-        let mut out = format!("sent to {id} on {device} · {status}");
-        if let Some(reply) = val["reply"].as_str().filter(|s| !s.is_empty()) {
+        let mut out = format!(
+            "sent to {} on {} · {}",
+            sent.session_id, sent.device, sent.status
+        );
+        if let Some(reply) = sent.reply.as_deref() {
             out.push('\n');
             out.push_str(&render::peer_block(&[json!({
-                "thread_id": id,
+                "thread_id": sent.session_id,
                 "role": "assistant",
                 "text": reply,
             })]));
@@ -3098,6 +2849,7 @@ mod tests {
 
     #[test]
     fn render_devices_distinguishes_telemetry_and_token_only_identities() {
+        use board_proto::{DeviceStatus, DeviceStatusSource};
         let make = |name: &str,
                     role: DeviceRole,
                     status: DeviceStatus,

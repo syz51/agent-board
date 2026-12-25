@@ -484,7 +484,7 @@ struct Env {
     _dir: tempfile::TempDir,
     stub: Stub,
     t3: FakeT3,
-    daemon: Daemon<FakeT3>,
+    daemon: Daemon,
 }
 
 /// A project folder named `name` that exists, since the daemon starts no thread in a
@@ -525,12 +525,7 @@ fn env_with_projects(projects: BTreeMap<String, PathBuf>) -> Env {
 }
 
 /// A daemon whose home is under `dir`; called again on the same `dir`, a restarted one.
-fn daemon_at(
-    dir: &Path,
-    stub: &Stub,
-    projects: BTreeMap<String, PathBuf>,
-    t3: &FakeT3,
-) -> Daemon<FakeT3> {
+fn daemon_at(dir: &Path, stub: &Stub, projects: BTreeMap<String, PathBuf>, t3: &FakeT3) -> Daemon {
     daemon_timed(dir, stub, projects, t3, None)
 }
 
@@ -541,7 +536,7 @@ fn daemon_timed(
     projects: BTreeMap<String, PathBuf>,
     t3: &FakeT3,
     timeout: Option<Duration>,
-) -> Daemon<FakeT3> {
+) -> Daemon {
     let config = Config {
         server: Some(stub.url.clone()),
         device: Some(DEVICE.parse().unwrap()),
@@ -558,7 +553,7 @@ fn daemon_configured(
     t3: &FakeT3,
     timeout: Option<Duration>,
     config: Config,
-) -> Daemon<FakeT3> {
+) -> Daemon {
     let ctx = Ctx {
         home: Home::at(dir.join("home")),
         device: DEVICE.parse().unwrap(),
@@ -2057,7 +2052,7 @@ async fn start_with(board: Board, config: Config) -> (FakeT3, Stub) {
 async fn start_daemon(
     mut board: Board,
     config: Config,
-) -> (FakeT3, Stub, Daemon<FakeT3>, tempfile::TempDir) {
+) -> (FakeT3, Stub, Daemon, tempfile::TempDir) {
     board.autopilot = true;
     board.home_devices = vec![DEVICE.parse().unwrap()];
     let slug = board.slug.clone();
@@ -2973,7 +2968,7 @@ async fn a_full_usage_window_keeps_claude_agents_wake_ups_and_sends_them_once_at
     e.daemon.flush(at()).await;
     e.daemon.flush(at()).await;
     assert!(e.t3.sends().is_empty(), "{:?}", e.t3.sends());
-    let kept = |d: &Daemon<FakeT3>| {
+    let kept = |d: &Daemon| {
         d.state
             .wakes
             .iter()
@@ -9327,7 +9322,10 @@ async fn non_t3_runner_wakes_its_own_agents_verifies_unsure_wakes_and_ignores_t3
     let fake = FakeRunner::new("acp")
         .with_home(home)
         .with_clock(std::sync::Arc::new(at));
-    e.daemon = e.daemon.with_runner(fake.clone());
+    e.daemon = e
+        .daemon
+        .with_runner(fake.clone())
+        .with_interactive_host(None);
 
     let acp_agent = "antigravity:acp-run-1";
     let t3_agent = "t3:interactive-1";

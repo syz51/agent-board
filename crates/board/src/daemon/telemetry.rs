@@ -111,7 +111,7 @@ pub(super) async fn run_archive_command(
     })
 }
 
-impl<T: T3 + 'static> Daemon<T> {
+impl Daemon {
     /// Polls [`Runner::poll_events`] for every active managed run and pushes non-empty
     /// batches to `POST /v1/runs/{id}/events`, advancing `last_event_seq` in `daemon.db`.
     pub async fn flush_run_events(&mut self, now: Timestamp) -> Result<usize> {
@@ -448,15 +448,18 @@ impl<T: T3 + 'static> Daemon<T> {
         until: Option<Timestamp>,
     ) -> Option<RunTokenUsage> {
         let transcript_path = state::transcript_path(&self.ctx.home, run_id.as_str());
-        let t3_db_path = self.t3_state_db_path.clone();
+        let host = self.interactive_host.clone();
         let ag_dirs = self.antigravity_conversation_dirs.clone();
-        let t3_thread_id = if runner_kind == "t3" {
-            session_id.map(str::to_owned).or_else(|| {
-                agent_id.and_then(|a| a.as_str().strip_prefix("t3:").map(str::to_owned))
-            })
-        } else {
-            agent_id.and_then(|a| a.as_str().strip_prefix("t3:").map(str::to_owned))
-        };
+        let host_session_id = host.as_ref().and_then(|h| {
+            let prefix = format!("{}:", h.agent_source().as_str());
+            if runner_kind == h.kind() {
+                session_id.map(str::to_owned).or_else(|| {
+                    agent_id.and_then(|a| a.as_str().strip_prefix(&prefix).map(str::to_owned))
+                })
+            } else {
+                agent_id.and_then(|a| a.as_str().strip_prefix(&prefix).map(str::to_owned))
+            }
+        });
         let antigravity_conv_id = if runner_kind == "antigravity" {
             session_id.map(str::to_owned).or_else(|| {
                 agent_id.and_then(|a| a.as_str().strip_prefix("antigravity:").map(str::to_owned))
@@ -464,35 +467,45 @@ impl<T: T3 + 'static> Daemon<T> {
         } else {
             agent_id.and_then(|a| a.as_str().strip_prefix("antigravity:").map(str::to_owned))
         };
-        let task = tokio::task::spawn_blocking(move || {
-            if transcript_path.is_file()
-                && let Some(usage) =
-                    crate::acp_runner::read_acp_transcript_token_usage(&transcript_path)
-            {
-                return Some(usage);
+
+        let transcript_task = tokio::task::spawn_blocking(move || {
+            if transcript_path.is_file() {
+                crate::acp_runner::read_acp_transcript_token_usage(&transcript_path)
+            } else {
+                None
             }
-            if let (Some(db_path), Some(tid)) = (t3_db_path.as_deref(), t3_thread_id.as_deref())
-                && let Some(usage) =
-                    crate::runner::read_t3_thread_token_usage_window(db_path, tid, since, until)
-            {
-                return Some(usage);
-            }
-            if let Some(conv_id) = antigravity_conv_id.as_deref()
-                && let Some(conv_db) =
-                    crate::runner::find_antigravity_conversation_db(&ag_dirs, conv_id)
-            {
-                return crate::runner::read_antigravity_conversation_token_usage(
-                    &conv_db, since, until,
-                );
-            }
-            None
         });
-        tokio::time::timeout(Duration::from_secs(2), task)
+        if let Ok(Ok(Some(usage))) =
+            tokio::time::timeout(Duration::from_secs(2), transcript_task).await
+            && usage.is_non_zero()
+        {
+            return Some(usage);
+        }
+
+        if let (Some(host), Some(sid)) = (host.as_ref(), host_session_id.as_deref())
+            && let Ok(Some(usage)) = tokio::time::timeout(
+                Duration::from_secs(2),
+                host.read_session_token_usage(sid, since, until),
+            )
             .await
-            .ok()
-            .and_then(std::result::Result::ok)
-            .flatten()
-            .filter(RunTokenUsage::is_non_zero)
+            && usage.is_non_zero()
+        {
+            return Some(usage);
+        }
+
+        if let Some(conv_id) = antigravity_conv_id {
+            let ag_task = tokio::task::spawn_blocking(move || {
+                let conv_db = crate::runner::find_antigravity_conversation_db(&ag_dirs, &conv_id)?;
+                crate::runner::read_antigravity_conversation_token_usage(&conv_db, since, until)
+            });
+            return tokio::time::timeout(Duration::from_secs(2), ag_task)
+                .await
+                .ok()
+                .and_then(std::result::Result::ok)
+                .flatten()
+                .filter(RunTokenUsage::is_non_zero);
+        }
+        None
     }
 
     /// Best-effort `PATCH /v1/runs/{id}` attaching backfilled token usage onto a terminal

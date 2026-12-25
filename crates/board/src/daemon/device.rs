@@ -484,9 +484,9 @@ pub struct DeviceLoad {
 /// Whether T3 thread enumeration should be attempted as a fallback when local
 /// `$BOARD_HOME/state/daemon.db` is absent.
 ///
-/// Returns `false` on ACP-only hosts (when `config.runners` explicitly excludes `"t3"`, or
-/// when no T3 binary, session, or running local server is configured or active),
-/// guaranteeing zero `t3` subprocess calls on ACP-only hosts.
+/// Returns `false` when `[interactive_host] kind = "none"`, when `config.runners` explicitly
+/// excludes `"t3"`, or when no T3 binary, session, or running local server is configured or
+/// active, guaranteeing zero `t3` subprocess calls on ACP-only / headless hosts.
 pub fn t3_fallback_active(config: &Config) -> bool {
     let cli_env = std::env::var_os(T3_CLI_ENV);
     let thread_env = std::env::var_os(T3_THREAD_ENV);
@@ -507,6 +507,9 @@ fn t3_fallback_active_with(
     t3_base_dir: Option<&Path>,
     pid_alive: &(dyn Fn(u32) -> bool + Send + Sync),
 ) -> bool {
+    if config.interactive_host_kind() == crate::config::InteractiveHostKind::None {
+        return false;
+    }
     let explicit_excludes_t3 =
         !config.runners.is_empty() && !config.runners.iter().any(|r| r.trim() == "t3");
     if explicit_excludes_t3 {
@@ -1090,6 +1093,51 @@ impl Running {
         }
         out
     }
+}
+
+/// Active interactive sessions in the configured projects of `config`, queried through
+/// an [`crate::interactive_host::InteractiveHost`] plugin.
+pub async fn running_sessions(
+    host: &dyn crate::interactive_host::InteractiveHost,
+    config: &Config,
+) -> Running {
+    let projects: BTreeSet<&Path> = config
+        .projects
+        .values()
+        .chain(config.board_projects.values())
+        .map(std::path::PathBuf::as_path)
+        .collect();
+    if projects.is_empty() {
+        return Running::default();
+    }
+    let project_slice: Vec<&Path> = projects.iter().copied().collect();
+    if let Some(batch) = host.running_sessions_batch(&project_slice).await {
+        return Running {
+            threads: batch.sessions,
+            unread: batch.unread,
+            holds: batch.holds,
+        };
+    }
+    let lists = projects
+        .iter()
+        .map(|project| host.running_sessions(project));
+    let lists = futures_util::future::join_all(lists).await;
+    let mut running = Running::default();
+    for (project, list) in projects.iter().zip(lists) {
+        match list {
+            Ok(threads) => running.threads.extend(threads),
+            Err(err) => {
+                let proj = project.display().to_string();
+                let msg = format!("{err:#}");
+                running.unread.push(format!("{proj} ({msg})"));
+                running.holds.push(board_proto::T3ListHold {
+                    project: proj,
+                    error: msg,
+                });
+            }
+        }
+    }
+    running
 }
 
 /// The threads with a run in progress in the T3 projects of `config`, whoever started
@@ -2071,6 +2119,23 @@ mod tests {
             None,
             Some(base),
             &dead_pid
+        ));
+
+        // Explicit [interactive_host] kind = "none" disables T3 fallback even when runners is
+        // default and server/t3_bin/env all exist.
+        let interactive_none = Config {
+            interactive_host: Some(crate::config::InteractiveHostConfig {
+                kind: crate::config::InteractiveHostKind::None,
+            }),
+            t3_bin: Some(PathBuf::from("/usr/local/bin/t3")),
+            ..Default::default()
+        };
+        assert!(!t3_fallback_active_with(
+            &interactive_none,
+            Some(OsStr::new("/usr/local/bin/t3")),
+            Some(OsStr::new("thr-1")),
+            Some(base),
+            &live_pid
         ));
 
         // Explicit ACP-only runners = ["acp"] disables T3 fallback even when server/t3_bin/env exist.

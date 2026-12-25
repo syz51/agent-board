@@ -251,7 +251,7 @@ fn make_daemon(
     token: &str,
     runner: FakeRunner,
     archive: Option<ArchiveConfig>,
-) -> Daemon<FakeT3> {
+) -> Daemon {
     let home = Home::at(home_dir.to_path_buf());
     std::fs::create_dir_all(home.root()).unwrap();
     let device: DeviceName = device_name.parse().unwrap();

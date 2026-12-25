@@ -137,7 +137,7 @@ impl SelfRestarter for RealSelfRestarter {
     }
 }
 
-impl<T: T3 + 'static> Daemon<T> {
+impl Daemon {
     /// Returns `true` while the daemon is draining in-flight ACP runs before a self-restart
     /// or external deploy restart (`POST /relay/drain`), or inside the brief post-restart
     /// drain window waiting for launchd/systemd to send `SIGTERM`. If no signal arrives within

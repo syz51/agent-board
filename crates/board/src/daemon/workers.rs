@@ -95,7 +95,7 @@ pub(crate) fn start_order(
     )
 }
 
-impl<T: T3 + 'static> Daemon<T> {
+impl Daemon {
     /// Delays the next worker start on `board` after one failed at `failed_at`: doubled after each failure, reset when its hosting settings change.
     pub(super) fn note_failure(&mut self, board: &Board, failed_at: Timestamp) {
         let config = HostingConfig::of(board);
@@ -969,13 +969,15 @@ impl<T: T3 + 'static> Daemon<T> {
         task: &TaskId,
         worker: &Worker,
     ) -> Result<Option<String>> {
-        if worker.runner.as_deref().unwrap_or("t3") != "t3" {
+        let Some(host) = self.interactive_host.as_ref() else {
+            return Ok(None);
+        };
+        if worker.runner.as_deref().unwrap_or("t3") != host.kind() {
             return Ok(None);
         }
         let project = self.host_folder(board)?;
-        let found = self
-            .t3
-            .threads_titled(&project, &worker.title)
+        let found = host
+            .sessions_titled(&project, &worker.title)
             .await
             .context("looking for the thread of an unfinished worker start")?
             .into_iter()
@@ -992,17 +994,21 @@ impl<T: T3 + 'static> Daemon<T> {
             let mut brief =
                 crate::brief::worker_brief(&board.slug, task, crate::brief::WORKER_CLOSER);
             crate::brief::append_worker_deploy_mode_assignment(&mut brief, board.deploy_mode);
-            let sent = if self.runner.kind() == "t3" {
+            let sent = if self.runner.kind() == host.kind() {
                 self.runner
-                    .send(&RunHandle::t3(&found.id), &SteerMessage::new(&brief))
+                    .send(
+                        &RunHandle::new(host.kind(), &found.id),
+                        &SteerMessage::new(&brief),
+                    )
                     .await
             } else {
-                self.t3.send(&found.id, &brief).await
+                host.send(&found.id, &brief, SendMode::Queue).await
             };
             if let Err(err) = sent {
                 tracing::warn!(
-                    "briefing worker thread {} left by an earlier start for {task}: {err:#}; archive it in T3",
-                    found.id
+                    "briefing worker thread {} left by an earlier start for {task}: {err:#}; archive it in {}",
+                    found.id,
+                    host.kind()
                 );
                 return Ok(None);
             }
@@ -1015,7 +1021,7 @@ impl<T: T3 + 'static> Daemon<T> {
         Ok(Some(found.id))
     }
 
-    /// Notes on `task` the worker thread started for it, by its T3 link when T3 gives one.
+    /// Notes on `task` the worker thread started for it, by its host link when available.
     pub(super) async fn note_worker(
         &self,
         task: &TaskId,
@@ -1024,8 +1030,12 @@ impl<T: T3 + 'static> Daemon<T> {
         agent: &AgentId,
     ) -> Result<()> {
         let runner_kind = worker.runner.as_deref().unwrap_or("t3");
-        let link = if runner_kind == "t3" {
-            match self.t3.thread_link(thread).await {
+        let link = if let Some(host) = self
+            .interactive_host
+            .as_ref()
+            .filter(|h| h.kind() == runner_kind)
+        {
+            match host.session_link(thread).await {
                 Ok(Some(link)) => link,
                 Ok(None) => format!("thread {thread}"),
                 Err(err) => {
@@ -1374,7 +1384,7 @@ impl<T: T3 + 'static> Daemon<T> {
         };
         let handle = match self.runner.spawn(&spec, &workdir).await {
             Ok(handle) => {
-                self.t3.invalidate_running_cache();
+                self.invalidate_interactive_running_cache();
                 handle
             }
             Err(err) => {
