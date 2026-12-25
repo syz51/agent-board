@@ -196,11 +196,11 @@ fn apply_wip_age_promotion(
     }
 }
 
-/// Preferred runner for headless single-shot judges (`Review`, `Verdict`, `Triage`, `Goal`,
-/// `Curate`): honors an explicit task-level `preferred_runner` when set, otherwise prefers
-/// `"acp"` so devices advertising both `"t3"` and `"acp"` run single-shot judges headlessly
-/// while devices without `"acp"` fall back cleanly to `"t3"`.
-fn single_shot_judge_preferred_runner(task_preferred: Option<String>) -> Option<String> {
+/// Preferred runner for managed autopilot LLM runs (`Worker`, `Review`, `Verdict`, `Triage`,
+/// `Goal`, `Curate`): honors an explicit task-level `preferred_runner` when set, otherwise
+/// prefers `"acp"` so devices advertising both `"t3"` and `"acp"` run managed LLM work
+/// headlessly while devices without `"acp"` fall back cleanly to `"t3"`.
+fn managed_llm_preferred_runner(task_preferred: Option<String>) -> Option<String> {
     task_preferred.or_else(|| Some("acp".to_owned()))
 }
 
@@ -2804,7 +2804,7 @@ fn revalidate_candidate_db(
                     || row.expedited != cand.expedited
                     || weight_tier != cand.weight_tier
                     || cost_units != cand.cost_units
-                    || row.preferred_runner != cand.preferred_runner
+                    || managed_llm_preferred_runner(row.preferred_runner) != cand.preferred_runner
                     || affinity != cand.affinity
                 {
                     return Ok(false);
@@ -4642,7 +4642,7 @@ fn enumerate_candidates(
             requires: task.requires,
             tolerations: task.tolerations,
             affinity: task.affinity,
-            preferred_runner: task.preferred_runner,
+            preferred_runner: managed_llm_preferred_runner(task.preferred_runner),
             conflict_keys,
             derived_path_conflict_keys,
             explicit_conflict_keys: task.conflict_keys,
@@ -4844,7 +4844,7 @@ fn enumerate_candidates(
                 requires: task.requires.clone(),
                 tolerations: task.tolerations.clone(),
                 affinity: task.affinity.clone(),
-                preferred_runner: single_shot_judge_preferred_runner(task.preferred_runner.clone()),
+                preferred_runner: managed_llm_preferred_runner(task.preferred_runner.clone()),
                 conflict_keys: task.conflict_keys.clone(),
                 derived_path_conflict_keys: Vec::new(),
                 explicit_conflict_keys: Vec::new(),
@@ -5218,9 +5218,7 @@ fn enumerate_candidates(
             requires,
             tolerations: first.task.tolerations.clone(),
             affinity: first.task.affinity.clone(),
-            preferred_runner: single_shot_judge_preferred_runner(
-                first.task.preferred_runner.clone(),
-            ),
+            preferred_runner: managed_llm_preferred_runner(first.task.preferred_runner.clone()),
             conflict_keys,
             derived_path_conflict_keys: Vec::new(),
             explicit_conflict_keys: Vec::new(),
@@ -5414,9 +5412,7 @@ fn enumerate_candidates(
                 requires: Vec::new(),
                 tolerations: first.tolerations.clone(),
                 affinity: first.affinity.clone(),
-                preferred_runner: single_shot_judge_preferred_runner(
-                    first.preferred_runner.clone(),
-                ),
+                preferred_runner: managed_llm_preferred_runner(first.preferred_runner.clone()),
                 conflict_keys: vec![ConflictKeySpec {
                     key: lock_key.clone(),
                     max: 1,
@@ -5527,7 +5523,7 @@ fn enumerate_candidates(
                 requires: Vec::new(),
                 tolerations: item.tolerations,
                 affinity: item.affinity,
-                preferred_runner: single_shot_judge_preferred_runner(item.preferred_runner),
+                preferred_runner: managed_llm_preferred_runner(item.preferred_runner),
                 conflict_keys: vec![ConflictKeySpec {
                     key: lock_key,
                     max: 1,
@@ -5606,9 +5602,7 @@ fn enumerate_candidates(
                 requires: Vec::new(),
                 tolerations: first.tolerations.clone(),
                 affinity: first.affinity.clone(),
-                preferred_runner: single_shot_judge_preferred_runner(
-                    first.preferred_runner.clone(),
-                ),
+                preferred_runner: managed_llm_preferred_runner(first.preferred_runner.clone()),
                 conflict_keys,
                 derived_path_conflict_keys: Vec::new(),
                 explicit_conflict_keys: Vec::new(),
@@ -5699,7 +5693,7 @@ fn enumerate_candidates(
             requires: Vec::new(),
             tolerations: Vec::new(),
             affinity: None,
-            preferred_runner: single_shot_judge_preferred_runner(None),
+            preferred_runner: managed_llm_preferred_runner(None),
             conflict_keys: vec![ConflictKeySpec {
                 key: lock_key,
                 max: 1,
@@ -5869,7 +5863,7 @@ fn enumerate_candidates(
             requires: Vec::new(),
             tolerations: Vec::new(),
             affinity: None,
-            preferred_runner: single_shot_judge_preferred_runner(None),
+            preferred_runner: managed_llm_preferred_runner(None),
             conflict_keys: vec![ConflictKeySpec {
                 key: lock_key,
                 max: 1,
