@@ -129,6 +129,57 @@ const DEPLOY_UPGRADE_CONF_CAPABILITY: &str = "deploy:upgrade-conf";
 /// land ahead of fresh tasks of the same priority without ever inverting priority (`P1 > P2 >
 /// P3`) or expedited bands.
 pub(crate) const WORKER_REWORK_BOOST: f64 = 2_450.0;
+/// Minimum elapsed time since a task's PR / review WIP first opened before stale-WIP aging
+/// floors its effective scheduling priority at `Priority::P2` (24 hours).
+pub(crate) const WIP_AGE_PROMOTE_P2_MS: i64 = 24 * 60 * 60 * 1000;
+/// Minimum elapsed time since a task's PR / review WIP first opened before stale-WIP aging
+/// floors its effective scheduling priority at `Priority::P1` (48 hours).
+pub(crate) const WIP_AGE_PROMOTE_P1_MS: i64 = 48 * 60 * 60 * 1000;
+
+/// Audit record attached to `run_created` / `run_updated` events when stale-WIP aging promoted
+/// an open PR / review task's effective scheduling priority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WipAgePromotion {
+    from: Priority,
+    to: Priority,
+    wip_since_ms: i64,
+    wip_age_ms: i64,
+}
+
+/// Escalates a WIP candidate's effective scheduling priority once its PR / review WIP has
+/// been open for `>= 24h` (floor `Priority::P2`) or `>= 48h` (floor `Priority::P1`). Never
+/// lowers priority and never applies when `wip_since_ms` is `None` (unstarted backlog tasks).
+fn apply_wip_age_promotion(
+    base: Priority,
+    wip_since_ms: Option<i64>,
+    now_ms: i64,
+) -> (Priority, Option<WipAgePromotion>) {
+    let Some(since_ms) = wip_since_ms else {
+        return (base, None);
+    };
+    let wip_age_ms = now_ms.saturating_sub(since_ms);
+    let floor = if wip_age_ms >= WIP_AGE_PROMOTE_P1_MS {
+        Priority::P1
+    } else if wip_age_ms >= WIP_AGE_PROMOTE_P2_MS {
+        Priority::P2
+    } else {
+        return (base, None);
+    };
+    let promoted = base.min(floor);
+    if promoted != base {
+        (
+            promoted,
+            Some(WipAgePromotion {
+                from: base,
+                to: promoted,
+                wip_since_ms: since_ms,
+                wip_age_ms,
+            }),
+        )
+    } else {
+        (base, None)
+    }
+}
 
 /// Preferred runner for headless single-shot judges (`Review`, `Verdict`, `Triage`, `Goal`,
 /// `Curate`): honors an explicit task-level `preferred_runner` when set, otherwise prefers
@@ -293,6 +344,7 @@ struct Candidate {
     read_board_parallel_tasks: Option<u32>,
     is_after_merge: bool,
     verdict_fast_lane: bool,
+    wip_age_promotion: Option<WipAgePromotion>,
 }
 
 /// Precomputed Stage 3b (`llm_spawn_fail_backoff`) result for a specific runner on `req.device`.
@@ -2148,28 +2200,61 @@ fn load_doing_and_blocked_lightweight(
 
 /// Computes the current serializing pre-merge head task per repo from fresh `waiting_merge_runs`
 /// so concurrent pre-merge `Merge` claims preserve single-file pre-merge serialization.
+///
+/// Uses the exact same `(waiting_merge_active_since_ms, wip_age_promoted_priority, rank, task_id)`
+/// tie-breaker as [`enumerate_candidates`] so read-phase selection and commit-phase freshness
+/// verification never disagree when two sibling PRs share `active_since_ms`.
 fn load_active_merge_heads_by_repo(
     cx: &Ctx<'_>,
     waiting_merge_runs: &HashMap<TaskId, &Run>,
     boards_map: &HashMap<BoardSlug, Board>,
 ) -> Result<HashMap<String, TaskId>> {
     let now_ms = cx.now_ms();
-    let mut heads: HashMap<String, (i64, Priority, u32, TaskId)> = HashMap::new();
+    struct SerializingHead<'a> {
+        repo: String,
+        tid: TaskId,
+        run: &'a Run,
+        prio: Priority,
+        rank: Option<u32>,
+        updated_at_ms: i64,
+    }
+    let mut entries: Vec<SerializingHead<'_>> = Vec::new();
+    let mut repo_counts: HashMap<String, usize> = HashMap::new();
     for (tid, run) in waiting_merge_runs {
         if !is_serializing_merge_head_run(run, now_ms) {
             continue;
         }
-        let row: Option<(String, Option<String>, String, Option<u32>)> = cx
+        struct HeadRow {
+            board_raw: String,
+            task_repo: Option<String>,
+            prio_raw: String,
+            rank: Option<u32>,
+            updated_at_ms: i64,
+        }
+        let row: Option<HeadRow> = cx
             .db
             .prepare_cached(
-                "SELECT board, repo, priority, rank FROM tasks \
+                "SELECT board, repo, priority, rank, updated_at FROM tasks \
                  WHERE id = ?1 AND status = 'review'",
             )?
             .query_row([tid.as_str()], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                Ok(HeadRow {
+                    board_raw: r.get(0)?,
+                    task_repo: r.get(1)?,
+                    prio_raw: r.get(2)?,
+                    rank: r.get(3)?,
+                    updated_at_ms: r.get(4)?,
+                })
             })
             .optional()?;
-        let Some((board_raw, task_repo, prio_raw, rank)) = row else {
+        let Some(HeadRow {
+            board_raw,
+            task_repo,
+            prio_raw,
+            rank,
+            updated_at_ms,
+        }) = row
+        else {
             continue;
         };
         let board_slug: BoardSlug = parse_id(&board_raw)?;
@@ -2180,16 +2265,51 @@ fn load_active_merge_heads_by_repo(
             continue;
         };
         let prio: Priority = parse_enum(&prio_raw)?;
-        let candidate_key = (
-            waiting_merge_active_since_ms(run),
+        *repo_counts.entry(repo.clone()).or_insert(0) += 1;
+        entries.push(SerializingHead {
+            repo,
+            tid: tid.clone(),
+            run,
             prio,
-            rank.unwrap_or(u32::MAX),
-            tid.clone(),
+            rank,
+            updated_at_ms,
+        });
+    }
+
+    // Only load WIP timestamps when a repo actually has >= 2 competing serializing heads
+    // (0 extra SQL queries in the common 0-or-1-head case).
+    let contested_ids: Vec<&TaskId> = entries
+        .iter()
+        .filter(|e| repo_counts.get(&e.repo).copied().unwrap_or(0) > 1)
+        .map(|e| &e.tid)
+        .collect();
+    let wip_since_map = if contested_ids.is_empty() {
+        HashMap::new()
+    } else {
+        load_review_wip_since_for_ids(cx, &contested_ids)?
+    };
+
+    let mut heads: HashMap<String, (i64, Priority, u32, TaskId)> = HashMap::new();
+    for entry in entries {
+        let effective_prio = if repo_counts.get(&entry.repo).copied().unwrap_or(0) > 1 {
+            let wip_since_ms = wip_since_map
+                .get(&entry.tid)
+                .copied()
+                .unwrap_or(entry.updated_at_ms);
+            apply_wip_age_promotion(entry.prio, Some(wip_since_ms), now_ms).0
+        } else {
+            entry.prio
+        };
+        let candidate_key = (
+            waiting_merge_active_since_ms(entry.run),
+            effective_prio,
+            entry.rank.unwrap_or(u32::MAX),
+            entry.tid,
         );
-        match heads.get(&repo) {
+        match heads.get(&entry.repo) {
             Some(existing) if *existing <= candidate_key => {}
             _ => {
-                heads.insert(repo, candidate_key);
+                heads.insert(entry.repo, candidate_key);
             }
         }
     }
@@ -2921,27 +3041,69 @@ fn load_blocker_fanout(cx: &Ctx<'_>, tasks: &[Task]) -> Result<HashMap<TaskId, u
 
 struct WorkerNotesAndRework {
     notes: HashMap<TaskId, Vec<String>>,
-    rework: HashSet<TaskId>,
+    /// Open worker tasks eligible for rework boost, mapped to their `wip_since_ms` (earliest
+    /// trustworthy PR or review timestamp so repeated bounces never reset WIP age).
+    rework_wip_since: HashMap<TaskId, i64>,
 }
 
-/// Batch-loads note texts (for pre-dispatch file-path extraction) and identifies open worker
-/// tasks eligible for the bounded draft-PR rework boost:
-/// 1. Any `decision` note carrying `review: fail` (including deterministic
-///    `review: fail (conflict rework)` bounces) or a dispatcher-authored (`dispatch:*`)
-///    `review: void` reopen note; OR
-/// 2. A prior started/succeeded `worker` run (or `task_claimed` event) paired with either
-///    `pr` evidence or a PR URL note recorded at or after that work started.
-fn load_worker_notes_and_rework(cx: &Ctx<'_>, tasks: &[Task]) -> Result<WorkerNotesAndRework> {
-    if tasks.is_empty() {
-        return Ok(WorkerNotesAndRework {
-            notes: HashMap::new(),
-            rework: HashSet::new(),
-        });
+fn record_min_ms(map: &mut HashMap<TaskId, i64>, tid: TaskId, at_ms: i64) {
+    map.entry(tid)
+        .and_modify(|cur| *cur = (*cur).min(at_ms))
+        .or_insert(at_ms);
+}
+
+fn earliest_post_work_pr_note(
+    pr_note_times: &HashMap<TaskId, Vec<i64>>,
+    first_work_at: &HashMap<TaskId, i64>,
+    tid: &TaskId,
+) -> Option<i64> {
+    let &work_at = first_work_at.get(tid)?;
+    pr_note_times
+        .get(tid)?
+        .iter()
+        .copied()
+        .filter(|&at| at >= work_at)
+        .min()
+}
+
+struct WipSignals {
+    notes: HashMap<TaskId, Vec<String>>,
+    review_decision_rework: HashMap<TaskId, i64>,
+    review_pass_earliest: HashMap<TaskId, i64>,
+    pr_note_times: HashMap<TaskId, Vec<i64>>,
+    pr_evidence_earliest: HashMap<TaskId, i64>,
+    first_work_at: HashMap<TaskId, i64>,
+    review_run_earliest: HashMap<TaskId, i64>,
+    review_entry_earliest: HashMap<TaskId, i64>,
+}
+
+/// Shared batched loader for trustworthy PR / review WIP signals across open worker rework,
+/// pre-merge `Review`/`Merge` candidates, and multi-head `load_active_merge_heads_by_repo`.
+///
+/// Anti-backdating invariant: PR URL notes only count when recorded at or after `first_work_at`
+/// (earliest started/succeeded `worker` run, `task_claimed`, `task_taken`, or `task_updated`
+/// transition into `doing`), so historical PR links in proposals or verdicts never backdate WIP.
+fn load_wip_signals(
+    cx: &Ctx<'_>,
+    task_ids: &[&TaskId],
+    collect_notes: bool,
+    only_query_runs_for_candidates: bool,
+    collect_review_entry: bool,
+) -> Result<WipSignals> {
+    let mut signals = WipSignals {
+        notes: HashMap::new(),
+        review_decision_rework: HashMap::new(),
+        review_pass_earliest: HashMap::new(),
+        pr_note_times: HashMap::new(),
+        pr_evidence_earliest: HashMap::new(),
+        first_work_at: HashMap::new(),
+        review_run_earliest: HashMap::new(),
+        review_entry_earliest: HashMap::new(),
+    };
+    if task_ids.is_empty() {
+        return Ok(signals);
     }
-    let json_ids = crate::store::json_ids(tasks.iter().map(|t| t.id.as_str()));
-    let mut notes_map: HashMap<TaskId, Vec<String>> = HashMap::new();
-    let mut rework: HashSet<TaskId> = HashSet::new();
-    let mut pr_note_latest_at: HashMap<TaskId, i64> = HashMap::new();
+    let json_ids = crate::store::json_ids(task_ids.iter().map(|id| id.as_str()));
 
     {
         let mut stmt = cx.db.prepare_cached(
@@ -2959,117 +3121,210 @@ fn load_worker_notes_and_rework(cx: &Ctx<'_>, tasks: &[Task]) -> Result<WorkerNo
             if kind_raw == "decision" {
                 match review_verdict(&text) {
                     Some(ReviewVerdict::Fail) => {
-                        rework.insert(tid.clone());
+                        record_min_ms(&mut signals.review_decision_rework, tid.clone(), at_ms);
                     }
                     Some(ReviewVerdict::Void)
                         if agent_raw
                             .parse::<AgentId>()
                             .is_ok_and(|a| a.source() == board_proto::AgentSource::Dispatch) =>
                     {
-                        rework.insert(tid.clone());
+                        record_min_ms(&mut signals.review_decision_rework, tid.clone(), at_ms);
+                    }
+                    Some(ReviewVerdict::Pass) => {
+                        record_min_ms(&mut signals.review_pass_earliest, tid.clone(), at_ms);
                     }
                     _ => {}
                 }
             }
             if note_has_pr_url(&text) {
-                pr_note_latest_at
+                signals
+                    .pr_note_times
                     .entry(tid.clone())
-                    .and_modify(|cur| *cur = (*cur).max(at_ms))
-                    .or_insert(at_ms);
+                    .or_default()
+                    .push(at_ms);
             }
-            notes_map.entry(tid).or_default().push(text);
+            if collect_notes {
+                signals.notes.entry(tid).or_default().push(text);
+            }
         }
     }
 
-    let unchecked: Vec<&TaskId> = tasks
-        .iter()
-        .map(|t| &t.id)
-        .filter(|tid| !rework.contains(*tid))
-        .collect();
-    if unchecked.is_empty() {
-        return Ok(WorkerNotesAndRework {
-            notes: notes_map,
-            rework,
-        });
-    }
-
-    let unchecked_json = crate::store::json_ids(unchecked.iter().map(|id| id.as_str()));
-    let mut pr_evidence_tasks: HashSet<TaskId> = HashSet::new();
     {
         let mut stmt = cx.db.prepare_cached(
-            "SELECT DISTINCT task FROM evidence \
+            "SELECT task, MIN(at) FROM evidence \
              WHERE task IN (SELECT value FROM json_each(?1)) \
-               AND kind = 'pr'",
+               AND kind = 'pr' \
+             GROUP BY task",
         )?;
-        let mut rows = stmt.query([&unchecked_json])?;
-        while let Some(r) = rows.next()? {
-            pr_evidence_tasks.insert(parse_id(&r.get::<_, String>(0)?)?);
-        }
-    }
-
-    let pr_candidates: Vec<&TaskId> = unchecked
-        .into_iter()
-        .filter(|tid| pr_evidence_tasks.contains(*tid) || pr_note_latest_at.contains_key(*tid))
-        .collect();
-    if pr_candidates.is_empty() {
-        return Ok(WorkerNotesAndRework {
-            notes: notes_map,
-            rework,
-        });
-    }
-
-    let pr_json = crate::store::json_ids(pr_candidates.iter().map(|id| id.as_str()));
-    let mut first_work_at: HashMap<TaskId, i64> = HashMap::new();
-    {
-        let mut stmt = cx.db.prepare_cached(
-            "SELECT task_id, MIN(COALESCE(started_at, created_at)) \
-             FROM runs \
-             WHERE task_id IN (SELECT value FROM json_each(?1)) \
-               AND kind = 'worker' \
-               AND (started_at IS NOT NULL OR state = 'succeeded') \
-             GROUP BY task_id",
-        )?;
-        let mut rows = stmt.query([&pr_json])?;
+        let mut rows = stmt.query([&json_ids])?;
         while let Some(r) = rows.next()? {
             let tid: TaskId = parse_id(&r.get::<_, String>(0)?)?;
             let at_ms: i64 = r.get(1)?;
-            first_work_at
-                .entry(tid)
-                .and_modify(|cur| *cur = (*cur).min(at_ms))
-                .or_insert(at_ms);
+            record_min_ms(&mut signals.pr_evidence_earliest, tid, at_ms);
         }
     }
+
+    let query_ids: Vec<&TaskId> = if only_query_runs_for_candidates {
+        task_ids
+            .iter()
+            .copied()
+            .filter(|tid| {
+                signals.review_decision_rework.contains_key(*tid)
+                    || signals.pr_evidence_earliest.contains_key(*tid)
+                    || signals.pr_note_times.contains_key(*tid)
+            })
+            .collect()
+    } else {
+        task_ids.to_vec()
+    };
+    if query_ids.is_empty() {
+        return Ok(signals);
+    }
+
+    let query_json = crate::store::json_ids(query_ids.iter().map(|id| id.as_str()));
     {
+        let mut stmt = cx.db.prepare_cached(
+            "SELECT task_id, kind, MIN(COALESCE(started_at, created_at)) \
+             FROM runs \
+             WHERE task_id IN (SELECT value FROM json_each(?1)) \
+               AND ((kind = 'worker' AND (started_at IS NOT NULL OR state = 'succeeded')) \
+                    OR kind = 'review') \
+             GROUP BY task_id, kind",
+        )?;
+        let mut rows = stmt.query([&query_json])?;
+        while let Some(r) = rows.next()? {
+            let tid: TaskId = parse_id(&r.get::<_, String>(0)?)?;
+            let kind: String = r.get(1)?;
+            let at_ms: i64 = r.get(2)?;
+            if kind == "review" {
+                record_min_ms(&mut signals.review_run_earliest, tid, at_ms);
+            } else {
+                record_min_ms(&mut signals.first_work_at, tid, at_ms);
+            }
+        }
+    }
+
+    if collect_review_entry {
+        let mut stmt = cx.db.prepare_cached(
+            "SELECT task, \
+                    CASE WHEN type = 'task_updated' AND json_extract(payload, '$.to') = 'review' \
+                         THEN 'review' ELSE 'work' END AS bucket, \
+                    MIN(at) \
+             FROM events \
+             WHERE task IN (SELECT value FROM json_each(?1)) \
+               AND (type IN ('task_claimed', 'task_taken') \
+                    OR (type = 'task_updated' \
+                        AND json_extract(payload, '$.to') IN ('doing', 'review'))) \
+             GROUP BY task, bucket",
+        )?;
+        let mut rows = stmt.query([&query_json])?;
+        while let Some(r) = rows.next()? {
+            let tid: TaskId = parse_id(&r.get::<_, String>(0)?)?;
+            let bucket: String = r.get(1)?;
+            let at_ms: i64 = r.get(2)?;
+            if bucket == "review" {
+                record_min_ms(&mut signals.review_entry_earliest, tid, at_ms);
+            } else {
+                record_min_ms(&mut signals.first_work_at, tid, at_ms);
+            }
+        }
+    } else {
         let mut stmt = cx.db.prepare_cached(
             "SELECT task, MIN(at) \
              FROM events \
              WHERE task IN (SELECT value FROM json_each(?1)) \
-               AND type = 'task_claimed' \
+               AND (type IN ('task_claimed', 'task_taken') \
+                    OR (type = 'task_updated' AND json_extract(payload, '$.to') = 'doing')) \
              GROUP BY task",
         )?;
-        let mut rows = stmt.query([&pr_json])?;
+        let mut rows = stmt.query([&query_json])?;
         while let Some(r) = rows.next()? {
             let tid: TaskId = parse_id(&r.get::<_, String>(0)?)?;
             let at_ms: i64 = r.get(1)?;
-            first_work_at
-                .entry(tid)
-                .and_modify(|cur| *cur = (*cur).min(at_ms))
-                .or_insert(at_ms);
+            record_min_ms(&mut signals.first_work_at, tid, at_ms);
         }
     }
 
-    for (tid, work_at) in first_work_at {
-        if pr_evidence_tasks.contains(&tid)
-            || pr_note_latest_at.get(&tid).is_some_and(|&at| at >= work_at)
+    Ok(signals)
+}
+
+/// Batch-loads note texts (for pre-dispatch file-path extraction) and identifies open worker
+/// tasks eligible for the bounded draft-PR rework boost along with their trustworthy
+/// `wip_since_ms` (earliest PR/review timestamp):
+/// 1. Any `decision` note carrying `review: fail` (including deterministic
+///    `review: fail (conflict rework)` bounces) or a dispatcher-authored (`dispatch:*`)
+///    `review: void` reopen note; OR
+/// 2. A prior started/succeeded `worker` run (or `task_claimed`/`task_taken`/`-> doing`
+///    transition) paired with either `pr` evidence or a PR URL note recorded at or after
+///    that work started.
+fn load_worker_notes_and_rework(cx: &Ctx<'_>, tasks: &[Task]) -> Result<WorkerNotesAndRework> {
+    let task_ids: Vec<&TaskId> = tasks.iter().map(|t| &t.id).collect();
+    let signals = load_wip_signals(cx, &task_ids, true, true, false)?;
+
+    let mut rework_wip_since: HashMap<TaskId, i64> = HashMap::new();
+    for tid in task_ids {
+        let post_work_pr =
+            earliest_post_work_pr_note(&signals.pr_note_times, &signals.first_work_at, tid);
+        let has_decision_rework = signals.review_decision_rework.contains_key(tid);
+        let has_pr_rework = signals.first_work_at.contains_key(tid)
+            && (signals.pr_evidence_earliest.contains_key(tid) || post_work_pr.is_some());
+        if !has_decision_rework && !has_pr_rework {
+            continue;
+        }
+        if let Some(since_ms) = [
+            signals.pr_evidence_earliest.get(tid).copied(),
+            post_work_pr,
+            signals.review_decision_rework.get(tid).copied(),
+            signals.review_pass_earliest.get(tid).copied(),
+            signals.review_run_earliest.get(tid).copied(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
         {
-            rework.insert(tid);
+            rework_wip_since.insert(tid.clone(), since_ms);
         }
     }
 
     Ok(WorkerNotesAndRework {
-        notes: notes_map,
-        rework,
+        notes: signals.notes,
+        rework_wip_since,
     })
+}
+
+/// Batch-loads the earliest trustworthy PR / review open timestamp (`wip_since_ms`) for tasks
+/// in `review` so pre-merge `Review` and `Merge` candidates age continuously from when their
+/// PR / review WIP first started rather than resetting on bounces or `task.updated_at`.
+fn load_review_wip_since(cx: &Ctx<'_>, tasks: &[Task]) -> Result<HashMap<TaskId, i64>> {
+    let task_ids: Vec<&TaskId> = tasks.iter().map(|t| &t.id).collect();
+    load_review_wip_since_for_ids(cx, &task_ids)
+}
+
+fn load_review_wip_since_for_ids(
+    cx: &Ctx<'_>,
+    task_ids: &[&TaskId],
+) -> Result<HashMap<TaskId, i64>> {
+    let signals = load_wip_signals(cx, task_ids, false, false, true)?;
+    let mut wip_since_map: HashMap<TaskId, i64> = HashMap::new();
+    for tid in task_ids {
+        let post_work_pr =
+            earliest_post_work_pr_note(&signals.pr_note_times, &signals.first_work_at, tid);
+        if let Some(since_ms) = [
+            signals.pr_evidence_earliest.get(tid).copied(),
+            post_work_pr,
+            signals.review_decision_rework.get(tid).copied(),
+            signals.review_pass_earliest.get(tid).copied(),
+            signals.review_run_earliest.get(tid).copied(),
+            signals.review_entry_earliest.get(tid).copied(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        {
+            wip_since_map.insert((*tid).clone(), since_ms);
+        }
+    }
+    Ok(wip_since_map)
 }
 
 #[derive(Default)]
@@ -3659,6 +3914,7 @@ fn enumerate_candidates(
     triage_holds: &mut Vec<TriageHold>,
 ) -> Result<Vec<Candidate>> {
     let mut out: Vec<Candidate> = Vec::new();
+    let now_ms = cx.now_ms();
 
     // Index active runs for quick exclusion checks.
     // Managed `Merge` runs parked in `waiting_external` are NOT excluded from dispatch:
@@ -3724,7 +3980,7 @@ fn enumerate_candidates(
     let blocker_fanout_map = load_blocker_fanout(cx, &ready_auto)?;
     let WorkerNotesAndRework {
         notes: notes_text_map,
-        rework: rework_tasks,
+        rework_wip_since,
     } = load_worker_notes_and_rework(cx, &ready_auto)?;
     let prior_globs_map = load_prior_lease_globs(cx, &ready_auto)?;
     for task in ready_auto {
@@ -3750,11 +4006,16 @@ fn enumerate_candidates(
             notes_text_map.get(&task.id).map(Vec::as_slice),
             prior_globs_map.get(&task.id).map(Vec::as_slice),
         );
-        let eff_prio = task.effective_priority.unwrap_or(task.priority);
-        let ready_at = task.ready_at.unwrap_or(task.created_at);
+        let base_prio = task.effective_priority.unwrap_or(task.priority);
+        let wip_since_ms = rework_wip_since.get(&task.id).copied();
+        let rework = wip_since_ms.is_some();
+        let (eff_prio, wip_age_promotion) =
+            apply_wip_age_promotion(base_prio, wip_since_ms, now_ms);
+        let ready_at = wip_since_ms
+            .map(ts)
+            .unwrap_or_else(|| task.ready_at.unwrap_or(task.created_at));
         let blocker_fanout = blocker_fanout_map.get(&task.id).copied().unwrap_or(0);
         let task_version = task.version;
-        let rework = rework_tasks.contains(&task.id);
         out.push(Candidate {
             key: format!("worker:{}", task.id),
             kind: RunKind::Worker,
@@ -3790,6 +4051,7 @@ fn enumerate_candidates(
             read_board_parallel_tasks: Some(board.parallel_tasks),
             is_after_merge: false,
             verdict_fast_lane: false,
+            wip_age_promotion,
         });
     }
 
@@ -3805,6 +4067,7 @@ fn enumerate_candidates(
     }
     let latest_merge_runs = load_latest_terminal_merge_runs(cx, review_tasks)?;
     let review_blocker_fanout = load_blocker_fanout(cx, review_tasks)?;
+    let review_wip_since = load_review_wip_since(cx, review_tasks)?;
     let mut boards_with_inflight_pre_merge: HashSet<BoardSlug> = HashSet::new();
     let mut det_deploy_groups: BTreeMap<(BoardSlug, Option<String>), Vec<DeployTrainEntry<'_>>> =
         BTreeMap::new();
@@ -3818,6 +4081,8 @@ fn enumerate_candidates(
         pass_note: Note,
         repo: Option<String>,
         eff_prio: Priority,
+        wip_since_ms: i64,
+        wip_age_promotion: Option<WipAgePromotion>,
     }
     let mut pre_merge_entries: Vec<PreMergeEntry<'_>> = Vec::new();
     for task in review_tasks {
@@ -3831,6 +4096,10 @@ fn enumerate_candidates(
         let repo = task.repo.clone().or_else(|| board.repos.first().cloned());
         let eff_prio = task.effective_priority.unwrap_or(task.priority);
         let blocker_fanout = review_blocker_fanout.get(&task.id).copied().unwrap_or(0);
+        let wip_since_ms = review_wip_since
+            .get(&task.id)
+            .copied()
+            .unwrap_or_else(|| task.updated_at.timestamp_millis());
         if let Some(pass_note) = standing_review_pass_for_task(cx, task)? {
             let ready_at_ms = if has_after_merge_checks(&pass_note.text) {
                 after_merge_ready_at(cx, &task.id, pass_note.id)?
@@ -3908,11 +4177,15 @@ fn enumerate_candidates(
                     ),
                 );
                 boards_with_inflight_pre_merge.insert(task.board.clone());
+                let (merge_prio, wip_age_promotion) =
+                    apply_wip_age_promotion(eff_prio, Some(wip_since_ms), now_ms);
                 pre_merge_entries.push(PreMergeEntry {
                     task,
                     pass_note,
                     repo,
-                    eff_prio,
+                    eff_prio: merge_prio,
+                    wip_since_ms,
+                    wip_age_promotion,
                 });
             }
         } else {
@@ -3932,6 +4205,8 @@ fn enumerate_candidates(
             {
                 continue;
             }
+            let (review_prio, wip_age_promotion) =
+                apply_wip_age_promotion(eff_prio, Some(wip_since_ms), now_ms);
             out.push(Candidate {
                 key: format!("review:{}", task.id),
                 kind: RunKind::Review,
@@ -3941,13 +4216,13 @@ fn enumerate_candidates(
                 task_id: Some(task.id.clone()),
                 tasks: vec![task.id.clone()],
                 title: format!("review {} {}", task.id, task.title),
-                priority: eff_prio,
+                priority: review_prio,
                 rank: task.rank,
                 size: task.size,
                 report_count: task.report_count,
                 blocker_fanout: 0,
                 created_at: task.updated_at,
-                ready_at: task.updated_at,
+                ready_at: ts(wip_since_ms),
                 cost_units: 2,
                 weight_tier: ResourceWeight::Standard,
                 repo,
@@ -3967,6 +4242,7 @@ fn enumerate_candidates(
                 read_board_parallel_tasks: None,
                 is_after_merge: false,
                 verdict_fast_lane: false,
+                wip_age_promotion,
             });
         }
     }
@@ -3977,7 +4253,6 @@ fn enumerate_candidates(
     // `starting`/`running` already hold `repo:<repo>:merge` in `conflict_locks`). This prevents
     // N sibling PRs on a strict-up-to-date repo from concurrently calling `update-branch`,
     // racing CI, and invalidating each other in a loop.
-    let now_ms = cx.now_ms();
     let mut pre_merge_count_by_repo: HashMap<String, usize> = HashMap::new();
     // Map repo -> (active_since_ms, eff_prio, rank_sort, task_id).
     let mut active_merge_head_by_repo: HashMap<String, (i64, Priority, u32, TaskId)> =
@@ -3993,9 +4268,11 @@ fn enumerate_candidates(
         else {
             continue;
         };
+        let head_prio =
+            apply_wip_age_promotion(entry.task.priority, Some(entry.wip_since_ms), now_ms).0;
         let candidate_key = (
             waiting_merge_active_since_ms(serializing_wait),
-            entry.eff_prio,
+            head_prio,
             entry.task.rank.unwrap_or(u32::MAX),
             entry.task.id.clone(),
         );
@@ -4077,7 +4354,7 @@ fn enumerate_candidates(
             report_count: task.report_count,
             blocker_fanout: 0,
             created_at: task.updated_at,
-            ready_at: task.updated_at,
+            ready_at: ts(entry.wip_since_ms),
             cost_units: 1,
             weight_tier: ResourceWeight::Light,
             repo,
@@ -4097,6 +4374,7 @@ fn enumerate_candidates(
             read_board_parallel_tasks: None,
             is_after_merge: false,
             verdict_fast_lane: false,
+            wip_age_promotion: entry.wip_age_promotion,
         });
     }
 
@@ -4229,6 +4507,7 @@ fn enumerate_candidates(
             read_board_parallel_tasks: None,
             is_after_merge: true,
             verdict_fast_lane: false,
+            wip_age_promotion: None,
         });
     }
 
@@ -4333,6 +4612,7 @@ fn enumerate_candidates(
             read_board_parallel_tasks: None,
             is_after_merge: true,
             verdict_fast_lane: false,
+            wip_age_promotion: None,
         });
     }
 
@@ -4514,6 +4794,7 @@ fn enumerate_candidates(
                 read_board_parallel_tasks: None,
                 is_after_merge: false,
                 verdict_fast_lane,
+                wip_age_promotion: None,
             });
         }
     }
@@ -4622,6 +4903,7 @@ fn enumerate_candidates(
                 read_board_parallel_tasks: None,
                 is_after_merge: false,
                 verdict_fast_lane: false,
+                wip_age_promotion: None,
             });
         }
 
@@ -4697,6 +4979,7 @@ fn enumerate_candidates(
                 read_board_parallel_tasks: None,
                 is_after_merge: false,
                 verdict_fast_lane: false,
+                wip_age_promotion: None,
             });
         }
     }
@@ -4788,6 +5071,7 @@ fn enumerate_candidates(
             read_board_parallel_tasks: None,
             is_after_merge: false,
             verdict_fast_lane: false,
+            wip_age_promotion: None,
         });
     }
 
@@ -4884,6 +5168,7 @@ fn enumerate_candidates(
             read_board_parallel_tasks: None,
             is_after_merge: false,
             verdict_fast_lane: false,
+            wip_age_promotion: None,
         });
     }
 
@@ -4989,6 +5274,7 @@ fn enumerate_candidates(
             read_board_parallel_tasks: None,
             is_after_merge: false,
             verdict_fast_lane: false,
+            wip_age_promotion: None,
         });
     }
 
@@ -5136,6 +5422,7 @@ fn enumerate_housekeeping(
             read_board_parallel_tasks: None,
             is_after_merge: false,
             verdict_fast_lane: false,
+            wip_age_promotion: None,
         });
     }
 
@@ -5280,6 +5567,7 @@ fn enumerate_housekeeping(
             read_board_parallel_tasks: None,
             is_after_merge: false,
             verdict_fast_lane: false,
+            wip_age_promotion: None,
         });
     }
 
@@ -7835,6 +8123,14 @@ fn grant_candidate(
     if cand.rework {
         payload["rework"] = serde_json::json!(true);
     }
+    if let Some(promo) = cand.wip_age_promotion {
+        payload["wip_age_promotion"] = serde_json::json!({
+            "from": promo.from,
+            "to": promo.to,
+            "wip_since": ts(promo.wip_since_ms),
+            "wip_age_ms": promo.wip_age_ms,
+        });
+    }
     if let Some(ref action) = cand.housekeeping_action {
         payload["housekeeping_action"] = serde_json::json!(action);
     }
@@ -7869,7 +8165,11 @@ fn grant_candidate(
 
 #[cfg(test)]
 mod path_token_tests {
-    use super::{is_plausible_path_token, is_scoped_glob_for_scheduling, static_dir_depth};
+    use super::{
+        Priority, WIP_AGE_PROMOTE_P1_MS, WIP_AGE_PROMOTE_P2_MS, WipAgePromotion,
+        apply_wip_age_promotion, is_plausible_path_token, is_scoped_glob_for_scheduling,
+        static_dir_depth,
+    };
 
     #[test]
     fn rejects_broad_dirs_leading_wildcards_and_markdown_bold() {
@@ -7962,5 +8262,74 @@ mod path_token_tests {
         assert!(!is_scoped_glob_for_scheduling("**/models--*"));
         assert!(!is_scoped_glob_for_scheduling("infra/**"));
         assert!(!is_scoped_glob_for_scheduling("crates/*"));
+    }
+
+    #[test]
+    fn wip_age_promotion_escalates_at_24h_and_48h_without_demoting() {
+        let opened = 1_700_000_000_000_i64;
+        // Unstarted / no WIP timestamp -> never promoted.
+        assert_eq!(
+            apply_wip_age_promotion(Priority::P3, None, opened + WIP_AGE_PROMOTE_P1_MS * 3),
+            (Priority::P3, None)
+        );
+        // Under 24h -> stays at base priority.
+        assert_eq!(
+            apply_wip_age_promotion(
+                Priority::P3,
+                Some(opened),
+                opened + WIP_AGE_PROMOTE_P2_MS - 1
+            ),
+            (Priority::P3, None)
+        );
+        // At 24h -> P3 promotes to P2; P2 and P1 stay unchanged.
+        assert_eq!(
+            apply_wip_age_promotion(Priority::P3, Some(opened), opened + WIP_AGE_PROMOTE_P2_MS),
+            (
+                Priority::P2,
+                Some(WipAgePromotion {
+                    from: Priority::P3,
+                    to: Priority::P2,
+                    wip_since_ms: opened,
+                    wip_age_ms: WIP_AGE_PROMOTE_P2_MS,
+                })
+            )
+        );
+        assert_eq!(
+            apply_wip_age_promotion(Priority::P2, Some(opened), opened + WIP_AGE_PROMOTE_P2_MS),
+            (Priority::P2, None)
+        );
+        assert_eq!(
+            apply_wip_age_promotion(Priority::P1, Some(opened), opened + WIP_AGE_PROMOTE_P2_MS),
+            (Priority::P1, None)
+        );
+        // At 48h -> P3 and P2 both promote to P1; P1 stays P1 with no redundant promotion record.
+        assert_eq!(
+            apply_wip_age_promotion(Priority::P3, Some(opened), opened + WIP_AGE_PROMOTE_P1_MS),
+            (
+                Priority::P1,
+                Some(WipAgePromotion {
+                    from: Priority::P3,
+                    to: Priority::P1,
+                    wip_since_ms: opened,
+                    wip_age_ms: WIP_AGE_PROMOTE_P1_MS,
+                })
+            )
+        );
+        assert_eq!(
+            apply_wip_age_promotion(Priority::P2, Some(opened), opened + WIP_AGE_PROMOTE_P1_MS),
+            (
+                Priority::P1,
+                Some(WipAgePromotion {
+                    from: Priority::P2,
+                    to: Priority::P1,
+                    wip_since_ms: opened,
+                    wip_age_ms: WIP_AGE_PROMOTE_P1_MS,
+                })
+            )
+        );
+        assert_eq!(
+            apply_wip_age_promotion(Priority::P1, Some(opened), opened + WIP_AGE_PROMOTE_P1_MS),
+            (Priority::P1, None)
+        );
     }
 }
