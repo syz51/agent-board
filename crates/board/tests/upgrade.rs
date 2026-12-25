@@ -372,6 +372,26 @@ bootout)
     echo "$host bootout $2" >> "$STATE/log"
     ;;
 bootstrap)
+    if [ -f "$STATE/bootstrap-race-$host" ]; then
+        echo "$host bootstrap-contention $2 $3" >> "$STATE/log"
+        cat "$STATE/bootstrap-race-$host" > "$STATE/watch-running-$host"
+        echo "Bootstrap failed: 5: Input/output error" >&2
+        exit 5
+    fi
+    if [ -f "$STATE/bootstrap-delayed-race-$host" ]; then
+        attempts=0
+        [ -f "$STATE/bootstrap-attempts-$host" ] && attempts=$(cat "$STATE/bootstrap-attempts-$host")
+        attempts=$((attempts + 1))
+        echo "$attempts" > "$STATE/bootstrap-attempts-$host"
+        echo "$host bootstrap-contention-$attempts $2 $3" >> "$STATE/log"
+        if [ "$attempts" -ge 2 ]; then
+            cat "$STATE/bootstrap-delayed-race-$host" > "$STATE/watch-running-$host"
+        else
+            rm -f "$STATE/watch-running-$host"
+        fi
+        echo "Bootstrap failed: 5: Input/output error" >&2
+        exit 5
+    fi
     [ -z "${STUB_FAIL_RESTART:-}" ] || exit 1
     : > "$loaded"
     echo "$host bootstrap $2 $3" >> "$STATE/log"
@@ -386,7 +406,16 @@ esac
     ),
     (
         "systemctl",
-        "#!/bin/sh\n[ -z \"${STUB_FAIL_RESTART:-}\" ] || exit 1\necho \"${STUB_HOST:-local} restart\" >> \"$STATE/log\"\n",
+        r#"#!/bin/sh
+host="${STUB_HOST:-local}"
+if [ -f "$STATE/systemctl-race-$host" ]; then
+    echo "$host restart-contention" >> "$STATE/log"
+    cat "$STATE/systemctl-race-$host" > "$STATE/watch-running-$host"
+    exit 1
+fi
+[ -z "${STUB_FAIL_RESTART:-}" ] || exit 1
+echo "$host restart" >> "$STATE/log"
+"#,
     ),
     // Linux x86_64, unless STUB_OS / STUB_ARCH name another system, so a run on a Mac stays off its keychain.
     (
@@ -3220,6 +3249,162 @@ fn upgrade_drains_remote_board_watch_before_bootout_and_restart() {
         );
         assert_eq!(env.read("log"), "", "invalid drain secs reached a host");
     }
+}
+
+#[test]
+fn restart_watch_succeeds_after_bootstrap_contention_when_target_commit_is_live() {
+    use std::os::unix::net::UnixListener;
+
+    let env = Env::new();
+    let (old, new) = (&env.main[0], &env.main[1]);
+    let (o, n) = (&old[..12], &new[..12]);
+    env.at(new);
+
+    let board_home = env.root.join("bh");
+    let run_dir = board_home.join("run");
+    fs::create_dir_all(&run_dir).unwrap();
+    let _listener = UnixListener::bind(run_dir.join("hook.sock")).unwrap();
+    let bh_str = board_home.display().to_string();
+
+    let plist_dir = env.root.join("home/Library/LaunchAgents");
+    fs::create_dir_all(&plist_dir).unwrap();
+    fs::write(plist_dir.join("dev.agent-board.watch.plist"), "<plist/>").unwrap();
+
+    for host in ["local", "laptop"] {
+        let cargo_bin = env.root.join(format!("state/cargo-home-{host}/bin"));
+        fs::create_dir_all(&cargo_bin).unwrap();
+        common::script::write_script(
+            &cargo_bin.join("board"),
+            &format!("#!/bin/sh\n# sig=leaf\necho \"board 0.1.0 ({n})\"\n"),
+        );
+    }
+    let local_cargo_bin = env.root.join("home/.cargo/bin");
+    fs::create_dir_all(&local_cargo_bin).unwrap();
+    common::script::write_script(
+        &local_cargo_bin.join("board"),
+        &format!("#!/bin/sh\n# sig=leaf\necho \"board 0.1.0 ({n})\"\n"),
+    );
+
+    // 1. Immediate macOS bootstrap contention: detached self-restart wins `launchctl bootstrap`
+    //    so `upgrade-steps.sh`'s bootstrap exits 5, while `watch_running_commit` already reports `n`.
+    //    `restart_watch` succeeds on the first check without redundant retries.
+    fs::write(env.state("launchd-loaded-laptop"), "").unwrap();
+    fs::write(env.state("watch-running-local"), n).unwrap();
+    fs::write(env.state("watch-running-laptop"), o).unwrap();
+    fs::write(env.state("bootstrap-race-laptop"), n).unwrap();
+    env.clear_log();
+    let out = env.run(
+        &["--yes", new],
+        &[
+            ("STUB_OS", "Darwin"),
+            ("BOARD_HOME", &bh_str),
+            ("BOARD_WATCH_DRAIN_SECS", "0"),
+        ],
+    );
+    let (_stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "already running {n} after launchctl bootstrap contention; continuing"
+        )),
+        "{stderr}"
+    );
+    let log = env.read("log");
+    assert_eq!(
+        log.matches("laptop bootstrap-contention").count(),
+        1,
+        "must stop retrying once watch_running_commit reports target commit:\n{log}"
+    );
+    fs::remove_file(env.state("bootstrap-race-laptop")).unwrap();
+
+    // 2. Delayed startup after contention: attempt 1 fails while the new daemon has not yet bound
+    //    `hook.sock`; on retry attempt 2, `watch_running_commit` reports `n` and succeeds.
+    fs::write(env.state("launchd-loaded-laptop"), "").unwrap();
+    fs::write(env.state("watch-running-laptop"), o).unwrap();
+    fs::write(env.state("bootstrap-delayed-race-laptop"), n).unwrap();
+    let _ = fs::remove_file(env.state("bootstrap-attempts-laptop"));
+    env.clear_log();
+    let out = env.run(
+        &["--yes", new],
+        &[
+            ("STUB_OS", "Darwin"),
+            ("BOARD_HOME", &bh_str),
+            ("BOARD_WATCH_DRAIN_SECS", "0"),
+        ],
+    );
+    let (_stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "already running {n} after launchctl bootstrap contention; continuing"
+        )),
+        "{stderr}"
+    );
+    let log = env.read("log");
+    assert_eq!(
+        log.matches("laptop bootstrap-contention-").count(),
+        2,
+        "expected recovery on retry attempt 2:\n{log}"
+    );
+    fs::remove_file(env.state("bootstrap-delayed-race-laptop")).unwrap();
+
+    // 3. Genuine bootstrap failure (daemon still on `old`, NOT `n`) must still fail the rollout.
+    fs::write(env.state("launchd-loaded-laptop"), "").unwrap();
+    fs::write(env.state("watch-running-laptop"), o).unwrap();
+    env.clear_log();
+    let err = fails(env.run(
+        &["--yes", new],
+        &[
+            ("STUB_OS", "Darwin"),
+            ("BOARD_HOME", &bh_str),
+            ("BOARD_WATCH_DRAIN_SECS", "0"),
+            ("STUB_FAIL_RESTART", "1"),
+        ],
+    ));
+    assert!(err.contains("board watch did not restart"), "{err}");
+
+    // 4. Linux `systemctl --user restart` contention: if target commit is live on `hook.sock`,
+    //    succeeds; if still on `old`, fails.
+    let bin = env.root.join("state/board-img-race");
+    common::script::write_script(&bin, &format!("#!/bin/sh\necho \"board 0.1.0 ({n})\"\n"));
+    fs::write(
+        env.root.join("hosts.conf"),
+        format!(
+            "server board-host clone={} db={} port=7377\n\
+             device laptop install=image bin={}\n",
+            env.root.join("server").display(),
+            env.root.join("data/board.db").display(),
+            bin.display(),
+        ),
+    )
+    .unwrap();
+    fs::write(env.state("watch-running-laptop"), o).unwrap();
+    fs::write(env.state("systemctl-race-laptop"), n).unwrap();
+    env.clear_log();
+    let out = env.run(
+        &["--yes", new],
+        &[("BOARD_HOME", &bh_str), ("BOARD_WATCH_DRAIN_SECS", "0")],
+    );
+    let (_stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "already running {n} after restart contention; continuing"
+        )),
+        "{stderr}"
+    );
+    fs::remove_file(env.state("systemctl-race-laptop")).unwrap();
+
+    fs::write(env.state("watch-running-laptop"), o).unwrap();
+    let err = fails(env.run(
+        &["--yes", new],
+        &[
+            ("BOARD_HOME", &bh_str),
+            ("BOARD_WATCH_DRAIN_SECS", "0"),
+            ("STUB_FAIL_RESTART", "1"),
+        ],
+    ));
+    assert!(err.contains("board watch did not restart"), "{err}");
 }
 
 #[test]
