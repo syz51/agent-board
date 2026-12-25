@@ -2738,7 +2738,7 @@ async fn conflict_hot_hold_floor_filters_brief_merge_serialization() {
     for hr in 0..6 {
         seed_run_hour(&t, hr);
     }
-    let two_hour_key = "repo:github.com/syz51/burst:merge";
+    let two_hour_key = "repo:github.com/acme/burst:merge";
     for idx in 0..35 {
         seed_hold(&t, (idx % 2) as i64, idx, two_hour_key);
     }
@@ -2757,7 +2757,7 @@ async fn conflict_hot_hold_floor_filters_brief_merge_serialization() {
     for hr in 6..8 {
         seed_run_hour(&t, hr);
     }
-    let vps_merge_key = "repo:github.com/syz51/vps:merge";
+    let vps_merge_key = "repo:github.com/acme/infra:merge";
     for idx in 0..6 {
         seed_hold(&t, (idx % 3) as i64, idx, vps_merge_key);
     }

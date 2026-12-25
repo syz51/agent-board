@@ -25,8 +25,11 @@ use board_proto::{
 use serde::Serialize;
 use tokio::time::Instant;
 
-use crate::config::Config;
+use crate::config::{Config, Home};
+use crate::identity::T3_THREAD_ENV;
+use crate::local_db::{self, LocalActiveRuns};
 use crate::t3::{T3, T3Cli};
+use crate::t3_mcp;
 
 /// Default weighted resource units for a light run (verdict/triage/goal/merge/housekeeping).
 pub const LIGHT_RUN_UNITS: u32 = 1;
@@ -454,6 +457,142 @@ pub fn t3_cli(config: &Config) -> T3Cli {
     T3Cli::locate(bin.as_deref())
 }
 
+/// Where [`active_runs`] obtained this device's active-run count.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum LoadSource {
+    /// Read directly from local `$BOARD_HOME/state/daemon.db`.
+    #[default]
+    LocalDb,
+    /// Enumerated via optional T3 CLI / MCP fallback.
+    T3,
+    /// Neither `daemon.db` nor an active T3 installation is present (0 active runs).
+    None,
+}
+
+/// Active concurrency observation on this device, shared by `hook/launch.rs` and
+/// `board device wait`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DeviceLoad {
+    /// Identifiers of currently active turns/runs on this device.
+    pub running: BTreeSet<String>,
+    /// Why the count is incomplete or unavailable (`None` when whole).
+    pub unknown: Option<String>,
+    /// Source that answered (or failed) this probe.
+    pub source: LoadSource,
+}
+
+/// Whether T3 thread enumeration should be attempted as a fallback when local
+/// `$BOARD_HOME/state/daemon.db` is absent.
+///
+/// Returns `false` on ACP-only hosts (when `config.runners` explicitly excludes `"t3"`, or
+/// when no T3 binary, session, or running local server is configured or active),
+/// guaranteeing zero `t3` subprocess calls on ACP-only hosts.
+pub fn t3_fallback_active(config: &Config) -> bool {
+    let cli_env = std::env::var_os(T3_CLI_ENV);
+    let thread_env = std::env::var_os(T3_THREAD_ENV);
+    let base_dir = t3_mcp::default_t3_base_dir();
+    t3_fallback_active_with(
+        config,
+        cli_env.as_deref(),
+        thread_env.as_deref(),
+        base_dir.as_deref(),
+        &t3_mcp::is_process_alive,
+    )
+}
+
+fn t3_fallback_active_with(
+    config: &Config,
+    t3_cli_env: Option<&std::ffi::OsStr>,
+    t3_thread_env: Option<&std::ffi::OsStr>,
+    t3_base_dir: Option<&Path>,
+    pid_alive: &(dyn Fn(u32) -> bool + Send + Sync),
+) -> bool {
+    let explicit_excludes_t3 =
+        !config.runners.is_empty() && !config.runners.iter().any(|r| r.trim() == "t3");
+    if explicit_excludes_t3 {
+        return false;
+    }
+    if config.t3_bin.is_some()
+        || t3_cli_env.is_some_and(|v| !v.is_empty())
+        || t3_thread_env.is_some_and(|v| !v.is_empty())
+    {
+        return true;
+    }
+    t3_base_dir.is_some_and(|base| {
+        t3_mcp::read_live_runtime_state(&t3_mcp::runtime_state_path_for(base), pid_alive).is_ok()
+    })
+}
+
+/// Reads active runs on this device from local `$BOARD_HOME/state/daemon.db`
+/// (`resource_ledger` + active `local_runs`) directly, falling back to optional T3 thread
+/// enumeration only when `daemon.db` is absent and T3 is configured and active.
+pub async fn active_runs(home: &Home, config: &Config, now: Timestamp) -> DeviceLoad {
+    active_runs_inner(home, config, now, || async {
+        let t3 = t3_cli(config);
+        running_threads(&t3, config).await
+    })
+    .await
+}
+
+/// Like [`active_runs`], with an injectable [`T3`] implementation for tests.
+pub async fn active_runs_with_t3<T: T3>(
+    home: &Home,
+    t3: &T,
+    config: &Config,
+    now: Timestamp,
+) -> DeviceLoad {
+    active_runs_inner(home, config, now, || running_threads(t3, config)).await
+}
+
+async fn active_runs_inner<F, Fut>(
+    home: &Home,
+    config: &Config,
+    now: Timestamp,
+    t3_probe: F,
+) -> DeviceLoad
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Running>,
+{
+    let db_path = local_db::LocalDb::path_for(home);
+    let local =
+        tokio::task::spawn_blocking(move || local_db::read_active_runs_from_path(&db_path, now))
+            .await;
+    match local {
+        Ok(LocalActiveRuns::Present(running)) => DeviceLoad {
+            running,
+            unknown: None,
+            source: LoadSource::LocalDb,
+        },
+        Ok(LocalActiveRuns::Unavailable(err)) => DeviceLoad {
+            running: BTreeSet::new(),
+            unknown: Some(format!("could not read local daemon.db: {err}")),
+            source: LoadSource::LocalDb,
+        },
+        Err(err) => DeviceLoad {
+            running: BTreeSet::new(),
+            unknown: Some(format!("could not read local daemon.db: {err}")),
+            source: LoadSource::LocalDb,
+        },
+        Ok(LocalActiveRuns::Missing) => {
+            if !t3_fallback_active(config) {
+                return DeviceLoad {
+                    running: BTreeSet::new(),
+                    unknown: None,
+                    source: LoadSource::None,
+                };
+            }
+            let running = t3_probe().await;
+            let unknown = running.unknown();
+            DeviceLoad {
+                running: running.threads,
+                unknown,
+                source: LoadSource::T3,
+            }
+        }
+    }
+}
+
 /// Options for [`wait_for_slot`].
 #[derive(Debug, Clone, Copy)]
 pub struct WaitOptions {
@@ -539,19 +678,33 @@ impl fmt::Display for WaitError {
                 let noun = if *slots == 1 { "slot" } else { "slots" };
                 let secs = timeout.as_secs();
                 match unknown {
-                    Some(cause) if *running == 0 => write!(
-                        f,
-                        "timed out after {secs}s waiting for {slots} free agent-turn {noun}: \
-                         could not count agent turns on {where_}: {cause}; check that T3 is \
-                         running, or do the work in this thread"
-                    ),
-                    Some(cause) => write!(
-                        f,
-                        "timed out after {secs}s waiting for {slots} free agent-turn {noun}: \
-                         {where_} has at least {running} of {limit} agent turns running; {cause}; \
-                         check that T3 is running, run `board device wait` again with a longer \
-                         --timeout, or do the work in this thread"
-                    ),
+                    Some(cause) if *running == 0 => {
+                        let hint = if cause.contains("daemon.db") {
+                            "check that board watch is running and daemon.db is readable"
+                        } else {
+                            "check that T3 is running"
+                        };
+                        write!(
+                            f,
+                            "timed out after {secs}s waiting for {slots} free agent-turn {noun}: \
+                             could not count agent turns on {where_}: {cause}; {hint}, or do the \
+                             work in this thread"
+                        )
+                    }
+                    Some(cause) => {
+                        let hint = if cause.contains("daemon.db") {
+                            "check that board watch is running and daemon.db is readable"
+                        } else {
+                            "check that T3 is running"
+                        };
+                        write!(
+                            f,
+                            "timed out after {secs}s waiting for {slots} free agent-turn {noun}: \
+                             {where_} has at least {running} of {limit} agent turns running; \
+                             {cause}; {hint}, run `board device wait` again with a longer \
+                             --timeout, or do the work in this thread"
+                        )
+                    }
                     None => write!(
                         f,
                         "timed out after {secs}s waiting for {slots} free agent-turn {noun}: \
@@ -576,6 +729,88 @@ pub async fn wait_for_slot<T: T3>(
     limit: usize,
     options: WaitOptions,
 ) -> Result<WaitReady, WaitError> {
+    wait_for_slot_with_probe(
+        config,
+        limit,
+        options,
+        || async {
+            let running = running_threads(t3, config).await;
+            let unknown = running.unknown();
+            DeviceLoad {
+                running: running.threads,
+                unknown,
+                source: LoadSource::T3,
+            }
+        },
+        |budget| format!("T3 listed no threads within {budget:?}"),
+    )
+    .await
+}
+
+/// Polls local `$BOARD_HOME/state/daemon.db` (falling back to optional T3 enumeration only
+/// when `daemon.db` is absent and T3 is configured and active) until the device has at least
+/// `options.slots` free agent-turn slots (`running + slots <= limit`), or returns
+/// [`WaitError::TimedOut`] at `options.timeout`.
+pub async fn wait_for_slot_in_home(
+    home: &Home,
+    config: &Config,
+    limit: usize,
+    options: WaitOptions,
+    now: impl Fn() -> Timestamp,
+) -> Result<WaitReady, WaitError> {
+    wait_for_slot_with_probe(
+        config,
+        limit,
+        options,
+        || active_runs(home, config, now()),
+        |budget| {
+            if local_db::LocalDb::path_for(home).exists() {
+                format!("reading local daemon.db timed out within {budget:?}")
+            } else {
+                format!("T3 listed no threads within {budget:?}")
+            }
+        },
+    )
+    .await
+}
+
+/// Like [`wait_for_slot_in_home`], with an injectable [`T3`] implementation for tests.
+pub async fn wait_for_slot_in_home_with_t3<T: T3>(
+    home: &Home,
+    t3: &T,
+    config: &Config,
+    limit: usize,
+    options: WaitOptions,
+    now: impl Fn() -> Timestamp,
+) -> Result<WaitReady, WaitError> {
+    wait_for_slot_with_probe(
+        config,
+        limit,
+        options,
+        || active_runs_with_t3(home, t3, config, now()),
+        |budget| {
+            if local_db::LocalDb::path_for(home).exists() {
+                format!("reading local daemon.db timed out within {budget:?}")
+            } else {
+                format!("T3 listed no threads within {budget:?}")
+            }
+        },
+    )
+    .await
+}
+
+async fn wait_for_slot_with_probe<F, Fut, Tmo>(
+    config: &Config,
+    limit: usize,
+    options: WaitOptions,
+    mut probe: F,
+    timeout_cause: Tmo,
+) -> Result<WaitReady, WaitError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = DeviceLoad>,
+    Tmo: Fn(Duration) -> String,
+{
     if options.slots == 0 || options.slots > limit {
         return Err(WaitError::Impossible {
             slots: options.slots,
@@ -626,11 +861,11 @@ pub async fn wait_for_slot<T: T3>(
             }
             remaining.map_or(options.count_budget, |r| options.count_budget.min(r))
         };
-        match tokio::time::timeout(budget, running_threads(t3, config)).await {
-            Ok(running) => {
-                let count = running.threads.len();
+        match tokio::time::timeout(budget, probe()).await {
+            Ok(load) => {
+                let count = load.running.len();
                 last_running = count;
-                last_unknown = running.unknown();
+                last_unknown = load.unknown;
                 have_observation = true;
                 if last_unknown.is_none() && fits(count, options.slots, limit) {
                     return Ok(WaitReady {
@@ -649,7 +884,7 @@ pub async fn wait_for_slot<T: T3>(
                     && budget < TRUNCATED_PROBE_PRESERVE_CUTOFF;
                 if !truncated_final {
                     last_running = 0;
-                    last_unknown = Some(format!("T3 listed no threads within {budget:?}"));
+                    last_unknown = Some(timeout_cause(budget));
                     have_observation = true;
                 }
             }
@@ -1793,5 +2028,231 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn t3_fallback_active_respects_acp_only_and_live_server_state() {
+        use std::ffi::OsStr;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let live_pid = |pid: u32| pid == 4242;
+        let dead_pid = |_: u32| false;
+
+        // Default config without t3_bin, env, or live server -> false (zero T3 subprocesses).
+        let cfg = Config::default();
+        assert!(!t3_fallback_active_with(
+            &cfg,
+            None,
+            None,
+            Some(base),
+            &live_pid
+        ));
+
+        // Live server-runtime.json enables fallback on default config.
+        let runtime_path = t3_mcp::runtime_state_path_for(base);
+        std::fs::create_dir_all(runtime_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &runtime_path,
+            r#"{"version":1,"pid":4242,"port":3773,"origin":"http://127.0.0.1:3773"}"#,
+        )
+        .unwrap();
+        assert!(t3_fallback_active_with(
+            &cfg,
+            None,
+            None,
+            Some(base),
+            &live_pid
+        ));
+        // Dead server PID -> false.
+        assert!(!t3_fallback_active_with(
+            &cfg,
+            None,
+            None,
+            Some(base),
+            &dead_pid
+        ));
+
+        // Explicit ACP-only runners = ["acp"] disables T3 fallback even when server/t3_bin/env exist.
+        let acp_only = Config {
+            runners: vec!["acp".into()],
+            t3_bin: Some(PathBuf::from("/usr/local/bin/t3")),
+            ..Default::default()
+        };
+        assert!(!t3_fallback_active_with(
+            &acp_only,
+            Some(OsStr::new("/usr/local/bin/t3")),
+            Some(OsStr::new("thr-1")),
+            Some(base),
+            &live_pid
+        ));
+
+        // Explicit t3_bin, T3CODE_CLI_PATH, or T3CODE_THREAD_ID enables fallback when runners permit t3.
+        let with_t3_bin = Config {
+            t3_bin: Some(PathBuf::from("/custom/t3")),
+            ..Default::default()
+        };
+        assert!(t3_fallback_active_with(
+            &with_t3_bin,
+            None,
+            None,
+            None,
+            &dead_pid
+        ));
+        assert!(t3_fallback_active_with(
+            &cfg,
+            Some(OsStr::new("/env/t3")),
+            None,
+            None,
+            &dead_pid
+        ));
+        assert!(t3_fallback_active_with(
+            &cfg,
+            None,
+            Some(OsStr::new("thr-1")),
+            None,
+            &dead_pid
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_slot_in_home_reads_daemon_db_without_calling_t3_and_handles_corrupt_and_fallback()
+     {
+        use crate::local_db::{LocalDb, ResourceEntry, ResourceOrigin};
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().to_path_buf());
+        let now = at(100);
+
+        // 1. With daemon.db present (even when t3_bin is set), wait_for_slot_in_home reads
+        //    daemon.db directly with ZERO t3 calls.
+        let db = LocalDb::open_for_home(&home).unwrap();
+        for i in 1..=2 {
+            db.upsert_resource(&ResourceEntry {
+                entry_id: format!("worker:factory-{i}"),
+                origin: ResourceOrigin::Managed,
+                agent_id: Some(format!("antigravity:run-{i}")),
+                run_id: Some(format!("run-{i}")),
+                cost_units: STANDARD_RUN_UNITS,
+                updated_at: now,
+            })
+            .unwrap();
+        }
+        let mut config = config_with_project();
+        config.t3_bin = Some(PathBuf::from("/nonexistent/t3"));
+        let t3 = ScriptedT3::new(vec![(Duration::ZERO, Err("t3 must not be called"))]);
+
+        // Full (2 of 2): times out without calling t3.
+        let err = wait_for_slot_in_home_with_t3(
+            &home,
+            &t3,
+            &config,
+            2,
+            WaitOptions {
+                slots: 1,
+                timeout: Duration::ZERO,
+                poll: Duration::from_secs(5),
+                count_budget: COUNT_BUDGET,
+            },
+            || now,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(t3.calls(), 0, "daemon.db present must never invoke t3");
+        assert!(
+            err.to_string()
+                .contains("still has 2 of 2 agent turns running"),
+            "{err}"
+        );
+
+        // Remove one run -> ready immediately with 0 t3 calls.
+        db.remove_resource("worker:factory-2").unwrap();
+        let ready = wait_for_slot_in_home_with_t3(
+            &home,
+            &t3,
+            &config,
+            2,
+            WaitOptions {
+                slots: 1,
+                timeout: Duration::from_secs(10),
+                poll: Duration::from_secs(5),
+                count_budget: COUNT_BUDGET,
+            },
+            || now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(t3.calls(), 0);
+        assert_eq!(ready.running, 1);
+        assert_eq!(ready.free, 1);
+
+        // 2. Corrupt daemon.db fails closed with daemon.db hint (not blaming T3) and 0 t3 calls.
+        drop(db);
+        std::fs::write(LocalDb::path_for(&home), b"corrupt-db").unwrap();
+        let err = wait_for_slot_in_home_with_t3(
+            &home,
+            &t3,
+            &config,
+            2,
+            WaitOptions {
+                slots: 1,
+                timeout: Duration::ZERO,
+                poll: Duration::from_secs(5),
+                count_budget: COUNT_BUDGET,
+            },
+            || now,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(t3.calls(), 0, "corrupt daemon.db must not silently run t3");
+        let msg = err.to_string();
+        assert!(msg.contains("daemon.db"), "{msg}");
+        assert!(msg.contains("board watch"), "{msg}");
+        assert!(!msg.contains("check that T3 is running"), "{msg}");
+
+        // 3. Missing daemon.db on ACP-only config -> ready with 0 running and 0 t3 calls.
+        std::fs::remove_file(LocalDb::path_for(&home)).unwrap();
+        let mut acp_cfg = config_with_project();
+        acp_cfg.runners = vec!["acp".into()];
+        acp_cfg.t3_bin = Some(PathBuf::from("/nonexistent/t3"));
+        let ready = wait_for_slot_in_home_with_t3(
+            &home,
+            &t3,
+            &acp_cfg,
+            2,
+            WaitOptions {
+                slots: 1,
+                timeout: Duration::ZERO,
+                poll: Duration::from_secs(5),
+                count_budget: COUNT_BUDGET,
+            },
+            || now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(t3.calls(), 0);
+        assert_eq!(ready.running, 0);
+        assert_eq!(ready.free, 2);
+
+        // 4. Missing daemon.db with T3 explicitly configured -> falls back to T3.
+        let t3_fallback = ScriptedT3::new(vec![(Duration::ZERO, Ok(vec!["thr-1"]))]);
+        let ready = wait_for_slot_in_home_with_t3(
+            &home,
+            &t3_fallback,
+            &config,
+            2,
+            WaitOptions {
+                slots: 1,
+                timeout: Duration::ZERO,
+                poll: Duration::from_secs(5),
+                count_budget: COUNT_BUDGET,
+            },
+            || now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(t3_fallback.calls(), 1);
+        assert_eq!(ready.running, 1);
+        assert_eq!(ready.free, 1);
     }
 }

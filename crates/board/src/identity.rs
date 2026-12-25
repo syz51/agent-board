@@ -1345,7 +1345,7 @@ mod tests {
     #[test]
     fn originless_repo_and_worktree_derive_local_key_while_origin_keeps_remote_key() {
         let dir = tempfile::tempdir().unwrap();
-        let main_repo = dir.path().join("Masters");
+        let main_repo = dir.path().join("Docs");
         std::fs::create_dir(&main_repo).unwrap();
         let run = |at: &Path, args: &[&str]| {
             let out = Command::new("git")
@@ -1368,14 +1368,14 @@ mod tests {
         run(&main_repo, &["add", "."]);
         run(&main_repo, &["commit", "-q", "-m", "init"]);
 
-        // Root and subdirectory of an origin-less checkout both resolve to `local://masters`.
+        // Root and subdirectory of an origin-less checkout both resolve to `local://docs`.
         let root_info = RepoInfo::detect(&main_repo);
-        assert_eq!(root_info.key.as_deref(), Some("local://masters"));
+        assert_eq!(root_info.key.as_deref(), Some("local://docs"));
         let sub_info = RepoInfo::detect(&main_repo.join("notes"));
-        assert_eq!(sub_info.key.as_deref(), Some("local://masters"));
+        assert_eq!(sub_info.key.as_deref(), Some("local://docs"));
 
         // A linked worktree in a differently named directory resolves to the main repo's local key.
-        let wt_dir = dir.path().join("task-masters-42-wt");
+        let wt_dir = dir.path().join("task-docs-42-wt");
         run(
             &main_repo,
             &[
@@ -1383,19 +1383,19 @@ mod tests {
                 "add",
                 "-q",
                 "-b",
-                "task/masters-42",
+                "task/docs-42",
                 wt_dir.to_str().unwrap(),
             ],
         );
         let wt_info = RepoInfo::detect(&wt_dir);
-        assert_eq!(wt_info.key.as_deref(), Some("local://masters"));
-        assert_eq!(wt_info.branch.as_deref(), Some("task/masters-42"));
+        assert_eq!(wt_info.key.as_deref(), Some("local://docs"));
+        assert_eq!(wt_info.branch.as_deref(), Some("task/docs-42"));
 
-        // Adding an origin switches the checkout to its remote key (even for scp `local:masters`).
-        run(&main_repo, &["remote", "add", "origin", "local:masters"]);
+        // Adding an origin switches the checkout to its remote key (even for scp `local:docs`).
+        run(&main_repo, &["remote", "add", "origin", "local:docs"]);
         assert_eq!(
             RepoInfo::detect(&main_repo).key.as_deref(),
-            Some("local/masters")
+            Some("local/docs")
         );
         run(
             &main_repo,
@@ -1403,16 +1403,16 @@ mod tests {
                 "remote",
                 "set-url",
                 "origin",
-                "git@github.com:syz51/masters.git",
+                "git@github.com:acme/docs.git",
             ],
         );
         assert_eq!(
             RepoInfo::detect(&main_repo).key.as_deref(),
-            Some("github.com/syz51/masters")
+            Some("github.com/acme/docs")
         );
         assert_eq!(
             RepoInfo::detect(&wt_dir).key.as_deref(),
-            Some("github.com/syz51/masters")
+            Some("github.com/acme/docs")
         );
 
         // An origin-less repo whose folder name contains whitespace yields no local key.

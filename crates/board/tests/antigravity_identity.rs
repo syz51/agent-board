@@ -475,10 +475,17 @@ done
     let handle = runner.spawn(&spec, &workdir).await.unwrap();
     assert_eq!(handle.resolve_agent_id().unwrap().as_str(), agent_id);
 
-    for _ in 0..100 {
-        if !runner.status(&handle).await.unwrap().busy {
+    let timeout = Duration::from_secs(30);
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let status = runner.status(&handle).await.unwrap();
+        if !status.busy {
             break;
         }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "ACP turn did not finish within {timeout:?}; last status: {status:?}"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 

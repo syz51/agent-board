@@ -4223,7 +4223,7 @@ async fn sleepable_heartbeating_host_flips_asleep_on_stale_heartbeat_during_heal
             Some(json!({
                 "source": "launchd",
                 "jobs": [{
-                    "id": "com.syz51.disk-space-alert",
+                    "id": "com.example.disk-space-alert",
                     "name": "disk-space-alert",
                     "category": "monitoring",
                     "enabled": true,
