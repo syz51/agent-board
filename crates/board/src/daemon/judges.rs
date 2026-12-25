@@ -58,6 +58,12 @@ pub const JUDGE_REGISTER_WAIT: TimeDelta = TimeDelta::minutes(10);
 /// The shortest time between two reads of one task's pull request.
 pub const PR_READ_EVERY: TimeDelta = TimeDelta::minutes(2);
 
+/// Deferred merge reason recorded when GitHub transiently reports `UNKNOWN` mergeability
+/// while recomputing after a push or base-branch merge (matches
+/// `board-server/src/ops/dispatch.rs::MERGE_REASON_COMPUTING_MERGEABILITY`).
+pub(crate) const MERGE_REASON_COMPUTING_MERGEABILITY: &str =
+    "waiting for GitHub to compute PR mergeability";
+
 /// How long a merge hold (failed checks, a pull request that stays a draft, or GitHub
 /// holding the merge in [`MergeState::Waits`] after checks pass) may last on one head
 /// commit before the dispatcher voids the pass and reopens the task (or wakes the user
@@ -184,6 +190,8 @@ pub enum MergeHoldKind {
     ChangesRequested,
     /// Checks passed on a non-draft pull request, and GitHub held the merge for another reason.
     MergeWaits,
+    /// GitHub persistently returned `UNKNOWN` mergeability on the head commit.
+    UnknownMergeable,
 }
 
 /// A timed merge hold on one head commit.
@@ -2894,7 +2902,7 @@ impl<T: T3 + 'static> Daemon<T> {
                         // Explicit CONFLICTING/DIRTY on an open PR: skip spawning an LLM
                         // review judge, record a Trail Rule `review: fail` decision note,
                         // and reopen the task directly for worker conflict rework. Never
-                        // short-circuit on transient UNKNOWN (`MergeState::Waits`) or errors.
+                        // short-circuit on transient UNKNOWN (`MergeState::Unknown`) or errors.
                         ResolvedTaskPr::Found { url: pr_url, pr }
                             if pr.state == PrState::Open
                                 && pr.merge_state == MergeState::Conflict =>
@@ -3684,6 +3692,27 @@ pub(crate) async fn advance_pr(
                     Ok(AdvanceOutcome::Reopened(conflict))
                 }
             }
+        }
+        (MergeState::Unknown, false, _) => {
+            // GitHub is still asynchronously recomputing mergeability (e.g. seconds after a
+            // sibling PR merged into base). Defer cleanly without charging MergeWaits or
+            // emitting premature check-failure findings, while bounding persistent UNKNOWN
+            // stalls by `PR_HOLD_WAIT`.
+            let expired = merge.track_hold(MergeHoldKind::UnknownMergeable, &pr.head_oid, now);
+            merges.insert(task.id.clone(), merge.clone());
+            if expired {
+                let why = format!(
+                    "GitHub kept reporting UNKNOWN mergeability for {url} at commit {short_head} for {hold_mins} minutes. Check the pull request on branch `{}`",
+                    pr.head_ref
+                );
+                reopen_passed_task(agent, client, task, &why).await?;
+                merges.remove(&task.id);
+                return Ok(AdvanceOutcome::Reopened(why));
+            }
+            Ok(AdvanceOutcome::Deferred {
+                reason: MERGE_REASON_COMPUTING_MERGEABILITY.to_owned(),
+                head_sha,
+            })
         }
         (_, false, Checks::Failed(names)) => {
             let parked_at = parked_in_review_at(detail);
@@ -5449,5 +5478,148 @@ mod tests {
         );
         let d_verdict = make_detail(vec![verdict_note], Vec::new());
         assert!(noted_pr_candidates(&d_verdict, &repos).is_empty());
+    }
+
+    #[tokio::test]
+    async fn advance_pr_defers_unknown_mergeability_without_charging_hold_or_voiding() {
+        struct PanicGh;
+
+        impl Gh for PanicGh {
+            fn view<'a>(
+                &'a self,
+                _project: &'a Path,
+                _url: &'a str,
+            ) -> BoxFuture<'a, Result<PullRequest>> {
+                panic!("unexpected gh.view call")
+            }
+
+            fn ready<'a>(&'a self, _project: &'a Path, _pr: &'a str) -> BoxFuture<'a, Result<()>> {
+                panic!("unexpected gh.ready call")
+            }
+
+            fn update_branch<'a>(
+                &'a self,
+                _project: &'a Path,
+                _pr: &'a str,
+            ) -> BoxFuture<'a, Result<Updated>> {
+                panic!("unexpected gh.update_branch call")
+            }
+
+            fn merge<'a>(
+                &'a self,
+                _project: &'a Path,
+                _pr: &'a str,
+                _head: &'a str,
+            ) -> BoxFuture<'a, Result<()>> {
+                panic!("unexpected gh.merge call")
+            }
+        }
+
+        let agent: AgentId = "dispatch:test".parse().unwrap();
+        let client = Client::new("http://127.0.0.1:9", "tok".into(), None, None).unwrap();
+        let url = "https://github.com/o/r/pull/284";
+        let head = "c15d7b41b96fbfa34dc88752c9026807991baefc";
+        let d = detail(Vec::new(), serde_json::json!([]));
+        let mut merges = BTreeMap::new();
+        let t0 = chrono::DateTime::parse_from_rfc3339("2026-12-25T05:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let mut merge = Merge::new(t0);
+
+        let make_unknown_pr = |checks: Checks| PullRequest {
+            url: url.to_owned(),
+            state: PrState::Open,
+            draft: false,
+            base_ref: "main".to_owned(),
+            head_ref: "task/vps-484".to_owned(),
+            head_oid: head.to_owned(),
+            cross_repository: false,
+            merge_commit: None,
+            merge_state: MergeState::Unknown,
+            review_decision: ReviewDecision::None,
+            checks,
+            passed_checks: Vec::new(),
+        };
+
+        // 1. Transient Unknown + Checks::Passed defers cleanly under UnknownMergeable
+        //    (never charging MergeWaits) while still bounding persistent UNKNOWN by
+        //    PR_HOLD_WAIT.
+        let outcome = advance_pr(
+            &agent,
+            &client,
+            &PanicGh,
+            Path::new("."),
+            &d,
+            url,
+            make_unknown_pr(Checks::Passed),
+            &mut merges,
+            &mut merge,
+            t0,
+        )
+        .await
+        .unwrap();
+        match outcome {
+            AdvanceOutcome::Deferred { reason, head_sha } => {
+                assert_eq!(reason, MERGE_REASON_COMPUTING_MERGEABILITY);
+                assert_eq!(head_sha.as_deref(), Some(head));
+            }
+            _ => panic!("expected Deferred on transient Unknown"),
+        }
+        assert_eq!(
+            merge.hold.as_ref().map(|h| h.kind),
+            Some(MergeHoldKind::UnknownMergeable),
+            "transient Unknown must track UnknownMergeable, never MergeWaits"
+        );
+
+        // 2. Within PR_HOLD_WAIT, Unknown + Checks::Failed also defers cleanly without
+        //    calling client/gh or posting a premature finding note.
+        let outcome = advance_pr(
+            &agent,
+            &client,
+            &PanicGh,
+            Path::new("."),
+            &d,
+            url,
+            make_unknown_pr(Checks::Failed(vec!["validate".into()])),
+            &mut merges,
+            &mut merge,
+            t0 + PR_HOLD_WAIT - TimeDelta::seconds(1),
+        )
+        .await
+        .unwrap();
+        match outcome {
+            AdvanceOutcome::Deferred { reason, head_sha } => {
+                assert_eq!(reason, MERGE_REASON_COMPUTING_MERGEABILITY);
+                assert_eq!(head_sha.as_deref(), Some(head));
+            }
+            _ => panic!("expected Deferred on transient Unknown with failed checks"),
+        }
+        assert_eq!(
+            merge.hold.as_ref().map(|h| (h.kind, h.since)),
+            Some((MergeHoldKind::UnknownMergeable, t0)),
+            "consecutive Unknown polls must keep the original UnknownMergeable hold timestamp"
+        );
+
+        // 3. Persistent Unknown reaching PR_HOLD_WAIT hits the upper bound and attempts to
+        //    reopen (failing only on the dummy Client HTTP call in this unit test).
+        let err = advance_pr(
+            &agent,
+            &client,
+            &PanicGh,
+            Path::new("."),
+            &d,
+            url,
+            make_unknown_pr(Checks::Passed),
+            &mut merges,
+            &mut merge,
+            t0 + PR_HOLD_WAIT,
+        )
+        .await
+        .err()
+        .expect("persistent Unknown at PR_HOLD_WAIT must attempt reopen_passed_task");
+        assert!(
+            !err.to_string().is_empty(),
+            "expected reopen client error at PR_HOLD_WAIT"
+        );
     }
 }

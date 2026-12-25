@@ -65,8 +65,10 @@ pub enum MergeState {
     Behind,
     /// The head conflicts with the base.
     Conflict,
-    /// Held: required checks or reviews are missing, it is a draft, or GitHub has not
-    /// worked it out yet.
+    /// GitHub is still asynchronously computing mergeability (typically right after a push
+    /// or base-branch merge) and transiently returned `UNKNOWN`.
+    Unknown,
+    /// Held: required checks or reviews are missing, or it is a draft.
     Waits,
 }
 
@@ -150,6 +152,13 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a repository's allowed merge method (`gh repo view`) stays cached per process.
 const REPO_VIEW_CACHE_TTL: Duration = Duration::from_secs(3600);
 
+/// Extra `gh pr view` reads when GitHub returns transient `UNKNOWN` mergeability on an open
+/// non-draft PR (e.g., seconds after a sibling PR merged into the base branch).
+const UNKNOWN_MERGEABLE_RETRIES: usize = 2;
+
+/// Delay between bounded transient `UNKNOWN` mergeability retries in [`GhCli::view`].
+const UNKNOWN_MERGEABLE_RETRY_DELAY: Duration = Duration::from_secs(2);
+
 /// GitHub records each Actions job it never started for billing as a failed check run with no
 /// steps and one failure-level annotation, on path `.github`, whose message starts with one of
 /// these prefixes. GitHub may add notice-level annotations on `.github`, such as a runner label's
@@ -192,6 +201,7 @@ query($owner: String!, $name: String!, $oid: GitObjectID!) { \
 pub struct GhCli {
     pub bin: PathBuf,
     merge_flag_cache: Arc<Mutex<BTreeMap<String, (&'static str, Instant)>>>,
+    unknown_retry_delay: Duration,
 }
 
 impl GhCli {
@@ -200,7 +210,14 @@ impl GhCli {
         Self {
             bin,
             merge_flag_cache: Arc::new(Mutex::new(BTreeMap::new())),
+            unknown_retry_delay: UNKNOWN_MERGEABLE_RETRY_DELAY,
         }
+    }
+
+    #[cfg(test)]
+    fn with_unknown_retry_delay(mut self, delay: Duration) -> Self {
+        self.unknown_retry_delay = delay;
+        self
     }
 
     /// `gh` from `PATH`, else from where Homebrew or a package puts it: a daemon started by
@@ -359,16 +376,31 @@ impl GhCli {
 impl Gh for GhCli {
     fn view<'a>(&'a self, project: &'a Path, pr: &'a str) -> BoxFuture<'a, Result<PullRequest>> {
         Box::pin(async move {
-            let (ok, stdout, stderr) = self
-                .run(project, &["pr", "view", pr, "--json", VIEW_FIELDS])
-                .await?;
-            if !ok {
-                bail!("gh pr view failed: {}", stderr.trim());
-            }
-            let value: Value = serde_json::from_str(&stdout).context("gh pr view --json")?;
-            let empty = BTreeSet::new();
-            let (mut parsed, all_failed_are_actions) =
-                parse_pull_request_classified(&value, &empty)?;
+            let mut attempt = 0usize;
+            let (value, mut parsed, all_failed_are_actions) = loop {
+                let (ok, stdout, stderr) = self
+                    .run(project, &["pr", "view", pr, "--json", VIEW_FIELDS])
+                    .await?;
+                if !ok {
+                    bail!("gh pr view failed: {}", stderr.trim());
+                }
+                let value: Value = serde_json::from_str(&stdout).context("gh pr view --json")?;
+                let empty = BTreeSet::new();
+                let (parsed, all_failed_are_actions) =
+                    parse_pull_request_classified(&value, &empty)?;
+                if parsed.state == PrState::Open
+                    && !parsed.draft
+                    && parsed.merge_state == MergeState::Unknown
+                    && attempt < UNKNOWN_MERGEABLE_RETRIES
+                {
+                    attempt += 1;
+                    if !self.unknown_retry_delay.is_zero() {
+                        tokio::time::sleep(self.unknown_retry_delay).await;
+                    }
+                    continue;
+                }
+                break (value, parsed, all_failed_are_actions);
+            };
             if parsed.state == PrState::Open && all_failed_are_actions {
                 let skipped = self
                     .billing_skipped_jobs(project, &parsed.url, &parsed.head_oid)
@@ -378,7 +410,7 @@ impl Gh for GhCli {
                     parsed.checks =
                         classify_checks(&value["statusCheckRollup"], pr_repo.as_deref(), &skipped)
                             .checks;
-                    if parsed.merge_state == MergeState::Clean
+                    if matches!(parsed.merge_state, MergeState::Clean | MergeState::Unknown)
                         && self
                             .base_is_ahead_of_head(
                                 project,
@@ -731,6 +763,9 @@ fn parse_pull_request_classified(
         // UNSTABLE: mergeable, with a check that is not required failing or pending; the
         // checks decide.
         (_, "CLEAN" | "HAS_HOOKS" | "UNSTABLE") if !draft => MergeState::Clean,
+        // GitHub invalidates cached PR mergeability right after a push or base-branch merge
+        // and transiently returns UNKNOWN while recomputing; distinguish from BLOCKED/Waits.
+        (_, "UNKNOWN") | ("UNKNOWN", "") if !draft => MergeState::Unknown,
         _ => MergeState::Waits,
     };
     let review_decision = match text("reviewDecision") {
@@ -1213,11 +1248,23 @@ mod tests {
             MergeState::Waits
         );
         assert_eq!(
-            state(json!({"mergeStateStatus": "UNKNOWN"})),
+            state(json!({"mergeable": "UNKNOWN", "mergeStateStatus": "BLOCKED"})),
             MergeState::Waits
         );
         assert_eq!(
+            state(json!({"mergeStateStatus": "UNKNOWN"})),
+            MergeState::Unknown
+        );
+        assert_eq!(
             state(json!({"mergeable": "UNKNOWN", "mergeStateStatus": "UNKNOWN"})),
+            MergeState::Unknown
+        );
+        assert_eq!(
+            state(json!({"mergeable": "UNKNOWN", "mergeStateStatus": ""})),
+            MergeState::Unknown
+        );
+        assert_eq!(
+            state(json!({"isDraft": true, "mergeable": "UNKNOWN", "mergeStateStatus": "UNKNOWN"})),
             MergeState::Waits
         );
         assert_eq!(
@@ -2795,6 +2842,181 @@ mod tests {
             .map(str::to_owned)
             .collect();
         assert!(calls.iter().all(|c| !c.contains("/compare/")));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gh_cli_view_retries_transient_unknown_and_promotes_billing_skipped_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("calls.log");
+        let view_count = dir.path().join("view_count");
+        let view_first = dir.path().join("view_first.json");
+        let view_next = dir.path().join("view_next.json");
+        let graphql_json = dir.path().join("graphql.json");
+        let compare_json = dir.path().join("compare.json");
+        let fake_gh = dir.path().join("gh");
+        let script = format!(
+            r#"#!/bin/sh
+echo "$*" >> "{log}"
+if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
+  n=0
+  if [ -f "{cnt}" ]; then
+    n=$(cat "{cnt}")
+  fi
+  n=$((n + 1))
+  echo "$n" > "{cnt}"
+  if [ "$n" -eq 1 ]; then
+    cat "{v1}"
+  else
+    cat "{v2}"
+  fi
+  exit 0
+fi
+if [ "$1" = "api" ] && [ "$4" = "graphql" ]; then
+  cat "{gql}"
+  exit 0
+fi
+if [ "$1" = "api" ]; then
+  cat "{cmp}"
+  exit 0
+fi
+exit 1
+"#,
+            log = log.display(),
+            cnt = view_count.display(),
+            v1 = view_first.display(),
+            v2 = view_next.display(),
+            gql = graphql_json.display(),
+            cmp = compare_json.display(),
+        );
+        crate::test_script::write_script(&fake_gh, &script);
+        let cli = GhCli::new(fake_gh).with_unknown_retry_delay(Duration::ZERO);
+        let url = "https://github.com/o/r/pull/7";
+
+        let billing_graphql = json!({
+            "data": {
+                "repository": {
+                    "object": {
+                        "checkSuites": {
+                            "nodes": [{
+                                "app": {"slug": "github-actions"},
+                                "checkRuns": {
+                                    "nodes": [{
+                                        "databaseId": 101,
+                                        "steps": {"totalCount": 0},
+                                        "annotations": {
+                                            "totalCount": 1,
+                                            "nodes": [{
+                                                "path": ".github",
+                                                "annotationLevel": "FAILURE",
+                                                "message": "The job was not started because an Actions budget is preventing further use.",
+                                            }],
+                                        },
+                                    }],
+                                },
+                            }],
+                        },
+                    },
+                },
+            },
+        });
+        std::fs::write(&graphql_json, billing_graphql.to_string()).unwrap();
+
+        // 1. Transient UNKNOWN on attempt 1 settles to MERGEABLE/UNSTABLE on attempt 2.
+        let unknown_green = view(json!({
+            "mergeable": "UNKNOWN",
+            "mergeStateStatus": "UNKNOWN",
+            "statusCheckRollup": [
+                actions_check("Infrastructure checks", "validate", 10, 101, "FAILURE"),
+                {"__typename": "StatusContext", "context": "ci/circleci: validate", "state": "SUCCESS"},
+            ],
+        }));
+        let settled_green = view(json!({
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "UNSTABLE",
+            "statusCheckRollup": [
+                actions_check("Infrastructure checks", "validate", 10, 101, "FAILURE"),
+                {"__typename": "StatusContext", "context": "ci/circleci: validate", "state": "SUCCESS"},
+            ],
+        }));
+        std::fs::write(&log, "").unwrap();
+        let _ = std::fs::remove_file(&view_count);
+        std::fs::write(&view_first, unknown_green.to_string()).unwrap();
+        std::fs::write(&view_next, settled_green.to_string()).unwrap();
+        std::fs::write(&compare_json, json!({"ahead_by": 0}).to_string()).unwrap();
+
+        let pr = cli.view(dir.path(), url).await.unwrap();
+        assert_eq!(pr.merge_state, MergeState::Clean);
+        assert_eq!(pr.checks, Checks::Passed);
+        let calls: Vec<String> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(calls.len(), 4, "2 views + graphql + compare: {calls:?}");
+        assert!(calls[0].starts_with("pr view "));
+        assert!(calls[1].starts_with("pr view "));
+
+        // 2. Persistent UNKNOWN on a behind-base billing-skipped PR with NO fallback yet
+        //    (e.g. ci-dispatcher withheld CircleCI because head does not contain main):
+        //    exhausts retries (3 views), still queries compare, and promotes Unknown -> Behind.
+        let unknown_withheld = view(json!({
+            "mergeable": "UNKNOWN",
+            "mergeStateStatus": "UNKNOWN",
+            "statusCheckRollup": [
+                actions_check("Infrastructure checks", "validate", 10, 101, "FAILURE"),
+            ],
+        }));
+        std::fs::write(&log, "").unwrap();
+        let _ = std::fs::remove_file(&view_count);
+        std::fs::write(&view_first, unknown_withheld.to_string()).unwrap();
+        std::fs::write(&view_next, unknown_withheld.to_string()).unwrap();
+        std::fs::write(&compare_json, json!({"ahead_by": 12}).to_string()).unwrap();
+
+        let pr = cli.view(dir.path(), url).await.unwrap();
+        assert_eq!(pr.merge_state, MergeState::Behind);
+        assert_eq!(pr.checks, Checks::Failed(vec!["validate".into()]));
+        let calls: Vec<String> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(calls.len(), 5, "3 views + graphql + compare: {calls:?}");
+        assert!(calls[4].contains("/compare/abc123...main?per_page=1"));
+
+        // 3. Persistent UNKNOWN on an up-to-date (ahead_by == 0) billing-skipped PR stays
+        //    Unknown (never promoted to Clean).
+        std::fs::write(&log, "").unwrap();
+        let _ = std::fs::remove_file(&view_count);
+        std::fs::write(&view_first, unknown_green.to_string()).unwrap();
+        std::fs::write(&view_next, unknown_green.to_string()).unwrap();
+        std::fs::write(&compare_json, json!({"ahead_by": 0}).to_string()).unwrap();
+
+        let pr = cli.view(dir.path(), url).await.unwrap();
+        assert_eq!(pr.merge_state, MergeState::Unknown);
+        assert_eq!(pr.checks, Checks::Passed);
+
+        // 4. Persistent UNKNOWN on a normal non-billing PR retries bounded times and returns
+        //    Unknown without calling graphql or compare.
+        let unknown_plain = view(json!({
+            "mergeable": "UNKNOWN",
+            "mergeStateStatus": "UNKNOWN",
+            "statusCheckRollup": [],
+        }));
+        std::fs::write(&log, "").unwrap();
+        let _ = std::fs::remove_file(&view_count);
+        std::fs::write(&view_first, unknown_plain.to_string()).unwrap();
+        std::fs::write(&view_next, unknown_plain.to_string()).unwrap();
+
+        let pr = cli.view(dir.path(), url).await.unwrap();
+        assert_eq!(pr.merge_state, MergeState::Unknown);
+        assert_eq!(pr.checks, Checks::Passed);
+        let calls: Vec<String> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(calls.len(), 3, "only 1 + 2 retry views: {calls:?}");
     }
 
     #[cfg(unix)]

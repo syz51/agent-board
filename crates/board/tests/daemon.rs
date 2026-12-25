@@ -484,11 +484,21 @@ struct Env {
 }
 
 /// A project folder named `name` that exists, since the daemon starts no thread in a
-/// missing one; the same path on every call.
+/// missing one; the same path on every call. Kept under `std::env::temp_dir()` rather
+/// than `CARGO_TARGET_TMPDIR` so deep repository/worktree checkouts do not bloat test
+/// project paths.
 fn src(name: &str) -> PathBuf {
-    let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("daemon-projects")
-        .join(name);
+    let base = {
+        #[cfg(unix)]
+        {
+            format!("ab-proj-{}", rustix::process::getuid().as_raw())
+        }
+        #[cfg(not(unix))]
+        {
+            "ab-proj".to_owned()
+        }
+    };
+    let path = std::env::temp_dir().join(base).join(name);
     std::fs::create_dir_all(&path).unwrap();
     path
 }

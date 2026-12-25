@@ -810,6 +810,21 @@ pub fn task_details(tasks: &[(TaskId, Result<TaskDetail, String>)]) -> String {
     out
 }
 
+/// Several tasks in full detailed form, in the order asked for: each readable task is
+/// rendered losslessly via [`task_detail`] (`detailed = true`, all notes and full history),
+/// separated by a blank line; a task that could not be read (`Err`, the reason) has one
+/// line saying so.
+pub fn task_details_detailed(tasks: &[(TaskId, Result<TaskDetail, String>)]) -> String {
+    tasks
+        .iter()
+        .map(|(id, detail)| match detail {
+            Ok(detail) => task_detail(detail, true),
+            Err(reason) => format!("{id} not shown: {reason}"),
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 /// Plain notes `task_show` shows without detailed: the latest few.
 const PLAIN_NOTES: usize = 5;
 /// Maximum characters of a plain note shown in non-detailed `task_show` before clipping.
@@ -3416,6 +3431,88 @@ mod tests {
                     .contains(&format!("task_show {id}")),
                 "last peer line must name task_show {id}: {last}"
             );
+        }
+    }
+
+    #[test]
+    fn task_details_detailed_renders_full_notes_history_and_missing_tasks() {
+        let at = "2026-12-22T10:00:00Z";
+        let long_note = format!("{}UNCLIPPED_TAIL", "x".repeat(5_000));
+        let make = |id: &str, title: &str, notes: Vec<Value>, history: Vec<Value>| -> TaskDetail {
+            serde_json::from_value(json!({
+                "task": {
+                    "id": id, "board": "factory", "parent": null, "title": title,
+                    "body": format!("Body of {id}"), "acceptance": format!("Accept {id}"),
+                    "status": "open", "priority": "p2", "blocked_reason": null, "owner": null,
+                    "owner_stale": false, "blockers": [], "ready": true, "not_before": null,
+                    "auto": true, "created_by": "t3:a", "version": 1, "summary": null,
+                    "created_at": at, "updated_at": at,
+                },
+                "notes": notes,
+                "evidence": [],
+                "blocks": [],
+                "children": [],
+                "history": history,
+                "handles": {},
+            }))
+            .unwrap()
+        };
+        let d1 = make(
+            "factory-91",
+            "First detailed",
+            vec![
+                json!({ "id": 1, "task": "factory-91", "agent": "t3:a", "kind": "finding", "text": "f91 finding", "at": at }),
+                json!({ "id": 2, "task": "factory-91", "agent": "t3:a", "kind": "decision", "text": "f91 older decision", "at": at }),
+                json!({ "id": 3, "task": "factory-91", "agent": "t3:a", "kind": "decision", "text": "f91 latest decision", "at": at }),
+                json!({ "id": 4, "task": "factory-91", "agent": "t3:a", "kind": "note", "text": long_note, "at": at }),
+            ],
+            vec![
+                json!({ "seq": 10, "at": at, "board": "factory", "actor": "t3:a", "type": "task_created", "task": "factory-91", "payload": {} }),
+                json!({ "seq": 11, "at": at, "board": "factory", "actor": "t3:a", "type": "note_added", "task": "factory-91", "payload": {"note": 4} }),
+            ],
+        );
+        let d2 = make(
+            "factory-92",
+            "Second detailed",
+            vec![
+                json!({ "id": 5, "task": "factory-92", "agent": "t3:a", "kind": "note", "text": "f92 plain note", "at": at }),
+            ],
+            vec![
+                json!({ "seq": 20, "at": at, "board": "factory", "actor": "t3:a", "type": "task_created", "task": "factory-92", "payload": {} }),
+            ],
+        );
+
+        let rendered = task_details_detailed(&[
+            ("factory-91".parse().unwrap(), Ok(d1.clone())),
+            (
+                "factory-99".parse().unwrap(),
+                Err("task factory-99 does not exist".into()),
+            ),
+            ("factory-92".parse().unwrap(), Ok(d2.clone())),
+        ]);
+
+        assert_eq!(
+            rendered,
+            format!(
+                "{}\n\nfactory-99 not shown: task factory-99 does not exist\n\n{}",
+                task_detail(&d1, true),
+                task_detail(&d2, true)
+            )
+        );
+        for needle in [
+            "f91 finding",
+            "f91 older decision",
+            "f91 latest decision",
+            "UNCLIPPED_TAIL",
+            "#10 ",
+            "#11 ",
+            "changes only on the next read: since 11",
+            "factory-99 not shown: task factory-99 does not exist",
+            "f92 plain note",
+            "#20 ",
+            "changes only on the next read: since 20",
+        ] {
+            assert!(rendered.contains(needle), "missing `{needle}`:\n{rendered}");
         }
     }
 

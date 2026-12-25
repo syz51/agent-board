@@ -1130,13 +1130,17 @@ pub fn show_since(value: &str, now: Timestamp) -> Result<render::Since> {
 
 /// Most tasks one `task_show` reads.
 pub const TASK_SHOW_MAX: usize = 20;
+/// Most tasks one `task_show` reads with `detailed` (all notes and full history).
+pub const TASK_SHOW_DETAILED_MAX: usize = 5;
 
-/// One task, or several in one call. Several come in a compact form: each task's header
-/// (with resolution time when closed), evidence, body, acceptance, and latest decision,
-/// with counts of findings, older decisions, and plain notes, and a per-task peer-text cap.
-/// They are read at the same time; one that cannot be read is named with the reason and
-/// does not fail the others. An id named twice is read once, so the same id alone is the
-/// full form.
+/// One task, or several in one call. Several without `detailed` come in a compact form:
+/// each task's header (with resolution time when closed), evidence, body, acceptance, and
+/// latest decision, with counts of findings, older decisions, and plain notes, and a
+/// per-task peer-text cap (up to [`TASK_SHOW_MAX`] unique ids). With `detailed`, up to
+/// [`TASK_SHOW_DETAILED_MAX`] unique ids return each task's full detailed rendering via
+/// [`render::task_detail`] (all notes and full history). They are read at the same time;
+/// one that cannot be read is named with the reason and does not fail the others. An id
+/// named twice is read once, so the same id alone is the single-task form.
 ///
 /// `since` shows one task's changes after that point instead ([`render::task_changes`]).
 pub async fn tasks_show(
@@ -1160,8 +1164,11 @@ pub async fn tasks_show(
     if since.is_some() {
         bail!("since shows one task's changes: name one id, or drop since");
     }
-    if detailed {
-        bail!("detailed shows one task: name one id, or drop detailed");
+    if detailed && unique.len() > TASK_SHOW_DETAILED_MAX {
+        bail!(
+            "{} tasks is more than detailed shows; name at most {TASK_SHOW_DETAILED_MAX}, or drop detailed for up to {TASK_SHOW_MAX}",
+            unique.len()
+        );
     }
     if unique.len() > TASK_SHOW_MAX {
         bail!(
@@ -1185,8 +1192,13 @@ pub async fn tasks_show(
         .iter()
         .filter_map(|(id, r)| Some(serde_json::json!({ "id": id, "reason": r.as_ref().err()? })))
         .collect();
+    let text = if detailed {
+        render::task_details_detailed(&tasks)
+    } else {
+        render::task_details(&tasks)
+    };
     Ok(Output::new(
-        render::task_details(&tasks),
+        text,
         &serde_json::json!({ "tasks": details, "not_shown": not_shown }),
     ))
 }
