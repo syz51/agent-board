@@ -1,24 +1,30 @@
 import { describe, expect, test } from "vite-plus/test";
 import type { Agent } from "@/api/schema.ts";
-import { threadBases, threadUrl } from "./thread-links.ts";
+import { isT3ThreadWebUrl, threadBases, threadUrl } from "./thread-links.ts";
 
+const withNativeIds = (native_ids: Record<string, string>): Agent => ({ native_ids }) as Agent;
 const withLink = (t3_link?: string): Agent =>
-  ({ native_ids: t3_link === undefined ? {} : { t3_link } }) as Agent;
+  withNativeIds(t3_link === undefined ? {} : { t3_link });
 
 const BASES = threadBases([withLink("https://t3.example/threads/env-1/thread-1")]);
 
 describe("threadBases", () => {
-  test("reads each environment's base from an https t3_link", () => {
+  test("reads each environment's base from an https t3_link or matching session/thread_link", () => {
     const bases = threadBases([
       withLink(),
       withLink("https://t3.example/threads/env-1/thread%3Aone"),
       withLink("https://t3.example/app/threads/env-2/thread-2"),
       withLink("https://other.example/threads/env-1/thread-3"),
+      withNativeIds({ session_link: "https://t3.example/threads/env-3/thread-4" }),
+      withNativeIds({ session_link: "https://herder.example/sessions/abc" }),
     ]);
     expect([...bases]).toEqual([
       ["env-1", "https://t3.example/threads/"],
       ["env-2", "https://t3.example/app/threads/"],
+      ["env-3", "https://t3.example/threads/"],
     ]);
+    expect(isT3ThreadWebUrl("https://t3.example/threads/env-1/thread-1")).toBe(true);
+    expect(isT3ThreadWebUrl("https://herder.example/sessions/abc")).toBe(false);
   });
 
   test.each([

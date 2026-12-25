@@ -188,6 +188,9 @@ async fn autopilot_worker_routes_to_acp_preserves_gemini_4_neon_high_and_honors_
             cwd: None,
             native_ids: BTreeMap::new(),
             forked_from: None,
+
+            parent_agent: None,
+            wakeable: None,
         })
         .await
         .unwrap();

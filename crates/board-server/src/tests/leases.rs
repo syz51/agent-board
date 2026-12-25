@@ -1343,3 +1343,91 @@ async fn delete_lease_is_idempotent_for_released_auto_released_and_expired_lease
         "{body}"
     );
 }
+
+#[tokio::test]
+async fn generic_parent_agent_lineage_suppresses_overlaps_across_non_t3_harnesses() {
+    const ROOT: &str = "herder:root-1";
+    const CHILD: &str = "acp:child-1";
+    const GRANDCHILD: &str = "pi:grandchild-1";
+    const SIBLING: &str = "opencode:sibling-1";
+
+    let t = T::new();
+    t.board("factory", &[REPO]).await;
+    t.ok(
+        "POST",
+        "/v1/agents",
+        Some(ROOT),
+        Some(json!({
+            "id": ROOT,
+            "runtime": "herder",
+            "device": "mac",
+            "repo": REPO,
+            "branch": "main",
+        })),
+    )
+    .await;
+    for (id, runtime, parent) in [
+        (CHILD, "acp", ROOT),
+        (GRANDCHILD, "pi", CHILD),
+        (SIBLING, "opencode", ROOT),
+    ] {
+        let reg = t
+            .ok(
+                "POST",
+                "/v1/agents",
+                Some(id),
+                Some(json!({
+                    "id": id,
+                    "runtime": runtime,
+                    "device": "mac",
+                    "repo": REPO,
+                    "branch": "main",
+                    "parent_agent": parent,
+                })),
+            )
+            .await;
+        assert_eq!(reg["parent_agent"], parent);
+    }
+
+    // Re-registration omitting `parent_agent` preserves the stored parent.
+    let refreshed = t
+        .ok(
+            "POST",
+            "/v1/agents",
+            Some(CHILD),
+            Some(json!({
+                "id": CHILD,
+                "runtime": "acp",
+                "device": "mac",
+                "repo": REPO,
+                "branch": "main",
+            })),
+        )
+        .await;
+    assert_eq!(refreshed["parent_agent"], ROOT);
+
+    touch(&t, ROOT, &["src/lib.rs"]).await;
+    lease(&t, ROOT, &["src/**"]).await;
+
+    // Descendants across different harnesses do not conflict with their ancestor chain.
+    assert_eq!(
+        touch(&t, CHILD, &["src/lib.rs"]).await["overlaps"],
+        json!([])
+    );
+    assert_eq!(
+        lease(&t, CHILD, &["src/*.rs"]).await["conflicts"],
+        json!([])
+    );
+    assert_eq!(
+        touch(&t, GRANDCHILD, &["src/lib.rs"]).await["overlaps"],
+        json!([])
+    );
+    assert_eq!(
+        lease(&t, GRANDCHILD, &["src/lib.rs"]).await["conflicts"],
+        json!([])
+    );
+
+    // Parallel sibling still conflicts with its sibling branch (CHILD + GRANDCHILD), not ROOT.
+    let overlaps = touch(&t, SIBLING, &["src/lib.rs"]).await["overlaps"].clone();
+    assert_eq!(agents_in(&overlaps), [CHILD, GRANDCHILD], "{overlaps}");
+}

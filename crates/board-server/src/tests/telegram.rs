@@ -3089,7 +3089,7 @@ async fn stale_paired_target_does_not_overwrite_re_pair_reset_for_scheduled_aler
             let stuck = telegram_ops::stuck(cx, 60_000)?;
             let stalled = telegram_ops::stalled(cx, 60_000)?;
             let due_sched = telegram_ops::due_schedule_alerts(cx, &cats_for_read, 2)?;
-            let due_holds = telegram_ops::due_t3_holds(cx, 60_000)?;
+            let due_holds = telegram_ops::due_harness_holds(cx, 60_000)?;
             Ok((target, stuck, stalled, due_sched, due_holds))
         })
         .await
@@ -3122,7 +3122,14 @@ async fn stale_paired_target_does_not_overwrite_re_pair_reset_for_scheduled_aler
         .collect();
     let holds_sent: Vec<_> = due_holds
         .iter()
-        .map(|h| (h.device.clone(), h.project.clone(), h.since))
+        .map(|h| {
+            (
+                h.device.clone(),
+                h.harness.clone(),
+                h.project.clone(),
+                h.since,
+            )
+        })
         .collect();
 
     let (ss, sts, scs, hs) = (
@@ -3137,7 +3144,7 @@ async fn stale_paired_target_does_not_overwrite_re_pair_reset_for_scheduled_aler
             telegram_ops::record_stalled(cx, stale_target, &sts)?;
             telegram_ops::record_digest(cx, stale_target, "2026-12-23")?;
             telegram_ops::record_schedule_alerts(cx, stale_target, &scs)?;
-            telegram_ops::record_t3_holds(cx, stale_target, &hs)?;
+            telegram_ops::record_harness_holds(cx, stale_target, &hs)?;
             Ok(())
         })
         .await
@@ -3155,7 +3162,7 @@ async fn stale_paired_target_does_not_overwrite_re_pair_reset_for_scheduled_aler
                 telegram_ops::stalled(cx, 60_000)?,
                 telegram_ops::digest_sent(cx)?,
                 telegram_ops::due_schedule_alerts(cx, &cats_for_check, 2)?,
-                telegram_ops::due_t3_holds(cx, 60_000)?,
+                telegram_ops::due_harness_holds(cx, 60_000)?,
             ))
         })
         .await
@@ -3189,7 +3196,7 @@ async fn stale_paired_target_does_not_overwrite_re_pair_reset_for_scheduled_aler
             telegram_ops::record_stalled(cx, new_target, &sts)?;
             telegram_ops::record_digest(cx, new_target, "2026-12-23")?;
             telegram_ops::record_schedule_alerts(cx, new_target, &scs)?;
-            telegram_ops::record_t3_holds(cx, new_target, &hs)?;
+            telegram_ops::record_harness_holds(cx, new_target, &hs)?;
             Ok(())
         })
         .await
@@ -3204,7 +3211,7 @@ async fn stale_paired_target_does_not_overwrite_re_pair_reset_for_scheduled_aler
                 telegram_ops::stalled(cx, 60_000)?,
                 telegram_ops::digest_sent(cx)?,
                 telegram_ops::due_schedule_alerts(cx, &cats_for_after, 2)?,
-                telegram_ops::due_t3_holds(cx, 60_000)?,
+                telegram_ops::due_harness_holds(cx, 60_000)?,
             ))
         })
         .await
@@ -3231,18 +3238,136 @@ async fn stale_paired_target_does_not_overwrite_re_pair_reset_for_scheduled_aler
     t.state
         .write(move |cx| {
             assert!(telegram_ops::redeem(cx, &replace2, 8888)?);
-            telegram_ops::record_t3_holds(cx, configured, &holds_sent)?;
+            telegram_ops::record_harness_holds(cx, configured, &holds_sent)?;
             Ok(())
         })
         .await
         .unwrap();
     let holds4 = t
         .state
-        .read(|cx| telegram_ops::due_t3_holds(cx, 60_000))
+        .read(|cx| telegram_ops::due_harness_holds(cx, 60_000))
         .await
         .unwrap();
     assert!(
         holds4.is_empty(),
         "configured chat_id target must record even if paired chat changes"
     );
+}
+
+#[tokio::test]
+async fn harness_list_holds_supports_non_t3_and_mixed_harnesses_and_preserves_legacy_t3() {
+    let (fake, api_base) = fake_api().await;
+    let t = T::with(|c| c.public_url = Some("https://board.example".to_owned()));
+    let _tok = t
+        .state
+        .create_device(&"mac-pro".parse().unwrap(), false)
+        .unwrap();
+    let mut notifier = Scheduled::start(&t, api_base, |c| {
+        c.stuck_after_secs = 0;
+        c.stalled_after_secs = 0;
+        c.digest_at = None;
+    });
+
+    // 1. Validation rejects invalid harness names with an actionable next hint.
+    let (status, bad) = t
+        .as_user(
+            "PUT",
+            "/v1/devices/mac-pro/heartbeat",
+            Some(json!({
+                "harness_list_holds": [{ "harness": "bad harness!", "project": "/work/a", "error": "down" }]
+            })),
+        )
+        .await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{bad}");
+    assert!(!bad["next"].as_str().unwrap_or("").is_empty(), "{bad}");
+
+    // 2. Non-T3 harness hold (herder) alerts with Herder wording and fix.
+    let (status, resp) = t
+        .as_user(
+            "PUT",
+            "/v1/devices/mac-pro/heartbeat",
+            Some(json!({
+                "harness_list_holds": [{
+                    "harness": "herder",
+                    "project": "/work/herder-repo",
+                    "error": "socket unreachable"
+                }]
+            })),
+        )
+        .await;
+    assert!(status.is_success(), "{status} {resp}");
+    t.advance(t3_hold_after());
+    let sent = fake.wait("sendMessage", 1).await;
+    let text = sent[0]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("Herder hold: 1 project unlisted for 0 h 15 min or more"),
+        "{text}"
+    );
+    assert!(text.contains("mac-pro · /work/herder-repo:"), "{text}");
+    assert!(
+        text.contains("Fix: start Herder, or take this entry out of config.toml."),
+        "{text}"
+    );
+
+    // 3. Legacy `t3_list_holds: []` only clears `harness='t3'` holds and does NOT clobber herder's hold.
+    put_heartbeat(&t, "mac-pro", Some(json!([]))).await;
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM telegram_harness_holds WHERE device = 'mac-pro' AND harness = 'herder'"),
+        1
+    );
+
+    // 4. Mixed harnesses (t3 + pi) use generic Harness hold header and label each harness.
+    let (status, resp) = t
+        .as_user(
+            "PUT",
+            "/v1/devices/mac-pro/heartbeat",
+            Some(json!({
+                "harness_list_holds": [
+                    { "harness": "t3", "project": "/work/t3-repo", "error": "t3 down" },
+                    { "harness": "pi", "project": "/work/pi-repo", "error": "pi down" }
+                ]
+            })),
+        )
+        .await;
+    assert!(status.is_success(), "{status} {resp}");
+    t.advance(t3_hold_after());
+    let sent = fake.wait("sendMessage", 2).await;
+    let mixed = sent[1]["text"].as_str().unwrap();
+    assert!(
+        mixed.starts_with("Harness hold: 2 projects unlisted for 0 h 15 min or more"),
+        "{mixed}"
+    );
+    assert!(mixed.contains("mac-pro · T3 · /work/t3-repo:"), "{mixed}");
+    assert!(mixed.contains("mac-pro · Pi · /work/pi-repo:"), "{mixed}");
+    assert!(
+        mixed.contains("Fix: start T3, or take this entry out of config.toml."),
+        "{mixed}"
+    );
+    assert!(
+        mixed.contains("Fix: start Pi, or take this entry out of config.toml."),
+        "{mixed}"
+    );
+
+    // 5. `harness_list_holds: []` clears holds across all harnesses on the device.
+    let (status, resp) = t
+        .as_user(
+            "PUT",
+            "/v1/devices/mac-pro/heartbeat",
+            Some(json!({ "harness_list_holds": [] })),
+        )
+        .await;
+    assert!(status.is_success(), "{status} {resp}");
+    assert_eq!(
+        t.count("SELECT COUNT(*) FROM telegram_harness_holds WHERE device = 'mac-pro'"),
+        0
+    );
+
+    // 6. `harness_hold_after_secs` TOML alias parses identically to `t3_hold_after_secs`.
+    let cfg = crate::ServerConfig::from_toml(
+        "db = \"/tmp/board.db\"\n[telegram]\nchat_id = 1\nharness_hold_after_secs = 300\n",
+    )
+    .unwrap();
+    assert_eq!(cfg.telegram.unwrap().t3_hold_after_secs, 300);
+
+    let _ = notifier.sent_after_check(&fake).await;
 }

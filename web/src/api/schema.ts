@@ -262,6 +262,10 @@ export const agent = object({
   cwd: nullable(string),
   native_ids: record(string),
   forked_from: nullable(string),
+  /** Full agent id that delegated this session; null when absent or from older servers. */
+  parent_agent: nullable(string),
+  /** Whether a daemon or harness can wake this agent when idle; null from older servers. */
+  wakeable: nullable(boolean),
   state: oneOf("running", "idle", "paused", "ended"),
   paused_until: nullable(timestamp),
   boards: array(string),

@@ -766,6 +766,9 @@ impl<T: T3 + 'static> Daemon<T> {
                 cwd: None,
                 native_ids: BTreeMap::new(),
                 forked_from: None,
+
+                parent_agent: None,
+                wakeable: None,
             })
             .await?;
         Ok(())

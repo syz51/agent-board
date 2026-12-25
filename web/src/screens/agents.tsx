@@ -13,7 +13,7 @@ import {
   PageHeader,
   QueryFrame,
   RelTime,
-  threadLink,
+  sessionLink,
   useAgents,
   useTitle,
 } from "@/ui/common.tsx";
@@ -192,7 +192,7 @@ function AgentCard({
   ]
     .filter(Boolean)
     .join(" · ");
-  const thread = threadLink(agent);
+  const link = sessionLink(agent);
   return (
     <article
       id={agentAnchor(agent.handle)}
@@ -228,14 +228,14 @@ function AgentCard({
           <span className="text-meta text-muted-foreground">
             seen <RelTime at={agent.last_seen} />
           </span>
-          {thread && (
+          {link && (
             <a
               className="inline-flex min-h-6 items-center gap-1 text-meta font-medium max-md:min-h-11"
-              href={thread}
+              href={link.href}
               target="_blank"
               rel="noopener noreferrer"
             >
-              Open in T3 Code <Icon name="external" className="size-3.5" />
+              {link.label} <Icon name="external" className="size-3.5" />
             </a>
           )}
         </div>

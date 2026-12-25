@@ -45,15 +45,15 @@ pub(crate) fn validate_register(req: RegisterAgent) -> Result<Registration> {
     for (key, value) in &req.native_ids {
         check_line("native_ids key", key, 64)?;
         check_line("native_ids value", value, board_proto::NATIVE_ID_CHARS_MAX)?;
-        // The web view links it, so only a web link is kept.
-        if key == "t3_link"
+        // The web view links these keys, so only https:// links are kept.
+        if matches!(key.as_str(), "t3_link" | "thread_link" | "session_link")
             && (!value.starts_with(board_proto::T3_LINK_PREFIX)
                 || value.len() == board_proto::T3_LINK_PREFIX.len()
                 || value.chars().any(char::is_whitespace))
         {
             return Err(invalid(
-                "native_ids t3_link is not an https:// link",
-                "send the thread's https:// link as t3_link, or leave it out",
+                format!("native_ids {key} is not an https:// link"),
+                format!("send the session's https:// link as {key}, or leave it out"),
             ));
         }
     }
@@ -74,8 +74,31 @@ pub(crate) fn validate_register(req: RegisterAgent) -> Result<Registration> {
             "send the id of the agent this one was forked from, or leave it out",
         ));
     }
+    if req.parent_agent.as_ref() == Some(&req.id) {
+        return Err(invalid(
+            "parent_agent names the agent itself",
+            "send the id of the agent that delegated this one, or leave it out",
+        ));
+    }
     let repo = req.repo.as_deref().map(normalize_repo).transpose()?;
     Ok(Registration { req, repo })
+}
+
+/// Resolves the normalized `parent_agent` from a registration: explicit `req.parent_agent`
+/// wins, falling back to `t3:<native_ids["t3_parent"]>` for legacy T3 callers. Self-parent
+/// values from legacy `t3_parent` are ignored.
+fn effective_parent_agent(req: &RegisterAgent) -> Option<AgentId> {
+    if let Some(parent) = &req.parent_agent {
+        return Some(parent.clone());
+    }
+    let raw = req.native_ids.get("t3_parent")?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    format!("t3:{raw}")
+        .parse::<AgentId>()
+        .ok()
+        .filter(|parent| parent != &req.id)
 }
 
 /// The handle for a new agent: its source plus the shortest unused hex prefix (at least
@@ -172,14 +195,20 @@ pub(crate) fn register(
         .filter(|_| req.role == AgentRole::Coordinator || !(coordinates || was_coordinator));
     let now = cx.now_ms();
     let is_new = previous.is_none();
+    let parent_agent = effective_parent_agent(&req);
     if is_new {
         let handle = new_handle(cx, &req.id)?;
         // A new agent's cursor starts at the present: older events are not news to it.
         let cursor = cx.max_seq()?;
+        let wakeable = req
+            .wakeable
+            .unwrap_or_else(|| req.id.source() == AgentSource::T3);
         cx.db.execute(
             "INSERT INTO agents (id, handle, runtime, device, role, title, repo, branch, cwd, \
-             native_ids, forked_from, state, paused_until, last_seen, created_at, cursor) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'running', NULL, ?12, ?12, ?13)",
+             native_ids, forked_from, parent_agent, wakeable, state, paused_until, last_seen, \
+             created_at, cursor) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'running', NULL, \
+             ?14, ?14, ?15)",
             params![
                 req.id.as_str(),
                 handle,
@@ -192,18 +221,22 @@ pub(crate) fn register(
                 req.cwd,
                 native_ids,
                 req.forked_from.as_ref().map(AgentId::as_str),
+                parent_agent.as_ref().map(AgentId::as_str),
+                wakeable,
                 now,
                 cursor,
             ],
         )?;
     } else {
         cx.db.execute(
-            // A title or native id left out keeps the stored one; repo, branch and cwd say
-            // where the agent runs now, so they are replaced.
+            // A title, native id, parent_agent or wakeable left out keeps the stored one;
+            // repo, branch and cwd say where the agent runs now, so they are replaced.
             "UPDATE agents SET runtime = ?2, device = ?3, role = ?4, title = COALESCE(?5, title), \
              repo = ?6, branch = ?7, cwd = ?8, native_ids = json_patch(native_ids, ?9), \
-             forked_from = COALESCE(?10, forked_from), state = 'running', paused_until = NULL, \
-             last_seen = ?11 WHERE id = ?1",
+             forked_from = COALESCE(?10, forked_from), \
+             parent_agent = COALESCE(?11, parent_agent), \
+             wakeable = COALESCE(?12, wakeable), \
+             state = 'running', paused_until = NULL, last_seen = ?13 WHERE id = ?1",
             params![
                 req.id.as_str(),
                 enum_str(&req.runtime),
@@ -215,6 +248,8 @@ pub(crate) fn register(
                 req.cwd,
                 native_ids,
                 req.forked_from.as_ref().map(AgentId::as_str),
+                parent_agent.as_ref().map(AgentId::as_str),
+                req.wakeable,
                 now,
             ],
         )?;
@@ -377,6 +412,8 @@ fn record_stop_notes(
     let thread_link = stop
         .thread_link
         .as_deref()
+        .or_else(|| native_ids.get("session_link").map(String::as_str))
+        .or_else(|| native_ids.get("thread_link").map(String::as_str))
         .or_else(|| native_ids.get("t3_link").map(String::as_str))
         .map(str::trim)
         .filter(|s| !s.is_empty());
@@ -726,6 +763,8 @@ mod tests {
             cwd: None,
             native_ids: BTreeMap::new(),
             forked_from: None,
+            parent_agent: None,
+            wakeable: None,
         })
         .unwrap()
     }

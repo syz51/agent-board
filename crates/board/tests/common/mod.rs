@@ -666,6 +666,8 @@ pub fn agent_fixture(id: &str, device: &str, state: AgentState) -> Agent {
         cwd: None,
         native_ids: BTreeMap::new(),
         forked_from: None,
+        parent_agent: None,
+        wakeable: None,
         state,
         paused_until: None,
         boards: Vec::new(),

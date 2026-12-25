@@ -3514,6 +3514,9 @@ mod tests {
                 cwd: None,
                 native_ids: BTreeMap::new(),
                 forked_from: None,
+
+                parent_agent: None,
+                wakeable: None,
             })
             .await
             .unwrap();
@@ -4508,6 +4511,9 @@ mod tests {
                 cwd: None,
                 native_ids: BTreeMap::new(),
                 forked_from: None,
+
+                parent_agent: None,
+                wakeable: None,
             })
             .await
             .unwrap();
@@ -5084,6 +5090,9 @@ mod tests {
                 cwd: None,
                 native_ids: BTreeMap::new(),
                 forked_from: None,
+
+                parent_agent: None,
+                wakeable: None,
             })
             .await
             .unwrap();
@@ -5638,6 +5647,9 @@ mod tests {
                 cwd: None,
                 native_ids: BTreeMap::new(),
                 forked_from: None,
+
+                parent_agent: None,
+                wakeable: None,
             })
             .await
             .unwrap();
@@ -6346,6 +6358,9 @@ mod tests {
                 cwd: None,
                 native_ids: BTreeMap::new(),
                 forked_from: None,
+
+                parent_agent: None,
+                wakeable: None,
             })
             .await
             .unwrap();

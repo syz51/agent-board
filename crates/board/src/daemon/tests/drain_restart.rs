@@ -303,6 +303,9 @@ async fn after_merge_deploy_finishes_task_and_run_before_triggering_self_restart
             cwd: None,
             native_ids: BTreeMap::new(),
             forked_from: None,
+
+            parent_agent: None,
+            wakeable: None,
         })
         .await
         .unwrap();

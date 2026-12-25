@@ -1074,5 +1074,106 @@ fn non_t3_harness_agent_and_runtime_v1_round_trip_and_unknown_decode() {
         .expect("Agent with non-T3 harness source/runtime must deserialize");
         assert_eq!(agent.id.source(), expected_source);
         assert_eq!(agent.runtime, expected_runtime);
+        assert_eq!(agent.parent_agent, None);
+        assert_eq!(agent.wakeable, None);
+        assert!(!agent.is_wakeable());
     }
+}
+
+#[test]
+fn agent_parent_wakeable_and_heartbeat_harness_holds_are_v1_additive() {
+    let ts = "2026-11-06T12:00:00Z";
+    // Older server omitting parent_agent and wakeable: T3 falls back to wakeable=true and
+    // effective_parent_agent parses t3:<t3_parent>.
+    let legacy_t3: Agent = serde_json::from_value(json!({
+        "id": "t3:child-1",
+        "handle": "t3:abcd",
+        "runtime": "claude",
+        "device": "mac",
+        "role": "worker",
+        "title": null,
+        "repo": null,
+        "branch": null,
+        "cwd": null,
+        "native_ids": { "t3_thread": "child-1", "t3_parent": "parent-1" },
+        "forked_from": null,
+        "state": "running",
+        "paused_until": null,
+        "boards": [],
+        "last_seen": ts,
+        "created_at": ts
+    }))
+    .unwrap();
+    assert_eq!(legacy_t3.parent_agent, None);
+    assert_eq!(legacy_t3.wakeable, None);
+    assert!(legacy_t3.is_wakeable());
+    assert_eq!(
+        legacy_t3
+            .effective_parent_agent()
+            .as_ref()
+            .map(AgentId::as_str),
+        Some("t3:parent-1")
+    );
+
+    // Current server sending explicit parent_agent and wakeable for non-T3 harness.
+    let herder: Agent = serde_json::from_value(json!({
+        "id": "herder:child-2",
+        "handle": "herder:1234",
+        "runtime": "herder",
+        "device": "mac",
+        "role": "worker",
+        "title": null,
+        "repo": null,
+        "branch": null,
+        "cwd": null,
+        "native_ids": {},
+        "forked_from": null,
+        "parent_agent": "herder:root-1",
+        "wakeable": true,
+        "state": "idle",
+        "paused_until": null,
+        "boards": [],
+        "last_seen": ts,
+        "created_at": ts
+    }))
+    .unwrap();
+    assert_eq!(
+        herder
+            .effective_parent_agent()
+            .as_ref()
+            .map(AgentId::as_str),
+        Some("herder:root-1")
+    );
+    assert!(herder.is_wakeable());
+
+    // RegisterAgent omitting parent_agent/wakeable decodes cleanly and omits them on serialize.
+    let legacy_reg: RegisterAgent = serde_json::from_value(json!({
+        "id": "pi:s1",
+        "runtime": "pi",
+        "device": "mac",
+        "title": null,
+        "repo": null,
+        "branch": null,
+        "cwd": null,
+        "forked_from": null
+    }))
+    .unwrap();
+    assert_eq!(legacy_reg.parent_agent, None);
+    assert_eq!(legacy_reg.wakeable, None);
+    let encoded_reg = serde_json::to_value(&legacy_reg).unwrap();
+    assert!(encoded_reg.get("parent_agent").is_none());
+    assert!(encoded_reg.get("wakeable").is_none());
+
+    // DeviceHeartbeat harness_list_holds is strictly additive and HarnessListHold defaults harness="t3".
+    let hb: DeviceHeartbeat = serde_json::from_value(json!({
+        "harness_list_holds": [
+            { "project": "/work/a", "error": "down" },
+            { "harness": "herder", "project": "/work/b", "error": "timeout" }
+        ]
+    }))
+    .unwrap();
+    let holds = hb.harness_list_holds.unwrap();
+    assert_eq!(holds.len(), 2);
+    assert_eq!(holds[0].harness, "t3");
+    assert_eq!(holds[1].harness, "herder");
 }

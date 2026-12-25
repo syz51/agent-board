@@ -30,6 +30,16 @@ pub struct RegisterAgent {
     #[serde(default)]
     pub native_ids: BTreeMap<String, String>,
     pub forked_from: Option<AgentId>,
+    /// Optional parent agent id (`<source>:<native id>`) that delegated this session.
+    /// When omitted on registration, the server derives `t3:<t3_parent>` if
+    /// `native_ids["t3_parent"]` is set, and preserves any stored parent on re-registration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_agent: Option<AgentId>,
+    /// Whether a local daemon or interactive harness can wake this agent when it goes idle.
+    /// When omitted on initial registration, defaults to `id.source() == AgentSource::T3`;
+    /// when omitted on re-registration, preserves the stored value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wakeable: Option<bool>,
 }
 
 fn default_role() -> AgentRole {
@@ -1397,6 +1407,25 @@ pub struct T3ListHold {
     pub error: String,
 }
 
+fn default_hold_harness() -> String {
+    "t3".to_owned()
+}
+
+/// One project (or harness batch endpoint) whose running sessions a device daemon could not
+/// list, holding dispatch on that device until the interactive harness lists it again
+/// (generalizes [`T3ListHold`] across harnesses).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessListHold {
+    /// Interactive harness reporting the hold (e.g. `"t3"`, `"herder"`, `"pi"`).
+    /// Defaults to `"t3"` when omitted.
+    #[serde(default = "default_hold_harness")]
+    pub harness: String,
+    /// Configured project path, or `"<harness> server"` when the batch query fails.
+    pub project: String,
+    /// Single-line error reported by the harness.
+    pub error: String,
+}
+
 /// `PUT /v1/devices/{name}/heartbeat`: device-self live capability and capacity report.
 /// Only the device's own bearer token (or a `--user` token) may send it. Admin fields
 /// (`role`, `taints`, `preference`, `drain`) are never accepted here.
@@ -1423,6 +1452,12 @@ pub struct DeviceHeartbeat {
     /// state unchanged; `Some([])` clears active holds for the device.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub t3_list_holds: Option<Vec<T3ListHold>>,
+    /// Active interactive harness session-listing failures holding dispatch on this device
+    /// (generalizes `t3_list_holds` across harnesses). `None` leaves server hold state
+    /// unchanged; `Some([])` clears all active holds for the device; `Some(entries)` replaces
+    /// the device's active holds across harnesses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_list_holds: Option<Vec<HarnessListHold>>,
 }
 
 /// `PATCH /v1/admin/devices/{name}` (user only): updates a device's plane isolation and

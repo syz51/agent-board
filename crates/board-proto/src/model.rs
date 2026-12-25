@@ -1883,15 +1883,48 @@ pub struct Agent {
     pub branch: Option<String>,
     pub cwd: Option<String>,
     /// Provider and host ids, for example `{"claude_session": "...", "t3_thread": "...",
-    /// "t3_parent": "...", "t3_link": "https://..."}`; `t3_link` is the T3 thread's link in
-    /// the T3 app, always `https://` (the server refuses any other).
+    /// "t3_parent": "...", "t3_link": "https://...", "session_link": "https://..."}`;
+    /// `t3_link`, `thread_link`, and `session_link` must be `https://` URLs (the server
+    /// refuses any other).
     pub native_ids: BTreeMap<String, String>,
     pub forked_from: Option<AgentId>,
+    /// Full board agent id (`<source>:<native id>`) of the agent that delegated this one,
+    /// when any (generalizes `native_ids["t3_parent"]` across all harnesses). Absent from
+    /// older servers; see [`Agent::effective_parent_agent`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_agent: Option<AgentId>,
+    /// Whether a local daemon or interactive harness can wake this agent when it goes idle.
+    /// Absent from older servers; see [`Agent::is_wakeable`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wakeable: Option<bool>,
     pub state: AgentState,
     pub paused_until: Option<Timestamp>,
     pub boards: Vec<BoardSlug>,
     pub last_seen: Timestamp,
     pub created_at: Timestamp,
+}
+
+impl Agent {
+    /// Whether a local daemon or interactive harness can wake this agent when it goes idle.
+    /// Falls back to `self.id.source() == AgentSource::T3` when decoding an older server
+    /// that omitted `wakeable`.
+    pub fn is_wakeable(&self) -> bool {
+        self.wakeable
+            .unwrap_or_else(|| self.id.source() == crate::AgentSource::T3)
+    }
+
+    /// The delegating parent agent id, preferring first-class `parent_agent` and falling
+    /// back to `t3:<native_ids["t3_parent"]>` for responses from older servers.
+    pub fn effective_parent_agent(&self) -> Option<AgentId> {
+        if let Some(parent) = &self.parent_agent {
+            return Some(parent.clone());
+        }
+        let raw = self.native_ids.get("t3_parent")?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        format!("t3:{raw}").parse().ok()
+    }
 }
 
 /// The last message of one turn of a board's coordinator, kept for the user

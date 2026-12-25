@@ -712,9 +712,9 @@ const STAND_DOWN_ACTION: &str = hold_action!(
 
 /// The query of [`held_by`]: `?1` the agent, `?2` the depth, `?3` active non-exempt boards
 /// too, not only paused ones (the hard usage line), `?4` now: an active board's coordinator
-/// counts only while its lease runs. The agent and the T3 threads
-/// that delegated it, up the chain, as in [`crate::ops::leases::DELEGATION_FAMILY`].
-const HELD_BY: &str = concat!(
+/// counts only while its lease runs. The agent and the agents that delegated it, up the
+/// `parent_agent` chain, as in [`crate::ops::leases::DELEGATION_FAMILY`].
+pub(crate) const HELD_BY: &str = concat!(
     "WITH RECURSIVE ",
     crate::ops::leases::delegated_up_cte!(),
     " SELECT b.slug, b.paused_at, (b.status = 'active' AND b.reserve_exempt = 0) FROM boards b \
@@ -2324,10 +2324,10 @@ fn left_reviews(cx: &Ctx<'_>, model: &mut Model, agent: &Agent, board: &BoardSlu
 
 /// Whether `me` is told of the server's notice that `away` has been away from `task` since
 /// `since`. Only while the task is still in `doing` and still `away`'s. Then `away` itself
-/// is told, and so is the coordinator of the task's board when `away` is no T3 thread (no
-/// daemon can wake it) or has been away at least twice `doing_idle_secs`: T3 closes an
-/// idle session after 30 minutes while the daemon still wakes its thread, so the owner gets
-/// the first turn.
+/// is told, and so is the coordinator of the task's board when `away` is not `wakeable` (no
+/// daemon or interactive harness can wake it) or has been away at least twice
+/// `doing_idle_secs`: wakeable harnesses close an idle session while the daemon still wakes
+/// it, so the owner gets the first turn.
 fn idle_notice_for(
     cx: &Ctx<'_>,
     task: &TaskId,
@@ -2335,15 +2335,17 @@ fn idle_notice_for(
     since: Option<Timestamp>,
     me: &str,
 ) -> Result<bool> {
-    let row: Option<(Option<String>, String, String)> = cx
+    let row: Option<(Option<String>, String, String, Option<bool>)> = cx
         .db
         .query_row(
-            "SELECT owner, board, status FROM tasks WHERE id = ?1",
+            "SELECT t.owner, t.board, t.status, a.wakeable \
+             FROM tasks t LEFT JOIN agents a ON a.id = t.owner \
+             WHERE t.id = ?1",
             [task.as_str()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    let Some((owner, board, status)) = row else {
+    let Some((owner, board, status, wakeable)) = row else {
         return Ok(false);
     };
     if status != "doing" || owner.as_deref() != Some(away) {
@@ -2352,13 +2354,14 @@ fn idle_notice_for(
     if away == me {
         return Ok(true);
     }
-    let t3 = away
-        .parse::<AgentId>()
-        .is_ok_and(|a| a.source() == AgentSource::T3);
+    let wakeable = wakeable.unwrap_or_else(|| {
+        away.parse::<AgentId>()
+            .is_ok_and(|a| a.source() == AgentSource::T3)
+    });
     let long =
         since.is_some_and(|s| cx.now - s >= TimeDelta::milliseconds(2 * cx.s.doing_idle_ms()));
     let board: BoardSlug = parse_id(&board)?;
-    Ok((!t3 || long)
+    Ok((!wakeable || long)
         && get_board_uncounted(cx, &board)?
             .coordinator
             .is_some_and(|c| c.as_str() == me)

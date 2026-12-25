@@ -219,6 +219,9 @@ impl TestServer {
                 cwd: None,
                 native_ids: BTreeMap::new(),
                 forked_from: None,
+
+                parent_agent: None,
+                wakeable: None,
             })
             .await
             .unwrap();
@@ -449,6 +452,9 @@ async fn make_reviewed_task(
             cwd: None,
             native_ids: BTreeMap::new(),
             forked_from: None,
+
+            parent_agent: None,
+            wakeable: None,
         })
         .await
         .unwrap();
@@ -464,6 +470,9 @@ async fn make_reviewed_task(
             cwd: None,
             native_ids: BTreeMap::new(),
             forked_from: None,
+
+            parent_agent: None,
+            wakeable: None,
         })
         .await
         .unwrap();
@@ -870,6 +879,9 @@ async fn deterministic_runner_merges_and_housekeeping_with_zero_llm_spawns() {
             cwd: None,
             native_ids: BTreeMap::new(),
             forked_from: None,
+
+            parent_agent: None,
+            wakeable: None,
         })
         .await
         .unwrap();
@@ -999,6 +1011,9 @@ async fn housekeeping_answer_gone_asker_reopens_ownerless_blocked_task() {
             cwd: None,
             native_ids: BTreeMap::new(),
             forked_from: None,
+
+            parent_agent: None,
+            wakeable: None,
         })
         .await
         .unwrap();
@@ -1182,6 +1197,9 @@ async fn sticky_wake_delivery_via_runner_send_and_ack() {
             cwd: None,
             native_ids: BTreeMap::new(),
             forked_from: None,
+
+            parent_agent: None,
+            wakeable: None,
         })
         .await
         .unwrap();
@@ -1355,6 +1373,9 @@ async fn sticky_wake_timeout_prevents_duplicate_resend_and_acks_once_verified() 
             cwd: None,
             native_ids: BTreeMap::new(),
             forked_from: None,
+
+            parent_agent: None,
+            wakeable: None,
         })
         .await
         .unwrap();
@@ -1499,6 +1520,9 @@ async fn expired_unconfirmed_sticky_wake_is_marked_exhausted_and_not_resent() {
             cwd: None,
             native_ids: BTreeMap::new(),
             forked_from: None,
+
+            parent_agent: None,
+            wakeable: None,
         })
         .await
         .unwrap();
@@ -2586,6 +2610,9 @@ async fn pull_dispatch_runs_after_merge_review_judge_before_finishing_task() {
             title: None,
             forked_from: None,
             native_ids: BTreeMap::new(),
+
+            parent_agent: None,
+            wakeable: None,
         })
         .await
         .unwrap();
@@ -2712,6 +2739,9 @@ async fn pull_dispatch_after_merge_handles_pr_none_and_reopens_on_loop_bypass() 
         title: None,
         forked_from: None,
         native_ids: BTreeMap::new(),
+
+        parent_agent: None,
+        wakeable: None,
     })
     .await
     .unwrap();
@@ -2811,6 +2841,9 @@ async fn pull_dispatch_after_merge_handles_pr_none_and_reopens_on_loop_bypass() 
         title: None,
         forked_from: None,
         native_ids: BTreeMap::new(),
+
+        parent_agent: None,
+        wakeable: None,
     })
     .await
     .unwrap();
@@ -2965,6 +2998,9 @@ async fn pull_dispatch_prepacks_worker_review_verdict_and_goal_with_static_prefi
             title: None,
             forked_from: None,
             native_ids: BTreeMap::new(),
+
+            parent_agent: None,
+            wakeable: None,
         })
         .await
         .unwrap();
@@ -3349,6 +3385,9 @@ async fn acp_pull_dispatch_preassigns_agent_id_before_spawn_for_call_one_rights(
             cwd: None,
             native_ids: BTreeMap::new(),
             forked_from: None,
+
+            parent_agent: None,
+            wakeable: None,
         })
         .await
         .unwrap();
@@ -3712,6 +3751,9 @@ async fn shared_pr_holds_merge_until_every_task_passes_same_head_and_holds_on_fa
             cwd: None,
             native_ids: BTreeMap::new(),
             forked_from: None,
+
+            parent_agent: None,
+            wakeable: None,
         })
         .await
         .unwrap();
@@ -4288,6 +4330,9 @@ async fn pull_review_fast_spawn_failure_backs_off_across_ticks_clears_on_update_
             title: None,
             forked_from: None,
             native_ids: BTreeMap::new(),
+
+            parent_agent: None,
+            wakeable: None,
         })
         .await
         .unwrap();
@@ -4406,6 +4451,9 @@ async fn pull_review_fast_spawn_failure_backs_off_across_ticks_clears_on_update_
             title: None,
             forked_from: None,
             native_ids: BTreeMap::new(),
+
+            parent_agent: None,
+            wakeable: None,
         })
         .await
         .unwrap();
@@ -5249,6 +5297,9 @@ async fn pull_review_skips_acp_judge_on_conflicting_pr_and_bounces_to_conflict_r
             title: None,
             forked_from: None,
             native_ids: BTreeMap::new(),
+
+            parent_agent: None,
+            wakeable: None,
         })
         .await
         .unwrap();
@@ -5456,6 +5507,9 @@ async fn pull_review_does_not_bounce_clean_unknown_merged_or_gh_error_prs() {
             title: None,
             forked_from: None,
             native_ids: BTreeMap::new(),
+
+            parent_agent: None,
+            wakeable: None,
         })
         .await
         .unwrap();
@@ -5639,6 +5693,9 @@ async fn legacy_review_skips_judge_on_conflicting_pr_and_reopens_for_rework() {
             title: None,
             forked_from: None,
             native_ids: BTreeMap::new(),
+
+            parent_agent: None,
+            wakeable: None,
         })
         .await
         .unwrap();
@@ -6325,6 +6382,9 @@ async fn pull_review_bounces_failed_checks_at_zero_llm_cost_with_trail_rule_note
             title: None,
             forked_from: None,
             native_ids: BTreeMap::new(),
+
+            parent_agent: None,
+            wakeable: None,
         })
         .await
         .unwrap();
@@ -6469,6 +6529,9 @@ async fn pull_review_defers_pending_ci_without_starving_siblings_and_respects_wa
             title: None,
             forked_from: None,
             native_ids: BTreeMap::new(),
+
+            parent_agent: None,
+            wakeable: None,
         })
         .await
         .unwrap();
@@ -6707,6 +6770,9 @@ async fn pull_review_updates_behind_branch_before_review_and_bounces_on_conflict
             title: None,
             forked_from: None,
             native_ids: BTreeMap::new(),
+
+            parent_agent: None,
+            wakeable: None,
         })
         .await
         .unwrap();
@@ -6910,6 +6976,9 @@ async fn pull_review_branch_update_extends_pending_ci_wait_anchor_and_clamps_at_
             title: None,
             forked_from: None,
             native_ids: BTreeMap::new(),
+
+            parent_agent: None,
+            wakeable: None,
         })
         .await
         .unwrap();
@@ -7097,6 +7166,9 @@ async fn pull_review_bounces_behind_pr_with_failed_checks_without_updating_branc
             title: None,
             forked_from: None,
             native_ids: BTreeMap::new(),
+
+            parent_agent: None,
+            wakeable: None,
         })
         .await
         .unwrap();
@@ -7242,6 +7314,9 @@ async fn pull_review_defers_billing_refused_gha_checks_during_fallback_window_an
             title: None,
             forked_from: None,
             native_ids: BTreeMap::new(),
+
+            parent_agent: None,
+            wakeable: None,
         })
         .await
         .unwrap();

@@ -357,6 +357,9 @@ async fn pull_dispatch_review_applies_adaptive_thought_level_end_to_end() {
             title: None,
             forked_from: None,
             native_ids: BTreeMap::new(),
+
+            parent_agent: None,
+            wakeable: None,
         })
         .await
         .unwrap();
@@ -1295,6 +1298,9 @@ async fn pull_dispatch_patch_id_review_carryover_advances_clean_rebase_and_falls
             title: None,
             forked_from: None,
             native_ids: BTreeMap::new(),
+
+            parent_agent: None,
+            wakeable: None,
         })
         .await
         .unwrap();
@@ -2001,6 +2007,9 @@ async fn review_dispatch_paths_ignore_unrelated_pr_urls_and_preserve_own_pr() {
             title: None,
             forked_from: None,
             native_ids: BTreeMap::new(),
+
+            parent_agent: None,
+            wakeable: None,
         })
         .await
         .unwrap();

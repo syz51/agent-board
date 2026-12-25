@@ -2851,7 +2851,12 @@ fn interactive_runner(agent: &Agent) -> String {
 }
 
 fn interactive_attach_hint(agent: &Agent) -> Option<String> {
-    if let Some(link) = agent.native_ids.get("t3_link") {
+    if let Some(link) = agent
+        .native_ids
+        .get("session_link")
+        .or_else(|| agent.native_ids.get("thread_link"))
+        .or_else(|| agent.native_ids.get("t3_link"))
+    {
         return Some(link.clone());
     }
     let cwd = agent.cwd.as_deref().filter(|c| !c.is_empty())?;
@@ -3045,10 +3050,15 @@ pub(crate) fn upsert_for_registered_agent(cx: &mut Ctx<'_>, agent: &Agent) -> Re
     if let Some(managed_id) = active_managed_run_for_agent(cx, &agent.id)? {
         let doing_task = doing.as_ref().map(|(t, _)| t.as_str());
         let doing_board = doing.as_ref().map(|(_, b)| b.as_str());
-        // Only an explicit `t3_link` overrides an existing managed `attach_hint`; a synthesized
-        // `ssh://` fallback only fills a missing `attach_hint` so we never clobber a managed
-        // runner's explicit attach URI.
-        let explicit_attach = agent.native_ids.get("t3_link").map(String::as_str);
+        // Only an explicit session/thread web link overrides an existing managed `attach_hint`;
+        // a synthesized `ssh://` fallback only fills a missing `attach_hint` so we never
+        // clobber a managed runner's explicit attach URI.
+        let explicit_attach = agent
+            .native_ids
+            .get("session_link")
+            .or_else(|| agent.native_ids.get("thread_link"))
+            .or_else(|| agent.native_ids.get("t3_link"))
+            .map(String::as_str);
         cx.db.execute(
             "UPDATE runs SET \
                  worktree_branch = COALESCE(?2, worktree_branch), \

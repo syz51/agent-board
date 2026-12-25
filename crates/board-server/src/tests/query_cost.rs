@@ -15,7 +15,8 @@ use crate::ops::tasks::{
     AWAY_SINCE, DELEGATE_AT_WORK, DELEGATED_BY, ENTERED_DOING, LAST_RUN, TOLD,
 };
 use crate::snapshot::{
-    ALERT_EVENTS, ALERTS_LEFT, RECENT_OFF_BOARD, RECENT_ON_BOARD, RECENT_SCAN, recent_candidates,
+    ALERT_EVENTS, ALERTS_LEFT, HELD_BY, RECENT_OFF_BOARD, RECENT_ON_BOARD, RECENT_SCAN,
+    recent_candidates,
 };
 use crate::store::{BATCH_BLOCKERS, BATCH_CHILD_COUNTS, latest_events_sql};
 
@@ -227,20 +228,23 @@ async fn hot_queries_search_indexes_instead_of_scanning_or_sorting() {
     assert!(p.contains("USING COVERING INDEX tasks_parent"), "{p}");
     assert!(!p.contains("SCAN tasks"), "{p}");
 
-    // Delegated threads: the expression index, not a scan of agents per step.
+    // Delegated agents: the `parent_agent` column index, not a scan of agents per step.
     for sql in [DELEGATION_FAMILY, DELEGATE_AT_WORK] {
         let p = plan(&t, sql);
-        assert!(p.contains("USING INDEX agents_t3_parent"), "{p}");
+        assert!(p.contains("USING INDEX agents_parent_agent"), "{p}");
+        assert!(!p.contains("SCAN a"), "{p}");
     }
 
-    // Who delegated a task's owner, as a stand-in's request checks: up the chain one agent
-    // at a time by primary key, no scan of agents.
-    let p = plan(&t, DELEGATED_BY);
-    assert!(
-        p.contains("SEARCH a USING INDEX sqlite_autoindex_agents_1 (id=?)"),
-        "{p}"
-    );
-    assert!(!p.contains("SCAN a"), "{p}");
+    // Who delegated an agent (stand-in and held-by checks): up the `parent_agent` chain
+    // one agent at a time by primary key, no scan of agents.
+    for sql in [DELEGATED_BY, HELD_BY] {
+        let p = plan(&t, sql);
+        assert!(
+            p.contains("SEARCH a USING INDEX sqlite_autoindex_agents_1 (id=?)"),
+            "{p}"
+        );
+        assert!(!p.contains("SCAN a"), "{p}");
+    }
 
     // The idle-owner sweep: an owner's own events along `events_actor`, read backwards for
     // its last run; a task's along `events_task`. No scan of events, no sort.

@@ -3,7 +3,14 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import type { Agent } from "../api/schema.ts";
 import { DevState } from "../../dev/state.ts";
 import { renderInApp } from "../../test/render.tsx";
-import { agentAnchor, agentIndex, formatRelative, threadLink, Who } from "./common.tsx";
+import {
+  agentAnchor,
+  agentIndex,
+  formatRelative,
+  sessionLink,
+  threadLink,
+  Who,
+} from "./common.tsx";
 import { ExpandableLine } from "./common.tsx";
 
 const state = new DevState(() => Date.parse("2026-11-06T12:00:00Z"));
@@ -25,9 +32,73 @@ describe("threadLink", () => {
     expect(threadLink({ ...agents[0]!, native_ids: {} })).toBeNull();
     expect(threadLink(undefined)).toBeNull();
   });
+
+  test("resolves generic session_link and thread_link with harness-appropriate labels while preserving T3 Code", () => {
+    const t3 = sessionLink({
+      ...agents[0]!,
+      id: "t3:thread-1",
+      native_ids: { t3_link: "https://t3.example/threads/env-1/thread-1" },
+    });
+    expect(t3).toEqual({
+      href: "https://t3.example/threads/env-1/thread-1",
+      harness: "T3 Code",
+      label: "Open in T3 Code",
+    });
+
+    const herder = sessionLink({
+      ...agents[0]!,
+      id: "herder:worker-1",
+      runtime: "herder",
+      native_ids: { session_link: "https://herder.example/sessions/worker-1" },
+    });
+    expect(herder).toEqual({
+      href: "https://herder.example/sessions/worker-1",
+      harness: "Herder",
+      label: "Open in Herder",
+    });
+
+    const pi = sessionLink({
+      ...agents[0]!,
+      id: "pi:sess-2",
+      runtime: "pi",
+      native_ids: { thread_link: "https://pi.example/s/2" },
+    });
+    expect(pi).toEqual({
+      href: "https://pi.example/s/2",
+      harness: "Pi",
+      label: "Open in Pi",
+    });
+
+    const generic = sessionLink({
+      ...agents[0]!,
+      id: "script:job-1",
+      native_ids: { session_link: "https://custom.example/runs/1" },
+    });
+    expect(generic).toEqual({
+      href: "https://custom.example/runs/1",
+      harness: null,
+      label: "Open session",
+    });
+  });
 });
 
 describe("Who", () => {
+  test("links a non-T3 interactive agent using its harness name instead of T3 Code", async () => {
+    const herderAgent: Agent = {
+      ...agents[0]!,
+      id: "herder:w-9",
+      handle: "herder:9a1b",
+      runtime: "herder",
+      title: "Build release",
+      native_ids: { session_link: "https://herder.example/sessions/w-9" },
+    };
+    const map = agentIndex([...agents, herderAgent]);
+    await renderInApp(<Who id={herderAgent.id} agents={map} />);
+    const link = screen.getByRole("link", { name: /herder:9a1b/ });
+    expect(link.getAttribute("href")).toBe("https://herder.example/sessions/w-9");
+    expect(link.getAttribute("title")).toBe("Open “Build release” in Herder");
+    expect(link.textContent).toContain("(opens its Herder session)");
+  });
   test("links an agent with a thread link to its T3 thread, in a new tab", async () => {
     const agent = agents.find((item) => item.native_ids.t3_link)!;
     await renderInApp(<Who id={agent.id} agents={index} />);

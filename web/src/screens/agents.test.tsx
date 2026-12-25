@@ -73,6 +73,30 @@ describe("the agents list", () => {
     expect(within(other).queryByRole("link", { name: /Open in T3 Code/ })).toBeNull();
   });
 
+  test("labels non-T3 interactive harness links with their harness name", async () => {
+    const herder: Agent = {
+      ...agents[0]!,
+      id: "herder:live-1",
+      handle: "herder:f00d",
+      runtime: "herder",
+      title: "Herder worker",
+      state: "running",
+      last_seen: new Date(now - 60_000).toISOString(),
+      native_ids: { session_link: "https://herder.example/sessions/live-1" },
+    };
+    await renderRoute("/agents", {
+      seed(client) {
+        seed(client);
+        client.setQueryData(queries.agents().queryKey, [...agents, herder]);
+        client.setQueryData(queries.handoff(herder.id).queryKey, null);
+      },
+    });
+    const row = await card(herder.handle);
+    const open = within(row).getByRole("link", { name: /Open in Herder/ });
+    expect(open.getAttribute("href")).toBe("https://herder.example/sessions/live-1");
+    expect(within(row).queryByRole("link", { name: /Open in T3 Code/ })).toBeNull();
+  });
+
   test("highlights the card another page linked to", async () => {
     const [linked, other] = agents.filter((agent) => agent.state !== "ended");
     await renderRoute(`/agents#${agentAnchor(linked!.handle)}`, { seed });

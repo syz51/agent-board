@@ -343,6 +343,9 @@ impl TestHarness {
             cwd: None,
             native_ids: BTreeMap::new(),
             forked_from: None,
+
+            parent_agent: None,
+            wakeable: None,
         })
         .await
         .unwrap();
@@ -450,6 +453,9 @@ impl TestHarness {
             cwd: None,
             native_ids: BTreeMap::new(),
             forked_from: None,
+
+            parent_agent: None,
+            wakeable: None,
         })
         .await
         .unwrap();
@@ -690,6 +696,9 @@ async fn push_dispatch_worker_ended_without_claiming_cleans_up_empty_worktree() 
         cwd: None,
         native_ids: BTreeMap::new(),
         forked_from: None,
+
+        parent_agent: None,
+        wakeable: None,
     })
     .await
     .unwrap();
@@ -1114,6 +1123,9 @@ async fn pull_dispatch_worker_parked_in_review_keeps_local_task_branch() {
         cwd: None,
         native_ids: BTreeMap::new(),
         forked_from: None,
+
+        parent_agent: None,
+        wakeable: None,
     })
     .await
     .unwrap();

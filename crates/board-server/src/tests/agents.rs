@@ -1547,3 +1547,298 @@ async fn end_unseen_ends_abandoned_idle_antigravity_sessions_with_guards_and_rev
     }
     assert_eq!(t.state_of(claude_idle), "idle");
 }
+
+#[tokio::test]
+async fn register_validates_parent_agent_wakeable_and_session_links() {
+    let t = T::new();
+
+    // Self-parent is rejected with 400 invalid and an actionable next hint.
+    let (status, code, body) = t
+        .fail(
+            "POST",
+            "/v1/agents",
+            Some("herder:self"),
+            Some(json!({
+                "id": "herder:self",
+                "runtime": "herder",
+                "device": "mac",
+                "parent_agent": "herder:self",
+            })),
+        )
+        .await;
+    assert_eq!((status, code.as_str()), (400, "invalid"));
+    assert!(!body["next"].as_str().unwrap_or("").is_empty());
+
+    // Non-https session_link and thread_link are rejected with 400 invalid.
+    for key in ["session_link", "thread_link"] {
+        let (status, code, body) = t
+            .fail(
+                "POST",
+                "/v1/agents",
+                Some("herder:badlink"),
+                Some(json!({
+                    "id": "herder:badlink",
+                    "runtime": "herder",
+                    "device": "mac",
+                    "native_ids": { key: "http://insecure.example/s/1" },
+                })),
+            )
+            .await;
+        assert_eq!((status, code.as_str()), (400, "invalid"), "{key}: {body}");
+    }
+
+    // Defaults: T3 defaults to wakeable=true; non-T3 defaults to wakeable=false.
+    let t3 = t.register("t3:default-wake", None, None).await;
+    assert_eq!(t3["wakeable"], json!(true));
+    let pi = t
+        .ok(
+            "POST",
+            "/v1/agents",
+            Some("pi:default-nowake"),
+            Some(json!({
+                "id": "pi:default-nowake",
+                "runtime": "pi",
+                "device": "mac",
+            })),
+        )
+        .await;
+    assert_eq!(pi["wakeable"], json!(false));
+
+    // Explicit wakeable=true on non-T3 harness and valid session_link persist across refreshes.
+    let herder = t
+        .ok(
+            "POST",
+            "/v1/agents",
+            Some("herder:wake-1"),
+            Some(json!({
+                "id": "herder:wake-1",
+                "runtime": "herder",
+                "device": "mac",
+                "wakeable": true,
+                "native_ids": { "session_link": "https://herder.example/sessions/wake-1" },
+            })),
+        )
+        .await;
+    assert_eq!(herder["wakeable"], json!(true));
+    assert_eq!(
+        herder["native_ids"]["session_link"],
+        "https://herder.example/sessions/wake-1"
+    );
+
+    // Re-registration omitting wakeable preserves true; explicit false flips it to false.
+    let kept = t
+        .ok(
+            "POST",
+            "/v1/agents",
+            Some("herder:wake-1"),
+            Some(json!({
+                "id": "herder:wake-1",
+                "runtime": "herder",
+                "device": "mac",
+            })),
+        )
+        .await;
+    assert_eq!(kept["wakeable"], json!(true));
+    let cleared = t
+        .ok(
+            "POST",
+            "/v1/agents",
+            Some("herder:wake-1"),
+            Some(json!({
+                "id": "herder:wake-1",
+                "runtime": "herder",
+                "device": "mac",
+                "wakeable": false,
+            })),
+        )
+        .await;
+    assert_eq!(cleared["wakeable"], json!(false));
+
+    // Legacy `native_ids["t3_parent"]` automatically populates `parent_agent`.
+    let legacy_child = t
+        .ok(
+            "POST",
+            "/v1/agents",
+            Some("t3:legacy-child"),
+            Some(json!({
+                "id": "t3:legacy-child",
+                "runtime": "claude",
+                "device": "mac",
+                "native_ids": { "t3_parent": "default-wake" },
+            })),
+        )
+        .await;
+    assert_eq!(legacy_child["parent_agent"], "t3:default-wake");
+}
+
+#[test]
+fn migration_0059_backfills_parent_agent_wakeable_and_telegram_harness_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("pre-0059.db");
+
+    // Build a database at migration 58 (immediately before 0059).
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        crate::db::configure(&conn, crate::db::DEFAULT_WRITER_CACHE_KIB).unwrap();
+        for (idx, sql) in crate::db::MIGRATIONS[..58].iter().enumerate() {
+            conn.execute_batch(sql).unwrap();
+            conn.pragma_update(None, "user_version", (idx + 1) as i64)
+                .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO devices (name, token_hash, user, created_at) VALUES ('mac', 'hash', 0, 1000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agents (id, handle, runtime, device, role, native_ids, state, last_seen, created_at) \
+             VALUES ('t3:parent-old', 't3:aaaa', 'claude', 'mac', 'worker', '{}', 'running', 1000, 1000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agents (id, handle, runtime, device, role, native_ids, state, last_seen, created_at) \
+             VALUES ('t3:child-old', 't3:bbbb', 'claude', 'mac', 'worker', '{\"t3_parent\":\"parent-old\"}', 'running', 1000, 1000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agents (id, handle, runtime, device, role, native_ids, state, last_seen, created_at) \
+             VALUES ('claude:standalone', 'claude:cccc', 'claude', 'mac', 'worker', '{}', 'running', 1000, 1000)",
+            [],
+        )
+        .unwrap();
+        // Valid 256-char boundary with every allowed native-id character (`A-Za-z0-9._:%-`).
+        let max_valid_parent = format!("A-z_0.9:%-{}", "a".repeat(246));
+        assert_eq!(max_valid_parent.len(), 256);
+        let overlong_parent = "a".repeat(257);
+        for (id, handle, native_ids) in [
+            (
+                "t3:child-max-valid",
+                "t3:ddd1",
+                serde_json::json!({ "t3_parent": max_valid_parent }).to_string(),
+            ),
+            (
+                "t3:child-overlong",
+                "t3:ddd2",
+                serde_json::json!({ "t3_parent": overlong_parent }).to_string(),
+            ),
+            (
+                "t3:child-bad-space",
+                "t3:ddd3",
+                serde_json::json!({ "t3_parent": "bad parent" }).to_string(),
+            ),
+            (
+                "t3:child-bad-slash",
+                "t3:ddd4",
+                serde_json::json!({ "t3_parent": "bad/parent" }).to_string(),
+            ),
+            (
+                "t3:child-bad-unicode",
+                "t3:ddd5",
+                serde_json::json!({ "t3_parent": "parent-é" }).to_string(),
+            ),
+            (
+                "t3:child-bad-glob",
+                "t3:ddd6",
+                serde_json::json!({ "t3_parent": "bad*parent?" }).to_string(),
+            ),
+            (
+                "t3:child-bad-nul",
+                "t3:ddd7",
+                serde_json::json!({ "t3_parent": "good\0bad" }).to_string(),
+            ),
+            (
+                "t3:child-self",
+                "t3:ddd8",
+                serde_json::json!({ "t3_parent": "child-self" }).to_string(),
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO agents (id, handle, runtime, device, role, native_ids, state, last_seen, created_at) \
+                 VALUES (?1, ?2, 'claude', 'mac', 'worker', ?3, 'running', 1000, 1000)",
+                rusqlite::params![id, handle, native_ids],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO telegram_t3_holds (device, project, error, since, last_seen, sent_at) \
+             VALUES ('mac', '/work/app', 'not running', 500, 900, 800)",
+            [],
+        )
+        .unwrap();
+    }
+
+    // Reopen through Db::open so migration 0059 runs and backfills every table.
+    let db = crate::Db::open(&db_path).unwrap();
+    let settings = crate::config::Settings::default();
+    db.read(super::start(), &settings, |cx| {
+        // Loading all agents must succeed without FromSqlConversionFailure on malformed t3_parent.
+        let all = crate::store::load_agents(cx, "1 = 1", &Vec::new())?;
+        assert_eq!(all.len(), 11);
+
+        let child = crate::store::get_agent(cx, &"t3:child-old".parse().unwrap())?;
+        assert_eq!(
+            child.parent_agent.as_ref().map(|a| a.as_str()),
+            Some("t3:parent-old")
+        );
+        assert_eq!(child.wakeable, Some(true));
+
+        let max_valid = crate::store::get_agent(cx, &"t3:child-max-valid".parse().unwrap())?;
+        assert_eq!(
+            max_valid.parent_agent.as_ref().map(|a| a.as_str()),
+            Some(format!("t3:A-z_0.9:%-{}", "a".repeat(246)).as_str())
+        );
+
+        for rejected in [
+            "t3:child-overlong",
+            "t3:child-bad-space",
+            "t3:child-bad-slash",
+            "t3:child-bad-unicode",
+            "t3:child-bad-glob",
+            "t3:child-bad-nul",
+            "t3:child-self",
+        ] {
+            let agent = crate::store::get_agent(cx, &rejected.parse().unwrap())?;
+            assert_eq!(
+                agent.parent_agent, None,
+                "{rejected} must leave parent_agent NULL"
+            );
+        }
+
+        let standalone = crate::store::get_agent(cx, &"claude:standalone".parse().unwrap())?;
+        assert_eq!(standalone.parent_agent, None);
+        assert_eq!(standalone.wakeable, Some(false));
+
+        let hold: (String, String, String, String, i64, i64, Option<i64>) = cx.db.query_row(
+            "SELECT device, harness, project, error, since, last_seen, sent_at \
+             FROM telegram_harness_holds",
+            [],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )?;
+        assert_eq!(
+            hold,
+            (
+                "mac".into(),
+                "t3".into(),
+                "/work/app".into(),
+                "not running".into(),
+                500,
+                900,
+                Some(800)
+            )
+        );
+        Ok(())
+    })
+    .unwrap();
+}

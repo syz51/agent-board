@@ -679,6 +679,9 @@ async fn streamable_http_mcp_fleet_tools_end_to_end() {
             title: Some("Worker 1".to_owned()),
             forked_from: None,
             native_ids: Default::default(),
+
+            parent_agent: None,
+            wakeable: None,
         })
         .await
         .unwrap();
@@ -1314,6 +1317,8 @@ esac
                 repos: vec!["github.com/syz51/agent-board".into()],
                 protocol_features: vec!["v1-json".into(), "device-rpc-v1".into()],
                 t3_list_holds: None,
+
+                harness_list_holds: None,
             },
         )
         .await
@@ -1335,6 +1340,8 @@ esac
                 repos: Vec::new(),
                 protocol_features: vec!["v1-json".into(), "device-rpc-v1".into()],
                 t3_list_holds: None,
+
+                harness_list_holds: None,
             },
         )
         .await
@@ -1605,6 +1612,9 @@ async fn board_status_mcp_http_shows_goal_and_bounds_200_ended_agents() {
                 title: None,
                 forked_from: None,
                 native_ids: Default::default(),
+
+                parent_agent: None,
+                wakeable: None,
             })
             .await
             .unwrap();
@@ -1726,6 +1736,9 @@ async fn board_status_mcp_http_hides_stale_idle_agents_unless_detailed() {
                 title: None,
                 forked_from: None,
                 native_ids: Default::default(),
+
+                parent_agent: None,
+                wakeable: None,
             })
             .await
             .unwrap();

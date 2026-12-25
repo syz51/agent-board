@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { getRouteApi, useNavigate } from "@tanstack/react-router";
-import { useMemo } from "react";
+import { useContext, useMemo } from "react";
 import { api } from "@/api/client.ts";
 import {
   SCHEDULE_CATEGORIES,
@@ -17,6 +17,12 @@ import { fetching, invalidateTags, queries } from "@/live/query.ts";
 import { tags } from "@/live/refresh.ts";
 import { useNow } from "@/live/runtime.ts";
 import { safeHref } from "@/text/markdown.tsx";
+import {
+  isT3ThreadWebUrl,
+  type ThreadBases,
+  ThreadBasesContext,
+  threadUrl,
+} from "@/text/thread-links.ts";
 import {
   AbsTime,
   Empty,
@@ -113,10 +119,29 @@ function formatDurationMs(ms: number | null): string {
   return `${(ms / 60_000).toFixed(1)}m`;
 }
 
-function safeJobHref(raw: string | null): string | null {
+export function safeJobLink(
+  raw: string | null,
+  bases: ThreadBases,
+): { href: string; label: string } | null {
   if (!raw) return null;
-  if (raw.startsWith("t3://") || (raw.startsWith("/") && !raw.startsWith("//"))) return raw;
-  return safeHref(raw);
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("t3-thread://")) {
+    const mapped = threadUrl(trimmed, bases);
+    return mapped ? { href: mapped, label: "Open in T3 Code" } : null;
+  }
+  if (trimmed.startsWith("t3://")) {
+    return { href: trimmed, label: "Open in T3 Code" };
+  }
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
+    return { href: trimmed, label: "Open target" };
+  }
+  const safe = safeHref(trimmed);
+  if (!safe) return null;
+  return {
+    href: safe,
+    label: isT3ThreadWebUrl(safe) ? "Open in T3 Code" : "Open source session",
+  };
 }
 
 /**
@@ -378,7 +403,8 @@ function JobDetailDrawer({
     enabled: job !== null,
   });
 
-  const href = job ? safeJobHref(job.deep_link) : null;
+  const bases = useContext(ThreadBasesContext);
+  const link = job ? safeJobLink(job.deep_link, bases) : null;
 
   return (
     <Dialog
@@ -499,16 +525,16 @@ function JobDetailDrawer({
             )}
 
             {/* Deep link */}
-            {href && (
+            {link && (
               <div>
                 <a
-                  href={href}
-                  target={href.startsWith("http") ? "_blank" : undefined}
-                  rel={href.startsWith("http") ? "noopener noreferrer" : undefined}
+                  href={link.href}
+                  target={link.href.startsWith("http") ? "_blank" : undefined}
+                  rel={link.href.startsWith("http") ? "noopener noreferrer" : undefined}
                   className="inline-flex items-center gap-1.5 rounded-md border border-input bg-card px-3 py-1.5 text-xs font-medium text-foreground hover:bg-muted hover:no-underline"
                 >
                   <Icon name="external" className="size-3.5" />
-                  Open source thread / target
+                  {link.label}
                 </a>
               </div>
             )}

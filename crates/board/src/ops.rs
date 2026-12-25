@@ -151,6 +151,8 @@ impl Ctx {
     /// Registers (or refreshes) the calling agent with this device's repo and branch.
     pub async fn register(&self, runtime: Runtime, native: Vec<(String, String)>) -> Result<()> {
         let agent = self.agent()?;
+        let parent_agent =
+            crate::identity::resolve_parent_agent(|k| std::env::var(k).ok()).filter(|p| p != agent);
         self.client
             .register(&RegisterAgent {
                 id: agent.clone(),
@@ -163,6 +165,8 @@ impl Ctx {
                 cwd: Some(self.repo.cwd.display().to_string()),
                 native_ids: native.into_iter().collect(),
                 forked_from: None,
+                parent_agent,
+                wakeable: None,
             })
             .await?;
         Ok(())
@@ -4574,6 +4578,8 @@ mod tests {
             cwd: None,
             title: None,
             forked_from: None,
+            parent_agent: None,
+            wakeable: None,
             native_ids: Default::default(),
             boards: vec!["factory".parse().unwrap()],
             state,
@@ -4622,6 +4628,8 @@ mod tests {
             cwd: None,
             title: None,
             forked_from: None,
+            parent_agent: None,
+            wakeable: None,
             native_ids: Default::default(),
             boards: vec!["factory".parse().unwrap()],
             state,
@@ -4769,6 +4777,8 @@ mod tests {
             cwd: None,
             title: None,
             forked_from: None,
+            parent_agent: None,
+            wakeable: None,
             native_ids: Default::default(),
             boards: vec!["factory".parse().unwrap()],
             state,
