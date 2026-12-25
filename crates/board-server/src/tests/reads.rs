@@ -967,11 +967,26 @@ async fn worker_revalidation_rejects_concurrent_scheduling_field_edits() {
     )
     .await;
 
-    // 6. `preferred_runner` changed.
+    // 6. `preferred_runner` changed (explicit -> explicit, default None/"acp" -> "t3", and
+    //    explicit "t3" -> cleared default "acp").
     prepare_and_commit_after_mutation(
         "preferred_runner",
         json!({ "preferred_runner": "acp" }),
         json!({ "preferred_runner": "claude" }),
+        false,
+    )
+    .await;
+    prepare_and_commit_after_mutation(
+        "preferred_runner_default_to_t3",
+        json!({}),
+        json!({ "preferred_runner": "t3" }),
+        false,
+    )
+    .await;
+    prepare_and_commit_after_mutation(
+        "preferred_runner_t3_to_default",
+        json!({ "preferred_runner": "t3" }),
+        json!({ "preferred_runner": null }),
         false,
     )
     .await;

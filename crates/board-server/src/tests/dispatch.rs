@@ -2335,10 +2335,12 @@ async fn dispatch_claim_honors_device_runners_preference_order() {
     let t = T::new();
     let t3_first_tok = create_device(&t, "mac-t3-first").await;
     let acp_first_tok = create_device(&t, "mac-acp-first").await;
+    let t3_only_tok = create_device(&t, "mac-t3-only").await;
     t.register(WORKER, Some(REPO), None).await;
     autopilot_board(&t, "runner-order", &[REPO], 4).await;
 
-    // 1. Device advertising ["t3", "acp", "deterministic"] gets "t3" when task has no preferred_runner.
+    // 1. Device advertising ["t3", "acp", "deterministic"] gets "acp" by default for managed
+    //    autopilot workers when task has no explicit preferred_runner.
     let task_a = t
         .task(WORKER, "runner-order", "Task A (default runner)")
         .await;
@@ -2347,7 +2349,7 @@ async fn dispatch_claim_honors_device_runners_preference_order() {
         &t3_first_tok,
         json!({
             "device": "mac-t3-first",
-            "free_units": 4,
+            "free_units": 6,
             "runners": ["t3", "acp", "deterministic"],
             "capabilities": ["git:cloneable"],
             "repos": [REPO],
@@ -2358,21 +2360,21 @@ async fn dispatch_claim_honors_device_runners_preference_order() {
     assert_eq!(resp["claimed"].as_array().unwrap().len(), 1, "{resp}");
     assert_eq!(resp["claimed"][0]["task_id"], task_a);
     assert_eq!(
-        resp["claimed"][0]["run"]["runner"], "t3",
-        "must honor device runners order [\"t3\", \"acp\", \"deterministic\"]"
+        resp["claimed"][0]["run"]["runner"], "acp",
+        "autopilot worker must prefer acp even when device lists t3 first"
     );
 
-    // 2. Device advertising ["acp", "t3", "deterministic"] gets "acp".
+    // 2. Device without "acp" falls back cleanly to "t3".
     let task_b = t
-        .task(WORKER, "runner-order", "Task B (default runner)")
+        .task(WORKER, "runner-order", "Task B (t3-only fallback)")
         .await;
     let (s, resp) = claim_as(
         &t,
-        &acp_first_tok,
+        &t3_only_tok,
         json!({
-            "device": "mac-acp-first",
-            "free_units": 4,
-            "runners": ["acp", "t3", "deterministic"],
+            "device": "mac-t3-only",
+            "free_units": 6,
+            "runners": ["t3", "deterministic"],
             "capabilities": ["git:cloneable"],
             "repos": [REPO],
         }),
@@ -2382,29 +2384,29 @@ async fn dispatch_claim_honors_device_runners_preference_order() {
     assert_eq!(resp["claimed"].as_array().unwrap().len(), 1, "{resp}");
     assert_eq!(resp["claimed"][0]["task_id"], task_b);
     assert_eq!(
-        resp["claimed"][0]["run"]["runner"], "acp",
-        "must honor device runners order [\"acp\", \"t3\", \"deterministic\"]"
+        resp["claimed"][0]["run"]["runner"], "t3",
+        "autopilot worker must fall back to t3 when device does not advertise acp"
     );
 
-    // 3. Explicit task preferred_runner still wins when available; falls back to device order
-    //    when unavailable (skipping non-LLM runners like "deterministic").
+    // 3. Explicit task preferred_runner = "t3" still wins even when "acp" is advertised first;
+    //    falls back to device order when unavailable (skipping non-LLM runners like "deterministic").
     let task_c = t
         .task_with(
             WORKER,
             json!({
                 "board": "runner-order",
-                "title": "Task C (explicit acp)",
-                "preferred_runner": "acp",
+                "title": "Task C (explicit t3)",
+                "preferred_runner": "t3",
             }),
         )
         .await;
     let (s, resp) = claim_as(
         &t,
-        &t3_first_tok,
+        &acp_first_tok,
         json!({
-            "device": "mac-t3-first",
-            "free_units": 4,
-            "runners": ["t3", "acp", "deterministic"],
+            "device": "mac-acp-first",
+            "free_units": 6,
+            "runners": ["acp", "t3", "deterministic"],
             "capabilities": ["git:cloneable"],
             "repos": [REPO],
         }),
@@ -2412,7 +2414,10 @@ async fn dispatch_claim_honors_device_runners_preference_order() {
     .await;
     assert_eq!(s, 200, "{resp}");
     assert_eq!(resp["claimed"][0]["task_id"], task_c);
-    assert_eq!(resp["claimed"][0]["run"]["runner"], "acp");
+    assert_eq!(
+        resp["claimed"][0]["run"]["runner"], "t3",
+        "explicit task preferred_runner='t3' must override default acp preference"
+    );
 
     let task_d = t
         .task_with(
@@ -2429,7 +2434,7 @@ async fn dispatch_claim_honors_device_runners_preference_order() {
         &t3_first_tok,
         json!({
             "device": "mac-t3-first",
-            "free_units": 4,
+            "free_units": 6,
             "runners": ["deterministic", "t3", "acp"],
             "capabilities": ["git:cloneable"],
             "repos": [REPO],
@@ -7993,8 +7998,7 @@ async fn deterministic_after_merge_deploy_routes_only_to_device_with_upgrade_con
 }
 
 #[tokio::test]
-async fn single_shot_judges_including_review_prefer_acp_and_fall_back_to_t3_while_worker_keeps_device_order()
- {
+async fn managed_llm_runs_including_worker_and_judges_prefer_acp_and_fall_back_to_t3() {
     let t = T::new();
     let dual_tok = create_device(&t, "mac-dual").await;
     let t3_only_tok = create_device(&t, "mac-t3-only").await;
@@ -8310,9 +8314,8 @@ async fn single_shot_judges_including_review_prefer_acp_and_fall_back_to_t3_whil
     assert_eq!(goal_t3["claimed"][0]["run"]["kind"], "goal", "{goal_t3}");
     assert_eq!(goal_t3["claimed"][0]["run"]["runner"], "t3", "{goal_t3}");
 
-    // 5. Pre-merge Review prefers `acp` (falling back to `t3` when absent, honoring explicit
-    //    task `preferred_runner`), after-merge Review also prefers `acp`, while Worker keeps
-    //    device runner order (`t3` first when ["t3", "acp", "deterministic"]).
+    // 5. Pre-merge Review, after-merge Review, and managed autopilot Worker all prefer `acp`
+    //    (falling back to `t3` when absent and honoring explicit task `preferred_runner`).
     let work_id = t.task(WORKER, "judge-pref", "Normal worker task").await;
     let rev_id = t.task(WORKER, "judge-pref", "Normal review task").await;
     assert_eq!(t.claim(WORKER, &rev_id).await.0, 200);
@@ -8585,7 +8588,7 @@ async fn single_shot_judges_including_review_prefer_acp_and_fall_back_to_t3_whil
         "after-merge review must fall back cleanly to t3 when acp is absent: {after_t3}"
     );
 
-    let (s, work_claim) = claim_as(
+    let (s, work_acp) = claim_as(
         &t,
         &dual_tok,
         json!({
@@ -8598,11 +8601,90 @@ async fn single_shot_judges_including_review_prefer_acp_and_fall_back_to_t3_whil
         }),
     )
     .await;
-    assert_eq!(s, 200, "{work_claim}");
-    assert_eq!(work_claim["claimed"][0]["task_id"], work_id, "{work_claim}");
+    assert_eq!(s, 200, "{work_acp}");
+    assert_eq!(work_acp["claimed"][0]["task_id"], work_id, "{work_acp}");
     assert_eq!(
-        work_claim["claimed"][0]["run"]["runner"], "t3",
-        "worker must keep device runner order (t3 first): {work_claim}"
+        work_acp["claimed"][0]["run"]["runner"], "acp",
+        "autopilot worker must prefer acp even when device lists t3 first: {work_acp}"
+    );
+    let work_run1 = work_acp["claimed"][0]["run"]["id"].as_str().unwrap();
+    assert_eq!(
+        send_as(
+            &t,
+            &dual_tok,
+            "PATCH",
+            &format!("/v1/runs/{work_run1}"),
+            None,
+            Some(json!({ "state": "cancelled" })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // Worker falls back cleanly to `t3` when device does not advertise `acp`.
+    let (s, work_t3) = claim_as(
+        &t,
+        &t3_only_tok,
+        json!({
+            "device": "mac-t3-only",
+            "free_units": 4,
+            "runners": ["t3", "deterministic"],
+            "capabilities": ["git:cloneable"],
+            "repos": [REPO],
+            "supported_kinds": ["worker"],
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{work_t3}");
+    assert_eq!(work_t3["claimed"][0]["task_id"], work_id, "{work_t3}");
+    assert_eq!(
+        work_t3["claimed"][0]["run"]["runner"], "t3",
+        "autopilot worker must fall back cleanly to t3 when acp is absent: {work_t3}"
+    );
+    let work_run2 = work_t3["claimed"][0]["run"]["id"].as_str().unwrap();
+    assert_eq!(
+        send_as(
+            &t,
+            &t3_only_tok,
+            "PATCH",
+            &format!("/v1/runs/{work_run2}"),
+            None,
+            Some(json!({ "state": "cancelled" })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // Explicit task `preferred_runner: "t3"` still overrides default `acp` for worker.
+    assert_eq!(
+        t.patch(WORKER, &work_id, json!({ "preferred_runner": "t3" }))
+            .await
+            .0,
+        200
+    );
+    let (s, work_explicit) = claim_as(
+        &t,
+        &dual_tok,
+        json!({
+            "device": "mac-dual",
+            "free_units": 4,
+            "runners": ["t3", "acp", "deterministic"],
+            "capabilities": ["git:cloneable"],
+            "repos": [REPO],
+            "supported_kinds": ["worker"],
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{work_explicit}");
+    assert_eq!(
+        work_explicit["claimed"][0]["task_id"], work_id,
+        "{work_explicit}"
+    );
+    assert_eq!(
+        work_explicit["claimed"][0]["run"]["runner"], "t3",
+        "explicit task preferred_runner='t3' must still win for worker: {work_explicit}"
     );
 }
 
