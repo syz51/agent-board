@@ -666,6 +666,157 @@ fn lease_paths_prints_the_servers_warning_above_the_lease() {
 }
 
 #[test]
+fn lease_paths_retries_transient_send_request_connection_reset() {
+    use std::io::{Read as _, Write as _};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let agent_body = serde_json::to_string(&agent_fixture(
+        "t3:thread-1",
+        DEVICE,
+        board_proto::AgentState::Running,
+    ))
+    .unwrap();
+    let lease = board_proto::Lease {
+        id: 7,
+        agent: "t3:thread-1".parse().unwrap(),
+        task: Some("factory-12".parse().unwrap()),
+        repo: "github.com/acme/dotfiles".to_owned(),
+        glob: "src/**".into(),
+        expires_at: at(),
+        created_at: None,
+    };
+    let lease_body = serde_json::to_string(&json!({"leases": [lease], "conflicts": []})).unwrap();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let lease_attempts = Arc::new(AtomicUsize::new(0));
+    let done = Arc::new(AtomicBool::new(false));
+    let attempts_bg = Arc::clone(&lease_attempts);
+    let done_bg = Arc::clone(&done);
+    let server = std::thread::spawn(move || {
+        fn read_http(stream: &mut std::net::TcpStream, first: u8) -> std::io::Result<()> {
+            let mut buf = vec![first];
+            let mut chunk = [0u8; 1024];
+            let header_end = loop {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                let n = stream.read(&mut chunk)?;
+                if n == 0 {
+                    return Ok(());
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            };
+            let headers = String::from_utf8_lossy(&buf[..header_end]);
+            let content_len = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, val) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| val.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            let want = header_end + content_len;
+            while buf.len() < want {
+                let n = stream.read(&mut chunk)?;
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            Ok(())
+        }
+
+        for conn in listener.incoming() {
+            if done_bg.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(mut stream) = conn else { break };
+            let attempts_bg = Arc::clone(&attempts_bg);
+            let agent_body = agent_body.clone();
+            let lease_body = lease_body.clone();
+            std::thread::spawn(move || {
+                loop {
+                    let mut first = [0u8; 1];
+                    if stream.read_exact(&mut first).is_err() {
+                        return;
+                    }
+                    if first[0] == b'G' {
+                        if read_http(&mut stream, first[0]).is_err() {
+                            return;
+                        }
+                        // Keep-alive warms the MCP client's pooled connection so the next
+                        // `POST /v1/leases` reuses this socket and hits the reset.
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: keep-alive\r\n\r\n{}",
+                            agent_body.len(),
+                            agent_body
+                        );
+                        if stream.write_all(resp.as_bytes()).is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                    let attempt = attempts_bg.fetch_add(1, Ordering::SeqCst);
+                    if attempt == 0 {
+                        // Drop with unread POST bytes still in the kernel receive buffer so
+                        // the peer sends TCP RST (`Connection reset by peer` / os error 54).
+                        drop(stream);
+                        return;
+                    }
+                    if read_http(&mut stream, first[0]).is_err() {
+                        return;
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        lease_body.len(),
+                        lease_body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    return;
+                }
+            });
+        }
+    });
+
+    let home = home_for(dir.path(), &url);
+    let cwd = git_repo(dir.path(), "git@github.com:acme/dotfiles.git");
+    let mut mcp = Mcp::start(&home, &cwd);
+    mcp.request(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}),
+    );
+    mcp.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    let res = mcp.call(
+        2,
+        "lease_paths",
+        json!({"globs": ["src/**"], "task": "factory-12"}),
+    );
+    assert!(
+        !res["result"]["isError"].as_bool().unwrap_or(false),
+        "lease_paths must succeed cleanly after retrying transient SendRequest reset: {res}"
+    );
+    assert!(
+        text(&res).starts_with("lease #7 github.com/acme/dotfiles \"src/**\""),
+        "{res}"
+    );
+    assert_eq!(
+        lease_attempts.load(Ordering::SeqCst),
+        2,
+        "board mcp must retry POST /v1/leases once after transient connection reset"
+    );
+
+    done.store(true, Ordering::SeqCst);
+    let _ = std::net::TcpStream::connect(url.strip_prefix("http://").unwrap());
+    let _ = server.join();
+}
+
+#[test]
 fn lease_paths_with_dir_leases_in_that_repo_and_errors_on_unknown_or_no_origin() {
     let dir = tempfile::tempdir().unwrap();
     let stub = Stub::start();
