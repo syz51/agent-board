@@ -185,8 +185,10 @@ pub fn read_active_runs_readonly(home: &Home, now: Timestamp) -> LocalActiveRuns
 /// Interactive `resource_ledger` entries whose `updated_at` is older than
 /// [`crate::relay::INTERACTIVE_STALE`] are ignored so crashed sessions never permanently
 /// block launches or `board device wait`. Managed rows are never expired by
-/// `INTERACTIVE_STALE`, and active `local_runs` rows are deduplicated against
-/// `resource_ledger` by `run_id`, `session_id`, and `meta_json.previous_session_ids`.
+/// `INTERACTIVE_STALE`, active `local_runs` rows with `meta_json.pending_terminal_sync`
+/// set (already-exited runs awaiting server PATCH retry) are ignored, and remaining
+/// active `local_runs` rows are deduplicated against `resource_ledger` by `run_id`,
+/// `session_id`, and `meta_json.previous_session_ids`.
 pub fn read_active_runs_from_path(path: &Path, now: Timestamp) -> LocalActiveRuns {
     match std::fs::metadata(path) {
         Ok(meta) if !meta.is_file() => {
@@ -287,6 +289,11 @@ fn query_active_runs_readonly(path: &Path, now: Timestamp) -> Result<BTreeSet<St
                     "SELECT run_id, session_id, meta_json \
                        FROM local_runs \
                       WHERE state IN ('intent', 'starting', 'running') \
+                        AND (meta_json IS NULL \
+                             OR CASE \
+                                    WHEN json_valid(meta_json) \
+                                    THEN json_extract(meta_json, '$.pending_terminal_sync') \
+                                END IS NULL) \
                       ORDER BY created_at ASC, run_id ASC",
                 )
                 .context("preparing local_runs query")?;
@@ -3613,6 +3620,106 @@ mod tests {
 
         // 5. After closing LocalDb (checkpoint/close), read-only query still reads cleanly.
         drop(db);
+        assert_eq!(
+            read_active_runs_readonly(&home, now),
+            LocalActiveRuns::Present(expected)
+        );
+    }
+
+    #[test]
+    fn read_active_runs_readonly_ignores_pending_terminal_sync_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().to_path_buf());
+        let now = at(2_000);
+        let db = LocalDb::open_for_home(&home).unwrap();
+
+        let make_run = |run_id: &str,
+                        session_id: Option<&str>,
+                        state: LocalRunState,
+                        meta_json: Option<&str>| LocalRunRecord {
+            run_id: run_id.into(),
+            task_id: Some("factory-10".parse().unwrap()),
+            board: "factory".parse().unwrap(),
+            kind: "worker".into(),
+            runner: "acp".into(),
+            session_id: session_id.map(str::to_owned),
+            worktree_path: None,
+            branch: None,
+            cost_units: 2,
+            pid: None,
+            process_identity: None,
+            state,
+            lease_expires_at: None,
+            created_at: now,
+            updated_at: now,
+            meta_json: meta_json.map(str::to_owned),
+        };
+
+        // Non-terminal rows with pending_terminal_sync (already exited locally, awaiting
+        // server PATCH retry) must not hold local concurrency slots.
+        db.upsert_local_run(&make_run(
+            "run-pending-running",
+            Some("antigravity:exited-1"),
+            LocalRunState::Running,
+            None,
+        ))
+        .unwrap();
+        assert!(
+            db.record_local_run_pending_terminal_sync(
+                "run-pending-running",
+                &serde_json::json!({"server_state": "succeeded", "local_state": "finished"}),
+                true,
+                now,
+            )
+            .unwrap()
+        );
+        db.upsert_local_run(&make_run(
+            "run-pending-intent",
+            None,
+            LocalRunState::Intent,
+            Some(r#"{"pending_terminal_sync":{"server_state":"cancelled"}}"#),
+        ))
+        .unwrap();
+        db.upsert_local_run(&make_run(
+            "run-pending-starting",
+            Some("antigravity:exited-2"),
+            LocalRunState::Starting,
+            Some(r#"{"previous_session_ids":["antigravity:old"],"pending_terminal_sync":{"server_state":"failed"}}"#),
+        ))
+        .unwrap();
+
+        // Truly active non-terminal rows (no meta_json, null pending_terminal_sync,
+        // unrelated meta_json, or malformed meta_json) remain counted.
+        db.upsert_local_run(&make_run(
+            "run-live-plain",
+            Some("antigravity:live-1"),
+            LocalRunState::Running,
+            None,
+        ))
+        .unwrap();
+        db.upsert_local_run(&make_run(
+            "run-live-null-pending",
+            Some("antigravity:live-2"),
+            LocalRunState::Starting,
+            Some(r#"{"pending_terminal_sync":null}"#),
+        ))
+        .unwrap();
+        db.upsert_local_run(&make_run(
+            "run-live-malformed-meta",
+            Some("antigravity:live-3"),
+            LocalRunState::Running,
+            Some("{not-valid-json"),
+        ))
+        .unwrap();
+
+        let expected: BTreeSet<String> = [
+            "antigravity:live-1",
+            "antigravity:live-2",
+            "antigravity:live-3",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
         assert_eq!(
             read_active_runs_readonly(&home, now),
             LocalActiveRuns::Present(expected)
