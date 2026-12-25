@@ -3,8 +3,9 @@
 //!    depends on `board`).
 //! 2. Workspace vs. crate dependency placement (external deps in `[workspace.dependencies]` are
 //!    shared across >=2 crates, and crates reference workspace deps via `.workspace = true`).
-//! 3. Public-repository placeholder & secret hygiene (no private keys, real API tokens, or real
-//!    tailnet hostnames in tracked files).
+//! 3. Public-repository placeholder & secret hygiene (no private keys, real API tokens, real
+//!    tailnet hostnames, personal `com.syz51.*` job IDs, or non-`agent-board` `syz51/*` repos
+//!    in tracked files).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -206,6 +207,35 @@ fn scan_for_secrets(rel: &str, content: &str, findings: &mut Vec<String>) {
             }
             search_from = end;
         }
+
+        // 4. Personal launchd / reverse-DNS job identifiers (`com.syz51.*`).
+        if line.contains("com.syz51.") {
+            findings.push(format!(
+                "{rel}:{lineno}: personal `com.syz51.*` identifier detected (use `com.example.*`)"
+            ));
+        }
+
+        // 5. Private `syz51/*` GitHub repositories (only `agent-board` is public here).
+        for marker in ["github.com/syz51/", "github.com:syz51/"] {
+            let mut from = 0;
+            while let Some(pos) = line[from..].find(marker) {
+                let repo_start = from + pos + marker.len();
+                let tail = &line[repo_start..];
+                let repo_name: String = tail
+                    .chars()
+                    .take_while(|c| {
+                        c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == '.'
+                    })
+                    .collect();
+                let normalized = repo_name.strip_suffix(".git").unwrap_or(&repo_name);
+                if !normalized.is_empty() && normalized != "agent-board" {
+                    findings.push(format!(
+                        "{rel}:{lineno}: private repo reference `{marker}{repo_name}` (use `github.com/acme/...` or `github.com/example/...`)"
+                    ));
+                }
+                from = repo_start;
+            }
+        }
     }
 }
 
@@ -217,10 +247,17 @@ fn secret_scanner_catches_real_leaks_and_allows_placeholders() {
         "https://my-prod.tail12345.ts.net/healthz",
         concat!("-----BEGIN ", "OPENSSH PRIVATE KEY-----"),
         concat!("token = \"", "ghp_", "0123456789abcdef012345\""),
+        "https://github.com/syz51/agent-board",
+        "git@github.com:syz51/agent-board.git",
+        "https://github.com/acme/docs",
+        "https://github.com/syz51/private-repo",
+        "git@github.com:syz51/private-repo.git",
+        "com.example.disk-space-alert",
+        "com.syz51.disk-space-alert",
     ]
     .join("\n");
     scan_for_secrets("docs/sample.md", &sample, &mut findings);
-    assert_eq!(findings.len(), 3, "expected 3 findings, got {findings:?}");
+    assert_eq!(findings.len(), 6, "expected 6 findings, got {findings:?}");
 }
 
 #[test]

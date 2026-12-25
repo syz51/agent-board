@@ -5598,7 +5598,7 @@ esac
         e.home.join("config.toml"),
         format!(
             "{config}runs_at_once = 4\nt3_bin = {broken_t3:?}\n\
-             [projects]\n\"github.com/syz51/a\" = {proj_a:?}\n\"github.com/syz51/missing\" = {proj_missing:?}\n\
+             [projects]\n\"github.com/acme/a\" = {proj_a:?}\n\"github.com/acme/missing\" = {proj_missing:?}\n\
              [board_projects]\nfeedback = {proj_b:?}\n"
         ),
     )
@@ -7076,23 +7076,23 @@ fn board_update_autopilot_and_status_warn_on_missing_project_and_stay_quiet_when
     let config_path = e.home.join("config.toml");
     let config_display = config_path.display().to_string();
 
-    let mut guwen = board_fixture("guwen", &[]);
-    guwen.repos = vec!["github.com/syz51/guwen".into()];
-    guwen.autopilot = true;
-    guwen.home_devices = vec!["mac".parse().unwrap()];
+    let mut handbook = board_fixture("handbook", &[]);
+    handbook.repos = vec!["github.com/acme/handbook".into()];
+    handbook.autopilot = true;
+    handbook.home_devices = vec!["mac".parse().unwrap()];
 
-    e.stub.on("PATCH /v1/boards/guwen", &guwen);
-    e.stub.on("GET /v1/boards/guwen", &guwen);
-    e.stub.on("GET /v1/boards", [&guwen]);
+    e.stub.on("PATCH /v1/boards/handbook", &handbook);
+    e.stub.on("GET /v1/boards/handbook", &handbook);
+    e.stub.on("GET /v1/boards", [&handbook]);
     e.stub.on("GET /v1/agents", json!([]));
 
     // 1. Turning autopilot on without [projects] or [board_projects] prints a warning naming
     //    the repository and the config.toml file path.
-    let out = e.run(&["board", "update", "guwen", "--autopilot", "true"]);
+    let out = e.run(&["board", "update", "handbook", "--autopilot", "true"]);
     assert!(out.status.success(), "{}", stderr(&out));
     let text = stdout(&out);
     assert!(
-        text.contains("warning: no T3 project for github.com/syz51/guwen")
+        text.contains("warning: no T3 project for github.com/acme/handbook")
             && text.contains("[projects]")
             && text.contains("[board_projects]")
             && text.contains(&config_display),
@@ -7100,27 +7100,27 @@ fn board_update_autopilot_and_status_warn_on_missing_project_and_stay_quiet_when
     );
 
     // Turning autopilot off does not print the missing-project warning.
-    let mut guwen_off = guwen.clone();
-    guwen_off.autopilot = false;
-    e.stub.on("PATCH /v1/boards/guwen", &guwen_off);
-    let out = e.run(&["board", "update", "guwen", "--autopilot", "false"]);
+    let mut handbook_off = handbook.clone();
+    handbook_off.autopilot = false;
+    e.stub.on("PATCH /v1/boards/handbook", &handbook_off);
+    let out = e.run(&["board", "update", "handbook", "--autopilot", "false"]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(!stdout(&out).contains("no T3 project"), "{}", stdout(&out));
-    e.stub.on("PATCH /v1/boards/guwen", &guwen);
+    e.stub.on("PATCH /v1/boards/handbook", &handbook);
 
     // 2. When the dispatcher persisted an active warning in state/dispatcher-warnings.json,
-    //    `board status --board guwen` (text + JSON) and `board status` show it.
+    //    `board status --board handbook` (text + JSON) and `board status` show it.
     let state_dir = e.home.join("state");
     std::fs::create_dir_all(&state_dir).unwrap();
     std::fs::write(
         state_dir.join("dispatcher-warnings.json"),
         serde_json::to_string(&json!({
             "boards": {
-                "guwen": {
+                "handbook": {
                     "at": "2026-12-22T10:00:00Z",
                     "device": "mac",
                     "kind": "missing_project",
-                    "message": format!("no T3 project for github.com/syz51/guwen on this device: add it under [projects] (or the board under [board_projects]) in {config_display}; board watch reads it within a minute"),
+                    "message": format!("no T3 project for github.com/acme/handbook on this device: add it under [projects] (or the board under [board_projects]) in {config_display}; board watch reads it within a minute"),
                     "trail_file": "state/device-holds.jsonl"
                 }
             }
@@ -7129,19 +7129,21 @@ fn board_update_autopilot_and_status_warn_on_missing_project_and_stay_quiet_when
     )
     .unwrap();
 
-    let status_out = e.run(&["status", "--board", "guwen"]);
+    let status_out = e.run(&["status", "--board", "handbook"]);
     assert!(status_out.status.success(), "{}", stderr(&status_out));
     let status_text = stdout(&status_out);
     assert!(
         status_text.contains("dispatcher warning:")
-            && status_text.contains("github.com/syz51/guwen")
+            && status_text.contains("github.com/acme/handbook")
             && status_text.contains(&config_display)
             && status_text.contains("since 2026-12-22T10:00:00+00:00")
             && status_text.contains("trail: state/device-holds.jsonl"),
         "{status_text}"
     );
-    let status_json: Value =
-        serde_json::from_str(&stdout(&e.run(&["status", "--board", "guwen", "--json"]))).unwrap();
+    let status_json: Value = serde_json::from_str(&stdout(
+        &e.run(&["status", "--board", "handbook", "--json"]),
+    ))
+    .unwrap();
     assert_eq!(status_json["dispatcher_warning"]["kind"], "missing_project");
     assert_eq!(
         status_json["dispatcher_warning"]["trail_file"],
@@ -7149,46 +7151,51 @@ fn board_update_autopilot_and_status_warn_on_missing_project_and_stay_quiet_when
     );
 
     // 3. With a valid [projects] path present on disk, neither command prints a warning.
-    let proj_dir = e.cwd.join("guwen-checkout");
+    let proj_dir = e.cwd.join("handbook-checkout");
     std::fs::create_dir_all(&proj_dir).unwrap();
     let base_config = std::fs::read_to_string(&config_path).unwrap();
     std::fs::write(
         &config_path,
         format!(
-            "{base_config}\n[projects]\n\"github.com/syz51/guwen\" = {:?}\n",
+            "{base_config}\n[projects]\n\"github.com/acme/handbook\" = {:?}\n",
             proj_dir
         ),
     )
     .unwrap();
 
-    let out = e.run(&["board", "update", "guwen", "--autopilot", "true"]);
+    let out = e.run(&["board", "update", "handbook", "--autopilot", "true"]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(
         !stdout(&out).contains("warning:") && !stdout(&out).contains("no T3 project"),
         "{}",
         stdout(&out)
     );
-    let status_out = e.run(&["status", "--board", "guwen"]);
+    let status_out = e.run(&["status", "--board", "handbook"]);
     assert!(status_out.status.success(), "{}", stderr(&status_out));
     assert!(
         !stdout(&status_out).contains("dispatcher warning"),
         "{}",
         stdout(&status_out)
     );
-    let status_json: Value =
-        serde_json::from_str(&stdout(&e.run(&["status", "--board", "guwen", "--json"]))).unwrap();
+    let status_json: Value = serde_json::from_str(&stdout(
+        &e.run(&["status", "--board", "handbook", "--json"]),
+    ))
+    .unwrap();
     assert!(status_json.get("dispatcher_warning").is_none());
 
     // 4. With [board_projects] present on disk instead of [projects], neither command warns.
     std::fs::write(
         &config_path,
-        format!("{base_config}\n[board_projects]\nguwen = {:?}\n", proj_dir),
+        format!(
+            "{base_config}\n[board_projects]\nhandbook = {:?}\n",
+            proj_dir
+        ),
     )
     .unwrap();
-    let out = e.run(&["board", "update", "guwen", "--autopilot", "true"]);
+    let out = e.run(&["board", "update", "handbook", "--autopilot", "true"]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(!stdout(&out).contains("warning:"), "{}", stdout(&out));
-    let status_out = e.run(&["status", "--board", "guwen"]);
+    let status_out = e.run(&["status", "--board", "handbook"]);
     assert!(status_out.status.success(), "{}", stderr(&status_out));
     assert!(
         !stdout(&status_out).contains("dispatcher warning"),
@@ -7197,21 +7204,21 @@ fn board_update_autopilot_and_status_warn_on_missing_project_and_stay_quiet_when
     );
 
     // 5. When [projects] points at a folder that does not exist on disk, `--autopilot true` warns.
-    let missing_dir = e.cwd.join("deleted-guwen");
+    let missing_dir = e.cwd.join("deleted-handbook");
     std::fs::write(
         &config_path,
         format!(
-            "{base_config}\n[projects]\n\"github.com/syz51/guwen\" = {:?}\n",
+            "{base_config}\n[projects]\n\"github.com/acme/handbook\" = {:?}\n",
             missing_dir
         ),
     )
     .unwrap();
-    let out = e.run(&["board", "update", "guwen", "--autopilot", "true"]);
+    let out = e.run(&["board", "update", "handbook", "--autopilot", "true"]);
     assert!(out.status.success(), "{}", stderr(&out));
     let text = stdout(&out);
     assert!(
         text.contains("warning: the project folder")
-            && text.contains("deleted-guwen")
+            && text.contains("deleted-handbook")
             && text.contains(&config_display),
         "{text}"
     );
@@ -8397,7 +8404,7 @@ fn add_and_update_accept_hyphen_prefixed_free_text_option_values() {
 #[test]
 fn board_update_deploy_mode_sends_field_and_renders_manual_deploy() {
     let e = env();
-    let mut updated = board_fixture("factory", &["github.com/syz51/t3code"]);
+    let mut updated = board_fixture("factory", &["github.com/acme/workbench"]);
     updated.deploy_mode = board_proto::DeployMode::Manual;
     e.stub.on("PATCH /v1/boards/factory", &updated);
 

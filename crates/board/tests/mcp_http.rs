@@ -1347,7 +1347,7 @@ esac
     std::fs::create_dir_all(&backup_repo).unwrap();
     let mut cfg2 = board::config::Config::default();
     cfg2.projects
-        .insert("github.com/syz51/pro-only-repo".into(), backup_repo);
+        .insert("github.com/acme/pro-only-repo".into(), backup_repo);
 
     let (_cfg1_tx, cfg1_rx) = tokio::sync::watch::channel(cfg1);
     let (_cfg2_tx, cfg2_rx) = tokio::sync::watch::channel(cfg2);

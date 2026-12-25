@@ -11283,8 +11283,8 @@ async fn git_cloneable_without_on_demand_feature_does_not_bypass_warm_repo_check
     t.register(WORKER, Some(REPO), None).await;
 
     let warm_repo = "github.com/syz51/agent-board";
-    let cold_verdict_repo = "github.com/syz51/kb-rag";
-    let cold_worker_repo = "github.com/syz51/other-repo";
+    let cold_verdict_repo = "github.com/acme/docs";
+    let cold_worker_repo = "github.com/acme/other-repo";
 
     // Off-autopilot board with a pending p1 proposal -> produces a `RunKind::Verdict`
     // candidate with `needs_local_repo = true`.
@@ -11293,8 +11293,8 @@ async fn git_cloneable_without_on_demand_feature_does_not_bypass_warm_repo_check
             "POST",
             "/v1/boards",
             Some(json!({
-                "slug": "kb-rag",
-                "title": "KB RAG",
+                "slug": "docs",
+                "title": "Docs",
                 "repos": [cold_verdict_repo],
                 "autopilot": false,
                 "verdict_judges": true,
@@ -11306,7 +11306,7 @@ async fn git_cloneable_without_on_demand_feature_does_not_bypass_warm_repo_check
         .task_with(
             WORKER,
             json!({
-                "board": "kb-rag",
+                "board": "docs",
                 "title": "Fix retrieval",
                 "body": "Proposal: fix retrieval",
                 "priority": "p1",
@@ -11452,7 +11452,7 @@ async fn git_cloneable_without_on_demand_feature_does_not_bypass_warm_repo_check
     .await;
     assert_eq!(s, 200, "{resp}");
     assert_eq!(resp["claimed"].as_array().unwrap().len(), 1);
-    assert_eq!(resp["claimed"][0]["board"], "kb-rag");
+    assert_eq!(resp["claimed"][0]["board"], "docs");
     assert_eq!(resp["claimed"][0]["run"]["kind"], "verdict");
 }
 
@@ -17315,7 +17315,7 @@ async fn triage_noop_backoff_cap_cross_device_trail_note_and_rearm() {
             Some(json!({
                 "about": "skills:sync",
                 "signature": "schedule:agent-skills-sync:pro",
-                "text": "Scheduled job failing (2x): com.syz51.agent-skills.sync\ndetails"
+                "text": "Scheduled job failing (2x): com.example.agent-skills.sync\ndetails"
             })),
         )
         .await;
@@ -17634,7 +17634,7 @@ async fn triage_noop_backoff_cap_cross_device_trail_note_and_rearm() {
         Some(json!({
             "about": "skills:sync",
             "signature": "schedule:agent-skills-sync:pro",
-            "text": "Scheduled job failing (3x): com.syz51.agent-skills.sync\nnew failure"
+            "text": "Scheduled job failing (3x): com.example.agent-skills.sync\nnew failure"
         })),
     )
     .await;
@@ -17683,7 +17683,7 @@ async fn triage_noop_backoff_cap_cross_device_trail_note_and_rearm() {
         Some(json!({
             "about": "skills:sync",
             "signature": "schedule:agent-skills-sync:pro",
-            "text": "Scheduled job failing (4x): com.syz51.agent-skills.sync\nstill failing"
+            "text": "Scheduled job failing (4x): com.example.agent-skills.sync\nstill failing"
         })),
     )
     .await;
