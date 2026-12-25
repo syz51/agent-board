@@ -7787,8 +7787,11 @@ async fn approved_accept_promotes_proposals_with_user_login_and_atomic_claim() {
     assert_eq!(ev["payload"]["priority"], "p1");
     assert_eq!(ev["payload"]["rank"], 1);
 
-    // Re-accepting an already accepted proposal is refused with 400 invalid_transition.
-    let (s, v) = t
+    // Re-accepting an already-accepted open proposal without claim succeeds idempotently,
+    // preserving version/ready_at while recording the Trail Rule audit event.
+    let version_before = promoted["version"].as_i64().unwrap();
+    let ready_at_before = promoted["ready_at"].clone();
+    let (s, reaccepted) = t
         .send(
             "POST",
             &path1,
@@ -7799,11 +7802,24 @@ async fn approved_accept_promotes_proposals_with_user_login_and_atomic_claim() {
             Some(json!({ "said": "accept again" })),
         )
         .await;
-    assert_eq!(
-        (s.as_u16(), v["code"].as_str()),
-        (400, Some("invalid_transition")),
-        "{v}"
-    );
+    assert_eq!(s.as_u16(), 200, "{reaccepted}");
+    assert_eq!(reaccepted["auto"], true);
+    assert_eq!(reaccepted["status"], "open");
+    assert_eq!(reaccepted["version"], version_before);
+    assert_eq!(reaccepted["ready_at"], ready_at_before);
+    let events = t
+        .ok("GET", "/v1/events?since=0&limit=1000", None, None)
+        .await;
+    let re_ev = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rfind(|e| e["type"] == "task_updated" && e["task"] == prop1)
+        .expect("idempotent task_updated audit event");
+    assert_eq!(re_ev["payload"]["approved"], "said");
+    assert_eq!(re_ev["payload"]["said"], "accept again");
+    assert_eq!(re_ev["payload"]["already_accepted"], true);
+    assert_eq!(re_ev["payload"]["fields"], json!([]));
 
     // Atomic claim rollback checks: every failed claim check leaves auto=false, priority, and
     // sibling ranks completely untouched.
@@ -8078,6 +8094,472 @@ async fn approved_accept_promotes_proposals_with_user_login_and_atomic_claim() {
     assert_eq!(claimed_ev["payload"]["approved"], "said");
     assert_eq!(claimed_ev["payload"]["said"], "just fix it now");
     assert_eq!(claimed_ev["payload"]["device"], "phone");
+}
+
+#[tokio::test]
+async fn approved_accept_handles_already_accepted_and_title_proposals_and_rejects_invalid_states() {
+    const REPO: &str = "github.com/acme/app";
+    let t = T::new();
+    t.register(A, Some(REPO), None).await;
+    t.register(B, Some(REPO), None).await;
+    t.board("factory", &[REPO]).await;
+    let user_bearer = format!("Bearer {}", t.user_token);
+    let headers_a = [
+        ("authorization", user_bearer.as_str()),
+        ("x-board-agent", A),
+    ];
+    let headers_b = [
+        ("authorization", user_bearer.as_str()),
+        ("x-board-agent", B),
+    ];
+
+    // 1. Already-accepted open proposal (`auto=true`, accepted by a verdict judge) with --claim
+    //    succeeds and claims the task atomically (regression for board-feedback-1745).
+    let prop_accepted_claim = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Proposal: already accepted before approved accept --claim",
+                "body": "Proposal: race between verdict judge and board approved accept --claim",
+                "priority": "p2",
+            }),
+        )
+        .await;
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{prop_accepted_claim}/notes"),
+        Some(B),
+        Some(json!({ "agent": B, "kind": "decision", "text": "verdict: accept" })),
+    )
+    .await;
+    assert!(
+        t.patch(B, &prop_accepted_claim, json!({ "auto": true }))
+            .await
+            .0
+            .is_success()
+    );
+    let p1_sibling = t
+        .task_with(
+            B,
+            json!({ "board": "factory", "title": "P1 sibling", "priority": "p1", "rank": 1 }),
+        )
+        .await;
+
+    // 1a. While A holds a doing task, --claim on the already-accepted proposal refuses atomically
+    //     (409 claim_refused, records refusal, and leaves priority/rank/sibling untouched).
+    let blocker_doing = t.task(A, "factory", "A busy doing task").await;
+    assert!(t.claim(A, &blocker_doing).await.0.is_success());
+    let (s, v) = t
+        .send(
+            "POST",
+            &format!("/v1/tasks/{prop_accepted_claim}/approved-accept"),
+            &headers_a,
+            Some(json!({
+                "said": "go ahead and fix it now",
+                "priority": "p1",
+                "rank_top": true,
+                "claim": true,
+            })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (409, Some("claim_refused")),
+        "{v}"
+    );
+    let unchanged = t.get_task(&prop_accepted_claim).await;
+    assert_eq!(unchanged["status"], "open");
+    assert_eq!(unchanged["auto"], true);
+    assert_eq!(unchanged["priority"], "p2");
+    assert!(unchanged["rank"].is_null());
+    assert_eq!(t.get_task(&p1_sibling).await["rank"], 1);
+    let refusal_count: i64 = t
+        .state
+        .db()
+        .read(t.state.now(), t.state.settings(), |cx| {
+            Ok(cx.db.query_row(
+                "SELECT COUNT(*) FROM claim_refusals WHERE task = ?1 AND agent = ?2 AND kind = 'refused'",
+                rusqlite::params![prop_accepted_claim.as_str(), A],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(refusal_count, 1);
+    assert!(t.done(A, &blocker_doing, check(0)).await.0.is_success());
+
+    // 1b. Without --claim, applying priority + rank_top on an already-accepted open proposal
+    //     succeeds, preserves ready_at, and records already_accepted=true without "auto" in fields.
+    let ready_at_before = t.get_task(&prop_accepted_claim).await["ready_at"].clone();
+    t.advance(TimeDelta::minutes(5));
+    let (s, promoted) = t
+        .send(
+            "POST",
+            &format!("/v1/tasks/{prop_accepted_claim}/approved-accept"),
+            &headers_a,
+            Some(json!({
+                "said": "make it p1 at top",
+                "priority": "p1",
+                "rank_top": true,
+            })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{promoted}");
+    assert_eq!(promoted["status"], "open");
+    assert_eq!(promoted["auto"], true);
+    assert_eq!(promoted["priority"], "p1");
+    assert_eq!(promoted["rank"], 1);
+    assert_eq!(promoted["ready_at"], ready_at_before);
+    assert_eq!(t.get_task(&p1_sibling).await["rank"], 2);
+    let events = t
+        .ok("GET", "/v1/events?since=0&limit=1000", None, None)
+        .await;
+    let upd_ev = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rfind(|e| e["type"] == "task_updated" && e["task"] == prop_accepted_claim)
+        .expect("task_updated for already-accepted priority/rank update");
+    assert_eq!(upd_ev["payload"]["already_accepted"], true);
+    assert_eq!(upd_ev["payload"]["fields"], json!(["priority", "rank"]));
+    assert_eq!(upd_ev["payload"]["approved"], "said");
+
+    // 1c. Now --claim on the already-accepted open proposal succeeds and claims it into doing.
+    let (s, claimed) = t
+        .send(
+            "POST",
+            &format!("/v1/tasks/{prop_accepted_claim}/approved-accept"),
+            &headers_a,
+            Some(json!({ "said": "please claim and fix it", "claim": true })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{claimed}");
+    assert_eq!(claimed["status"], "doing");
+    assert_eq!(claimed["owner"], A);
+    assert_eq!(claimed["auto"], true);
+    let events = t
+        .ok("GET", "/v1/events?since=0&limit=1000", None, None)
+        .await;
+    let claimed_ev = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rfind(|e| e["type"] == "task_claimed" && e["task"] == prop_accepted_claim)
+        .expect("task_claimed for already-accepted claim");
+    assert_eq!(claimed_ev["payload"]["already_accepted"], true);
+    assert_eq!(claimed_ev["payload"]["approved"], "said");
+    assert_eq!(claimed_ev["payload"]["said"], "please claim and fix it");
+
+    // 2. Non-open states of an already-accepted task are rejected with 400 invalid_transition:
+    //    - doing (owned by caller A)
+    let (s, v) = t
+        .send(
+            "POST",
+            &format!("/v1/tasks/{prop_accepted_claim}/approved-accept"),
+            &headers_a,
+            Some(json!({ "said": "accept while doing by self", "claim": true })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{v}"
+    );
+    assert!(
+        v["next"].as_str().unwrap_or("").contains("already own"),
+        "{v}"
+    );
+
+    //    - doing (owned by another agent A, called by B)
+    let (s, v) = t
+        .send(
+            "POST",
+            &format!("/v1/tasks/{prop_accepted_claim}/approved-accept"),
+            &headers_b,
+            Some(json!({ "said": "accept while doing by other", "claim": true })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{v}"
+    );
+    assert!(
+        v["next"]
+            .as_str()
+            .unwrap_or("")
+            .contains("board approved take"),
+        "{v}"
+    );
+
+    //    - review (already accepted)
+    assert!(
+        t.patch(A, &prop_accepted_claim, json!({ "status": "review" }))
+            .await
+            .0
+            .is_success()
+    );
+    let (s, v) = t
+        .send(
+            "POST",
+            &format!("/v1/tasks/{prop_accepted_claim}/approved-accept"),
+            &headers_a,
+            Some(json!({ "said": "accept while in review", "claim": true })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{v}"
+    );
+
+    //    - blocked (already accepted)
+    assert!(
+        t.patch(
+            A,
+            &prop_accepted_claim,
+            json!({ "status": "blocked", "blocked_reason": "waiting on review" }),
+        )
+        .await
+        .0
+        .is_success()
+    );
+    let (s, v) = t
+        .send(
+            "POST",
+            &format!("/v1/tasks/{prop_accepted_claim}/approved-accept"),
+            &headers_a,
+            Some(json!({ "said": "accept while blocked", "claim": true })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{v}"
+    );
+
+    //    - done (closed, already accepted)
+    assert!(
+        t.patch(A, &prop_accepted_claim, json!({ "status": "open" }),)
+            .await
+            .0
+            .is_success()
+    );
+    assert!(t.claim(A, &prop_accepted_claim).await.0.is_success());
+    assert!(
+        t.done(A, &prop_accepted_claim, check(0))
+            .await
+            .0
+            .is_success()
+    );
+    let (s, v) = t
+        .send(
+            "POST",
+            &format!("/v1/tasks/{prop_accepted_claim}/approved-accept"),
+            &headers_a,
+            Some(json!({ "said": "accept closed done", "claim": true })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{v}"
+    );
+
+    //    - dropped (closed, already accepted)
+    let dropped_accepted = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Proposal: accepted then dropped",
+                "body": "Proposal: will be accepted then dropped",
+            }),
+        )
+        .await;
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{dropped_accepted}/notes"),
+        Some(B),
+        Some(json!({ "agent": B, "kind": "decision", "text": "verdict: accept" })),
+    )
+    .await;
+    assert!(
+        t.patch(B, &dropped_accepted, json!({ "auto": true }))
+            .await
+            .0
+            .is_success()
+    );
+    assert!(
+        t.patch(
+            B,
+            &dropped_accepted,
+            json!({ "status": "dropped", "reason": "superseded" }),
+        )
+        .await
+        .0
+        .is_success()
+    );
+    let (s, v) = t
+        .send(
+            "POST",
+            &format!("/v1/tasks/{dropped_accepted}/approved-accept"),
+            &headers_a,
+            Some(json!({ "said": "accept closed dropped", "claim": true })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{v}"
+    );
+
+    // 3. Already-accepted open task whose body was rewritten (e.g. `"Proposal (accepted ...):"`)
+    //    succeeds both without and with --claim.
+    let rewritten = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Proposal: rewritten body after accept",
+                "body": "Proposal: original body",
+            }),
+        )
+        .await;
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{rewritten}/notes"),
+        Some(B),
+        Some(json!({ "agent": B, "kind": "decision", "text": "verdict: accept" })),
+    )
+    .await;
+    assert!(
+        t.patch(
+            B,
+            &rewritten,
+            json!({ "auto": true, "body": "Proposal (accepted by B): updated body" }),
+        )
+        .await
+        .0
+        .is_success()
+    );
+    let (s, ok_rewritten) = t
+        .send(
+            "POST",
+            &format!("/v1/tasks/{rewritten}/approved-accept"),
+            &headers_a,
+            Some(json!({ "said": "claim rewritten accepted task", "claim": true })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{ok_rewritten}");
+    assert_eq!(ok_rewritten["status"], "doing");
+    assert_eq!(ok_rewritten["owner"], A);
+    assert!(t.done(A, &rewritten, check(0)).await.0.is_success());
+
+    // 4. Open `auto=false` task whose title starts with `Proposal:` (body without prefix,
+    //    as in board-feedback-1756) succeeds and flips auto=true (both without and with --claim).
+    let title_prop = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Proposal: Allow standalone update without tunnel token",
+                "body": "Observed during rollout: standalone update fails without token.",
+                "auto": false,
+            }),
+        )
+        .await;
+    assert_eq!(t.get_task(&title_prop).await["auto"], false);
+    assert_eq!(t.get_task(&title_prop).await["proposal"], false);
+    let (s, promoted_title) = t
+        .send(
+            "POST",
+            &format!("/v1/tasks/{title_prop}/approved-accept"),
+            &headers_a,
+            Some(json!({ "said": "accept title proposal" })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{promoted_title}");
+    assert_eq!(promoted_title["auto"], true);
+    assert_eq!(promoted_title["status"], "open");
+
+    let title_prop_claim = t
+        .task_with(
+            A,
+            json!({
+                "board": "factory",
+                "title": "Proposal: Surface truncation metadata",
+                "body": "Follow-up scope for frontend drawer.",
+                "auto": false,
+            }),
+        )
+        .await;
+    let (s, claimed_title) = t
+        .send(
+            "POST",
+            &format!("/v1/tasks/{title_prop_claim}/approved-accept"),
+            &headers_a,
+            Some(json!({ "said": "accept and claim title proposal", "claim": true })),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200, "{claimed_title}");
+    assert_eq!(claimed_title["auto"], true);
+    assert_eq!(claimed_title["status"], "doing");
+    assert_eq!(claimed_title["owner"], A);
+    assert!(t.done(A, &title_prop_claim, check(0)).await.0.is_success());
+
+    // 5. Feedback items (even with auto=true) and ordinary auto=false tasks are still rejected.
+    let fb = t
+        .ok(
+            "POST",
+            "/v1/feedback",
+            Some(A),
+            Some(json!({ "about": "board", "text": "Proposal: friction report" })),
+        )
+        .await;
+    let fb_id = fb["task"]["id"].as_str().unwrap().to_owned();
+    assert!(
+        t.patch(A, &fb_id, json!({ "auto": true }))
+            .await
+            .0
+            .is_success()
+    );
+    let (s, v) = t
+        .send(
+            "POST",
+            &format!("/v1/tasks/{fb_id}/approved-accept"),
+            &headers_a,
+            Some(json!({ "said": "accept feedback item", "claim": true })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{v}"
+    );
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("feedback item"),
+        "{v}"
+    );
+
+    let ordinary = t.task(A, "factory", "Plain ordinary task").await;
+    assert_eq!(t.get_task(&ordinary).await["auto"], false);
+    let (s, v) = t
+        .send(
+            "POST",
+            &format!("/v1/tasks/{ordinary}/approved-accept"),
+            &headers_a,
+            Some(json!({ "said": "accept ordinary auto=false", "claim": true })),
+        )
+        .await;
+    assert_eq!(
+        (s.as_u16(), v["code"].as_str()),
+        (400, Some("invalid_transition")),
+        "{v}"
+    );
 }
 
 #[tokio::test]

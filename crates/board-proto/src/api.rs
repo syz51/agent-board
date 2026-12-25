@@ -1225,11 +1225,14 @@ pub struct ApprovedTaskTake {
     pub said: String,
 }
 
-/// `POST /v1/tasks/{id}/approved-accept` (user only): accepts/promotes a pending proposal
-/// for the calling registered agent when the user explicitly approved it in their own words.
-/// Flips `auto=true`, optionally updates `priority`, places at rank 1 in `(board, priority)`
-/// with `rank_top`, and atomically claims the task into `doing` with `claim`. Refuses tasks
-/// that are not pending proposals. The event records the calling agent, device and `said`.
+/// `POST /v1/tasks/{id}/approved-accept` (approver or user only): accepts/promotes a pending
+/// proposal for the calling registered agent when the user explicitly approved it in their own
+/// words. Flips `auto=true`, optionally updates `priority`, places at rank 1 in
+/// `(board, priority)` with `rank_top`, and atomically claims the task into `doing` with
+/// `claim`. Handles open already-accepted tasks (`auto=true`) idempotently (applying any
+/// requested `priority`, `rank_top`, or `claim`), and also accepts open `auto=false` tasks
+/// whose title carries the `Proposal:` prefix. Refuses closed, non-open, feedback, and
+/// ordinary non-proposal tasks. The event records the calling agent, device and `said`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApprovedProposalAccept {

@@ -2899,13 +2899,15 @@ pub(crate) fn validate_approved_accept(req: &ApprovedProposalAccept) -> Result<(
 }
 
 /// Accepts/promotes a pending proposal for `agent` when the user explicitly approved it in
-/// their own words (`POST /v1/tasks/{id}/approved-accept`). Refuses tasks that are not pending
-/// proposals (already accepted, non-proposal, or closed). When `req.claim` is set, enforces
-/// all standard claim checks (live owner, open ask, blockers, `not_before`, doing limit)
-/// atomically in the same transaction before writing any state so a refused claim leaves
-/// `auto`, `priority`, and `rank` unchanged. Records an immutable `task_updated` event (and
-/// `task_claimed` when claimed) carrying `approved: "said"`, `said`, `actor = agent`, and
-/// `device`.
+/// their own words (`POST /v1/tasks/{id}/approved-accept`). Also handles open already-accepted
+/// tasks (`auto=true`) idempotently (or claims them directly when `req.claim` is set) and open
+/// `auto=false` tasks whose title starts with `Proposal:`. Refuses closed, non-open, feedback,
+/// and ordinary non-proposal (`auto=false`) tasks. When `req.claim` is set, enforces all
+/// standard claim checks (live owner, open ask, blockers, `not_before`, `wait_for_device`,
+/// paused board, doing limit, parallel/pace limit) atomically in the same transaction before
+/// writing any state so a refused claim leaves `auto`, `priority`, and `rank` unchanged.
+/// Records an immutable `task_updated` event (and `task_claimed` when claimed) carrying
+/// `approved: "said"`, `said`, `actor = agent`, and `device`.
 pub(crate) fn approved_accept(
     cx: &mut Ctx<'_>,
     id: &TaskId,
@@ -2915,34 +2917,50 @@ pub(crate) fn approved_accept(
 ) -> Result<Task> {
     touch_agent(cx, agent)?;
     let task = get_task(cx, id)?;
-    if !task.proposal {
-        if task.status.is_closed() {
-            return Err(bad_transition(
+    if task.status.is_closed() {
+        return Err(bad_transition(
+            format!(
+                "{id} is {}, not a pending proposal",
+                status_str(task.status)
+            ),
+            format!("reopen it first (task_update {id} status=open) if it needs more work"),
+        ));
+    }
+    if task.feedback.is_some() {
+        return Err(bad_transition(
+            format!("{id} is a feedback item, not a pending proposal"),
+            format!(
+                "triage feedback items directly (task_update {id} or task_done {id}) rather \
+                 than using approved-accept"
+            ),
+        ));
+    }
+    if task.status != TaskStatus::Open {
+        let next = if task.status == TaskStatus::Doing {
+            if task.owner.as_ref() == Some(agent) {
+                format!("you already own {id} in doing; continue working on it directly")
+            } else {
                 format!(
-                    "{id} is {}, not a pending proposal",
-                    status_str(task.status)
-                ),
-                format!("reopen it first (task_update {id} status=open) if it needs more work"),
-            ));
-        }
-        if board_proto::is_proposal_body(&task.body) && task.feedback.is_none() && task.auto {
-            return Err(bad_transition(
-                format!("{id} is already accepted (auto=true), not a pending proposal"),
-                format!("use task_claim {id} or task_update {id} directly instead"),
-            ));
-        }
-        if task.status != TaskStatus::Open {
-            return Err(bad_transition(
-                format!(
-                    "{id} is {}, not an open pending proposal",
-                    status_str(task.status)
-                ),
-                format!(
-                    "move it to open first (task_update {id} status=open) if it is an unaccepted \
-                     proposal, or use `board approved take {id}` to take over a parked task"
-                ),
-            ));
-        }
+                    "{id} is already in doing; wait for its owner or use \
+                     `board approved take {id} --said \"<their words>\"` to take it over"
+                )
+            }
+        } else {
+            format!(
+                "move it to open first (task_update {id} status=open) if it is an unaccepted \
+                 proposal, or use `board approved take {id}` to take over a parked task"
+            )
+        };
+        return Err(bad_transition(
+            format!(
+                "{id} is {}, not an open pending proposal",
+                status_str(task.status)
+            ),
+            next,
+        ));
+    }
+    let title_proposal = board_proto::is_proposal_body(&task.title);
+    if !task.proposal && !task.auto && !title_proposal {
         return Err(bad_transition(
             format!("{id} is not a pending proposal"),
             format!("use task_update {id} or task_claim {id} directly for ordinary tasks"),
@@ -3008,9 +3026,13 @@ pub(crate) fn approved_accept(
         task.rank
     };
 
+    let already_accepted = task.auto;
     let now = cx.now_ms();
     let previous_owner = task.owner.clone();
-    let mut fields = vec!["auto"];
+    let mut fields = Vec::new();
+    if !already_accepted {
+        fields.push("auto");
+    }
     if priority != task.priority {
         fields.push("priority");
     }
@@ -3038,10 +3060,13 @@ pub(crate) fn approved_accept(
             crate::ops::leases::release_for_task_owner(cx, id, &task.board, prev, agent.as_str())?;
         }
         join_board(cx, &task.board, agent)?;
-    } else {
-        let unblocked_open = undone_blockers(cx, &task.blockers)?.is_empty();
+    } else if !already_accepted {
+        let unblocked_open =
+            task.wait_for_device.is_none() && undone_blockers(cx, &task.blockers)?.is_empty();
         let ready_at_ms: Option<i64> = if unblocked_open {
-            if let Some(nb) = task.not_before.filter(|&nb| nb.timestamp_millis() > now) {
+            if let Some(existing) = task.ready_at {
+                Some(existing.timestamp_millis())
+            } else if let Some(nb) = task.not_before.filter(|&nb| nb.timestamp_millis() > now) {
                 Some(nb.timestamp_millis())
             } else {
                 Some(now)
@@ -3054,6 +3079,12 @@ pub(crate) fn approved_accept(
              ready_at = ?4, version = version + 1, updated_at = ?5 WHERE id = ?1",
             params![id.as_str(), priority_str(priority), rank, ready_at_ms, now],
         )?;
+    } else if !fields.is_empty() {
+        cx.db.execute(
+            "UPDATE tasks SET priority = ?2, rank = ?3, cooled_at = NULL, \
+             version = version + 1, updated_at = ?4 WHERE id = ?1",
+            params![id.as_str(), priority_str(priority), rank, now],
+        )?;
     }
 
     let mut payload = serde_json::json!({
@@ -3062,6 +3093,9 @@ pub(crate) fn approved_accept(
         "approved": "said",
         "said": req.said,
     });
+    if already_accepted {
+        payload["already_accepted"] = serde_json::json!(true);
+    }
     if priority != task.priority {
         payload["priority"] = serde_json::json!(priority);
     }
@@ -3088,6 +3122,9 @@ pub(crate) fn approved_accept(
             "approved": "said",
             "said": req.said,
         });
+        if already_accepted {
+            claim_payload["already_accepted"] = serde_json::json!(true);
+        }
         if let Some(device) = device {
             claim_payload["device"] = device.as_str().into();
         }
