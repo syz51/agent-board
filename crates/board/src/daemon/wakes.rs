@@ -40,13 +40,13 @@ impl Seen {
     pub(super) fn needs_thread_check(
         &self,
         device: &DeviceName,
-        runner_source: AgentSource,
+        runner_source: Option<AgentSource>,
         interactive_source: Option<AgentSource>,
     ) -> bool {
         self.agent.state == AgentState::Ended
             && self.thread == ThreadCheck::NotAsked
             && &self.agent.device == device
-            && (self.agent.id.source() == runner_source
+            && (runner_source == Some(self.agent.id.source())
                 || interactive_source == Some(self.agent.id.source()))
     }
 }
@@ -104,7 +104,7 @@ impl Reach {
     pub(super) fn of(
         seen: &Seen,
         device: &DeviceName,
-        runner_source: AgentSource,
+        runner_source: Option<AgentSource>,
         interactive_source: Option<AgentSource>,
         full_until: Option<Timestamp>,
         now: Timestamp,
@@ -126,7 +126,7 @@ impl Reach {
     pub(super) fn alone(
         seen: &Seen,
         device: &DeviceName,
-        runner_source: AgentSource,
+        runner_source: Option<AgentSource>,
         interactive_source: Option<AgentSource>,
         now: Timestamp,
     ) -> Self {
@@ -134,7 +134,8 @@ impl Reach {
         if &agent.device != device {
             return Self::Never(Unreachable::Elsewhere);
         }
-        if agent.id.source() != runner_source && interactive_source != Some(agent.id.source()) {
+        if runner_source != Some(agent.id.source()) && interactive_source != Some(agent.id.source())
+        {
             return Self::Never(Unreachable::NotT3);
         }
         if seen.thread == ThreadCheck::Gone {
@@ -1220,17 +1221,11 @@ impl Daemon {
                         false
                     } else {
                         let local_thread_gone = if info.device == self.ctx.device
-                            && owner.source() == self.runner_source()
+                            && self.owns_agent_source(owner.source())
                         {
-                            let handle = RunHandle::new(self.runner.kind(), owner.native())
-                                .with_agent_id(owner.clone());
                             matches!(
-                                tokio::time::timeout(
-                                    self.timing.thread_check,
-                                    self.runner.status(&handle),
-                                )
-                                .await,
-                                Ok(Ok(status)) if !status.runnable
+                                self.agent_thread_status(owner, None).await,
+                                Ok(status) if !status.runnable
                             )
                         } else {
                             false
@@ -1739,15 +1734,15 @@ impl Daemon {
             && event.payload["fields"] == serde_json::json!(["coordinator"])
     }
 
-    /// `agent` when it is owned by this daemon's runner source and did not cause `event`.
-    /// Whether it is on this device and awake is checked when the wake-up is sent.
+    /// `agent` when it is owned by this daemon's runner or attached interactive host and did
+    /// not cause `event`. Whether it is on this device and awake is checked when the wake-up
+    /// is sent.
     pub(super) fn wakeable<'a>(
         &self,
         agent: Option<&'a AgentId>,
         event: &Event,
     ) -> Option<&'a AgentId> {
-        let source = self.runner_source();
-        agent.filter(|a| a.as_str() != event.actor && a.source() == source)
+        agent.filter(|a| a.as_str() != event.actor && self.owns_agent_source(a.source()))
     }
 
     /// Sends the queued wake-ups, one message per agent, after checking each again. The

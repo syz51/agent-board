@@ -9322,7 +9322,10 @@ async fn non_t3_runner_wakes_its_own_agents_verifies_unsure_wakes_and_ignores_t3
     let fake = FakeRunner::new("acp")
         .with_home(home)
         .with_clock(std::sync::Arc::new(at));
-    e.daemon = e.daemon.with_runner(fake.clone());
+    e.daemon = e
+        .daemon
+        .with_runner(fake.clone())
+        .with_interactive_host(None);
 
     let acp_agent = "antigravity:acp-run-1";
     let t3_agent = "t3:interactive-1";

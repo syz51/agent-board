@@ -484,9 +484,9 @@ pub struct DeviceLoad {
 /// Whether T3 thread enumeration should be attempted as a fallback when local
 /// `$BOARD_HOME/state/daemon.db` is absent.
 ///
-/// Returns `false` on ACP-only hosts (when `config.runners` explicitly excludes `"t3"`, or
-/// when no T3 binary, session, or running local server is configured or active),
-/// guaranteeing zero `t3` subprocess calls on ACP-only hosts.
+/// Returns `false` when `[interactive_host] kind = "none"`, when `config.runners` explicitly
+/// excludes `"t3"`, or when no T3 binary, session, or running local server is configured or
+/// active, guaranteeing zero `t3` subprocess calls on ACP-only / headless hosts.
 pub fn t3_fallback_active(config: &Config) -> bool {
     let cli_env = std::env::var_os(T3_CLI_ENV);
     let thread_env = std::env::var_os(T3_THREAD_ENV);
@@ -507,6 +507,9 @@ fn t3_fallback_active_with(
     t3_base_dir: Option<&Path>,
     pid_alive: &(dyn Fn(u32) -> bool + Send + Sync),
 ) -> bool {
+    if config.interactive_host_kind() == crate::config::InteractiveHostKind::None {
+        return false;
+    }
     let explicit_excludes_t3 =
         !config.runners.is_empty() && !config.runners.iter().any(|r| r.trim() == "t3");
     if explicit_excludes_t3 {
@@ -2116,6 +2119,23 @@ mod tests {
             None,
             Some(base),
             &dead_pid
+        ));
+
+        // Explicit [interactive_host] kind = "none" disables T3 fallback even when runners is
+        // default and server/t3_bin/env all exist.
+        let interactive_none = Config {
+            interactive_host: Some(crate::config::InteractiveHostConfig {
+                kind: crate::config::InteractiveHostKind::None,
+            }),
+            t3_bin: Some(PathBuf::from("/usr/local/bin/t3")),
+            ..Default::default()
+        };
+        assert!(!t3_fallback_active_with(
+            &interactive_none,
+            Some(OsStr::new("/usr/local/bin/t3")),
+            Some(OsStr::new("thr-1")),
+            Some(base),
+            &live_pid
         ));
 
         // Explicit ACP-only runners = ["acp"] disables T3 fallback even when server/t3_bin/env exist.

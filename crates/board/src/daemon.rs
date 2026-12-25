@@ -846,9 +846,19 @@ impl Daemon {
         self.runner.kind()
     }
 
-    /// The [`AgentSource`] owned by this daemon's active [`Runner`].
-    fn runner_source(&self) -> AgentSource {
-        runner_agent_source(self.runner.kind())
+    /// The [`AgentSource`] owned by this daemon's active [`Runner`], or `None` when no
+    /// LLM runner is configured ([`UnconfiguredRunner`], `kind() == "none"`).
+    pub(super) fn runner_source(&self) -> Option<AgentSource> {
+        match self.runner.kind() {
+            "none" => None,
+            kind => Some(runner_agent_source(kind)),
+        }
+    }
+
+    /// Whether `source` belongs to this daemon's active [`Runner`] or attached
+    /// [`InteractiveHost`].
+    pub(super) fn owns_agent_source(&self, source: AgentSource) -> bool {
+        self.runner_source() == Some(source) || self.matches_interactive_host_source(source)
     }
 
     /// The daemon's [`WorktreeManager`].
@@ -2023,9 +2033,7 @@ impl Daemon {
                 let (Some(ask), Some(asker)) = (event.payload["id"].as_i64(), asker) else {
                     return false;
                 };
-                if asker.source() == self.runner_source()
-                    || self.matches_interactive_host_source(asker.source())
-                {
+                if self.owns_agent_source(asker.source()) {
                     return false;
                 }
                 let check_gone = asker.source() != AgentSource::Dispatch;
