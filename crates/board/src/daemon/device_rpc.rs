@@ -20,10 +20,12 @@ use serde_json::{Value, json};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
+use tracing::instrument::WithSubscriber as _;
 
-use crate::client::{Client, is_endpoint_unsupported};
+use crate::client::{Client, is_endpoint_unsupported, is_unreachable};
 use crate::config::Config;
 use crate::daemon::Shutdown;
+use crate::daemon::reachability::{ReachabilityLoop, ServerReachability};
 use crate::t3::{self, T3Rpc};
 
 /// Maximum concurrent RPC handlers running on one device so bursts do not spawn excessive
@@ -51,22 +53,69 @@ pub fn spawn<T: T3Rpc + 'static>(
     device: DeviceName,
     config_rx: watch::Receiver<Config>,
     t3: T,
+    shutdown: Shutdown,
+) -> JoinHandle<()> {
+    spawn_with_reachability(
+        client,
+        device,
+        config_rx,
+        t3,
+        shutdown,
+        Arc::new(ServerReachability::new()),
+    )
+}
+
+/// Like [`spawn`], sharing `reachability` with the rest of `board watch` so unreachable
+/// failures deduplicate `WARN` logs and recover immediately when any loop reconnects.
+pub(crate) fn spawn_with_reachability<T: T3Rpc + 'static>(
+    client: Client,
+    device: DeviceName,
+    config_rx: watch::Receiver<Config>,
+    t3: T,
+    shutdown: Shutdown,
+    reachability: Arc<ServerReachability>,
+) -> JoinHandle<()> {
+    spawn_with_options(
+        client,
+        device,
+        config_rx,
+        t3,
+        shutdown,
+        reachability,
+        DEVICE_RPC_POLL_WAIT_SECS_DEFAULT,
+        ERROR_BACKOFF_FIRST,
+        ERROR_BACKOFF_MAX,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_with_options<T: T3Rpc + 'static>(
+    client: Client,
+    device: DeviceName,
+    config_rx: watch::Receiver<Config>,
+    t3: T,
     mut shutdown: Shutdown,
+    reachability: Arc<ServerReachability>,
+    poll_wait_secs: u64,
+    error_backoff_first: Duration,
+    error_backoff_max: Duration,
 ) -> JoinHandle<()> {
     let t3 = Arc::new(t3);
     let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_RPCS));
-    tokio::spawn(async move {
-        let mut backoff = ERROR_BACKOFF_FIRST;
+    tokio::spawn(
+        async move {
+        let mut backoff = error_backoff_first;
         let mut logged_unsupported = false;
         loop {
             let polled = tokio::select! {
                 () = shutdown.wait() => break,
-                res = client.poll_device_rpc(&device, DEVICE_RPC_POLL_WAIT_SECS_DEFAULT) => res,
+                res = client.poll_device_rpc(&device, poll_wait_secs) => res,
             };
             match polled {
                 Ok(calls) => {
-                    backoff = ERROR_BACKOFF_FIRST;
+                    backoff = error_backoff_first;
                     logged_unsupported = false;
+                    reachability.record_reachable(ReachabilityLoop::DeviceRpc, reachability.now());
                     for call in calls {
                         let client = client.clone();
                         let device = device.clone();
@@ -120,6 +169,8 @@ pub fn spawn<T: T3Rpc + 'static>(
                     }
                 }
                 Err(err) if is_endpoint_unsupported(&err) => {
+                    backoff = error_backoff_first;
+                    reachability.record_reachable(ReachabilityLoop::DeviceRpc, reachability.now());
                     if !logged_unsupported {
                         tracing::info!(
                             "board server does not expose /v1/devices/{device}/rpc/poll yet; \
@@ -132,17 +183,33 @@ pub fn spawn<T: T3Rpc + 'static>(
                         () = tokio::time::sleep(UNSUPPORTED_BACKOFF) => {}
                     }
                 }
+                Err(err) if is_unreachable(&err) => {
+                    let decision = reachability.record_unreachable_and_log(
+                        ReachabilityLoop::DeviceRpc,
+                        &err,
+                        reachability.now(),
+                        error_backoff_first,
+                    );
+                    backoff = error_backoff_first;
+                    tokio::select! {
+                        () = shutdown.wait() => break,
+                        () = reachability.wait_recovery_after(decision.recovery_gen) => {}
+                        () = tokio::time::sleep(decision.wait) => {}
+                    }
+                }
                 Err(err) => {
+                    reachability.clear_loop_backoff(ReachabilityLoop::DeviceRpc);
                     tracing::warn!("device RPC poll failed: {err:#}; retrying in {backoff:?}");
                     tokio::select! {
                         () = shutdown.wait() => break,
                         () = tokio::time::sleep(backoff) => {}
                     }
-                    backoff = (backoff * 2).min(ERROR_BACKOFF_MAX);
+                    backoff = (backoff * 2).min(error_backoff_max);
                 }
             }
         }
-    })
+    }
+    .with_current_subscriber())
 }
 
 /// Dispatches one polled [`DeviceRpcCall`] locally using `t3` and `config`.
@@ -958,5 +1025,158 @@ fi
             res.get("reply").is_none(),
             "must not return stale r1 reply for r2: {res}"
         );
+    }
+
+    #[tokio::test]
+    async fn device_rpc_deduplicates_unreachable_warns_and_keeps_server_error_warns() {
+        use crate::daemon::reachability::{ReachabilityPolicy, test_capture::LogCapture};
+        use axum::{Router, http::StatusCode, routing::get};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tracing::Level;
+
+        let dir = tempfile::tempdir().unwrap();
+        let t3 = fake_t3(dir.path(), "#!/bin/sh\nexit 0\n");
+        let device: DeviceName = "test-mac".parse().unwrap();
+        let (_cfg_tx, cfg_rx) = watch::channel(Config::default());
+
+        // 1. Unreachable closed port: burst emits 1 initial WARN, suppresses repeats to DEBUG,
+        //    and wakes immediately on shared recovery notification.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_url = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+
+        let policy = ReachabilityPolicy {
+            summary_every: Duration::from_secs(600),
+            max_backoff: Duration::from_secs(10),
+            event_stream_max_backoff: Duration::from_secs(10),
+        };
+        let reach = Arc::new(ServerReachability::with_policy(policy));
+        let (capture, subscriber) = LogCapture::new();
+        let (stopper, shutdown) = Shutdown::manual();
+        let client = Client::new(
+            &closed_url,
+            "tok".into(),
+            None,
+            Some(Duration::from_secs(2)),
+        )
+        .unwrap();
+
+        let handle = tracing::subscriber::with_default(subscriber, || {
+            spawn_with_options(
+                client,
+                device.clone(),
+                cfg_rx.clone(),
+                t3.clone(),
+                shutdown,
+                Arc::clone(&reach),
+                1,
+                Duration::from_millis(10),
+                Duration::from_millis(20),
+            )
+        });
+
+        // Wait until at least 3 suppressed DEBUG events have accumulated (exponential backoff:
+        // 10ms + 20ms + 40ms = ~70ms; next wait will be 80ms/160ms).
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while capture.count_level(Level::DEBUG) < 3 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for suppressed device_rpc unreachable failures: {:?}",
+                capture.events()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            capture.count_level(Level::WARN),
+            1,
+            "unreachable burst must emit only 1 initial WARN: {:?}",
+            capture.messages_at(Level::WARN)
+        );
+        assert!(reach.is_unreachable());
+
+        // Signal recovery from another loop: must emit INFO and wake the sleeping poll loop.
+        let debug_before_recovery = capture.count_level(Level::DEBUG);
+        let (rec_capture, rec_subscriber) = LogCapture::new();
+        tracing::subscriber::with_default(rec_subscriber, || {
+            assert!(reach.record_reachable(ReachabilityLoop::EventStream, reach.now()));
+        });
+        assert_eq!(rec_capture.count_level(Level::INFO), 1);
+
+        // Because the closed port is still closed, waking immediately causes a fresh initial
+        // WARN within well under the multi-second backoff!
+        let wake_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        while capture.count_level(Level::WARN) < 2 {
+            assert!(
+                tokio::time::Instant::now() < wake_deadline,
+                "device_rpc did not wake promptly after recovery (debug before={debug_before_recovery}, events={:?})",
+                capture.events()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        stopper.stop();
+        let _ = handle.await;
+
+        // 2. Non-unreachable HTTP 500 ServerError: every poll failure logs WARN without suppression.
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let app = Router::new().route(
+            "/v1/devices/{device}/rpc/poll",
+            get(move || {
+                let hits_srv = Arc::clone(&hits_srv);
+                async move {
+                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        axum::Json(serde_json::json!({
+                            "code": "internal",
+                            "message": "db offline"
+                        })),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let reach500 = Arc::new(ServerReachability::with_policy(policy));
+        let (capture500, subscriber500) = LogCapture::new();
+        let (stopper500, shutdown500) = Shutdown::manual();
+        let client500 = Client::new(
+            &format!("http://{addr}"),
+            "tok".into(),
+            None,
+            Some(Duration::from_secs(2)),
+        )
+        .unwrap();
+        let handle500 = tracing::subscriber::with_default(subscriber500, || {
+            spawn_with_options(
+                client500,
+                device,
+                cfg_rx,
+                t3,
+                shutdown500,
+                Arc::clone(&reach500),
+                1,
+                Duration::from_millis(10),
+                Duration::from_millis(10),
+            )
+        });
+        let deadline500 = tokio::time::Instant::now() + Duration::from_secs(2);
+        while capture500.count_level(Level::WARN) < 3 {
+            assert!(
+                tokio::time::Instant::now() < deadline500,
+                "HTTP 500 errors must continue logging WARN without suppression: hits={}, warns={:?}",
+                hits.load(Ordering::SeqCst),
+                capture500.messages_at(Level::WARN)
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!reach500.is_unreachable());
+        stopper500.stop();
+        let _ = handle500.await;
+        server_task.abort();
     }
 }
