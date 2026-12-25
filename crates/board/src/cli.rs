@@ -210,6 +210,24 @@ const JSON_SHAPES: &[(&str, &str)] = &[
         "host interrupt",
         "{session_id, interrupted, status, title?, host_kind?, device?}",
     ),
+    ("pr", "see each subcommand's --help"),
+    (
+        "pr watch",
+        "{pr_url, session_id, status, max_cycles, cycle_count, host_kind?, task_id?, ...}",
+    ),
+    ("pr unwatch", "{pr_url, stopped, watches: [...]}"),
+    (
+        "pr list",
+        "a JSON array of PR watch objects [{pr_url, session_id, status, cycle_count, max_cycles, pause_reason?, ...}]",
+    ),
+    (
+        "pr poll",
+        "{checked, woken, paused, stopped, filtered_bots, errors}",
+    ),
+    (
+        "pr notify",
+        "{checked, woken, paused, stopped, filtered_bots, errors}",
+    ),
 ];
 
 /// Commands that print no JSON and ignore `--json`, with their subcommands.
@@ -757,6 +775,8 @@ pub enum Command {
     Device(DeviceCommand),
     /// Layer-3-agnostic interactive host commands (local or remote via --device).
     Host(crate::host_cli::HostArgs),
+    /// Layer-4 PR watch reactor commands (`watch`, `unwatch`, `list`, `poll`, `notify`).
+    Pr(crate::pr_cli::PrArgs),
     /// List active devices in the fleet registry with live status, capacity, role, and taints.
     Devices,
     /// List unified runs (managed and interactive) across all devices.
@@ -2327,6 +2347,9 @@ pub async fn run(cli: Cli) -> i32 {
         Command::Host(args) => {
             return crate::host_cli::run_cli(args, cli.json).await;
         }
+        Command::Pr(args) => {
+            return crate::pr_cli::run_cli(args, cli.json).await;
+        }
         _ => {}
     }
     let code = match dispatch(cli).await {
@@ -3074,7 +3097,8 @@ async fn dispatch(cli: Cli) -> Result<()> {
         | Command::McpHttp { .. }
         | Command::Serve { .. }
         | Command::Admin(_)
-        | Command::Host(_) => {
+        | Command::Host(_)
+        | Command::Pr(_) => {
             unreachable!("handled in run")
         }
     };

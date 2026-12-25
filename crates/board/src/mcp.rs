@@ -902,6 +902,30 @@ const TOOLS: &[ToolSpec] = &[
         ),
         params: || vec![("board", board_arg("Board slug."), false)],
     },
+    ToolSpec {
+        name: "pr_watch",
+        description: ToolDescription::Static(
+            "Watch, unwatch, or list PR watches (wakes your interactive session on CI, reviews, conflicts, merge, or close with cycle cap, bot filter, and human push takeover pause).",
+        ),
+        params: || {
+            vec![
+                (
+                    "action",
+                    one_of(&["watch", "unwatch", "list"], "Default: watch."),
+                    false,
+                ),
+                ("pr_url", s("GitHub PR URL.", 500), false),
+                ("session_id", s("Session id (default: yours).", 256), false),
+                ("task", task_arg("Linked task id."), false),
+                (
+                    "max_cycles",
+                    json!({"type": "integer", "minimum": 1, "maximum": crate::pr_watch::MAX_PR_WATCH_CYCLES_LIMIT, "description": "Cycle cap (default 3)."}),
+                    false,
+                ),
+                ("resume", b("Resume and reset cycles."), false),
+            ]
+        },
+    },
 ];
 
 fn tool(spec: &ToolSpec) -> Tool {
@@ -1434,6 +1458,57 @@ impl BoardMcp {
                 let a: JoinArgs = parse(name, args)?;
                 ops::join(&ctx, a.board).await?
             }
+            "pr_watch" => {
+                let a: PrWatchArgs = parse(name, args)?;
+                let action = a.action.as_deref().unwrap_or("watch");
+                let session = a
+                    .session_id
+                    .or_else(|| ctx.client.agent().map(|id| id.native().to_owned()));
+                let db = crate::local_db::LocalDb::open_for_home(&ctx.home)?;
+                let host = crate::interactive_host::resolve_local_host(&ctx.config);
+                let gh = crate::gh::GhCli::locate();
+                let cmd = match action {
+                    "watch" => {
+                        let pr_url = a.pr_url.ok_or_else(|| {
+                            anyhow::anyhow!("pr_watch action=watch requires pr_url")
+                        })?;
+                        crate::pr_cli::PrCommand::Watch {
+                            pr_url,
+                            session,
+                            project: None,
+                            task: a.task,
+                            max_cycles: a.max_cycles,
+                            ignore_bots: Vec::new(),
+                            resume: a.resume,
+                            no_initial_fetch: false,
+                        }
+                    }
+                    "unwatch" => {
+                        let pr_url = a.pr_url.ok_or_else(|| {
+                            anyhow::anyhow!("pr_watch action=unwatch requires pr_url")
+                        })?;
+                        crate::pr_cli::PrCommand::Unwatch { pr_url, session }
+                    }
+                    "list" => crate::pr_cli::PrCommand::List {
+                        all: false,
+                        session,
+                    },
+                    other => anyhow::bail!(
+                        "invalid pr_watch action {other:?}; expected watch, unwatch, or list"
+                    ),
+                };
+                crate::pr_cli::execute_local(
+                    &ctx.home,
+                    &db,
+                    host.as_deref(),
+                    &gh,
+                    &ctx.config,
+                    cmd,
+                    chrono::Utc::now(),
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+            }
             other => anyhow::bail!("unknown tool {other:?}; see tools/list"),
         };
         Ok(out.text)
@@ -1802,6 +1877,18 @@ struct AskIdArgs {
     id: i64,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrWatchArgs {
+    action: Option<String>,
+    pr_url: Option<String>,
+    session_id: Option<String>,
+    task: Option<TaskId>,
+    max_cycles: Option<u32>,
+    #[serde(default)]
+    resume: bool,
+}
+
 impl ServerHandler for BoardMcp {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
@@ -1872,6 +1959,7 @@ mod tests {
                 "feedback",
                 "feedback_resolve",
                 "board_join",
+                "pr_watch",
             ]
         );
         for tool in &tools {
@@ -1947,7 +2035,7 @@ mod tests {
         let instructions = INSTRUCTIONS.chars().count();
         assert!(instructions < 1_580, "instructions: {instructions}");
         let schemas = serde_json::to_string(&tools).unwrap().chars().count();
-        assert!(schemas < 19_500, "tool list: {schemas}");
+        assert!(schemas < 20_500, "tool list: {schemas}");
         // `kind` is a parameter, which every reader shows: no text asks to repeat it.
         for tool in &tools {
             let text = tool.description.as_deref().unwrap_or_default();
@@ -2151,6 +2239,7 @@ mod tests {
             "feedback" => parse::<FeedbackArgs>(tool, args).map(drop),
             "feedback_resolve" => parse::<ResolveArgs>(tool, args).map(drop),
             "board_join" => parse::<JoinArgs>(tool, args).map(drop),
+            "pr_watch" => parse::<PrWatchArgs>(tool, args).map(drop),
             other => panic!("no argument type for {other}"),
         }
     }

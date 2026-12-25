@@ -110,10 +110,87 @@ pub enum Updated {
     Conflict,
 }
 
+/// One review submitted on a pull request, extracted from `gh pr view --json reviews`
+/// (or a `sai` GitHub webhook payload).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PrReviewItem {
+    pub id: String,
+    pub author_login: String,
+    #[serde(default)]
+    pub author_is_bot: bool,
+    pub state: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submitted_at: Option<String>,
+}
+
+/// One issue/PR comment extracted from `gh pr view --json comments` (or webhook).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PrCommentItem {
+    pub id: String,
+    pub author_login: String,
+    #[serde(default)]
+    pub author_is_bot: bool,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+}
+
+/// Latest commit metadata on the PR head branch (used to distinguish base-branch update
+/// merges from direct human push takeovers).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PrHeadCommit {
+    pub oid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_login: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_name: Option<String>,
+    #[serde(default)]
+    pub message_headline: String,
+    #[serde(default)]
+    pub is_merge_commit: bool,
+}
+
+/// Full pull request observation used by the Layer-4 PR watch reactor (`board pr watch`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrWatchSnapshot {
+    pub pr: PullRequest,
+    pub reviews: Vec<PrReviewItem>,
+    pub comments: Vec<PrCommentItem>,
+    pub head_commit: Option<PrHeadCommit>,
+}
+
+impl PrWatchSnapshot {
+    pub fn from_pull_request(pr: PullRequest) -> Self {
+        Self {
+            pr,
+            reviews: Vec::new(),
+            comments: Vec::new(),
+            head_commit: None,
+        }
+    }
+}
+
 /// The pull request commands the dispatcher needs. Each runs in `project`, a checkout of
 /// the repository, and names the pull request by its URL.
 pub trait Gh: Send + Sync {
     fn view<'a>(&'a self, project: &'a Path, pr: &'a str) -> BoxFuture<'a, Result<PullRequest>>;
+
+    /// Reads an enriched pull request snapshot (including reviews, comments, and latest head
+    /// commit metadata) for the Layer-4 PR watch reactor. Defaults to [`Self::view`] with
+    /// empty reviews/comments so existing test mocks continue working unchanged.
+    fn watch_snapshot<'a>(
+        &'a self,
+        project: &'a Path,
+        pr: &'a str,
+    ) -> BoxFuture<'a, Result<PrWatchSnapshot>> {
+        Box::pin(async move {
+            let pr = self.view(project, pr).await?;
+            Ok(PrWatchSnapshot::from_pull_request(pr))
+        })
+    }
 
     /// Marks a draft pull request ready for review (`gh pr ready`).
     fn ready<'a>(&'a self, project: &'a Path, pr: &'a str) -> BoxFuture<'a, Result<()>>;
@@ -176,6 +253,8 @@ pub trait Gh: Send + Sync {
 
 /// The fields [`parse_pull_request`] reads.
 const VIEW_FIELDS: &str = "url,state,isDraft,baseRefName,headRefName,headRefOid,isCrossRepository,mergeCommit,mergeStateStatus,mergeable,reviewDecision,statusCheckRollup";
+/// The fields [`parse_pr_watch_snapshot`] reads for Layer-4 PR watching.
+const WATCH_VIEW_FIELDS: &str = "url,state,isDraft,baseRefName,headRefName,headRefOid,isCrossRepository,mergeCommit,mergeStateStatus,mergeable,reviewDecision,statusCheckRollup,reviews,comments,commits";
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -401,62 +480,84 @@ impl GhCli {
         let value: Value = serde_json::from_str(&stdout).context("gh api compare JSON")?;
         Ok(parse_compare_ahead_by(&value)? > 0)
     }
+
+    async fn view_with_fields(
+        &self,
+        project: &Path,
+        pr: &str,
+        fields: &str,
+    ) -> Result<(Value, PullRequest)> {
+        let mut attempt = 0usize;
+        let (value, mut parsed, all_failed_are_actions) = loop {
+            let (ok, stdout, stderr) = self
+                .run(project, &["pr", "view", pr, "--json", fields])
+                .await?;
+            if !ok {
+                bail!("gh pr view failed: {}", stderr.trim());
+            }
+            let value: Value = serde_json::from_str(&stdout).context("gh pr view --json")?;
+            let empty = BTreeSet::new();
+            let (parsed, all_failed_are_actions) = parse_pull_request_classified(&value, &empty)?;
+            if parsed.state == PrState::Open
+                && !parsed.draft
+                && parsed.merge_state == MergeState::Unknown
+                && attempt < UNKNOWN_MERGEABLE_RETRIES
+            {
+                attempt += 1;
+                if !self.unknown_retry_delay.is_zero() {
+                    tokio::time::sleep(self.unknown_retry_delay).await;
+                }
+                continue;
+            }
+            break (value, parsed, all_failed_are_actions);
+        };
+        if parsed.state == PrState::Open && all_failed_are_actions {
+            let skipped = self
+                .billing_skipped_jobs(project, &parsed.url, &parsed.head_oid)
+                .await?;
+            if !skipped.is_empty() {
+                let pr_repo = repo_of(&parsed.url);
+                let classified =
+                    classify_checks(&value["statusCheckRollup"], pr_repo.as_deref(), &skipped);
+                parsed.checks = classified.checks;
+                parsed.passed_checks = classified.passed_checks;
+                parsed.billing_refused_checks = classified.billing_refused_checks;
+                if matches!(parsed.merge_state, MergeState::Clean | MergeState::Unknown)
+                    && self
+                        .base_is_ahead_of_head(
+                            project,
+                            &parsed.url,
+                            &parsed.head_oid,
+                            &parsed.base_ref,
+                        )
+                        .await?
+                {
+                    parsed.merge_state = MergeState::Behind;
+                }
+            }
+        }
+        Ok((value, parsed))
+    }
 }
 
 impl Gh for GhCli {
     fn view<'a>(&'a self, project: &'a Path, pr: &'a str) -> BoxFuture<'a, Result<PullRequest>> {
         Box::pin(async move {
-            let mut attempt = 0usize;
-            let (value, mut parsed, all_failed_are_actions) = loop {
-                let (ok, stdout, stderr) = self
-                    .run(project, &["pr", "view", pr, "--json", VIEW_FIELDS])
-                    .await?;
-                if !ok {
-                    bail!("gh pr view failed: {}", stderr.trim());
-                }
-                let value: Value = serde_json::from_str(&stdout).context("gh pr view --json")?;
-                let empty = BTreeSet::new();
-                let (parsed, all_failed_are_actions) =
-                    parse_pull_request_classified(&value, &empty)?;
-                if parsed.state == PrState::Open
-                    && !parsed.draft
-                    && parsed.merge_state == MergeState::Unknown
-                    && attempt < UNKNOWN_MERGEABLE_RETRIES
-                {
-                    attempt += 1;
-                    if !self.unknown_retry_delay.is_zero() {
-                        tokio::time::sleep(self.unknown_retry_delay).await;
-                    }
-                    continue;
-                }
-                break (value, parsed, all_failed_are_actions);
-            };
-            if parsed.state == PrState::Open && all_failed_are_actions {
-                let skipped = self
-                    .billing_skipped_jobs(project, &parsed.url, &parsed.head_oid)
-                    .await?;
-                if !skipped.is_empty() {
-                    let pr_repo = repo_of(&parsed.url);
-                    let classified =
-                        classify_checks(&value["statusCheckRollup"], pr_repo.as_deref(), &skipped);
-                    parsed.checks = classified.checks;
-                    parsed.passed_checks = classified.passed_checks;
-                    parsed.billing_refused_checks = classified.billing_refused_checks;
-                    if matches!(parsed.merge_state, MergeState::Clean | MergeState::Unknown)
-                        && self
-                            .base_is_ahead_of_head(
-                                project,
-                                &parsed.url,
-                                &parsed.head_oid,
-                                &parsed.base_ref,
-                            )
-                            .await?
-                    {
-                        parsed.merge_state = MergeState::Behind;
-                    }
-                }
-            }
+            let (_value, parsed) = self.view_with_fields(project, pr, VIEW_FIELDS).await?;
             Ok(parsed)
+        })
+    }
+
+    fn watch_snapshot<'a>(
+        &'a self,
+        project: &'a Path,
+        pr: &'a str,
+    ) -> BoxFuture<'a, Result<PrWatchSnapshot>> {
+        Box::pin(async move {
+            let (value, pr_parsed) = self
+                .view_with_fields(project, pr, WATCH_VIEW_FIELDS)
+                .await?;
+            Ok(parse_pr_watch_extras(&value, pr_parsed))
         })
     }
 
@@ -806,6 +907,126 @@ fn repo_parts(pr: &str) -> Option<(&str, &str, &str)> {
 pub fn parse_pull_request(value: &Value) -> Result<PullRequest> {
     let empty = BTreeSet::new();
     Ok(parse_pull_request_classified(value, &empty)?.0)
+}
+
+/// Parses `gh pr view --json <WATCH_VIEW_FIELDS>` output into a [`PrWatchSnapshot`].
+pub fn parse_pr_watch_snapshot(value: &Value) -> Result<PrWatchSnapshot> {
+    let pr = parse_pull_request(value)?;
+    Ok(parse_pr_watch_extras(value, pr))
+}
+
+fn parse_pr_watch_extras(value: &Value, pr: PullRequest) -> PrWatchSnapshot {
+    let reviews = value["reviews"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| {
+            let author = &r["author"];
+            let login = author["login"].as_str().unwrap_or_default().trim();
+            if login.is_empty() {
+                return None;
+            }
+            let author_is_bot = author["__typename"].as_str() == Some("Bot")
+                || author["is_bot"].as_bool().unwrap_or(false)
+                || author["type"].as_str() == Some("Bot");
+            let state = r["state"].as_str().unwrap_or("COMMENTED").to_owned();
+            let body = r["body"].as_str().unwrap_or_default().to_owned();
+            let submitted_at = r["submittedAt"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let id = r["id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    format!(
+                        "review:{}:{}:{}",
+                        login,
+                        state,
+                        submitted_at.as_deref().unwrap_or("")
+                    )
+                });
+            Some(PrReviewItem {
+                id,
+                author_login: login.to_owned(),
+                author_is_bot,
+                state,
+                body,
+                submitted_at,
+            })
+        })
+        .collect();
+
+    let comments = value["comments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| {
+            let author = &c["author"];
+            let login = author["login"].as_str().unwrap_or_default().trim();
+            if login.is_empty() {
+                return None;
+            }
+            let author_is_bot = author["__typename"].as_str() == Some("Bot")
+                || author["is_bot"].as_bool().unwrap_or(false)
+                || author["type"].as_str() == Some("Bot");
+            let body = c["body"].as_str().unwrap_or_default().to_owned();
+            let created_at = c["createdAt"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let id = c["id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    format!("comment:{}:{}", login, created_at.as_deref().unwrap_or(""))
+                });
+            Some(PrCommentItem {
+                id,
+                author_login: login.to_owned(),
+                author_is_bot,
+                body,
+                created_at,
+            })
+        })
+        .collect();
+
+    let head_commit = value["commits"]
+        .as_array()
+        .and_then(|arr| arr.last())
+        .and_then(|c| {
+            let oid = c["oid"].as_str().filter(|s| !s.is_empty())?.to_owned();
+            let first_author = c["authors"].as_array().and_then(|a| a.first());
+            let author_login = first_author
+                .and_then(|a| a["login"].as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let author_name = first_author
+                .and_then(|a| a["name"].as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let message_headline = c["messageHeadline"].as_str().unwrap_or_default().to_owned();
+            let is_merge_commit = message_headline.starts_with("Merge branch '")
+                || message_headline.starts_with("Merge remote-tracking branch '")
+                || message_headline.starts_with("Merge pull request #")
+                || author_login.as_deref() == Some("web-flow");
+            Some(PrHeadCommit {
+                oid,
+                author_login,
+                author_name,
+                message_headline,
+                is_merge_commit,
+            })
+        });
+
+    PrWatchSnapshot {
+        pr,
+        reviews,
+        comments,
+        head_commit,
+    }
 }
 
 /// The pull request in `gh pr view --json` output, resolving any GitHub Actions jobs in

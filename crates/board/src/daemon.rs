@@ -457,6 +457,9 @@ pub struct Daemon {
     antigravity_cli_timeout: Duration,
     /// The date of the newest reading taken from T3 Code's file.
     usage_snapshot_at: Option<Timestamp>,
+    /// Tracks usage window rollovers to nudge rate-limited interactive sessions via
+    /// [`InteractiveHost::wake`] (`usage_pace` quota-reset auto-resume).
+    quota_watcher: crate::quota_resume::QuotaResetWatcher,
     /// Whether this device's dispatch agent is registered since the daemon started.
     dispatch_registered: bool,
     /// When this daemon last claimed or renewed each board's lease as its dispatch agent.
@@ -642,6 +645,7 @@ impl Daemon {
             antigravity_usage_failures: 0,
             antigravity_cli_timeout: crate::usage::ANTIGRAVITY_CLI_TIMEOUT,
             usage_snapshot_at: None,
+            quota_watcher: crate::quota_resume::QuotaResetWatcher::new(),
             dispatch_registered: false,
             dispatch_renewed: BTreeMap::new(),
             default_run_limit: None,
@@ -1508,6 +1512,9 @@ impl Daemon {
         self.boards = boards.iter().map(|b| (b.slug.clone(), b.clone())).collect();
         self.reconcile_paused_boards(&boards, now).await;
         self.refresh_usage(now).await;
+        if let Err(err) = self.check_quota_auto_resume(now).await {
+            tracing::warn!("quota auto-resume check: {err:#}");
+        }
 
         if self.is_pull_mode()
             && Box::pin(self.reconcile_pull(&boards, now, reconcile_deadline)).await?
@@ -1721,6 +1728,9 @@ impl Daemon {
         self.reconcile_local_t3_agents_budgeted(now, reconcile_deadline, true)
             .await;
         self.reconcile_local_antigravity_agents(now).await;
+        if let Err(err) = self.poll_pr_watches(now).await {
+            tracing::warn!("polling PR watches: {err:#}");
+        }
         self.sync_resource_ledger(now);
         self.save_at(now)
     }
@@ -2442,11 +2452,12 @@ pub async fn run(home: Home, once: bool) -> Result<()> {
         (None, None, None)
     } else {
         let (tx, rx) = tokio::sync::watch::channel(ctx.config.clone());
-        let task = device_rpc::spawn_with_reachability(
+        let task = device_rpc::spawn_with_reachability_and_home(
             ctx.client.clone(),
             ctx.device.clone(),
             rx.clone(),
             interactive_host.clone(),
+            ctx.home.clone(),
             shutdown.clone(),
             Arc::clone(&reachability),
         );

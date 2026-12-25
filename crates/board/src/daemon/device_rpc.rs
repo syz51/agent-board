@@ -24,13 +24,16 @@ use tokio::time::Instant;
 use tracing::instrument::WithSubscriber as _;
 
 use crate::client::{Client, is_endpoint_unsupported, is_unreachable};
-use crate::config::Config;
+use crate::config::{Config, Home};
 use crate::daemon::Shutdown;
 use crate::daemon::reachability::{ReachabilityLoop, ServerReachability};
+use crate::gh::GhCli;
 use crate::interactive_host::{
     InteractiveHost, LaunchOptions, NO_INTERACTIVE_HOST_ERROR, SessionDetail, format_agent_id,
     host_info,
 };
+use crate::local_db::LocalDb;
+use crate::pr_cli::{PrCommand, execute_local as execute_pr_local};
 use crate::t3::SendMode;
 
 /// Maximum concurrent RPC handlers running on one device so bursts do not spawn excessive
@@ -85,6 +88,31 @@ pub(crate) fn spawn_with_reachability(
         device,
         config_rx,
         host,
+        Home::from_env().ok(),
+        shutdown,
+        reachability,
+        DEVICE_RPC_POLL_WAIT_SECS_DEFAULT,
+        ERROR_BACKOFF_FIRST,
+        ERROR_BACKOFF_MAX,
+    )
+}
+
+/// Like [`spawn_with_reachability`] with an explicit `$BOARD_HOME` for local `pr.*` RPC state.
+pub(crate) fn spawn_with_reachability_and_home(
+    client: Client,
+    device: DeviceName,
+    config_rx: watch::Receiver<Config>,
+    host: Option<Arc<dyn InteractiveHost>>,
+    home: Home,
+    shutdown: Shutdown,
+    reachability: Arc<ServerReachability>,
+) -> JoinHandle<()> {
+    spawn_with_options(
+        client,
+        device,
+        config_rx,
+        host,
+        Some(home),
         shutdown,
         reachability,
         DEVICE_RPC_POLL_WAIT_SECS_DEFAULT,
@@ -99,6 +127,7 @@ fn spawn_with_options(
     device: DeviceName,
     config_rx: watch::Receiver<Config>,
     host: Option<Arc<dyn InteractiveHost>>,
+    home: Option<Home>,
     mut shutdown: Shutdown,
     reachability: Arc<ServerReachability>,
     poll_wait_secs: u64,
@@ -125,6 +154,7 @@ fn spawn_with_options(
                         let device = device.clone();
                         let config_rx = config_rx.clone();
                         let host = host.clone();
+                        let home = home.clone();
                         let permits = Arc::clone(&permits);
                         // Start the per-RPC deadline immediately when polled so queued
                         // mutating RPCs cannot run after the server has already timed out.
@@ -154,6 +184,7 @@ fn spawn_with_options(
                                     &cfg,
                                     &call,
                                     Some((&client, &device)),
+                                    home.as_ref(),
                                 ),
                             )
                             .await
@@ -227,7 +258,18 @@ pub async fn handle_call(
     config: &Config,
     call: &DeviceRpcCall,
 ) -> DeviceRpcReply {
-    handle_call_with_client(host, config, call, None).await
+    handle_call_with_client(host, config, call, None, None).await
+}
+
+/// Dispatches one polled [`DeviceRpcCall`] locally with an explicit `$BOARD_HOME` (used by
+/// `pr.*` RPCs in tests and the daemon).
+pub async fn handle_call_with_home(
+    host: Option<&dyn InteractiveHost>,
+    config: &Config,
+    call: &DeviceRpcCall,
+    home: &Home,
+) -> DeviceRpcReply {
+    handle_call_with_client(host, config, call, None, Some(home)).await
 }
 
 fn require_host(host: Option<&dyn InteractiveHost>) -> Result<&dyn InteractiveHost> {
@@ -240,6 +282,7 @@ async fn handle_call_with_client(
     config: &Config,
     call: &DeviceRpcCall,
     report_target: Option<(&Client, &DeviceName)>,
+    home: Option<&Home>,
 ) -> DeviceRpcReply {
     let outcome = match call.method.as_str() {
         "host.info" => handle_host_info(host, config).await,
@@ -271,6 +314,9 @@ async fn handle_call_with_client(
             Err(err) => Err(err),
         },
         "host.report_now" => handle_host_report_now(config, report_target).await,
+        "pr.watch" | "pr.unwatch" | "pr.list" | "pr.poll" | "pr.webhook" => {
+            handle_pr_rpc(host, config, home, &call.method, call.params.clone()).await
+        }
         other => Err(anyhow::anyhow!("unknown device RPC method {other:?}")),
     };
     match outcome {
@@ -286,6 +332,102 @@ async fn handle_call_with_client(
 async fn handle_host_info(host: Option<&dyn InteractiveHost>, config: &Config) -> Result<Value> {
     let info = host_info(host, config).await;
     Ok(serde_json::to_value(info)?)
+}
+
+#[allow(clippy::disallowed_methods)] // device RPC boundary timestamp
+async fn handle_pr_rpc(
+    host: Option<&dyn InteractiveHost>,
+    config: &Config,
+    explicit_home: Option<&Home>,
+    method: &str,
+    params: Value,
+) -> Result<Value> {
+    let owned_home;
+    let home = match explicit_home {
+        Some(h) => h,
+        None => {
+            owned_home = Home::from_env()?;
+            &owned_home
+        }
+    };
+    let db = LocalDb::open_for_home(home)?;
+    let gh = GhCli::locate();
+    let now = chrono::Utc::now();
+    let cmd = match method {
+        "pr.watch" => {
+            let pr_url = params["pr_url"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("pr.watch requires pr_url"))?
+                .to_owned();
+            let session = params["session_id"]
+                .as_str()
+                .or_else(|| params["session"].as_str())
+                .map(str::to_owned);
+            let project = params["project"].as_str().map(PathBuf::from);
+            let task = params["task"]
+                .as_str()
+                .map(|s| s.parse::<board_proto::TaskId>())
+                .transpose()?;
+            let max_cycles = params["max_cycles"]
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok());
+            let ignore_bots = params["ignore_bots"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+            let resume = params["resume"].as_bool().unwrap_or(false);
+            let no_initial_fetch = params["no_initial_fetch"].as_bool().unwrap_or(false);
+            PrCommand::Watch {
+                pr_url,
+                session,
+                project,
+                task,
+                max_cycles,
+                ignore_bots,
+                resume,
+                no_initial_fetch,
+            }
+        }
+        "pr.unwatch" => {
+            let pr_url = params["pr_url"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("pr.unwatch requires pr_url"))?
+                .to_owned();
+            let session = params["session_id"]
+                .as_str()
+                .or_else(|| params["session"].as_str())
+                .map(str::to_owned);
+            PrCommand::Unwatch { pr_url, session }
+        }
+        "pr.list" => PrCommand::List {
+            all: params["all"].as_bool().unwrap_or(false),
+            session: params["session_id"]
+                .as_str()
+                .or_else(|| params["session"].as_str())
+                .map(str::to_owned),
+        },
+        "pr.poll" => PrCommand::Poll {
+            pr_url: params["pr_url"].as_str().map(str::to_owned),
+        },
+        "pr.webhook" => {
+            let payload_val = params.get("payload").unwrap_or(&params);
+            let payload = Some(serde_json::to_string(payload_val)?);
+            let event = params["event"].as_str().map(str::to_owned);
+            PrCommand::Notify { payload, event }
+        }
+        other => bail!("unsupported pr RPC method {other:?}"),
+    };
+    let out = execute_pr_local(home, &db, host, &gh, config, cmd, now)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let mut val = out.json;
+    if let Some(obj) = val.as_object_mut() {
+        obj.entry("summary".to_owned())
+            .or_insert_with(|| Value::String(out.text));
+    }
+    Ok(val)
 }
 
 async fn handle_host_report_now(
@@ -1302,6 +1444,7 @@ fi
                 device.clone(),
                 cfg_rx.clone(),
                 Some(Arc::clone(&t3)),
+                None,
                 shutdown,
                 Arc::clone(&reach),
                 1,
@@ -1392,6 +1535,7 @@ fi
                 device,
                 cfg_rx,
                 Some(t3),
+                None,
                 shutdown500,
                 Arc::clone(&reach500),
                 1,

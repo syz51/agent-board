@@ -730,6 +730,9 @@ impl Daemon {
         self.reconcile_local_t3_agents_budgeted(now, reconcile_deadline, true)
             .await;
         self.reconcile_local_antigravity_agents(now).await;
+        if let Err(err) = self.poll_pr_watches(now).await {
+            tracing::warn!("polling PR watches: {err:#}");
+        }
         self.state
             .merges
             .retain(|task, _| self.boards.contains_key(&task.board()));

@@ -250,6 +250,38 @@ struct AgyCliOutput {
     status: Option<String>,
     error: Option<String>,
     command: Option<AgyCliCommand>,
+    #[serde(default)]
+    groups: Vec<AgyCliUsageGroup>,
+    #[serde(default)]
+    buckets: Vec<AgyCliUsageBucket>,
+    five_hour: Option<AgyDirectWindow>,
+    seven_day: Option<AgyDirectWindow>,
+}
+
+#[derive(Deserialize)]
+struct AgyDirectWindow {
+    #[serde(alias = "utilization")]
+    percent: Option<f64>,
+    remaining_fraction: Option<f64>,
+    #[serde(alias = "reset_time")]
+    resets_at: Option<String>,
+}
+
+impl AgyDirectWindow {
+    fn into_proto(self) -> Option<UsageWindow> {
+        let percent = if let Some(p) = self.percent.filter(|f| f.is_finite()) {
+            p.clamp(0.0, 100.0)
+        } else {
+            let frac = self.remaining_fraction.filter(|f| f.is_finite())?;
+            (1.0 - frac.clamp(0.0, 1.0)) * 100.0
+        };
+        let resets_at = self
+            .resets_at
+            .as_deref()
+            .and_then(|s| s.parse::<Timestamp>().ok())
+            .filter(|t| t.timestamp() > 0);
+        Some(UsageWindow { percent, resets_at })
+    }
 }
 
 #[derive(Deserialize)]
@@ -525,32 +557,41 @@ fn parse_agy_cli_output(trimmed: &str) -> std::result::Result<AgyCliOutput, serd
     Err(first_err)
 }
 
-/// Parses the JSON output of `antigravity -p /usage --output-format json`.
+/// Parses the JSON output of `antigravity -p /usage --output-format json` (and direct
+/// `agy usage --json` window payloads).
 pub fn parse_antigravity_cli_usage(text: &str, now: Timestamp) -> Result<Option<ReportUsage>> {
     let trimmed = text.trim();
     let parsed =
         parse_agy_cli_output(trimmed).context("parsing antigravity -p /usage JSON output")?;
-    if parsed.status.as_deref() != Some("SUCCESS") {
+    if let Some(status) = parsed.status.as_deref()
+        && status != "SUCCESS"
+    {
         let err_msg = parsed.error.as_deref().unwrap_or("");
         if is_antigravity_auth_error(err_msg) {
             return Ok(None);
         }
-        bail!(
-            "antigravity -p /usage returned status {:?}: {}",
-            parsed.status.as_deref().unwrap_or("unknown"),
-            err_msg
-        );
+        bail!("antigravity -p /usage returned status {status:?}: {err_msg}");
     }
-    let Some(data) = parsed.command.and_then(|c| c.data) else {
+    let mut five_hour = parsed.five_hour.and_then(AgyDirectWindow::into_proto);
+    let mut seven_day = parsed.seven_day.and_then(AgyDirectWindow::into_proto);
+    let data = parsed.command.and_then(|c| c.data);
+    let has_top_level_buckets = !parsed.groups.is_empty() || !parsed.buckets.is_empty();
+    if data.is_none() && !has_top_level_buckets && five_hour.is_none() && seven_day.is_none() {
+        if parsed.status.is_none() {
+            bail!("antigravity -p /usage returned status \"unknown\": ");
+        }
         bail!("antigravity -p /usage output has no command.data: its format may have changed");
-    };
-    let mut five_hour = None;
-    let mut seven_day = None;
+    }
     let buckets = data
-        .groups
         .into_iter()
-        .flat_map(|g| g.buckets)
-        .chain(data.buckets);
+        .flat_map(|d| {
+            d.groups
+                .into_iter()
+                .flat_map(|g| g.buckets)
+                .chain(d.buckets)
+        })
+        .chain(parsed.groups.into_iter().flat_map(|g| g.buckets))
+        .chain(parsed.buckets);
     for bucket in buckets {
         let Some(id) = bucket.id.as_deref() else {
             continue;
@@ -567,8 +608,8 @@ pub fn parse_antigravity_cli_usage(text: &str, now: Timestamp) -> Result<Option<
                 .filter(|t| t.timestamp() > 0),
         };
         match id {
-            "gemini-5h" => five_hour = Some(window),
-            "gemini-weekly" => seven_day = Some(window),
+            "gemini-5h" | "five_hour" => five_hour = Some(window),
+            "gemini-weekly" | "seven_day" => seven_day = Some(window),
             _ => {}
         }
     }

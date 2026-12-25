@@ -1,9 +1,10 @@
 //! Remote Fleet-Ops MCP toolset for user and AI-assistant orchestration (e.g. Gemini).
 //!
-//! Exposes 36 focused tools (26 board/fleet tools + 5 generic `host_*` interactive-host
-//! bridge tools + 5 legacy `t3_*` aliases) with explicit MCP annotations (`readOnlyHint`,
-//! `destructiveHint`, `idempotentHint`) backed by the board server's `/v1` HTTP API using a
-//! revocable `--user` token. All peer-written text is framed through [`crate::render`].
+//! Exposes 37 focused tools (26 board/fleet tools + 5 generic `host_*` interactive-host
+//! bridge tools + 5 legacy `t3_*` aliases + 1 Layer-4 `pr_watch` reactor tool) with explicit
+//! MCP annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`) backed by the board
+//! server's `/v1` HTTP API using a revocable `--user` token. All peer-written text is framed
+//! through [`crate::render`].
 
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -702,6 +703,52 @@ const TOOLS: &[ToolSpec] = &[
                 (
                     "wait_secs",
                     u("Wait up to Ns (0-25, default 0) for the next reply.", 0, 25),
+                    false,
+                ),
+            ]
+        },
+    },
+    ToolSpec {
+        name: "pr_watch",
+        title: "PR Watch Reactor",
+        description: "Watch, unwatch, or list Layer-4 PR watches on an awake device (wakes the interactive session on CI, reviews, conflicts, merge, or close with cycle cap, bot filtering, and human push takeover pause).",
+        safety: ToolSafety::Write,
+        params: || {
+            vec![
+                (
+                    "action",
+                    one_of(&["watch", "unwatch", "list"], "Default: watch."),
+                    false,
+                ),
+                ("pr_url", s("Full GitHub PR URL.", 500), false),
+                (
+                    "session_id",
+                    s(
+                        "Interactive session id on the target device.",
+                        THREAD_ID_MAX,
+                    ),
+                    false,
+                ),
+                (
+                    "device",
+                    s(
+                        "Device hosting the interactive session (omit to auto-pick an online device).",
+                        DEVICE_MAX,
+                    ),
+                    false,
+                ),
+                (
+                    "max_cycles",
+                    u(
+                        "CI/conflict cycle cap before auto-pausing (1-10, default 3).",
+                        1,
+                        u64::from(crate::pr_watch::MAX_PR_WATCH_CYCLES_LIMIT),
+                    ),
+                    false,
+                ),
+                (
+                    "resume",
+                    b("Resume a paused watch and reset cycles."),
                     false,
                 ),
             ]
@@ -1966,12 +2013,84 @@ impl FleetMcp {
                 let a: HostSessionSendArgs = parse(name, args)?;
                 self.host_session_send(a).await
             }
+            "pr_watch" => {
+                let a: PrWatchToolArgs = parse(name, args)?;
+                self.pr_watch(a).await
+            }
             other => anyhow::bail!("unknown tool {other:?}; see tools/list"),
         }
     }
 
     fn remote_host(&self) -> RemoteInteractiveHost {
         RemoteInteractiveHost::new(self.user_client.clone())
+    }
+
+    async fn pr_watch(&self, a: PrWatchToolArgs) -> Result<String> {
+        let device = match a.device {
+            Some(d) => d,
+            None => self.remote_host().info(None).await?.0,
+        };
+        let action = a.action.as_deref().unwrap_or("watch");
+        let (method, params) = match action {
+            "watch" => {
+                let pr_url = a
+                    .pr_url
+                    .ok_or_else(|| anyhow::anyhow!("pr_watch action=watch requires pr_url"))?;
+                let mut p = json!({
+                    "pr_url": pr_url,
+                    "resume": a.resume,
+                });
+                if let Some(s) = a.session_id {
+                    p["session_id"] = json!(s);
+                }
+                if let Some(m) = a.max_cycles {
+                    p["max_cycles"] = json!(m);
+                }
+                ("pr.watch", p)
+            }
+            "unwatch" => {
+                let pr_url = a
+                    .pr_url
+                    .ok_or_else(|| anyhow::anyhow!("pr_watch action=unwatch requires pr_url"))?;
+                let mut p = json!({ "pr_url": pr_url });
+                if let Some(s) = a.session_id {
+                    p["session_id"] = json!(s);
+                }
+                ("pr.unwatch", p)
+            }
+            "list" => {
+                let mut p = json!({ "all": false });
+                if let Some(s) = a.session_id {
+                    p["session_id"] = json!(s);
+                }
+                ("pr.list", p)
+            }
+            other => bail!("invalid pr_watch action {other:?}; expected watch, unwatch, or list"),
+        };
+        let resp = self
+            .user_client
+            .device_rpc(
+                &device,
+                &board_proto::DeviceRpcRequest {
+                    method: method.to_owned(),
+                    params,
+                    timeout_secs: Some(30),
+                },
+            )
+            .await?;
+        if !resp.ok {
+            bail!(
+                "{}",
+                resp.error
+                    .unwrap_or_else(|| format!("remote {method} failed on {device}"))
+            );
+        }
+        let val = resp.result.unwrap_or(Value::Null);
+        let summary = val["summary"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| serde_json::to_string_pretty(&val).unwrap_or_default());
+        Ok(format!("device {device}: {summary}"))
     }
 
     async fn host_projects_list(&self, a: HostProjectsListArgs) -> Result<String> {
@@ -2936,6 +3055,18 @@ struct HostSessionSendArgs {
     #[serde(default)]
     steer: bool,
     wait_secs: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrWatchToolArgs {
+    action: Option<String>,
+    pr_url: Option<String>,
+    session_id: Option<String>,
+    device: Option<DeviceName>,
+    max_cycles: Option<u32>,
+    #[serde(default)]
+    resume: bool,
 }
 
 #[cfg(test)]

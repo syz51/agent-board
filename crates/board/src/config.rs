@@ -187,6 +187,67 @@ pub struct Config {
     /// Optional scheduled-job reporting (`[schedules]`, off unless `enabled = true`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedules: Option<SchedulesConfig>,
+    /// Optional Layer-4 PR watch reactor configuration (`[pr_watch]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_watch: Option<PrWatchConfig>,
+    /// Optional `usage_pace` quota-reset auto-resume configuration (`[usage_pace]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_pace: Option<UsagePaceConfig>,
+}
+
+fn default_pr_watch_poll_secs() -> u64 {
+    crate::pr_watch::DEFAULT_PR_WATCH_POLL_SECS
+}
+
+fn default_pr_watch_max_cycles() -> u32 {
+    crate::pr_watch::DEFAULT_PR_WATCH_MAX_CYCLES
+}
+
+/// Optional `[pr_watch]` configuration in `config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrWatchConfig {
+    /// Whether `board watch` automatically polls active PR watches (default `true`).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Seconds between `gh` polls per active PR watch (default 60).
+    #[serde(default = "default_pr_watch_poll_secs")]
+    pub poll_interval_secs: u64,
+    /// Default maximum CI-failure / merge-conflict wake cycles per PR watch (default 3).
+    #[serde(default = "default_pr_watch_max_cycles")]
+    pub max_cycles: u32,
+    /// Additional GitHub logins whose reviews/comments are ignored as bot noise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignored_bots: Vec<String>,
+}
+
+impl Default for PrWatchConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            poll_interval_secs: default_pr_watch_poll_secs(),
+            max_cycles: default_pr_watch_max_cycles(),
+            ignored_bots: Vec::new(),
+        }
+    }
+}
+
+/// Optional `[usage_pace]` configuration in `config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsagePaceConfig {
+    /// Whether `board watch` nudges rate-limited local interactive sessions via
+    /// `InteractiveHost::wake` once quota windows refresh (default `true`).
+    #[serde(default = "default_true")]
+    pub auto_resume_limited_sessions: bool,
+}
+
+impl Default for UsagePaceConfig {
+    fn default() -> Self {
+        Self {
+            auto_resume_limited_sessions: true,
+        }
+    }
 }
 
 fn default_report_interval_secs() -> u64 {
@@ -250,6 +311,47 @@ impl Config {
         self.interactive_host
             .as_ref()
             .map_or(InteractiveHostKind::Auto, |c| c.kind)
+    }
+
+    /// Whether daemon PR watch polling is enabled (defaults to `true`).
+    pub fn pr_watch_enabled(&self) -> bool {
+        self.pr_watch.as_ref().is_none_or(|c| c.enabled)
+    }
+
+    /// Polling interval in seconds for active PR watches (defaults to 60s).
+    pub fn pr_watch_poll_secs(&self) -> u64 {
+        self.pr_watch
+            .as_ref()
+            .map_or(crate::pr_watch::DEFAULT_PR_WATCH_POLL_SECS, |c| {
+                c.poll_interval_secs
+            })
+            .max(10)
+    }
+
+    /// Default cycle cap for new PR watches (defaults to 3, clamped 1..=10).
+    pub fn pr_watch_max_cycles(&self) -> u32 {
+        self.pr_watch
+            .as_ref()
+            .map_or(crate::pr_watch::DEFAULT_PR_WATCH_MAX_CYCLES, |c| {
+                c.max_cycles
+            })
+            .clamp(1, crate::pr_watch::MAX_PR_WATCH_CYCLES_LIMIT)
+    }
+
+    /// Additional GitHub bot logins ignored by the PR watch reactor.
+    pub fn pr_watch_ignored_bots(&self) -> Vec<String> {
+        self.pr_watch
+            .as_ref()
+            .map(|c| c.ignored_bots.clone())
+            .unwrap_or_default()
+    }
+
+    /// Whether `usage_pace` quota-reset auto-resume for local rate-limited interactive
+    /// sessions is enabled (defaults to `true`).
+    pub fn auto_resume_limited_sessions(&self) -> bool {
+        self.usage_pace
+            .as_ref()
+            .is_none_or(|c| c.auto_resume_limited_sessions)
     }
 }
 
