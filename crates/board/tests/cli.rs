@@ -7931,6 +7931,15 @@ fn task_id_commands_accept_matching_board_and_reject_mismatch_locally() {
         &["release", "factory-12", "--board", "factory"],
         &["take", "factory-12", "--board", "factory"],
         &["rank", "factory-12", "--board", "factory"],
+        &["rank", "--board", "factory", "factory-12", "factory-14"],
+        &[
+            "rank",
+            "--board",
+            "factory",
+            "--clear-others",
+            "factory-14",
+            "factory-12",
+        ],
         &[
             "resolve",
             "board-feedback-1",
@@ -7967,7 +7976,20 @@ fn task_id_commands_accept_matching_board_and_reject_mismatch_locally() {
         e.stub.requests_to("POST /v1/tasks/factory-12/take").len(),
         1
     );
-    assert_eq!(e.stub.requests_to("POST /v1/boards/factory/rank").len(), 1);
+    let rank_reqs = e.stub.requests_to("POST /v1/boards/factory/rank");
+    assert_eq!(rank_reqs.len(), 3);
+    assert_eq!(rank_reqs[0].body["tasks"], json!(["factory-12"]));
+    assert_eq!(rank_reqs[0].body["clear_others"], false);
+    assert_eq!(
+        rank_reqs[1].body["tasks"],
+        json!(["factory-12", "factory-14"])
+    );
+    assert_eq!(rank_reqs[1].body["clear_others"], false);
+    assert_eq!(
+        rank_reqs[2].body["tasks"],
+        json!(["factory-14", "factory-12"])
+    );
+    assert_eq!(rank_reqs[2].body["clear_others"], true);
     assert_eq!(
         e.stub
             .requests_to("POST /v1/feedback/board-feedback-1/resolve")
@@ -8002,6 +8024,8 @@ fn task_id_commands_accept_matching_board_and_reject_mismatch_locally() {
         &["release", "factory-12", "--board", "other"],
         &["take", "factory-12", "--board", "other"],
         &["rank", "factory-12", "--board", "other"],
+        &["rank", "--board", "other", "factory-12", "factory-14"],
+        &["rank", "--board", "factory", "factory-12", "other-2"],
         &[
             "resolve",
             "board-feedback-1",
