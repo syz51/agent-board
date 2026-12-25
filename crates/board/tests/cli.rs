@@ -6491,14 +6491,77 @@ fn ls_status_accepts_comma_separated_and_repeated_flags_with_pagination() {
     assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
     assert_eq!(e.stub.requests().len(), before);
 
-    // Help documents comma-separated lists, repeated flags, and --open.
+    // Help documents comma-separated lists, repeated flags, --open, and --done.
     let help = stdout(&e.run(&["ls", "--help"]));
     let words = help.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
         words.contains("comma-separated")
             && words.contains("repeated")
             && words.contains("--open")
+            && words.contains("--done")
             && help.contains("[possible values: open, doing, blocked, review, done, dropped]"),
+        "{help}"
+    );
+}
+
+#[test]
+fn ls_done_shorthand_matches_status_done_and_rejects_conflicting_flags() {
+    let e = env();
+    let mut done_task = task_fixture("factory-12", "Ship the release");
+    done_task.status = board_proto::TaskStatus::Done;
+    e.stub.on("GET /v1/tasks", [done_task]);
+
+    // `board ls --done` produces the exact same request and output as `board ls --status done`.
+    let by_done = e.run(&["ls", "--board", "factory", "--done"]);
+    assert!(by_done.status.success(), "{}", stderr(&by_done));
+    let done_query = e
+        .stub
+        .requests_to("GET /v1/tasks")
+        .last()
+        .unwrap()
+        .query_pairs();
+    assert_eq!(done_query.get("status").map(String::as_str), Some("done"));
+    assert!(!done_query.contains_key("closed"), "{done_query:?}");
+
+    let by_status = e.run(&["ls", "--board", "factory", "--status", "done"]);
+    assert!(by_status.status.success(), "{}", stderr(&by_status));
+    let status_query = e
+        .stub
+        .requests_to("GET /v1/tasks")
+        .last()
+        .unwrap()
+        .query_pairs();
+    assert_eq!(done_query, status_query);
+    assert_eq!(stdout(&by_done), stdout(&by_status));
+
+    // Also works with `--json` and the `list` alias.
+    let json_done = e.run(&["list", "--board", "factory", "--done", "--json"]);
+    assert!(json_done.status.success(), "{}", stderr(&json_done));
+    let json_status = e.run(&["ls", "--board", "factory", "--status", "done", "--json"]);
+    assert!(json_status.status.success(), "{}", stderr(&json_status));
+    assert_eq!(stdout(&json_done), stdout(&json_status));
+
+    // Conflicting combinations with `--open` or `--status` fail locally before any HTTP request.
+    let before = e.stub.requests().len();
+    for args in [
+        &["ls", "--done", "--open"][..],
+        &["ls", "--open", "--done"],
+        &["ls", "--done", "--status", "done"],
+        &["ls", "--status", "done", "--done"],
+        &["ls", "--done", "--status", "open,doing"],
+        &["ls", "--status", "open,doing", "--done"],
+    ] {
+        let out = e.run(args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", stdout(&out));
+        let err = stderr(&out);
+        assert!(err.contains("cannot be used with"), "{args:?}: {err}");
+    }
+    assert_eq!(e.stub.requests().len(), before);
+
+    // `board ls --help` documents `--done` as shorthand for `--status done`.
+    let help = stdout(&e.run(&["ls", "--help"]));
+    assert!(
+        help.contains("--done") && help.contains("--status done"),
         "{help}"
     );
 }
