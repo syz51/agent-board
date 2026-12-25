@@ -1821,8 +1821,10 @@ pub(crate) fn review_ci_wait_anchor(detail: &TaskDetail, cap: TimeDelta) -> Time
         .iter()
         .rev()
         .find(|e| {
-            e.event_type == EventType::RunUpdated
-                && e.at >= parked_at
+            matches!(
+                e.event_type,
+                EventType::RunCancelled | EventType::RunUpdated
+            ) && e.at >= parked_at
                 && e.payload["reason"]
                     .as_str()
                     .is_some_and(|r| r.contains(REVIEW_BRANCH_UPDATED_REASON_PREFIX))
@@ -3079,6 +3081,26 @@ impl<T: T3 + 'static> Daemon<T> {
                                 }
                                 return Ok(StartOutcome::Bounced);
                             }
+                            if let Checks::Failed(ref names) = pr.checks {
+                                let detail = client.task(task).await.with_context(|| {
+                                    format!("reading {task} before bouncing failed-CI PR {pr_url}")
+                                })?;
+                                let dispatch_agent = self.dispatch_agent();
+                                if reopen_failed_checks_review_task(
+                                    &dispatch_agent,
+                                    client,
+                                    &detail,
+                                    &pr_url,
+                                    &pr,
+                                    names,
+                                    None,
+                                )
+                                .await?
+                                {
+                                    self.state.merges.remove(task);
+                                }
+                                return Ok(StartOutcome::Bounced);
+                            }
                             if pr.merge_state == MergeState::Behind {
                                 match self.gh.update_branch(project, &pr_url).await {
                                     Ok(Updated::Done) => {
@@ -3124,26 +3146,6 @@ impl<T: T3 + 'static> Daemon<T> {
                                         );
                                     }
                                 }
-                            }
-                            if let Checks::Failed(ref names) = pr.checks {
-                                let detail = client.task(task).await.with_context(|| {
-                                    format!("reading {task} before bouncing failed-CI PR {pr_url}")
-                                })?;
-                                let dispatch_agent = self.dispatch_agent();
-                                if reopen_failed_checks_review_task(
-                                    &dispatch_agent,
-                                    client,
-                                    &detail,
-                                    &pr_url,
-                                    &pr,
-                                    names,
-                                    None,
-                                )
-                                .await?
-                                {
-                                    self.state.merges.remove(task);
-                                }
-                                return Ok(StartOutcome::Bounced);
                             }
                             if pr.checks == Checks::Pending {
                                 let ci_wait_cap = self.ctx.config.review_ci_wait();
@@ -6006,14 +6008,15 @@ mod tests {
         );
         assert_eq!(review_ci_wait_anchor(&d, cap), t0);
 
-        // A deterministic branch update at +10m extends anchor to +10m (giving fresh CI
-        // up to +25m), capped at `parked_at + cap` (+15m -> max +30m) so it never deadlocks.
+        // A deterministic branch update at +10m (recorded as `run_cancelled` by board-server)
+        // extends anchor to +10m (giving fresh CI up to +25m), capped at `parked_at + cap`
+        // (+15m -> max +30m) so repeated base moves never deadlock.
         d.history.push(board_proto::Event {
             seq: 2,
             at: t0 + TimeDelta::minutes(10),
             board: Some("factory".parse().unwrap()),
             actor: "server".to_owned(),
-            event_type: EventType::RunUpdated,
+            event_type: EventType::RunCancelled,
             task: Some("factory-1".parse().unwrap()),
             payload: serde_json::json!({
                 "reason": "updated behind PR branch https://github.com/o/r/pull/1 from `main`"

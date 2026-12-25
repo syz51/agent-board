@@ -6573,16 +6573,26 @@ impl<T: T3 + 'static> Daemon<T> {
         {
             // Deterministic $0 pre-review gate on open PRs:
             // 1. Explicit CONFLICTING/DIRTY -> bounce to open for conflict rework.
-            // 2. Explicit BEHIND -> call `gh pr update-branch` deterministically
+            // 2. Checks::Failed -> bounce to open with Trail Rule note naming failed
+            //    checks and headRefOid (evaluated before MergeState::Behind so red CI
+            //    bounces immediately instead of looping on update-branch; billing-skipped
+            //    Actions jobs are already filtered out of `pr.checks` in `gh.rs`).
+            // 3. Explicit BEHIND -> call `gh pr update-branch` deterministically
             //    (bouncing on conflict, else deferring for fresh CI).
-            // 3. Checks::Failed -> bounce to open with Trail Rule note naming failed
-            //    checks and headRefOid.
             // 4. Checks::Pending within bounded CI wait cap -> defer without LLM.
             judges::ResolvedTaskPr::Found { url, pr } if pr.state == PrState::Open => {
                 if pr.merge_state == crate::gh::MergeState::Conflict {
                     return Ok(ReviewPrep::ConflictingPr {
                         url,
                         pr: Box::new(pr),
+                    });
+                }
+                if let crate::gh::Checks::Failed(ref failed_checks) = pr.checks {
+                    let failed_checks = failed_checks.clone();
+                    return Ok(ReviewPrep::FailedChecks {
+                        url,
+                        pr: Box::new(pr),
+                        failed_checks,
                     });
                 }
                 if pr.merge_state == crate::gh::MergeState::Behind {
@@ -6605,14 +6615,6 @@ impl<T: T3 + 'static> Daemon<T> {
                             );
                         }
                     }
-                }
-                if let crate::gh::Checks::Failed(ref failed_checks) = pr.checks {
-                    let failed_checks = failed_checks.clone();
-                    return Ok(ReviewPrep::FailedChecks {
-                        url,
-                        pr: Box::new(pr),
-                        failed_checks,
-                    });
                 }
                 if pr.checks == crate::gh::Checks::Pending {
                     let cap = self.ctx.config.review_ci_wait();

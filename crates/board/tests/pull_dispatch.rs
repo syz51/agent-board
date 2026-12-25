@@ -6874,3 +6874,307 @@ async fn pull_review_updates_behind_branch_before_review_and_bounces_on_conflict
         "conflict_rework_bounced"
     );
 }
+
+#[tokio::test]
+async fn pull_review_branch_update_extends_pending_ci_wait_anchor_and_clamps_at_cap() {
+    let server = TestServer::start().await;
+    let board = server.create_autopilot_board("factory", 4).await;
+
+    let pr_url = format!("https://{REPO}/pull/10367");
+    let shared_gh = FakeGh::default();
+    shared_gh.put(open_pr(
+        &pr_url,
+        "1010101010101010101010101010101010101010",
+        MergeState::Behind,
+        Checks::Passed,
+    ));
+
+    let mut mac_pro = spawn_device_node(&server, "mac-pro", 16, 0, Some(shared_gh.clone()));
+    assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
+
+    let worker_agent: AgentId = "claude:worker-1036-anchor".parse().unwrap();
+    let worker_client = server.device_client(&mac_pro.token, Some(worker_agent.clone()));
+    worker_client
+        .register(&RegisterAgent {
+            id: worker_agent.clone(),
+            device: "mac-pro".parse().unwrap(),
+            runtime: Runtime::Claude,
+            role: AgentRole::Worker,
+            repo: Some(REPO.to_owned()),
+            branch: Some("task/behind-anchor".to_owned()),
+            cwd: None,
+            title: None,
+            forked_from: None,
+            native_ids: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+
+    // Park task at t0 (`parked_at = t0`, default cap = 15m).
+    let t0 = server.now();
+    let task_id = server
+        .add_ready_task(&board, "Behind PR needing extended CI wait")
+        .await;
+    let claimed = worker_client.task_action(&task_id, "claim").await.unwrap();
+    worker_client
+        .add_note(
+            &task_id,
+            &AddNote {
+                agent: worker_agent.clone(),
+                kind: NoteKind::Note,
+                text: format!("pr: {pr_url}"),
+            },
+        )
+        .await
+        .unwrap();
+    worker_client
+        .update_task(
+            &task_id,
+            &UpdateTask {
+                status: Some(TaskStatus::Review),
+                ..update_task_base(worker_agent.clone(), claimed.version)
+            },
+        )
+        .await
+        .unwrap();
+    worker_client
+        .set_state(
+            &worker_agent,
+            &AgentStateUpdate {
+                state: AgentState::Ended,
+                paused_until: None,
+                said: None,
+                token_usage: None,
+                stop: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // 1. At t0 + 10m, PR is MergeState::Behind -> daemon calls `gh pr update-branch` and
+    //    cancels the pre-review run on TestServer, emitting a real `EventType::RunCancelled`
+    //    carrying `REVIEW_BRANCH_UPDATED_REASON_PREFIX`.
+    server.advance(TimeDelta::minutes(10));
+    assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
+    mac_pro.daemon.reconcile(server.now()).await.unwrap();
+    assert!(
+        mac_pro.runner.spawns().is_empty(),
+        "must defer after branch update"
+    );
+
+    // 2. Fresh CI runs are now pending. Advance to t0 + 16m (past original parked_at + 15m,
+    //    but inside extended anchor `(t0 + 10m) + 15m = t0 + 25m`). Must STILL defer at $0!
+    shared_gh.put(open_pr(
+        &pr_url,
+        "2020202020202020202020202020202020202020",
+        MergeState::Waits,
+        Checks::Pending,
+    ));
+    server.advance(TimeDelta::minutes(6));
+    assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
+    mac_pro.daemon.reconcile(server.now()).await.unwrap();
+    assert!(
+        mac_pro.runner.spawns().is_empty(),
+        "BranchUpdated RunCancelled event must extend pending-CI wait window past parked_at + 15m"
+    );
+    let runs = server
+        .user_client()
+        .list_runs(&RunFilter {
+            task: Some(task_id.clone()),
+            kind: Some(RunKind::Review),
+            ..RunFilter::default()
+        })
+        .await
+        .unwrap();
+    let latest_wait = runs
+        .iter()
+        .find(|r| {
+            r.outcome
+                .as_ref()
+                .and_then(|o| o.get("status"))
+                .and_then(serde_json::Value::as_str)
+                == Some("review_ci_pending")
+        })
+        .expect("expected review_ci_pending run after branch update");
+    assert_eq!(
+        latest_wait.outcome.as_ref().unwrap()["wait_until"],
+        (t0 + TimeDelta::minutes(25)).to_rfc3339()
+    );
+
+    // 3. A second branch update at t0 + 20m (past `parked_at + 15m`) must clamp anchor at
+    //    `parked_at + 15m` -> `wait_until = t0 + 30m` (never deadlocks).
+    shared_gh.put(open_pr(
+        &pr_url,
+        "3030303030303030303030303030303030303030",
+        MergeState::Behind,
+        Checks::Pending,
+    ));
+    server.advance(TimeDelta::minutes(4)); // t0 + 20m
+    assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
+    mac_pro.daemon.reconcile(server.now()).await.unwrap();
+    assert!(mac_pro.runner.spawns().is_empty());
+
+    shared_gh.put(open_pr(
+        &pr_url,
+        "4040404040404040404040404040404040404040",
+        MergeState::Waits,
+        Checks::Pending,
+    ));
+    server.advance(TimeDelta::minutes(9)); // t0 + 29m (still < clamped t0 + 30m)
+    assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
+    mac_pro.daemon.reconcile(server.now()).await.unwrap();
+    assert!(
+        mac_pro.runner.spawns().is_empty(),
+        "clamped wait window must still defer at t0 + 29m"
+    );
+    let runs_clamped = server
+        .user_client()
+        .list_runs(&RunFilter {
+            task: Some(task_id.clone()),
+            kind: Some(RunKind::Review),
+            ..RunFilter::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        runs_clamped[0].outcome.as_ref().unwrap()["wait_until"],
+        (t0 + TimeDelta::minutes(30)).to_rfc3339()
+    );
+
+    // 4. At t0 + 30m + 1s (past clamped cap), Review finally spawns!
+    server.advance(TimeDelta::minutes(1) + TimeDelta::seconds(1));
+    assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
+    mac_pro.daemon.reconcile(server.now()).await.unwrap();
+    assert_eq!(
+        mac_pro.runner.spawns().len(),
+        1,
+        "clamped pending-CI cap must expire at parked_at + 2*cap and spawn Review"
+    );
+    assert!(
+        mac_pro.runner.spawns()[0]
+            .spec
+            .title
+            .contains(task_id.as_str())
+    );
+}
+
+#[tokio::test]
+async fn pull_review_bounces_behind_pr_with_failed_checks_without_updating_branch() {
+    let server = TestServer::start().await;
+    let board = server.create_autopilot_board("factory", 2).await;
+
+    let pr_url = format!("https://{REPO}/pull/10368");
+    let head_oid = "feedface0123456789abcdef0123456789abcdef";
+    let shared_gh = FakeGh::default();
+    let mut behind_failed = open_pr(
+        &pr_url,
+        head_oid,
+        MergeState::Behind,
+        Checks::Failed(vec!["rust".to_owned(), "CodeQL".to_owned()]),
+    );
+    behind_failed.draft = true;
+    behind_failed.head_ref = "task/behind-red-ci".to_owned();
+    shared_gh.put(behind_failed);
+
+    let mut mac_pro = spawn_device_node(&server, "mac-pro", 12, 0, Some(shared_gh.clone()));
+    assert!(mac_pro.daemon.send_heartbeat(server.now()).await.unwrap());
+
+    let worker_agent: AgentId = "claude:worker-1036-behfail".parse().unwrap();
+    let worker_client = server.device_client(&mac_pro.token, Some(worker_agent.clone()));
+    worker_client
+        .register(&RegisterAgent {
+            id: worker_agent.clone(),
+            device: "mac-pro".parse().unwrap(),
+            runtime: Runtime::Claude,
+            role: AgentRole::Worker,
+            repo: Some(REPO.to_owned()),
+            branch: Some("task/behind-red-ci".to_owned()),
+            cwd: None,
+            title: None,
+            forked_from: None,
+            native_ids: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+
+    let task_id = server.add_ready_task(&board, "Behind PR with red CI").await;
+    let claimed = worker_client.task_action(&task_id, "claim").await.unwrap();
+    worker_client
+        .add_note(
+            &task_id,
+            &AddNote {
+                agent: worker_agent.clone(),
+                kind: NoteKind::Note,
+                text: format!("Opened draft PR: {pr_url}"),
+            },
+        )
+        .await
+        .unwrap();
+    worker_client
+        .update_task(
+            &task_id,
+            &UpdateTask {
+                status: Some(TaskStatus::Review),
+                ..update_task_base(worker_agent.clone(), claimed.version)
+            },
+        )
+        .await
+        .unwrap();
+    worker_client
+        .set_state(
+            &worker_agent,
+            &AgentStateUpdate {
+                state: AgentState::Ended,
+                paused_until: None,
+                said: None,
+                token_usage: None,
+                stop: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    mac_pro.daemon.reconcile(server.now()).await.unwrap();
+
+    // Must NOT call `gh pr update-branch` when checks are already failing.
+    assert!(
+        !shared_gh
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("update-branch ")),
+        "behind + failed CI PR must bounce instead of calling update-branch: {:?}",
+        shared_gh.calls()
+    );
+
+    let review_runs = server
+        .user_client()
+        .list_runs(&RunFilter {
+            task: Some(task_id.clone()),
+            kind: Some(RunKind::Review),
+            ..RunFilter::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(review_runs.len(), 1, "{review_runs:?}");
+    assert_eq!(review_runs[0].state, RunState::Cancelled);
+    assert_eq!(
+        review_runs[0].outcome.as_ref().unwrap()["status"],
+        "failed_checks_bounced"
+    );
+
+    let detail = server.user_client().task(&task_id).await.unwrap();
+    assert_eq!(detail.task.status, TaskStatus::Open);
+    assert!(detail.notes.iter().any(|n| {
+        n.kind == NoteKind::Decision
+            && n.text
+                .starts_with("decision: review: fail (failed CI checks)")
+            && n.text.contains(&pr_url)
+            && n.text.contains(head_oid)
+            && n.text.contains("rust, CodeQL")
+    }));
+
+    // Zero Review LLM spawns occurred (only the reopened Worker rework run).
+    let spawns = mac_pro.runner.spawns();
+    assert_eq!(spawns.len(), 1, "{spawns:?}");
+    assert!(!spawns[0].spec.title.starts_with("review "));
+}

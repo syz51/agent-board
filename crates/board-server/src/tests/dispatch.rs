@@ -20109,3 +20109,127 @@ async fn dispatch_claim_honors_review_deferral_cooldown_and_clears_on_expiry_or_
         "new note on t1 must clear review deferral cooldown immediately: {r6}"
     );
 }
+
+#[tokio::test]
+async fn dispatch_claim_review_deferral_cooldown_ignores_pre_cancel_activity_and_clears_on_post_cancel_activity()
+ {
+    let t = T::new();
+    const CI_REPO: &str = "github.com/example/ci-gate-seq";
+    t.register(WORKER, Some(CI_REPO), None).await;
+    autopilot_board(&t, "ciseq", &[CI_REPO], 4).await;
+
+    let tok = create_device(&t, "mac-ciseq").await;
+    let (hs, hv) = send_as(
+        &t,
+        &tok,
+        "PUT",
+        "/v1/devices/mac-ciseq/heartbeat",
+        None,
+        Some(json!({
+            "role": "runner",
+            "os": "macos",
+            "arch": "aarch64",
+            "capacity": { "weight_units": 8 },
+            "free_units": 8,
+            "runners": ["acp"],
+            "capabilities": ["os:macos"],
+            "repos": [CI_REPO],
+            "protocol_features": ["v1-json", "dispatch-claim-v1"]
+        })),
+    )
+    .await;
+    assert_eq!(hs, 200, "{hv}");
+
+    let t1 = make_reviewed_task(&t, "ciseq", "Pre-cancel activity task", None).await;
+    let claim_review = || {
+        json!({
+            "device": "mac-ciseq",
+            "free_units": 8,
+            "runners": ["acp"],
+            "capabilities": ["os:macos"],
+            "repos": [CI_REPO],
+            "supported_kinds": ["review"],
+            "max_claims": 1
+        })
+    };
+
+    // 1. Claim the review run (emits `run_created`), then record a task note WHILE the run is
+    //    still leased (e.g., a sibling lease-overlap note while `gh pr view` is in flight),
+    //    then cancel the run with `review_ci_pending` (emits `run_cancelled` at a higher seq).
+    let (s1, r1) = claim_as(&t, &tok, claim_review()).await;
+    assert_eq!(s1, 200, "{r1}");
+    assert_eq!(r1["claimed"][0]["task_id"], t1);
+    let run1 = r1["claimed"][0]["run"]["id"].as_str().unwrap().to_owned();
+
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{t1}/notes"),
+        Some(WORKER),
+        Some(json!({
+            "agent": WORKER,
+            "kind": "note",
+            "text": "sibling lease-overlap note posted while pre-review run was leased"
+        })),
+    )
+    .await;
+
+    let wait_until = (t.state.now() + TimeDelta::minutes(15)).to_rfc3339();
+    assert_eq!(
+        send_as(
+            &t,
+            &tok,
+            "PATCH",
+            &format!("/v1/runs/{run1}"),
+            None,
+            Some(json!({
+                "state": "cancelled",
+                "reason": "deferring LLM review while PR checks are pending",
+                "outcome": {
+                    "status": "review_ci_pending",
+                    "defer_secs": 60,
+                    "wait_until": wait_until,
+                    "skipped_llm": true
+                }
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // 2. The note recorded BEFORE `run_cancelled` must NOT clear the deferral cooldown
+    //    immediately or at +59s.
+    let (s2, r2) = claim_as(&t, &tok, claim_review()).await;
+    assert_eq!(s2, 200, "{r2}");
+    assert!(
+        r2["claimed"].as_array().unwrap().is_empty(),
+        "activity between run_created and run_cancelled must not bypass review deferral cooldown: {r2}"
+    );
+    t.advance(TimeDelta::seconds(59));
+    let (s3, r3) = claim_as(&t, &tok, claim_review()).await;
+    assert_eq!(s3, 200, "{r3}");
+    assert!(
+        r3["claimed"].as_array().unwrap().is_empty(),
+        "cooldown must still hold at +59s despite pre-cancel note: {r3}"
+    );
+
+    // 3. A note posted AFTER `run_cancelled` has seq > run_cancelled seq and clears cooldown
+    //    immediately!
+    t.ok(
+        "POST",
+        &format!("/v1/tasks/{t1}/notes"),
+        Some(WORKER),
+        Some(json!({
+            "agent": WORKER,
+            "kind": "note",
+            "text": "new commit pushed after deferral"
+        })),
+    )
+    .await;
+    let (s4, r4) = claim_as(&t, &tok, claim_review()).await;
+    assert_eq!(s4, 200, "{r4}");
+    assert_eq!(
+        r4["claimed"][0]["task_id"], t1,
+        "post-cancel activity must still clear review deferral cooldown immediately: {r4}"
+    );
+}

@@ -8287,7 +8287,8 @@ fn run_latest_event_seq(
             .db
             .prepare_cached(
                 "SELECT MAX(seq) FROM events \
-                 WHERE task = ?1 AND type IN ('run_created', 'run_updated') \
+                 WHERE task = ?1 \
+                   AND type IN ('run_created', 'run_updated', 'run_cancelled', 'run_orphaned') \
                    AND json_extract(payload, '$.run_id') = ?2",
             )?
             .query_row(params![tid.as_str(), run_id], |r| r.get(0))?;
@@ -8300,7 +8301,8 @@ fn run_latest_event_seq(
             .db
             .prepare_cached(
                 "SELECT MAX(seq) FROM events \
-                 WHERE board = ?1 AND type IN ('run_created', 'run_updated') \
+                 WHERE board = ?1 \
+                   AND type IN ('run_created', 'run_updated', 'run_cancelled', 'run_orphaned') \
                    AND json_extract(payload, '$.run_id') = ?2",
             )?
             .query_row(params![b.as_str(), run_id], |r| r.get(0))?);
